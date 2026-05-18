@@ -1,0 +1,17 @@
+id: llm-openai-provider
+name: OpenAI Provider
+version: 0.1.0
+
+runtime:
+  type: node
+  entrypoint: dist/main.js
+
+routes: []
+
+provides:
+  - interface: llm.chat.v1
+    rights: [complete]
+
+requires:
+  net:
+    egress: true

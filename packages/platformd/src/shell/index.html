@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Panopticon · shell</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1a1a1a;
+    --muted: #6a6a6a;
+    --subtle: #999;
+    --bg: #f7f7f7;
+    --card: #ffffff;
+    --border: #e5e5e5;
+    --accent: #2563eb;
+    --danger: #b91c1c;
+    --ok: #166534;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f0f0f0; --muted: #a0a0a0; --bg: #121212; --card: #1c1c1c; --border: #2a2a2a; --ok: #86efac; --danger: #fca5a5; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    color: var(--fg); background: var(--bg);
+    margin: 0; padding: 0;
+  }
+  header {
+    padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--card);
+    display: flex; align-items: center; gap: 16px;
+  }
+  header h1 { font-size: 14px; margin: 0; }
+  header nav { display: flex; gap: 16px; }
+  header nav a { color: var(--muted); text-decoration: none; font-size: 13px; }
+  header nav a.active { color: var(--accent); font-weight: 600; }
+  main { max-width: 1100px; margin: 24px auto; padding: 0 20px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 24px 0 8px; }
+  table {
+    width: 100%; border-collapse: collapse; background: var(--card);
+    border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+  }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: top; }
+  th { background: var(--bg); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  tr:last-child td { border-bottom: none; }
+  code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .id { color: var(--subtle); }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .pill.ready { background: rgba(22, 101, 52, 0.15); color: var(--ok); }
+  .pill.stopped { background: rgba(185, 28, 28, 0.15); color: var(--danger); }
+  .pill.starting { background: rgba(37, 99, 235, 0.15); color: var(--accent); }
+  .pill.revoked { background: rgba(185, 28, 28, 0.15); color: var(--danger); }
+  .pill.alive { background: rgba(22, 101, 52, 0.15); color: var(--ok); }
+  button { border: 1px solid var(--border); background: var(--card); color: var(--fg); padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+  button:hover { background: var(--bg); }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  .status { font-size: 11px; color: var(--muted); }
+  .ok { color: var(--ok); }
+  .err { color: var(--danger); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Panopticon</h1>
+  <nav>
+    <a href="#instances" class="active" data-tab="instances">instances</a>
+    <a href="#capabilities" data-tab="capabilities">capabilities</a>
+    <a href="#audit" data-tab="audit">audit</a>
+  </nav>
+  <span class="status" id="ping"></span>
+</header>
+<main>
+  <section id="tab-instances">
+    <h2>app instances</h2>
+    <table id="instances-table">
+      <thead><tr>
+        <th>name</th><th>status</th><th>id</th><th>route</th><th></th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="tab-capabilities" hidden>
+    <h2>capabilities (the membrane)</h2>
+    <p class="status">Each row is a durable bootstrap grant. Live caretakers are minted for each row at session start. Sever a row to revoke; the next call fails with CapabilityRevoked. Descendants (delegations) are severed transitively.</p>
+    <table id="capabilities-table">
+      <thead><tr>
+        <th>subject</th><th>→</th><th>object</th><th>interface</th><th>logical</th><th>parent</th><th>status</th><th></th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="tab-audit" hidden>
+    <h2>audit log <button id="refresh-audit">refresh</button></h2>
+    <table id="audit-table">
+      <thead><tr>
+        <th>ts</th><th>caretaker</th><th>subject</th><th>iface</th><th>op</th><th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+  const TABS = ["instances", "capabilities", "audit"];
+  function showTab(name) {
+    for (const t of TABS) {
+      document.getElementById("tab-" + t).hidden = (t !== name);
+      const link = document.querySelector(`[data-tab="${t}"]`);
+      link.classList.toggle("active", t === name);
+    }
+    if (name === "instances") loadInstances();
+    if (name === "capabilities") loadCapabilities();
+    if (name === "audit") loadAudit();
+  }
+  for (const a of document.querySelectorAll("[data-tab]")) {
+    a.addEventListener("click", (e) => { e.preventDefault(); showTab(a.dataset.tab); });
+  }
+
+  function short(id) { return (id ?? "").slice(0, 8); }
+  function fmtTs(ts) { return new Date(ts).toISOString().replace("T", " ").replace(/\.\d+Z$/, ""); }
+
+  let instanceNames = new Map();
+  async function loadInstances() {
+    const r = await fetch("/api/instances");
+    const arr = await r.json();
+    instanceNames = new Map(arr.map((i) => [i.id, i.name]));
+    const tbody = document.querySelector("#instances-table tbody");
+    tbody.innerHTML = "";
+    for (const i of arr) {
+      const tr = document.createElement("tr");
+      const httpLink = i.route_path
+        ? `<a href="${i.route_path}" target="_blank">${i.route_path}</a>`
+        : '<span class="status">no HTTP</span>';
+      tr.innerHTML = `
+        <td>${i.name}</td>
+        <td><span class="pill ${i.status}">${i.status}</span></td>
+        <td><code class="id">${short(i.id)}</code></td>
+        <td>${httpLink}</td>
+        <td><button data-restart="${i.id}">restart</button></td>`;
+      tbody.appendChild(tr);
+    }
+    for (const b of tbody.querySelectorAll("[data-restart]")) {
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        b.textContent = "restarting...";
+        await fetch(`/api/instances/${b.dataset.restart}/restart`, { method: "POST" });
+        await loadInstances();
+      });
+    }
+  }
+
+  async function loadCapabilities() {
+    if (!instanceNames.size) await loadInstances();
+    const r = await fetch("/api/capabilities");
+    const arr = await r.json();
+    const tbody = document.querySelector("#capabilities-table tbody");
+    tbody.innerHTML = "";
+    for (const c of arr) {
+      const tr = document.createElement("tr");
+      const subjName = instanceNames.get(c.subject_id) ?? "?";
+      const objName = instanceNames.get(c.object_id) ?? (c.object_id === "platform.egress" ? "net.egress" : c.object_id);
+      const status = c.revoked_at ? '<span class="pill revoked">revoked</span>' : '<span class="pill alive">alive</span>';
+      const action = c.revoked_at ? "" : `<button class="danger" data-sever="${c.id}">sever</button>`;
+      tr.innerHTML = `
+        <td>${subjName} <span class="id mono">${short(c.subject_id)}</span></td>
+        <td>→</td>
+        <td>${objName} <span class="id mono">${short(c.object_id)}</span></td>
+        <td>${c.interface}</td>
+        <td>${c.logical ?? ""}</td>
+        <td><code class="id">${short(c.parent_id) || "—"}</code></td>
+        <td>${status}</td>
+        <td>${action}</td>`;
+      tbody.appendChild(tr);
+    }
+    for (const b of tbody.querySelectorAll("[data-sever]")) {
+      b.addEventListener("click", async () => {
+        if (!confirm("Sever this capability? The next call will throw CapabilityRevoked. Any descendants minted via delegation will also stop working.")) return;
+        await fetch(`/api/capabilities/${b.dataset.sever}/sever`, { method: "POST" });
+        await loadCapabilities();
+      });
+    }
+  }
+
+  async function loadAudit() {
+    if (!instanceNames.size) await loadInstances();
+    const r = await fetch("/api/audit?limit=200");
+    const arr = await r.json();
+    const tbody = document.querySelector("#audit-table tbody");
+    tbody.innerHTML = "";
+    for (const e of arr) {
+      const tr = document.createElement("tr");
+      const subj = instanceNames.get(e.subject_id) ?? "?";
+      const statusClass = e.status === "ok" ? "ok" : "err";
+      tr.innerHTML = `
+        <td class="mono">${fmtTs(e.ts)}</td>
+        <td><code class="id">${short(e.caretaker_id)}</code></td>
+        <td>${subj}</td>
+        <td>${e.interface ?? ""}</td>
+        <td>${e.operation}</td>
+        <td class="${statusClass}">${e.status}</td>
+        <td>${[e.input_tokens, e.output_tokens].filter((x) => x != null).join(" / ")}</td>
+        <td>${e.model ?? ""}</td>
+        <td class="err">${e.error ?? ""}</td>`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  document.getElementById("refresh-audit").addEventListener("click", loadAudit);
+
+  async function ping() {
+    try {
+      const r = await fetch("/healthz");
+      const j = await r.json();
+      document.getElementById("ping").textContent = j.ok ? "ok" : "?";
+    } catch {
+      document.getElementById("ping").textContent = "offline";
+    }
+  }
+  ping();
+  setInterval(ping, 5000);
+
+  showTab("instances");
+  setInterval(() => {
+    const active = document.querySelector("[data-tab].active").dataset.tab;
+    showTab(active);
+  }, 4000);
+</script>
+</body>
+</html>
