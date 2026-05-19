@@ -51,6 +51,14 @@ The OpenAI key lives only in the provider's process env.
     capability's `rights`.
   - `X-Aistorm-Tab-Id` — per-browser-tab identifier.
   Any inbound `X-Aistorm-*` headers are stripped before forwarding.
+- **Per-grain subdomain routing with cookie isolation.** Each grain
+  with HTTP routes gets a hostname slug (`<app>-<random>.localhost`)
+  stored in `app_instances.route_host`. A single TCP listener routes
+  by `Host` header. The shell session cookie is host-only on
+  `localhost` and is *not* sent to `*.localhost`; a separate
+  HMAC-signed `aistorm_grain` cookie is set on each grain subdomain
+  via a brief shell→grain handoff dance. A compromised grain server
+  cannot impersonate the user against the shell.
 - **Sharing is a capability.** A share = grant a user-subject a
   `http.route.v1` capability over an instance-object. Sever it from the
   shell's capabilities tab and the next request fails — same broker

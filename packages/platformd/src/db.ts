@@ -16,6 +16,10 @@ export type AppInstanceRow = {
   route_path: string;
   status: string;
   created_at: number;
+  /** Stable hostname slug for grains with HTTP routes; null otherwise.
+   *  Set on instance creation (see install.createInstance). */
+  route_host: string | null;
+  /** Deprecated: previously used for per-grain port routing. */
   route_port: number | null;
 };
 

@@ -17,7 +17,7 @@
  * deferred milestones.
  */
 
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes } from "node:crypto";
 import { readFileSync, mkdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -47,6 +47,11 @@ export function readManifest(appDir: string): Manifest {
   const raw = readFileSync(join(appDir, "aistorm.app.yaml"), "utf8");
   const parsed = parseYaml(raw) as unknown;
   return validateManifest(parsed);
+}
+
+/** Reduce a manifest id to characters safe in a hostname. */
+function slugifyAppId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
 }
 
 export function installApp(opts: {
@@ -89,12 +94,19 @@ export function createInstance(opts: {
 
   const name = opts.name ?? opts.pkg.manifest.id;
   const routePath = `/app/${instanceId}/`;
+  // Only grains with HTTP routes get a hostname slug. Background apps
+  // (provider, enforcer) don't need one.
+  const hasHttp = (opts.pkg.manifest.routes ?? []).some((r) => r.type === "http");
+  const slug = hasHttp
+    ? `${slugifyAppId(opts.pkg.manifest.id)}-${randomBytes(4).toString("hex")}`
+    : null;
   opts.db
     .prepare(
-      `INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO app_instances
+        (id, package_id, name, state_path, route_path, status, created_at, route_host)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(instanceId, opts.pkg.packageId, name, stateDir, routePath, "installed", now);
+    .run(instanceId, opts.pkg.packageId, name, stateDir, routePath, "installed", now, slug);
   opts.db
     .prepare(
       `INSERT INTO objects (id, type, name, metadata_json, created_at) VALUES (?, ?, ?, ?, ?)`,
