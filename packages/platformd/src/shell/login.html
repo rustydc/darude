@@ -32,18 +32,25 @@
 <script>
   const f = document.getElementById("form");
   const err = document.getElementById("err");
+  const params = new URLSearchParams(location.search);
+  const next = params.get("next");
   f.addEventListener("submit", async (e) => {
     e.preventDefault();
     err.textContent = "";
     const handle = document.getElementById("handle").value;
     const password = document.getElementById("password").value;
-    const r = await fetch("/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ handle, password }) });
+    const r = await fetch("/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ handle, password, next }),
+    });
     if (!r.ok) {
       const j = await r.json().catch(() => ({}));
       err.textContent = j.error || ("error " + r.status);
       return;
     }
-    location.href = "/shell/";
+    const j = await r.json().catch(() => ({}));
+    location.href = j.next || "/shell/";
   });
 </script>
 </body>

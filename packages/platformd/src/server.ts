@@ -55,6 +55,12 @@ import {
   type UserRow,
 } from "./users.js";
 import { findEnforcerInstance } from "./seed.js";
+import {
+  createShareLink,
+  redeemShareToken,
+  revokeShareLink,
+  listShareLinksByCreator,
+} from "./share-links.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -134,6 +140,24 @@ async function dispatch(
   if (path === "/setup") return routeSetup(ctx);
   if (path === "/login") return routeLogin(ctx);
   if (path === "/logout" && method === "POST") return routeLogout(ctx);
+
+  // /shared/<token> — entry point for a share URL. If logged out, bounce
+  // to /login?next=…; if logged in, redeem and redirect to /app/<id>/.
+  const sharedMatch = /^\/shared\/([^/]+)\/?$/.exec(path);
+  if (sharedMatch) {
+    const token = sharedMatch[1]!;
+    if (!user) {
+      const next = encodeURIComponent(`/shared/${token}`);
+      res.writeHead(302, { location: `/login?next=${next}` });
+      res.end();
+      return;
+    }
+    const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: user.id });
+    if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+    res.writeHead(302, { location: `/app/${result.instanceId}/` });
+    res.end();
+    return;
+  }
 
   // ---- everything below requires auth ----
   if (!user) {
@@ -239,6 +263,60 @@ async function dispatch(
       )
       .all(...visible, limit);
     return respondJson(res, 200, rows);
+  }
+
+  // List share links the current user has created.
+  if (path === "/api/share-links" && method === "GET") {
+    return respondJson(res, 200, listShareLinksByCreator(opts.db, user.id));
+  }
+
+  // Create a share link (URL form of /share — produces a token).
+  const shareLinkMatch = /^\/api\/instances\/([^/]+)\/share-link$/.exec(path);
+  if (shareLinkMatch && method === "POST") {
+    const instanceId = shareLinkMatch[1]!;
+    const owner = getOwner(opts.db, instanceId);
+    if (owner !== user.id && !user.is_admin) {
+      return respondJson(res, 403, { error: "not the owner" });
+    }
+    const body = (await readJsonBody(req)) as {
+      permissions?: string[];
+      tag?: string;
+      expiresInMs?: number;
+      maxUses?: number;
+    };
+    const linkOpts: Parameters<typeof createShareLink>[0] = {
+      db: opts.db,
+      broker: opts.broker,
+      creatorUserId: user.id,
+      instanceId,
+      permissions: body?.permissions ?? ["view"],
+    };
+    if (body?.tag && body.tag.trim()) linkOpts.displayTag = body.tag.trim();
+    if (typeof body?.expiresInMs === "number" && body.expiresInMs > 0) linkOpts.expiresInMs = body.expiresInMs;
+    if (typeof body?.maxUses === "number" && body.maxUses > 0) linkOpts.maxUses = body.maxUses;
+    const { token } = createShareLink(linkOpts);
+    return respondJson(res, 200, {
+      token,
+      url: `/shared/${token}`,
+    });
+  }
+
+  // Revoke a share link (also kills every redemption, via the parent cap sever).
+  const linkRevokeMatch = /^\/api\/share-links\/([^/]+)$/.exec(path);
+  if (linkRevokeMatch && method === "DELETE") {
+    const token = linkRevokeMatch[1]!;
+    // Only the creator (or admin) may revoke.
+    const row = opts.db
+      .prepare<[string], { created_by: string }>(
+        `SELECT created_by FROM share_tokens WHERE token = ?`,
+      )
+      .get(token);
+    if (!row) return respondJson(res, 404, { error: "no such link" });
+    if (row.created_by !== user.id && !user.is_admin) {
+      return respondJson(res, 403, { error: "not yours" });
+    }
+    revokeShareLink({ db: opts.db, broker: opts.broker, token, by: user.handle });
+    return respondJson(res, 200, { ok: true });
   }
 
   const shareMatch = /^\/api\/instances\/([^/]+)\/share$/.exec(path);
@@ -387,7 +465,7 @@ async function routeSetup(ctx: Ctx): Promise<void> {
 }
 
 async function routeLogin(ctx: Ctx): Promise<void> {
-  const { opts, req, res } = ctx;
+  const { opts, req, res, url } = ctx;
   if (req.method === "GET") {
     const adminCount = opts.db
       .prepare<[], { c: number }>(`SELECT COUNT(*) AS c FROM users WHERE is_admin = 1`)
@@ -398,14 +476,15 @@ async function routeLogin(ctx: Ctx): Promise<void> {
       return;
     }
     if (ctx.user) {
-      res.writeHead(302, { location: "/shell/" });
+      const next = sanitizeNext(url.searchParams.get("next"));
+      res.writeHead(302, { location: next ?? "/shell/" });
       res.end();
       return;
     }
     return serveShellAsset(res, "login.html");
   }
   if (req.method === "POST") {
-    const body = (await readJsonBody(req)) as { handle?: string; password?: string };
+    const body = (await readJsonBody(req)) as { handle?: string; password?: string; next?: string };
     if (!body?.handle || !body?.password) {
       return respondJson(res, 400, { error: "handle and password required" });
     }
@@ -420,9 +499,24 @@ async function routeLogin(ctx: Ctx): Promise<void> {
       sameSite: "Lax",
       maxAge: 7 * 24 * 3600,
     });
-    return respondJson(res, 200, { ok: true, user: sanitizeUser(u) });
+    return respondJson(res, 200, {
+      ok: true,
+      user: sanitizeUser(u),
+      next: sanitizeNext(body.next) ?? "/shell/",
+    });
   }
   respondJson(res, 405, { error: "method" });
+}
+
+/**
+ * Only allow same-origin redirects. Prevents using login's next= as an open
+ * redirect; we accept paths starting with a single "/" but not "//".
+ */
+function sanitizeNext(next: string | null | undefined): string | null {
+  if (!next) return null;
+  if (!next.startsWith("/")) return null;
+  if (next.startsWith("//")) return null;
+  return next;
 }
 
 function routeLogout(ctx: Ctx): void {
@@ -467,24 +561,43 @@ function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | 
   if (user.is_admin) return { permissions: ["admin", "edit", "view"], shareTag: null };
   if (getOwner(db, instanceId) === user.id)
     return { permissions: ["owner", "edit", "view"], shareTag: null };
-  // Shared via http.route.v1 capability — pick up its display_tag so the
-  // app can attribute downstream calls (e.g. "alice [agent]").
+  // Shared via http.route.v1 capability. Two parent-chain walks happen here:
+  //   1. transitive revocation — if any ancestor (e.g. the share token cap)
+  //      is revoked, deny access just like broker.isSevered would for an RPC
+  //      caretaker. Severing the token kills every redemption.
+  //   2. tag resolution — the redemption row (subject=user) typically has
+  //      display_tag=null because the tag lives on the parent token cap;
+  //      walk up to find the nearest non-null tag for X-Aistorm-Share-Tag.
   const row = db
-    .prepare<[string, string], { rights_json: string; display_tag: string | null }>(
-      `SELECT rights_json, display_tag FROM capabilities
+    .prepare<[string, string], { id: string; rights_json: string; display_tag: string | null; parent_id: string | null; revoked_at: number | null }>(
+      `SELECT id, rights_json, display_tag, parent_id, revoked_at FROM capabilities
        WHERE subject_id = ? AND object_id = ? AND interface = 'http.route.v1'
-         AND revoked_at IS NULL
        ORDER BY created_at DESC LIMIT 1`,
     )
     .get(user.id, instanceId);
   if (!row) return null;
+  if (row.revoked_at != null) return null;
+  // Walk parents for both revocation and tag.
+  let shareTag = row.display_tag;
+  let cur: string | null = row.parent_id;
+  while (cur) {
+    const parent = db
+      .prepare<[string], { display_tag: string | null; parent_id: string | null; revoked_at: number | null }>(
+        `SELECT display_tag, parent_id, revoked_at FROM capabilities WHERE id = ?`,
+      )
+      .get(cur);
+    if (!parent) break;
+    if (parent.revoked_at != null) return null; // transitive sever
+    if (!shareTag) shareTag = parent.display_tag;
+    cur = parent.parent_id;
+  }
   try {
     return {
       permissions: JSON.parse(row.rights_json) as string[],
-      shareTag: row.display_tag,
+      shareTag,
     };
   } catch {
-    return { permissions: ["view"], shareTag: row.display_tag };
+    return { permissions: ["view"], shareTag };
   }
 }
 

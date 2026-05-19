@@ -53,6 +53,13 @@ The OpenAI key lives only in the provider's process env.
   log shows the tag inline ("alice [agent]"); tagged children are
   severable independently of the parent, so revoking the [agent] sub-cap
   does not revoke alice's own direct access.
+- **Sharing by URL (Sandstorm-style).** Owner generates `/shared/<token>`
+  with permissions + an optional tag; the URL itself is the capability.
+  Each recipient who clicks it (after logging in) creates a CHILD
+  capability row parented to the token's row. Revoke a single recipient
+  by severing their child cap; revoke the link itself by severing the
+  parent — the membrane's transitive sever drops every redemption at
+  once.
 - **Ambient vs. consent.** The per-instance opaque user id, username,
   display name, permissions, and tab id are ambient. Richer info (email,
   picture, cross-grain identity) would go through a separately-granted

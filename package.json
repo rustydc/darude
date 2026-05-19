@@ -9,9 +9,10 @@
     "dev": "pnpm --filter @aistorm/platformd dev",
     "test": "pnpm -r test",
     "membrane:check": "pnpm --filter @aistorm/platformd membrane:check",
-    "e2e": "bash scripts/e2e-multiuser.sh && bash scripts/e2e-tags.sh",
+    "e2e": "bash scripts/e2e-multiuser.sh && bash scripts/e2e-tags.sh && bash scripts/e2e-share-link.sh",
     "e2e:multiuser": "bash scripts/e2e-multiuser.sh",
     "e2e:tags": "bash scripts/e2e-tags.sh",
+    "e2e:share-link": "bash scripts/e2e-share-link.sh",
     "e2e:basic": "bash scripts/e2e-mvp.sh"
   },
   "packageManager": "pnpm@10.33.0"

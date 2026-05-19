@@ -58,6 +58,9 @@
   .chain .tag.revoked-link { background: rgba(185, 28, 28, 0.13); color: var(--danger); text-decoration: line-through; }
   .row-actions { display: flex; gap: 4px; flex-wrap: wrap; }
   .filter-banner { background: rgba(37, 99, 235, 0.08); border: 1px solid rgba(37, 99, 235, 0.3); border-radius: 6px; padding: 8px 12px; margin: 8px 0; display: flex; align-items: center; gap: 12px; font-size: 12px; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
+  .tab-btn { background: none; border: none; padding: 6px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; border-radius: 0; }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -96,6 +99,14 @@
     </tr></thead><tbody></tbody></table>
   </section>
 
+  <section id="tab-share-links" hidden>
+    <h2>share links</h2>
+    <p class="status">Links you've created. Revoking a link severs the parent capability — every redemption descended from it dies transitively, audited as such.</p>
+    <table id="share-links-table"><thead><tr>
+      <th>chain</th><th>instance</th><th>rights</th><th>uses</th><th>status</th><th>url</th><th></th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+
   <section id="tab-users" hidden>
     <h2>users <button id="new-user" class="primary">new user</button></h2>
     <table id="users-table"><thead><tr>
@@ -106,8 +117,24 @@
 
 <dialog id="share-dialog"><div class="body">
   <h3>share <span id="share-name"></span></h3>
-  <label>handle of user to share with</label>
-  <input id="share-handle" pattern="[a-z0-9_-]{2,32}" />
+
+  <div class="tabs">
+    <button class="tab-btn active" data-share-mode="direct">to user</button>
+    <button class="tab-btn" data-share-mode="link">by URL</button>
+  </div>
+
+  <div id="share-direct">
+    <label>handle of user to share with</label>
+    <input id="share-handle" pattern="[a-z0-9_-]{2,32}" />
+  </div>
+  <div id="share-link-form" hidden>
+    <p class="status">Anyone with the URL who is logged in to this server gets access. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+    <label>max uses (optional, 0 = unlimited)</label>
+    <input id="share-link-max" type="number" min="0" value="0" />
+    <label>expires in hours (optional, 0 = never)</label>
+    <input id="share-link-ttl" type="number" min="0" value="0" />
+  </div>
+
   <label>permissions</label>
   <div class="perm-row">
     <label><input type="checkbox" id="perm-view" checked /> view</label>
@@ -115,8 +142,14 @@
   </div>
   <label>tag (optional) — surfaces in the audit log, e.g. "agent", "review", "automation"</label>
   <input id="share-tag" placeholder="agent" />
+
+  <div id="share-link-result" hidden>
+    <label>link (copy and send)</label>
+    <input id="share-link-url" readonly onclick="this.select()" />
+  </div>
+
   <div class="row">
-    <button id="share-cancel">cancel</button>
+    <button id="share-cancel">close</button>
     <button id="share-go" class="primary">share</button>
   </div>
 </div></dialog>
@@ -166,8 +199,8 @@
   }
   function buildNav() {
     const tabs = me.is_admin
-      ? ["instances", "capabilities", "audit", "users"]
-      : ["instances", "capabilities", "audit"];
+      ? ["instances", "capabilities", "audit", "share-links", "users"]
+      : ["instances", "capabilities", "audit", "share-links"];
     const nav = document.getElementById("nav");
     nav.innerHTML = "";
     for (const t of tabs) {
@@ -179,7 +212,7 @@
     }
   }
   function showTab(name) {
-    for (const t of ["instances", "capabilities", "audit", "users"]) {
+    for (const t of ["instances", "capabilities", "audit", "share-links", "users"]) {
       const s = document.getElementById("tab-" + t);
       if (s) s.hidden = (t !== name);
     }
@@ -189,6 +222,7 @@
     if (name === "instances") loadInstances();
     if (name === "capabilities") loadCapabilities();
     if (name === "audit") loadAudit();
+    if (name === "share-links") loadShareLinks();
     if (name === "users") loadUsers();
   }
   function short(id) { return (id ?? "").slice(0, 8); }
@@ -400,27 +434,100 @@
   // Share dialog
   const shareDialog = document.getElementById("share-dialog");
   let pendingShareId = null;
+  let shareMode = "direct"; // "direct" | "link"
+  function setShareMode(mode) {
+    shareMode = mode;
+    for (const b of document.querySelectorAll("[data-share-mode]")) {
+      b.classList.toggle("active", b.dataset.shareMode === mode);
+    }
+    document.getElementById("share-direct").hidden = mode !== "direct";
+    document.getElementById("share-link-form").hidden = mode !== "link";
+    document.getElementById("share-link-result").hidden = true;
+    document.getElementById("share-go").textContent = mode === "link" ? "create link" : "share";
+  }
+  for (const b of document.querySelectorAll("[data-share-mode]")) {
+    b.addEventListener("click", () => setShareMode(b.dataset.shareMode));
+  }
   function openShare(id, name) {
     pendingShareId = id;
     document.getElementById("share-name").textContent = name;
     document.getElementById("share-handle").value = "";
+    document.getElementById("share-tag").value = "";
+    setShareMode("direct");
     shareDialog.showModal();
   }
   document.getElementById("share-cancel").addEventListener("click", () => shareDialog.close());
   document.getElementById("share-go").addEventListener("click", async () => {
-    const handle = document.getElementById("share-handle").value;
     const tag = document.getElementById("share-tag").value;
     const permissions = [];
     if (document.getElementById("perm-view").checked) permissions.push("view");
     if (document.getElementById("perm-edit").checked) permissions.push("edit");
-    const r = await fetch(`/api/instances/${pendingShareId}/share`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ handle, permissions, tag: tag || undefined }),
-    });
-    if (!r.ok) { alert((await r.json()).error || "error"); return; }
-    shareDialog.close();
-    loadInstances();
+    if (shareMode === "direct") {
+      const handle = document.getElementById("share-handle").value;
+      const r = await fetch(`/api/instances/${pendingShareId}/share`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ handle, permissions, tag: tag || undefined }),
+      });
+      if (!r.ok) { alert((await r.json()).error || "error"); return; }
+      shareDialog.close();
+      loadInstances();
+    } else {
+      const maxUses = Number(document.getElementById("share-link-max").value) || 0;
+      const ttlHours = Number(document.getElementById("share-link-ttl").value) || 0;
+      const r = await fetch(`/api/instances/${pendingShareId}/share-link`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          permissions,
+          tag: tag || undefined,
+          maxUses: maxUses > 0 ? maxUses : undefined,
+          expiresInMs: ttlHours > 0 ? ttlHours * 3600 * 1000 : undefined,
+        }),
+      });
+      if (!r.ok) { alert((await r.json()).error || "error"); return; }
+      const j = await r.json();
+      const fullUrl = location.origin + j.url;
+      const input = document.getElementById("share-link-url");
+      input.value = fullUrl;
+      document.getElementById("share-link-result").hidden = false;
+      input.focus(); input.select();
+    }
   });
+
+  async function loadShareLinks() {
+    if (capsById.size === 0) await fetchCaps();
+    if (instanceNames.size === 0) await loadInstances();
+    const r = await fetch("/api/share-links");
+    if (!r.ok) return;
+    const arr = await r.json();
+    const tbody = document.querySelector("#share-links-table tbody");
+    tbody.innerHTML = "";
+    for (const t of arr) {
+      const cap = capsById.get(t.capability_id);
+      const chain = cap ? renderChain(cap) : '?';
+      const tr = document.createElement("tr");
+      const url = location.origin + "/shared/" + t.token;
+      const statusPill = `<span class="pill ${t.status === 'ok' ? 'alive' : 'revoked'}">${t.status}</span>`;
+      const usesLabel = t.max_uses != null ? `${t.uses} / ${t.max_uses}` : `${t.uses}`;
+      const revokeBtn = t.status === 'ok' ? `<button class="danger" data-revoke-link="${t.token}">revoke</button>` : '';
+      tr.innerHTML = `
+        <td>${chain}</td>
+        <td>${nameFor(t.instance_id)}</td>
+        <td>${t.rights_json}</td>
+        <td>${usesLabel}</td>
+        <td>${statusPill}</td>
+        <td><code class="mono" style="font-size:11px">${url}</code></td>
+        <td>${revokeBtn}</td>`;
+      tbody.appendChild(tr);
+    }
+    for (const b of tbody.querySelectorAll("[data-revoke-link]")) {
+      b.addEventListener("click", async () => {
+        if (!confirm("Revoke this link? Every user who redeemed it loses access. (The parent capability is severed; transitive sever takes the redemptions down.)")) return;
+        const r = await fetch("/api/share-links/" + b.dataset.revokeLink, { method: "DELETE" });
+        if (!r.ok) alert((await r.json()).error || "error");
+        await loadShareLinks();
+      });
+    }
+  }
   function escapeHtml(s) {
     return String(s).replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
   }
