@@ -47,6 +47,12 @@ The OpenAI key lives only in the provider's process env.
   `http.route.v1` capability over an instance-object. Sever it from the
   shell's capabilities tab and the next request fails — same broker
   machinery as the app-to-app caps.
+- **Delegation tags.** A capability row carries an optional
+  `display_tag` ("agent", "automation", "review link"). Shares can be
+  labeled; apps can label sub-caps via `cap.withTag(name)`. The audit
+  log shows the tag inline ("alice [agent]"); tagged children are
+  severable independently of the parent, so revoking the [agent] sub-cap
+  does not revoke alice's own direct access.
 - **Ambient vs. consent.** The per-instance opaque user id, username,
   display name, permissions, and tab id are ambient. Richer info (email,
   picture, cross-grain identity) would go through a separately-granted

@@ -74,7 +74,7 @@
     <h2>capabilities (the membrane)</h2>
     <p class="status">Each row is a durable bootstrap grant. Live caretakers are minted per session. Sever to revoke; the next call fails with CapabilityRevoked. Descendants are severed transitively.</p>
     <table id="capabilities-table"><thead><tr>
-      <th>subject</th><th>→</th><th>object</th><th>interface</th><th>rights</th><th>parent</th><th>status</th><th></th>
+      <th>subject</th><th>→</th><th>object</th><th>interface</th><th>tag</th><th>rights</th><th>parent</th><th>status</th><th></th>
     </tr></thead><tbody></tbody></table>
   </section>
 
@@ -102,6 +102,8 @@
     <label><input type="checkbox" id="perm-view" checked /> view</label>
     <label><input type="checkbox" id="perm-edit" /> edit</label>
   </div>
+  <label>tag (optional) — surfaces in the audit log, e.g. "agent", "review", "automation"</label>
+  <input id="share-tag" placeholder="agent" />
   <div class="row">
     <button id="share-cancel">cancel</button>
     <button id="share-go" class="primary">share</button>
@@ -215,11 +217,13 @@
       const objName = instanceNames.get(c.object_id) ?? (c.object_id === "platform.egress" ? "net.egress" : c.object_id);
       const status = c.revoked_at ? '<span class="pill revoked">revoked</span>' : '<span class="pill alive">alive</span>';
       const action = c.revoked_at ? "" : `<button class="danger" data-sever="${c.id}">sever</button>`;
+      const tag = c.display_tag ? `<span class="pill shared">${escapeHtml(c.display_tag)}</span>` : "";
       tr.innerHTML = `
         <td>${subjName} <span class="id mono">${short(c.subject_id)}</span></td>
         <td>→</td>
         <td>${objName} <span class="id mono">${short(c.object_id)}</span></td>
         <td>${c.interface}</td>
+        <td>${tag}</td>
         <td>${c.rights_json}</td>
         <td><code class="id">${short(c.parent_id) || "—"}</code></td>
         <td>${status}</td>
@@ -245,10 +249,11 @@
     for (const e of arr) {
       const tr = document.createElement("tr");
       const subj = instanceNames.get(e.subject_id) ?? short(e.subject_id);
+      const tag = e.display_tag ? ` <span class="pill shared">${escapeHtml(e.display_tag)}</span>` : "";
       tr.innerHTML = `
         <td class="mono">${fmtTs(e.ts)}</td>
         <td><code class="id">${short(e.caretaker_id)}</code></td>
-        <td>${subj}</td>
+        <td>${subj}${tag}</td>
         <td>${e.interface ?? ""}</td>
         <td>${e.operation}</td>
         <td class="${e.status === 'ok' ? 'ok' : 'err'}">${e.status}</td>
@@ -289,17 +294,21 @@
   document.getElementById("share-cancel").addEventListener("click", () => shareDialog.close());
   document.getElementById("share-go").addEventListener("click", async () => {
     const handle = document.getElementById("share-handle").value;
+    const tag = document.getElementById("share-tag").value;
     const permissions = [];
     if (document.getElementById("perm-view").checked) permissions.push("view");
     if (document.getElementById("perm-edit").checked) permissions.push("edit");
     const r = await fetch(`/api/instances/${pendingShareId}/share`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ handle, permissions }),
+      body: JSON.stringify({ handle, permissions, tag: tag || undefined }),
     });
     if (!r.ok) { alert((await r.json()).error || "error"); return; }
     shareDialog.close();
     loadInstances();
   });
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+  }
 
   // New-user dialog
   const newuserDialog = document.getElementById("newuser-dialog");

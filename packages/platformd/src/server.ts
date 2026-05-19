@@ -217,21 +217,25 @@ async function dispatch(
 
   if (path === "/api/audit" && method === "GET") {
     const limit = Math.min(500, Number(url.searchParams.get("limit") ?? 100));
+    // Join capabilities to surface display_tag and parent_id alongside each
+    // audit row, so the shell can render the full attribution path.
+    const baseSelect = `
+      SELECT e.*, c.display_tag, c.parent_id, c.interface AS cap_interface
+      FROM audit_events e
+      LEFT JOIN capabilities c ON c.id = e.caretaker_id`;
     if (user.is_admin) {
       const rows = opts.db
-        .prepare(`SELECT * FROM audit_events ORDER BY ts DESC LIMIT ?`)
+        .prepare(`${baseSelect} ORDER BY e.ts DESC LIMIT ?`)
         .all(limit);
       return respondJson(res, 200, rows);
     }
-    // Non-admin: filter to events whose subject is an instance the user owns
-    // or has shared access to.
     const visible = listInstancesForUser(opts.db, user.id).map((i) => i.instanceId);
     if (visible.length === 0) return respondJson(res, 200, []);
     const placeholders = visible.map(() => "?").join(",");
     const rows = opts.db
       .prepare(
-        `SELECT * FROM audit_events WHERE subject_id IN (${placeholders})
-         ORDER BY ts DESC LIMIT ?`,
+        `${baseSelect} WHERE e.subject_id IN (${placeholders})
+         ORDER BY e.ts DESC LIMIT ?`,
       )
       .all(...visible, limit);
     return respondJson(res, 200, rows);
@@ -247,17 +251,20 @@ async function dispatch(
     const body = (await readJsonBody(req)) as {
       handle?: string;
       permissions?: string[];
+      tag?: string;
     };
     if (!body?.handle) return respondJson(res, 400, { error: "handle required" });
     const target = getUserByHandle(opts.db, body.handle);
     if (!target) return respondJson(res, 404, { error: "no such user" });
     const rights = body.permissions ?? ["view"];
-    opts.broker.grantCapability({
+    const grantParams: Parameters<typeof opts.broker.grantCapability>[0] = {
       subjectId: target.id,
       objectId: instanceId,
       interface: "http.route.v1",
       rights,
-    });
+    };
+    if (body.tag && body.tag.trim()) grantParams.displayTag = body.tag.trim();
+    opts.broker.grantCapability(grantParams);
     return respondJson(res, 200, { ok: true });
   }
 
@@ -313,6 +320,7 @@ async function dispatch(
       instanceId,
       tabId: cookies[TAB_COOKIE_NAME] ?? "",
       serverSalt: opts.serverSalt,
+      shareTag: access.shareTag,
     });
   }
 
@@ -453,15 +461,17 @@ function userMaySever(db: Db, userId: string, subjectId: string, objectId: strin
   return owned.includes(subjectId) || owned.includes(objectId);
 }
 
-type AppAccess = { permissions: string[] };
+type AppAccess = { permissions: string[]; shareTag: string | null };
 
 function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | null {
-  if (user.is_admin) return { permissions: ["admin", "edit", "view"] };
-  if (getOwner(db, instanceId) === user.id) return { permissions: ["owner", "edit", "view"] };
-  // Shared via http.route.v1 capability
+  if (user.is_admin) return { permissions: ["admin", "edit", "view"], shareTag: null };
+  if (getOwner(db, instanceId) === user.id)
+    return { permissions: ["owner", "edit", "view"], shareTag: null };
+  // Shared via http.route.v1 capability — pick up its display_tag so the
+  // app can attribute downstream calls (e.g. "alice [agent]").
   const row = db
-    .prepare<[string, string], { rights_json: string }>(
-      `SELECT rights_json FROM capabilities
+    .prepare<[string, string], { rights_json: string; display_tag: string | null }>(
+      `SELECT rights_json, display_tag FROM capabilities
        WHERE subject_id = ? AND object_id = ? AND interface = 'http.route.v1'
          AND revoked_at IS NULL
        ORDER BY created_at DESC LIMIT 1`,
@@ -469,9 +479,12 @@ function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | 
     .get(user.id, instanceId);
   if (!row) return null;
   try {
-    return { permissions: JSON.parse(row.rights_json) as string[] };
+    return {
+      permissions: JSON.parse(row.rights_json) as string[],
+      shareTag: row.display_tag,
+    };
   } catch {
-    return { permissions: ["view"] };
+    return { permissions: ["view"], shareTag: row.display_tag };
   }
 }
 
@@ -579,6 +592,9 @@ type ProxyIdentity = {
   instanceId: string;
   tabId: string;
   serverSalt: string;
+  /** Delegation tag from the share capability, if this is a shared access.
+   *  Apps use it to tag their downstream RPC calls (e.g. llm.withTag()). */
+  shareTag: string | null;
 };
 
 function proxyToSocket(
@@ -606,6 +622,7 @@ function proxyToSocket(
   headers["x-aistorm-display-name"] = identity.displayName;
   headers["x-aistorm-permissions"] = identity.permissions.join(",");
   headers["x-aistorm-tab-id"] = identity.tabId;
+  if (identity.shareTag) headers["x-aistorm-share-tag"] = identity.shareTag;
   headers["host"] = "app.local";
 
   const upstream = httpRequest(

@@ -30,7 +30,13 @@ import type {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-type LlmChat = { complete(req: LlmChatRequest): Promise<LlmChatResponse> };
+type LlmChat = {
+  complete(req: LlmChatRequest): Promise<LlmChatResponse>;
+  /** Returns a child caretaker that attributes calls with the given tag.
+   *  See packages/platformd/src/caretakers.ts; cached server-side so per-user
+   *  tagging doesn't spam the capability table. */
+  withTag(tag: string): Promise<LlmChat>;
+};
 type Conversation = {
   id: string;
   title: string;
@@ -42,6 +48,8 @@ type HeaderUser = {
   username: string;
   displayName: string;
   permissions: string[];
+  /** From X-Aistorm-Share-Tag — present when accessing through a tagged share. */
+  shareTag: string | null;
 };
 
 async function main(): Promise<void> {
@@ -51,6 +59,7 @@ async function main(): Promise<void> {
     process.stderr.write("basic-chat: bootstrap missing 'llm' requires\n");
     process.exit(1);
   }
+  const rootLlm: LlmChat = llm; // narrowed after the guard above
 
   // Per-user state, keyed by the opaque per-instance user id from the proxy.
   const conversationsByUser = new Map<string, Conversation[]>();
@@ -79,7 +88,25 @@ async function main(): Promise<void> {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      shareTag: (req.headers["x-aistorm-share-tag"] as string) || null,
     };
+  }
+
+  // Cache tagged caretakers per-user so repeat calls reuse the same child
+  // caretaker (the broker also caches server-side by (parent, tag), but
+  // avoiding the round-trip is nicer).
+  const taggedLlmCache = new Map<string, LlmChat>();
+  async function llmFor(u: HeaderUser): Promise<LlmChat> {
+    const tag = u.shareTag ? `${u.username} [${u.shareTag}]` : u.username;
+    if (tag === "guest") return rootLlm;
+    let tagged = taggedLlmCache.get(tag);
+    if (!tagged) {
+      const got = await rootLlm.withTag(tag);
+      // dup so the broker's return-payload disposer doesn't kill our cached handle
+      tagged = (got as unknown as { dup: () => LlmChat }).dup();
+      taggedLlmCache.set(tag, tagged);
+    }
+    return tagged;
   }
 
   function hasWrite(u: HeaderUser): boolean {
@@ -135,7 +162,8 @@ async function main(): Promise<void> {
         if (!content.trim()) return respondJson(res, 400, { error: "empty" });
         conv.messages.push({ role: "user", content });
         try {
-          const reply = await llm.complete({ messages: conv.messages });
+          const llmForUser = await llmFor(u);
+          const reply = await llmForUser.complete({ messages: conv.messages });
           conv.messages.push({ role: "assistant", content: reply.text });
           if (conv.title === "new chat") conv.title = content.slice(0, 40);
           return respondJson(res, 200, {

@@ -17,7 +17,7 @@
  * New interfaces add a new caretaker class; they never bypass step 3.
  */
 
-import { RpcTarget } from "capnweb";
+import { RpcStub, RpcTarget } from "capnweb";
 import type { Broker, CaretakerContext } from "./broker.js";
 import { CapabilityRevokedError } from "./broker.js";
 import type {
@@ -33,6 +33,10 @@ export type StubV1 = {
 };
 
 export class StubV1Caretaker extends RpcTarget {
+  /** Per-session persistent RpcStubs for tagged children. Keeps them alive
+   *  past the withTag call's payload disposer; we hand .dup() to the caller. */
+  private readonly taggedStubs = new Map<string, RpcStub<unknown>>();
+
   constructor(
     private readonly broker: Broker,
     private readonly ctx: CaretakerContext,
@@ -70,6 +74,34 @@ export class StubV1Caretaker extends RpcTarget {
     return child;
   }
 
+  /**
+   * Attach a delegation tag and return a child caretaker. Calls through it
+   * audit as "subject [tag]"; severing it cuts only this attribution path,
+   * not the parent. Re-uses an existing child if (parent, tag) already
+   * exists and is alive, so per-user / per-context tagging doesn't spam
+   * the DB.
+   */
+  async withTag(tag: string): Promise<StubV1Caretaker> {
+    this.checkSevered("withTag");
+    const cached = this.taggedStubs.get(tag);
+    if (cached) return (cached as unknown as { dup: () => unknown }).dup() as StubV1Caretaker;
+    const childId = this.broker.findOrCreateTaggedChild({
+      parentCapId: this.ctx.capabilityId,
+      tag,
+      subjectId: this.ctx.subjectId,
+      objectId: this.ctx.capabilityId,
+      interface: "stub.v1",
+    });
+    const child = this.broker.createCaretaker({
+      capabilityId: childId,
+      target: this,
+      sessionId: this.ctx.sessionId,
+    });
+    const stub = new RpcStub(child as unknown as object) as unknown as RpcStub<unknown>;
+    this.taggedStubs.set(tag, stub);
+    return (stub as unknown as { dup: () => unknown }).dup() as StubV1Caretaker;
+  }
+
   private checkSevered(operation: string): void {
     if (this.broker.isSevered(this.ctx.capabilityId)) {
       this.audit(operation, "revoked", "capability severed");
@@ -101,11 +133,43 @@ export type LlmChatV1 = {
 };
 
 export class LlmChatV1Caretaker extends RpcTarget {
+  private readonly taggedStubs = new Map<string, RpcStub<unknown>>();
+
   constructor(
     private readonly broker: Broker,
     private readonly ctx: CaretakerContext,
   ) {
     super();
+  }
+
+  /**
+   * Attach a delegation tag and return a child caretaker. Calls audit with
+   * the tag in the chain — useful for "alice [agent]" or per-user shares.
+   * Cached by (parent, tag) so per-user tagging is cheap; we also hold a
+   * persistent RpcStub on the broker side so the export survives the
+   * return-payload disposer (same trick as the bootstrap handshake).
+   */
+  async withTag(tag: string): Promise<LlmChatV1Caretaker> {
+    if (this.broker.isSevered(this.ctx.capabilityId)) {
+      throw new CapabilityRevokedError(this.ctx.capabilityId);
+    }
+    const cached = this.taggedStubs.get(tag);
+    if (cached) return (cached as unknown as { dup: () => unknown }).dup() as LlmChatV1Caretaker;
+    const childId = this.broker.findOrCreateTaggedChild({
+      parentCapId: this.ctx.capabilityId,
+      tag,
+      subjectId: this.ctx.subjectId,
+      objectId: this.ctx.capabilityId,
+      interface: "llm.chat.v1",
+    });
+    const child = this.broker.createCaretaker({
+      capabilityId: childId,
+      target: this,
+      sessionId: this.ctx.sessionId,
+    });
+    const stub = new RpcStub(child as unknown as object) as unknown as RpcStub<unknown>;
+    this.taggedStubs.set(tag, stub);
+    return (stub as unknown as { dup: () => unknown }).dup() as LlmChatV1Caretaker;
   }
 
   async complete(req: LlmChatRequest): Promise<LlmChatResponse> {
