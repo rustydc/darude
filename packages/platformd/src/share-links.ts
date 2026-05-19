@@ -33,6 +33,8 @@ export type ShareTokenRow = {
   uses: number;
   created_at: number;
   revoked_at: number | null;
+  allow_anonymous: number;
+  allow_signup: number;
 };
 
 export type CreateShareLinkOpts = {
@@ -44,6 +46,10 @@ export type CreateShareLinkOpts = {
   displayTag?: string;
   expiresInMs?: number;
   maxUses?: number;
+  /** Logged-out visitors get an ephemeral anonymous user + session. */
+  allowAnonymous?: boolean;
+  /** Logged-out visitors are offered a signup form scoped to this link. */
+  allowSignup?: boolean;
   now?: () => number;
 };
 
@@ -63,8 +69,9 @@ export function createShareLink(opts: CreateShareLinkOpts): {
   opts.db
     .prepare(
       `INSERT INTO share_tokens (
-        token, capability_id, created_by, expires_at, max_uses, uses, created_at, revoked_at
-      ) VALUES (?, ?, ?, ?, ?, 0, ?, NULL)`,
+        token, capability_id, created_by, expires_at, max_uses, uses, created_at, revoked_at,
+        allow_anonymous, allow_signup
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)`,
     )
     .run(
       token,
@@ -73,6 +80,8 @@ export function createShareLink(opts: CreateShareLinkOpts): {
       opts.expiresInMs ? now + opts.expiresInMs : null,
       opts.maxUses ?? null,
       now,
+      opts.allowAnonymous ? 1 : 0,
+      opts.allowSignup ? 1 : 0,
     );
   return { token, capabilityId };
 }

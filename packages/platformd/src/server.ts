@@ -44,6 +44,7 @@ import {
 } from "./auth.js";
 import {
   createUser,
+  createAnonymousUser,
   getUserByHandle,
   getUserById,
   getPasswordHash,
@@ -60,6 +61,8 @@ import {
   redeemShareToken,
   revokeShareLink,
   listShareLinksByCreator,
+  findShareToken,
+  statusForToken,
 } from "./share-links.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -141,23 +144,55 @@ async function dispatch(
   if (path === "/login") return routeLogin(ctx);
   if (path === "/logout" && method === "POST") return routeLogout(ctx);
 
-  // /shared/<token> — entry point for a share URL. If logged out, bounce
-  // to /login?next=…; if logged in, redeem and redirect to /app/<id>/.
+  // /shared/<token> — entry point for a share URL. The handler branches on
+  // the token's allow_anonymous / allow_signup flags:
+  //   logged-in       → redeem and 302 /app/<id>/
+  //   anon allowed    → create anonymous user + session, redeem, 302
+  //   signup allowed  → 302 /signup?token=<token>
+  //   neither         → 302 /login?next=/shared/<token>
   const sharedMatch = /^\/shared\/([^/]+)\/?$/.exec(path);
   if (sharedMatch) {
     const token = sharedMatch[1]!;
-    if (!user) {
-      const next = encodeURIComponent(`/shared/${token}`);
-      res.writeHead(302, { location: `/login?next=${next}` });
+    if (user) {
+      const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: user.id });
+      if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+      res.writeHead(302, { location: `/app/${result.instanceId}/` });
       res.end();
       return;
     }
-    const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: user.id });
-    if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
-    res.writeHead(302, { location: `/app/${result.instanceId}/` });
+    const tokenRow = findShareToken(opts.db, token);
+    const status = statusForToken(tokenRow);
+    if (!tokenRow || status !== "ok") {
+      return respondJson(res, 400, { error: `share link ${status}` });
+    }
+    if (tokenRow.allow_anonymous) {
+      const anon = createAnonymousUser({ db: opts.db });
+      const session = createSession(opts.db, anon.id, req.headers["user-agent"] ?? null);
+      setCookie(res, SESSION_COOKIE_NAME, session.token, {
+        httpOnly: true,
+        sameSite: "Lax",
+        maxAge: 7 * 24 * 3600,
+      });
+      const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: anon.id });
+      if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+      res.writeHead(302, { location: `/app/${result.instanceId}/` });
+      res.end();
+      return;
+    }
+    if (tokenRow.allow_signup) {
+      res.writeHead(302, { location: `/signup?token=${encodeURIComponent(token)}` });
+      res.end();
+      return;
+    }
+    const next = encodeURIComponent(`/shared/${token}`);
+    res.writeHead(302, { location: `/login?next=${next}` });
     res.end();
     return;
   }
+
+  // /signup — token-gated self-signup. The token must allow_signup; on
+  // success we create a real user, log them in, and redeem the token.
+  if (path === "/signup") return routeSignup(ctx);
 
   // ---- everything below requires auth ----
   if (!user) {
@@ -283,6 +318,8 @@ async function dispatch(
       tag?: string;
       expiresInMs?: number;
       maxUses?: number;
+      allowAnonymous?: boolean;
+      allowSignup?: boolean;
     };
     const linkOpts: Parameters<typeof createShareLink>[0] = {
       db: opts.db,
@@ -294,6 +331,8 @@ async function dispatch(
     if (body?.tag && body.tag.trim()) linkOpts.displayTag = body.tag.trim();
     if (typeof body?.expiresInMs === "number" && body.expiresInMs > 0) linkOpts.expiresInMs = body.expiresInMs;
     if (typeof body?.maxUses === "number" && body.maxUses > 0) linkOpts.maxUses = body.maxUses;
+    if (body?.allowAnonymous) linkOpts.allowAnonymous = true;
+    if (body?.allowSignup) linkOpts.allowSignup = true;
     const { token } = createShareLink(linkOpts);
     return respondJson(res, 200, {
       token,
@@ -517,6 +556,63 @@ function sanitizeNext(next: string | null | undefined): string | null {
   if (!next.startsWith("/")) return null;
   if (next.startsWith("//")) return null;
   return next;
+}
+
+/**
+ * Token-gated self-signup. GET serves the form (only if token allows
+ * signup). POST creates a real user, sets a session cookie, and redeems
+ * the same token in one shot — so the new account lands directly in the
+ * shared grain.
+ */
+async function routeSignup(ctx: Ctx): Promise<void> {
+  const { opts, req, res, url } = ctx;
+  if (req.method === "GET") {
+    const token = url.searchParams.get("token") ?? "";
+    const row = findShareToken(opts.db, token);
+    const status = statusForToken(row);
+    if (!row || status !== "ok" || !row.allow_signup) {
+      return respondJson(res, 400, { error: `signup not allowed for this link (${status})` });
+    }
+    return serveShellAsset(res, "signup.html");
+  }
+  if (req.method === "POST") {
+    const body = (await readJsonBody(req)) as {
+      token?: string;
+      handle?: string;
+      displayName?: string;
+      password?: string;
+    };
+    if (!body?.token || !body.handle || !body.displayName || !body.password) {
+      return respondJson(res, 400, { error: "token, handle, displayName, password required" });
+    }
+    const row = findShareToken(opts.db, body.token);
+    const status = statusForToken(row);
+    if (!row || status !== "ok" || !row.allow_signup) {
+      return respondJson(res, 400, { error: `signup not allowed (${status})` });
+    }
+    let u: UserRow;
+    try {
+      u = await createUser({
+        db: opts.db,
+        handle: body.handle,
+        displayName: body.displayName,
+        password: body.password,
+        isAdmin: false,
+      });
+    } catch (e) {
+      return respondJson(res, 400, { error: (e as Error).message });
+    }
+    const result = redeemShareToken({ db: opts.db, broker: opts.broker, token: body.token, userId: u.id });
+    if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+    const session = createSession(opts.db, u.id, req.headers["user-agent"] ?? null);
+    setCookie(res, SESSION_COOKIE_NAME, session.token, {
+      httpOnly: true,
+      sameSite: "Lax",
+      maxAge: 7 * 24 * 3600,
+    });
+    return respondJson(res, 200, { ok: true, instanceId: result.instanceId });
+  }
+  respondJson(res, 405, { error: "method" });
 }
 
 function routeLogout(ctx: Ctx): void {

@@ -128,7 +128,13 @@
     <input id="share-handle" pattern="[a-z0-9_-]{2,32}" />
   </div>
   <div id="share-link-form" hidden>
-    <p class="status">Anyone with the URL who is logged in to this server gets access. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+    <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+    <div class="perm-row">
+      <label><input type="checkbox" id="share-link-anon" /> allow anonymous (logged-out viewers get an ephemeral session)</label>
+    </div>
+    <div class="perm-row">
+      <label><input type="checkbox" id="share-link-signup" /> allow signup (logged-out viewers can create an account on this link)</label>
+    </div>
     <label>max uses (optional, 0 = unlimited)</label>
     <input id="share-link-max" type="number" min="0" value="0" />
     <label>expires in hours (optional, 0 = never)</label>
@@ -474,6 +480,8 @@
     } else {
       const maxUses = Number(document.getElementById("share-link-max").value) || 0;
       const ttlHours = Number(document.getElementById("share-link-ttl").value) || 0;
+      const allowAnonymous = document.getElementById("share-link-anon").checked;
+      const allowSignup = document.getElementById("share-link-signup").checked;
       const r = await fetch(`/api/instances/${pendingShareId}/share-link`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -481,6 +489,8 @@
           tag: tag || undefined,
           maxUses: maxUses > 0 ? maxUses : undefined,
           expiresInMs: ttlHours > 0 ? ttlHours * 3600 * 1000 : undefined,
+          allowAnonymous,
+          allowSignup,
         }),
       });
       if (!r.ok) { alert((await r.json()).error || "error"); return; }

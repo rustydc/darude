@@ -19,6 +19,7 @@ export type UserRow = {
   handle: string;
   display_name: string;
   is_admin: number;
+  is_anonymous: number;
   created_at: number;
 };
 
@@ -71,6 +72,47 @@ export async function createUser(opts: {
     handle,
     display_name: opts.displayName,
     is_admin: opts.isAdmin ? 1 : 0,
+    is_anonymous: 0,
+    created_at: now,
+  };
+}
+
+/**
+ * Create an ephemeral anonymous user — no creds, no admin. Used when a
+ * logged-out visitor redeems a share link marked allow_anonymous. The
+ * handle is a random opaque suffix; the display name is "Anonymous".
+ * The audit log and capability table treat anonymous users uniformly
+ * with real ones, so attribution chains render normally
+ * ("Anonymous → review → call").
+ */
+export function createAnonymousUser(opts: {
+  db: Db;
+  now?: () => number;
+}): UserRow {
+  const now = (opts.now ?? Date.now)();
+  const id = randomUUID();
+  // Use a base32-ish random suffix for the handle so it stays URL-safe
+  // and distinct.
+  const handle = "anon-" + randomUUID().slice(0, 12).replace(/-/g, "");
+  const tx = opts.db.transaction(() => {
+    opts.db
+      .prepare(
+        `INSERT INTO objects (id, type, name, metadata_json, created_at) VALUES (?, 'user', ?, '{"anonymous":true}', ?)`,
+      )
+      .run(id, "Anonymous", now);
+    opts.db
+      .prepare(
+        `INSERT INTO users (id, handle, display_name, is_admin, is_anonymous, created_at) VALUES (?, ?, ?, 0, 1, ?)`,
+      )
+      .run(id, handle, "Anonymous", now);
+  });
+  tx();
+  return {
+    id,
+    handle,
+    display_name: "Anonymous",
+    is_admin: 0,
+    is_anonymous: 1,
     created_at: now,
   };
 }

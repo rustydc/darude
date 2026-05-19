@@ -55,11 +55,16 @@ The OpenAI key lives only in the provider's process env.
   does not revoke alice's own direct access.
 - **Sharing by URL (Sandstorm-style).** Owner generates `/shared/<token>`
   with permissions + an optional tag; the URL itself is the capability.
-  Each recipient who clicks it (after logging in) creates a CHILD
-  capability row parented to the token's row. Revoke a single recipient
-  by severing their child cap; revoke the link itself by severing the
-  parent — the membrane's transitive sever drops every redemption at
-  once.
+  Each recipient who clicks it creates a CHILD capability row parented
+  to the token's row. Revoke a single recipient by severing their child
+  cap; revoke the link itself by severing the parent — the membrane's
+  transitive sever drops every redemption at once.
+- **Anonymous redemption + signup-via-link.** When the link is created
+  the owner can mark `allowAnonymous` (logged-out visitors get an
+  ephemeral anonymous user + session, distinct opaque per-instance id
+  per visitor, still unlinkable across grains) and/or `allowSignup`
+  (logged-out visitors land on a token-gated signup form that creates a
+  real account and redeems in one shot). Default is login-required.
 - **Ambient vs. consent.** The per-instance opaque user id, username,
   display name, permissions, and tab id are ambient. Richer info (email,
   picture, cross-grain identity) would go through a separately-granted
