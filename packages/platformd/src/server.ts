@@ -91,6 +91,16 @@ type Ctx = {
   sessionToken: string | null;
 };
 
+/**
+ * Per-grain port listeners: instances with HTTP routes that use
+ * root-relative URLs (e.g. Wave's /static/, /auth/...) get their own TCP
+ * port. Each port is a thin proxy that does the same cookie-auth +
+ * identity-header injection as /app/<id>/*, then forwards to the
+ * instance's UDS. Cookies are host-scoped (not port-scoped) so the same
+ * /login session works across all grain ports on 127.0.0.1.
+ */
+const grainListeners = new Map<string, { port: number; server: import("node:http").Server }>();
+
 export async function startHttpServer(opts: ServerOptions): Promise<void> {
   const server = createServer(async (req, res) => {
     try {
@@ -101,12 +111,132 @@ export async function startHttpServer(opts: ServerOptions): Promise<void> {
   });
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host, () => resolve()));
   process.stdout.write(`platformd: http://${opts.host}:${opts.port}\n`);
+
+  // Bind per-grain ports for every instance with HTTP routes.
+  const grains = opts.db
+    .prepare<[], AppInstanceRow & { manifest_json: string }>(
+      `SELECT i.*, p.manifest_json FROM app_instances i
+       JOIN app_packages p ON p.id = i.package_id`,
+    )
+    .all();
+  for (const g of grains) {
+    try {
+      const manifest = JSON.parse(g.manifest_json) as { routes?: Array<{ type: string }> };
+      if (manifest.routes && manifest.routes.length > 0) {
+        await ensureGrainListener(opts, g.id);
+      }
+    } catch {
+      /* skip instances with malformed packages */
+    }
+  }
+
   const setupToken = ensureSetupToken(opts.db);
   if (setupToken) {
     process.stdout.write(
       `platformd: no admin yet. Visit:\n  http://${opts.host}:${opts.port}/setup?token=${setupToken}\n`,
     );
   }
+}
+
+/**
+ * Idempotent: ensures there is a TCP listener for this grain on a stable
+ * 127.0.0.1 port. Allocates if missing; reuses on second call.
+ */
+export async function ensureGrainListener(opts: ServerOptions, instanceId: string): Promise<number | null> {
+  const existing = grainListeners.get(instanceId);
+  if (existing) return existing.port;
+  const row = opts.db
+    .prepare<[string], AppInstanceRow>(`SELECT * FROM app_instances WHERE id = ?`)
+    .get(instanceId);
+  if (!row) return null;
+
+  let port = row.route_port ?? 0;
+  const server = createServer(async (req, res) => {
+    try {
+      await dispatchGrain(opts, instanceId, req, res);
+    } catch (e) {
+      respondJson(res, 500, { error: (e as Error).message });
+    }
+  });
+  if (!port) {
+    // Deterministic preferred port from instance id, fall back if taken.
+    let h = 0;
+    for (let i = 0; i < instanceId.length; i++) h = (h * 31 + instanceId.charCodeAt(i)) | 0;
+    const preferred = 7900 + (Math.abs(h) % 100);
+    port = await bindFirstFree(server, preferred);
+    opts.db.prepare(`UPDATE app_instances SET route_port = ? WHERE id = ?`).run(port, instanceId);
+  } else {
+    await new Promise<void>((res, rej) => {
+      server.once("error", rej);
+      server.listen(port, "127.0.0.1", () => res());
+    });
+  }
+  grainListeners.set(instanceId, { port, server });
+  process.stdout.write(`platformd: grain ${instanceId.slice(0, 8)} → http://127.0.0.1:${port}/\n`);
+  return port;
+}
+
+async function bindFirstFree(server: import("node:http").Server, preferred: number): Promise<number> {
+  for (let p = preferred; p < preferred + 50; p++) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onErr = (e: NodeJS.ErrnoException) => { server.off("listening", onListening); reject(e); };
+        const onListening = () => { server.off("error", onErr); resolve(); };
+        server.once("error", onErr);
+        server.once("listening", onListening);
+        server.listen(p, "127.0.0.1");
+      });
+      return p;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE") throw e;
+    }
+  }
+  throw new Error("no free port in range");
+}
+
+async function dispatchGrain(
+  opts: ServerOptions,
+  instanceId: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+  const cookies = parseCookies(req.headers.cookie);
+  const token = cookies[SESSION_COOKIE_NAME] ?? null;
+  const session = token ? findSession(opts.db, token) : null;
+  const user = session ? getUserById(opts.db, session.user_id) : null;
+  if (!user) {
+    // bounce to login on the main shell port, with a return-to-the-port hint
+    const next = encodeURIComponent(`http://${url.host}${url.pathname}${url.search}`);
+    res.writeHead(302, { location: `http://${opts.host}:${opts.port}/login?next=${next}` });
+    res.end();
+    return;
+  }
+  if (!cookies[TAB_COOKIE_NAME]) {
+    const tabId = randomBytes(12).toString("base64url");
+    setCookie(res, TAB_COOKIE_NAME, tabId, { httpOnly: false, sameSite: "Lax", maxAge: 90 * 24 * 3600 });
+    cookies[TAB_COOKIE_NAME] = tabId;
+  }
+  const access = checkAppAccess(opts.db, user, instanceId);
+  if (!access) {
+    respondJson(res, 403, { error: "no access to this app" });
+    return;
+  }
+  const socketPath = opts.supervisor.getHttpSocket(instanceId);
+  if (!socketPath || !existsSync(socketPath)) {
+    respondJson(res, 502, { error: "app not serving http yet" });
+    return;
+  }
+  proxyToSocket(req, res, socketPath, url.pathname, {
+    userId: user.id,
+    username: user.handle,
+    displayName: user.display_name,
+    permissions: access.permissions,
+    instanceId,
+    tabId: cookies[TAB_COOKIE_NAME] ?? "",
+    serverSalt: opts.serverSalt,
+    shareTag: access.shareTag,
+  });
 }
 
 async function dispatch(
@@ -255,6 +385,7 @@ async function dispatch(
       return respondJson(res, 400, { error: (e as Error).message });
     }
     let instanceId: string | undefined;
+    let routePort: number | null = null;
     if (body.provision !== false) {
       const ownerId = body.ownerId ?? user.id;
       const inst = createInstance({ db: opts.db, pkg, dataDir: opts.dataDir });
@@ -268,10 +399,14 @@ async function dispatch(
       } catch (e) {
         process.stderr.write(`provision: startInstance failed: ${(e as Error).message}\n`);
       }
+      if (pkg.manifest.routes && pkg.manifest.routes.length > 0) {
+        routePort = await ensureGrainListener(opts, inst.instanceId);
+      }
     }
     return respondJson(res, 200, {
       packageId: pkg.packageId,
       instanceId,
+      routePort,
       manifest: pkg.manifest,
     });
   }
@@ -877,7 +1012,10 @@ function proxyToSocket(
   headers["x-aistorm-permissions"] = identity.permissions.join(",");
   headers["x-aistorm-tab-id"] = identity.tabId;
   if (identity.shareTag) headers["x-aistorm-share-tag"] = identity.shareTag;
-  headers["host"] = "app.local";
+  // Preserve the incoming Host so the app's URL generation (Jetty's
+  // sendRedirect, Wave's HTML self-references) targets the same host:port
+  // the browser used. Only fall back to a synthetic host if none was sent.
+  if (!headers["host"]) headers["host"] = "app.local";
 
   const upstream = httpRequest(
     {

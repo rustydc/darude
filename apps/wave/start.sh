@@ -1,0 +1,74 @@
+#!/bin/bash
+# Wave launcher inside the panopticon sandbox.
+#
+#   1. bring up loopback in the per-instance netns (CAP_NET_ADMIN holds
+#      in our user namespace; /sbin/ip is reachable via --ro-bind /usr).
+#   2. stage Wave's config as ./reference.conf in cwd, since Wave's
+#      ServerMain loads reference.conf via Typesafe Config from the cwd,
+#      not via -Dwave.server.config (decompiled and verified).
+#   3. launch Java in the background; wait for Wave's TCP :9898 to be
+#      accepting connections (Wave takes ~5-10s to finish initializing).
+#      Only THEN do we open the UDS bridge — the platform's supervisor
+#      treats http.sock-appearance as readiness, so we don't want it
+#      visible until Wave can actually serve.
+#   4. run socat as a UDS↔TCP forwarder; wait on either child.
+
+set -e
+
+APP=/aistorm/workspace/apps/wave
+JAVA=/usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
+WAVE_JAR="$APP/dist/wave-in-a-box-server-0.4.0-incubating.jar"
+PORT=9898
+
+if [ -z "${AISTORM_HTTP_SOCKET:-}" ]; then
+  echo "wave: AISTORM_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -f "$WAVE_JAR" ]; then
+  echo "wave: bundle not fetched. Run 'pnpm --filter @aistorm/wave build' on the host." >&2
+  exit 1
+fi
+
+# --- 1. lo up ---
+/sbin/ip link set lo up
+
+# --- 2. cwd = writable state; stage config + state dirs ---
+cd /aistorm/state
+mkdir -p _sessions _deltas _accounts _attachments _indexes _certificates _thumbnail_patterns
+cp "$APP/server.config" reference.conf
+
+# --- 3. launch Wave in background ---
+"$JAVA" \
+  -Djava.util.logging.config.file="$APP/wiab-logging.conf" \
+  -Djava.security.auth.login.config="$APP/jaas.config" \
+  -jar "$WAVE_JAR" &
+JAVA_PID=$!
+
+# Wait up to ~30s for Wave's HTTP to accept connections. /dev/tcp is a
+# bash builtin so we don't add a binary dependency.
+for i in $(seq 1 60); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  # If java died before we got there, bail.
+  if ! kill -0 $JAVA_PID 2>/dev/null; then
+    echo "wave: java exited before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# --- 4. bring the UDS bridge online; bwrap --die-with-parent + pid-ns
+#        cleans both children when the supervisor kills the wrapper.
+rm -f "$AISTORM_HTTP_SOCKET"
+/usr/bin/socat \
+  UNIX-LISTEN:"$AISTORM_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+# If either side dies, take the other with us so the supervisor sees the
+# instance go down (a dead socat alone would leave http.sock answering
+# but every proxy request would 502).
+wait -n $JAVA_PID $SOCAT_PID
+kill $JAVA_PID $SOCAT_PID 2>/dev/null || true
+exit 0

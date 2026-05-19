@@ -31,7 +31,11 @@ The OpenAI key lives only in the provider's process env.
 - `apps/collab-notes` — a small **Java** collaborative-notes app
   demonstrating the `runtime: command` manifest shape (any binary, not
   just Node) and per-user attribution via the proxy's identity headers.
-  Not Apache Wave; see `apps/collab-notes/README.md` for the gap.
+- `apps/wave` — **real Apache Wave 0.4.0-incubating**, the last release
+  before the project retired. Runs on OpenJDK 8 under bwrap with
+  `socat` bridging UDS↔TCP-loopback. See `apps/wave/README.md` for the
+  modernization notes (no Wave source changes; just JDK pin + sandbox
+  wiring).
 
 ## Multi-user model (Sandstorm-style)
 

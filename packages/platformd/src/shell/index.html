@@ -243,9 +243,17 @@
     for (const i of arr) {
       const role = i.owner_id === me.id ? "owner" : (i.owner_id == null ? (me.is_admin ? "platform" : "shared") : "shared");
       const tr = document.createElement("tr");
-      const httpLink = i.route_path
-        ? `<a href="${i.route_path}" target="_blank">open</a>`
-        : '<span class="status">no HTTP</span>';
+      // Prefer the per-grain port URL when one is assigned (apps with
+      // root-relative URLs like Apache Wave need to serve at URL root);
+      // fall back to /app/<id>/ for path-prefix-friendly apps.
+      const portUrl = i.route_port ? `http://${location.hostname}:${i.route_port}/` : null;
+      const pathUrl = i.route_path || null;
+      const httpLink = portUrl
+        ? `<a href="${portUrl}" target="_blank">open</a>` +
+          (pathUrl ? ` <a href="${pathUrl}" target="_blank" class="status">(/app)</a>` : "")
+        : pathUrl
+          ? `<a href="${pathUrl}" target="_blank">open</a>`
+          : '<span class="status">no HTTP</span>';
       const shareBtn = (role === "owner" || me.is_admin) && i.route_path
         ? `<button data-share="${i.id}" data-name="${i.name}">share</button> `
         : "";

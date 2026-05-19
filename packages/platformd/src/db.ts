@@ -16,6 +16,7 @@ export type AppInstanceRow = {
   route_path: string;
   status: string;
   created_at: number;
+  route_port: number | null;
 };
 
 export type CapabilityRow = {
