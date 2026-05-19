@@ -24,7 +24,7 @@
  */
 
 import { RpcSession, RpcTarget } from "capnweb";
-import { createMemoryTransportPair } from "@aistorm/runtime";
+import { createMemoryTransportPair } from "@darude/runtime";
 import { Broker, CapabilityRevokedError } from "./broker.js";
 import { openMemoryDb } from "./db.js";
 import { registerCoreCaretakers, type StubV1 } from "./caretakers.js";

@@ -9,9 +9,9 @@
  *   localhost / 127.0.0.1          → shell (login, /api, /shell/*, ...)
  *   <slug>.localhost               → grain (proxy to its UDS http.sock)
  *
- * Cookie isolation: `aistorm_session` is set on the shell domain with
+ * Cookie isolation: `darude_session` is set on the shell domain with
  * no Domain attribute (host-only per RFC 6265), so it is *not* sent to
- * `*.localhost`. A separate `aistorm_grain` cookie is set on each grain
+ * `*.localhost`. A separate `darude_grain` cookie is set on each grain
  * subdomain (host-only there) via a brief handoff dance: the grain
  * subdomain bounces unauth'd requests to the shell's /_handoff endpoint,
  * the shell verifies the user and issues a one-time HMAC token, the
@@ -19,7 +19,7 @@
  * therefore never sees the shell's session cookie — a malicious grain
  * server cannot impersonate the user against the shell.
  *
- * Identity headers (X-Aistorm-User-Id, -Username, -Display-Name,
+ * Identity headers (X-Darude-User-Id, -Username, -Display-Name,
  * -Permissions, -Share-Tag, -Tab-Id) are injected on every proxied
  * request, just as before; only the URL shape changed.
  *
@@ -79,13 +79,18 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const GRAIN_COOKIE_NAME = "aistorm_grain";
+const GRAIN_COOKIE_NAME = "darude_grain";
 const GRAIN_COOKIE_TTL_MS = 7 * 24 * 3600 * 1000;
 const HANDOFF_TOKEN_TTL_MS = 60 * 1000;
 
 /** Hostnames the platform recognizes as "the shell." Anything else is
- *  treated as a grain subdomain, looked up by route_host. */
-const SHELL_HOSTS = new Set(["localhost", "127.0.0.1"]);
+ *  treated as a grain subdomain, looked up by route_host. Configured via
+ *  DARUDE_SHELL_HOST; defaults to localhost + 127.0.0.1 for local dev. */
+function shellHostsFor(opts: ServerOptions): Set<string> {
+  const s = new Set(["localhost", "127.0.0.1"]);
+  if (opts.shellHost) s.add(opts.shellHost.toLowerCase());
+  return s;
+}
 
 export type ServerOptions = {
   db: Db;
@@ -97,6 +102,20 @@ export type ServerOptions = {
   dataDir: string;
   /** Random-but-stable bytes used for HMAC and per-instance user-id derivation. */
   serverSalt: string;
+  /** Public-facing shell hostname (e.g. "darude.example.com"). When set,
+   *  grain URLs become https://<slug>.<shellHost>/ and the dispatcher
+   *  recognises the shell at this host. Defaults to localhost-style URLs. */
+  shellHost?: string;
+  /** "http" | "https". Drives the scheme in route URLs and in the
+   *  handoff redirect target. When behind a TLS-terminating reverse
+   *  proxy (Caddy), set DARUDE_PUBLIC_SCHEME=https. */
+  publicScheme?: "http" | "https";
+  /** Public-facing port to embed in route URLs. Defaults to opts.port;
+   *  set to 0 to omit (e.g. behind 80/443 reverse proxy). */
+  publicPort?: number;
+  /** Trust X-Forwarded-Proto / X-Forwarded-Host from this proxy. Off by
+   *  default; in a Docker+Caddy setup, set DARUDE_TRUST_PROXY=1. */
+  trustProxy?: boolean;
 };
 
 type Ctx = {
@@ -137,11 +156,19 @@ async function dispatch(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const rawHost = (req.headers.host ?? "localhost").split(":")[0]!;
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-  if (SHELL_HOSTS.has(rawHost)) {
+  // When fronted by a TLS reverse proxy (Caddy), trust X-Forwarded-Host
+  // and X-Forwarded-Proto so the routing decision and URL generation
+  // reflect what the user's browser sees.
+  const fwdHost = opts.trustProxy ? (req.headers["x-forwarded-host"] as string | undefined) : undefined;
+  const fwdProto = opts.trustProxy ? (req.headers["x-forwarded-proto"] as string | undefined) : undefined;
+  const effectiveHost = fwdHost ?? req.headers.host ?? "localhost";
+  const rawHost = effectiveHost.split(":")[0]!.toLowerCase();
+  const url = new URL(req.url ?? "/", `${fwdProto ?? "http"}://${effectiveHost}`);
+  if (shellHostsFor(opts).has(rawHost)) {
     return dispatchShell(opts, req, res, url);
   }
+  // Grain hostnames: <slug>.<shellHost> OR <slug>.localhost. Strip the
+  // first label; look up by slug.
   const slug = rawHost.split(".")[0]!;
   const instance = opts.db
     .prepare<[string], AppInstanceRow>(
@@ -149,8 +176,30 @@ async function dispatch(
     )
     .get(slug);
   if (instance) return dispatchGrain(opts, instance, req, res, url);
-  // Unknown host: fall through to shell so the user sees a friendly 404.
   return dispatchShell(opts, req, res, url);
+}
+
+/** Public-facing URL for a grain by slug. Used in API responses and the
+ *  shell→grain handoff redirect target. */
+function grainUrlFor(opts: ServerOptions, slug: string, path = "/"): string {
+  const scheme = opts.publicScheme ?? "http";
+  const host = opts.shellHost ?? "localhost";
+  const portPart =
+    opts.publicPort === 0
+      ? ""
+      : `:${opts.publicPort ?? opts.port}`;
+  return `${scheme}://${slug}.${host}${portPart}${path}`;
+}
+
+/** Public-facing URL for the shell itself (used in handoff /login bounces). */
+function shellUrlFor(opts: ServerOptions, path = "/"): string {
+  const scheme = opts.publicScheme ?? "http";
+  const host = opts.shellHost ?? "localhost";
+  const portPart =
+    opts.publicPort === 0
+      ? ""
+      : `:${opts.publicPort ?? opts.port}`;
+  return `${scheme}://${host}${portPart}${path}`;
 }
 
 // ---------------------------------------------------------------------
@@ -247,7 +296,7 @@ function bounceToHandoff(
   }
   const nextOnGrain = url.pathname + url.search;
   const handoffUrl =
-    `http://localhost:${opts.port}/_handoff` +
+    shellUrlFor(opts, "/_handoff") +
     `?grain=${encodeURIComponent(instance.route_host)}` +
     `&next=${encodeURIComponent(nextOnGrain)}`;
   res.writeHead(302, { location: handoffUrl });
@@ -319,7 +368,7 @@ async function dispatchShell(
       ...r,
       status: opts.supervisor.getStatus(r.id),
       owner_id: getOwner(opts.db, r.id),
-      route_url: r.route_host ? `http://${r.route_host}.localhost:${opts.port}/` : null,
+      route_url: r.route_host ? grainUrlFor(opts, r.route_host) : null,
     }));
     return respondJson(res, 200, enriched);
   }
@@ -368,7 +417,7 @@ async function dispatchShell(
         process.stderr.write(`provision: startInstance failed: ${(e as Error).message}\n`);
       }
       if (row.route_host) {
-        routeUrl = `http://${row.route_host}.localhost:${opts.port}/`;
+        routeUrl = grainUrlFor(opts, row.route_host);
       }
     }
     return respondJson(res, 200, {
@@ -739,9 +788,7 @@ async function routeSignup(ctx: Ctx): Promise<void> {
     return respondJson(res, 200, {
       ok: true,
       instanceId: result.instanceId,
-      routeUrl: inst?.route_host
-        ? `http://${inst.route_host}.localhost:${opts.port}/`
-        : null,
+      routeUrl: inst?.route_host ? grainUrlFor(opts, inst.route_host) : null,
     });
   }
   respondJson(res, 405, { error: "method" });
@@ -803,9 +850,7 @@ function redirectToGrain(
   // Issue a one-time handoff token directly so the recipient lands
   // straight in the grain (no detour via /_handoff).
   const handoff = signHandoffToken(opts.serverSalt, userId, instanceId);
-  const target =
-    `http://${inst.route_host}.localhost:${opts.port}` +
-    `/_handoff_redeem?token=${handoff}&next=/`;
+  const target = grainUrlFor(opts, inst.route_host, `/_handoff_redeem?token=${handoff}&next=/`);
   res.writeHead(302, { location: target });
   res.end();
 }
@@ -828,9 +873,7 @@ function routeHandoffIssue(ctx: Ctx): void {
   const access = checkAppAccess(opts.db, user, inst.id);
   if (!access) return respondJson(res, 403, { error: "no access to this grain" });
   const token = signHandoffToken(opts.serverSalt, user.id, inst.id);
-  const target =
-    `http://${slug}.localhost:${opts.port}` +
-    `/_handoff_redeem?token=${token}&next=${encodeURIComponent(next)}`;
+  const target = grainUrlFor(opts, slug, `/_handoff_redeem?token=${token}&next=${encodeURIComponent(next)}`);
   res.writeHead(302, { location: target });
   res.end();
 }
@@ -1090,19 +1133,19 @@ function proxyToSocket(
   const headers: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === undefined) continue;
-    if (k.toLowerCase().startsWith("x-aistorm-")) continue;
+    if (k.toLowerCase().startsWith("x-darude-")) continue;
     headers[k] = v as string | string[];
   }
-  headers["x-aistorm-user-id"] = computeAppUserId(
+  headers["x-darude-user-id"] = computeAppUserId(
     identity.serverSalt,
     identity.instanceId,
     identity.userId,
   );
-  headers["x-aistorm-username"] = identity.username;
-  headers["x-aistorm-display-name"] = identity.displayName;
-  headers["x-aistorm-permissions"] = identity.permissions.join(",");
-  headers["x-aistorm-tab-id"] = identity.tabId;
-  if (identity.shareTag) headers["x-aistorm-share-tag"] = identity.shareTag;
+  headers["x-darude-username"] = identity.username;
+  headers["x-darude-display-name"] = identity.displayName;
+  headers["x-darude-permissions"] = identity.permissions.join(",");
+  headers["x-darude-tab-id"] = identity.tabId;
+  if (identity.shareTag) headers["x-darude-share-tag"] = identity.shareTag;
   // Preserve the incoming Host (e.g. wave-c1eb8f9.localhost:7803) so the
   // app's URL generation (Jetty's sendRedirect, Wave's HTML self-refs)
   // targets the same host the browser used.

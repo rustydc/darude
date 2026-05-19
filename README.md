@@ -1,11 +1,14 @@
-# Panopticon
+# Darude
 
-Capability App Runtime — MVP build, **with multi-user auth** (this branch).
+Capability App Runtime. **Darude** is the platform — the membrane,
+runtime, sandbox, sharing, identity. **Noisestorm** is the (eventual)
+agentic framework that lives inside it; today that's the three-app
+LLM chain (provider → enforcer → chat).
+
 The design lives in [`docs/plan.md`](docs/plan.md); this README is the
-operator's view.
-
-The basic single-tenant runtime is on branch `claude/build-new-feature-jZxXM`;
-this branch (`claude/multiuser-auth`) layers Sandstorm-style auth on top.
+operator's view. For a hosted demo on AWS, see
+[`deploy/README.md`](deploy/README.md) — one EC2 box, Docker Compose,
+Caddy with wildcard TLS via Route 53.
 
 ```text
 chat app ──llm.chat.v1──> enforcer ──llm.chat.v1──> provider ──HTTPS──> OpenAI
@@ -44,19 +47,19 @@ The OpenAI key lives only in the provider's process env.
   user gets their own chat grain on signup.
 - **Per-request identity reaches apps as HTTP headers** injected by the
   `/app/<id>/*` reverse proxy:
-  - `X-Aistorm-User-Id` — opaque, **per-instance** (unlinkable across
+  - `X-Darude-User-Id` — opaque, **per-instance** (unlinkable across
     grains), derived from a server salt + instance id + user id.
-  - `X-Aistorm-Username`, `X-Aistorm-Display-Name`
-  - `X-Aistorm-Permissions` — comma-separated, from the `http.route.v1`
+  - `X-Darude-Username`, `X-Darude-Display-Name`
+  - `X-Darude-Permissions` — comma-separated, from the `http.route.v1`
     capability's `rights`.
-  - `X-Aistorm-Tab-Id` — per-browser-tab identifier.
-  Any inbound `X-Aistorm-*` headers are stripped before forwarding.
+  - `X-Darude-Tab-Id` — per-browser-tab identifier.
+  Any inbound `X-Darude-*` headers are stripped before forwarding.
 - **Per-grain subdomain routing with cookie isolation.** Each grain
   with HTTP routes gets a hostname slug (`<app>-<random>.localhost`)
   stored in `app_instances.route_host`. A single TCP listener routes
   by `Host` header. The shell session cookie is host-only on
   `localhost` and is *not* sent to `*.localhost`; a separate
-  HMAC-signed `aistorm_grain` cookie is set on each grain subdomain
+  HMAC-signed `darude_grain` cookie is set on each grain subdomain
   via a brief shell→grain handoff dance. A compromised grain server
   cannot impersonate the user against the shell.
 - **Sharing is a capability.** A share = grant a user-subject a
@@ -101,7 +104,7 @@ pnpm e2e
 
 # Run platformd. First boot prints a setup URL on stdout — visit it to
 # create the admin. From then on, sessions are cookies.
-AISTORM_FAKE_OPENAI=1 pnpm platformd
+DARUDE_FAKE_OPENAI=1 pnpm platformd
 #   → http://127.0.0.1:7777/setup?token=...   (one-time, create admin)
 #   → http://127.0.0.1:7777/login             (subsequent logins)
 #   → http://127.0.0.1:7777/shell/            (admin shell, after login)
@@ -123,7 +126,7 @@ instances tab.
 | 2. platformd HTTP server                     | `packages/platformd/src/server.ts` + `index.ts`                               |
 | 3. **Cap'n Web membrane slice** (de-risking) | `broker.ts`, `caretakers.ts`, `membrane-check.ts` — all four invariants PASS  |
 | 4. bubblewrap sandbox                        | `sandbox.ts` — empty netns for no-egress, full netns for egress               |
-| 5. provider app                              | `apps/llm-openai-provider` (with `AISTORM_FAKE_OPENAI=1` fake mode for tests) |
+| 5. provider app                              | `apps/llm-openai-provider` (with `DARUDE_FAKE_OPENAI=1` fake mode for tests) |
 | 6. enforcer app                              | `apps/llm-enforcer` — provides + consumes `llm.chat.v1`, in-memory ledger     |
 | 7. chat app                                  | `apps/basic-chat` — one chat page, in-memory history, no OpenAI SDK           |
 | 8. shell UI                                  | `packages/platformd/src/shell/` — instances · capabilities · audit            |

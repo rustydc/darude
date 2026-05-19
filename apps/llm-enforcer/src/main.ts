@@ -14,14 +14,14 @@
  */
 
 import { RpcTarget } from "capnweb";
-import { connectToPlatform } from "@aistorm/runtime";
+import { connectToPlatform } from "@darude/runtime";
 import type {
   LlmChatRequest,
   LlmChatResponse,
-} from "@aistorm/runtime/interfaces/llm-chat-v1";
+} from "@darude/runtime/interfaces/llm-chat-v1";
 
 // The enforcer's budget ledger is just the enforcer's own private state.
-// Future: persist to SQLite in /aistorm/state. For the MVP we keep it
+// Future: persist to SQLite in /darude/state. For the MVP we keep it
 // in-process; restart resets the budget, which is fine for the demo.
 type Ledger = {
   totalInputTokens: number;
@@ -75,7 +75,7 @@ async function main(): Promise<void> {
     totalInputTokens: 0,
     totalOutputTokens: 0,
     totalCalls: 0,
-    budgetTokens: Number(process.env["AISTORM_BUDGET_TOKENS"] ?? 50_000),
+    budgetTokens: Number(process.env["DARUDE_BUDGET_TOKENS"] ?? 50_000),
   };
 
   const impl = new EnforcerImpl(lazyUpstream, ledger);

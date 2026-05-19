@@ -1,0 +1,30 @@
+# Caddy config for Darude.
+#
+# Single matcher handles the shell apex AND the per-grain wildcard. Both
+# get a wildcard cert via Route 53 DNS-01 (no HTTP-01 fallback because
+# wildcards aren't HTTP-01-issuable). Caddy proxies everything to the
+# darude container on :7777; the platform routes internally by Host.
+#
+# Env-substituted at startup: DARUDE_SHELL_HOST.
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$DARUDE_SHELL_HOST}, *.{$DARUDE_SHELL_HOST} {
+	tls {
+		dns route53 {
+			max_retries 10
+		}
+	}
+
+	reverse_proxy darude:7777 {
+		# Pass the original Host so the platform routes by it and apps
+		# generate correct redirect URLs. X-Forwarded-* are honored by
+		# the platform when DARUDE_TRUST_PROXY=1.
+		header_up Host {host}
+		header_up X-Forwarded-Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote}
+	}
+}

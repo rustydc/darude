@@ -5,11 +5,11 @@
  *
  * The platform's reverse proxy authenticates the user and injects:
  *
- *   X-Aistorm-User-Id        opaque, per-instance, stable
- *   X-Aistorm-Username       short handle
- *   X-Aistorm-Display-Name   display name
- *   X-Aistorm-Permissions    comma-separated rights, e.g. "owner,edit,view"
- *   X-Aistorm-Tab-Id         per-browser-tab id
+ *   X-Darude-User-Id        opaque, per-instance, stable
+ *   X-Darude-Username       short handle
+ *   X-Darude-Display-Name   display name
+ *   X-Darude-Permissions    comma-separated rights, e.g. "owner,edit,view"
+ *   X-Darude-Tab-Id         per-browser-tab id
  *
  * This app does no auth of its own. It keys conversations by the opaque
  * per-instance user id (unlinkable across grains) and never persists names —
@@ -21,12 +21,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { connectToPlatform } from "@aistorm/runtime";
+import { connectToPlatform } from "@darude/runtime";
 import type {
   LlmChatRequest,
   LlmChatResponse,
   LlmChatMessage,
-} from "@aistorm/runtime/interfaces/llm-chat-v1";
+} from "@darude/runtime/interfaces/llm-chat-v1";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -48,7 +48,7 @@ type HeaderUser = {
   username: string;
   displayName: string;
   permissions: string[];
-  /** From X-Aistorm-Share-Tag — present when accessing through a tagged share. */
+  /** From X-Darude-Share-Tag — present when accessing through a tagged share. */
   shareTag: string | null;
 };
 
@@ -81,14 +81,14 @@ async function main(): Promise<void> {
 
   function headerUser(req: IncomingMessage): HeaderUser {
     return {
-      userId: (req.headers["x-aistorm-user-id"] as string) || "anonymous",
-      username: (req.headers["x-aistorm-username"] as string) || "guest",
-      displayName: (req.headers["x-aistorm-display-name"] as string) || "guest",
-      permissions: ((req.headers["x-aistorm-permissions"] as string) || "")
+      userId: (req.headers["x-darude-user-id"] as string) || "anonymous",
+      username: (req.headers["x-darude-username"] as string) || "guest",
+      displayName: (req.headers["x-darude-display-name"] as string) || "guest",
+      permissions: ((req.headers["x-darude-permissions"] as string) || "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
-      shareTag: (req.headers["x-aistorm-share-tag"] as string) || null,
+      shareTag: (req.headers["x-darude-share-tag"] as string) || null,
     };
   }
 
@@ -113,9 +113,9 @@ async function main(): Promise<void> {
     return u.permissions.some((p) => p === "owner" || p === "edit" || p === "admin");
   }
 
-  const socketPath = process.env["AISTORM_HTTP_SOCKET"];
+  const socketPath = process.env["DARUDE_HTTP_SOCKET"];
   if (!socketPath) {
-    process.stderr.write("basic-chat: AISTORM_HTTP_SOCKET not set\n");
+    process.stderr.write("basic-chat: DARUDE_HTTP_SOCKET not set\n");
     process.exit(1);
   }
 

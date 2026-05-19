@@ -26,8 +26,8 @@ import { join, resolve as resolvePath } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server, type Socket } from "node:net";
 import { RpcSession, RpcStub, RpcTarget } from "capnweb";
-import { createStreamTransport } from "@aistorm/runtime";
-import type { Manifest } from "@aistorm/runtime";
+import { createStreamTransport } from "@darude/runtime";
+import type { Manifest } from "@darude/runtime";
 import type { Db, AppInstanceRow, CapabilityRow } from "./db.js";
 import type { Broker } from "./broker.js";
 import { ProvidersRegistry } from "./providers-registry.js";
@@ -164,12 +164,12 @@ export class Supervisor {
     state.capServer = server;
 
     const env: Record<string, string> = {
-      AISTORM_SOCKET: "/aistorm/run/cap.sock",
-      AISTORM_STATE_DIR: "/aistorm/state",
-      AISTORM_INSTANCE_ID: row.id,
+      DARUDE_SOCKET: "/darude/run/cap.sock",
+      DARUDE_STATE_DIR: "/darude/state",
+      DARUDE_INSTANCE_ID: row.id,
       ...readInstanceSecrets(this.opts.db, row.id),
     };
-    if (httpSocketPath) env["AISTORM_HTTP_SOCKET"] = "/aistorm/run/http.sock";
+    if (httpSocketPath) env["DARUDE_HTTP_SOCKET"] = "/darude/run/http.sock";
 
     const command = manifestCommand(manifest);
     const argv = buildBwrapArgv({

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Wave launcher inside the panopticon sandbox.
+# Wave launcher inside the darude sandbox.
 #
 #   1. bring up loopback in the per-instance netns (CAP_NET_ADMIN holds
 #      in our user namespace; /sbin/ip is reachable via --ro-bind /usr).
@@ -15,17 +15,17 @@
 
 set -e
 
-APP=/aistorm/workspace/apps/wave
+APP=/darude/workspace/apps/wave
 JAVA=/usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
 WAVE_JAR="$APP/dist/wave-in-a-box-server-0.4.0-incubating.jar"
 PORT=9898
 
-if [ -z "${AISTORM_HTTP_SOCKET:-}" ]; then
-  echo "wave: AISTORM_HTTP_SOCKET not set" >&2
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "wave: DARUDE_HTTP_SOCKET not set" >&2
   exit 1
 fi
 if [ ! -f "$WAVE_JAR" ]; then
-  echo "wave: bundle not fetched. Run 'pnpm --filter @aistorm/wave build' on the host." >&2
+  echo "wave: bundle not fetched. Run 'pnpm --filter @darude/wave build' on the host." >&2
   exit 1
 fi
 
@@ -33,7 +33,7 @@ fi
 /sbin/ip link set lo up
 
 # --- 2. cwd = writable state; stage config + state dirs ---
-cd /aistorm/state
+cd /darude/state
 mkdir -p _sessions _deltas _accounts _attachments _indexes _certificates _thumbnail_patterns
 cp "$APP/server.config" reference.conf
 
@@ -60,9 +60,9 @@ done
 
 # --- 4. bring the UDS bridge online; bwrap --die-with-parent + pid-ns
 #        cleans both children when the supervisor kills the wrapper.
-rm -f "$AISTORM_HTTP_SOCKET"
+rm -f "$DARUDE_HTTP_SOCKET"
 /usr/bin/socat \
-  UNIX-LISTEN:"$AISTORM_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
 

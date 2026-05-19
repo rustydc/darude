@@ -5,20 +5,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source "$(dirname "$0")/lib-e2e.sh"
 
-DATA_DIR=${AISTORM_DATA_DIR:-/tmp/aistorm-link-e2e}
-PORT=${AISTORM_PORT:-7800}
-LOG=${LOG:-/tmp/aistorm-link-e2e.log}
+DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-link-e2e}
+PORT=${DARUDE_PORT:-7800}
+LOG=${LOG:-/tmp/darude-link-e2e.log}
 ACOOK=$(mktemp); BCOOK=$(mktemp); CCOOK=$(mktemp)
 
 rm -rf "$DATA_DIR"
 pkill -f "platformd/dist/index" 2>/dev/null || true
-pkill -f "/aistorm/bin/node" 2>/dev/null || true
+pkill -f "/darude/bin/node" 2>/dev/null || true
 sleep 1
 
-AISTORM_DATA_DIR="$DATA_DIR" AISTORM_PORT="$PORT" AISTORM_FAKE_OPENAI=1 \
+DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_FAKE_OPENAI=1 \
   node packages/platformd/dist/index.js > "$LOG" 2>&1 &
 PID=$!
-trap "kill $PID 2>/dev/null || true; pkill -f /aistorm/bin/node 2>/dev/null || true; rm -f $ACOOK $BCOOK $CCOOK" EXIT
+trap "kill $PID 2>/dev/null || true; pkill -f /darude/bin/node 2>/dev/null || true; rm -f $ACOOK $BCOOK $CCOOK" EXIT
 
 TOKEN=""
 for i in $(seq 1 20); do sleep 1; TOKEN=$(grep -o 'token=[A-Za-z0-9_-]*' "$LOG" 2>/dev/null | head -1 | cut -d= -f2 || true); [ -n "$TOKEN" ] && break; done
@@ -70,7 +70,7 @@ echo "PASS: logged-in redeem landed at the grain ($FINAL_STATUS)"
 BWHO=$(curl -s -b "$BCOOK" "${ACHAT_URL}api/whoami")
 echo "$BWHO" | grep -q '"username":"bob"' || { echo "FAIL: whoami not for bob: $BWHO"; exit 1; }
 echo "$BWHO" | grep -qE '"shareTag":"review"' || { echo "FAIL: share tag not surfaced: $BWHO"; exit 1; }
-echo "PASS: bob has access; X-Aistorm-Share-Tag=review reaches the app"
+echo "PASS: bob has access; X-Darude-Share-Tag=review reaches the app"
 
 PARENT_CHAIN_OK=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "
 import sys,json

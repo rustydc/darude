@@ -14,7 +14,7 @@
  * Generic commands: the manifest specifies a command array. We pass it
  * through to bwrap verbatim. If the first element is an absolute path that
  * lives outside /usr (e.g. process.execPath for a dev Node), we bind-mount
- * it at /aistorm/bin/<name> and rewrite the argv to point there. System
+ * it at /darude/bin/<name> and rewrite the argv to point there. System
  * binaries in /usr (java, python3, etc.) are already reachable through the
  * read-only /usr bind.
  */
@@ -73,7 +73,7 @@ export function buildBwrapArgv(spec: SandboxSpec): string[] {
 
   // Resolve the first arg of the command. Three cases:
   //   1. Absolute path under /usr   — already in the namespace via --ro-bind /usr.
-  //   2. Absolute path outside /usr — bind it at /aistorm/bin/<name> and rewrite.
+  //   2. Absolute path outside /usr — bind it at /darude/bin/<name> and rewrite.
   //      (handles Node when it's installed at /opt/node22/bin/node, etc.)
   //   3. Bare name (e.g. "java")    — resolve through the host's PATH to an
   //      absolute path, then re-apply the cases above. bwrap's execvp uses the
@@ -91,7 +91,7 @@ export function buildBwrapArgv(spec: SandboxSpec): string[] {
     command[0] = resolved;
   }
   if (first.startsWith("/") && !first.startsWith("/usr/")) {
-    const binTarget = `/aistorm/bin/${basename(first)}`;
+    const binTarget = `/darude/bin/${basename(first)}`;
     args.push("--ro-bind", first, binTarget);
     command[0] = binTarget;
   }
@@ -113,10 +113,10 @@ export function buildBwrapArgv(spec: SandboxSpec): string[] {
     "--tmpfs", "/tmp",
     "--tmpfs", "/run",
     "--tmpfs", "/var/tmp",
-    "--ro-bind", spec.workspaceRoot, "/aistorm/workspace",
-    "--bind", spec.stateDir, "/aistorm/state",
-    "--bind", spec.runDir, "/aistorm/run",
-    "--chdir", `/aistorm/workspace/${spec.appDir}`,
+    "--ro-bind", spec.workspaceRoot, "/darude/workspace",
+    "--bind", spec.stateDir, "/darude/state",
+    "--bind", spec.runDir, "/darude/run",
+    "--chdir", `/darude/workspace/${spec.appDir}`,
   );
 
   // Manifest-declared extra read-only binds (e.g. /etc/java-21-openjdk for
@@ -130,13 +130,13 @@ export function buildBwrapArgv(spec: SandboxSpec): string[] {
   for (const [k, v] of Object.entries(spec.env)) {
     args.push("--setenv", k, v);
   }
-  if (!spec.env["PATH"]) args.push("--setenv", "PATH", "/aistorm/bin:/usr/bin:/bin");
-  if (!spec.env["HOME"]) args.push("--setenv", "HOME", "/aistorm/state");
+  if (!spec.env["PATH"]) args.push("--setenv", "PATH", "/darude/bin:/usr/bin:/bin");
+  if (!spec.env["HOME"]) args.push("--setenv", "HOME", "/darude/state");
   if (!spec.env["NODE_PATH"]) {
     args.push(
       "--setenv",
       "NODE_PATH",
-      `/aistorm/workspace/node_modules:/aistorm/workspace/${spec.appDir}/node_modules`,
+      `/darude/workspace/node_modules:/darude/workspace/${spec.appDir}/node_modules`,
     );
   }
 

@@ -189,7 +189,7 @@ export function listInstancesForUser(
  */
 export function computeAppUserId(serverSalt: string, instanceId: string, userId: string): string {
   return createHash("sha256")
-    .update("aistorm-app-user-id")
+    .update("darude-app-user-id")
     .update("\0")
     .update(serverSalt)
     .update("\0")

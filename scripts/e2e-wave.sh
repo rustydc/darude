@@ -5,21 +5,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source "$(dirname "$0")/lib-e2e.sh"
 
-DATA_DIR=${AISTORM_DATA_DIR:-/tmp/aistorm-wave-e2e}
-PORT=${AISTORM_PORT:-7802}
-LOG=${LOG:-/tmp/aistorm-wave-e2e.log}
+DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-wave-e2e}
+PORT=${DARUDE_PORT:-7802}
+LOG=${LOG:-/tmp/darude-wave-e2e.log}
 ACOOK=$(mktemp); BCOOK=$(mktemp); CCOOK=$(mktemp)
 
 rm -rf "$DATA_DIR"
 pkill -f "platformd/dist/index" 2>/dev/null || true
-pkill -f "/aistorm/bin/node" 2>/dev/null || true
+pkill -f "/darude/bin/node" 2>/dev/null || true
 pkill -f "java -cp dist Main" 2>/dev/null || true
 sleep 1
 
-AISTORM_DATA_DIR="$DATA_DIR" AISTORM_PORT="$PORT" AISTORM_FAKE_OPENAI=1 \
+DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_FAKE_OPENAI=1 \
   node packages/platformd/dist/index.js > "$LOG" 2>&1 &
 PID=$!
-trap "kill $PID 2>/dev/null || true; pkill -f /aistorm/bin/node 2>/dev/null || true; pkill -f 'java -cp dist Main' 2>/dev/null || true; rm -f $ACOOK $BCOOK $CCOOK" EXIT
+trap "kill $PID 2>/dev/null || true; pkill -f /darude/bin/node 2>/dev/null || true; pkill -f 'java -cp dist Main' 2>/dev/null || true; rm -f $ACOOK $BCOOK $CCOOK" EXIT
 
 TOKEN=""
 for i in $(seq 1 20); do sleep 1; TOKEN=$(grep -o 'token=[A-Za-z0-9_-]*' "$LOG" 2>/dev/null | head -1 | cut -d= -f2 || true); [ -n "$TOKEN" ] && break; done
@@ -73,7 +73,7 @@ curl -sf -b "$ACOOK" -X POST -H 'content-type: application/json' \
 warm_grain "$BCOOK" "$COLLAB_URL"
 curl -sf -b "$BCOOK" "${COLLAB_URL}api/whoami" > /tmp/bwho.json
 grep -q '"shareTag":"reviewer"' /tmp/bwho.json || { echo "FAIL: bob share tag missing: $(cat /tmp/bwho.json)"; exit 1; }
-echo "PASS: shared user gets X-Aistorm-Share-Tag (Java sees it natively)"
+echo "PASS: shared user gets X-Darude-Share-Tag (Java sees it natively)"
 
 curl -sf -b "$BCOOK" -X POST -H 'content-type: application/json' \
   --data '{"content":"bob, reviewing"}' \

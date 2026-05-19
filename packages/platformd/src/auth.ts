@@ -166,5 +166,5 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
-export const SESSION_COOKIE_NAME = "aistorm_session";
-export const TAB_COOKIE_NAME = "aistorm_tab";
+export const SESSION_COOKIE_NAME = "darude_session";
+export const TAB_COOKIE_NAME = "darude_tab";

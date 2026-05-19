@@ -9,19 +9,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA_DIR=${AISTORM_DATA_DIR:-/tmp/aistorm-e2e-data}
-PORT=${AISTORM_PORT:-7787}
-LOG=${LOG:-/tmp/aistorm-e2e.log}
+DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-e2e-data}
+PORT=${DARUDE_PORT:-7787}
+LOG=${LOG:-/tmp/darude-e2e.log}
 
 rm -rf "$DATA_DIR"
 pkill -f "platformd/dist/index" 2>/dev/null || true
-pkill -f "/aistorm/bin/node" 2>/dev/null || true
+pkill -f "/darude/bin/node" 2>/dev/null || true
 sleep 1
 
-AISTORM_DATA_DIR="$DATA_DIR" AISTORM_PORT="$PORT" AISTORM_FAKE_OPENAI=1 \
+DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_FAKE_OPENAI=1 \
   node packages/platformd/dist/index.js > "$LOG" 2>&1 &
 PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -f /aistorm/bin/node 2>/dev/null || true" EXIT
+trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -f /darude/bin/node 2>/dev/null || true" EXIT
 
 # Wait for /healthz + all three instances ready
 for i in $(seq 1 30); do
