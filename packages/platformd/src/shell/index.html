@@ -51,6 +51,13 @@
   dialog .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
   .perm-row { display: flex; gap: 12px; margin: 6px 0; }
   .perm-row label { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--fg); margin: 0; }
+  .chain { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .chain .sep { color: var(--subtle); margin: 0 2px; }
+  .chain .subj { font-weight: 600; }
+  .chain .tag { background: rgba(120, 60, 180, 0.13); color: #9333ea; padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+  .chain .tag.revoked-link { background: rgba(185, 28, 28, 0.13); color: var(--danger); text-decoration: line-through; }
+  .row-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+  .filter-banner { background: rgba(37, 99, 235, 0.08); border: 1px solid rgba(37, 99, 235, 0.3); border-radius: 6px; padding: 8px 12px; margin: 8px 0; display: flex; align-items: center; gap: 12px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -73,15 +80,19 @@
   <section id="tab-capabilities" hidden>
     <h2>capabilities (the membrane)</h2>
     <p class="status">Each row is a durable bootstrap grant. Live caretakers are minted per session. Sever to revoke; the next call fails with CapabilityRevoked. Descendants are severed transitively.</p>
+    <div id="subtree-banner" class="filter-banner" hidden>
+      filtering to subtree of <span id="subtree-label" class="mono"></span>
+      <button id="subtree-clear">show all</button>
+    </div>
     <table id="capabilities-table"><thead><tr>
-      <th>subject</th><th>→</th><th>object</th><th>interface</th><th>tag</th><th>rights</th><th>parent</th><th>status</th><th></th>
+      <th>subject</th><th>→</th><th>object</th><th>interface</th><th>tag chain</th><th>rights</th><th>status</th><th></th>
     </tr></thead><tbody></tbody></table>
   </section>
 
   <section id="tab-audit" hidden>
     <h2>audit log <button id="refresh-audit">refresh</button></h2>
     <table id="audit-table"><thead><tr>
-      <th>ts</th><th>caretaker</th><th>subject</th><th>iface</th><th>op</th><th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
+      <th>ts</th><th>attribution chain</th><th>iface</th><th>op</th><th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
     </tr></thead><tbody></tbody></table>
   </section>
 
@@ -130,6 +141,23 @@
 <script>
   let me = null;
   let instanceNames = new Map();
+  /** user_id -> handle (admin-visible; for non-admins it just contains `me`). */
+  let userNames = new Map();
+  /** Shared capability cache — populated whenever we load /api/capabilities;
+   *  the audit tab uses it to resolve parent_id chains without a second
+   *  round-trip. Keyed by capability id. */
+  let capsById = new Map();
+  /** Subtree filter: when set, the capabilities table shows only this id
+   *  and its descendants. Cleared by the "show all" button. */
+  let subtreeRoot = null;
+  function nameFor(id) {
+    if (!id) return "?";
+    if (id === me?.id) return "@" + me.handle;
+    if (instanceNames.has(id)) return instanceNames.get(id);
+    if (userNames.has(id)) return "@" + userNames.get(id);
+    if (id === "platform.egress") return "net.egress";
+    return short(id);
+  }
 
   async function fetchMe() {
     const r = await fetch("/api/me");
@@ -205,29 +233,93 @@
     }
   }
 
-  async function loadCapabilities() {
-    if (!instanceNames.size) await loadInstances();
+  async function fetchCaps() {
     const r = await fetch("/api/capabilities");
     const arr = await r.json();
+    capsById = new Map(arr.map((c) => [c.id, c]));
+    return arr;
+  }
+
+  /** Walk parent_id up from `cap` to the root, returning {root, tags[]}
+   *  where root is the unwound oldest ancestor and tags is the list of
+   *  display_tag values from root → leaf (root's own tag, if any, leads). */
+  function chainOf(cap) {
+    const path = [];
+    let cur = cap;
+    while (cur) {
+      path.unshift(cur);
+      cur = cur.parent_id ? capsById.get(cur.parent_id) : null;
+    }
+    return path;
+  }
+
+  function renderChain(cap) {
+    const path = chainOf(cap);
+    const root = path[0];
+    if (!root) return `<span class="chain">?</span>`;
+    const parts = [`<span class="subj">${escapeHtml(nameFor(root.subject_id))}</span>`];
+    for (const p of path) {
+      if (!p.display_tag) continue;
+      const cls = p.revoked_at ? "tag revoked-link" : "tag";
+      parts.push(`<span class="sep">→</span><span class="${cls}">${escapeHtml(p.display_tag)}</span>`);
+    }
+    return `<span class="chain">${parts.join("")}</span>`;
+  }
+
+  /** Returns the set of capability ids reachable as descendants of rootId
+   *  (inclusive of rootId itself). Used by the subtree filter. */
+  function descendantsOf(rootId) {
+    const out = new Set([rootId]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const c of capsById.values()) {
+        if (c.parent_id && out.has(c.parent_id) && !out.has(c.id)) {
+          out.add(c.id);
+          added = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  async function loadCapabilities() {
+    if (!instanceNames.size) await loadInstances();
+    const arr = await fetchCaps();
+
+    // Apply subtree filter, if any.
+    let rows = arr;
+    const banner = document.getElementById("subtree-banner");
+    if (subtreeRoot && capsById.has(subtreeRoot)) {
+      const set = descendantsOf(subtreeRoot);
+      rows = arr.filter((c) => set.has(c.id));
+      const rootCap = capsById.get(subtreeRoot);
+      document.getElementById("subtree-label").innerHTML = renderChain(rootCap);
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      subtreeRoot = null;
+    }
+
     const tbody = document.querySelector("#capabilities-table tbody");
     tbody.innerHTML = "";
-    for (const c of arr) {
+    for (const c of rows) {
       const tr = document.createElement("tr");
-      const subjName = instanceNames.get(c.subject_id) ?? (c.subject_id === me.id ? me.handle : c.subject_id);
-      const objName = instanceNames.get(c.object_id) ?? (c.object_id === "platform.egress" ? "net.egress" : c.object_id);
+      const objName = nameFor(c.object_id);
       const status = c.revoked_at ? '<span class="pill revoked">revoked</span>' : '<span class="pill alive">alive</span>';
-      const action = c.revoked_at ? "" : `<button class="danger" data-sever="${c.id}">sever</button>`;
-      const tag = c.display_tag ? `<span class="pill shared">${escapeHtml(c.display_tag)}</span>` : "";
+      const sever = c.revoked_at ? "" : `<button class="danger" data-sever="${c.id}">sever</button>`;
+      // Show a subtree button when this cap has any descendants.
+      const hasDescendants = [...capsById.values()].some((x) => x.parent_id === c.id);
+      const subtreeBtn = hasDescendants ? `<button data-subtree="${c.id}">subtree</button>` : "";
       tr.innerHTML = `
-        <td>${subjName} <span class="id mono">${short(c.subject_id)}</span></td>
+        <td>${renderChain(c)}</td>
         <td>→</td>
-        <td>${objName} <span class="id mono">${short(c.object_id)}</span></td>
+        <td>${escapeHtml(objName)}</td>
         <td>${c.interface}</td>
-        <td>${tag}</td>
+        <td>${c.display_tag ? '<span class="tag">' + escapeHtml(c.display_tag) + '</span>' : '<span class="status">—</span>'}</td>
         <td>${c.rights_json}</td>
-        <td><code class="id">${short(c.parent_id) || "—"}</code></td>
         <td>${status}</td>
-        <td>${action}</td>`;
+        <td><div class="row-actions">${subtreeBtn}${sever}</div></td>`;
       tbody.appendChild(tr);
     }
     for (const b of tbody.querySelectorAll("[data-sever]")) {
@@ -238,22 +330,43 @@
         await loadCapabilities();
       });
     }
+    for (const b of tbody.querySelectorAll("[data-subtree]")) {
+      b.addEventListener("click", () => {
+        subtreeRoot = b.dataset.subtree;
+        loadCapabilities();
+      });
+    }
   }
 
+  document.getElementById("subtree-clear").addEventListener("click", () => {
+    subtreeRoot = null;
+    loadCapabilities();
+  });
+
   async function loadAudit() {
-    if (!instanceNames.size) await loadInstances();
-    const r = await fetch("/api/audit?limit=200");
-    const arr = await r.json();
+    // Fetch caps and audit in parallel; we need caps to resolve the full
+    // attribution chain for each audit row.
+    const [auditR] = await Promise.all([
+      fetch("/api/audit?limit=200"),
+      capsById.size === 0 || subtreeRoot ? Promise.resolve() : Promise.resolve(),
+      fetchCaps(),
+      instanceNames.size ? Promise.resolve() : loadInstances(),
+    ]);
+    const arr = await auditR.json();
     const tbody = document.querySelector("#audit-table tbody");
     tbody.innerHTML = "";
     for (const e of arr) {
       const tr = document.createElement("tr");
-      const subj = instanceNames.get(e.subject_id) ?? short(e.subject_id);
-      const tag = e.display_tag ? ` <span class="pill shared">${escapeHtml(e.display_tag)}</span>` : "";
+      const cap = capsById.get(e.caretaker_id);
+      // Render the full attribution chain by walking parent_id back through
+      // the cached capability rows. Falls back to bare subject id if the
+      // cap row is missing (shouldn't happen, but be defensive).
+      const chain = cap
+        ? renderChain(cap)
+        : `<span class="chain"><span class="subj">${escapeHtml(instanceNames.get(e.subject_id) ?? short(e.subject_id))}</span></span>`;
       tr.innerHTML = `
         <td class="mono">${fmtTs(e.ts)}</td>
-        <td><code class="id">${short(e.caretaker_id)}</code></td>
-        <td>${subj}${tag}</td>
+        <td>${chain}</td>
         <td>${e.interface ?? ""}</td>
         <td>${e.operation}</td>
         <td class="${e.status === 'ok' ? 'ok' : 'err'}">${e.status}</td>
@@ -268,7 +381,9 @@
     const r = await fetch("/api/users");
     if (!r.ok) return;
     const arr = await r.json();
+    userNames = new Map(arr.map((u) => [u.id, u.handle]));
     const tbody = document.querySelector("#users-table tbody");
+    if (!tbody) return;
     tbody.innerHTML = "";
     for (const u of arr) {
       const tr = document.createElement("tr");
@@ -336,8 +451,12 @@
   (async () => {
     me = await fetchMe();
     if (!me) return;
+    userNames.set(me.id, me.handle);
     document.getElementById("who").textContent = `${me.display_name} (@${me.handle})${me.is_admin ? " · admin" : ""}`;
     buildNav();
+    // Admins get a user-id → handle map populated up front so the
+    // capabilities and audit tabs can resolve user-subjects (shares).
+    if (me.is_admin) { try { await loadUsers(); } catch { /* ignore */ } }
     showTab("instances");
     setInterval(() => {
       const active = document.querySelector("[data-tab].active")?.dataset?.tab;
