@@ -4,10 +4,9 @@
  * just `net.egress`) are treated uniformly.
  */
 
-export type RuntimeSpec = {
-  type: "node";
-  entrypoint: string;
-};
+export type RuntimeSpec =
+  | { type: "node"; entrypoint: string; binds?: string[] }
+  | { type: "command"; command: string[]; binds?: string[] };
 
 export type HttpRoute = {
   path: string;
@@ -68,9 +67,27 @@ export function validateManifest(raw: unknown): Manifest {
   };
 
   const runtime = req<Record<string, unknown>>("runtime");
-  if (runtime["type"] !== "node") throw new Error("manifest: runtime.type must be 'node'");
-  if (typeof runtime["entrypoint"] !== "string") {
-    throw new Error("manifest: runtime.entrypoint missing");
+  const bindsRaw = runtime["binds"];
+  const binds: string[] | undefined =
+    Array.isArray(bindsRaw) && bindsRaw.every((x) => typeof x === "string")
+      ? (bindsRaw as string[])
+      : undefined;
+  let runtimeSpec: RuntimeSpec;
+  if (runtime["type"] === "node") {
+    if (typeof runtime["entrypoint"] !== "string") {
+      throw new Error("manifest: runtime.entrypoint missing");
+    }
+    runtimeSpec = { type: "node", entrypoint: runtime["entrypoint"] as string };
+    if (binds) runtimeSpec.binds = binds;
+  } else if (runtime["type"] === "command") {
+    const cmd = runtime["command"];
+    if (!Array.isArray(cmd) || cmd.length === 0 || cmd.some((x) => typeof x !== "string")) {
+      throw new Error("manifest: runtime.command must be a non-empty string[]");
+    }
+    runtimeSpec = { type: "command", command: cmd as string[] };
+    if (binds) runtimeSpec.binds = binds;
+  } else {
+    throw new Error("manifest: runtime.type must be 'node' or 'command'");
   }
 
   const rawRoutes = (o["routes"] ?? []) as unknown[];
@@ -115,7 +132,7 @@ export function validateManifest(raw: unknown): Manifest {
     id: req<string>("id"),
     name: req<string>("name"),
     version: req<string>("version"),
-    runtime: { type: "node", entrypoint: runtime["entrypoint"] as string },
+    runtime: runtimeSpec,
     routes,
     storage,
     provides,
