@@ -243,8 +243,11 @@
     for (const i of arr) {
       const role = i.owner_id === me.id ? "owner" : (i.owner_id == null ? (me.is_admin ? "platform" : "shared") : "shared");
       const tr = document.createElement("tr");
-      const httpLink = i.route_path
-        ? `<a href="${i.route_path}" target="_blank">open</a>`
+      // Subdomain URL per grain; the proxy routes by Host header. Going
+      // through this URL triggers the shell-side /_handoff dance that
+      // sets a per-grain cookie scoped only to this subdomain.
+      const httpLink = i.route_url
+        ? `<a href="${i.route_url}" target="_blank">open</a>`
         : '<span class="status">no HTTP</span>';
       const shareBtn = (role === "owner" || me.is_admin) && i.route_path
         ? `<button data-share="${i.id}" data-name="${i.name}">share</button> `

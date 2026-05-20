@@ -1,0 +1,31 @@
+id: wave
+name: Apache Wave
+version: 0.4.0-incubating
+
+# Real Apache Wave 0.4.0 (the last release; project retired 2018). Runs
+# the JVM under JDK 8 because the bundled Atmosphere 2.1.0 NPEs on
+# modern JDK's classpath scan. JDK 8 is installed via apt
+# (openjdk-8-jre-headless) and bind-mounted by the sandbox via /usr.
+#
+# Wave wants TCP localhost:9898 (Jetty 9.1's ServerConnector is TCP-only,
+# no UDS connector in that version), so start.sh brings up the loopback
+# inside the sandbox's empty netns and runs socat as a UDS↔TCP bridge.
+# The sandbox still has no external network.
+runtime:
+  type: command
+  # bash, not sh — start.sh uses `wait -n` and /dev/tcp probes.
+  command: [/bin/bash, ./start.sh]
+  # /etc/java-8-openjdk: OpenJDK on Debian/Ubuntu symlinks its config
+  # (java.security, etc.) out of /usr/lib/jvm/.../jre/lib/security/ to
+  # /etc/java-8-openjdk/. The sandbox doesn't bind /etc by default.
+  binds:
+    - /etc/java-8-openjdk
+
+routes:
+  - path: /
+    type: http
+
+permissions:
+  - owner
+  - edit
+  - view

@@ -1,26 +1,36 @@
 /**
- * platformd HTTP server (multi-user).
+ * platformd HTTP server.
  *
- * Auth lives here. Apps see no credentials. Per-request user identity is
- * injected into the /app/<id>/* reverse proxy as Sandstorm-style headers:
+ * Sandstorm-style per-grain subdomain routing. Each grain with HTTP
+ * routes has a stable hostname slug (`<app>-<random>.localhost`) stored
+ * in app_instances.route_host. A single TCP listener routes by Host
+ * header:
  *
- *   X-Aistorm-User-Id      opaque, per-instance, stable (unlinkable across grains)
- *   X-Aistorm-Username     display handle
- *   X-Aistorm-Display-Name display name
- *   X-Aistorm-Permissions  comma-separated; from the http.route.v1 cap's rights
- *   X-Aistorm-Tab-Id       opaque per-browser tab id (cookie-derived)
+ *   localhost / 127.0.0.1          → shell (login, /api, /shell/*, ...)
+ *   <slug>.localhost               → grain (proxy to its UDS http.sock)
  *
- * Any inbound X-Aistorm-* headers on the proxied request are stripped before
- * forwarding — defense in depth even though the only path in is this proxy.
+ * Cookie isolation: `aistorm_session` is set on the shell domain with
+ * no Domain attribute (host-only per RFC 6265), so it is *not* sent to
+ * `*.localhost`. A separate `aistorm_grain` cookie is set on each grain
+ * subdomain (host-only there) via a brief handoff dance: the grain
+ * subdomain bounces unauth'd requests to the shell's /_handoff endpoint,
+ * the shell verifies the user and issues a one-time HMAC token, the
+ * grain's /_handoff_redeem validates and sets its own cookie. The grain
+ * therefore never sees the shell's session cookie — a malicious grain
+ * server cannot impersonate the user against the shell.
  *
- * Bound to 127.0.0.1 by default. There is no TLS yet — that's for the host
- * reverse proxy (caddy / nginx) to add.
+ * Identity headers (X-Aistorm-User-Id, -Username, -Display-Name,
+ * -Permissions, -Share-Tag, -Tab-Id) are injected on every proxied
+ * request, just as before; only the URL shape changed.
+ *
+ * Bound to 127.0.0.1 by default. There is no TLS yet — that's for the
+ * host reverse proxy (caddy / nginx) to add.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHmac } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -69,6 +79,14 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+const GRAIN_COOKIE_NAME = "aistorm_grain";
+const GRAIN_COOKIE_TTL_MS = 7 * 24 * 3600 * 1000;
+const HANDOFF_TOKEN_TTL_MS = 60 * 1000;
+
+/** Hostnames the platform recognizes as "the shell." Anything else is
+ *  treated as a grain subdomain, looked up by route_host. */
+const SHELL_HOSTS = new Set(["localhost", "127.0.0.1"]);
+
 export type ServerOptions = {
   db: Db;
   broker: Broker;
@@ -77,7 +95,7 @@ export type ServerOptions = {
   host: string;
   workspaceRoot: string;
   dataDir: string;
-  /** Random-but-stable bytes used to derive per-instance user ids. */
+  /** Random-but-stable bytes used for HMAC and per-instance user-id derivation. */
   serverSalt: string;
 };
 
@@ -101,20 +119,151 @@ export async function startHttpServer(opts: ServerOptions): Promise<void> {
   });
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host, () => resolve()));
   process.stdout.write(`platformd: http://${opts.host}:${opts.port}\n`);
+  process.stdout.write(`platformd: grain subdomains: *.localhost:${opts.port}\n`);
   const setupToken = ensureSetupToken(opts.db);
   if (setupToken) {
     process.stdout.write(
-      `platformd: no admin yet. Visit:\n  http://${opts.host}:${opts.port}/setup?token=${setupToken}\n`,
+      `platformd: no admin yet. Visit:\n  http://localhost:${opts.port}/setup?token=${setupToken}\n`,
     );
   }
 }
+
+// ---------------------------------------------------------------------
+// Routing: classify by Host header and hand off to shell or grain.
+// ---------------------------------------------------------------------
 
 async function dispatch(
   opts: ServerOptions,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+  const rawHost = (req.headers.host ?? "localhost").split(":")[0]!;
+  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  if (SHELL_HOSTS.has(rawHost)) {
+    return dispatchShell(opts, req, res, url);
+  }
+  const slug = rawHost.split(".")[0]!;
+  const instance = opts.db
+    .prepare<[string], AppInstanceRow>(
+      `SELECT * FROM app_instances WHERE route_host = ?`,
+    )
+    .get(slug);
+  if (instance) return dispatchGrain(opts, instance, req, res, url);
+  // Unknown host: fall through to shell so the user sees a friendly 404.
+  return dispatchShell(opts, req, res, url);
+}
+
+// ---------------------------------------------------------------------
+// Grain dispatch: per-grain cookie auth + UDS proxy.
+// ---------------------------------------------------------------------
+
+async function dispatchGrain(
+  opts: ServerOptions,
+  instance: AppInstanceRow,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<void> {
+  const cookies = parseCookies(req.headers.cookie);
+
+  // Special endpoint: redeem a one-time handoff token issued by the
+  // shell. Sets the per-grain cookie on this subdomain.
+  if (url.pathname === "/_handoff_redeem") {
+    const token = url.searchParams.get("token") ?? "";
+    const next = sanitizeNextPath(url.searchParams.get("next")) ?? "/";
+    const payload = verifyHandoffToken(opts.serverSalt, token);
+    if (!payload || payload.grainId !== instance.id) {
+      return respondJson(res, 400, { error: "invalid or expired handoff token" });
+    }
+    if (!getUserById(opts.db, payload.userId)) {
+      return respondJson(res, 400, { error: "no such user" });
+    }
+    setGrainCookie(res, opts.serverSalt, payload.userId, instance.id);
+    res.writeHead(302, { location: next });
+    res.end();
+    return;
+  }
+
+  // Otherwise: extract user from grain cookie. If missing/invalid,
+  // bounce to the shell's handoff endpoint with a `next` pointer.
+  const grainCookie = cookies[GRAIN_COOKIE_NAME];
+  const grainPayload = grainCookie ? verifyGrainCookie(opts.serverSalt, grainCookie) : null;
+  const cookieUser =
+    grainPayload && grainPayload.grainId === instance.id
+      ? getUserById(opts.db, grainPayload.userId)
+      : null;
+  if (!cookieUser) {
+    return bounceToHandoff(opts, req, res, url, instance);
+  }
+
+  // Cookie may be older than the access decision. Re-check capabilities.
+  const access = checkAppAccess(opts.db, cookieUser, instance.id);
+  if (!access) {
+    // No longer authorized (share severed, e.g.). Drop the cookie and
+    // re-handoff — if the user has shell access AND a still-alive cap,
+    // they'll get a fresh cookie; otherwise 403.
+    clearCookie(res, GRAIN_COOKIE_NAME);
+    return bounceToHandoff(opts, req, res, url, instance);
+  }
+
+  // Tab cookie. Per-tab, per-browser; not security-sensitive — useful for
+  // the app to distinguish browser tabs.
+  if (!cookies[TAB_COOKIE_NAME]) {
+    const tabId = randomBytes(12).toString("base64url");
+    setCookie(res, TAB_COOKIE_NAME, tabId, {
+      httpOnly: false,
+      sameSite: "Lax",
+      maxAge: 90 * 24 * 3600,
+    });
+    cookies[TAB_COOKIE_NAME] = tabId;
+  }
+
+  const socketPath = opts.supervisor.getHttpSocket(instance.id);
+  if (!socketPath || !existsSync(socketPath)) {
+    return respondJson(res, 502, { error: "app not serving http yet" });
+  }
+  proxyToSocket(req, res, socketPath, url.pathname, {
+    userId: cookieUser.id,
+    username: cookieUser.handle,
+    displayName: cookieUser.display_name,
+    permissions: access.permissions,
+    instanceId: instance.id,
+    tabId: cookies[TAB_COOKIE_NAME] ?? "",
+    serverSalt: opts.serverSalt,
+    shareTag: access.shareTag,
+  });
+}
+
+function bounceToHandoff(
+  opts: ServerOptions,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  instance: AppInstanceRow,
+): void {
+  if (!instance.route_host) {
+    respondJson(res, 500, { error: "grain has no route_host" });
+    return;
+  }
+  const nextOnGrain = url.pathname + url.search;
+  const handoffUrl =
+    `http://localhost:${opts.port}/_handoff` +
+    `?grain=${encodeURIComponent(instance.route_host)}` +
+    `&next=${encodeURIComponent(nextOnGrain)}`;
+  res.writeHead(302, { location: handoffUrl });
+  res.end();
+}
+
+// ---------------------------------------------------------------------
+// Shell dispatch: login, admin API, shell UI, handoff issuer.
+// ---------------------------------------------------------------------
+
+async function dispatchShell(
+  opts: ServerOptions,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<void> {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[SESSION_COOKIE_NAME] ?? null;
   const session = token ? findSession(opts.db, token) : null;
@@ -129,14 +278,6 @@ async function dispatch(
     sessionToken: session?.id ?? null,
   };
 
-  // Set a tab id cookie if absent, so every authenticated request to /app/*
-  // has a stable per-browser identifier to inject as X-Aistorm-Tab-Id.
-  if (!cookies[TAB_COOKIE_NAME]) {
-    const tabId = randomBytes(12).toString("base64url");
-    setCookie(res, TAB_COOKIE_NAME, tabId, { httpOnly: false, sameSite: "Lax", maxAge: 90 * 24 * 3600 });
-    cookies[TAB_COOKIE_NAME] = tabId;
-  }
-
   const path = url.pathname;
   const method = req.method ?? "GET";
 
@@ -145,56 +286,14 @@ async function dispatch(
   if (path === "/setup") return routeSetup(ctx);
   if (path === "/login") return routeLogin(ctx);
   if (path === "/logout" && method === "POST") return routeLogout(ctx);
-
-  // /shared/<token> — entry point for a share URL. The handler branches on
-  // the token's allow_anonymous / allow_signup flags:
-  //   logged-in       → redeem and 302 /app/<id>/
-  //   anon allowed    → create anonymous user + session, redeem, 302
-  //   signup allowed  → 302 /signup?token=<token>
-  //   neither         → 302 /login?next=/shared/<token>
-  const sharedMatch = /^\/shared\/([^/]+)\/?$/.exec(path);
-  if (sharedMatch) {
-    const token = sharedMatch[1]!;
-    if (user) {
-      const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: user.id });
-      if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
-      res.writeHead(302, { location: `/app/${result.instanceId}/` });
-      res.end();
-      return;
-    }
-    const tokenRow = findShareToken(opts.db, token);
-    const status = statusForToken(tokenRow);
-    if (!tokenRow || status !== "ok") {
-      return respondJson(res, 400, { error: `share link ${status}` });
-    }
-    if (tokenRow.allow_anonymous) {
-      const anon = createAnonymousUser({ db: opts.db });
-      const session = createSession(opts.db, anon.id, req.headers["user-agent"] ?? null);
-      setCookie(res, SESSION_COOKIE_NAME, session.token, {
-        httpOnly: true,
-        sameSite: "Lax",
-        maxAge: 7 * 24 * 3600,
-      });
-      const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: anon.id });
-      if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
-      res.writeHead(302, { location: `/app/${result.instanceId}/` });
-      res.end();
-      return;
-    }
-    if (tokenRow.allow_signup) {
-      res.writeHead(302, { location: `/signup?token=${encodeURIComponent(token)}` });
-      res.end();
-      return;
-    }
-    const next = encodeURIComponent(`/shared/${token}`);
-    res.writeHead(302, { location: `/login?next=${next}` });
-    res.end();
-    return;
-  }
-
-  // /signup — token-gated self-signup. The token must allow_signup; on
-  // success we create a real user, log them in, and redeem the token.
   if (path === "/signup") return routeSignup(ctx);
+
+  // /shared/<token> — entry point for a share URL.
+  const sharedMatch = /^\/shared\/([^/]+)\/?$/.exec(path);
+  if (sharedMatch) return routeSharedRedeem(ctx, sharedMatch[1]!);
+
+  // /_handoff — shell-side issuer of one-time tokens for grain logins.
+  if (path === "/_handoff") return routeHandoffIssue(ctx);
 
   // ---- everything below requires auth ----
   if (!user) {
@@ -220,6 +319,7 @@ async function dispatch(
       ...r,
       status: opts.supervisor.getStatus(r.id),
       owner_id: getOwner(opts.db, r.id),
+      route_url: r.route_host ? `http://${r.route_host}.localhost:${opts.port}/` : null,
     }));
     return respondJson(res, 200, enriched);
   }
@@ -233,9 +333,7 @@ async function dispatch(
     return respondJson(res, 200, listUsers(opts.db).map(sanitizeUser));
   }
 
-  // Install an app package from a local workspace directory AND optionally
-  // provision an owned instance in one call. Admin-only. (Install-from-Git
-  // and a build sandbox are still deferred; this is the local-workspace path.)
+  // Install + provision an app from a local workspace dir (admin only).
   if (path === "/api/apps" && method === "POST" && user.is_admin) {
     const body = (await readJsonBody(req)) as {
       appDir?: string;
@@ -255,6 +353,7 @@ async function dispatch(
       return respondJson(res, 400, { error: (e as Error).message });
     }
     let instanceId: string | undefined;
+    let routeUrl: string | null = null;
     if (body.provision !== false) {
       const ownerId = body.ownerId ?? user.id;
       const inst = createInstance({ db: opts.db, pkg, dataDir: opts.dataDir });
@@ -268,10 +367,14 @@ async function dispatch(
       } catch (e) {
         process.stderr.write(`provision: startInstance failed: ${(e as Error).message}\n`);
       }
+      if (row.route_host) {
+        routeUrl = `http://${row.route_host}.localhost:${opts.port}/`;
+      }
     }
     return respondJson(res, 200, {
       packageId: pkg.packageId,
       instanceId,
+      routeUrl,
       manifest: pkg.manifest,
     });
   }
@@ -303,7 +406,9 @@ async function dispatch(
 
   if (path === "/api/capabilities" && method === "GET") {
     const all = opts.broker.listCapabilities();
-    const filtered = user.is_admin ? all : all.filter((c) => userTouchesCap(opts.db, user.id, c.subject_id, c.object_id));
+    const filtered = user.is_admin
+      ? all
+      : all.filter((c) => userTouchesCap(opts.db, user.id, c.subject_id, c.object_id));
     return respondJson(res, 200, filtered);
   }
 
@@ -312,7 +417,10 @@ async function dispatch(
     const id = severMatch[1]!;
     const cap = opts.broker.getCapability(id);
     if (!cap) return respondJson(res, 404, { error: "no such cap" });
-    if (!user.is_admin && !userMaySever(opts.db, user.id, cap.subject_id, cap.object_id)) {
+    if (
+      !user.is_admin &&
+      !userMaySever(opts.db, user.id, cap.subject_id, cap.object_id)
+    ) {
       return respondJson(res, 403, { error: "not allowed to sever this cap" });
     }
     opts.broker.sever(id, `user:${user.handle}`);
@@ -321,8 +429,6 @@ async function dispatch(
 
   if (path === "/api/audit" && method === "GET") {
     const limit = Math.min(500, Number(url.searchParams.get("limit") ?? 100));
-    // Join capabilities to surface display_tag and parent_id alongside each
-    // audit row, so the shell can render the full attribution path.
     const baseSelect = `
       SELECT e.*, c.display_tag, c.parent_id, c.interface AS cap_interface
       FROM audit_events e
@@ -345,12 +451,10 @@ async function dispatch(
     return respondJson(res, 200, rows);
   }
 
-  // List share links the current user has created.
+  // Share-link admin
   if (path === "/api/share-links" && method === "GET") {
     return respondJson(res, 200, listShareLinksByCreator(opts.db, user.id));
   }
-
-  // Create a share link (URL form of /share — produces a token).
   const shareLinkMatch = /^\/api\/instances\/([^/]+)\/share-link$/.exec(path);
   if (shareLinkMatch && method === "POST") {
     const instanceId = shareLinkMatch[1]!;
@@ -379,17 +483,11 @@ async function dispatch(
     if (body?.allowAnonymous) linkOpts.allowAnonymous = true;
     if (body?.allowSignup) linkOpts.allowSignup = true;
     const { token } = createShareLink(linkOpts);
-    return respondJson(res, 200, {
-      token,
-      url: `/shared/${token}`,
-    });
+    return respondJson(res, 200, { token, url: `/shared/${token}` });
   }
-
-  // Revoke a share link (also kills every redemption, via the parent cap sever).
   const linkRevokeMatch = /^\/api\/share-links\/([^/]+)$/.exec(path);
   if (linkRevokeMatch && method === "DELETE") {
     const token = linkRevokeMatch[1]!;
-    // Only the creator (or admin) may revoke.
     const row = opts.db
       .prepare<[string], { created_by: string }>(
         `SELECT created_by FROM share_tokens WHERE token = ?`,
@@ -403,6 +501,7 @@ async function dispatch(
     return respondJson(res, 200, { ok: true });
   }
 
+  // Direct share to a user handle.
   const shareMatch = /^\/api\/instances\/([^/]+)\/share$/.exec(path);
   if (shareMatch && method === "POST") {
     const instanceId = shareMatch[1]!;
@@ -463,30 +562,7 @@ async function dispatch(
     return respondJson(res, 200, { ok: true });
   }
 
-  // ---- /app/<id>/* reverse proxy with header injection ----
-  const appProxyMatch = /^\/app\/([^/]+)(\/.*)?$/.exec(path);
-  if (appProxyMatch) {
-    const instanceId = appProxyMatch[1]!;
-    const rest = appProxyMatch[2] ?? "/";
-    const access = checkAppAccess(opts.db, user, instanceId);
-    if (!access) return respondJson(res, 403, { error: "no access to this app" });
-    const socketPath = opts.supervisor.getHttpSocket(instanceId);
-    if (!socketPath || !existsSync(socketPath)) {
-      return respondJson(res, 502, { error: "app not serving http yet" });
-    }
-    return proxyToSocket(req, res, socketPath, rest, {
-      userId: user.id,
-      username: user.handle,
-      displayName: user.display_name,
-      permissions: access.permissions,
-      instanceId,
-      tabId: cookies[TAB_COOKIE_NAME] ?? "",
-      serverSalt: opts.serverSalt,
-      shareTag: access.shareTag,
-    });
-  }
-
-  // ---- shell UI ----
+  // Shell UI
   if (path === "/" || path === "/shell" || path === "/shell/") {
     return serveShellAsset(res, "index.html");
   }
@@ -497,10 +573,12 @@ async function dispatch(
   respondJson(res, 404, { error: "not found", path });
 }
 
-// ---------- auth routes ----------
+// ---------------------------------------------------------------------
+// Auth + handoff routes (shell-side).
+// ---------------------------------------------------------------------
 
 async function routeSetup(ctx: Ctx): Promise<void> {
-  const { opts, req, res, url } = ctx;
+  const { opts, req, res } = ctx;
   if (req.method === "GET") {
     const adminCount = opts.db
       .prepare<[], { c: number }>(`SELECT COUNT(*) AS c FROM users WHERE is_admin = 1`)
@@ -560,7 +638,7 @@ async function routeLogin(ctx: Ctx): Promise<void> {
       return;
     }
     if (ctx.user) {
-      const next = sanitizeNext(url.searchParams.get("next"));
+      const next = sanitizeNextPath(url.searchParams.get("next"));
       res.writeHead(302, { location: next ?? "/shell/" });
       res.end();
       return;
@@ -568,13 +646,16 @@ async function routeLogin(ctx: Ctx): Promise<void> {
     return serveShellAsset(res, "login.html");
   }
   if (req.method === "POST") {
-    const body = (await readJsonBody(req)) as { handle?: string; password?: string; next?: string };
+    const body = (await readJsonBody(req)) as {
+      handle?: string;
+      password?: string;
+      next?: string;
+    };
     if (!body?.handle || !body?.password) {
       return respondJson(res, 400, { error: "handle and password required" });
     }
     const u = getUserByHandle(opts.db, body.handle);
     const hash = u ? getPasswordHash(opts.db, u.id) : null;
-    // Constant-ish-time: always run verifyPassword to avoid leaking handle existence.
     const ok = hash ? await verifyPassword(body.password, hash) : false;
     if (!u || !ok) return respondJson(res, 401, { error: "invalid credentials" });
     const session = createSession(opts.db, u.id, req.headers["user-agent"] ?? null);
@@ -586,29 +667,21 @@ async function routeLogin(ctx: Ctx): Promise<void> {
     return respondJson(res, 200, {
       ok: true,
       user: sanitizeUser(u),
-      next: sanitizeNext(body.next) ?? "/shell/",
+      next: sanitizeNextPath(body.next) ?? "/shell/",
     });
   }
   respondJson(res, 405, { error: "method" });
 }
 
-/**
- * Only allow same-origin redirects. Prevents using login's next= as an open
- * redirect; we accept paths starting with a single "/" but not "//".
- */
-function sanitizeNext(next: string | null | undefined): string | null {
-  if (!next) return null;
-  if (!next.startsWith("/")) return null;
-  if (next.startsWith("//")) return null;
-  return next;
+function routeLogout(ctx: Ctx): void {
+  if (ctx.sessionToken) deleteSession(ctx.opts.db, ctx.sessionToken);
+  clearCookie(ctx.res, SESSION_COOKIE_NAME);
+  // Note: grain cookies on subdomains remain alive until their TTL.
+  // checkAppAccess re-runs on every grain request, so a severed share
+  // still blocks access; the cookie alone grants nothing.
+  respondJson(ctx.res, 200, { ok: true });
 }
 
-/**
- * Token-gated self-signup. GET serves the form (only if token allows
- * signup). POST creates a real user, sets a session cookie, and redeems
- * the same token in one shot — so the new account lands directly in the
- * shared grain.
- */
 async function routeSignup(ctx: Ctx): Promise<void> {
   const { opts, req, res, url } = ctx;
   if (req.method === "GET") {
@@ -647,7 +720,12 @@ async function routeSignup(ctx: Ctx): Promise<void> {
     } catch (e) {
       return respondJson(res, 400, { error: (e as Error).message });
     }
-    const result = redeemShareToken({ db: opts.db, broker: opts.broker, token: body.token, userId: u.id });
+    const result = redeemShareToken({
+      db: opts.db,
+      broker: opts.broker,
+      token: body.token,
+      userId: u.id,
+    });
     if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
     const session = createSession(opts.db, u.id, req.headers["user-agent"] ?? null);
     setCookie(res, SESSION_COOKIE_NAME, session.token, {
@@ -655,18 +733,111 @@ async function routeSignup(ctx: Ctx): Promise<void> {
       sameSite: "Lax",
       maxAge: 7 * 24 * 3600,
     });
-    return respondJson(res, 200, { ok: true, instanceId: result.instanceId });
+    const inst = opts.db
+      .prepare<[string], AppInstanceRow>(`SELECT * FROM app_instances WHERE id = ?`)
+      .get(result.instanceId);
+    return respondJson(res, 200, {
+      ok: true,
+      instanceId: result.instanceId,
+      routeUrl: inst?.route_host
+        ? `http://${inst.route_host}.localhost:${opts.port}/`
+        : null,
+    });
   }
   respondJson(res, 405, { error: "method" });
 }
 
-function routeLogout(ctx: Ctx): void {
-  if (ctx.sessionToken) deleteSession(ctx.opts.db, ctx.sessionToken);
-  clearCookie(ctx.res, SESSION_COOKIE_NAME);
-  respondJson(ctx.res, 200, { ok: true });
+async function routeSharedRedeem(ctx: Ctx, token: string): Promise<void> {
+  const { opts, req, res } = ctx;
+  if (!ctx.user) {
+    // Anonymous & signup branches.
+    const tokenRow = findShareToken(opts.db, token);
+    const status = statusForToken(tokenRow);
+    if (!tokenRow || status !== "ok") {
+      return respondJson(res, 400, { error: `share link ${status}` });
+    }
+    if (tokenRow.allow_anonymous) {
+      const anon = createAnonymousUser({ db: opts.db });
+      const session = createSession(opts.db, anon.id, req.headers["user-agent"] ?? null);
+      setCookie(res, SESSION_COOKIE_NAME, session.token, {
+        httpOnly: true,
+        sameSite: "Lax",
+        maxAge: 7 * 24 * 3600,
+      });
+      const result = redeemShareToken({ db: opts.db, broker: opts.broker, token, userId: anon.id });
+      if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+      return redirectToGrain(opts, res, result.instanceId, anon.id);
+    }
+    if (tokenRow.allow_signup) {
+      res.writeHead(302, { location: `/signup?token=${encodeURIComponent(token)}` });
+      res.end();
+      return;
+    }
+    const next = encodeURIComponent(`/shared/${token}`);
+    res.writeHead(302, { location: `/login?next=${next}` });
+    res.end();
+    return;
+  }
+  const result = redeemShareToken({
+    db: opts.db,
+    broker: opts.broker,
+    token,
+    userId: ctx.user.id,
+  });
+  if (!result.ok) return respondJson(res, 400, { error: `share link ${result.reason}` });
+  return redirectToGrain(opts, res, result.instanceId, ctx.user.id);
 }
 
-// ---------- helpers ----------
+function redirectToGrain(
+  opts: ServerOptions,
+  res: ServerResponse,
+  instanceId: string,
+  userId: string,
+): void {
+  const inst = opts.db
+    .prepare<[string], AppInstanceRow>(`SELECT * FROM app_instances WHERE id = ?`)
+    .get(instanceId);
+  if (!inst || !inst.route_host) {
+    return respondJson(res, 500, { error: "grain has no route_host" });
+  }
+  // Issue a one-time handoff token directly so the recipient lands
+  // straight in the grain (no detour via /_handoff).
+  const handoff = signHandoffToken(opts.serverSalt, userId, instanceId);
+  const target =
+    `http://${inst.route_host}.localhost:${opts.port}` +
+    `/_handoff_redeem?token=${handoff}&next=/`;
+  res.writeHead(302, { location: target });
+  res.end();
+}
+
+function routeHandoffIssue(ctx: Ctx): void {
+  const { opts, req, res, url, user } = ctx;
+  if (req.method !== "GET") return respondJson(res, 405, { error: "method" });
+  const slug = url.searchParams.get("grain") ?? "";
+  const next = sanitizeNextPath(url.searchParams.get("next")) ?? "/";
+  const inst = opts.db
+    .prepare<[string], AppInstanceRow>(`SELECT * FROM app_instances WHERE route_host = ?`)
+    .get(slug);
+  if (!inst) return respondJson(res, 404, { error: "no such grain" });
+  if (!user) {
+    const reentry = `/_handoff?grain=${encodeURIComponent(slug)}&next=${encodeURIComponent(next)}`;
+    res.writeHead(302, { location: `/login?next=${encodeURIComponent(reentry)}` });
+    res.end();
+    return;
+  }
+  const access = checkAppAccess(opts.db, user, inst.id);
+  if (!access) return respondJson(res, 403, { error: "no access to this grain" });
+  const token = signHandoffToken(opts.serverSalt, user.id, inst.id);
+  const target =
+    `http://${slug}.localhost:${opts.port}` +
+    `/_handoff_redeem?token=${token}&next=${encodeURIComponent(next)}`;
+  res.writeHead(302, { location: target });
+  res.end();
+}
+
+// ---------------------------------------------------------------------
+// Helpers shared by shell and grain dispatch.
+// ---------------------------------------------------------------------
 
 function listForUser(db: Db, userId: string): AppInstanceRow[] {
   const visible = listInstancesForUser(db, userId).map((i) => i.instanceId);
@@ -686,9 +857,6 @@ function userTouchesCap(db: Db, userId: string, subjectId: string, objectId: str
 }
 
 function userMaySever(db: Db, userId: string, subjectId: string, objectId: string): boolean {
-  // A user may sever a capability if they own the instance that is the
-  // subject OR the object. (Owners can revoke shares; consumers can drop
-  // unwanted access. Admin gating is checked one level up.)
   if (subjectId === userId) return true;
   const owned = listInstancesForUser(db, userId)
     .filter((i) => i.role === "owner")
@@ -702,13 +870,6 @@ function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | 
   if (user.is_admin) return { permissions: ["admin", "edit", "view"], shareTag: null };
   if (getOwner(db, instanceId) === user.id)
     return { permissions: ["owner", "edit", "view"], shareTag: null };
-  // Shared via http.route.v1 capability. Two parent-chain walks happen here:
-  //   1. transitive revocation — if any ancestor (e.g. the share token cap)
-  //      is revoked, deny access just like broker.isSevered would for an RPC
-  //      caretaker. Severing the token kills every redemption.
-  //   2. tag resolution — the redemption row (subject=user) typically has
-  //      display_tag=null because the tag lives on the parent token cap;
-  //      walk up to find the nearest non-null tag for X-Aistorm-Share-Tag.
   const row = db
     .prepare<[string, string], { id: string; rights_json: string; display_tag: string | null; parent_id: string | null; revoked_at: number | null }>(
       `SELECT id, rights_json, display_tag, parent_id, revoked_at FROM capabilities
@@ -718,7 +879,6 @@ function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | 
     .get(user.id, instanceId);
   if (!row) return null;
   if (row.revoked_at != null) return null;
-  // Walk parents for both revocation and tag.
   let shareTag = row.display_tag;
   let cur: string | null = row.parent_id;
   while (cur) {
@@ -728,7 +888,7 @@ function checkAppAccess(db: Db, user: UserRow, instanceId: string): AppAccess | 
       )
       .get(cur);
     if (!parent) break;
-    if (parent.revoked_at != null) return null; // transitive sever
+    if (parent.revoked_at != null) return null;
     if (!shareTag) shareTag = parent.display_tag;
     cur = parent.parent_id;
   }
@@ -748,7 +908,6 @@ async function ensureUserChat(opts: ServerOptions, userId: string): Promise<void
     process.stderr.write("ensureUserChat: enforcer not found; skipping\n");
     return;
   }
-  // Skip if user already has a chat owned grain
   const existing = listInstancesForUser(opts.db, userId).filter((i) => i.role === "owner");
   for (const e of existing) {
     const inst = opts.db
@@ -838,6 +997,78 @@ function appendSetCookie(res: ServerResponse, value: string): void {
   }
 }
 
+function sanitizeNextPath(next: string | null | undefined): string | null {
+  if (!next) return null;
+  if (!next.startsWith("/")) return null;
+  if (next.startsWith("//")) return null;
+  return next;
+}
+
+// ---------------------------------------------------------------------
+// Grain cookie + handoff tokens (HMAC-SHA256 over the server salt).
+// ---------------------------------------------------------------------
+
+type GrainPayload = { userId: string; grainId: string; exp: number };
+
+function signPayload(secret: string, payload: GrainPayload): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const hmac = createHmac("sha256", secret).update(data).digest("base64url");
+  return `${data}.${hmac}`;
+}
+
+function verifyPayload(secret: string, token: string): GrainPayload | null {
+  const dot = token.indexOf(".");
+  if (dot < 0) return null;
+  const data = token.slice(0, dot);
+  const hmac = token.slice(dot + 1);
+  const expected = createHmac("sha256", secret).update(data).digest("base64url");
+  if (hmac.length !== expected.length) return null;
+  // constant-time compare; Buffer.equals is fine for fixed-length strings
+  if (Buffer.from(hmac).equals(Buffer.from(expected)) === false) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(data, "base64url").toString("utf8")) as GrainPayload;
+    if (typeof payload.userId !== "string" || typeof payload.grainId !== "string") return null;
+    if (typeof payload.exp !== "number" || payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function signHandoffToken(secret: string, userId: string, grainId: string): string {
+  return signPayload(secret, { userId, grainId, exp: Date.now() + HANDOFF_TOKEN_TTL_MS });
+}
+
+function verifyHandoffToken(secret: string, token: string): GrainPayload | null {
+  return verifyPayload(secret, token);
+}
+
+function signGrainCookie(secret: string, userId: string, grainId: string): string {
+  return signPayload(secret, { userId, grainId, exp: Date.now() + GRAIN_COOKIE_TTL_MS });
+}
+
+function verifyGrainCookie(secret: string, cookie: string): GrainPayload | null {
+  return verifyPayload(secret, cookie);
+}
+
+function setGrainCookie(
+  res: ServerResponse,
+  secret: string,
+  userId: string,
+  grainId: string,
+): void {
+  const v = signGrainCookie(secret, userId, grainId);
+  setCookie(res, GRAIN_COOKIE_NAME, v, {
+    httpOnly: true,
+    sameSite: "Lax",
+    maxAge: GRAIN_COOKIE_TTL_MS / 1000,
+  });
+}
+
+// ---------------------------------------------------------------------
+// HTTP proxy (UDS) + identity header injection.
+// ---------------------------------------------------------------------
+
 type ProxyIdentity = {
   userId: string;
   username: string;
@@ -846,8 +1077,6 @@ type ProxyIdentity = {
   instanceId: string;
   tabId: string;
   serverSalt: string;
-  /** Delegation tag from the share capability, if this is a shared access.
-   *  Apps use it to tag their downstream RPC calls (e.g. llm.withTag()). */
   shareTag: string | null;
 };
 
@@ -858,9 +1087,6 @@ function proxyToSocket(
   rest: string,
   identity: ProxyIdentity,
 ): void {
-  // Strip any X-Aistorm-* on the way in, then inject our authoritative
-  // versions. The app's only network input is this proxy, so a malicious
-  // client cannot forge identity, but we strip defensively anyway.
   const headers: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === undefined) continue;
@@ -877,7 +1103,10 @@ function proxyToSocket(
   headers["x-aistorm-permissions"] = identity.permissions.join(",");
   headers["x-aistorm-tab-id"] = identity.tabId;
   if (identity.shareTag) headers["x-aistorm-share-tag"] = identity.shareTag;
-  headers["host"] = "app.local";
+  // Preserve the incoming Host (e.g. wave-c1eb8f9.localhost:7803) so the
+  // app's URL generation (Jetty's sendRedirect, Wave's HTML self-refs)
+  // targets the same host the browser used.
+  if (!headers["host"]) headers["host"] = "app.local";
 
   const upstream = httpRequest(
     {

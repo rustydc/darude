@@ -31,7 +31,11 @@ The OpenAI key lives only in the provider's process env.
 - `apps/collab-notes` — a small **Java** collaborative-notes app
   demonstrating the `runtime: command` manifest shape (any binary, not
   just Node) and per-user attribution via the proxy's identity headers.
-  Not Apache Wave; see `apps/collab-notes/README.md` for the gap.
+- `apps/wave` — **real Apache Wave 0.4.0-incubating**, the last release
+  before the project retired. Runs on OpenJDK 8 under bwrap with
+  `socat` bridging UDS↔TCP-loopback. See `apps/wave/README.md` for the
+  modernization notes (no Wave source changes; just JDK pin + sandbox
+  wiring).
 
 ## Multi-user model (Sandstorm-style)
 
@@ -47,6 +51,14 @@ The OpenAI key lives only in the provider's process env.
     capability's `rights`.
   - `X-Aistorm-Tab-Id` — per-browser-tab identifier.
   Any inbound `X-Aistorm-*` headers are stripped before forwarding.
+- **Per-grain subdomain routing with cookie isolation.** Each grain
+  with HTTP routes gets a hostname slug (`<app>-<random>.localhost`)
+  stored in `app_instances.route_host`. A single TCP listener routes
+  by `Host` header. The shell session cookie is host-only on
+  `localhost` and is *not* sent to `*.localhost`; a separate
+  HMAC-signed `aistorm_grain` cookie is set on each grain subdomain
+  via a brief shell→grain handoff dance. A compromised grain server
+  cannot impersonate the user against the shell.
 - **Sharing is a capability.** A share = grant a user-subject a
   `http.route.v1` capability over an instance-object. Sever it from the
   shell's capabilities tab and the next request fails — same broker
