@@ -61,7 +61,16 @@ export function buildBwrapArgv(spec: SandboxSpec): string[] {
     "--unshare-cgroup-try",
   ];
 
-  if (!spec.egress) args.push("--unshare-net");
+  if (!spec.egress) {
+    args.push("--unshare-net");
+    // Apps with --unshare-net land in a fresh netns with `lo` down. They
+    // need CAP_NET_ADMIN to bring it up (so things like socat on 127.0.0.1
+    // work — see apps/wave/start.sh). bwrap drops all caps by default when
+    // run as root (its privileged-mode default), so we have to ask for the
+    // one we need back. The cap is scoped to the unshared netns owned by
+    // the new userns, so it grants no authority on the host.
+    args.push("--cap-add", "CAP_NET_ADMIN");
+  }
 
   args.push(
     "--ro-bind", "/usr", "/usr",
