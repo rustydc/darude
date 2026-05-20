@@ -70,7 +70,7 @@
 <body>
 <header>
   <h1>Basic Chat</h1>
-  <span class="muted">capability-runtime MVP · llm → enforcer → openai</span>
+  <span class="muted" id="who">…</span>
 </header>
 <main id="log"></main>
 <footer>
@@ -86,7 +86,23 @@
   const input = document.getElementById("input");
   const sendBtn = document.getElementById("send");
   const err = document.getElementById("err");
+  const who = document.getElementById("who");
   let conversationId = null;
+
+  async function loadWhoami() {
+    try {
+      const r = await fetch("/api/whoami");
+      const u = await r.json();
+      who.textContent = `${u.displayName} (@${u.username}) · perms: ${u.permissions.join(",") || "—"}`;
+      // Read-only viewers should know they can't post.
+      if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
+        input.disabled = true; sendBtn.disabled = true;
+        input.placeholder = "read-only access";
+      }
+    } catch {
+      who.textContent = "(identity unavailable)";
+    }
+  }
 
   async function listConvs() {
     const r = await fetch("/api/conversations");
@@ -148,6 +164,7 @@
       send();
     }
   });
+  loadWhoami();
   listConvs();
 </script>
 </body>

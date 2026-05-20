@@ -41,6 +41,10 @@ export type GrantParams = {
   rights?: string[];
   parentId?: string;
   logical?: string;
+  /** Human-readable label attached to this delegation hop. The audit log
+   *  shows it inline; the shell UI joins parent chains to render the full
+   *  attribution path. Severable independently of the parent. */
+  displayTag?: string | null;
 };
 
 export type CaretakerParams = {
@@ -75,6 +79,9 @@ export type CaretakerContext = {
   interface: string;
   target: unknown;
   sessionId: string | null;
+  /** From the capability row's display_tag. Caretakers include it in their
+   *  audit emissions; the shell UI renders it next to the subject name. */
+  displayTag: string | null;
 };
 
 export type CaretakerFactory = (broker: Broker, ctx: CaretakerContext) => RpcTarget;
@@ -117,8 +124,8 @@ export class Broker {
       .prepare(
         `INSERT INTO capabilities (
           id, subject_id, object_id, interface, rights_json,
-          parent_id, logical, created_at, expires_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          parent_id, logical, display_tag, created_at, expires_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
       .run(
         id,
@@ -128,6 +135,7 @@ export class Broker {
         JSON.stringify(params.rights ?? []),
         params.parentId ?? null,
         params.logical ?? null,
+        params.displayTag ?? null,
         createdAt,
       );
     if (params.parentId) this.parentOf.set(id, params.parentId);
@@ -138,6 +146,36 @@ export class Broker {
       interface: params.interface,
     });
     return id;
+  }
+
+  /**
+   * Find or create a tagged child capability under `parentCapId`. Tagged
+   * children let callers attribute calls ("alice [agent]"), and are
+   * severable independently of the parent. We cache by (parent, tag) so
+   * the chat app's per-user tagging doesn't spam the DB.
+   */
+  findOrCreateTaggedChild(params: {
+    parentCapId: string;
+    tag: string;
+    subjectId: string;
+    objectId: string;
+    interface: string;
+  }): string {
+    const existing = this.db
+      .prepare<[string, string], { id: string; revoked_at: number | null }>(
+        `SELECT id, revoked_at FROM capabilities
+         WHERE parent_id = ? AND display_tag = ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(params.parentCapId, params.tag);
+    if (existing && existing.revoked_at === null) return existing.id;
+    return this.grantCapability({
+      subjectId: params.subjectId,
+      objectId: params.objectId,
+      interface: params.interface,
+      parentId: params.parentCapId,
+      displayTag: params.tag,
+    });
   }
 
   /**
@@ -157,6 +195,7 @@ export class Broker {
       interface: row.interface,
       target: params.target,
       sessionId: params.sessionId ?? null,
+      displayTag: row.display_tag,
     });
   }
 

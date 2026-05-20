@@ -1,12 +1,11 @@
 /**
- * First-run seeding for the MVP demo.
+ * First-run seeding for the MVP demo, multi-user variant.
  *
- * If the control DB has no app instances, install the three MVP apps from
- * the workspace `apps/` directory, wire them in the expected chain
- * (chat -> enforcer -> provider), and bind the OpenAI key for the provider
- * if AISTORM_OPENAI_KEY is present in platformd's env.
+ * On a fresh DB, install the two SHARED apps — provider + enforcer — as
+ * platform-owned infrastructure. Chat is per-user and is provisioned at
+ * signup time (see users.provisionUserChat).
  *
- * Idempotent: a no-op once instances exist.
+ * Idempotent: a no-op once the shared infrastructure exists.
  */
 
 import { join } from "node:path";
@@ -14,16 +13,22 @@ import type { Db } from "./db.js";
 import type { Broker } from "./broker.js";
 import { installApp, createInstance, setInstanceSecret } from "./install.js";
 
-export function seedIfEmpty(opts: {
+export type SeedResult = {
+  seeded: boolean;
+  provider?: string;
+  enforcer?: string;
+};
+
+export function seedSharedInfrastructure(opts: {
   db: Db;
   broker: Broker;
   workspaceRoot: string;
   dataDir: string;
-}): { seeded: boolean; instances: Record<string, string> } {
+}): SeedResult {
   const count = opts.db
     .prepare<[], { c: number }>(`SELECT COUNT(*) AS c FROM app_instances`)
     .get()!.c;
-  if (count > 0) return { seeded: false, instances: {} };
+  if (count > 0) return { seeded: false };
 
   const provPkg = installApp({
     db: opts.db,
@@ -35,40 +40,23 @@ export function seedIfEmpty(opts: {
     workspaceRoot: opts.workspaceRoot,
     appDir: join(opts.workspaceRoot, "apps/llm-enforcer"),
   });
-  const chatPkg = installApp({
-    db: opts.db,
-    workspaceRoot: opts.workspaceRoot,
-    appDir: join(opts.workspaceRoot, "apps/basic-chat"),
-  });
 
   const provider = createInstance({ db: opts.db, pkg: provPkg, dataDir: opts.dataDir });
   const enforcer = createInstance({ db: opts.db, pkg: enfPkg, dataDir: opts.dataDir });
-  const chat = createInstance({ db: opts.db, pkg: chatPkg, dataDir: opts.dataDir });
 
-  // Wire the chain. Egress for provider only.
-  // provider gets net.egress -> platform.egress (no caretaker; sandbox enforces).
   opts.broker.grantCapability({
     subjectId: provider.instanceId,
     objectId: "platform.egress",
     interface: "egress",
     logical: "net",
   });
-  // enforcer requires llm.chat.v1 from provider
   opts.broker.grantCapability({
     subjectId: enforcer.instanceId,
     objectId: provider.instanceId,
     interface: "llm.chat.v1",
     logical: "llm",
   });
-  // chat requires llm.chat.v1 from enforcer
-  opts.broker.grantCapability({
-    subjectId: chat.instanceId,
-    objectId: enforcer.instanceId,
-    interface: "llm.chat.v1",
-    logical: "llm",
-  });
 
-  // OpenAI key (if provided)
   const openaiKey = process.env["AISTORM_OPENAI_KEY"] ?? process.env["OPENAI_API_KEY"];
   if (openaiKey) {
     setInstanceSecret({
@@ -91,10 +79,20 @@ export function seedIfEmpty(opts: {
 
   return {
     seeded: true,
-    instances: {
-      provider: provider.instanceId,
-      enforcer: enforcer.instanceId,
-      chat: chat.instanceId,
-    },
+    provider: provider.instanceId,
+    enforcer: enforcer.instanceId,
   };
+}
+
+/** Find the platform-shared enforcer instance id, or null if not seeded. */
+export function findEnforcerInstance(db: Db): string | null {
+  const row = db
+    .prepare<[], { id: string }>(
+      `SELECT i.id FROM app_instances i
+       JOIN app_packages p ON p.id = i.package_id
+       WHERE p.manifest_json LIKE '%"id":"llm-enforcer"%'
+       ORDER BY i.created_at ASC LIMIT 1`,
+    )
+    .get();
+  return row?.id ?? null;
 }

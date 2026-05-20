@@ -1,7 +1,11 @@
 # Panopticon
 
-Capability App Runtime — MVP build. The design lives in
-[`docs/plan.md`](docs/plan.md); this README is the operator's view.
+Capability App Runtime — MVP build, **with multi-user auth** (this branch).
+The design lives in [`docs/plan.md`](docs/plan.md); this README is the
+operator's view.
+
+The basic single-tenant runtime is on branch `claude/build-new-feature-jZxXM`;
+this branch (`claude/multiuser-auth`) layers Sandstorm-style auth on top.
 
 ```text
 chat app ──llm.chat.v1──> enforcer ──llm.chat.v1──> provider ──HTTPS──> OpenAI
@@ -25,31 +29,75 @@ The OpenAI key lives only in the provider's process env.
   `llm.chat.v1`. Budget ledger is private state.
 - `apps/basic-chat` — pure consumer; HTTP UI; no egress.
 
+## Multi-user model (Sandstorm-style)
+
+- **The shell owns all auth.** Apps have no login pages, see no passwords.
+- **Grains are per-user.** Provider + enforcer are platform-shared. Each
+  user gets their own chat grain on signup.
+- **Per-request identity reaches apps as HTTP headers** injected by the
+  `/app/<id>/*` reverse proxy:
+  - `X-Aistorm-User-Id` — opaque, **per-instance** (unlinkable across
+    grains), derived from a server salt + instance id + user id.
+  - `X-Aistorm-Username`, `X-Aistorm-Display-Name`
+  - `X-Aistorm-Permissions` — comma-separated, from the `http.route.v1`
+    capability's `rights`.
+  - `X-Aistorm-Tab-Id` — per-browser-tab identifier.
+  Any inbound `X-Aistorm-*` headers are stripped before forwarding.
+- **Sharing is a capability.** A share = grant a user-subject a
+  `http.route.v1` capability over an instance-object. Sever it from the
+  shell's capabilities tab and the next request fails — same broker
+  machinery as the app-to-app caps.
+- **Delegation tags.** A capability row carries an optional
+  `display_tag` ("agent", "automation", "review link"). Shares can be
+  labeled; apps can label sub-caps via `cap.withTag(name)`. The audit
+  log shows the tag inline ("alice [agent]"); tagged children are
+  severable independently of the parent, so revoking the [agent] sub-cap
+  does not revoke alice's own direct access.
+- **Sharing by URL (Sandstorm-style).** Owner generates `/shared/<token>`
+  with permissions + an optional tag; the URL itself is the capability.
+  Each recipient who clicks it creates a CHILD capability row parented
+  to the token's row. Revoke a single recipient by severing their child
+  cap; revoke the link itself by severing the parent — the membrane's
+  transitive sever drops every redemption at once.
+- **Anonymous redemption + signup-via-link.** When the link is created
+  the owner can mark `allowAnonymous` (logged-out visitors get an
+  ephemeral anonymous user + session, distinct opaque per-instance id
+  per visitor, still unlinkable across grains) and/or `allowSignup`
+  (logged-out visitors land on a token-gated signup form that creates a
+  real account and redeems in one shot). Default is login-required.
+- **Ambient vs. consent.** The per-instance opaque user id, username,
+  display name, permissions, and tab id are ambient. Richer info (email,
+  picture, cross-grain identity) would go through a separately-granted
+  `user.identity.v1` capability — designed but not implemented yet.
+
 ## Quickstart
 
 ```sh
 pnpm install
 pnpm build
 
-# The four de-risking membrane invariants (step 3):
-#   (a) mint, (b) sever, (c) transitive delegation, (d) peer-to-peer unprotected
+# The four de-risking membrane invariants:
 pnpm membrane:check
 
-# End-to-end MVP success criterion (drives the whole chain under bwrap with
-# a fake OpenAI provider, validates audit + sever):
+# End-to-end multi-user success criterion (provisions admin + bob, shares
+# alice's chat with view-only access, severs the share):
 pnpm e2e
 
-# Run platformd for real (fake mode, no key required):
+# Run platformd. First boot prints a setup URL on stdout — visit it to
+# create the admin. From then on, sessions are cookies.
 AISTORM_FAKE_OPENAI=1 pnpm platformd
-# then open http://127.0.0.1:7777/shell/
+#   → http://127.0.0.1:7777/setup?token=...   (one-time, create admin)
+#   → http://127.0.0.1:7777/login             (subsequent logins)
+#   → http://127.0.0.1:7777/shell/            (admin shell, after login)
 
 # With a real OpenAI key:
 OPENAI_API_KEY=sk-... pnpm platformd
 ```
 
-The shell UI at `/shell/` lists instances, capabilities (with a sever
-button), and the audit log. The chat UI is at `/app/<chat-instance-id>/`,
-linked from the instances tab.
+The shell UI at `/shell/` lists the current user's instances (or all,
+if admin), the membrane's capabilities (with a sever button), and the
+audit log. The chat UI is at `/app/<chat-instance-id>/`, linked from the
+instances tab.
 
 ## How it maps to the plan
 

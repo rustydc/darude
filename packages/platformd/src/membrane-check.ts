@@ -291,6 +291,83 @@ async function runChecks(): Promise<CheckResult[]> {
     sideX.abort?.(new Error("end of check (d)"));
   }
 
+  // -------------------------------------------------------------------------
+  // (e) TAGGED — withTag() produces a severable child carrying an
+  //     attribution label. The child appears in audit_events with its
+  //     display_tag joined; severing it alone does NOT break the parent.
+  // -------------------------------------------------------------------------
+  {
+    const caretaker = broker.mintCaretaker({
+      subjectId: "stub-app",
+      objectId: "stub-resource",
+      interface: "stub.v1",
+      target: resource,
+      sessionId: "sess-e",
+    });
+    const parentCap = broker
+      .listCapabilities()
+      .filter((c) => c.subject_id === "stub-app")[0]!;
+
+    const [appSide, platformSide] = createMemoryTransportPair();
+    const _ps = new RpcSession(platformSide, caretaker);
+    const appSession = new RpcSession<{ ping(l: string): Promise<string>; withTag(t: string): Promise<{ ping(l: string): Promise<string> }> }>(appSide);
+    const stub = appSession.getRemoteMain();
+
+    // Get a tagged child. The same call twice with the same tag should reuse
+    // the same capability row.
+    const taggedA = await stub.withTag("agent");
+    const taggedB = await stub.withTag("agent");
+    const taggedRows = db
+      .prepare<[string, string], { c: number }>(
+        `SELECT COUNT(*) AS c FROM capabilities WHERE parent_id = ? AND display_tag = ?`,
+      )
+      .get(parentCap.id, "agent")!;
+
+    await taggedA.ping("hi from tagged");
+    void taggedB; // suppress unused
+
+    // Verify the audit row for the tagged call has the join showing display_tag.
+    const tagRow = db
+      .prepare<[], { display_tag: string | null; status: string }>(
+        `SELECT c.display_tag, e.status
+         FROM audit_events e
+         LEFT JOIN capabilities c ON c.id = e.caretaker_id
+         WHERE c.display_tag = 'agent' AND e.operation = 'ping'
+         ORDER BY e.ts DESC LIMIT 1`,
+      )
+      .get();
+
+    // Sever the tagged child; the untagged parent must still work.
+    const childCap = db
+      .prepare<[string, string], { id: string }>(
+        `SELECT id FROM capabilities WHERE parent_id = ? AND display_tag = ?`,
+      )
+      .get(parentCap.id, "agent")!;
+    broker.sever(childCap.id, "test");
+
+    let taggedThrew = false;
+    try { await taggedA.ping("after-sever"); } catch { taggedThrew = true; }
+
+    // Untagged sibling on the parent should still work.
+    let parentStillWorks = false;
+    try { await stub.ping("parent-check"); parentStillWorks = true; } catch { /* ignore */ }
+
+    const ok =
+      taggedRows.c === 1 &&
+      !!tagRow && tagRow.display_tag === "agent" && tagRow.status === "ok" &&
+      taggedThrew && parentStillWorks;
+    results.push({
+      name: "(e) TAGGED — withTag mints a severable, cached, attribution-bearing child",
+      pass: ok,
+      detail: ok
+        ? `cap_rows_for_(parent,tag)=${taggedRows.c} audit_tag=${tagRow?.display_tag} tagged_sever_didnt_break_parent=${parentStillWorks}`
+        : `cap_rows=${taggedRows.c} audit_tag=${tagRow?.display_tag} taggedThrew=${taggedThrew} parentOk=${parentStillWorks}`,
+    });
+
+    appSession.drain().catch(() => {});
+    appSide.abort?.(new Error("end of check (e)"));
+  }
+
   return results;
 }
 

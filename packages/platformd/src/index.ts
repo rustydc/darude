@@ -4,17 +4,18 @@
  * Boots the control plane: opens the control SQLite DB, instantiates the
  * broker, the supervisor (which manages app subprocesses under bubblewrap),
  * and the HTTP server (which hosts the shell UI, the JSON admin API, and
- * the per-app HTTP reverse proxy).
+ * the per-app HTTP reverse proxy with Sandstorm-style identity headers).
  */
 
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
 import { openDb } from "./db.js";
 import { Broker } from "./broker.js";
 import { registerCoreCaretakers } from "./caretakers.js";
 import { Supervisor } from "./supervisor.js";
 import { startHttpServer } from "./server.js";
-import { seedIfEmpty } from "./seed.js";
+import { seedSharedInfrastructure } from "./seed.js";
 
 async function main(): Promise<void> {
   const dataDir = process.env["AISTORM_DATA_DIR"] ?? join(homedir(), ".aistorm");
@@ -29,25 +30,33 @@ async function main(): Promise<void> {
   const broker = new Broker(db);
   registerCoreCaretakers(broker);
 
-  // Platform-egress sentinel object — capabilities that mean "this app may
-  // reach the net" point at this row. The sandbox is the enforcer; the row
-  // exists so audit and listing have a referent to join against.
+  // Platform-egress sentinel object
   db.prepare(
     `INSERT OR IGNORE INTO objects (id, type, name, metadata_json, created_at) VALUES (?, ?, ?, '{}', ?)`,
   ).run("platform.egress", "platform_resource", "net.egress", Date.now());
 
-  const seeded = seedIfEmpty({ db, broker, workspaceRoot, dataDir });
+  const serverSalt = ensureServerSalt(db);
+
+  const seeded = seedSharedInfrastructure({ db, broker, workspaceRoot, dataDir });
   if (seeded.seeded) {
-    process.stdout.write(`platformd: seeded MVP apps:\n`);
-    for (const [k, v] of Object.entries(seeded.instances)) {
-      process.stdout.write(`  ${k} = ${v}\n`);
-    }
+    process.stdout.write(
+      `platformd: seeded shared infrastructure (provider=${seeded.provider?.slice(0, 8)}, enforcer=${seeded.enforcer?.slice(0, 8)})\n`,
+    );
   }
 
   const supervisor = new Supervisor({ db, broker, dataDir, workspaceRoot });
   await supervisor.start();
 
-  await startHttpServer({ db, broker, supervisor, port, host: "127.0.0.1" });
+  await startHttpServer({
+    db,
+    broker,
+    supervisor,
+    port,
+    host: "127.0.0.1",
+    workspaceRoot,
+    dataDir,
+    serverSalt,
+  });
 
   const shutdown = async (signal: string): Promise<void> => {
     process.stdout.write(`\nplatformd: received ${signal}, shutting down\n`);
@@ -58,9 +67,17 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
+function ensureServerSalt(db: ReturnType<typeof openDb>): string {
+  const existing = db
+    .prepare<[], { value: string }>(`SELECT value FROM schema_meta WHERE key = 'server_salt'`)
+    .get();
+  if (existing) return existing.value;
+  const salt = randomBytes(32).toString("base64url");
+  db.prepare(`INSERT INTO schema_meta (key, value) VALUES ('server_salt', ?)`).run(salt);
+  return salt;
+}
+
 function findWorkspaceRoot(): string {
-  // Walk upward from this module's directory looking for pnpm-workspace.yaml.
-  // Falls back to two levels up from dist/ (which is what the build produces).
   const here = resolve(new URL("..", import.meta.url).pathname);
   return resolve(here, "..", "..");
 }

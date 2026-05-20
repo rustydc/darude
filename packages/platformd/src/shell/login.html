@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Panopticon · log in</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root { color-scheme: light dark; --fg:#1a1a1a; --muted:#6a6a6a; --bg:#f7f7f7; --card:#fff; --border:#e5e5e5; --accent:#2563eb; --danger:#b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#f0f0f0; --muted:#a0a0a0; --bg:#121212; --card:#1c1c1c; --border:#2a2a2a; } }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 24px 28px; width: min(360px, 92vw); }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { font-size: 12px; color: var(--muted); margin-bottom: 18px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+  button { width: 100%; margin-top: 16px; padding: 8px 14px; border: none; background: var(--accent); color: white; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: 0.5; }
+  .err { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 1em; }
+</style>
+</head>
+<body>
+<form class="card" id="form">
+  <h1>Panopticon</h1>
+  <div class="sub">log in to continue</div>
+  <label>handle</label>
+  <input id="handle" autocomplete="username" autofocus required pattern="[a-z0-9_-]{2,32}" />
+  <label>password</label>
+  <input id="password" type="password" autocomplete="current-password" required />
+  <button type="submit">log in</button>
+  <div class="err" id="err"></div>
+</form>
+<script>
+  const f = document.getElementById("form");
+  const err = document.getElementById("err");
+  const params = new URLSearchParams(location.search);
+  const next = params.get("next");
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    const handle = document.getElementById("handle").value;
+    const password = document.getElementById("password").value;
+    const r = await fetch("/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ handle, password, next }),
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      err.textContent = j.error || ("error " + r.status);
+      return;
+    }
+    const j = await r.json().catch(() => ({}));
+    location.href = j.next || "/shell/";
+  });
+</script>
+</body>
+</html>

@@ -26,6 +26,7 @@ export type CapabilityRow = {
   rights_json: string;
   parent_id: string | null;
   logical: string | null;
+  display_tag: string | null;
   created_at: number;
   expires_at: number | null;
   revoked_at: number | null;
