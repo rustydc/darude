@@ -30,7 +30,8 @@ import {
 import type { Db, AppInstanceRow } from "./db.js";
 import type { Broker } from "./broker.js";
 import type { Supervisor } from "./supervisor.js";
-import { setInstanceSecret } from "./install.js";
+import { resolve as resolvePath } from "node:path";
+import { setInstanceSecret, installApp, createInstance } from "./install.js";
 import {
   SESSION_COOKIE_NAME,
   TAB_COOKIE_NAME,
@@ -50,6 +51,7 @@ import {
   getPasswordHash,
   listUsers,
   getOwner,
+  setOwner,
   listInstancesForUser,
   computeAppUserId,
   provisionUserChat,
@@ -229,6 +231,49 @@ async function dispatch(
 
   if (path === "/api/users" && method === "GET" && user.is_admin) {
     return respondJson(res, 200, listUsers(opts.db).map(sanitizeUser));
+  }
+
+  // Install an app package from a local workspace directory AND optionally
+  // provision an owned instance in one call. Admin-only. (Install-from-Git
+  // and a build sandbox are still deferred; this is the local-workspace path.)
+  if (path === "/api/apps" && method === "POST" && user.is_admin) {
+    const body = (await readJsonBody(req)) as {
+      appDir?: string;
+      ownerId?: string;
+      provision?: boolean;
+    };
+    if (!body?.appDir) return respondJson(res, 400, { error: "appDir required" });
+    const wsRoot = resolvePath(opts.workspaceRoot);
+    const abs = resolvePath(wsRoot, body.appDir);
+    if (!abs.startsWith(wsRoot + "/") && abs !== wsRoot) {
+      return respondJson(res, 400, { error: "appDir must be inside workspace" });
+    }
+    let pkg;
+    try {
+      pkg = installApp({ db: opts.db, workspaceRoot: wsRoot, appDir: abs });
+    } catch (e) {
+      return respondJson(res, 400, { error: (e as Error).message });
+    }
+    let instanceId: string | undefined;
+    if (body.provision !== false) {
+      const ownerId = body.ownerId ?? user.id;
+      const inst = createInstance({ db: opts.db, pkg, dataDir: opts.dataDir });
+      setOwner(opts.db, inst.instanceId, ownerId);
+      instanceId = inst.instanceId;
+      const row = opts.db
+        .prepare<[string], AppInstanceRow>(`SELECT * FROM app_instances WHERE id = ?`)
+        .get(inst.instanceId)!;
+      try {
+        await opts.supervisor.startInstance(row);
+      } catch (e) {
+        process.stderr.write(`provision: startInstance failed: ${(e as Error).message}\n`);
+      }
+    }
+    return respondJson(res, 200, {
+      packageId: pkg.packageId,
+      instanceId,
+      manifest: pkg.manifest,
+    });
   }
 
   if (path === "/api/users" && method === "POST" && user.is_admin) {

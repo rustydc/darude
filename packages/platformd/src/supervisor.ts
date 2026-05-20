@@ -171,15 +171,16 @@ export class Supervisor {
     };
     if (httpSocketPath) env["AISTORM_HTTP_SOCKET"] = "/aistorm/run/http.sock";
 
+    const command = manifestCommand(manifest);
     const argv = buildBwrapArgv({
-      nodeBinary: process.execPath,
+      command,
       workspaceRoot: this.opts.workspaceRoot,
       appDir: appDirRel,
-      entrypoint: manifest.runtime.entrypoint,
       stateDir: row.state_path,
       runDir,
       egress,
       env,
+      ...(manifest.runtime.binds ? { extraReadonlyBinds: manifest.runtime.binds } : {}),
     });
 
     process.stdout.write(
@@ -210,10 +211,28 @@ export class Supervisor {
       }
     });
 
-    // Wait for handshake, but timebox so a hung child doesn't hang the run.
+    // Readiness: apps with provides or non-egress requires must complete a
+    // Cap'n Web handshake (BootstrapApi.handshake fires readyResolve). Apps
+    // with neither — pure HTTP apps like collab-notes — can't do that
+    // handshake (no RPC client) so we instead poll for their HTTP socket.
+    const needsHandshake = manifestNeedsRpc(manifest);
+    let httpReadyTimer: NodeJS.Timeout | null = null;
+    if (!needsHandshake && httpSocketPath) {
+      httpReadyTimer = setInterval(() => {
+        if (existsSync(httpSocketPath)) {
+          state.status = "ready";
+          if (state.readyResolve) {
+            state.readyResolve();
+            state.readyResolve = null;
+            state.readyReject = null;
+          }
+          if (httpReadyTimer) clearInterval(httpReadyTimer);
+        }
+      }, 200);
+    }
     const timeout = setTimeout(() => {
       if (state.status === "starting" && state.readyReject) {
-        state.readyReject(new Error("handshake timeout"));
+        state.readyReject(new Error(needsHandshake ? "handshake timeout" : "http socket never appeared"));
         state.readyResolve = null;
         state.readyReject = null;
       }
@@ -222,6 +241,7 @@ export class Supervisor {
       await readyPromise;
     } finally {
       clearTimeout(timeout);
+      if (httpReadyTimer) clearInterval(httpReadyTimer);
     }
   }
 
@@ -387,6 +407,27 @@ class BootstrapApi extends RpcTarget {
 function manifestEgress(manifest: Manifest): boolean {
   const net = manifest.requires?.["net"];
   return net?.kind === "egress" && net.enabled === true;
+}
+
+/** Translate the manifest's runtime spec into the argv that bwrap will exec. */
+function manifestCommand(manifest: Manifest): string[] {
+  if (manifest.runtime.type === "node") {
+    return [process.execPath, manifest.runtime.entrypoint];
+  }
+  return manifest.runtime.command;
+}
+
+/** True iff the app needs to do a Cap'n Web handshake on the cap socket
+ *  — i.e. it provides an interface OR requires one (egress doesn't count;
+ *  it's enforced by the sandbox, not a caretaker). Pure-HTTP apps that
+ *  don't need RPC return false; the supervisor signals readiness from
+ *  the appearance of their http socket instead. */
+function manifestNeedsRpc(manifest: Manifest): boolean {
+  if ((manifest.provides ?? []).length > 0) return true;
+  for (const r of Object.values(manifest.requires ?? {})) {
+    if (r.kind === "interface") return true;
+  }
+  return false;
 }
 
 function topologicalOrder(db: Db, instances: AppInstanceRow[]): AppInstanceRow[] {

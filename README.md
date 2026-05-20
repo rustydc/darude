@@ -28,6 +28,10 @@ The OpenAI key lives only in the provider's process env.
 - `apps/llm-enforcer` — no secret, no egress; provides AND consumes
   `llm.chat.v1`. Budget ledger is private state.
 - `apps/basic-chat` — pure consumer; HTTP UI; no egress.
+- `apps/collab-notes` — a small **Java** collaborative-notes app
+  demonstrating the `runtime: command` manifest shape (any binary, not
+  just Node) and per-user attribution via the proxy's identity headers.
+  Not Apache Wave; see `apps/collab-notes/README.md` for the gap.
 
 ## Multi-user model (Sandstorm-style)
 

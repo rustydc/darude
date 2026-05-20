@@ -24,6 +24,8 @@ importers:
         specifier: 5.6.3
         version: 5.6.3
 
+  apps/collab-notes: {}
+
   apps/llm-enforcer:
     dependencies:
       '@aistorm/runtime':
