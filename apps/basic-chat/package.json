@@ -1,5 +1,5 @@
 {
-  "name": "@aistorm/basic-chat",
+  "name": "@noisestorm/basic-chat",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(({cpSync,mkdirSync})=>{mkdirSync('dist/public',{recursive:true});cpSync('public','dist/public',{recursive:true});})\""
   },
   "dependencies": {
-    "@aistorm/runtime": "workspace:*",
+    "@darude/runtime": "workspace:*",
     "capnweb": "0.8.0"
   },
   "devDependencies": {

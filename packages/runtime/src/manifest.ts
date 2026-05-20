@@ -1,5 +1,5 @@
 /**
- * App manifest (aistorm.app.yaml) schema. Heterogeneous `requires:` is
+ * App manifest (darude.app.yaml) schema. Heterogeneous `requires:` is
  * intentional — interface capabilities and platform capabilities (currently
  * just `net.egress`) are treated uniformly.
  */

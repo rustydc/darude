@@ -23,7 +23,7 @@ import { CapabilityRevokedError } from "./broker.js";
 import type {
   LlmChatRequest,
   LlmChatResponse,
-} from "@aistorm/runtime/interfaces/llm-chat-v1";
+} from "@darude/runtime/interfaces/llm-chat-v1";
 
 // ---------- stub.v1 (de-risking interface; not used by real apps) ----------
 

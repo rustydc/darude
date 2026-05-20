@@ -1,5 +1,5 @@
 {
-  "name": "@aistorm/platformd",
+  "name": "@darude/platformd",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -15,7 +15,7 @@
     "test": "node dist/membrane-check.js"
   },
   "dependencies": {
-    "@aistorm/runtime": "workspace:*",
+    "@darude/runtime": "workspace:*",
     "better-sqlite3": "11.7.0",
     "capnweb": "0.8.0",
     "yaml": "2.6.1"

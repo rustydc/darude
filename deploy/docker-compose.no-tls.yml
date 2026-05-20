@@ -1,0 +1,33 @@
+# Darude only, no Caddy. Bind 127.0.0.1:7777 for an external reverse
+# proxy (your existing nginx/Caddy/Traefik with TLS) to forward into.
+#
+#   sudo docker compose -f docker-compose.no-tls.yml up -d
+#
+# Then point your existing reverse proxy at 127.0.0.1:7777 with a
+# `server_name darude.example.com *.darude.example.com` vhost. See
+# deploy/nginx-darude.conf for a working snippet.
+
+services:
+  darude:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # bwrap needs to create user namespaces inside the container.
+    privileged: true
+    environment:
+      DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
+      DARUDE_PUBLIC_SCHEME: https
+      DARUDE_PUBLIC_PORT: "0"        # 443 implicit (TLS terminated upstream)
+      DARUDE_TRUST_PROXY: "1"        # honor X-Forwarded-Host / -Proto
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DARUDE_FAKE_OPENAI: ${DARUDE_FAKE_OPENAI:-}
+    volumes:
+      - darude_data:/opt/darude/data
+    ports:
+      # Only the host's reverse proxy reaches it. Not exposed to the
+      # outside world.
+      - "127.0.0.1:7777:7777"
+    restart: unless-stopped
+
+volumes:
+  darude_data:

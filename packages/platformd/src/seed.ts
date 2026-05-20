@@ -57,7 +57,7 @@ export function seedSharedInfrastructure(opts: {
     logical: "llm",
   });
 
-  const openaiKey = process.env["AISTORM_OPENAI_KEY"] ?? process.env["OPENAI_API_KEY"];
+  const openaiKey = process.env["DARUDE_OPENAI_KEY"] ?? process.env["OPENAI_API_KEY"];
   if (openaiKey) {
     setInstanceSecret({
       db: opts.db,
@@ -67,11 +67,11 @@ export function seedSharedInfrastructure(opts: {
       value: openaiKey,
     });
   }
-  if (process.env["AISTORM_FAKE_OPENAI"] === "1") {
+  if (process.env["DARUDE_FAKE_OPENAI"] === "1") {
     setInstanceSecret({
       db: opts.db,
       instanceId: provider.instanceId,
-      env: "AISTORM_FAKE_OPENAI",
+      env: "DARUDE_FAKE_OPENAI",
       kind: "flag",
       value: "1",
     });

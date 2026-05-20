@@ -4,7 +4,7 @@
  * Install-from-Git is deferred (it is arbitrary code execution and needs its
  * own sandbox), so installs are from a local workspace directory. The flow:
  *
- *   1. readManifest(dir): parse aistorm.app.yaml into a Manifest.
+ *   1. readManifest(dir): parse darude.app.yaml into a Manifest.
  *   2. installApp(dir): write app_packages + app_instances rows; create the
  *      instance's run + state dirs on disk.
  *   3. wireApp(...): for each `requires:` entry, write a capabilities row
@@ -21,7 +21,7 @@ import { randomUUID, randomBytes } from "node:crypto";
 import { readFileSync, mkdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { validateManifest, type Manifest } from "@aistorm/runtime";
+import { validateManifest, type Manifest } from "@darude/runtime";
 import type { Db } from "./db.js";
 
 export type InstalledPackage = {
@@ -44,7 +44,7 @@ export type InstalledInstance = {
 };
 
 export function readManifest(appDir: string): Manifest {
-  const raw = readFileSync(join(appDir, "aistorm.app.yaml"), "utf8");
+  const raw = readFileSync(join(appDir, "darude.app.yaml"), "utf8");
   const parsed = parseYaml(raw) as unknown;
   return validateManifest(parsed);
 }

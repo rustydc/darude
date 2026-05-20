@@ -6,15 +6,15 @@
  * The trust terminus: the secret and outbound network capability live here
  * and nowhere else. Compromise scope is that one key and the prompts that
  * transit through. The chat app and enforcer cannot see this code's process,
- * its env, or anything in /aistorm/state on this instance.
+ * its env, or anything in /darude/state on this instance.
  */
 
 import { RpcTarget } from "capnweb";
-import { connectToPlatform } from "@aistorm/runtime";
+import { connectToPlatform } from "@darude/runtime";
 import type {
   LlmChatRequest,
   LlmChatResponse,
-} from "@aistorm/runtime/interfaces/llm-chat-v1";
+} from "@darude/runtime/interfaces/llm-chat-v1";
 
 const DEFAULT_MODEL = "gpt-4o-mini";
 
@@ -78,7 +78,7 @@ class OpenAIProvider extends RpcTarget {
 
 async function main(): Promise<void> {
   const key = process.env["OPENAI_API_KEY"];
-  const fake = process.env["AISTORM_FAKE_OPENAI"] === "1";
+  const fake = process.env["DARUDE_FAKE_OPENAI"] === "1";
   if (!key && !fake) {
     process.stderr.write("openai-provider: OPENAI_API_KEY not set; provider will refuse requests\n");
   }

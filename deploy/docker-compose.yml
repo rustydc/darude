@@ -1,0 +1,74 @@
+# Hosted Darude.
+#
+#   docker compose up -d
+#
+# Two services: darude (the platformd container, runs everything under
+# bubblewrap) and caddy (TLS-terminating reverse proxy with automatic
+# Let's Encrypt wildcard certs via Route 53 DNS-01).
+#
+# Required .env in this directory:
+#   DARUDE_SHELL_HOST=darude.example.com    # your apex
+#   AWS_ACCESS_KEY_ID=...                   # IAM user with Route 53 perms
+#   AWS_SECRET_ACCESS_KEY=...
+#   AWS_REGION=us-east-1
+#   ACME_EMAIL=you@example.com
+#   OPENAI_API_KEY=sk-...                   # optional; or omit + use fake
+#
+# Route 53 setup: a hosted zone for example.com (or just for
+# darude.example.com), wildcard A record `*.darude.example.com → <EIP>`,
+# and an apex A record `darude.example.com → <EIP>`.
+
+services:
+  darude:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # bwrap needs to create user namespaces inside the container. The
+    # less-bad path is seccomp=unconfined + cap-add SYS_ADMIN; --privileged
+    # works too. Ubuntu 24.04 host kernels support unprivileged user
+    # namespaces (kernel.unprivileged_userns_clone=1 by default).
+    privileged: true
+    environment:
+      DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
+      DARUDE_PUBLIC_SCHEME: https
+      DARUDE_PUBLIC_PORT: "0"        # 443 is implicit
+      DARUDE_TRUST_PROXY: "1"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Set DARUDE_FAKE_OPENAI=1 if you don't have a key and just want
+      # the chain to demo without burning tokens.
+      DARUDE_FAKE_OPENAI: ${DARUDE_FAKE_OPENAI:-}
+    volumes:
+      - darude_data:/opt/darude/data
+    # Internal-only listener; Caddy proxies in.
+    expose:
+      - "7777"
+    restart: unless-stopped
+
+  caddy:
+    # Caddy with the route53 DNS provider plugin baked in (DNS-01 is the
+    # only ACME challenge that issues wildcard certs). See
+    # caddy.Dockerfile — it's a 2-line xcaddy build.
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      ACME_EMAIL: ${ACME_EMAIL}
+      DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - darude
+    restart: unless-stopped
+
+volumes:
+  darude_data:
+  caddy_data:
+  caddy_config:

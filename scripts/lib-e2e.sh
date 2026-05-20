@@ -22,7 +22,7 @@ print(m[0]['route_url'] if m and m[0].get('route_url') else '')
 }
 
 # GET the grain root with cookies, following redirects, so the cookie jar
-# acquires the subdomain-scoped aistorm_grain cookie. After this, POSTs
+# acquires the subdomain-scoped darude_grain cookie. After this, POSTs
 # to the same grain go through directly.
 warm_grain() {
   local cookie="$1" url="$2"

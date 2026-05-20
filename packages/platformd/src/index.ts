@@ -18,14 +18,32 @@ import { startHttpServer } from "./server.js";
 import { seedSharedInfrastructure } from "./seed.js";
 
 async function main(): Promise<void> {
-  const dataDir = process.env["AISTORM_DATA_DIR"] ?? join(homedir(), ".aistorm");
-  const port = Number(process.env["AISTORM_PORT"] ?? 7777);
+  const dataDir = process.env["DARUDE_DATA_DIR"] ?? join(homedir(), ".darude");
+  const port = Number(process.env["DARUDE_PORT"] ?? 7777);
   const workspaceRoot = resolve(
-    process.env["AISTORM_WORKSPACE_ROOT"] ?? findWorkspaceRoot(),
+    process.env["DARUDE_WORKSPACE_ROOT"] ?? findWorkspaceRoot(),
   );
+
+  // Public-facing config (for hosted deployment).
+  //   DARUDE_SHELL_HOST     — e.g. "darude.example.com"
+  //   DARUDE_PUBLIC_SCHEME  — "http" | "https"
+  //   DARUDE_PUBLIC_PORT    — public port (set to 0 to omit, e.g. 80/443)
+  //   DARUDE_TRUST_PROXY    — "1" to honor X-Forwarded-Host / -Proto
+  //   DARUDE_BIND_HOST      — bind address for the listener (default 127.0.0.1)
+  const shellHost = process.env["DARUDE_SHELL_HOST"];
+  const publicScheme = (process.env["DARUDE_PUBLIC_SCHEME"] === "https" ? "https" : "http") as
+    | "http"
+    | "https";
+  const publicPortEnv = process.env["DARUDE_PUBLIC_PORT"];
+  const publicPort = publicPortEnv !== undefined ? Number(publicPortEnv) : undefined;
+  const trustProxy = process.env["DARUDE_TRUST_PROXY"] === "1";
+  const bindHost = process.env["DARUDE_BIND_HOST"] ?? "127.0.0.1";
 
   process.stdout.write(`platformd: data dir = ${dataDir}\n`);
   process.stdout.write(`platformd: workspace = ${workspaceRoot}\n`);
+  if (shellHost) {
+    process.stdout.write(`platformd: shell host = ${shellHost} (scheme=${publicScheme}, trustProxy=${trustProxy})\n`);
+  }
   const db = openDb(dataDir);
   const broker = new Broker(db);
   registerCoreCaretakers(broker);
@@ -47,16 +65,21 @@ async function main(): Promise<void> {
   const supervisor = new Supervisor({ db, broker, dataDir, workspaceRoot });
   await supervisor.start();
 
-  await startHttpServer({
+  const serverOpts: Parameters<typeof startHttpServer>[0] = {
     db,
     broker,
     supervisor,
     port,
-    host: "127.0.0.1",
+    host: bindHost,
     workspaceRoot,
     dataDir,
     serverSalt,
-  });
+    publicScheme,
+    trustProxy,
+  };
+  if (shellHost) serverOpts.shellHost = shellHost;
+  if (publicPort !== undefined) serverOpts.publicPort = publicPort;
+  await startHttpServer(serverOpts);
 
   const shutdown = async (signal: string): Promise<void> => {
     process.stdout.write(`\nplatformd: received ${signal}, shutting down\n`);

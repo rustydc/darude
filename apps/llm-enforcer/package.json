@@ -1,5 +1,5 @@
 {
-  "name": "@aistorm/llm-enforcer",
+  "name": "@noisestorm/llm-enforcer",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@aistorm/runtime": "workspace:*",
+    "@darude/runtime": "workspace:*",
     "capnweb": "0.8.0"
   },
   "devDependencies": {

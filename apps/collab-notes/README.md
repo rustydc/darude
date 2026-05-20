@@ -1,12 +1,12 @@
 # Collab Notes — and the gap to Apache Wave
 
 This is the demo app for the `runtime: command` manifest shape. It's a
-minimal Java HTTP-over-UDS server (~250 lines) that reads `X-Aistorm-*`
+minimal Java HTTP-over-UDS server (~250 lines) that reads `X-Darude-*`
 identity headers and stores per-user attributed edits.
 
 It is **not** Apache Wave. It's a Wave-shaped stand-in sized to fit the
 platform's generalizations in one file. The platform pieces required to
-run real Wave on panopticon already exist (generic command runtime,
+run real Wave on darude already exist (generic command runtime,
 identity headers, share + sever, audit). What's still missing for real
 Wave specifically, in rough effort order:
 
@@ -14,8 +14,8 @@ Wave specifically, in rough effort order:
 | ------------------------------------------ | ------ | ----- |
 | Maven build for Wave's jar                 | ~1 day | Wave's last release is ancient; expect dep wrangling |
 | HTTP→WebSocket upgrade in our proxy        | ~half day | Wave's collab transport is WS; our `proxyToSocket` is HTTP-only. `server.on("upgrade", …)` + matching UDS upgrade dance |
-| Map Wave's user model onto headers         | ~half day | Wave expects its own auth, but a small adapter ("trust `X-Aistorm-User-Id` as the federated id") slots in where Wave's IDP would |
-| Persistence dir mapping                    | trivial | Wave writes to a configurable data dir; point it at `/aistorm/state` |
+| Map Wave's user model onto headers         | ~half day | Wave expects its own auth, but a small adapter ("trust `X-Darude-User-Id` as the federated id") slots in where Wave's IDP would |
+| Persistence dir mapping                    | trivial | Wave writes to a configurable data dir; point it at `/darude/state` |
 | Per-grain = per-wave                       | ~half day | The shell already supports per-grain ownership; just create one grain per wave |
 
 The generalization decisions made for this app (no Cap'n Web handshake
@@ -26,11 +26,11 @@ those changes.
 
 ## What this app actually does
 
-- Listens on the Unix socket at `AISTORM_HTTP_SOCKET` using
+- Listens on the Unix socket at `DARUDE_HTTP_SOCKET` using
   `java.net.UnixDomainSocketAddress` + `ServerSocketChannel`.
 - Persists edits as one-JSON-object-per-line to
-  `/aistorm/state/edits.log`, restored on restart.
-- Reads `X-Aistorm-Username`, `-Display-Name`, `-User-Id`,
+  `/darude/state/edits.log`, restored on restart.
+- Reads `X-Darude-Username`, `-Display-Name`, `-User-Id`,
   `-Permissions`, `-Share-Tag` per request; enforces `edit` permission
   for POSTs; tags every edit with the requester's identity.
 - Serves a tiny HTML viewer that polls `/api/doc` every 3 seconds

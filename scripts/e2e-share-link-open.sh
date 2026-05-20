@@ -5,20 +5,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source "$(dirname "$0")/lib-e2e.sh"
 
-DATA_DIR=${AISTORM_DATA_DIR:-/tmp/aistorm-open-e2e}
-PORT=${AISTORM_PORT:-7801}
-LOG=${LOG:-/tmp/aistorm-open-e2e.log}
+DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-open-e2e}
+PORT=${DARUDE_PORT:-7801}
+LOG=${LOG:-/tmp/darude-open-e2e.log}
 ACOOK=$(mktemp); ANONCOOK=$(mktemp); SIGNUPCOOK=$(mktemp); RETURNCOOK=$(mktemp)
 
 rm -rf "$DATA_DIR"
 pkill -f "platformd/dist/index" 2>/dev/null || true
-pkill -f "/aistorm/bin/node" 2>/dev/null || true
+pkill -f "/darude/bin/node" 2>/dev/null || true
 sleep 1
 
-AISTORM_DATA_DIR="$DATA_DIR" AISTORM_PORT="$PORT" AISTORM_FAKE_OPENAI=1 \
+DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_FAKE_OPENAI=1 \
   node packages/platformd/dist/index.js > "$LOG" 2>&1 &
 PID=$!
-trap "kill $PID 2>/dev/null || true; pkill -f /aistorm/bin/node 2>/dev/null || true; rm -f $ACOOK $ANONCOOK $SIGNUPCOOK $RETURNCOOK" EXIT
+trap "kill $PID 2>/dev/null || true; pkill -f /darude/bin/node 2>/dev/null || true; rm -f $ACOOK $ANONCOOK $SIGNUPCOOK $RETURNCOOK" EXIT
 
 TOKEN=""
 for i in $(seq 1 20); do sleep 1; TOKEN=$(grep -o 'token=[A-Za-z0-9_-]*' "$LOG" 2>/dev/null | head -1 | cut -d= -f2 || true); [ -n "$TOKEN" ] && break; done

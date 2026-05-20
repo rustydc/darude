@@ -1,0 +1,215 @@
+# Hosted Darude on AWS
+
+End-to-end recipe: one EC2 box, Docker Compose, your choice of TLS
+strategy. About 30 minutes start to finish.
+
+Two paths for TLS termination:
+
+- **Option A: all-in-one.** Build a Caddy container alongside Darude;
+  Caddy obtains a wildcard cert via Route 53 DNS-01 and proxies into
+  Darude. No extra moving parts on the host.
+- **Option B: bring-your-own LE.** You already run Let's Encrypt on
+  this box (certbot, an existing Caddy/nginx, etc.) and you have or
+  can issue a wildcard cert for `*.darude.example.com`. Skip the
+  Caddy container; an nginx vhost forwards to Darude on a loopback
+  port. Reuses your cert-issuance pipeline.
+
+Same Darude image either way. Decide TLS path, then follow the
+matching Step 4 below.
+
+## What you'll have at the end
+
+```
+https://darude.example.com/             ← shell (login, admin, audit)
+https://wave-xxxxxxxx.darude.example.com/        ← Apache Wave grain
+https://basic-chat-xxxxxxxx.darude.example.com/  ← chat grain
+https://collab-notes-xxxxxxxx.darude.example.com/ ← Java notes grain
+```
+
+Each grain on its own subdomain (cookie isolation), TLS-terminated
+either by Caddy (Option A) or by your existing reverse proxy
+(Option B), then forwarded to one Darude container that runs every
+app under bubblewrap.
+
+## Step 1 — Route 53 records
+
+Hosted zone for the parent of your shell host (e.g. `example.com`, or
+a dedicated `darude.example.com` zone).
+
+Two A records pointing at the EC2 Elastic IP:
+
+```
+darude.example.com.       A   54.x.x.x
+*.darude.example.com.     A   54.x.x.x
+```
+
+Wildcard is required so each grain subdomain resolves.
+
+## Step 2 — Wildcard cert situation
+
+**The key constraint: wildcards are one level deep.** A cert for
+`*.example.com` covers `chat.example.com` but **not**
+`<slug>.darude.example.com`. You need a wildcard at the right depth.
+
+If you already have a wildcard like `*.example.com` and want
+grains directly under it (e.g. `darude-xxxx.example.com`), that
+works — but slugs become subdomains of your apex, mixing with any
+other services you run there.
+
+For isolation, issue `*.darude.example.com` via DNS-01:
+
+- **Option A** does this for you via the Caddy container.
+- **Option B** assumes you already have it (or you'll add it to
+  your existing certbot via `--dns-route53` — same IAM perms as
+  Option A).
+
+## Step 3 — EC2
+
+- Ubuntu 24.04 LTS AMI, **t3.medium** (4 GB) or bigger. Wave's JVM
+  uses ~1.5 GB; chat + provider + enforcer add ~300 MB.
+- 20 GB gp3 EBS.
+- Elastic IP attached.
+- Security group: 80/443 inbound; 22 from your IP.
+- Ubuntu 24.04 kernels allow unprivileged user namespaces by
+  default (bwrap requirement).
+
+```sh
+sudo apt-get update
+sudo apt-get install -y docker.io docker-compose-v2 git
+sudo usermod -aG docker $USER
+exit && ssh back in   # so the docker group sticks
+```
+
+## Step 4A — all-in-one (Caddy + DNS-01)
+
+Best if you're not already running an LE pipeline on this box.
+
+Create an IAM user `darude-caddy-dns` with this policy (replace
+`Z000000000ABCDEF` with your hosted-zone ID):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "route53:ListHostedZonesByName", "Resource": "*" },
+    { "Effect": "Allow", "Action": "route53:GetChange", "Resource": "*" },
+    { "Effect": "Allow",
+      "Action": [
+        "route53:ListResourceRecordSets",
+        "route53:ChangeResourceRecordSets"
+      ],
+      "Resource": "arn:aws:route53:::hostedzone/Z000000000ABCDEF" }
+  ]
+}
+```
+
+Then:
+
+```sh
+git clone https://github.com/rustydc/darude.git darude
+cd darude/deploy
+cp .env.example .env
+$EDITOR .env   # fill in DARUDE_SHELL_HOST, AWS creds, ACME email,
+               # optionally OPENAI_API_KEY (else leave DARUDE_FAKE_OPENAI=1)
+sudo docker compose build     # ~5 min (downloads Wave bundle in build)
+sudo docker compose up -d
+```
+
+Caddy will issue the wildcard cert on first start (DNS-01 takes
+~30s). Watch `sudo docker compose logs -f caddy`.
+
+## Step 4B — bring-your-own Let's Encrypt
+
+Best if you already run LE on this box and have (or can issue) a
+wildcard for `*.darude.example.com`.
+
+```sh
+git clone https://github.com/rustydc/darude.git darude
+cd darude/deploy
+cp .env.example .env
+$EDITOR .env   # DARUDE_SHELL_HOST, optionally OPENAI_API_KEY / DARUDE_FAKE_OPENAI.
+               # AWS creds and ACME_EMAIL are unused in this mode.
+sudo docker compose -f docker-compose.no-tls.yml build
+sudo docker compose -f docker-compose.no-tls.yml up -d
+```
+
+Darude is now on `127.0.0.1:7777`. Wire it into your existing nginx:
+
+```sh
+sudo cp nginx-darude.conf /etc/nginx/sites-available/darude
+$EDITOR /etc/nginx/sites-available/darude
+  # - replace darude.example.com with your actual shell host (3 places)
+  # - replace the ssl_certificate paths with your wildcard cert
+  # - confirm the WebSocket map exists in nginx.conf
+sudo ln -s ../sites-available/darude /etc/nginx/sites-enabled/darude
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+The `nginx-darude.conf` snippet covers both the shell apex AND the
+grain wildcard in one server block — both go to `127.0.0.1:7777`,
+Darude routes internally by Host header.
+
+## Step 5 — first-run setup (either option)
+
+```sh
+sudo docker compose logs -f darude    # or -f docker-compose.no-tls.yml
+# → platformd: no admin yet. Visit:
+# →   https://darude.example.com/setup?token=<long-token>
+```
+
+Click the URL, create the admin account, you're in. The seeded
+basic-chat grain auto-provisions for your account; "open" it from
+the instances tab.
+
+## Step 6 — sanity checks
+
+```sh
+curl -fsS https://darude.example.com/healthz
+# → {"ok": true}
+
+# Install Wave (admin only):
+curl -X POST -H 'content-type: application/json' \
+     -b cookies.txt \
+     --data '{"appDir":"apps/wave"}' \
+     https://darude.example.com/api/apps
+```
+
+## Troubleshooting
+
+- **"app not serving http yet" 502 immediately after install** —
+  the app is still booting. Wave takes 5–10s; readiness fires only
+  after `start.sh` confirms the JVM is listening on `:9898`.
+
+- **`bwrap: setting up uid map: write...`** — the kernel is
+  blocking unprivileged user namespaces. On the host:
+  `sudo sysctl -w kernel.unprivileged_userns_clone=1` and add that
+  line to `/etc/sysctl.d/99-darude.conf`. Ubuntu 24.04 has it on
+  by default; some Debian images don't.
+
+- **(Option A) Caddy can't get a cert** — check
+  `docker compose logs caddy` for `route53` errors. The IAM key
+  needs `route53:ChangeResourceRecordSets` on the specific zone,
+  and Route 53 must be authoritative for the zone.
+
+- **(Option B) "no such grain" / 404 from nginx** — confirm
+  your nginx vhost includes BOTH `darude.example.com` AND
+  `*.darude.example.com` in `server_name`. The wildcard is what
+  routes grain subdomains.
+
+- **(Option B) 502 from nginx, Darude container healthy** —
+  confirm `DARUDE_TRUST_PROXY=1` is set (otherwise Darude won't
+  honor `X-Forwarded-Host` and routing will fail on the wrong
+  hostname).
+
+## Security caveat for a public-facing demo
+
+By default the platform requires admins to create accounts;
+share-links are how you invite people. **Do not enable
+`allowSignup` on a public link** if you have a real OpenAI key —
+anyone who clicks gets a chat grain that calls your key. Either:
+
+- Keep `DARUDE_FAKE_OPENAI=1`, or
+- Invite people via direct shares only (`/api/instances/<id>/share`
+  with their handle, no signup-via-link), or
+- Wire the enforcer's `budgetTokens` to a real persistent budget
+  (currently lives in-memory per restart; ~50 lines to persist).

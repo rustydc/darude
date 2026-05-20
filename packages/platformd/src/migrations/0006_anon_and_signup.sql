@@ -5,7 +5,7 @@
 --
 --   allow_anonymous: logged-out visitor gets an ephemeral anonymous user
 --     row (is_anonymous=1, no creds) plus a session bound to that grain.
---     The opaque X-Aistorm-User-Id is still derived per-instance so
+--     The opaque X-Darude-User-Id is still derived per-instance so
 --     unlinkability is preserved across grains.
 --
 --   allow_signup: logged-out visitor is offered a signup form. On submit

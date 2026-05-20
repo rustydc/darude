@@ -280,7 +280,7 @@ Two kinds of store. The rule: **anything an app could falsify to its own benefit
 outside that app's reach.**
 
 ```text
-control-plane DB   (~/.aistorm/control.sqlite)
+control-plane DB   (~/.darude/control.sqlite)
   platformd-owned. objects, app_packages, app_instances,
   capabilities, audit_events, secrets.
   no app ever opens it.
@@ -382,7 +382,7 @@ invoked over B's session," which is the useful shape once delegation exists.
 
 ## App manifest
 
-`aistorm.app.yaml`. `requires:` is heterogeneous — interface capabilities and platform
+`darude.app.yaml`. `requires:` is heterogeneous — interface capabilities and platform
 capabilities (`net`) — and the manifest schema and grant UI treat all of them uniformly
 as capabilities. An app may also `provide:` an interface.
 

@@ -1,6 +1,6 @@
 /**
  * App-side connection helper. An app subprocess uses `connect()` to:
- *  1. Open a Unix socket connection to platformd at AISTORM_SOCKET.
+ *  1. Open a Unix socket connection to platformd at DARUDE_SOCKET.
  *  2. Establish a Cap'n Web session.
  *  3. Hand the platform its provided impls AND receive its required
  *     capabilities (the bootstrap set) in one round trip.
@@ -31,7 +31,7 @@ export type AppConnection = {
 };
 
 export type ConnectOptions = {
-  /** Override AISTORM_SOCKET (mainly for tests). */
+  /** Override DARUDE_SOCKET (mainly for tests). */
   socketPath?: string;
   /** Provided impls — Cap'n Web will pass each as a stub. */
   provides?: ProvidesMap;
@@ -40,9 +40,9 @@ export type ConnectOptions = {
 export async function connectToPlatform(
   opts: ConnectOptions = {},
 ): Promise<AppConnection> {
-  const socketPath = opts.socketPath ?? process.env["AISTORM_SOCKET"];
+  const socketPath = opts.socketPath ?? process.env["DARUDE_SOCKET"];
   if (!socketPath) {
-    throw new Error("connectToPlatform: AISTORM_SOCKET not set");
+    throw new Error("connectToPlatform: DARUDE_SOCKET not set");
   }
 
   const socket: Socket = await new Promise((resolve, reject) => {

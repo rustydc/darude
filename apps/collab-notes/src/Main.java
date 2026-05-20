@@ -1,17 +1,17 @@
 // Collab Notes — a minimal Java HTTP-over-UDS app that demonstrates the
-// runtime: command manifest shape AND the X-Aistorm-* identity header
+// runtime: command manifest shape AND the X-Darude-* identity header
 // model end-to-end without any Cap'n Web client.
 //
 // Per-user attribution: every edit captures the author headers the proxy
 // injected. The audit view of the document shows who said what (and via
 // which share tag, if they came in through a tagged link). Read-only
-// users (those without owner/edit/admin in X-Aistorm-Permissions) get
+// users (those without owner/edit/admin in X-Darude-Permissions) get
 // 403 on POST.
 //
 // This is NOT Apache Wave. It's a tiny shim sized to fit the platform's
 // generalizations in one file. Wave itself would be ~the same model:
 // HTTP+WS for collab, identity from headers, per-grain state in
-// /aistorm/state. See README for the gap analysis.
+// /darude/state. See README for the gap analysis.
 
 import java.io.*;
 import java.net.*;
@@ -28,9 +28,9 @@ public class Main {
     static volatile Path STATE_DIR;
 
     public static void main(String[] args) throws Exception {
-        String socketPath = System.getenv("AISTORM_HTTP_SOCKET");
-        if (socketPath == null) { System.err.println("collab-notes: AISTORM_HTTP_SOCKET not set"); System.exit(1); }
-        String stateDir = System.getenv("AISTORM_STATE_DIR");
+        String socketPath = System.getenv("DARUDE_HTTP_SOCKET");
+        if (socketPath == null) { System.err.println("collab-notes: DARUDE_HTTP_SOCKET not set"); System.exit(1); }
+        String stateDir = System.getenv("DARUDE_STATE_DIR");
         STATE_DIR = stateDir != null ? Path.of(stateDir) : Path.of(".");
 
         // Restore from disk if we have a previous edits.log
@@ -89,11 +89,11 @@ public class Main {
                 read += n;
             }
 
-            String userHandle  = headers.getOrDefault("x-aistorm-username", "guest");
-            String displayName = headers.getOrDefault("x-aistorm-display-name", userHandle);
-            String userAppUid  = headers.getOrDefault("x-aistorm-user-id", "anon");
-            String shareTag    = headers.get("x-aistorm-share-tag");
-            String perms       = headers.getOrDefault("x-aistorm-permissions", "");
+            String userHandle  = headers.getOrDefault("x-darude-username", "guest");
+            String displayName = headers.getOrDefault("x-darude-display-name", userHandle);
+            String userAppUid  = headers.getOrDefault("x-darude-user-id", "anon");
+            String shareTag    = headers.get("x-darude-share-tag");
+            String perms       = headers.getOrDefault("x-darude-permissions", "");
             boolean canEdit = containsToken(perms, "owner")
                            || containsToken(perms, "admin")
                            || containsToken(perms, "edit");
