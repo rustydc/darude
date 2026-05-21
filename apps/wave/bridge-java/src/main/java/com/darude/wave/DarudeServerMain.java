@@ -72,7 +72,13 @@ public final class DarudeServerMain {
               public void afterInjection(I instance) {
                 ServerRpcProvider server = (ServerRpcProvider) instance;
                 server.addFilter("/*", DarudeAuthFilter.class);
-                System.out.println("darude: registered DarudeAuthFilter on /*");
+                // Internal mutation endpoint for wave.v1 — see
+                // DarudeWaveServlet. Proxy-side blocking of /_darude/*
+                // (in platformd-rs/crates/platformd/src/http.rs) keeps
+                // external requests out; the servlet additionally
+                // refuses non-loopback remote addrs as a second seal.
+                server.addServlet("/_darude/wave/*", DarudeWaveServlet.class);
+                System.out.println("darude: registered DarudeAuthFilter on /* and DarudeWaveServlet on /_darude/wave/*");
               }
             });
           }

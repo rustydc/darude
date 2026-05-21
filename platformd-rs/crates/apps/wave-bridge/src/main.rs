@@ -159,29 +159,75 @@ impl wave_v1::Server for WaveBridge {
 
     fn create_wave(
         &mut self,
-        _params: wave_v1::CreateWaveParams,
-        _results: wave_v1::CreateWaveResults,
+        params: wave_v1::CreateWaveParams,
+        mut results: wave_v1::CreateWaveResults,
     ) -> Promise<(), capnp::Error> {
-        // Wave's mutation surface is the Atmosphere WebSocket
-        // delta protocol — there is no JSON-RPC "create wave"
-        // endpoint. To implement createWave/appendBlip without
-        // OAuth, the bridge-java JAR will need to expose an
-        // internal /_darude/wave/* admin servlet that calls
-        // WaveletProvider.submitRequest directly. Tracked as the
-        // next step after this slice lands.
-        Promise::err(capnp::Error::unimplemented(
-            "wave.v1 createWave: pending internal admin servlet (see apps/wave/README.md)".into(),
-        ))
+        let req = pry!(pry!(params.get()).get_req());
+        let initial_text = pry!(pry!(req.get_initial_blip_text()).to_str()).to_string();
+        let ps_reader = pry!(req.get_participants());
+        let mut participants = Vec::with_capacity(ps_reader.len() as usize);
+        for i in 0..ps_reader.len() {
+            participants.push(pry!(pry!(ps_reader.get(i)).to_str()).to_string());
+        }
+        let inner = self.inner.clone();
+        let author = self.participant.clone();
+        Promise::from_future(async move {
+            let body = serde_json::json!({
+                "initialBlipText": initial_text,
+                "participants": participants,
+            });
+            let raw: serde_json::Value = inner
+                .http
+                .post(&format!("{WAVE_BASE}/_darude/wave/createWave"))
+                .header("X-Darude-Username", &author)
+                .json(&body)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("wave createWave: {e}")))?
+                .json()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("wave createWave parse: {e}")))?;
+            let mut resp = results.get().init_resp();
+            resp.set_wave_id(raw.get("waveId").and_then(|v| v.as_str()).unwrap_or(""));
+            resp.set_root_blip_id(raw.get("rootBlipId").and_then(|v| v.as_str()).unwrap_or(""));
+            Ok(())
+        })
     }
 
     fn append_blip(
         &mut self,
-        _params: wave_v1::AppendBlipParams,
-        _results: wave_v1::AppendBlipResults,
+        params: wave_v1::AppendBlipParams,
+        mut results: wave_v1::AppendBlipResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::unimplemented(
-            "wave.v1 appendBlip: pending internal admin servlet (see apps/wave/README.md)".into(),
-        ))
+        let req = pry!(pry!(params.get()).get_req());
+        let wave_id = pry!(pry!(req.get_wave_id()).to_str()).to_string();
+        let parent_blip_id = pry!(pry!(req.get_parent_blip_id()).to_str()).to_string();
+        let text = pry!(pry!(req.get_text()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let author = self.participant.clone();
+        Promise::from_future(async move {
+            let body = serde_json::json!({
+                "waveId": wave_id,
+                "parentBlipId": parent_blip_id,
+                "text": text,
+            });
+            let raw: serde_json::Value = inner
+                .http
+                .post(&format!("{WAVE_BASE}/_darude/wave/appendBlip"))
+                .header("X-Darude-Username", &author)
+                .json(&body)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("wave appendBlip: {e}")))?
+                .json()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("wave appendBlip parse: {e}")))?;
+            let mut resp = results.get().init_resp();
+            resp.set_blip_id(raw.get("blipId").and_then(|v| v.as_str()).unwrap_or(""));
+            Ok(())
+        })
     }
 }
 

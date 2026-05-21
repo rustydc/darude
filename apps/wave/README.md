@@ -54,12 +54,19 @@ and runs on the same classpath. Two pieces:
 |                      | the account if missing via `AccountStore.putAccount`) stamps the |
 |                      | session principal — exactly what `AuthenticationServlet` does on |
 |                      | a successful `/auth/signin` POST. Wave never sees a password.    |
+| `DarudeWaveServlet`  | Internal mutation endpoint mounted at `/_darude/wave/*`. Guice-  |
+|                      | injects `WaveletProvider`, `OperationServiceRegistry`,           |
+|                      | `ConversationUtil`, `EventDataConverterManager`. Takes flat JSON |
+|                      | (e.g. `{"initialBlipText":"hi"}`) and runs Wave's robot          |
+|                      | operations in-process — no OAuth, no Atmosphere WebSocket dance. |
+|                      | Reachable only from loopback (proxy blocks external `/_darude/`, |
+|                      | servlet additionally enforces `RemoteAddr` is `127.0.0.1`/`::1`).|
 | `DarudeServerMain`   | Alternative `main(String[])`. Builds the same Guice graph as     |
 |                      | upstream `ServerMain`, but installs a `TypeListener` that fires  |
-|                      | when `ServerRpcProvider` is provisioned and registers the filter |
-|                      | before `initializeServlets` runs. Filter order in Wave is        |
-|                      | insertion order, so ours runs ahead of `RequestScopeFilter` /    |
-|                      | `TimingFilter` / `GuiceFilter`.                                  |
+|                      | when `ServerRpcProvider` is provisioned and registers both the   |
+|                      | filter and the admin servlet before `initializeServlets` runs.   |
+|                      | Filter order in Wave is insertion order, so ours runs ahead of   |
+|                      | `RequestScopeFilter` / `TimingFilter` / `GuiceFilter`.           |
 
 No upstream Wave source changes. `start.sh` launches with
 `-cp wave.jar:wave-darude-bridge.jar com.darude.wave.DarudeServerMain`
@@ -95,7 +102,7 @@ launched from `start.sh` alongside the JVM and `socat`. It:
    participant id; the bridge sets `X-Darude-Username` on outbound
    requests and `DarudeAuthFilter` auto-creates / auto-logs in.
 
-MVP surface in this slice:
+Cap surface:
 
 | method            | status                                                          |
 | ----------------- | --------------------------------------------------------------- |
@@ -103,17 +110,18 @@ MVP surface in this slice:
 | `search`          | implemented (proxies to Wave's `/search/` JSON endpoint)        |
 | `getWave`         | wired (proxies to `/fetch/`); response parsing is a stub        |
 | `getBlip`         | `unimplemented` — walk `getWave`'s blip list as a workaround    |
-| `createWave`      | `unimplemented` — see below                                     |
-| `appendBlip`      | `unimplemented` — see below                                     |
+| `createWave`      | implemented (POSTs `/_darude/wave/createWave` → `DarudeWaveServlet`) |
+| `appendBlip`      | implemented (POSTs `/_darude/wave/appendBlip` → `DarudeWaveServlet`) |
 
-Mutation is the harder half. Wave's mutation path is the Atmosphere
-WebSocket delta protocol — there is no JSON-RPC "create wave"
-endpoint. To implement `createWave` / `appendBlip` without going
-through the OAuth-secured Data API, the bridge-java JAR will need to
-expose an internal `/_darude/wave/*` admin servlet that calls
-`WaveletProvider.submitRequest(...)` directly. The Guice binding
-already in `DarudeServerMain` is the right hook for that; the work is
-mostly Wave-internal API plumbing.
+Mutation goes through the same robot-operation infrastructure the
+OAuth-secured Data API uses, just without the OAuth step:
+`OperationQueue.createWavelet` for `wavelet.create`, manual
+`OperationRequest` construction for `wavelet.appendBlip` /
+`blip.continueThread`. Both run through
+`OperationUtil.executeOperation` + `submitDeltas` against the
+injected `WaveletProvider`. The author for the resulting deltas is
+the participant set on the session by `DarudeAuthFilter`, so every
+mutation is attributed correctly in Wave's audit trail.
 
 ## Open follow-ups
 
@@ -123,11 +131,15 @@ mostly Wave-internal API plumbing.
   WebSocket upgrades for the user-facing path now; verify it's the
   same UDS upgrade dance for the grain-subdomain path the GWT client
   actually uses.
-- **`wave.v1` mutation.** Internal admin servlet → `WaveletProvider`
-  → operation builders. Outlined above.
 - **`getBlip` and `getWave` body parsing.** The `/fetch/` JSON shape
   is verbose — surface participants + blip refs cleanly so callers
   don't have to walk the doc tree.
+- **End-to-end test for `wave.v1`.** The mutation path runs the same
+  in-process operation machinery the OAuth Data API uses, but we
+  haven't exercised it under a live grain yet. An `e2e-wave-mutation`
+  script (provision wave grain → install a small consumer app that
+  requires `wave.v1` → call `createWave` + `appendBlip` → assert via
+  `search`) would close the loop.
 - **GWT modernization is out of scope.** The web client is the
   GWT-compiled JavaScript from the 2016 release. We're explicitly
   preserving its look and feel; no client-side modernization done.
