@@ -88,7 +88,15 @@ done
 # --- 4. bring the UDS bridge online; bwrap --die-with-parent + pid-ns
 #        cleans both children when the supervisor kills the wrapper.
 rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat \
+# `-T 86400` overrides socat's default 0.5s half-close timeout. The
+# default kills the TCP connection to Jetty 500ms after either side
+# half-closes, which Jetty interprets as the WebSocket being gone —
+# subsequent broadcasts then log 'Websocket is not connected'. WS
+# connections can be idle for minutes; one-day timeout is effectively
+# infinite without ever wedging.
+# `-d -d` logs WARNING+NOTICE so we can see exactly when sockets
+# half-close in /darude/state/socat.log if anything's still wrong.
+/usr/bin/socat -T 86400 -d -d -lf /darude/state/socat.log \
   UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
