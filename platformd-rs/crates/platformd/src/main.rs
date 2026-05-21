@@ -2,9 +2,8 @@
 // workspace builds, links the wire crate, and can stand up a tokio
 // runtime. Real wiring (HTTP, RPC, supervisor) lands slice by slice.
 
-mod db;
-
 use anyhow::Result;
+use darude_broker::{Broker, Db};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -20,7 +19,8 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
-    let _db = db::open(&data_dir)?;
+    let db = Db::open(&data_dir)?;
+    let _broker = Broker::new(db)?;
 
     // Touch a generated capnp type so we get a link failure if the wire
     // crate didn't build.
