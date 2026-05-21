@@ -11,8 +11,11 @@
 
 mod auth;
 mod http;
+mod install;
+mod manifest;
 mod rpc;
 mod state;
+mod supervisor;
 mod users;
 
 use anyhow::Result;
