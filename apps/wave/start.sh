@@ -48,10 +48,20 @@ cp "$APP/server.config" reference.conf
 # used (so e.g. "wave-b22ea49c.localhost:7777" in dev,
 # "wave-b22ea49c.darude.example.com" behind TLS in prod).
 if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
-  # Use a delimiter that can't appear in a host:port.
+  # Set all three. The comments in server.config claim
+  # http_websocket_public_address cascades from
+  # http_frontend_public_address when empty, but in practice the
+  # JVM falls back to http_frontend_addresses[0] (= localhost:9898),
+  # which the browser obviously can't reach from the grain
+  # subdomain. Same for http_websocket_presented_address. Set
+  # them explicitly so the GWT client's WebSocket URL points at
+  # the same origin the page was served from.
   sed -i \
     -e "s|http_frontend_public_address : \"\"|http_frontend_public_address : \"$DARUDE_GRAIN_HOST\"|" \
+    -e "s|http_websocket_public_address : \"\"|http_websocket_public_address : \"$DARUDE_GRAIN_HOST\"|" \
+    -e "s|http_websocket_presented_address : \"\"|http_websocket_presented_address : \"$DARUDE_GRAIN_HOST\"|" \
     reference.conf
+  echo "wave: public address = $DARUDE_GRAIN_HOST"
 fi
 
 # --- 3. launch Wave in background ---
