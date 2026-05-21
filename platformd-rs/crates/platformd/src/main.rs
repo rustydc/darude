@@ -2,7 +2,10 @@
 // workspace builds, links the wire crate, and can stand up a tokio
 // runtime. Real wiring (HTTP, RPC, supervisor) lands slice by slice.
 
+mod db;
+
 use anyhow::Result;
+use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -13,11 +16,17 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    tracing::info!("platformd-rs: scaffold-only build, no listeners yet");
-    // Touch a generated capnp type so we get a real link failure if the
-    // wire crate didn't build, instead of silently passing.
+    let data_dir = std::env::var("DARUDE_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data"));
+    tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
+    let _db = db::open(&data_dir)?;
+
+    // Touch a generated capnp type so we get a link failure if the wire
+    // crate didn't build.
     use capnp::traits::HasTypeId;
     let type_id = <darude_wire::bootstrap_capnp::bootstrap_api::Client as HasTypeId>::TYPE_ID;
     tracing::info!("wire: BootstrapApi typeId = 0x{type_id:016x}");
+    tracing::info!("platformd: scaffold-only build, no listeners yet");
     Ok(())
 }
