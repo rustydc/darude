@@ -75,8 +75,11 @@ unchanged.
     and http.sock readiness from slice 7. ✅ — collab-notes runs
     end-to-end against the Rust binary; `e2e-wave-rs.sh` green.
 
-11. **Tear down TS platformd** — delete `packages/platformd/`.
-    **NOT DONE; gated on slice 8.**
+11. **Tear down TS platformd** — `packages/platformd/`,
+    `packages/runtime/`, the three replaced TS apps, and the old TS
+    e2e scripts deleted. `deploy/Dockerfile` builds the Rust binary
+    only. ✅ — repo is single-implementation; `pnpm e2e` runs the
+    Rust scripts against `platformd-rs/target/release/platformd`.
 
 ## Status — full e2e parity reached
 

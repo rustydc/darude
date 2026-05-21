@@ -166,7 +166,7 @@ fn err_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     json_resp(status, &serde_json::json!({ "error": msg }))
 }
 
-const INDEX_HTML: &str = include_str!("../../../../../apps/basic-chat/public/index.html");
+const INDEX_HTML: &str = include_str!("../assets/index.html");
 
 async fn handle(
     ctx: AppCtx,
