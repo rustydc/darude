@@ -1,4 +1,3 @@
-use std::sync::Arc;
 // Caretaker server impls — one per interface. Direct port of
 // packages/platformd/src/caretakers.ts.
 //
@@ -13,11 +12,12 @@ use std::sync::Arc;
 //
 // New interfaces get a new file/impl; never bypass step 4.
 
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
+use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_broker::{AuditInput, AuditStatus, Broker};
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Live context shared by every method on a caretaker. The capability
 /// id identifies the durable cap row this caretaker stands in for;
@@ -34,25 +34,42 @@ pub struct LlmChatV1Caretaker {
     ctx: CaretakerCtx,
     /// The wrapped target — typed Client to the actual provider's
     /// llm.chat.v1 export, stashed by the platform's providers
-    /// registry.
-    wrapped: llm_chat_v1::Client,
+    /// registry. We hold the raw hook so with_tag can clone it
+    /// (capnp::capability::Client itself is !Clone).
+    wrapped_hook: Box<dyn ClientHook>,
 }
 
 impl LlmChatV1Caretaker {
     pub fn new(ctx: CaretakerCtx, wrapped: llm_chat_v1::Client) -> Self {
-        Self { ctx, wrapped }
+        Self {
+            ctx,
+            wrapped_hook: wrapped.into_client_hook(),
+        }
     }
 
-    fn audit(&self, status: AuditStatus, error: Option<String>, model: Option<String>) {
+    fn wrapped(&self) -> llm_chat_v1::Client {
+        FromClientHook::new(self.wrapped_hook.add_ref())
+    }
+
+    fn audit(
+        &self,
+        status: AuditStatus,
+        error: Option<String>,
+        model: Option<String>,
+        input_tokens: Option<u32>,
+        output_tokens: Option<u32>,
+    ) {
         let _ = self.ctx.broker.audit(&AuditInput {
             caretaker_id: self.ctx.capability_id.clone(),
             subject_id: self.ctx.subject_id.clone(),
             session_id: self.ctx.session_id.clone(),
             interface: Some("llm.chat.v1".into()),
-            operation: "chat".into(),
+            // Operation name matches the TS side ("complete") so the
+            // same e2e queries work against both implementations.
+            operation: "complete".into(),
             model,
-            input_tokens: None,
-            output_tokens: None,
+            input_tokens,
+            output_tokens,
             status,
             error,
         });
@@ -66,15 +83,20 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         mut results: llm_chat_v1::ChatResults,
     ) -> Promise<(), capnp::Error> {
         if self.ctx.broker.is_severed(&self.ctx.capability_id) {
-            self.audit(AuditStatus::Revoked, Some("capability severed".into()), None);
+            self.audit(
+                AuditStatus::Revoked,
+                Some("capability severed".into()),
+                None,
+                None,
+                None,
+            );
             return Promise::err(capnp::Error::failed(format!(
                 "capability {} has been revoked",
                 self.ctx.capability_id
             )));
         }
-        // Forward: copy request struct into a new chat() call on the
-        // wrapped client; copy the response back.
-        let mut req = self.wrapped.chat_request();
+        let upstream = self.wrapped();
+        let mut req = upstream.chat_request();
         let in_req = pry!(pry!(params.get()).get_req());
         pry!(req.get().set_req(in_req));
 
@@ -88,16 +110,18 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                     let r = resp.get()?;
                     let inner = r.get_resp()?;
                     let model_str = inner.get_model()?.to_str()?.to_string();
+                    let input_tokens = inner.get_input_tokens();
+                    let output_tokens = inner.get_output_tokens();
                     results.get().set_resp(inner)?;
                     let _ = broker.audit(&AuditInput {
                         caretaker_id: cap_id,
                         subject_id: subject,
                         session_id: session,
                         interface: Some("llm.chat.v1".into()),
-                        operation: "chat".into(),
+                        operation: "complete".into(),
                         model: Some(model_str),
-                        input_tokens: Some(inner.get_input_tokens()),
-                        output_tokens: Some(inner.get_output_tokens()),
+                        input_tokens: Some(input_tokens),
+                        output_tokens: Some(output_tokens),
                         status: AuditStatus::Ok,
                         error: None,
                     });
@@ -109,7 +133,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                         subject_id: subject,
                         session_id: session,
                         interface: Some("llm.chat.v1".into()),
-                        operation: "chat".into(),
+                        operation: "complete".into(),
                         model: None,
                         input_tokens: None,
                         output_tokens: None,
@@ -120,5 +144,47 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                 }
             }
         })
+    }
+
+    fn with_tag(
+        &mut self,
+        params: llm_chat_v1::WithTagParams,
+        mut results: llm_chat_v1::WithTagResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.ctx.broker.is_severed(&self.ctx.capability_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "capability {} has been revoked",
+                self.ctx.capability_id
+            )));
+        }
+        let tag = pry!(pry!(pry!(params.get()).get_tag()).to_str()).to_string();
+        // Find-or-create the tagged-child cap row in the broker, so
+        // the parent_id chain captures the delegation. Reusing the
+        // existing one (when alive) lets the per-user tagging in
+        // basic-chat avoid spamming the DB.
+        let child_cap_id = match self.ctx.broker.find_or_create_tagged_child(
+            &self.ctx.capability_id,
+            &tag,
+            &self.ctx.subject_id,
+            &self.ctx.capability_id,
+            "llm.chat.v1",
+        ) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
+        };
+        let child_ctx = CaretakerCtx {
+            broker: self.ctx.broker.clone(),
+            capability_id: child_cap_id,
+            subject_id: self.ctx.subject_id.clone(),
+            session_id: self.ctx.session_id.clone(),
+            display_tag: Some(tag),
+        };
+        let child = LlmChatV1Caretaker {
+            ctx: child_ctx,
+            wrapped_hook: self.wrapped_hook.add_ref(),
+        };
+        let client: llm_chat_v1::Client = capnp_rpc::new_client(child);
+        results.get().set_cap(client);
+        Promise::ok(())
     }
 }

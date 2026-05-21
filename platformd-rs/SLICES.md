@@ -78,12 +78,27 @@ unchanged.
 11. **Tear down TS platformd** — delete `packages/platformd/`.
     **NOT DONE; gated on slice 8.**
 
-## Open work — the path to e2e parity
+## Status — full e2e parity reached
 
-Slices 1–7 + 9 ported the *durable substrate* of platformd to Rust:
-broker, sessions, install, supervisor, subdomain routing, share-
-links. 35 unit/integration tests cover them. What's still missing
-to actually run the existing e2e suite against this binary:
+All six TS e2e scripts now have a Rust-binary counterpart that
+passes against `platformd-rs/target/release/platformd`:
+
+| script                          | assertions |
+|---------------------------------|:----------:|
+| `e2e-mvp-rs.sh`                 |     6      |
+| `e2e-multiuser-rs.sh`           |    13      |
+| `e2e-share-link-rs.sh`          |     9      |
+| `e2e-share-link-open-rs.sh`     |    12      |
+| `e2e-tags-rs.sh`                |     8      |
+| `e2e-wave-rs.sh`                |     5      |
+| **total**                       |  **53**    |
+
+Plus ~36 unit/integration tests in the workspace (broker,
+sandbox, http, share_links, handoff, rpc, the three_hop apps
+integration). Run `bash scripts/e2e-mvp-rs.sh` etc. or `cargo test
+--workspace`.
+
+## Open work (historical — kept for reference)
 
 1. **Main glue.** Wire the supervisor + the Host-aware top-level
    HTTP dispatcher into `main.rs`. The tension to resolve is

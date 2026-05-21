@@ -859,11 +859,15 @@ async fn route_api_audit(
         .unwrap_or(200)
         .min(1000);
     let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
+        // LEFT JOIN capabilities so the audit row's display_tag comes
+        // along — the tags e2e queries this directly.
         let mut stmt = c.prepare(
-            "SELECT id, ts, caretaker_id, subject_id, session_id, interface,
-                    operation, model, input_tokens, output_tokens, status, error
-             FROM audit_events
-             ORDER BY ts DESC LIMIT ?1",
+            "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
+                    e.interface, e.operation, e.model, e.input_tokens,
+                    e.output_tokens, e.status, e.error, c.display_tag
+             FROM audit_events e
+             LEFT JOIN capabilities c ON c.id = e.caretaker_id
+             ORDER BY e.ts DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(rusqlite::params![limit], |r| {
             Ok(serde_json::json!({
@@ -879,6 +883,7 @@ async fn route_api_audit(
                 "output_tokens": r.get::<_, Option<i64>>(9)?,
                 "status": r.get::<_, String>(10)?,
                 "error": r.get::<_, Option<String>>(11)?,
+                "display_tag": r.get::<_, Option<String>>(12)?,
             }))
         })?;
         let mut out = Vec::new();

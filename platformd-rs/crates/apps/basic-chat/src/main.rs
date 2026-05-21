@@ -80,6 +80,35 @@ impl UserState {
 struct AppCtx {
     users: Rc<RefCell<HashMap<String, UserState>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
+    /// Cache of per-user-tagged caretakers. Stored as raw hooks
+    /// because `capnp::capability::Client` isn't Clone; we
+    /// reconstruct typed clients on retrieval via add_ref.
+    tagged: Rc<RefCell<HashMap<String, Box<dyn capnp::private::capability::ClientHook>>>>,
+}
+
+async fn llm_for(
+    ctx: &AppCtx,
+    u: &HeaderUser,
+    root: &llm_chat_v1::Client,
+) -> anyhow::Result<llm_chat_v1::Client> {
+    let tag = match (&u.share_tag, u.username.as_str()) {
+        // No identity yet — guest / anonymous-no-share. Use the
+        // untagged root cap; audit rows for those calls have no
+        // display_tag, matching the TS behaviour.
+        (_, "guest") => return Ok(FromClientHook::new(root.clone().into_client_hook())),
+        (Some(share), name) => format!("{} [{}]", name, share),
+        (None, name) => name.to_string(),
+    };
+    if let Some(hook) = ctx.tagged.borrow().get(&tag) {
+        return Ok(FromClientHook::new(hook.add_ref()));
+    }
+    let mut req = root.with_tag_request();
+    req.get().set_tag(&tag);
+    let resp = req.send().promise.await?;
+    let child: llm_chat_v1::Client = resp.get()?.get_cap()?;
+    let hook = child.into_client_hook();
+    ctx.tagged.borrow_mut().insert(tag, hook.add_ref());
+    Ok(FromClientHook::new(hook))
 }
 
 fn now_millis() -> u128 {
@@ -234,8 +263,14 @@ async fn handle(
                     let users = ctx.users.borrow();
                     users.get(&u.user_id).unwrap().conversations[idx].messages.clone()
                 };
-                let Some(llm) = ctx.llm.borrow().clone() else {
+                let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
+                };
+                let llm = match llm_for(&ctx, &u, &root_llm).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+                    }
                 };
                 let mut req = llm.chat_request();
                 {
@@ -328,6 +363,7 @@ fn main() -> Result<()> {
         let ctx = AppCtx {
             users: Rc::new(RefCell::new(HashMap::new())),
             llm: Rc::new(RefCell::new(Some(llm))),
+            tagged: Rc::new(RefCell::new(HashMap::new())),
         };
 
         let _ = std::fs::remove_file(&socket_path);

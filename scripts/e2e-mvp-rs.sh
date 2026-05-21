@@ -85,9 +85,9 @@ echo "PASS: chat → enforcer → provider chain delivered a reply"
 
 # Audit: at least 2 ok 'chat' rows (chat-caretaker + enforcer-caretaker).
 HOPS=$(api "http://127.0.0.1:$PORT/api/audit?limit=10" \
-  | python3 -c "import json,sys;a=json.load(sys.stdin);print(sum(1 for e in a if e['operation']=='chat' and e['status']=='ok'))")
+  | python3 -c "import json,sys;a=json.load(sys.stdin);print(sum(1 for e in a if e['operation']=='complete' and e['status']=='ok'))")
 [ "$HOPS" -ge "2" ] \
-  || { echo "FAIL: expected >=2 ok 'chat' audits, got $HOPS"; exit 1; }
+  || { echo "FAIL: expected >=2 ok 'complete' audits, got $HOPS"; exit 1; }
 echo "PASS: $HOPS audit rows for the two-hop chain"
 
 # Sever chat's llm caretaker.

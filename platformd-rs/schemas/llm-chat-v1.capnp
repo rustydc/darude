@@ -7,6 +7,15 @@
 interface LlmChatV1 {
   chat @0 (req :Request) -> (resp :Response);
 
+  # Attach a delegation tag and return a child caretaker. Calls
+  # through the returned cap audit with the tag — useful for
+  # per-user attribution ("alice") and per-share attribution
+  # ("alice [agent]"). The child cap descends from this one via
+  # parent_id, so severing the parent transitively severs the
+  # child. The broker caches by (parent, tag), so per-user
+  # tagging doesn't spam the capability table.
+  withTag @1 (tag :Text) -> (cap :LlmChatV1);
+
   struct Message {
     role    @0 :Role;
     content @1 :Text;
