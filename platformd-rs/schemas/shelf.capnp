@@ -1,0 +1,95 @@
+@0xb7d8e9f1a2c34504;
+# Shelf + Factory + Spawner — the user-instantiable-grains model.
+#
+# Replaces the special-cased "home page" and "auto-provisioned chat" in
+# the TS shell. After this lands:
+#
+#   * Every user has a shelf grain (their "home") created at signup.
+#   * Catalogs are also shelves, owned by whoever curated them, freely
+#     shareable like any other grain.
+#   * Each installed app-class is a factory grain; sharing an app is
+#     just granting its factory cap into another user's shelf.
+#   * Spawning an instance is `factory.spawn()` — the new grain's main
+#     cap comes back, and the caller can `shelf.add(cap)` to pin it.
+#
+# Sandstorm shape, no Meteor/Mongo. The introspectable layer (above) is
+# what's new: shelves return List(OpaqueCap) so an agent can walk the
+# user's grain graph without knowing any of the inner interface types
+# at compile time.
+
+using Intro = import "introspectable.capnp";
+
+interface Shelf extends(Intro.Introspectable) {
+  list    @0 () -> (entries :List(Entry));
+  add     @1 (cap :Capability, label :Text) -> (entry :Entry);
+  remove  @2 (entryId :Text) -> ();
+  reorder @3 (entryIds :List(Text)) -> ();
+
+  struct Entry {
+    id          @0 :Text;
+    label       @1 :Text;
+    cap         @2 :Capability;   # could be Factory, an instance grain, another Shelf
+    interfaceId @3 :UInt64;       # what the cap is, for the UI/agent to dispatch on
+    # Frontend hints baked in at add() time (NOT used by agents, which go
+    # through the registry instead).
+    url         @4 :Text;
+    appId       @5 :Text;
+    iconUrl     @6 :Text;
+  }
+}
+
+interface Factory extends(Intro.Introspectable) {
+  # Manifest-derived metadata for UI rendering + agent tool-use schema
+  # generation. `permissions` and `requires` come straight from the
+  # darude.app.yaml the package was installed from.
+  describe @0 () -> (info :Info);
+
+  # Spawn a new instance. Caller becomes the owner (identity flows from
+  # the call context — the broker knows who's calling). The new grain's
+  # main capability is returned as Capability; the caller will normally
+  # then add it to a shelf.
+  spawn @1 (displayName :Text, initialConfig :List(ConfigEntry))
+        -> (grain :Capability);
+
+  struct Info {
+    appId       @0 :Text;
+    appName     @1 :Text;
+    version     @2 :Text;
+    iconUrl     @3 :Text;
+    permissions @4 :List(Text);
+    requires    @5 :List(Requirement);
+    # For instantiation forms ("paste your OpenAI key here") on factories
+    # whose first-run needs secrets / config.
+    configSchema @6 :List(ConfigField);
+  }
+
+  struct Requirement {
+    interfaceId @0 :UInt64;
+    logical     @1 :Text;
+    description @2 :Text;
+  }
+
+  struct ConfigField {
+    key    @0 :Text;
+    label  @1 :Text;
+    secret @2 :Bool;
+  }
+
+  struct ConfigEntry {
+    key   @0 :Text;
+    value @1 :Text;
+  }
+}
+
+# Platform-issued cap — held only by factory grains. The factory's
+# spawn() is a thin wrapper around Spawner.spawnInstance(). Lives in
+# this file because it's the one platform primitive that's
+# fundamentally entangled with the factory pattern.
+interface Spawner {
+  spawnInstance @0 (
+    packageHash :Text,
+    ownerId     :Text,
+    displayName :Text,
+    initialConfig :List(Factory.ConfigEntry),
+  ) -> (grain :Capability);
+}
