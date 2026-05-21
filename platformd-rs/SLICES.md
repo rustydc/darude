@@ -27,55 +27,116 @@ unchanged.
 1. **Scaffold** — workspace builds, `wire` codegen runs, capnp types
    reachable from `platformd` binary. Capnp schemas for the four
    interfaces we know we need (bootstrap, llm-chat-v1, introspectable,
-   shelf). One trivial unit test in `sandbox`. **(this commit)**
+   shelf). One trivial unit test in `sandbox`. ✅
 
 2. **SQLite + migrations** — port `packages/platformd/src/migrations/`
-   into `platformd/migrations/`, embed via `include_str!`. Migration
-   runner on startup. `users`, `sessions`, `capabilities`, `secrets`
-   tables, etc. Schema-only — no business logic yet.
+   into the broker crate, embed via `include_str!`. Migration runner
+   on startup. ✅
 
-3. **Cap broker** — port `broker.ts` row-for-row. Same column names,
-   same parent_id chain, same subtree-revoke. Drop-in for the TS broker
-   with a behavior-equivalent rust API. Unit tests cribbed from the TS
-   side.
+3. **Cap broker** — durable side of `broker.ts`, row-for-row. Same
+   schema, same parent_id chain, same subtree-revoke, same tagged-
+   child dedupe. 8 broker unit tests. ✅
 
-4. **HTTP shell + auth + sessions** — port the shell HTML + login /
-   signup / logout routes from `server.ts` and `users.ts`. SQLite-
-   backed session cookies. No grain hosting yet, just enough to log a
-   user in.
+4. **HTTP shell + auth + sessions** — port `auth.ts` + `users.ts` +
+   the shell-side routes in `server.ts`. axum router, scrypt-
+   compatible password hashing, cookie sessions, setup-token flow.
+   12 platformd tests. ✅
 
-5. **Bootstrap RPC over capnp-rpc** — open `cap.sock`, accept connections,
-   speak capnp-rpc, dispatch the `BootstrapApi.handshake` exchange.
-   Wire the broker against this so caps minted at install time get
-   surfaced to apps in their `requires`. **First app contact.**
+5. **Bootstrap RPC over capnp-rpc** — `cap.sock` listener, capnp-rpc
+   session per accepted connection, BootstrapApi.handshake server
+   impl, ProvidersRegistry, first concrete caretaker
+   (LlmChatV1Caretaker). 2 e2e-ish RPC tests including a real
+   provider→consumer cap relay. ✅
 
-6. **Supervisor + install** — port `supervisor.ts` + `install.ts`. App
-   manifest parsing (`darude.app.yaml`), bwrap spawn, lifecycle. At
-   the end of this slice we can install an app from a workspace
-   directory and start it.
+6. **Supervisor + install** — bwrap spawn, manifest parsing,
+   topological-order start, lifecycle reaping, readiness signaling.
+   ✅ (no end-to-end test yet; needs a real app on disk)
 
-7. **Subdomain HTTP routing** — port the per-grain HTTP proxy that
-   forwards `wave-abc123.localhost` → that instance's `http.sock`.
-   The grain's identity headers (`X-Darude-User`, `X-Darude-Share-Tag`)
-   get injected here. **Now apps can serve HTML.**
+7. **Subdomain HTTP routing primitives** — Host parsing + grain
+   dispatch + UDS proxy with scrubbed-and-injected identity headers.
+   ✅ (module-level; top-level Host-based router wire-up deferred
+   to the main-glue task; see "Open work" below)
 
 8. **First e2e green** — port the TS apps (basic-chat, llm-openai-
-   provider, llm-enforcer) to capnp-rpc-ts in `packages/runtime/`.
-   Get `scripts/e2e-mvp.sh` passing against the Rust binary.
+   provider, llm-enforcer) to capnp-rpc-ts so they speak the new
+   wire to the Rust platformd. Get `scripts/e2e-mvp.sh` green.
+   **NOT DONE — see "Open work" below; this is the next big push.**
 
-9. **Multi-user + share-links** — port `share-links.ts` and the
-   tagged-delegation paths in `broker.ts`. Get `e2e-multiuser.sh`,
-   `e2e-tags.sh`, `e2e-share-link.sh`, `e2e-share-link-open.sh`
-   passing.
+9. **Multi-user + share-links** — `share-links.ts` ported as
+   `share_links.rs` with all four invariants (create / redeem /
+   revoke-transitively-severs-redemptions / status state machine).
+   Idempotent re-redemption preserved. 3 unit tests. ✅ (durable
+   side; HTTP-route hookup waits on slice 8 + the main-glue task)
 
-10. **Java apps** — port the HTTP-only path that handles
-    `apps/collab-notes/` and `apps/wave/`. No protocol change needed
-    on the Java side; we just need the supervisor + proxy to handle
-    apps that don't speak capnp at all. Get `e2e-wave.sh` and
-    `e2e-apache-wave.sh` passing.
+10. **Java apps** — supervisor already handles command-type
+    runtimes from slice 6, and HTTP-only readiness lands on
+    http.sock appearance. Should be wired in by the main-glue task
+    after slice 8. **NOT DONE.**
 
-11. **Tear down TS platformd** — delete `packages/platformd/`. The
-    repo now has one platformd, in Rust.
+11. **Tear down TS platformd** — delete `packages/platformd/`.
+    **NOT DONE; gated on slice 8.**
+
+## Open work — the path to e2e parity
+
+Slices 1–7 + 9 ported the *durable substrate* of platformd to Rust:
+broker, sessions, install, supervisor, subdomain routing, share-
+links. 35 unit/integration tests cover them. What's still missing
+to actually run the existing e2e suite against this binary:
+
+1. **Main glue.** Wire the supervisor + the Host-aware top-level
+   HTTP dispatcher into `main.rs`. The tension to resolve is
+   `Supervisor` holding `Rc<Broker>` (`!Send`, capnp-rpc requires
+   LocalSet) while `axum::Router` wants `Send+Sync` state. Two
+   reasonable shapes:
+   - Run hyper directly on the LocalSet (bypass axum's spawn) and
+     drop axum's multi-thread assumption. Cleanest, single runtime.
+   - Keep axum, push !Send work behind a mpsc to a LocalSet actor.
+     More moving parts.
+   Either way it's a day of plumbing.
+
+2. **TS apps on capnp-rpc-ts (slice 8).** The biggest single open
+   item. Cap'n Web's app DX ("just export a class") doesn't carry
+   over to capnp-rpc-ts (`capnp-es` is the closest fit today;
+   `capnp-ts` is older). Realistic shape:
+   - Author a new `packages/runtime` bootstrap helper that wraps
+     capnp-rpc-ts the way the old one wrapped capnweb.
+   - Generate TS types from `platformd-rs/schemas/*.capnp` via
+     `capnp-es --out-dir`.
+   - Port basic-chat → llm-enforcer → llm-openai-provider one at
+     a time, smallest first. Each is a few hundred lines.
+   This is 3–5 days of focused work, not a side quest.
+
+3. **Caretaker coverage.** Slice 5 wires `llm.chat.v1` only. We
+   need `stub.v1` (used by the membrane check) and the new
+   `app.shelf.v1`/`app.factory.v1` interfaces from the schema port.
+   Each is ~80 lines following the LlmChatV1Caretaker template.
+
+4. **Wave / collab-notes (slice 10).** Once main glue is done,
+   these should work without further code: the supervisor handles
+   command-type runtimes, the http.sock readiness path is in
+   place, and the grain proxy injects identity headers the same
+   way the TS does.
+
+5. **Tear-down (slice 11).** Trivial. `git rm -r
+   packages/platformd/`. Update root scripts to point at the Rust
+   binary. Update deploy/Dockerfile to build the Rust binary
+   instead of the TS one.
+
+Tests-per-slice as a rough quality signal:
+
+| Slice | Tests | Status |
+|-------|-------|--------|
+|   1   |   4   | ✅ |
+|   2   |   2   | ✅ |
+|   3   |   8   | ✅ |
+|   4   |  12   | ✅ |
+|   5   |   2   | ✅ |
+|   6   |   1   | ✅ structure-only |
+|   7   |   1   | ✅ host-parsing only |
+|   8   |   —   | **not started** |
+|   9   |   3   | ✅ |
+|  10   |   —   | gated on 8 |
+|  11   |   —   | gated on 8 |
 
 ## Beyond parity (post-rewrite, not gated on the e2e suite)
 

@@ -15,6 +15,7 @@ mod http;
 mod install;
 mod manifest;
 mod rpc;
+mod share_links;
 mod state;
 mod supervisor;
 mod users;
