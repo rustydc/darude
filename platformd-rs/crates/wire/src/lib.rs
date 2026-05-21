@@ -17,3 +17,6 @@ pub mod introspectable_capnp {
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
+pub mod wave_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
+}

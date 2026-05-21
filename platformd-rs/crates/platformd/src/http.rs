@@ -321,6 +321,15 @@ async fn route_app_proxy(
     axum::extract::Path((instance_id, rest)): axum::extract::Path<(String, String)>,
     req: Request<Body>,
 ) -> Response {
+    // Reserved app-internal namespace. The wave grain (and any future
+    // app that follows the same shape) exposes admin endpoints under
+    // /_darude/* that are reachable only from sibling processes inside
+    // the grain netns. The proxy must never forward an external
+    // request into that namespace; the per-app servlet defends in
+    // depth, but blocking here keeps the surface unambiguous.
+    if rest.starts_with("_darude/") || rest == "_darude" {
+        return err(StatusCode::NOT_FOUND, "not found");
+    }
     // Auth via session cookie.
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "auth required");
@@ -1172,6 +1181,10 @@ async fn route_grain_subdomain(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
+    // Reserved app-internal namespace; see route_app_proxy for context.
+    if req.uri().path().starts_with("/_darude/") {
+        return err(StatusCode::NOT_FOUND, "not found");
+    }
     let host = req
         .headers()
         .get("host")

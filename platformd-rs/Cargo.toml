@@ -9,6 +9,7 @@ members = [
     "crates/apps/llm-openai-provider",
     "crates/apps/llm-enforcer",
     "crates/apps/basic-chat",
+    "crates/apps/wave-bridge",
 ]
 
 [workspace.package]

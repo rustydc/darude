@@ -1,3 +1,7 @@
 # Downloaded by fetch.sh from archive.apache.org; not vendored in git.
 dist/
 war/
+
+# Built by bridge-java/build.sh.
+bridge-java/dist/
+bridge-java/build/

@@ -9,6 +9,7 @@ fn main() {
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "shelf.capnp",
+        "wave-v1.capnp",
     ];
 
     let mut cmd = capnpc::CompilerCommand::new();

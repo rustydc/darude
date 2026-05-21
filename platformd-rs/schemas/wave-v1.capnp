@@ -1,0 +1,203 @@
+@0xd1a2b3c4d5e6f7a8;
+# wave.v1 — query and mutate Apache Wave through a bridge that runs
+# alongside the Wave JVM inside the wave grain. The bridge speaks
+# capnp-rpc on /darude/run/cap.sock and HTTP on 127.0.0.1:9898 over
+# the grain's loopback.
+#
+# Identity model: every call carries a participant id. The bridge
+# attaches it as X-Darude-Username when calling Wave; Wave's
+# DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
+# account and sets the session principal, so the call is attributed
+# to that user in Wave's audit trail. Use withParticipant() to mint
+# a child caretaker that pre-binds the participant — the same shape
+# as llm.chat.v1's withTag().
+
+interface WaveV1 {
+  # Mint a child cap that fixes the participant for every call
+  # made through it. Per-user attribution without spamming the
+  # capability table — the broker caches by (parent, participant).
+  withParticipant @0 (participantId :Text) -> (cap :WaveV1);
+
+  search     @1 (req :SearchRequest)     -> (resp :SearchResponse);
+  getWave    @2 (req :GetWaveRequest)    -> (resp :GetWaveResponse);
+  getBlip    @3 (req :GetBlipRequest)    -> (resp :GetBlipResponse);
+  createWave @4 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
+  appendBlip @5 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
+
+  # Subscribe to wave-change notifications. The caller hands the
+  # bridge a Subscriber cap; the bridge calls .event(...) once per
+  # delta committed to a matching wavelet. The returned Subscription
+  # cap's lifetime IS the subscription's lifetime — drop it (or have
+  # the broker sever it) and the bridge tears the stream down.
+  #
+  # Implementation: the bridge holds one long-lived HTTP GET against
+  # Wave's /_darude/wave/events SSE stream. DarudeWaveServlet
+  # registers as a WaveBus.Subscriber inside the JVM and fans deltas
+  # into per-connection queues. Events arrive in commit order per
+  # wavelet; no ordering guarantee across wavelets.
+  subscribe  @6 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
+
+  # Open a streaming writer onto an existing blip. Holding the
+  # returned cap holds the writer; every append() commits a small
+  # delta against the blip's current document version. Same OT
+  # rules as any other client edit — concurrent user typing
+  # transforms against the writer's ops correctly.
+  #
+  # The Java side handles each append as a document.modify operation
+  # with ModifyHow.INSERT_AFTER, no range/index, which defaults to
+  # "after the entire document" = end-of-blip. So appends accumulate
+  # in order at the tail of whatever's currently in the blip.
+  #
+  # Bridge-side: appends through one writer cap are serialised
+  # (tokio Mutex with FIFO ordering) so chunks land in send order
+  # even though WaveletProvider would happily OT them out-of-order.
+  # Across multiple writer caps on the same blip there's no
+  # cross-writer ordering — the bridge submits in whatever interleave
+  # the runtime picks.
+  openBlipWriter @7 (req :OpenBlipWriterRequest) -> (writer :BlipWriter);
+
+  # A handle whose lifetime is one streaming session. Drop it (or
+  # have the broker sever it) and the bridge stops accepting
+  # appends through it. There is no explicit close — the cap going
+  # away IS the close.
+  interface BlipWriter {
+    # Append `text` at the end of the blip. The call resolves once
+    # the resulting delta has been submitted to the WaveletProvider;
+    # OT against concurrent edits happens server-side. Subsequent
+    # appends on the same writer wait for this one to return.
+    append @0 (text :Text) -> ();
+  }
+
+  struct OpenBlipWriterRequest {
+    waveId @0 :Text;
+    # The blip to append into. Must already exist (use createWave
+    # or appendBlip to get one). The bridge does not implicitly
+    # create blips on first append.
+    blipId @1 :Text;
+  }
+
+  interface Subscriber {
+    # Called for each wave change matching the subscription filter.
+    # The bridge does NOT retry on call failure — if the caller's
+    # cap is severed or unreachable, the next event causes the
+    # bridge to drop the subscription (mirroring the cap going
+    # away on the caller's side).
+    event @0 (event :ChangeEvent) -> ();
+  }
+
+  # A handle with no methods. Holding it keeps the subscription
+  # alive; dropping it (the capnp release reaches the bridge, or
+  # the broker severs a caretaker in its chain) tears it down.
+  interface Subscription {}
+
+  struct SubscribeRequest {
+    # Optional filter. Empty list = every wavelet the bridge sees.
+    # Each entry is a wave id (e.g. "local.net!w+abc"); wavelet
+    # filtering inside a wave isn't exposed — events fire for any
+    # wavelet whose wave id matches.
+    waveIds @0 :List(Text);
+  }
+
+  struct ChangeEvent {
+    waveId    @0 :Text;
+    waveletId @1 :Text;
+    # Participant who authored the delta. Wave's delta-level field;
+    # in a multi-op delta every op shares this author.
+    author    @2 :Text;
+    # Application timestamp (epoch ms) from the delta.
+    timestamp @3 :UInt64;
+    # Resulting wavelet version after the delta applied.
+    version   @4 :UInt64;
+    # Cheap categorisation so consumers can filter without parsing
+    # operations. Anything we can't classify cleanly becomes
+    # `other`; consumers wanting structural detail can call
+    # getWave().
+    kind      @5 :EventKind;
+    # Best-effort blip id this event targets. Empty if the delta
+    # touched multiple blips or affected wavelet-level state.
+    blipId    @6 :Text;
+  }
+
+  enum EventKind {
+    other              @0;
+    blipAdded          @1;
+    blipModified       @2;
+    participantAdded   @3;
+    participantRemoved @4;
+  }
+
+  struct SearchRequest {
+    # Wave's search syntax — same string a user types in the search
+    # box. "in:inbox", "with:alice@local.net", etc. Empty == inbox.
+    query  @0 :Text;
+    offset @1 :UInt32;
+    # 0 = bridge default (10).
+    limit  @2 :UInt32;
+  }
+
+  struct SearchResponse {
+    digests @0 :List(Digest);
+    total   @1 :UInt32;
+  }
+
+  struct Digest {
+    waveId       @0 :Text;
+    title        @1 :Text;
+    snippet      @2 :Text;
+    participants @3 :List(Text);
+    # Last-modified time in epoch ms. 0 if Wave didn't report.
+    lastModified @4 :UInt64;
+    blipCount    @5 :UInt32;
+  }
+
+  struct GetWaveRequest {
+    waveId @0 :Text;
+  }
+
+  struct GetWaveResponse {
+    title        @0 :Text;
+    participants @1 :List(Text);
+    blips        @2 :List(BlipRef);
+  }
+
+  struct BlipRef {
+    blipId   @0 :Text;
+    author   @1 :Text;
+    # Empty for the conversation's root blip.
+    parentId @2 :Text;
+  }
+
+  struct GetBlipRequest {
+    waveId @0 :Text;
+    blipId @1 :Text;
+  }
+
+  struct GetBlipResponse {
+    text         @0 :Text;
+    author       @1 :Text;
+    lastModified @2 :UInt64;
+  }
+
+  struct CreateWaveRequest {
+    initialBlipText @0 :Text;
+    # Additional participants beyond the caller, who is added
+    # automatically as the wave's creator.
+    participants    @1 :List(Text);
+  }
+
+  struct CreateWaveResponse {
+    waveId     @0 :Text;
+    rootBlipId @1 :Text;
+  }
+
+  struct AppendBlipRequest {
+    waveId       @0 :Text;
+    # Empty == append as a new top-level reply to the root.
+    parentBlipId @1 :Text;
+    text         @2 :Text;
+  }
+
+  struct AppendBlipResponse {
+    blipId @0 :Text;
+  }
+}
