@@ -55,3 +55,11 @@ rand.workspace = true
 sha2.workspace = true
 hex.workspace = true
 bytes.workspace = true
+
+[dev-dependencies]
+# WebSocket implementation for the integration test in tests/ws_proxy.rs.
+# Used to drive both ends (client + a mock upstream UDS server) so we
+# can prove the proxy is transparent on a real upgrade roundtrip.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
+sha1 = "0.10"
