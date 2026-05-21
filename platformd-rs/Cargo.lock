@@ -401,6 +401,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-wave-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-wire"
 version = "0.0.0"
 dependencies = [

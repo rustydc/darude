@@ -1,0 +1,101 @@
+@0xd1a2b3c4d5e6f7a8;
+# wave.v1 — query and mutate Apache Wave through a bridge that runs
+# alongside the Wave JVM inside the wave grain. The bridge speaks
+# capnp-rpc on /darude/run/cap.sock and HTTP on 127.0.0.1:9898 over
+# the grain's loopback.
+#
+# Identity model: every call carries a participant id. The bridge
+# attaches it as X-Darude-Username when calling Wave; Wave's
+# DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
+# account and sets the session principal, so the call is attributed
+# to that user in Wave's audit trail. Use withParticipant() to mint
+# a child caretaker that pre-binds the participant — the same shape
+# as llm.chat.v1's withTag().
+
+interface WaveV1 {
+  # Mint a child cap that fixes the participant for every call
+  # made through it. Per-user attribution without spamming the
+  # capability table — the broker caches by (parent, participant).
+  withParticipant @0 (participantId :Text) -> (cap :WaveV1);
+
+  search     @1 (req :SearchRequest)     -> (resp :SearchResponse);
+  getWave    @2 (req :GetWaveRequest)    -> (resp :GetWaveResponse);
+  getBlip    @3 (req :GetBlipRequest)    -> (resp :GetBlipResponse);
+  createWave @4 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
+  appendBlip @5 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
+
+  struct SearchRequest {
+    # Wave's search syntax — same string a user types in the search
+    # box. "in:inbox", "with:alice@local.net", etc. Empty == inbox.
+    query  @0 :Text;
+    offset @1 :UInt32;
+    # 0 = bridge default (10).
+    limit  @2 :UInt32;
+  }
+
+  struct SearchResponse {
+    digests @0 :List(Digest);
+    total   @1 :UInt32;
+  }
+
+  struct Digest {
+    waveId       @0 :Text;
+    title        @1 :Text;
+    snippet      @2 :Text;
+    participants @3 :List(Text);
+    # Last-modified time in epoch ms. 0 if Wave didn't report.
+    lastModified @4 :UInt64;
+    blipCount    @5 :UInt32;
+  }
+
+  struct GetWaveRequest {
+    waveId @0 :Text;
+  }
+
+  struct GetWaveResponse {
+    title        @0 :Text;
+    participants @1 :List(Text);
+    blips        @2 :List(BlipRef);
+  }
+
+  struct BlipRef {
+    blipId   @0 :Text;
+    author   @1 :Text;
+    # Empty for the conversation's root blip.
+    parentId @2 :Text;
+  }
+
+  struct GetBlipRequest {
+    waveId @0 :Text;
+    blipId @1 :Text;
+  }
+
+  struct GetBlipResponse {
+    text         @0 :Text;
+    author       @1 :Text;
+    lastModified @2 :UInt64;
+  }
+
+  struct CreateWaveRequest {
+    initialBlipText @0 :Text;
+    # Additional participants beyond the caller, who is added
+    # automatically as the wave's creator.
+    participants    @1 :List(Text);
+  }
+
+  struct CreateWaveResponse {
+    waveId     @0 :Text;
+    rootBlipId @1 :Text;
+  }
+
+  struct AppendBlipRequest {
+    waveId       @0 :Text;
+    # Empty == append as a new top-level reply to the root.
+    parentBlipId @1 :Text;
+    text         @2 :Text;
+  }
+
+  struct AppendBlipResponse {
+    blipId @0 :Text;
+  }
+}

@@ -25,6 +25,14 @@ routes:
   - path: /
     type: http
 
+# The wave-bridge sibling (Rust; launched from start.sh alongside the
+# JVM and socat) registers wave.v1 on /darude/run/cap.sock. Other apps
+# that `requires: wave: { interface: wave.v1 }` get a broker-minted
+# caretaker pointing at this bridge.
+provides:
+  - interface: wave.v1
+    rights: [read, mutate]
+
 permissions:
   - owner
   - edit

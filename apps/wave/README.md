@@ -43,19 +43,91 @@ end-to-end. **No Wave source code was changed.**
    platform's reverse proxy sees a normal Unix socket. The sandbox
    still has no external network — `egress: false` holds.
 
+## Identity bridge (`bridge-java/`)
+
+A tiny Java module that compiles against the upstream Wave server jar
+and runs on the same classpath. Two pieces:
+
+| class                | purpose                                                          |
+| -------------------- | ---------------------------------------------------------------- |
+| `DarudeAuthFilter`   | Servlet filter on `/*`. Reads `X-Darude-Username` and (creating  |
+|                      | the account if missing via `AccountStore.putAccount`) stamps the |
+|                      | session principal — exactly what `AuthenticationServlet` does on |
+|                      | a successful `/auth/signin` POST. Wave never sees a password.    |
+| `DarudeServerMain`   | Alternative `main(String[])`. Builds the same Guice graph as     |
+|                      | upstream `ServerMain`, but installs a `TypeListener` that fires  |
+|                      | when `ServerRpcProvider` is provisioned and registers the filter |
+|                      | before `initializeServlets` runs. Filter order in Wave is        |
+|                      | insertion order, so ours runs ahead of `RequestScopeFilter` /    |
+|                      | `TimingFilter` / `GuiceFilter`.                                  |
+
+No upstream Wave source changes. `start.sh` launches with
+`-cp wave.jar:wave-darude-bridge.jar com.darude.wave.DarudeServerMain`
+instead of `-jar wave.jar` (which would force-pin Main-Class to
+upstream's `ServerMain`). Wave's server jar is a shaded fat jar — all
+deps (Guice 3, Jetty 9.1, Atmosphere 2.1, Typesafe Config) are inside
+it — so `-cp` of just two files is enough.
+
+The header is trusted because Wave is only reachable from (a) the
+darude reverse proxy, which strips inbound `X-Darude-*` and re-injects
+its own per-shell-session values; and (b) the `wave-bridge` sibling
+process inside the same grain netns. Either way the value originated
+inside platformd.
+
+`server.config` sets both `disable_registration : true` and
+`disable_loginpage : true`. The `/auth/signin` page is dead code in
+this configuration.
+
+## Cap RPC (`wave.v1`)
+
+The wave grain provides `wave.v1` (schema:
+`platformd-rs/schemas/wave-v1.capnp`). The provider is the
+`wave-bridge` Rust crate
+(`platformd-rs/crates/apps/wave-bridge/`), a small sibling process
+launched from `start.sh` alongside the JVM and `socat`. It:
+
+1. Connects to `/darude/run/cap.sock`, handshakes, registers a
+   `WaveV1` impl into the bootstrap. The supervisor exposes it via
+   the broker like any other cross-grain interface.
+2. Translates each method call into HTTP against Wave's loopback
+   `127.0.0.1:9898`. Identity per call: the schema's
+   `withParticipant()` mints a child caretaker that pre-binds a
+   participant id; the bridge sets `X-Darude-Username` on outbound
+   requests and `DarudeAuthFilter` auto-creates / auto-logs in.
+
+MVP surface in this slice:
+
+| method            | status                                                          |
+| ----------------- | --------------------------------------------------------------- |
+| `withParticipant` | implemented (returns a child cap, pure capnp-side)              |
+| `search`          | implemented (proxies to Wave's `/search/` JSON endpoint)        |
+| `getWave`         | wired (proxies to `/fetch/`); response parsing is a stub        |
+| `getBlip`         | `unimplemented` — walk `getWave`'s blip list as a workaround    |
+| `createWave`      | `unimplemented` — see below                                     |
+| `appendBlip`      | `unimplemented` — see below                                     |
+
+Mutation is the harder half. Wave's mutation path is the Atmosphere
+WebSocket delta protocol — there is no JSON-RPC "create wave"
+endpoint. To implement `createWave` / `appendBlip` without going
+through the OAuth-secured Data API, the bridge-java JAR will need to
+expose an internal `/_darude/wave/*` admin servlet that calls
+`WaveletProvider.submitRequest(...)` directly. The Guice binding
+already in `DarudeServerMain` is the right hook for that; the work is
+mostly Wave-internal API plumbing.
+
 ## Open follow-ups
 
 - **WebSocket upgrade in the proxy.** Wave's real-time collaboration
   runs over WebSocket (Atmosphere). The darude proxy
-  (`packages/platformd/src/server.ts`) currently only forwards HTTP
-  requests; `server.on("upgrade", …)` + a corresponding UDS upgrade
-  dance is needed for live collab to work. Static pages, signup, and
-  login all work over plain HTTP today.
-- **Identity-header bridge.** Wave runs its own JAAS-based auth, so a
-  user logs in twice today: once at darude's `/login`, then again
-  at Wave's `/auth/signin`. A small `Filter` that creates / auto-logs
-  in a Wave account from `X-Darude-Username` would close the gap.
-  Wave's `RegistrationServlet` is reusable for the create path.
+  (`platformd-rs/crates/platformd/src/http.rs`) does forward
+  WebSocket upgrades for the user-facing path now; verify it's the
+  same UDS upgrade dance for the grain-subdomain path the GWT client
+  actually uses.
+- **`wave.v1` mutation.** Internal admin servlet → `WaveletProvider`
+  → operation builders. Outlined above.
+- **`getBlip` and `getWave` body parsing.** The `/fetch/` JSON shape
+  is verbose — surface participants + blip refs cleanly so callers
+  don't have to walk the doc tree.
 - **GWT modernization is out of scope.** The web client is the
   GWT-compiled JavaScript from the 2016 release. We're explicitly
   preserving its look and feel; no client-side modernization done.
