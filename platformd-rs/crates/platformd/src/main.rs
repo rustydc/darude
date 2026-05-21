@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 mod auth;
+mod grain;
 mod http;
 mod install;
 mod manifest;

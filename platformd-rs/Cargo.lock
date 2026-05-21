@@ -283,6 +283,7 @@ dependencies = [
  "darude-wire",
  "futures",
  "hex",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "pathdiff",
