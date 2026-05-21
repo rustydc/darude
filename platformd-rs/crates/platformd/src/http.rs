@@ -362,13 +362,142 @@ async fn route_app_proxy(
             .map(|q| format!("?{q}"))
             .unwrap_or_default()
     );
-    match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+    let result = if is_websocket_upgrade(req.headers()) {
+        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
+    } else {
+        proxy_to_uds(&sock, &path_and_query, req, out_headers).await
+    };
+    match result {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("app proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
         }
     }
+}
+
+/// True iff the request is a WebSocket protocol-upgrade. Both header
+/// checks are required (Connection: upgrade AND Upgrade: websocket);
+/// some clients send "Connection: keep-alive, Upgrade" so we match
+/// case-insensitively and tokenise the Connection header.
+fn is_websocket_upgrade(headers: &axum::http::HeaderMap) -> bool {
+    let upgrade_kind = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if !upgrade_kind {
+        return false;
+    }
+    headers
+        .get(axum::http::header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        .unwrap_or(false)
+}
+
+/// WebSocket-aware reverse proxy. The HTTP upgrade dance is:
+///   client → us:    GET / HTTP/1.1 + Connection: Upgrade + Upgrade: websocket + Sec-WebSocket-Key
+///   us → upstream:  same, with the X-Darude-* identity stripped/injected
+///   upstream → us:  101 Switching Protocols + Sec-WebSocket-Accept
+///   us → client:    forward the 101
+/// After the 101 lands at the client, both sides are speaking WS
+/// framing on the raw TCP/UDS bytes; we just shovel bytes between
+/// them with `tokio::io::copy_bidirectional`. No frame parsing — the
+/// proxy stays transparent (binary frames, ping/pong, close codes
+/// all pass through unmodified).
+async fn proxy_ws_to_uds(
+    socket_path: &std::path::Path,
+    path_and_query: &str,
+    mut req: Request<Body>,
+    out_headers: axum::http::HeaderMap,
+) -> anyhow::Result<Response> {
+    use hyper_util::rt::TokioIo;
+    // Pull the OnUpgrade out of the incoming request's extensions
+    // BEFORE we consume the request below. axum's hyper integration
+    // stashes the handle there; once we have it, the request itself
+    // is no longer needed (a WS upgrade has no body).
+    let client_upgrade = req
+        .extensions_mut()
+        .remove::<hyper::upgrade::OnUpgrade>()
+        .ok_or_else(|| anyhow::anyhow!("no OnUpgrade on incoming request"))?;
+    let method = req.method().clone();
+
+    // Open the upstream connection. .with_upgrades() lets the conn
+    // future survive past the 101 response so the raw socket stays
+    // bound to the upgrade future we get from upstream_resp.
+    let stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let io = TokioIo::new(stream);
+    let (mut send, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    // Build outbound request: copy the upgrade-side headers (Upgrade,
+    // Connection, Sec-WebSocket-*) plus our scrubbed/injected identity
+    // headers (already in out_headers). WS upgrade requests carry no
+    // body; Body::empty().
+    let mut out_req = Request::builder().method(method).uri(path_and_query);
+    for (k, v) in out_headers.iter() {
+        out_req = out_req.header(k, v);
+    }
+    if !out_headers.contains_key("host") {
+        out_req = out_req.header("host", "app.local");
+    }
+    let out_req = out_req.body(Body::empty())?;
+
+    let upstream_resp = send.send_request(out_req).await?;
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        // Upstream refused the upgrade. Forward the body straight
+        // through — same shape as the non-upgrade proxy path.
+        let (_parts, upstream_body) = upstream_resp.into_parts();
+        let mut builder = Response::builder().status(status);
+        for (k, v) in resp_headers.iter() {
+            builder = builder.header(k, v);
+        }
+        return Ok(builder.body(Body::new(upstream_body))?);
+    }
+
+    // Both sides agreed. Get the upstream's Upgraded future, then
+    // spawn a task that joins both upgrades and copies bytes.
+    let upstream_upgrade = hyper::upgrade::on(upstream_resp);
+    tokio::spawn(async move {
+        let (client_up, upstream_up) =
+            match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("ws upgrade join failed: {e}");
+                    return;
+                }
+            };
+        // hyper::upgrade::Upgraded implements hyper::rt::{Read, Write};
+        // wrap with TokioIo so tokio::io::copy_bidirectional accepts
+        // them via the tokio AsyncRead/AsyncWrite traits.
+        let mut client_io = TokioIo::new(client_up);
+        let mut upstream_io = TokioIo::new(upstream_up);
+        if let Err(e) =
+            tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
+        {
+            // Normal close races land here as a Broken pipe / Connection
+            // reset; only worth surfacing at debug level.
+            tracing::debug!("ws copy_bidirectional ended: {e}");
+        }
+    });
+
+    // Send the 101 back to the client. axum forwards it to the
+    // underlying hyper server, which then triggers the client_upgrade
+    // future above to resolve to the hijacked socket.
+    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (k, v) in resp_headers.iter() {
+        builder = builder.header(k, v);
+    }
+    Ok(builder.body(Body::empty())?)
 }
 
 async fn proxy_to_uds(
@@ -1165,7 +1294,12 @@ async fn route_grain_subdomain(
         req.uri().path(),
         req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
     );
-    match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+    let result = if is_websocket_upgrade(req.headers()) {
+        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
+    } else {
+        proxy_to_uds(&sock, &path_and_query, req, out_headers).await
+    };
+    match result {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("grain proxy: {e}");
