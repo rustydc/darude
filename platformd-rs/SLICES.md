@@ -57,10 +57,11 @@ unchanged.
    ✅ (module-level; top-level Host-based router wire-up deferred
    to the main-glue task; see "Open work" below)
 
-8. **First e2e green** — port the TS apps (basic-chat, llm-openai-
-   provider, llm-enforcer) to capnp-rpc-ts so they speak the new
-   wire to the Rust platformd. Get `scripts/e2e-mvp.sh` green.
-   **NOT DONE — see "Open work" below; this is the next big push.**
+8. **First e2e green** — apps rewritten in Rust (not capnp-rpc-ts —
+   simpler path with no TS-ecosystem risk). New darude-runtime crate
+   for client-side bootstrap. New scripts/e2e-mvp-rs.sh drives the
+   same MVP success criterion as the TS script, against the Rust
+   platformd. ✅ **All assertions pass.**
 
 9. **Multi-user + share-links** — `share-links.ts` ported as
    `share_links.rs` with all four invariants (create / redeem /

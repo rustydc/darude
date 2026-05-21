@@ -165,6 +165,20 @@ fn maybe_seed_defaults(
         logical: Some("net".into()),
         display_tag: None,
     })?;
+    // Forward platform-level env into the provider's per-instance
+    // secrets so the bwrap'd child sees it. supervisor::start_instance
+    // reads these via read_instance_secrets and injects into the
+    // child's --setenv. Two cases (mirror of seed.ts):
+    //   - DARUDE_FAKE_OPENAI=1   → fake mode for e2e tests
+    //   - OPENAI_API_KEY=...     → real provider mode
+    if std::env::var("DARUDE_FAKE_OPENAI").as_deref() == Ok("1") {
+        install::set_instance_secret(db, &provider, "DARUDE_FAKE_OPENAI", "env", b"1")?;
+    }
+    if let Ok(k) = std::env::var("OPENAI_API_KEY") {
+        if !k.is_empty() {
+            install::set_instance_secret(db, &provider, "OPENAI_API_KEY", "env", k.as_bytes())?;
+        }
+    }
     // The platform-egress sentinel object.
     db.with(|c| -> Result<()> {
         c.execute(

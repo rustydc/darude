@@ -288,6 +288,103 @@ async fn route_healthz() -> Response {
     json(StatusCode::OK, serde_json::json!({"ok": true}))
 }
 
+/// /app/<instance_id>/<rest...> — legacy port-based grain reverse
+/// proxy. Mirrors the TS dispatchGrain shape but reached via shell
+/// path rather than subdomain. Subdomain dispatch (grain.rs) is the
+/// production-shape; this path stays for the e2e script's URLs.
+async fn route_app_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((instance_id, rest)): axum::extract::Path<(String, String)>,
+    req: Request<Body>,
+) -> Response {
+    // Auth via session cookie.
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "auth required");
+    };
+    let Some(entry) = state.snapshot.get(&instance_id) else {
+        return err(StatusCode::NOT_FOUND, "no such instance");
+    };
+    let Some(sock) = entry.http_socket else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
+    };
+    if !sock.exists() {
+        return err(StatusCode::BAD_GATEWAY, "instance socket missing");
+    }
+    // Build outbound headers: scrub X-Darude-*, inject identity.
+    let mut out_headers = axum::http::HeaderMap::new();
+    for (k, v) in req.headers() {
+        let n = k.as_str().to_ascii_lowercase();
+        if n.starts_with("x-darude-") {
+            continue;
+        }
+        out_headers.insert(k, v.clone());
+    }
+    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &instance_id, &user.id);
+    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert(
+        "x-darude-username",
+        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+    );
+    out_headers.insert(
+        "x-darude-display-name",
+        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+    );
+    out_headers.insert("x-darude-permissions", "owner".parse().unwrap());
+    let path_and_query = format!(
+        "/{}{}",
+        rest,
+        req.uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default()
+    );
+    match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("app proxy: {e}");
+            err(StatusCode::BAD_GATEWAY, "upstream")
+        }
+    }
+}
+
+async fn proxy_to_uds(
+    socket_path: &std::path::Path,
+    path_and_query: &str,
+    req: Request<Body>,
+    out_headers: axum::http::HeaderMap,
+) -> anyhow::Result<Response> {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    let stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let io = TokioIo::new(stream);
+    let (mut send, conn) = hyper::client::conn::http1::handshake(io).await?;
+    // The HTTP/1 client conn future is Send (TokioIo<UnixStream> is
+    // Send), so we drive it on the main runtime — no LocalSet needed.
+    // axum's accept loop puts request handlers on regular tokio tasks
+    // (not the LocalSet), so spawn_local in here would panic.
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let (parts, body) = req.into_parts();
+    let mut out_req = Request::builder().method(parts.method).uri(path_and_query);
+    for (k, v) in out_headers.iter() {
+        out_req = out_req.header(k, v);
+    }
+    if !out_headers.contains_key("host") {
+        out_req = out_req.header("host", "app.local");
+    }
+    let out_req = out_req.body(body)?;
+    let upstream = send.send_request(out_req).await?;
+    let (parts, body) = upstream.into_parts();
+    let bytes = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let mut builder = Response::builder().status(parts.status);
+    for (k, v) in parts.headers.iter() {
+        builder = builder.header(k, v);
+    }
+    Ok(builder.body(Body::from(bytes))?)
+}
+
 async fn route_api_instances(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -454,6 +551,7 @@ pub fn build_router(state: AppState) -> Router {
             post(route_sever_capability),
         )
         .route("/api/audit", get(route_api_audit))
+        .route("/app/:instance_id/*rest", axum::routing::any(route_app_proxy))
         .with_state(state)
 }
 

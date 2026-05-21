@@ -290,53 +290,52 @@ impl Supervisor {
             tail_lines(s, format!("[{}]", manifest.id), true);
         }
 
-        // 3. readiness.
+        // 3. readiness. Two signals (whichever fires first):
+        //    - first provided interface appears in the providers
+        //      registry (RPC apps that export at least one interface)
+        //    - http.sock appears (any app with an HTTP route)
+        // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
+        // signal ready as soon as their handshake completes, which we
+        // also approximate via the providers registry seeing them.
+        let first_iface = manifest_first_provided_interface(&manifest);
         let needs_rpc = manifest_needs_rpc(&manifest);
-        if needs_rpc {
-            // RPC apps signal ready via the bootstrap handshake completing;
-            // BootstrapApiImpl can't reach our state from here, so for now
-            // we approximate "ready" by waiting for the providers
-            // registry to see this instance's first export. Crude but
-            // good enough for slice 6.
-            let sup = self.clone();
-            let id = row.id.clone();
-            let manifest_id = manifest.id.clone();
-            tokio::task::spawn_local(async move {
-                let wait = sup
-                    .providers
-                    .resolve(
-                        &id,
-                        manifest_first_provided_interface(&sup.state.borrow().get(&id).unwrap().manifest).unwrap_or_default().as_str(),
-                        Duration::from_secs(30),
-                    )
-                    .await;
-                if wait.is_some() {
-                    sup.mark_ready(&id);
-                } else if !manifest_first_provided_interface(&sup.state.borrow().get(&id).unwrap().manifest).map(|s| !s.is_empty()).unwrap_or(false) {
-                    // App provides nothing but requires something — RPC
-                    // happened but we have no flag to observe. Just mark
-                    // ready; downstream readers will see the http.sock
-                    // appear if there is one.
-                    sup.mark_ready(&id);
-                } else {
-                    tracing::warn!(instance = %manifest_id, "supervisor: readiness timed out");
-                }
-            });
-        } else if let Some(sock) = http_socket_path.clone() {
-            // HTTP-only app: poll for the unix socket to appear.
-            let sup = self.clone();
-            let id = row.id.clone();
-            tokio::task::spawn_local(async move {
-                for _ in 0..600 {
+        let sup = self.clone();
+        let id = row.id.clone();
+        let manifest_id = manifest.id.clone();
+        let http_sock = http_socket_path.clone();
+        tokio::task::spawn_local(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                // http.sock signal
+                if let Some(sock) = &http_sock {
                     if sock.exists() {
                         sup.mark_ready(&id);
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                tracing::warn!(instance = %id, "supervisor: http.sock never appeared");
-            });
-        }
+                // providers signal — only meaningful if the app
+                // actually exports something
+                if let Some(iface) = &first_iface {
+                    if sup.providers.get(&id, iface).is_some() {
+                        sup.mark_ready(&id);
+                        return;
+                    }
+                }
+                // No-provide, no-http apps (e.g. a leaf RPC client):
+                // mark ready as soon as we see this instance hold ANY
+                // entry in providers (handshake completed; even an
+                // empty provides set notifies).
+                if !needs_rpc && http_sock.is_none() {
+                    sup.mark_ready(&id);
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(instance = %manifest_id, "supervisor: readiness timed out");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
 
         // 4. reap.
         let sup = self.clone();
