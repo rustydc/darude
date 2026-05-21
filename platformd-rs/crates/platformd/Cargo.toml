@@ -14,6 +14,12 @@ darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
 darude-sandbox = { path = "../sandbox" }
 
+# Password hashing — scrypt with N=32768, r=8, p=1 to match the existing
+# TS implementation's stored hashes.
+scrypt = { version = "0.11", default-features = false, features = ["std"] }
+base64 = "0.22"
+urlencoding = "2"
+
 capnp.workspace = true
 capnp-rpc.workspace = true
 tokio.workspace = true
