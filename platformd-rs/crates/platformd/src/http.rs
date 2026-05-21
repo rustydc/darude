@@ -290,11 +290,12 @@ async fn route_signup_get(Query(q): Query<HashMap<String, String>>) -> Response 
     )
 }
 
-async fn route_signup_post() -> Response {
-    err(
-        StatusCode::BAD_REQUEST,
-        "signup link redemption lands in a later slice",
-    )
+// /signup POST — full signup-via-share-token flow.
+async fn route_signup_post(
+    State(state): State<AppState>,
+    Json(body): Json<SignupPayload>,
+) -> Response {
+    route_signup_with_token(State(state), Json(body)).await
 }
 
 async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -544,16 +545,47 @@ async fn route_shared_redeem(
     headers: HeaderMap,
     axum::extract::Path(token): axum::extract::Path<String>,
 ) -> Response {
-    // Logged-out: bounce to /login, preserving the share-link URL.
-    let user = session_user(&state, &headers);
-    let Some(user) = user else {
-        let next = format!("/shared/{}", token);
-        let target = format!("/login?next={}", urlencoding::encode(&next));
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header("location", target)
-            .body(Body::empty())
-            .unwrap();
+    // Logged-out has three sub-cases depending on the token's flags:
+    //   allow_anonymous=1 → create an ephemeral anon user, mint a
+    //     session for them, then continue as if they had one.
+    //   allow_signup=1    → bounce to /signup?token=...
+    //   otherwise         → bounce to /login?next=/shared/<token>
+    let user_opt = session_user(&state, &headers);
+    let (user, anon_session): (crate::users::UserRow, Option<crate::auth::SessionRow>) = match user_opt {
+        Some(u) => (u, None),
+        None => {
+            let token_row = crate::share_links::find_share_token(&state.broker, &token).ok().flatten();
+            if let Some(row) = &token_row {
+                if row.allow_anonymous {
+                    let anon = match crate::users::create_anonymous_user(&state.db) {
+                        Ok(u) => u,
+                        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    };
+                    let s = match crate::auth::create_session(&state.db, &anon.id, None) {
+                        Ok(s) => s,
+                        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    };
+                    (anon, Some(s))
+                } else if row.allow_signup {
+                    let target = format!("/signup?token={}", urlencoding::encode(&token));
+                    return Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", target)
+                        .body(Body::empty())
+                        .unwrap();
+                } else {
+                    let next = format!("/shared/{}", token);
+                    let target = format!("/login?next={}", urlencoding::encode(&next));
+                    return Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", target)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+            } else {
+                return err(StatusCode::BAD_REQUEST, "share-link unknown");
+            }
+        }
     };
     // Validate + create the redeemer's child cap.
     let outcome = match crate::share_links::redeem_share_token(&state.broker, &token, &user.id) {
@@ -592,11 +624,80 @@ async fn route_shared_redeem(
         state.public_host,
         urlencoding::encode(&handoff)
     );
-    Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::FOUND)
         .header("location", url)
         .body(Body::empty())
-        .unwrap()
+        .unwrap();
+    if let Some(s) = anon_session {
+        resp.headers_mut().insert("set-cookie", session_cookie(&s.id));
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct SignupPayload {
+    token: String,
+    handle: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+    password: String,
+}
+
+async fn route_signup_with_token(
+    State(state): State<AppState>,
+    Json(body): Json<SignupPayload>,
+) -> Response {
+    let token_row = match crate::share_links::find_share_token(&state.broker, &body.token) {
+        Ok(Some(r)) => r,
+        _ => return err(StatusCode::BAD_REQUEST, "share-link unknown"),
+    };
+    if !token_row.allow_signup {
+        return err(StatusCode::BAD_REQUEST, "signup not allowed for this link");
+    }
+    let status = crate::share_links::status_for_token(Some(&token_row));
+    if status != crate::share_links::TokenStatus::Ok {
+        return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
+    }
+    let new_user = match crate::users::create_user(
+        &state.db,
+        &body.handle,
+        &body.display_name,
+        &body.password,
+        false,
+    ) {
+        Ok(u) => u,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    // Auto-provision a chat grain so the new user has their own
+    // grain to land in (matches multi-user expectations).
+    if let Err(e) = provision_and_start_chat(&state, &new_user.id) {
+        tracing::warn!("provision chat for signup {}: {e}", new_user.handle);
+    }
+    // Redeem the share so the signup also lands on the SHARED grain.
+    let outcome = crate::share_links::redeem_share_token(&state.broker, &body.token, &new_user.id);
+    let route_url = match outcome {
+        Ok(crate::share_links::RedeemOutcome::Ok { instance_id, .. }) => state
+            .snapshot
+            .get(&instance_id)
+            .and_then(|s| s.route_host)
+            .map(|h| format!("{}://{}.{}/", state.public_scheme, h, state.public_host)),
+        _ => None,
+    };
+    let session = match crate::auth::create_session(&state.db, &new_user.id, None) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut resp = json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "user": sanitize_user(&new_user),
+            "routeUrl": route_url,
+        }),
+    );
+    resp.headers_mut().insert("set-cookie", session_cookie(&session.id));
+    resp
 }
 
 async fn route_share_instance(
@@ -777,15 +878,23 @@ async fn route_handoff_issue(
     let Some(entry) = state.snapshot.lookup_route_host(slug) else {
         return err(StatusCode::NOT_FOUND, "no such grain");
     };
-    let access = crate::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
+    let grant = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &entry.instance_id)
         .ok()
         .flatten();
-    if access.is_none() {
+    let Some(grant) = grant else {
         return err(StatusCode::FORBIDDEN, "no access");
-    }
-    let tag = q.get("tag").map(|s| s.as_str());
-    let token =
-        crate::handoff::mint_handoff_token_tagged(&state.server_salt, &user.id, &entry.instance_id, tag);
+    };
+    // Explicit ?tag= overrides; otherwise inherit from the access grant.
+    let tag_owned = q
+        .get("tag")
+        .cloned()
+        .or(grant.display_tag.clone());
+    let token = crate::handoff::mint_handoff_token_tagged(
+        &state.server_salt,
+        &user.id,
+        &entry.instance_id,
+        tag_owned.as_deref(),
+    );
     let next = q
         .get("next")
         .and_then(|s| sanitize_next_path(Some(s)))

@@ -63,11 +63,11 @@ unchanged.
    same MVP success criterion as the TS script, against the Rust
    platformd. ✅ **All assertions pass.**
 
-9. **Multi-user + share-links** — `share-links.ts` ported as
-   `share_links.rs` with all four invariants (create / redeem /
-   revoke-transitively-severs-redemptions / status state machine).
-   Idempotent re-redemption preserved. 3 unit tests. ✅ (durable
-   side; HTTP-route hookup waits on slice 8 + the main-glue task)
+9. **Multi-user + share-links** — durable substrate (`share_links.rs`)
+   + HTTP-route hookup (/_handoff dance, /api/instances/:id/share +
+   share-link, /shared/:token, /signup-via-token, anonymous user
+   creation). ✅ — three Rust e2e scripts green (multi-user, URL
+   share-link, anonymous+signup share-link).
 
 10. **Java apps** — supervisor already handles command-type
     runtimes from slice 6, and HTTP-only readiness lands on

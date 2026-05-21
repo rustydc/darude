@@ -142,29 +142,64 @@ pub fn list_instances_for_user(
 /// True iff `user_id` may currently access `instance_id` — owner OR
 /// has an unrevoked http.route.v1 cap on it.
 pub fn check_app_access(broker: &Broker, db: &Db, user_id: &str, instance_id: &str) -> Result<Option<String>> {
+    check_app_access_full(broker, db, user_id, instance_id).map(|opt| opt.map(|a| a.rights_json))
+}
+
+#[derive(Debug, Clone)]
+pub struct AccessGrant {
+    pub rights_json: String,
+    /// display_tag on the access-granting cap (the user's own row),
+    /// OR the tag inherited from the parent share-link cap if the
+    /// user got access via a share-link. Used by /_handoff to thread
+    /// X-Darude-Share-Tag onto subsequent grain requests.
+    pub display_tag: Option<String>,
+}
+
+pub fn check_app_access_full(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    instance_id: &str,
+) -> Result<Option<AccessGrant>> {
     if let Some(owner) = get_owner(db, instance_id)? {
         if owner == user_id {
-            return Ok(Some("owner".into()));
+            return Ok(Some(AccessGrant {
+                rights_json: "[\"owner\"]".into(),
+                display_tag: None,
+            }));
         }
     }
     // Any unrevoked http.route.v1 cap for this user/instance pair.
-    let cap: Option<(String, String)> = db.with(|c| {
+    let cap: Option<(String, String, Option<String>, Option<String>)> = db.with(|c| {
         c.query_row(
-            "SELECT id, rights_json FROM capabilities
+            "SELECT id, rights_json, parent_id, display_tag FROM capabilities
              WHERE subject_id = ?1 AND object_id = ?2
                AND interface = 'http.route.v1' AND revoked_at IS NULL
              ORDER BY created_at DESC LIMIT 1",
             params![user_id, instance_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .ok()
     });
-    let Some((cap_id, rights_json)) = cap else {
+    let Some((cap_id, rights_json, parent_id, display_tag)) = cap else {
         return Ok(None);
     };
-    // Subtree-revoke check (walks parent chain).
     if broker.is_severed(&cap_id) {
         return Ok(None);
     }
-    Ok(Some(rights_json))
+    // If this cap was minted via share-link redeem, parent_id points
+    // at the link's parent token cap which carries the display_tag.
+    let display_tag = match (display_tag, parent_id) {
+        (Some(t), _) => Some(t),
+        (None, Some(pid)) => broker.get_capability(&pid).ok().flatten().and_then(|c| c.display_tag),
+        (None, None) => None,
+    };
+    Ok(Some(AccessGrant { rights_json, display_tag }))
 }
