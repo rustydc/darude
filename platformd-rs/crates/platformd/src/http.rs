@@ -284,6 +284,154 @@ async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
 // --- App construction --------------------------------------------------------
 
+async fn route_healthz() -> Response {
+    json(StatusCode::OK, serde_json::json!({"ok": true}))
+}
+
+async fn route_api_instances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let snap = state.snapshot.list();
+    let rows: Vec<serde_json::Value> = snap
+        .iter()
+        .filter(|e| {
+            // Admin sees all; users see their owned instances. Owner
+            // lookup is on the instance_owners table.
+            user.is_admin || is_owner(&state, &user.id, &e.instance_id)
+        })
+        .map(|e| {
+            serde_json::json!({
+                "id": e.instance_id,
+                "name": e.name,
+                "app_id": e.app_id,
+                "status": e.status.as_str(),
+                "route_host": e.route_host,
+                "route_url": e.route_host.as_ref().map(|h| format!(
+                    "http://{}.{}", h, state.public_host
+                )),
+            })
+        })
+        .collect();
+    json(StatusCode::OK, rows)
+}
+
+fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
+    state.db.with(|c| {
+        c.query_row(
+            "SELECT 1 FROM instance_owners WHERE user_id = ?1 AND instance_id = ?2",
+            rusqlite::params![user_id, instance_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    })
+}
+
+async fn route_api_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state.broker.list_capabilities() {
+        Ok(caps) => {
+            let rows: Vec<_> = caps
+                .into_iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.id,
+                        "subject_id": c.subject_id,
+                        "object_id": c.object_id,
+                        "interface": c.interface,
+                        "parent_id": c.parent_id,
+                        "logical": c.logical,
+                        "display_tag": c.display_tag,
+                        "created_at": c.created_at,
+                        "revoked_at": c.revoked_at,
+                    })
+                })
+                .collect();
+            json(StatusCode::OK, rows)
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn route_api_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200)
+        .min(1000);
+    let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, ts, caretaker_id, subject_id, session_id, interface,
+                    operation, model, input_tokens, output_tokens, status, error
+             FROM audit_events
+             ORDER BY ts DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![limit], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "ts": r.get::<_, i64>(1)?,
+                "caretaker_id": r.get::<_, String>(2)?,
+                "subject_id": r.get::<_, String>(3)?,
+                "session_id": r.get::<_, Option<String>>(4)?,
+                "interface": r.get::<_, Option<String>>(5)?,
+                "operation": r.get::<_, String>(6)?,
+                "model": r.get::<_, Option<String>>(7)?,
+                "input_tokens": r.get::<_, Option<i64>>(8)?,
+                "output_tokens": r.get::<_, Option<i64>>(9)?,
+                "status": r.get::<_, String>(10)?,
+                "error": r.get::<_, Option<String>>(11)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok::<_, rusqlite::Error>(out)
+    });
+    match rows {
+        Ok(rows) => json(StatusCode::OK, rows),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn route_sever_capability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(cap_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state.broker.sever(&cap_id, &format!("by user {}", user.handle)) {
+        Ok(_) => json(StatusCode::OK, serde_json::json!({"ok": true})),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // The shell — index + login flow.
@@ -297,7 +445,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/setup", get(route_setup_get).post(route_setup_post))
         .route("/signup", get(route_signup_get).post(route_signup_post))
         // API.
+        .route("/healthz", get(route_healthz))
         .route("/api/me", get(route_api_me))
+        .route("/api/instances", get(route_api_instances))
+        .route("/api/capabilities", get(route_api_capabilities))
+        .route(
+            "/api/capabilities/:cap_id/sever",
+            post(route_sever_capability),
+        )
+        .route("/api/audit", get(route_api_audit))
         .with_state(state)
 }
 
@@ -325,10 +481,11 @@ mod tests {
 
     fn test_state() -> AppState {
         let db = Db::memory().unwrap();
-        let broker = Broker::new(db.clone()).unwrap();
+        let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
         AppState::new(crate::state::AppStateInner {
             db,
             broker,
+            snapshot: crate::snapshot::SupervisorSnapshot::new(),
             data_dir: PathBuf::from("/tmp"),
             workspace_root: PathBuf::from("/tmp"),
             server_salt: "salt".into(),

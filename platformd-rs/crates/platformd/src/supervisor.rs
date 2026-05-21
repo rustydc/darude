@@ -65,6 +65,10 @@ pub struct Supervisor {
     data_dir: PathBuf,
     workspace_root: PathBuf,
     state: RefCell<HashMap<String, Rc<InstanceState>>>,
+    /// Read-only mirror that lives in axum-land (Send+Sync). The
+    /// supervisor pushes here on every transition; HTTP handlers
+    /// read from it.
+    pub snapshot: crate::snapshot::SupervisorSnapshot,
 }
 
 pub struct InstanceState {
@@ -95,6 +99,7 @@ impl Supervisor {
         providers: ProvidersRegistry,
         data_dir: PathBuf,
         workspace_root: PathBuf,
+        snapshot: crate::snapshot::SupervisorSnapshot,
     ) -> Self {
         Self {
             db,
@@ -103,6 +108,21 @@ impl Supervisor {
             data_dir,
             workspace_root,
             state: RefCell::new(HashMap::new()),
+            snapshot,
+        }
+    }
+
+    fn push_snapshot(&self, instance_id: &str) {
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            self.snapshot.upsert(crate::snapshot::SnapshotEntry {
+                instance_id: s.row.id.clone(),
+                app_id: s.manifest.id.clone(),
+                name: s.row.name.clone(),
+                status: *s.status.borrow(),
+                route_host: s.row.route_host.clone(),
+                http_socket: s.http_socket_path.clone(),
+                owner_id: None, // filled in elsewhere from instance_owners
+            });
         }
     }
 
@@ -163,7 +183,7 @@ impl Supervisor {
         }
 
         let manifest = self.load_manifest(&row)?;
-        let app_dir_rel = self.locate_app_dir(&manifest)?;
+        let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
         let cap_socket_path = run_dir.join("cap.sock");
@@ -190,6 +210,7 @@ impl Supervisor {
             status_change: Notify::new(),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
+        self.push_snapshot(&row.id);
 
         // 1. cap.sock listener first.
         {
@@ -219,12 +240,19 @@ impl Supervisor {
             env.push(("DARUDE_HTTP_SOCKET".into(), "/darude/run/http.sock".into()));
         }
 
+        // Substitute {{workspace}} → real workspace path in the
+        // manifest's command. The Rust apps' manifests use this
+        // placeholder so the manifest is checked in without an
+        // absolute host path baked in.
+        let workspace_str = self.workspace_root.to_string_lossy().into_owned();
+        let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
+        let raw_command = manifest_command(&manifest, &node_path);
+        let command: Vec<String> = raw_command
+            .into_iter()
+            .map(|s| s.replace("{{workspace}}", &workspace_str))
+            .collect();
         let argv = build_bwrap_argv(&SandboxSpec {
-            command: manifest_command(&manifest, &std::env::current_exe()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-                .unwrap_or_else(|| "/usr/bin/node".into())
-                .replace("platformd", "node")), // best-effort dev path; real node lookup below
+            command,
             workspace_root: self.workspace_root.clone(),
             app_dir: app_dir_rel.clone(),
             state_dir: PathBuf::from(&row.state_path),
@@ -337,6 +365,7 @@ impl Supervisor {
             s.status_change.notify_waiters();
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
+        self.push_snapshot(instance_id);
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
@@ -366,13 +395,22 @@ impl Supervisor {
         parse_manifest(&manifest_yaml)
     }
 
-    fn locate_app_dir(&self, manifest: &Manifest) -> Result<String> {
-        // Mirror supervisor.ts.locateAppDir: source_url is file://<path>;
-        // strip the workspace prefix.
-        let _ = manifest;
-        Err(anyhow!(
-            "locate_app_dir: replaced by app_dir_rel derived at install; see start_instance"
-        ))
+    fn locate_app_dir(&self, row: &AppInstanceRow) -> Result<String> {
+        // Pull source_url from the package row; strip workspace prefix.
+        let source_url: String = self.db.with(|c| {
+            c.query_row(
+                "SELECT source_url FROM app_packages WHERE id = ?1",
+                params![row.package_id],
+                |r| r.get(0),
+            )
+        })?;
+        let path = source_url
+            .strip_prefix("file://")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("unrecognized source_url {source_url}"))?;
+        let rel = pathdiff::diff_paths(&path, &self.workspace_root)
+            .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
+        Ok(rel.to_string_lossy().into_owned())
     }
 }
 

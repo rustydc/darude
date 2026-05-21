@@ -1,0 +1,21 @@
+id: basic-chat
+name: Basic Chat
+version: 0.1.0
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  llm:
+    interface: llm.chat.v1
+    rights: [complete]
+
+permissions:
+  - owner
+  - edit
+  - view

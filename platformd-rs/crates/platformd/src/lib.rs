@@ -12,6 +12,7 @@ pub mod install;
 pub mod manifest;
 pub mod rpc;
 pub mod share_links;
+pub mod snapshot;
 pub mod state;
 pub mod supervisor;
 pub mod users;

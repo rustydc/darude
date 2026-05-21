@@ -14,7 +14,10 @@ pub struct AppState(pub Arc<AppStateInner>);
 
 pub struct AppStateInner {
     pub db: Db,
-    pub broker: Broker,
+    pub broker: Arc<Broker>,
+    /// Snapshot of supervisor state — axum reads this, the supervisor
+    /// writes it. Bridges the Send / LocalSet boundary.
+    pub snapshot: crate::snapshot::SupervisorSnapshot,
     pub data_dir: PathBuf,
     pub workspace_root: PathBuf,
     /// Server-side random salt used to derive per-instance opaque user

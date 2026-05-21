@@ -8,7 +8,9 @@ use serde_yaml::Value as Yaml;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+// Don't `deny_unknown_fields` — the TS manifest has fields we ignore
+// in the Rust port (e.g. `storage` for SQLite-backed apps). Future
+// fields land here as needed.
 pub struct Manifest {
     pub id: String,
     pub name: String,
