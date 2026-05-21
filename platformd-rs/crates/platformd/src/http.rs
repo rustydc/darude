@@ -97,12 +97,14 @@ fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
 }
 
 fn sanitize_user(u: &UserRow) -> serde_json::Value {
+    // Field names are snake_case to match the shell HTML's reads
+    // (me.is_admin, me.display_name, etc. in shell/index.html).
     serde_json::json!({
         "id": u.id,
         "handle": u.handle,
-        "displayName": u.display_name,
-        "isAdmin": u.is_admin,
-        "isAnonymous": u.is_anonymous,
+        "display_name": u.display_name,
+        "is_admin": u.is_admin,
+        "is_anonymous": u.is_anonymous,
     })
 }
 
@@ -1502,7 +1504,7 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["user"]["handle"], "alice");
-        assert_eq!(v["user"]["isAdmin"], true);
+        assert_eq!(v["user"]["is_admin"], true);
     }
 
     #[tokio::test]
