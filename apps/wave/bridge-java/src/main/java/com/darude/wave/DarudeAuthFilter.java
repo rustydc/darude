@@ -7,6 +7,8 @@ import org.waveprotocol.box.server.authentication.PasswordDigest;
 import org.waveprotocol.box.server.persistence.AccountStore;
 import org.waveprotocol.wave.model.wave.ParticipantId;
 
+import com.google.inject.Singleton;
+
 import javax.servlet.Filter;
 import javax.servlet.FilterChain;
 import javax.servlet.FilterConfig;
@@ -47,6 +49,11 @@ import java.security.SecureRandom;
  * filter into Wave's Guice graph; staying outside Guice keeps the
  * filter cheap to register from DarudeServerMain.
  */
+// @Singleton required: Wave's ServletModule binds filters via
+// filter(url).through(cls), and guice-servlet refuses any filter
+// that isn't bound in Singleton scope at injection time
+// ("Filters must be bound as singletons").
+@Singleton
 public final class DarudeAuthFilter implements Filter {
 
   private static final String USER_FIELD = "user";
