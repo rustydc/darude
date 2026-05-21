@@ -113,6 +113,7 @@ Cap surface:
 | `createWave`      | implemented (POSTs `/_darude/wave/createWave` → `DarudeWaveServlet`) |
 | `appendBlip`      | implemented (POSTs `/_darude/wave/appendBlip` → `DarudeWaveServlet`) |
 | `subscribe`       | implemented (SSE stream from `/_darude/wave/events` → fans into `Subscriber.event`) |
+| `openBlipWriter`  | implemented (returns a `BlipWriter` cap; `append` POSTs `/_darude/wave/appendText`) |
 
 Mutation goes through the same robot-operation infrastructure the
 OAuth-secured Data API uses, just without the OAuth step:
@@ -133,6 +134,25 @@ JVM, `DarudeWaveServlet implements WaveBus.Subscriber` and
 registers once at injection time; `waveletUpdate` fans events into
 per-connection `ArrayBlockingQueue`s. A slow consumer (queue full)
 gets dropped rather than blocking Wave's delta committer.
+
+`openBlipWriter` is the live-streaming path — the shape an agent
+wants to use when pushing LLM tokens into a blip with the browser
+seeing them in real time. The returned `BlipWriter` cap holds
+(waveId, blipId, participant); each `append(text)` commits one
+`document.modify` op (`ModifyHow.INSERT_AFTER` with no range/index,
+which defaults to end-of-blip) through the same `OperationUtil`
+path as `appendBlip`. Wave's WaveBus broadcasts the resulting delta
+to every connected Atmosphere client, so the GWT UI animates the
+text as it arrives — same machinery as a user typing.
+
+Ordering: appends through one `BlipWriter` are serialised by a
+tokio FIFO `Mutex` on the bridge side, so chunks land in send
+order. Across multiple writer caps on the same blip there's no
+cross-writer ordering — Wave OTs whichever delta arrives first.
+Per-chunk cost is one real delta (disk flush + WaveBus fan-out);
+for token-stream rates that's tractable, but batching adjacent
+chunks for ~50ms in the caller would meaningfully cut the commit
+count.
 
 ## Open follow-ups
 

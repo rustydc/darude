@@ -19,6 +19,8 @@ import com.google.wave.api.OperationRequest.Parameter;
 import com.google.wave.api.ProtocolVersion;
 import com.google.wave.api.Wavelet;
 import com.google.wave.api.data.converter.EventDataConverterManager;
+import com.google.wave.api.impl.DocumentModifyAction;
+import com.google.wave.api.impl.DocumentModifyAction.ModifyHow;
 
 import org.waveprotocol.box.common.DeltaSequence;
 import org.waveprotocol.box.server.CoreSettingsNames;
@@ -49,6 +51,7 @@ import javax.servlet.http.HttpSession;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -161,6 +164,8 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
         handleCreateWave(req, resp, author);
       } else if (path.equals("/appendBlip")) {
         handleAppendBlip(req, resp, author);
+      } else if (path.equals("/appendText")) {
+        handleAppendText(req, resp, author);
       } else if (path.equals("/events")) {
         // SSE stream — POST so the filter list rides in the body. The
         // handler blocks for the lifetime of the subscription;
@@ -488,6 +493,64 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
     JsonObject out = new JsonObject();
     out.addProperty("blipId", newId == null ? "" : newId.toString());
     writeJson(resp, out);
+  }
+
+  /**
+   * appendText — one chunk into an existing blip. Implemented as a
+   * {@code document.modify} operation with {@code INSERT_AFTER} and
+   * no range/index/query, which {@link DocumentModifyService}
+   * defaults to "entire document" — so {@code INSERT_AFTER} on that
+   * range targets the end of the blip. Each call commits one delta.
+   *
+   * No response payload beyond a 200; the bridge's writer cap is
+   * the unit of identity here, the resulting blip already has its
+   * id from the create/append path.
+   */
+  private void handleAppendText(
+      HttpServletRequest req, HttpServletResponse resp, ParticipantId author) throws IOException {
+    JsonObject body = readJsonBody(req);
+    String waveId = stringField(body, "waveId", "");
+    String blipId = stringField(body, "blipId", "");
+    String text = stringField(body, "text", "");
+    if (waveId.isEmpty() || blipId.isEmpty()) {
+      resp.sendError(HttpServletResponse.SC_BAD_REQUEST,
+          "darude-wave: waveId + blipId required");
+      return;
+    }
+    if (text.isEmpty()) {
+      // No-op call; don't burn a delta for an empty insert.
+      writeJson(resp, new JsonObject());
+      return;
+    }
+    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+
+    DocumentModifyAction action = new DocumentModifyAction(
+        ModifyHow.INSERT_AFTER,
+        Collections.singletonList(text),
+        /* annotationKey */ null,
+        /* elements */ null,
+        /* bundledAnnotations */ null,
+        /* useMarkup */ false);
+
+    OperationRequest op = new OperationRequest(
+        OperationType.DOCUMENT_MODIFY.method(),
+        "appendTextOp",
+        waveId, waveletId, blipId,
+        Parameter.of(ParamsProperty.MODIFY_ACTION, action));
+
+    OperationContextImpl ctx = new OperationContextImpl(
+        waveletProvider, converterManager.getEventDataConverter(ProtocolVersion.DEFAULT),
+        conversationUtil);
+    OperationUtil.executeOperation(op, operationRegistry, ctx, author);
+    OperationUtil.submitDeltas(ctx, waveletProvider, LOGGING_LISTENER);
+
+    JsonRpcResponse opResp = ctx.getResponses().get("appendTextOp");
+    if (opResp != null && opResp.isError()) {
+      resp.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "darude-wave: appendText failed: " + opResp.getErrorMessage());
+      return;
+    }
+    writeJson(resp, new JsonObject());
   }
 
   // --- helpers ---------------------------------------------------------

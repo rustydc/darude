@@ -196,6 +196,29 @@ impl wave_v1::Server for WaveBridge {
         })
     }
 
+    fn open_blip_writer(
+        &mut self,
+        params: wave_v1::OpenBlipWriterParams,
+        mut results: wave_v1::OpenBlipWriterResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let wave_id = pry!(pry!(req.get_wave_id()).to_str()).to_string();
+        let blip_id = pry!(pry!(req.get_blip_id()).to_str()).to_string();
+        let writer = BlipWriterImpl {
+            inner: self.inner.clone(),
+            participant: self.participant.clone(),
+            wave_id,
+            blip_id,
+            // tokio::sync::Mutex is FIFO: appends queued through
+            // this cap acquire the lock in dispatch order, so
+            // chunks land in send order at the Wave side too.
+            write_lock: Rc::new(tokio::sync::Mutex::new(())),
+        };
+        let cap: wave_v1::blip_writer::Client = capnp_rpc::new_client(writer);
+        results.get().set_writer(cap);
+        Promise::ok(())
+    }
+
     fn subscribe(
         &mut self,
         params: wave_v1::SubscribeParams,
@@ -367,6 +390,65 @@ mod urlencoding {
             }
         }
         out
+    }
+}
+
+/// BlipWriter cap — one writer = one in-flight stream of chunks
+/// into a specific blip. The shared `write_lock` serialises appends
+/// on this writer; capnp-rpc dispatches incoming calls in order, and
+/// the FIFO Mutex ensures each call's HTTP POST completes before the
+/// next acquires the lock. So chunks arrive at Wave in send order
+/// even though WaveletProvider would accept them in any order and OT
+/// the result.
+///
+/// No explicit close — the cap going away (caller dropped the
+/// reference, broker severed a caretaker) drops this struct, which
+/// drops the Mutex; any append in flight at that moment finishes
+/// against the lock it already holds.
+struct BlipWriterImpl {
+    inner: Rc<Inner>,
+    participant: String,
+    wave_id: String,
+    blip_id: String,
+    write_lock: Rc<tokio::sync::Mutex<()>>,
+}
+
+impl wave_v1::blip_writer::Server for BlipWriterImpl {
+    fn append(
+        &mut self,
+        params: wave_v1::blip_writer::AppendParams,
+        _results: wave_v1::blip_writer::AppendResults,
+    ) -> Promise<(), capnp::Error> {
+        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        if text.is_empty() {
+            // Skip the round-trip entirely — Java side would also
+            // short-circuit on empty text, but no point burning a
+            // commit on a no-op.
+            return Promise::ok(());
+        }
+        let inner = self.inner.clone();
+        let participant = self.participant.clone();
+        let wave_id = self.wave_id.clone();
+        let blip_id = self.blip_id.clone();
+        let lock = self.write_lock.clone();
+        Promise::from_future(async move {
+            let _guard = lock.lock().await;
+            let body = serde_json::json!({
+                "waveId": wave_id,
+                "blipId": blip_id,
+                "text": text,
+            });
+            inner
+                .http
+                .post(format!("{WAVE_BASE}/_darude/wave/appendText"))
+                .header("X-Darude-Username", &participant)
+                .json(&body)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("wave appendText: {e}")))?;
+            Ok(())
+        })
     }
 }
 

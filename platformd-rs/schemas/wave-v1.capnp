@@ -37,6 +37,45 @@ interface WaveV1 {
   # wavelet; no ordering guarantee across wavelets.
   subscribe  @6 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
 
+  # Open a streaming writer onto an existing blip. Holding the
+  # returned cap holds the writer; every append() commits a small
+  # delta against the blip's current document version. Same OT
+  # rules as any other client edit — concurrent user typing
+  # transforms against the writer's ops correctly.
+  #
+  # The Java side handles each append as a document.modify operation
+  # with ModifyHow.INSERT_AFTER, no range/index, which defaults to
+  # "after the entire document" = end-of-blip. So appends accumulate
+  # in order at the tail of whatever's currently in the blip.
+  #
+  # Bridge-side: appends through one writer cap are serialised
+  # (tokio Mutex with FIFO ordering) so chunks land in send order
+  # even though WaveletProvider would happily OT them out-of-order.
+  # Across multiple writer caps on the same blip there's no
+  # cross-writer ordering — the bridge submits in whatever interleave
+  # the runtime picks.
+  openBlipWriter @7 (req :OpenBlipWriterRequest) -> (writer :BlipWriter);
+
+  # A handle whose lifetime is one streaming session. Drop it (or
+  # have the broker sever it) and the bridge stops accepting
+  # appends through it. There is no explicit close — the cap going
+  # away IS the close.
+  interface BlipWriter {
+    # Append `text` at the end of the blip. The call resolves once
+    # the resulting delta has been submitted to the WaveletProvider;
+    # OT against concurrent edits happens server-side. Subsequent
+    # appends on the same writer wait for this one to return.
+    append @0 (text :Text) -> ();
+  }
+
+  struct OpenBlipWriterRequest {
+    waveId @0 :Text;
+    # The blip to append into. Must already exist (use createWave
+    # or appendBlip to get one). The bridge does not implicitly
+    # create blips on first append.
+    blipId @1 :Text;
+  }
+
   interface Subscriber {
     # Called for each wave change matching the subscription filter.
     # The bridge does NOT retry on call failure — if the caller's
