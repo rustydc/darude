@@ -377,15 +377,15 @@ async fn proxy_to_uds(
     req: Request<Body>,
     out_headers: axum::http::HeaderMap,
 ) -> anyhow::Result<Response> {
-    use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     let stream = tokio::net::UnixStream::connect(socket_path).await?;
     let io = TokioIo::new(stream);
     let (mut send, conn) = hyper::client::conn::http1::handshake(io).await?;
-    // The HTTP/1 client conn future is Send (TokioIo<UnixStream> is
-    // Send), so we drive it on the main runtime — no LocalSet needed.
-    // axum's accept loop puts request handlers on regular tokio tasks
-    // (not the LocalSet), so spawn_local in here would panic.
+    // Drive the client conn task. We keep its JoinHandle implicitly
+    // alive by spawning — the response body is bound to this conn,
+    // so it must stay running for the duration of the streamed
+    // response. tokio::spawn (not spawn_local) because the conn
+    // future is Send + axum's request tasks aren't on the LocalSet.
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -399,13 +399,20 @@ async fn proxy_to_uds(
     }
     let out_req = out_req.body(body)?;
     let upstream = send.send_request(out_req).await?;
-    let (parts, body) = upstream.into_parts();
-    let bytes = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let (parts, upstream_body) = upstream.into_parts();
+    // Stream the upstream body straight through to the client rather
+    // than buffering it. The old `collect().await.unwrap_or_default()`
+    // silently truncated responses on any upstream read error (the
+    // browser then saw 200 + valid headers + zero bytes, which is
+    // exactly what the failed atmosphere.js + Wave's profile API
+    // calls were). Streaming is also required for Wave's long-poll
+    // Atmosphere channel — it never closes the response body cleanly.
+    let streamed = Body::new(upstream_body);
     let mut builder = Response::builder().status(parts.status);
     for (k, v) in parts.headers.iter() {
         builder = builder.header(k, v);
     }
-    Ok(builder.body(Body::from(bytes))?)
+    Ok(builder.body(streamed)?)
 }
 
 async fn route_api_instances(
