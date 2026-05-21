@@ -36,6 +36,19 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     push("--die-with-parent");
     push("--new-session");
     push("--unshare-user");
+    // Map the calling user to root *inside* the new user namespace.
+    // Without this, bwrap maps uid 1000 → uid 1000 (or whatever the
+    // caller is), and on Ubuntu 24.04's 6.8 kernel the netlink layer
+    // refuses RTM_NEWLINK even when CAP_NET_ADMIN is explicitly set on
+    // the calling task — the cap-check inside the netns's userns only
+    // permits the operation for the userns's owner-uid (0). Mapping
+    // to 0 inside is the same trick rootless containers (sandstorm,
+    // firejail, podman --userns) all use; on the host the app still
+    // runs as the calling uid, so attack surface is unchanged.
+    push("--uid");
+    push("0");
+    push("--gid");
+    push("0");
     push("--unshare-pid");
     push("--unshare-ipc");
     push("--unshare-uts");
@@ -43,6 +56,12 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
 
     if !spec.egress {
         push("--unshare-net");
+        // CAP_NET_ADMIN inside the new userns so start.sh can bring up
+        // `lo` before socat binds 127.0.0.1. The cap is scoped to the
+        // netns we just unshared (owned by our userns), so it grants
+        // no authority over the host's networking.
+        push("--cap-add");
+        push("CAP_NET_ADMIN");
     }
 
     push("--ro-bind");
@@ -224,6 +243,30 @@ mod tests {
         assert!(joined.contains("--ro-bind /ws /darude/workspace"));
         assert!(joined.contains("--bind /state /darude/state"));
         assert!(joined.contains("--bind /run /darude/run"));
+    }
+
+    #[test]
+    fn maps_to_root_in_userns() {
+        // bwrap defaults map calling uid → calling uid. We always map
+        // to 0 so the kernel's userns-owner cap check passes for
+        // operations on resources owned by the new userns (notably
+        // `ip link set lo up` after --unshare-net).
+        let argv = build_bwrap_argv(&base_spec()).unwrap();
+        let joined = argv.join(" ");
+        assert!(joined.contains("--unshare-user"));
+        assert!(joined.contains("--uid 0"));
+        assert!(joined.contains("--gid 0"));
+    }
+
+    #[test]
+    fn grants_net_admin_only_when_unsharing_net() {
+        let argv = build_bwrap_argv(&base_spec()).unwrap();
+        assert!(argv.iter().any(|a| a == "CAP_NET_ADMIN"));
+
+        let mut s = base_spec();
+        s.egress = true;
+        let argv = build_bwrap_argv(&s).unwrap();
+        assert!(!argv.iter().any(|a| a == "CAP_NET_ADMIN"));
     }
 
     #[test]
