@@ -112,6 +112,7 @@ Cap surface:
 | `getBlip`         | `unimplemented` — walk `getWave`'s blip list as a workaround    |
 | `createWave`      | implemented (POSTs `/_darude/wave/createWave` → `DarudeWaveServlet`) |
 | `appendBlip`      | implemented (POSTs `/_darude/wave/appendBlip` → `DarudeWaveServlet`) |
+| `subscribe`       | implemented (SSE stream from `/_darude/wave/events` → fans into `Subscriber.event`) |
 
 Mutation goes through the same robot-operation infrastructure the
 OAuth-secured Data API uses, just without the OAuth step:
@@ -122,6 +123,16 @@ OAuth-secured Data API uses, just without the OAuth step:
 injected `WaveletProvider`. The author for the resulting deltas is
 the participant set on the session by `DarudeAuthFilter`, so every
 mutation is attributed correctly in Wave's audit trail.
+
+`subscribe` pushes events the other direction. The caller passes a
+`Subscriber` capability; the bridge holds it and invokes
+`subscriber.event(...)` for every matching delta. The Subscription
+cap's lifetime IS the subscription's lifetime — drop it on the
+caller side and the bridge tears the SSE stream down. Inside the
+JVM, `DarudeWaveServlet implements WaveBus.Subscriber` and
+registers once at injection time; `waveletUpdate` fans events into
+per-connection `ArrayBlockingQueue`s. A slow consumer (queue full)
+gets dropped rather than blocking Wave's delta committer.
 
 ## Open follow-ups
 

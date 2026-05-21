@@ -20,15 +20,26 @@ import com.google.wave.api.ProtocolVersion;
 import com.google.wave.api.Wavelet;
 import com.google.wave.api.data.converter.EventDataConverterManager;
 
+import org.waveprotocol.box.common.DeltaSequence;
 import org.waveprotocol.box.server.CoreSettingsNames;
 import org.waveprotocol.box.server.robots.OperationContextImpl;
 import org.waveprotocol.box.server.robots.OperationServiceRegistry;
 import org.waveprotocol.box.server.robots.util.ConversationUtil;
 import org.waveprotocol.box.server.robots.util.LoggingRequestListener;
 import org.waveprotocol.box.server.robots.util.OperationUtil;
+import org.waveprotocol.box.server.waveserver.WaveBus;
 import org.waveprotocol.box.server.waveserver.WaveletProvider;
 import org.waveprotocol.wave.model.id.IdConstants;
+import org.waveprotocol.wave.model.id.ModernIdSerialiser;
+import org.waveprotocol.wave.model.id.WaveletName;
+import org.waveprotocol.wave.model.operation.wave.AddParticipant;
+import org.waveprotocol.wave.model.operation.wave.RemoveParticipant;
+import org.waveprotocol.wave.model.operation.wave.TransformedWaveletDelta;
+import org.waveprotocol.wave.model.operation.wave.WaveletBlipOperation;
+import org.waveprotocol.wave.model.operation.wave.WaveletOperation;
+import org.waveprotocol.wave.model.version.HashedVersion;
 import org.waveprotocol.wave.model.wave.ParticipantId;
+import org.waveprotocol.wave.model.wave.data.ReadableWaveletData;
 import org.waveprotocol.wave.util.logging.Log;
 
 import javax.servlet.http.HttpServlet;
@@ -41,6 +52,12 @@ import java.io.PrintWriter;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Internal mutation surface for the wave.v1 capnp bridge.
@@ -75,19 +92,35 @@ import java.util.Set;
  */
 @Singleton
 @SuppressWarnings("serial")
-public final class DarudeWaveServlet extends HttpServlet {
+public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subscriber {
 
   private static final Log LOG = Log.get(DarudeWaveServlet.class);
   private static final String CONTENT_TYPE_JSON = "application/json";
+  private static final String CONTENT_TYPE_SSE = "text/event-stream";
   private static final WaveletProvider.SubmitRequestListener LOGGING_LISTENER =
       new LoggingRequestListener(LOG);
   private static final String USER_FIELD = "user";
+
+  // Per-SSE-connection queue size. Wave's delta committer pushes into
+  // every matching connection's queue; if a queue fills up the
+  // connection is closed (so the bridge can reconnect rather than
+  // blocking the committer). 256 is enough for bursty edits, small
+  // enough that a stuck consumer is bounded.
+  private static final int SSE_QUEUE_CAPACITY = 256;
+
+  // SSE heartbeat. We send a `:keepalive` comment line at most this
+  // often so a stuck-but-not-broken connection gets noticed.
+  private static final long SSE_HEARTBEAT_MS = 15_000;
 
   private final WaveletProvider waveletProvider;
   private final EventDataConverterManager converterManager;
   private final OperationServiceRegistry operationRegistry;
   private final ConversationUtil conversationUtil;
   private final String waveDomain;
+  private final WaveBus waveBus;
+
+  private final ConcurrentMap<Long, SseConnection> subscriptions = new ConcurrentHashMap<Long, SseConnection>();
+  private final AtomicLong subscriptionSeq = new AtomicLong();
 
   @Inject
   public DarudeWaveServlet(
@@ -95,12 +128,18 @@ public final class DarudeWaveServlet extends HttpServlet {
       EventDataConverterManager converterManager,
       @Named("ActiveApiRegistry") OperationServiceRegistry operationRegistry,
       ConversationUtil conversationUtil,
-      @Named(CoreSettingsNames.WAVE_SERVER_DOMAIN) String waveDomain) {
+      @Named(CoreSettingsNames.WAVE_SERVER_DOMAIN) String waveDomain,
+      WaveBus waveBus) {
     this.waveletProvider = waveletProvider;
     this.converterManager = converterManager;
     this.operationRegistry = operationRegistry;
     this.conversationUtil = conversationUtil;
     this.waveDomain = waveDomain;
+    this.waveBus = waveBus;
+    // Subscribe once, eagerly, at first injection. The Subscriber
+    // interface is idempotent (WaveBus.subscribe ignores duplicates),
+    // and the servlet is @Singleton so this runs exactly once per JVM.
+    waveBus.subscribe(this);
   }
 
   @Override
@@ -122,6 +161,11 @@ public final class DarudeWaveServlet extends HttpServlet {
         handleCreateWave(req, resp, author);
       } else if (path.equals("/appendBlip")) {
         handleAppendBlip(req, resp, author);
+      } else if (path.equals("/events")) {
+        // SSE stream — POST so the filter list rides in the body. The
+        // handler blocks for the lifetime of the subscription;
+        // returns when the bridge disconnects.
+        handleEventsStream(req, resp, author);
       } else {
         resp.sendError(HttpServletResponse.SC_NOT_FOUND,
             "darude-wave: unknown endpoint " + path);
@@ -130,6 +174,177 @@ public final class DarudeWaveServlet extends HttpServlet {
       LOG.warning("darude-wave " + path + " failed: " + e.getMessage(), e);
       resp.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
           "darude-wave: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+    }
+  }
+
+  /**
+   * SSE event stream. One thread per subscription — Jetty allocates
+   * a request thread; we hold it for the connection's lifetime
+   * draining the per-connection queue. Async-servlet style would
+   * scale better but isn't worth the complexity for the expected
+   * subscriber count (one bridge per wave grain × a handful of
+   * downstream cap subscriptions).
+   *
+   * Wire format: each event is `data: <json>\n\n` per the SSE spec.
+   * Heartbeats are `:keepalive\n\n` comments. The Rust bridge reads
+   * the stream line-by-line.
+   */
+  private void handleEventsStream(
+      HttpServletRequest req, HttpServletResponse resp, ParticipantId author) throws IOException {
+    JsonObject body = readJsonBody(req);
+    Set<String> waveIdFilter = new HashSet<String>();
+    if (body.has("waveIds") && body.get("waveIds").isJsonArray()) {
+      for (JsonElement el : body.getAsJsonArray("waveIds")) {
+        if (el != null && el.isJsonPrimitive()) waveIdFilter.add(el.getAsString());
+      }
+    }
+
+    long id = subscriptionSeq.incrementAndGet();
+    SseConnection conn = new SseConnection(id, author, waveIdFilter);
+    subscriptions.put(id, conn);
+
+    // SSE headers. Disable response buffering so each event flushes
+    // immediately; without this Jetty waits for the buffer to fill
+    // and the bridge sees long delays under low traffic.
+    resp.setStatus(HttpServletResponse.SC_OK);
+    resp.setContentType(CONTENT_TYPE_SSE);
+    resp.setCharacterEncoding("UTF-8");
+    resp.setHeader("Cache-Control", "no-cache");
+    resp.setHeader("X-Accel-Buffering", "no");
+    PrintWriter w = resp.getWriter();
+    // A leading comment line establishes the stream + flushes
+    // through any intermediary buffering before the first real event.
+    w.write(": darude-wave subscription " + id + "\n\n");
+    w.flush();
+
+    try {
+      long nextHeartbeat = System.currentTimeMillis() + SSE_HEARTBEAT_MS;
+      while (!Thread.currentThread().isInterrupted() && conn.alive) {
+        String evt = conn.queue.poll(1000, TimeUnit.MILLISECONDS);
+        if (evt != null) {
+          w.write("data: ");
+          w.write(evt);
+          w.write("\n\n");
+          w.flush();
+          if (w.checkError()) break;
+        } else if (System.currentTimeMillis() >= nextHeartbeat) {
+          w.write(":keepalive\n\n");
+          w.flush();
+          if (w.checkError()) break;
+          nextHeartbeat = System.currentTimeMillis() + SSE_HEARTBEAT_MS;
+        }
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } finally {
+      subscriptions.remove(id);
+      LOG.info("darude-wave: SSE subscription " + id + " closed (author=" + author + ")");
+    }
+  }
+
+  // --- WaveBus.Subscriber ---------------------------------------------
+
+  /**
+   * Wave's delta committer calls this on every committed delta, on
+   * its own thread. We MUST NOT block — fan into per-connection
+   * queues and return. If a queue is full, mark the connection
+   * dead; the per-connection loop will see `alive == false` and
+   * exit, freeing its thread.
+   */
+  @Override
+  public void waveletUpdate(ReadableWaveletData wavelet, DeltaSequence deltas) {
+    if (subscriptions.isEmpty() || deltas == null || deltas.isEmpty()) return;
+    String waveId = ModernIdSerialiser.INSTANCE.serialiseWaveId(wavelet.getWaveId());
+    String waveletId = ModernIdSerialiser.INSTANCE.serialiseWaveletId(wavelet.getWaveletId());
+    for (TransformedWaveletDelta delta : deltas) {
+      String json = encodeEvent(waveId, waveletId, delta);
+      if (json == null) continue;
+      for (SseConnection c : subscriptions.values()) {
+        if (!c.matches(waveId)) continue;
+        if (!c.queue.offer(json)) {
+          // Slow consumer — close. The bridge will re-subscribe.
+          c.alive = false;
+        }
+      }
+    }
+  }
+
+  @Override
+  public void waveletCommitted(WaveletName waveletName, HashedVersion version) {
+    // Durability commit; not surfaced to subscribers in this MVP
+    // (the events we expose are about logical changes, not storage
+    // commit). Adding a separate event kind later is trivial.
+  }
+
+  /**
+   * Turn a delta into the JSON payload the Rust bridge expects.
+   * Returns null to skip purely meta-information deltas (e.g. pure
+   * NoOp) we don't want to surface.
+   */
+  private static String encodeEvent(String waveId, String waveletId, TransformedWaveletDelta delta) {
+    String author = delta.getAuthor() == null ? "" : delta.getAuthor().getAddress();
+    long timestamp = delta.getApplicationTimestamp();
+    long version = delta.getResultingVersion() == null ? 0 : delta.getResultingVersion().getVersion();
+
+    // Classify cheaply. We look at the first non-NoOp op and
+    // decide; if the delta mixes kinds we fall back to `other` and
+    // leave blipId empty.
+    String kind = "other";
+    String blipId = "";
+    boolean ambiguous = false;
+    for (WaveletOperation op : delta) {
+      String thisKind;
+      String thisBlipId = "";
+      if (op instanceof AddParticipant) {
+        thisKind = "participantAdded";
+      } else if (op instanceof RemoveParticipant) {
+        thisKind = "participantRemoved";
+      } else if (op instanceof WaveletBlipOperation) {
+        thisKind = "blipModified";
+        thisBlipId = ((WaveletBlipOperation) op).getBlipId();
+      } else {
+        continue;
+      }
+      if (kind.equals("other")) {
+        kind = thisKind;
+        blipId = thisBlipId;
+      } else if (!kind.equals(thisKind) || !blipId.equals(thisBlipId)) {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (ambiguous) {
+      kind = "other";
+      blipId = "";
+    }
+
+    JsonObject out = new JsonObject();
+    out.addProperty("waveId", waveId);
+    out.addProperty("waveletId", waveletId);
+    out.addProperty("author", author);
+    out.addProperty("timestamp", timestamp);
+    out.addProperty("version", version);
+    out.addProperty("kind", kind);
+    out.addProperty("blipId", blipId);
+    return out.toString();
+  }
+
+  /** Per-connection state for an open SSE stream. */
+  private static final class SseConnection {
+    final long id;
+    final ParticipantId author;
+    final Set<String> waveIdFilter;  // empty == match all
+    final BlockingQueue<String> queue = new ArrayBlockingQueue<String>(SSE_QUEUE_CAPACITY);
+    volatile boolean alive = true;
+
+    SseConnection(long id, ParticipantId author, Set<String> waveIdFilter) {
+      this.id = id;
+      this.author = author;
+      this.waveIdFilter = waveIdFilter;
+    }
+
+    boolean matches(String waveId) {
+      return waveIdFilter.isEmpty() || waveIdFilter.contains(waveId);
     }
   }
 

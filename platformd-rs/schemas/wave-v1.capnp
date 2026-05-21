@@ -24,6 +24,69 @@ interface WaveV1 {
   createWave @4 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
   appendBlip @5 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
 
+  # Subscribe to wave-change notifications. The caller hands the
+  # bridge a Subscriber cap; the bridge calls .event(...) once per
+  # delta committed to a matching wavelet. The returned Subscription
+  # cap's lifetime IS the subscription's lifetime — drop it (or have
+  # the broker sever it) and the bridge tears the stream down.
+  #
+  # Implementation: the bridge holds one long-lived HTTP GET against
+  # Wave's /_darude/wave/events SSE stream. DarudeWaveServlet
+  # registers as a WaveBus.Subscriber inside the JVM and fans deltas
+  # into per-connection queues. Events arrive in commit order per
+  # wavelet; no ordering guarantee across wavelets.
+  subscribe  @6 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
+
+  interface Subscriber {
+    # Called for each wave change matching the subscription filter.
+    # The bridge does NOT retry on call failure — if the caller's
+    # cap is severed or unreachable, the next event causes the
+    # bridge to drop the subscription (mirroring the cap going
+    # away on the caller's side).
+    event @0 (event :ChangeEvent) -> ();
+  }
+
+  # A handle with no methods. Holding it keeps the subscription
+  # alive; dropping it (the capnp release reaches the bridge, or
+  # the broker severs a caretaker in its chain) tears it down.
+  interface Subscription {}
+
+  struct SubscribeRequest {
+    # Optional filter. Empty list = every wavelet the bridge sees.
+    # Each entry is a wave id (e.g. "local.net!w+abc"); wavelet
+    # filtering inside a wave isn't exposed — events fire for any
+    # wavelet whose wave id matches.
+    waveIds @0 :List(Text);
+  }
+
+  struct ChangeEvent {
+    waveId    @0 :Text;
+    waveletId @1 :Text;
+    # Participant who authored the delta. Wave's delta-level field;
+    # in a multi-op delta every op shares this author.
+    author    @2 :Text;
+    # Application timestamp (epoch ms) from the delta.
+    timestamp @3 :UInt64;
+    # Resulting wavelet version after the delta applied.
+    version   @4 :UInt64;
+    # Cheap categorisation so consumers can filter without parsing
+    # operations. Anything we can't classify cleanly becomes
+    # `other`; consumers wanting structural detail can call
+    # getWave().
+    kind      @5 :EventKind;
+    # Best-effort blip id this event targets. Empty if the delta
+    # touched multiple blips or affected wavelet-level state.
+    blipId    @6 :Text;
+  }
+
+  enum EventKind {
+    other              @0;
+    blipAdded          @1;
+    blipModified       @2;
+    participantAdded   @3;
+    participantRemoved @4;
+  }
+
   struct SearchRequest {
     # Wave's search syntax — same string a user types in the search
     # box. "in:inbox", "with:alice@local.net", etc. Empty == inbox.

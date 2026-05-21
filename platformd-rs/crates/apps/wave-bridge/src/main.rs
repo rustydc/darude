@@ -20,6 +20,7 @@ use capnp::capability::Promise;
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
 use darude_wire::wave_v1_capnp::wave_v1;
+use futures::StreamExt;
 use serde::Deserialize;
 use std::rc::Rc;
 
@@ -195,6 +196,48 @@ impl wave_v1::Server for WaveBridge {
         })
     }
 
+    fn subscribe(
+        &mut self,
+        params: wave_v1::SubscribeParams,
+        mut results: wave_v1::SubscribeResults,
+    ) -> Promise<(), capnp::Error> {
+        let params = pry!(params.get());
+        let subscriber = pry!(params.get_subscriber());
+        let req = pry!(params.get_req());
+        let ids_reader = pry!(req.get_wave_ids());
+        let mut wave_ids = Vec::with_capacity(ids_reader.len() as usize);
+        for i in 0..ids_reader.len() {
+            wave_ids.push(pry!(pry!(ids_reader.get(i)).to_str()).to_string());
+        }
+        let inner = self.inner.clone();
+        let participant = self.participant.clone();
+
+        // Cancellation channel — fires when the Subscription cap on
+        // the caller's side is released. The streaming task selects
+        // between the channel and the SSE stream and exits on either.
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::task::spawn_local(async move {
+            if let Err(e) = run_subscription_stream(
+                inner,
+                participant,
+                wave_ids,
+                subscriber,
+                cancel_rx,
+            )
+            .await
+            {
+                tracing::warn!("wave subscription ended: {e}");
+            }
+        });
+
+        let sub: wave_v1::subscription::Client = capnp_rpc::new_client(SubscriptionImpl {
+            cancel: Some(cancel_tx),
+            _task: task,
+        });
+        results.get().set_subscription(sub);
+        Promise::ok(())
+    }
+
     fn append_blip(
         &mut self,
         params: wave_v1::AppendBlipParams,
@@ -325,6 +368,148 @@ mod urlencoding {
         }
         out
     }
+}
+
+/// Subscription cap — its lifetime IS the subscription's lifetime.
+/// Dropping the server-side impl (because the remote released the
+/// cap, or the broker severed a caretaker in its chain) cancels the
+/// running stream task via the oneshot, and the held JoinHandle
+/// drops too (no abort needed — the task exits on its own once the
+/// receiver future returns).
+struct SubscriptionImpl {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl wave_v1::subscription::Server for SubscriptionImpl {}
+
+impl Drop for SubscriptionImpl {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Drive the SSE stream for one subscription. Opens POST
+/// /_darude/wave/events with the filter in the body, reads the
+/// response stream line-by-line, parses each `data: <json>` event,
+/// invokes subscriber.event(...) once per event. Exits on:
+///   - cancellation (subscription cap dropped on the caller side)
+///   - HTTP stream end (server closed; e.g. Wave JVM restart)
+///   - any read or parse error
+///   - subscriber.event call failure (means the caller's cap is
+///     unreachable; no point continuing to fan events into a sink
+///     that won't accept them)
+async fn run_subscription_stream(
+    inner: Rc<Inner>,
+    participant: String,
+    wave_ids: Vec<String>,
+    subscriber: wave_v1::subscriber::Client,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), capnp::Error> {
+    let body = serde_json::json!({ "waveIds": wave_ids });
+    let resp = inner
+        .http
+        .post(&format!("{WAVE_BASE}/_darude/wave/events"))
+        .header("X-Darude-Username", &participant)
+        .header("Accept", "text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| capnp::Error::failed(format!("wave subscribe: {e}")))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+
+    loop {
+        // Select between cancellation and the next chunk. The biased
+        // select prefers cancellation so a drop during a long
+        // heartbeat gap exits promptly.
+        tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(()),
+            chunk = stream.next() => {
+                let Some(chunk) = chunk else { return Ok(()); };
+                let chunk = chunk.map_err(|e| {
+                    capnp::Error::failed(format!("wave subscribe stream: {e}"))
+                })?;
+                buf.extend_from_slice(&chunk);
+                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=nl).collect();
+                    // Trim trailing \n (and \r if Jetty ever sent
+                    // CRLF; defensive).
+                    let mut end = line.len();
+                    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+                        end -= 1;
+                    }
+                    let line = match std::str::from_utf8(&line[..end]) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    if line.is_empty() || line.starts_with(':') {
+                        // Event terminator or heartbeat comment.
+                        continue;
+                    }
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        if let Err(e) = dispatch_event(&subscriber, data).await {
+                            return Err(e);
+                        }
+                    }
+                    // Other SSE field lines (event:, id:, retry:) —
+                    // we don't use them; ignore.
+                }
+            }
+        }
+    }
+}
+
+/// Parse one event JSON and invoke subscriber.event. Bubbles up the
+/// subscriber's failure so the stream task can tear the subscription
+/// down — there's no point holding the SSE connection open if the
+/// caller can't receive.
+async fn dispatch_event(
+    subscriber: &wave_v1::subscriber::Client,
+    json: &str,
+) -> Result<(), capnp::Error> {
+    let parsed: WireChangeEvent = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("wave subscribe: malformed event JSON ({e}): {json}");
+            return Ok(());
+        }
+    };
+    let mut req = subscriber.event_request();
+    {
+        let mut e = req.get().init_event();
+        e.set_wave_id(&parsed.waveId);
+        e.set_wavelet_id(&parsed.waveletId);
+        e.set_author(&parsed.author);
+        e.set_timestamp(parsed.timestamp);
+        e.set_version(parsed.version);
+        e.set_blip_id(&parsed.blipId);
+        e.set_kind(match parsed.kind.as_str() {
+            "blipAdded" => wave_v1::EventKind::BlipAdded,
+            "blipModified" => wave_v1::EventKind::BlipModified,
+            "participantAdded" => wave_v1::EventKind::ParticipantAdded,
+            "participantRemoved" => wave_v1::EventKind::ParticipantRemoved,
+            _ => wave_v1::EventKind::Other,
+        });
+    }
+    req.send().promise.await.map(|_| ())
+}
+
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct WireChangeEvent {
+    #[serde(default)] waveId: String,
+    #[serde(default)] waveletId: String,
+    #[serde(default)] author: String,
+    #[serde(default)] timestamp: u64,
+    #[serde(default)] version: u64,
+    #[serde(default)] kind: String,
+    #[serde(default)] blipId: String,
 }
 
 fn main() -> Result<()> {

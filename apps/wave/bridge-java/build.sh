@@ -45,14 +45,27 @@ fi
 rm -rf build dist
 mkdir -p build dist
 
-echo "bridge-java: compiling against $WAVE_JAR"
+# Wave's server JAR is a shaded fat jar that includes *both* .class
+# and .java for some bundled Guava classes (GWT uses the .java files
+# for client-side compilation). javac with that jar on -cp will
+# happily try to compile those .java entries from source, and they
+# reference @Nullable et al. that aren't on our classpath — 100+
+# errors with no fix on our side. Workaround: extract .class files
+# only into build/wave-classes/ and use that directory as the
+# classpath instead.
+mkdir -p build/wave-classes
+( cd build/wave-classes && /usr/lib/jvm/java-8-openjdk-amd64/bin/jar xf "$WAVE_JAR" )
+find build/wave-classes -name '*.java' -delete
+
+echo "bridge-java: compiling against $WAVE_JAR (class-only extract)"
 find src/main/java -name '*.java' > sources.list
 "$JAVAC" "${RELEASE_FLAGS[@]}" \
   -encoding UTF-8 \
-  -cp "$WAVE_JAR" \
+  -cp build/wave-classes \
   -d build \
   @sources.list
 rm -f sources.list
+rm -rf build/wave-classes
 
 # jar -cf dist/wave-darude-bridge.jar -C build .
 if [ -x /usr/lib/jvm/java-8-openjdk-amd64/bin/jar ]; then
