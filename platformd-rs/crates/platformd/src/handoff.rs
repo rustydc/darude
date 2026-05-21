@@ -27,13 +27,29 @@ pub struct HandoffPayload {
     pub user_id: String,
     pub grain_id: String,
     pub exp: i64,
+    /// Optional display-tag — populated when a share-link redemption
+    /// flows through /shared/<token>. Persisted into the grain cookie
+    /// so subsequent requests on the grain subdomain emit the
+    /// X-Darude-Share-Tag header.
+    #[serde(default)]
+    pub tag: Option<String>,
 }
 
 pub fn mint_handoff_token(salt: &str, user_id: &str, grain_id: &str) -> String {
+    mint_handoff_token_tagged(salt, user_id, grain_id, None)
+}
+
+pub fn mint_handoff_token_tagged(
+    salt: &str,
+    user_id: &str,
+    grain_id: &str,
+    tag: Option<&str>,
+) -> String {
     let payload = HandoffPayload {
         user_id: user_id.into(),
         grain_id: grain_id.into(),
         exp: crate::auth::wall_clock_millis() + HANDOFF_TTL_MS,
+        tag: tag.map(|s| s.to_string()),
     };
     sign(salt, b"darude-handoff-v1", &payload)
 }
@@ -44,10 +60,20 @@ pub fn verify_handoff_token(salt: &str, token: &str) -> Option<HandoffPayload> {
 }
 
 pub fn mint_grain_cookie(salt: &str, user_id: &str, grain_id: &str) -> String {
+    mint_grain_cookie_tagged(salt, user_id, grain_id, None)
+}
+
+pub fn mint_grain_cookie_tagged(
+    salt: &str,
+    user_id: &str,
+    grain_id: &str,
+    tag: Option<&str>,
+) -> String {
     let payload = HandoffPayload {
         user_id: user_id.into(),
         grain_id: grain_id.into(),
         exp: crate::auth::wall_clock_millis() + GRAIN_COOKIE_TTL_MS,
+        tag: tag.map(|s| s.to_string()),
     };
     sign(salt, b"darude-grain-cookie-v1", &payload)
 }

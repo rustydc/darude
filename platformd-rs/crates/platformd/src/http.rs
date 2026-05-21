@@ -483,6 +483,122 @@ struct SharePayload {
     display_tag: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ShareLinkPayload {
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(rename = "maxUses", default)]
+    max_uses: Option<i64>,
+    #[serde(rename = "expiresInMs", default)]
+    expires_in_ms: Option<i64>,
+    #[serde(rename = "allowAnonymous", default)]
+    allow_anonymous: bool,
+    #[serde(rename = "allowSignup", default)]
+    allow_signup: bool,
+}
+
+async fn route_share_link_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    Json(body): Json<ShareLinkPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let owns =
+        crate::owners::get_owner(&state.db, &instance_id).ok().flatten().as_deref() == Some(&user.id);
+    if !owns && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "not your instance");
+    }
+    let (token, _cap_id) = match crate::share_links::create_share_link(
+        &state.broker,
+        &crate::share_links::CreateShareLinkOpts {
+            creator_user_id: user.id.clone(),
+            instance_id: instance_id.clone(),
+            permissions: body.permissions.clone(),
+            display_tag: body.tag.clone(),
+            expires_in_ms: body.expires_in_ms,
+            max_uses: body.max_uses,
+            allow_anonymous: body.allow_anonymous,
+            allow_signup: body.allow_signup,
+        },
+    ) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "token": token,
+            "url": format!("/shared/{token}"),
+        }),
+    )
+}
+
+async fn route_shared_redeem(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Response {
+    // Logged-out: bounce to /login, preserving the share-link URL.
+    let user = session_user(&state, &headers);
+    let Some(user) = user else {
+        let next = format!("/shared/{}", token);
+        let target = format!("/login?next={}", urlencoding::encode(&next));
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", target)
+            .body(Body::empty())
+            .unwrap();
+    };
+    // Validate + create the redeemer's child cap.
+    let outcome = match crate::share_links::redeem_share_token(&state.broker, &token, &user.id) {
+        Ok(o) => o,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let (instance_id, _cap_id) = match outcome {
+        crate::share_links::RedeemOutcome::Ok { instance_id, capability_id } => (instance_id, capability_id),
+        crate::share_links::RedeemOutcome::Refused(s) => {
+            return err(StatusCode::BAD_REQUEST, format!("share-link {}", s.as_str()))
+        }
+    };
+    // Look up the parent token cap's display_tag so we can thread it
+    // into the handoff (X-Darude-Share-Tag).
+    let parent_tag: Option<String> = crate::share_links::find_share_token(&state.broker, &token)
+        .ok()
+        .flatten()
+        .and_then(|t| state.broker.get_capability(&t.capability_id).ok().flatten())
+        .and_then(|c| c.display_tag);
+    let Some(snap) = state.snapshot.get(&instance_id) else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "instance not running");
+    };
+    let Some(slug) = snap.route_host else {
+        return err(StatusCode::BAD_REQUEST, "instance has no http route");
+    };
+    let handoff = crate::handoff::mint_handoff_token_tagged(
+        &state.server_salt,
+        &user.id,
+        &instance_id,
+        parent_tag.as_deref(),
+    );
+    let url = format!(
+        "{}://{}.{}/_handoff_redeem?token={}&next=/",
+        state.public_scheme,
+        slug,
+        state.public_host,
+        urlencoding::encode(&handoff)
+    );
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header("location", url)
+        .body(Body::empty())
+        .unwrap()
+}
+
 async fn route_share_instance(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -667,7 +783,9 @@ async fn route_handoff_issue(
     if access.is_none() {
         return err(StatusCode::FORBIDDEN, "no access");
     }
-    let token = crate::handoff::mint_handoff_token(&state.server_salt, &user.id, &entry.instance_id);
+    let tag = q.get("tag").map(|s| s.as_str());
+    let token =
+        crate::handoff::mint_handoff_token_tagged(&state.server_salt, &user.id, &entry.instance_id, tag);
     let next = q
         .get("next")
         .and_then(|s| sanitize_next_path(Some(s)))
@@ -715,8 +833,12 @@ async fn route_handoff_redeem(
     if payload.grain_id != entry.instance_id {
         return err(StatusCode::BAD_REQUEST, "token grain mismatch");
     }
-    let cookie_val =
-        crate::handoff::mint_grain_cookie(&state.server_salt, &payload.user_id, &entry.instance_id);
+    let cookie_val = crate::handoff::mint_grain_cookie_tagged(
+        &state.server_salt,
+        &payload.user_id,
+        &entry.instance_id,
+        payload.tag.as_deref(),
+    );
     let max_age = 7 * 24 * 3600;
     let set_cookie = format!(
         "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}",
@@ -856,6 +978,11 @@ async fn route_grain_subdomain(
         rights.join(",")
     };
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    if let Some(tag) = &payload.tag {
+        if let Ok(v) = tag.parse() {
+            out_headers.insert("x-darude-share-tag", v);
+        }
+    }
     let path_and_query = format!(
         "{}{}",
         req.uri().path(),
@@ -964,6 +1091,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", post(route_api_users_post))
         .route("/api/instances/:instance_id/share", post(route_share_instance))
+        .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
+        .route("/shared/:token", get(route_shared_redeem))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/_handoff", get(route_handoff_issue))
