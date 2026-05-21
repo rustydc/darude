@@ -454,6 +454,62 @@ struct CreateUserPayload {
     password: String,
 }
 
+#[derive(Deserialize)]
+struct InstallAppPayload {
+    #[serde(rename = "appDir")]
+    app_dir: String,
+    #[serde(rename = "ownerId", default)]
+    owner_id: Option<String>,
+    #[serde(default)]
+    provision: Option<bool>,
+}
+
+/// POST /api/apps — install + provision an app from a workspace dir.
+/// Admin-only. Mirrors server.ts:/api/apps in the TS code.
+async fn route_install_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<InstallAppPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    // app_dir is a path relative to the workspace root.
+    let abs = state.workspace_root.join(&body.app_dir);
+    let pkg = match crate::install::install_app(&state.db, &state.workspace_root, &abs) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let inst = match crate::install::create_instance(&state.db, &pkg, &state.data_dir, Some(&pkg.manifest.id)) {
+        Ok(i) => i,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    // Ownership: explicit ownerId or the admin who installed it.
+    let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
+    let _ = crate::owners::set_owner(&state.db, &inst.instance_id, &owner_id);
+    if body.provision.unwrap_or(true) {
+        if let Some(tx) = &state.supervisor_tx {
+            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(inst.instance_id.clone()));
+        }
+    }
+    let route_url = inst.route_host.as_ref().map(|h| {
+        format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
+    });
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "instanceId": inst.instance_id,
+            "packageId": pkg.package_id,
+            "routeHost": inst.route_host,
+            "routeUrl": route_url,
+        }),
+    )
+}
+
 async fn route_api_users_post(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1199,6 +1255,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", post(route_api_users_post))
+        .route("/api/apps", post(route_install_app))
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
         .route("/shared/:token", get(route_shared_redeem))

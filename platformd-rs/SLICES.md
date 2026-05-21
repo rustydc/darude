@@ -69,10 +69,11 @@ unchanged.
    creation). ✅ — three Rust e2e scripts green (multi-user, URL
    share-link, anonymous+signup share-link).
 
-10. **Java apps** — supervisor already handles command-type
-    runtimes from slice 6, and HTTP-only readiness lands on
-    http.sock appearance. Should be wired in by the main-glue task
-    after slice 8. **NOT DONE.**
+10. **Java apps** — POST /api/apps endpoint lets admin install
+    apps from a workspace dir (mirrors server.ts:/api/apps). The
+    supervisor already handles command-type runtimes from slice 6,
+    and http.sock readiness from slice 7. ✅ — collab-notes runs
+    end-to-end against the Rust binary; `e2e-wave-rs.sh` green.
 
 11. **Tear down TS platformd** — delete `packages/platformd/`.
     **NOT DONE; gated on slice 8.**
