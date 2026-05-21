@@ -1,0 +1,20 @@
+[package]
+name = "darude-llm-enforcer"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "llm-enforcer"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+darude-wire = { path = "../../wire" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

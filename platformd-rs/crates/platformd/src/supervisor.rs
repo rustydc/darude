@@ -1,0 +1,530 @@
+use std::sync::Arc;
+// Supervisor — owns the lifecycle of app subprocesses. Direct port of
+// packages/platformd/src/supervisor.ts (less the inline BootstrapApi
+// definition, which moved to rpc/bootstrap.rs in slice 5).
+//
+// For each installed instance:
+//   - prepare the run dir (cap.sock + optional http.sock live here)
+//   - start the cap.sock listener BEFORE spawning, so the child
+//     never sees an empty socket on first connect
+//   - spawn bwrap with the manifest's egress policy
+//   - readiness signals: handshake-driven for RPC apps, http.sock
+//     appearance for HTTP-only apps (collab-notes, wave)
+//
+// Lives on the same LocalSet as the rest of the RPC layer.
+
+use anyhow::{anyhow, Context, Result};
+use darude_broker::{Broker, Db};
+use rusqlite::params;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+use crate::install::read_instance_secrets;
+use crate::manifest::{
+    manifest_command, manifest_egress, manifest_has_http, manifest_needs_rpc, parse as parse_manifest, Manifest,
+};
+use crate::rpc::ProvidersRegistry;
+use darude_sandbox::{build_bwrap_argv, SandboxSpec};
+
+#[derive(Debug, Clone)]
+pub struct AppInstanceRow {
+    pub id: String,
+    pub package_id: String,
+    pub name: String,
+    pub state_path: String,
+    pub route_path: String,
+    pub status: String,
+    pub created_at: i64,
+    pub route_host: Option<String>,
+}
+
+impl AppInstanceRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get("id")?,
+            package_id: r.get("package_id")?,
+            name: r.get("name")?,
+            state_path: r.get("state_path")?,
+            route_path: r.get("route_path")?,
+            status: r.get("status")?,
+            created_at: r.get("created_at")?,
+            route_host: r.get("route_host")?,
+        })
+    }
+}
+
+pub struct Supervisor {
+    db: Db,
+    broker: Arc<Broker>,
+    providers: ProvidersRegistry,
+    data_dir: PathBuf,
+    workspace_root: PathBuf,
+    state: RefCell<HashMap<String, Rc<InstanceState>>>,
+    /// Read-only mirror that lives in axum-land (Send+Sync). The
+    /// supervisor pushes here on every transition; HTTP handlers
+    /// read from it.
+    pub snapshot: crate::snapshot::SupervisorSnapshot,
+}
+
+pub struct InstanceState {
+    pub row: AppInstanceRow,
+    pub manifest: Manifest,
+    pub app_dir_rel: String,
+    pub run_dir: PathBuf,
+    pub cap_socket_path: PathBuf,
+    pub http_socket_path: Option<PathBuf>,
+    pub egress: bool,
+    pub status: RefCell<InstanceStatus>,
+    /// Notified on every status transition. UI / readiness waits on this.
+    pub status_change: Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceStatus {
+    Stopped,
+    Starting,
+    Ready,
+    Stopping,
+}
+
+impl Supervisor {
+    pub fn new(
+        db: Db,
+        broker: Arc<Broker>,
+        providers: ProvidersRegistry,
+        data_dir: PathBuf,
+        workspace_root: PathBuf,
+        snapshot: crate::snapshot::SupervisorSnapshot,
+    ) -> Self {
+        Self {
+            db,
+            broker,
+            providers,
+            data_dir,
+            workspace_root,
+            state: RefCell::new(HashMap::new()),
+            snapshot,
+        }
+    }
+
+    fn push_snapshot(&self, instance_id: &str) {
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            self.snapshot.upsert(crate::snapshot::SnapshotEntry {
+                instance_id: s.row.id.clone(),
+                app_id: s.manifest.id.clone(),
+                name: s.row.name.clone(),
+                status: *s.status.borrow(),
+                route_host: s.row.route_host.clone(),
+                http_socket: s.http_socket_path.clone(),
+                owner_id: None, // filled in elsewhere from instance_owners
+            });
+        }
+    }
+
+    pub async fn row_by_id(&self, instance_id: &str) -> Option<AppInstanceRow> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT * FROM app_instances WHERE id = ?1",
+                params![instance_id],
+                AppInstanceRow::from_row,
+            )
+            .ok()
+        })
+    }
+
+    pub fn http_socket(&self, instance_id: &str) -> Option<PathBuf> {
+        self.state
+            .borrow()
+            .get(instance_id)
+            .and_then(|s| s.http_socket_path.clone())
+    }
+
+    pub fn route_host(&self, instance_id: &str) -> Option<String> {
+        self.state
+            .borrow()
+            .get(instance_id)
+            .and_then(|s| s.row.route_host.clone())
+    }
+
+    pub fn route_host_to_instance(&self, host: &str) -> Option<String> {
+        for (id, s) in self.state.borrow().iter() {
+            if s.row.route_host.as_deref() == Some(host) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    /// Boot every installed instance, providers first.
+    pub async fn start_all(self: &Rc<Self>) -> Result<()> {
+        let rows: Vec<AppInstanceRow> = self.db.with(|c| -> Result<Vec<AppInstanceRow>> {
+            let mut stmt = c.prepare(
+                "SELECT * FROM app_instances ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], AppInstanceRow::from_row)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })?;
+        let ordered = topological_order(&self.db, &rows)?;
+        for row in ordered {
+            if let Err(e) = self.start_instance(row.clone()).await {
+                tracing::error!(
+                    instance = %row.name,
+                    "supervisor: failed to start: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn start_instance(self: &Rc<Self>, row: AppInstanceRow) -> Result<()> {
+        if let Some(existing) = self.state.borrow().get(&row.id) {
+            match *existing.status.borrow() {
+                InstanceStatus::Ready | InstanceStatus::Starting => return Ok(()),
+                _ => {}
+            }
+        }
+
+        let manifest = self.load_manifest(&row)?;
+        let app_dir_rel = self.locate_app_dir(&row)?;
+        let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
+        std::fs::create_dir_all(&run_dir)?;
+        let cap_socket_path = run_dir.join("cap.sock");
+        let http_socket_path = if manifest_has_http(&manifest) {
+            Some(run_dir.join("http.sock"))
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&cap_socket_path);
+        if let Some(p) = &http_socket_path {
+            let _ = std::fs::remove_file(p);
+        }
+        let egress = manifest_egress(&manifest);
+
+        let state = Rc::new(InstanceState {
+            row: row.clone(),
+            manifest: manifest.clone(),
+            app_dir_rel: app_dir_rel.clone(),
+            run_dir: run_dir.clone(),
+            cap_socket_path: cap_socket_path.clone(),
+            http_socket_path: http_socket_path.clone(),
+            egress,
+            status: RefCell::new(InstanceStatus::Starting),
+            status_change: Notify::new(),
+        });
+        self.state.borrow_mut().insert(row.id.clone(), state.clone());
+        self.push_snapshot(&row.id);
+
+        // 1. cap.sock listener first.
+        {
+            let broker = self.broker.clone();
+            let providers = self.providers.clone();
+            let instance_id = row.id.clone();
+            let sock = cap_socket_path.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) =
+                    crate::rpc::serve_cap_socket(sock, broker, providers, instance_id).await
+                {
+                    tracing::warn!("cap.sock listener exited: {e}");
+                }
+            });
+        }
+
+        // 2. env + argv.
+        let mut env: Vec<(String, String)> = vec![
+            ("DARUDE_SOCKET".into(), "/darude/run/cap.sock".into()),
+            ("DARUDE_STATE_DIR".into(), "/darude/state".into()),
+            ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
+        ];
+        for (k, v) in read_instance_secrets(&self.db, &row.id)? {
+            env.push((k, v));
+        }
+        if http_socket_path.is_some() {
+            env.push(("DARUDE_HTTP_SOCKET".into(), "/darude/run/http.sock".into()));
+        }
+
+        // Substitute {{workspace}} → real workspace path in the
+        // manifest's command. The Rust apps' manifests use this
+        // placeholder so the manifest is checked in without an
+        // absolute host path baked in.
+        let workspace_str = self.workspace_root.to_string_lossy().into_owned();
+        let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
+        let raw_command = manifest_command(&manifest, &node_path);
+        let command: Vec<String> = raw_command
+            .into_iter()
+            .map(|s| s.replace("{{workspace}}", &workspace_str))
+            .collect();
+        let argv = build_bwrap_argv(&SandboxSpec {
+            command,
+            workspace_root: self.workspace_root.clone(),
+            app_dir: app_dir_rel.clone(),
+            state_dir: PathBuf::from(&row.state_path),
+            run_dir: run_dir.clone(),
+            egress,
+            env,
+            extra_readonly_binds: manifest
+                .runtime
+                .binds()
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        })?;
+
+        tracing::info!(
+            instance = %manifest.id,
+            id = %&row.id[..8],
+            egress,
+            "supervisor: starting"
+        );
+
+        let mut child = tokio::process::Command::new("bwrap")
+            .args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| "spawn bwrap")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        if let Some(s) = stdout {
+            tail_lines(s, format!("[{}]", manifest.id), false);
+        }
+        if let Some(s) = stderr {
+            tail_lines(s, format!("[{}]", manifest.id), true);
+        }
+
+        // 3. readiness. Two signals (whichever fires first):
+        //    - first provided interface appears in the providers
+        //      registry (RPC apps that export at least one interface)
+        //    - http.sock appears (any app with an HTTP route)
+        // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
+        // signal ready as soon as their handshake completes, which we
+        // also approximate via the providers registry seeing them.
+        let first_iface = manifest_first_provided_interface(&manifest);
+        let needs_rpc = manifest_needs_rpc(&manifest);
+        let sup = self.clone();
+        let id = row.id.clone();
+        let manifest_id = manifest.id.clone();
+        let http_sock = http_socket_path.clone();
+        tokio::task::spawn_local(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                // http.sock signal
+                if let Some(sock) = &http_sock {
+                    if sock.exists() {
+                        sup.mark_ready(&id);
+                        return;
+                    }
+                }
+                // providers signal — only meaningful if the app
+                // actually exports something
+                if let Some(iface) = &first_iface {
+                    if sup.providers.get(&id, iface).is_some() {
+                        sup.mark_ready(&id);
+                        return;
+                    }
+                }
+                // No-provide, no-http apps (e.g. a leaf RPC client):
+                // mark ready as soon as we see this instance hold ANY
+                // entry in providers (handshake completed; even an
+                // empty provides set notifies).
+                if !needs_rpc && http_sock.is_none() {
+                    sup.mark_ready(&id);
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(instance = %manifest_id, "supervisor: readiness timed out");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        // 4. reap.
+        let sup = self.clone();
+        let id = row.id.clone();
+        let manifest_id = manifest.id.clone();
+        tokio::task::spawn_local(async move {
+            match child.wait().await {
+                Ok(status) => {
+                    tracing::info!(instance = %manifest_id, ?status, "supervisor: child exited");
+                }
+                Err(e) => tracing::warn!("supervisor: wait failed: {e}"),
+            }
+            sup.providers.unregister_instance(&id);
+            if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                s.status_change.notify_waiters();
+            }
+        });
+
+        Ok(())
+    }
+
+    fn mark_ready(&self, instance_id: &str) {
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            *s.status.borrow_mut() = InstanceStatus::Ready;
+            s.status_change.notify_waiters();
+            tracing::info!(instance = %s.manifest.id, "supervisor: ready");
+        }
+        self.push_snapshot(instance_id);
+    }
+
+    fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
+        let raw: String = self.db.with(|c| {
+            c.query_row(
+                "SELECT manifest_json FROM app_packages WHERE id = ?1",
+                params![row.package_id],
+                |r| r.get::<_, String>(0),
+            )
+        })?;
+        // We stored a JSON summary at install time, but the real manifest
+        // lives on disk under app_dir. Locate via source_url.
+        let source_url: String = self.db.with(|c| {
+            c.query_row(
+                "SELECT source_url FROM app_packages WHERE id = ?1",
+                params![row.package_id],
+                |r| r.get(0),
+            )
+        })?;
+        let path = source_url
+            .strip_prefix("file://")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("unrecognized source_url {source_url}"))?;
+        let manifest_yaml = std::fs::read_to_string(path.join("darude.app.yaml"))
+            .with_context(|| format!("read manifest for {}", row.name))?;
+        let _ = raw; // unused; manifest_json is a summary, real source is the yaml
+        parse_manifest(&manifest_yaml)
+    }
+
+    fn locate_app_dir(&self, row: &AppInstanceRow) -> Result<String> {
+        // Pull source_url from the package row; strip workspace prefix.
+        let source_url: String = self.db.with(|c| {
+            c.query_row(
+                "SELECT source_url FROM app_packages WHERE id = ?1",
+                params![row.package_id],
+                |r| r.get(0),
+            )
+        })?;
+        let path = source_url
+            .strip_prefix("file://")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("unrecognized source_url {source_url}"))?;
+        let rel = pathdiff::diff_paths(&path, &self.workspace_root)
+            .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
+        Ok(rel.to_string_lossy().into_owned())
+    }
+}
+
+fn manifest_first_provided_interface(m: &Manifest) -> Option<String> {
+    m.provides.first().map(|p| p.interface.clone())
+}
+
+/// Topological order so providers come up before consumers. For each
+/// instance, find the instances it depends on via non-egress capability
+/// rows (object_id is another instance).
+pub fn topological_order(db: &Db, instances: &[AppInstanceRow]) -> Result<Vec<AppInstanceRow>> {
+    use std::collections::HashMap;
+    let mut by_id: HashMap<String, AppInstanceRow> = HashMap::new();
+    for i in instances {
+        by_id.insert(i.id.clone(), i.clone());
+    }
+    let mut deps: HashMap<String, HashSet<String>> = HashMap::new();
+    for i in instances {
+        deps.insert(i.id.clone(), HashSet::new());
+    }
+    let edges: Vec<(String, String, String)> = db.with(|c| -> Result<Vec<_>> {
+        let mut stmt = c.prepare(
+            "SELECT subject_id, object_id, interface FROM capabilities WHERE parent_id IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+    for (subj, obj, iface) in edges {
+        if iface == "egress" {
+            continue;
+        }
+        if by_id.contains_key(&obj) && by_id.contains_key(&subj) {
+            deps.get_mut(&subj).unwrap().insert(obj);
+        }
+    }
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut out: Vec<AppInstanceRow> = Vec::new();
+    fn visit(
+        id: &str,
+        deps: &HashMap<String, HashSet<String>>,
+        by_id: &HashMap<String, AppInstanceRow>,
+        visited: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        out: &mut Vec<AppInstanceRow>,
+    ) {
+        if visited.contains(id) || visiting.contains(id) {
+            return;
+        }
+        visiting.insert(id.into());
+        if let Some(ds) = deps.get(id) {
+            for d in ds {
+                visit(d, deps, by_id, visited, visiting, out);
+            }
+        }
+        visiting.remove(id);
+        visited.insert(id.into());
+        if let Some(row) = by_id.get(id) {
+            out.push(row.clone());
+        }
+    }
+    let mut visiting = HashSet::new();
+    for i in instances {
+        visit(&i.id, &deps, &by_id, &mut visited, &mut visiting, &mut out);
+    }
+    Ok(out)
+}
+
+/// Spawn a task that pipes the child process's stdout/stderr into our
+/// tracing log, line by line, with the instance's `[<app-id>]` prefix.
+fn tail_lines<R>(stream: R, prefix: String, is_err: bool)
+where
+    R: tokio::io::AsyncRead + Unpin + 'static,
+{
+    use tokio::io::AsyncBufReadExt;
+    tokio::task::spawn_local(async move {
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => return,
+                Ok(_) => {
+                    let l = line.trim_end_matches(['\n', '\r']);
+                    if is_err {
+                        eprintln!("{prefix} {l}");
+                    } else {
+                        println!("{prefix} {l}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("supervisor: read child stream: {e}");
+                    return;
+                }
+            }
+        }
+    });
+}

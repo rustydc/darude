@@ -1,0 +1,489 @@
+// Capability broker — durable record of every cap that's been minted.
+// Direct port of packages/platformd/src/broker.ts; same SQLite schema,
+// same parent_id-chain semantics, same audit emissions.
+//
+// The TS broker also creates "caretakers" — live RpcTarget objects
+// that wrap a real impl and intercept every call to do sever-checks
+// and audit logging. The caretaker layer is RPC-shape-specific and
+// lands with slice 5 (the capnp-rpc bridge) — this file is just the
+// durable side.
+
+pub mod db;
+pub mod row;
+
+use anyhow::Result;
+use rusqlite::params;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, RwLock};
+use uuid::Uuid;
+
+pub use db::Db;
+pub use row::{AuditStatus, CapabilityRow};
+
+#[derive(Debug, Clone)]
+pub struct GrantParams {
+    pub subject_id: String,
+    pub object_id: String,
+    pub interface: String,
+    pub rights: Vec<String>,
+    pub parent_id: Option<String>,
+    pub logical: Option<String>,
+    /// Human-readable tag attached to this delegation hop. The audit
+    /// log shows it inline; the shell renders parent chains as the
+    /// attribution path. Severable independently of its parent.
+    pub display_tag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditInput {
+    pub caretaker_id: String,
+    pub subject_id: String,
+    pub session_id: Option<String>,
+    pub interface: Option<String>,
+    pub operation: String,
+    pub model: Option<String>,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub status: AuditStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    Mint { capability_id: String, subject_id: String, interface: String },
+    Sever { capability_id: String, reason: String },
+    Audit { caretaker_id: String, operation: String, status: AuditStatus },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("capability {0} has been revoked")]
+pub struct CapabilityRevoked(pub String);
+
+type Listener = Box<dyn Fn(&BrokerEvent) + Send + Sync>;
+
+pub struct Broker {
+    db: Db,
+    /// In-memory mirror of the revocation set + parent chain. Loaded
+    /// from disk at startup (`rehydrate`) and kept in lockstep with
+    /// `grantCapability` / `sever`. Read-heavy: isSevered walks the
+    /// chain on every audited call.
+    inner: RwLock<Inner>,
+    listeners: Mutex<Vec<Listener>>,
+    /// Test seam — defaults to wall-clock millis.
+    now: fn() -> i64,
+}
+
+#[derive(Default)]
+struct Inner {
+    severed: HashSet<String>,
+    parent_of: HashMap<String, String>,
+}
+
+impl Broker {
+    pub fn new(db: Db) -> Result<Self> {
+        let inner = Inner::rehydrate(&db)?;
+        Ok(Self {
+            db,
+            inner: RwLock::new(inner),
+            listeners: Mutex::new(Vec::new()),
+            now: || chrono_millis(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_with_clock(db: Db, now: fn() -> i64) -> Result<Self> {
+        let inner = Inner::rehydrate(&db)?;
+        Ok(Self {
+            db,
+            inner: RwLock::new(inner),
+            listeners: Mutex::new(Vec::new()),
+            now,
+        })
+    }
+
+    pub fn db(&self) -> Db {
+        self.db.clone()
+    }
+
+    /// Write a durable capability row. Used at install/wire time and
+    /// by transitive delegation. Returns the new capability id.
+    pub fn grant_capability(&self, params: &GrantParams) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let created_at = (self.now)();
+        let rights_json = serde_json::to_string(&params.rights)?;
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO capabilities (
+                    id, subject_id, object_id, interface, rights_json,
+                    parent_id, logical, display_tag, created_at, expires_at, revoked_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL)",
+                params![
+                    id,
+                    params.subject_id,
+                    params.object_id,
+                    params.interface,
+                    rights_json,
+                    params.parent_id,
+                    params.logical,
+                    params.display_tag,
+                    created_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        if let Some(p) = &params.parent_id {
+            self.inner.write().unwrap().parent_of.insert(id.clone(), p.clone());
+        }
+        self.emit(BrokerEvent::Mint {
+            capability_id: id.clone(),
+            subject_id: params.subject_id.clone(),
+            interface: params.interface.clone(),
+        });
+        Ok(id)
+    }
+
+    /// Find or create a tagged child capability under `parent_cap_id`.
+    /// Tagged children let callers attribute calls ("alice [agent]")
+    /// and are severable independently of the parent. We cache by
+    /// (parent, tag) so per-user tagging doesn't spam the DB.
+    pub fn find_or_create_tagged_child(
+        &self,
+        parent_cap_id: &str,
+        tag: &str,
+        subject_id: &str,
+        object_id: &str,
+        interface: &str,
+    ) -> Result<String> {
+        let existing: Option<(String, Option<i64>)> = self.db.with(|c| {
+            c.query_row(
+                "SELECT id, revoked_at FROM capabilities
+                 WHERE parent_id = ?1 AND display_tag = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_cap_id, tag],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .ok()
+        });
+        if let Some((id, None)) = existing {
+            return Ok(id);
+        }
+        self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            interface: interface.into(),
+            rights: vec![],
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: Some(tag.into()),
+        })
+    }
+
+    /// Sever a capability. Subsequent calls to caretakers for this cap
+    /// — or any descendant via parent_id — will fail with
+    /// CapabilityRevoked. Descendants are NOT marked individually; the
+    /// `is_severed` walk does that at call time.
+    pub fn sever(&self, capability_id: &str, reason: &str) -> Result<()> {
+        {
+            let mut inner = self.inner.write().unwrap();
+            if !inner.severed.insert(capability_id.to_string()) {
+                return Ok(()); // already severed
+            }
+        }
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET revoked_at = ?1 WHERE id = ?2",
+                params![now, capability_id],
+            )?;
+            Ok(())
+        })?;
+        self.emit(BrokerEvent::Sever {
+            capability_id: capability_id.into(),
+            reason: reason.into(),
+        });
+        Ok(())
+    }
+
+    /// True iff this capability or any ancestor has been severed.
+    pub fn is_severed(&self, capability_id: &str) -> bool {
+        let inner = self.inner.read().unwrap();
+        let mut cur = Some(capability_id.to_string());
+        while let Some(c) = cur {
+            if inner.severed.contains(&c) {
+                return true;
+            }
+            cur = inner.parent_of.get(&c).cloned();
+        }
+        false
+    }
+
+    pub fn audit(&self, input: &AuditInput) -> Result<()> {
+        let id = Uuid::new_v4().to_string();
+        let ts = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO audit_events (
+                    id, ts, caretaker_id, subject_id, session_id, interface,
+                    operation, model, input_tokens, output_tokens, status, error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id,
+                    ts,
+                    input.caretaker_id,
+                    input.subject_id,
+                    input.session_id,
+                    input.interface,
+                    input.operation,
+                    input.model,
+                    input.input_tokens,
+                    input.output_tokens,
+                    input.status.as_str(),
+                    input.error,
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.emit(BrokerEvent::Audit {
+            caretaker_id: input.caretaker_id.clone(),
+            operation: input.operation.clone(),
+            status: input.status,
+        });
+        Ok(())
+    }
+
+    pub fn get_capability(&self, id: &str) -> Result<Option<CapabilityRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare("SELECT * FROM capabilities WHERE id = ?1")?;
+            let mut rows = stmt.query(params![id])?;
+            match rows.next()? {
+                Some(r) => Ok(Some(CapabilityRow::from_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_capabilities(&self) -> Result<Vec<CapabilityRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare("SELECT * FROM capabilities ORDER BY created_at DESC")?;
+            let rows = stmt.query_map([], |r| CapabilityRow::from_row(r))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_capabilities_for_subject(&self, subject_id: &str) -> Result<Vec<CapabilityRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT * FROM capabilities
+                 WHERE subject_id = ?1 AND parent_id IS NULL AND revoked_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![subject_id], |r| CapabilityRow::from_row(r))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
+        self.listeners.lock().unwrap().push(Box::new(listener));
+    }
+
+    fn emit(&self, event: BrokerEvent) {
+        let listeners = self.listeners.lock().unwrap();
+        for l in listeners.iter() {
+            // Listener panics don't escape into broker invariants.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(&event)));
+        }
+    }
+}
+
+impl Inner {
+    fn rehydrate(db: &Db) -> Result<Self> {
+        let mut inner = Inner::default();
+        db.with(|c| -> Result<()> {
+            let mut stmt =
+                c.prepare("SELECT id, parent_id, revoked_at FROM capabilities")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, parent_id, revoked_at) = row?;
+                if let Some(p) = parent_id {
+                    inner.parent_of.insert(id.clone(), p);
+                }
+                if revoked_at.is_some() {
+                    inner.severed.insert(id);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(inner)
+    }
+}
+
+fn chrono_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh() -> Broker {
+        Broker::new(Db::memory().unwrap()).unwrap()
+    }
+
+    fn grant(b: &Broker, parent: Option<&str>) -> String {
+        b.grant_capability(&GrantParams {
+            subject_id: "subj".into(),
+            object_id: "obj".into(),
+            interface: "test.v1".into(),
+            rights: vec![],
+            parent_id: parent.map(|s| s.into()),
+            logical: None,
+            display_tag: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn grant_creates_row() {
+        let b = fresh();
+        let id = grant(&b, None);
+        let row = b.get_capability(&id).unwrap().unwrap();
+        assert_eq!(row.subject_id, "subj");
+        assert_eq!(row.interface, "test.v1");
+        assert!(row.revoked_at.is_none());
+    }
+
+    #[test]
+    fn sever_marks_self_severed() {
+        let b = fresh();
+        let id = grant(&b, None);
+        assert!(!b.is_severed(&id));
+        b.sever(&id, "test").unwrap();
+        assert!(b.is_severed(&id));
+    }
+
+    #[test]
+    fn sever_transitively_severs_descendants() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let child = grant(&b, Some(&parent));
+        let grandchild = grant(&b, Some(&child));
+        b.sever(&parent, "test").unwrap();
+        assert!(b.is_severed(&parent));
+        assert!(b.is_severed(&child));
+        assert!(b.is_severed(&grandchild));
+    }
+
+    #[test]
+    fn sever_child_doesnt_affect_sibling() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let a = grant(&b, Some(&parent));
+        let bid = grant(&b, Some(&parent));
+        b.sever(&a, "test").unwrap();
+        assert!(b.is_severed(&a));
+        assert!(!b.is_severed(&bid));
+        assert!(!b.is_severed(&parent));
+    }
+
+    #[test]
+    fn rehydrate_preserves_revocation_chain() {
+        let db = Db::memory().unwrap();
+        let b1 = Broker::new(db.clone()).unwrap();
+        let parent = b1
+            .grant_capability(&GrantParams {
+                subject_id: "s".into(),
+                object_id: "o".into(),
+                interface: "i".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+            })
+            .unwrap();
+        let child = b1
+            .grant_capability(&GrantParams {
+                subject_id: "s".into(),
+                object_id: "o".into(),
+                interface: "i".into(),
+                rights: vec![],
+                parent_id: Some(parent.clone()),
+                logical: None,
+                display_tag: None,
+            })
+            .unwrap();
+        b1.sever(&parent, "test").unwrap();
+        drop(b1);
+
+        // Re-open with the same db handle (same memory).
+        let b2 = Broker::new(db).unwrap();
+        assert!(b2.is_severed(&parent));
+        assert!(b2.is_severed(&child));
+    }
+
+    #[test]
+    fn tagged_child_dedupes() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let c1 = b
+            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .unwrap();
+        let c2 = b
+            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .unwrap();
+        assert_eq!(c1, c2);
+    }
+
+    #[test]
+    fn tagged_child_remints_after_sever() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let c1 = b
+            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .unwrap();
+        b.sever(&c1, "test").unwrap();
+        let c2 = b
+            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .unwrap();
+        assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn audit_writes_row() {
+        let b = fresh();
+        b.audit(&AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: Some("sess".into()),
+            interface: Some("llm.chat.v1".into()),
+            operation: "chat".into(),
+            model: Some("gpt".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(20),
+            status: AuditStatus::Ok,
+            error: None,
+        })
+        .unwrap();
+        let count: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(count, 1);
+    }
+}

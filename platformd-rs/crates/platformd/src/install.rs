@@ -1,0 +1,224 @@
+// Install + create-instance — direct port of packages/platformd/src/
+// install.ts. Same SQL writes, same dir layout, same hostname slug
+// derivation.
+
+use anyhow::{anyhow, Context, Result};
+use darude_broker::Db;
+use rand::RngCore;
+use rusqlite::params;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+use crate::manifest::{manifest_has_http, parse as parse_manifest, Manifest};
+
+pub struct InstalledPackage {
+    pub package_id: String,
+    pub manifest: Manifest,
+    pub app_dir: PathBuf,
+    pub app_dir_rel: String,
+}
+
+pub struct InstalledInstance {
+    pub instance_id: String,
+    pub package_id: String,
+    pub manifest: Manifest,
+    pub app_dir_rel: String,
+    pub app_dir_abs: PathBuf,
+    pub state_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub route_host: Option<String>,
+}
+
+pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<InstalledPackage> {
+    let now = wall_clock_millis();
+    let app_dir_abs = std::fs::canonicalize(app_dir)
+        .with_context(|| format!("canonicalize {}", app_dir.display()))?;
+    let app_dir_rel = pathdiff::diff_paths(&app_dir_abs, workspace_root)
+        .ok_or_else(|| anyhow!("app dir {} not under workspace", app_dir_abs.display()))?;
+    if app_dir_rel.starts_with("..") {
+        return Err(anyhow!(
+            "install_app: app dir {} is not inside workspace",
+            app_dir_abs.display()
+        ));
+    }
+    let manifest_path = app_dir_abs.join("darude.app.yaml");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("read {}", manifest_path.display()))?;
+    let manifest = parse_manifest(&raw)?;
+    let package_id = Uuid::new_v4().to_string();
+    let manifest_json = serde_json::to_string(&serde_json::json!({
+        "id": manifest.id,
+        "name": manifest.name,
+        "version": manifest.version,
+        // Best-effort manifest passthrough; the rust struct doesn't
+        // serialize cleanly because of the heterogeneous requires.
+        // The TS reads back `manifest_json` for diagnostics only.
+    }))?;
+    let source_url = format!("file://{}", app_dir_abs.display());
+    db.with(|c| -> Result<()> {
+        c.execute(
+            "INSERT INTO app_packages (
+                id, source_url, source_ref, resolved_commit, manifest_json, created_at
+            ) VALUES (?1, ?2, 'local', 'local', ?3, ?4)",
+            params![package_id, source_url, manifest_json, now],
+        )?;
+        Ok(())
+    })?;
+    Ok(InstalledPackage {
+        package_id,
+        manifest,
+        app_dir: app_dir_abs,
+        app_dir_rel: app_dir_rel.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn create_instance(
+    db: &Db,
+    pkg: &InstalledPackage,
+    data_dir: &Path,
+    name: Option<&str>,
+) -> Result<InstalledInstance> {
+    let now = wall_clock_millis();
+    let instance_id = Uuid::new_v4().to_string();
+    let state_dir = data_dir.join("instances").join(&instance_id).join("state");
+    let run_dir = data_dir.join("instances").join(&instance_id).join("run");
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::create_dir_all(&run_dir)?;
+
+    let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
+    let route_path = format!("/app/{instance_id}/");
+    let route_host = if manifest_has_http(&pkg.manifest) {
+        let mut suffix = [0u8; 4];
+        rand::thread_rng().fill_bytes(&mut suffix);
+        Some(format!(
+            "{}-{}",
+            slugify_app_id(&pkg.manifest.id),
+            hex::encode(suffix)
+        ))
+    } else {
+        None
+    };
+
+    db.with(|c| -> Result<()> {
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO app_instances
+              (id, package_id, name, state_path, route_path, status, created_at, route_host)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7)",
+            params![
+                instance_id,
+                pkg.package_id,
+                display_name,
+                state_dir.to_string_lossy().into_owned(),
+                route_path,
+                now,
+                route_host,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO objects (id, type, name, metadata_json, created_at)
+             VALUES (?1, 'app_instance', ?2, ?3, ?4)",
+            params![
+                instance_id,
+                display_name,
+                serde_json::json!({ "packageId": pkg.package_id }).to_string(),
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    Ok(InstalledInstance {
+        instance_id,
+        package_id: pkg.package_id.clone(),
+        manifest: pkg.manifest.clone(),
+        app_dir_rel: pkg.app_dir_rel.clone(),
+        app_dir_abs: pkg.app_dir.clone(),
+        state_dir,
+        run_dir,
+        route_host,
+    })
+}
+
+pub fn set_instance_secret(db: &Db, instance_id: &str, env: &str, kind: &str, value: &[u8]) -> Result<()> {
+    let now = wall_clock_millis();
+    let name = format!("{instance_id}:{env}");
+    db.with(|c| -> Result<()> {
+        let existing: Option<String> = c
+            .query_row(
+                "SELECT id FROM secrets WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = existing {
+            c.execute(
+                "UPDATE secrets SET encrypted_value = ?1, kind = ?2 WHERE id = ?3",
+                params![value, kind, id],
+            )?;
+        } else {
+            c.execute(
+                "INSERT INTO secrets (id, name, kind, encrypted_value, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![Uuid::new_v4().to_string(), name, kind, value, now],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+pub fn read_instance_secrets(db: &Db, instance_id: &str) -> Result<Vec<(String, String)>> {
+    let prefix = format!("{instance_id}:");
+    db.with(|c| -> Result<Vec<(String, String)>> {
+        let pattern = format!("{prefix}%");
+        let mut stmt = c.prepare(
+            "SELECT name, encrypted_value FROM secrets WHERE name LIKE ?1",
+        )?;
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, blob) = row?;
+            let env = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+            let value = String::from_utf8(blob).unwrap_or_default();
+            out.push((env, value));
+        }
+        Ok(out)
+    })
+}
+
+fn slugify_app_id(id: &str) -> String {
+    let s: String = id
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() {
+        "app".into()
+    } else {
+        s
+    }
+}
+
+fn wall_clock_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_strips_punctuation() {
+        assert_eq!(slugify_app_id("Basic.Chat!"), "basic-chat");
+        assert_eq!(slugify_app_id("---"), "app");
+        assert_eq!(slugify_app_id(""), "app");
+    }
+}

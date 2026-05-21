@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/platformd",
+    "crates/broker",
+    "crates/sandbox",
+    "crates/wire",
+    "crates/runtime",
+    "crates/apps/llm-openai-provider",
+    "crates/apps/llm-enforcer",
+    "crates/apps/basic-chat",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Cap'n Proto runtime + RPC. We deliberately pin a single capnp version
+# across the whole workspace so the generated code from `wire` is binary-
+# compatible with what `platformd` links against.
+capnp = "0.20"
+capnp-rpc = "0.20"
+capnpc = "0.20"
+
+# Async runtime. Tokio is the only thing capnp-rpc-rust integrates with
+# out of the box (its connection driver wants tokio's AsyncRead/Write),
+# so the rest of platformd uses tokio too.
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+
+# HTTP for the shell + the per-grain proxy.
+axum = { version = "0.7", features = ["macros"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace"] }
+
+# SQLite control-plane store. rusqlite (bundled) keeps us off the system
+# libsqlite version; we'd rather rebuild than chase distro skew.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Manifest parsing — darude.app.yaml is YAML; serde_yaml is unmaintained
+# but still the closest match for what the TS side accepts. We can swap
+# to serde_yml later if it bites.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Logging.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Misc.
+anyhow = "1"
+thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+bytes = "1"

@@ -1,0 +1,20 @@
+// Library face of platformd — re-exports the modules so the binary
+// (src/main.rs) and the integration tests in tests/ can both reach
+// them. The binary is just a thin entrypoint that opens the DB,
+// builds AppState, and launches the HTTP server.
+
+#![allow(dead_code)]
+
+pub mod auth;
+pub mod grain;
+pub mod handoff;
+pub mod http;
+pub mod install;
+pub mod manifest;
+pub mod owners;
+pub mod rpc;
+pub mod share_links;
+pub mod snapshot;
+pub mod state;
+pub mod supervisor;
+pub mod users;

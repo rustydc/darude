@@ -1,0 +1,131 @@
+// Control-plane SQLite — direct port of packages/platformd/src/db.ts.
+//
+// Lives in the broker crate because the broker owns the schema; other
+// crates use Db (an Arc<Mutex<Connection>>) for everything else they
+// need from the control DB. Migrations are embedded via include_str!
+// so the binary has no external file dependency at run time.
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Shared handle to the control-plane SQLite connection. SQLite
+/// serializes writes internally; the Mutex serializes our own
+/// borrow-checker concerns. Cheap to clone.
+#[derive(Clone)]
+pub struct Db(pub Arc<Mutex<Connection>>);
+
+impl Db {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("create data dir {}", data_dir.display()))?;
+        let path = data_dir.join("control.sqlite");
+        let conn = Connection::open(&path)
+            .with_context(|| format!("open sqlite {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run_migrations(&conn)?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
+    /// In-memory DB for tests and the membrane check. No file on disk.
+    pub fn memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run_migrations(&conn)?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
+    /// Run `f` with the locked connection. Held only for the duration
+    /// of the closure — keep it short.
+    pub fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        let g = self.0.lock().expect("db poisoned");
+        f(&g)
+    }
+}
+
+/// Migration files, applied in numeric order. Order matters: each
+/// migration ends with `UPDATE schema_meta SET value = 'N' ...`.
+const MIGRATIONS: &[(u32, &str, &str)] = &[
+    (1, "0001_init.sql", include_str!("../migrations/0001_init.sql")),
+    (2, "0002_secrets_and_bindings.sql", include_str!("../migrations/0002_secrets_and_bindings.sql")),
+    (3, "0003_users_and_sessions.sql", include_str!("../migrations/0003_users_and_sessions.sql")),
+    (4, "0004_display_tags.sql", include_str!("../migrations/0004_display_tags.sql")),
+    (5, "0005_share_tokens.sql", include_str!("../migrations/0005_share_tokens.sql")),
+    (6, "0006_anon_and_signup.sql", include_str!("../migrations/0006_anon_and_signup.sql")),
+    (7, "0007_instance_route_port.sql", include_str!("../migrations/0007_instance_route_port.sql")),
+    (8, "0008_route_host.sql", include_str!("../migrations/0008_route_host.sql")),
+];
+
+fn run_migrations(conn: &Connection) -> Result<()> {
+    let current = current_version(conn)?;
+    for (version, name, sql) in MIGRATIONS {
+        if *version <= current {
+            continue;
+        }
+        conn.execute_batch("BEGIN")?;
+        match conn.execute_batch(sql) {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                tracing::info!(migration = %name, "applied");
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(anyhow::anyhow!("migration {name} failed: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn current_version(conn: &Connection) -> Result<u32> {
+    let has_meta: bool = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'")?
+        .query_row([], |row| row.get::<_, String>(0))
+        .map(|_| true)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(false),
+            other => Err(other),
+        })?;
+    if !has_meta {
+        return Ok(0);
+    }
+    let v: String = conn
+        .query_row("SELECT value FROM schema_meta WHERE key='version'", [], |row| {
+            row.get(0)
+        })
+        .unwrap_or_else(|_| "0".to_string());
+    Ok(v.parse().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_db_runs_all_migrations() {
+        let db = Db::memory().unwrap();
+        let version: String = db.with(|c| {
+            c.query_row("SELECT value FROM schema_meta WHERE key='version'", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(version, MIGRATIONS.last().unwrap().0.to_string());
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("darude-test-{}", uuid::Uuid::new_v4()));
+        let _ = Db::open(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        let table_count: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert!(table_count > 5);
+    }
+}
