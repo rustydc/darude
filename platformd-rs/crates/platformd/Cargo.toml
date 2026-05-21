@@ -22,9 +22,10 @@ urlencoding = "2"
 
 capnp.workspace = true
 capnp-rpc.workspace = true
-tokio.workspace = true
+tokio = { workspace = true }
 tokio-util.workspace = true
 futures.workspace = true
+async-trait = "0.1"
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

@@ -11,15 +11,19 @@
 interface BootstrapApi {
   # Exchange the app's "provides" set for its "requires" set.
   #
-  # Both maps are flat string→capability. Logical names match the
-  # manifest (apps/foo/darude.app.yaml: `provides.llm` etc.). The
-  # platform validates that every key in `provides` is declared by the
-  # manifest, and that the set of keys in the response equals what the
-  # manifest declares under `requires`.
+  # The `provides` map is keyed by INTERFACE NAME (e.g.
+  # "llm.chat.v1"); platformd stashes each cap under
+  # (instance_id, interface) in the providers registry. The
+  # `requires` map is keyed by LOGICAL NAME from the manifest
+  # (e.g. "llm" — apps look up requires.llm to get their LLM cap).
+  # The two key spaces are different because one app's logical name
+  # for a consumer ("llm") needn't match the platform-wide interface
+  # name it consumes ("llm.chat.v1"). The TS does it the same way.
   handshake @0 (provides :List(Entry)) -> (requires :List(Entry));
 
   struct Entry {
-    name @0 :Text;             # logical name from manifest
+    name @0 :Text;             # interface name (for provides) /
+                                # logical name (for requires)
     cap  @1 :Capability;       # one of the app-shaped interfaces below
   }
 }

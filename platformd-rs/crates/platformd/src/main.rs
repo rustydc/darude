@@ -11,6 +11,7 @@
 
 mod auth;
 mod http;
+mod rpc;
 mod state;
 mod users;
 
