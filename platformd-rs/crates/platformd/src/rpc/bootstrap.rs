@@ -1,3 +1,4 @@
+use std::sync::Arc;
 // BootstrapApi server impl — direct port of class BootstrapApi in
 // supervisor.ts.
 //
@@ -22,7 +23,7 @@ use super::providers::ProvidersRegistry;
 const PROVIDER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BootstrapApiImpl {
-    pub broker: Rc<Broker>,
+    pub broker: Arc<Broker>,
     pub providers: ProvidersRegistry,
     pub instance_id: String,
     /// Random per-connection id; threaded into the audit log so we can
@@ -115,7 +116,7 @@ impl bootstrap_api::Server for BootstrapApiImpl {
 /// "no Rust caretaker registered for this interface" — currently
 /// only llm.chat.v1 is implemented; the others land as we add them.
 fn mint_caretaker(
-    broker: &Rc<Broker>,
+    broker: &Arc<Broker>,
     cap: &CapabilityRow,
     subject: &str,
     session: &str,

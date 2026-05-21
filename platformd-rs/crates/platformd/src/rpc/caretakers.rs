@@ -1,3 +1,4 @@
+use std::sync::Arc;
 // Caretaker server impls — one per interface. Direct port of
 // packages/platformd/src/caretakers.ts.
 //
@@ -22,7 +23,7 @@ use std::rc::Rc;
 /// id identifies the durable cap row this caretaker stands in for;
 /// the broker uses it for sever checks + audit attribution.
 pub struct CaretakerCtx {
-    pub broker: Rc<Broker>,
+    pub broker: Arc<Broker>,
     pub capability_id: String,
     pub subject_id: String,
     pub session_id: Option<String>,

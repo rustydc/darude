@@ -3,22 +3,9 @@
 // routes. RPC bridge, supervisor, and subdomain routing land in later
 // slices per SLICES.md.
 
-// Many helpers ported here are referenced by later slices (anonymous
-// signup, instance ownership, per-instance opaque user ids). Letting
-// dead_code lint warnings flood the build hides the real ones, so
-// allow at the crate level until parity is reached.
-#![allow(dead_code)]
-
-mod auth;
-mod grain;
-mod http;
-mod install;
-mod manifest;
-mod rpc;
-mod share_links;
-mod state;
-mod supervisor;
-mod users;
+// The modules live in lib.rs (so integration tests can also reach
+// them); the binary just re-uses them via the lib crate.
+use darude_platformd_lib::{http, state};
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};

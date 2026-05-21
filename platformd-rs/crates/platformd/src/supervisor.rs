@@ -1,3 +1,4 @@
+use std::sync::Arc;
 // Supervisor — owns the lifecycle of app subprocesses. Direct port of
 // packages/platformd/src/supervisor.ts (less the inline BootstrapApi
 // definition, which moved to rpc/bootstrap.rs in slice 5).
@@ -59,7 +60,7 @@ impl AppInstanceRow {
 
 pub struct Supervisor {
     db: Db,
-    broker: Rc<Broker>,
+    broker: Arc<Broker>,
     providers: ProvidersRegistry,
     data_dir: PathBuf,
     workspace_root: PathBuf,
@@ -90,7 +91,7 @@ pub enum InstanceStatus {
 impl Supervisor {
     pub fn new(
         db: Db,
-        broker: Rc<Broker>,
+        broker: Arc<Broker>,
         providers: ProvidersRegistry,
         data_dir: PathBuf,
         workspace_root: PathBuf,

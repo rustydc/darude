@@ -1,3 +1,4 @@
+use std::sync::Arc;
 // cap.sock listener — one UDS per instance. Apps connect at
 // /darude/run/cap.sock (host side: <run_dir>/cap.sock); we serve them
 // a BootstrapApi as the session bootstrap.
@@ -23,7 +24,7 @@ use super::providers::ProvidersRegistry;
 /// MUST be called from a tokio LocalSet — capnp-rpc types are !Send.
 pub async fn serve_cap_socket(
     socket_path: impl AsRef<Path>,
-    broker: Rc<Broker>,
+    broker: Arc<Broker>,
     providers: ProvidersRegistry,
     instance_id: String,
 ) -> Result<()> {
@@ -56,7 +57,7 @@ pub async fn serve_cap_socket(
 
 async fn run_session(
     stream: tokio::net::UnixStream,
-    broker: Rc<Broker>,
+    broker: Arc<Broker>,
     providers: ProvidersRegistry,
     instance_id: String,
 ) -> Result<()> {
@@ -113,7 +114,7 @@ mod tests {
             let sock = dir.join("cap.sock");
 
             let db = Db::memory().unwrap();
-            let broker = Rc::new(Broker::new(db).unwrap());
+            let broker = Arc::new(Broker::new(db).unwrap());
             let providers = ProvidersRegistry::new();
             let instance_id = "test-instance".to_string();
 
@@ -192,7 +193,7 @@ mod tests {
                     .unwrap();
                 }
             });
-            let broker = Rc::new(Broker::new(db.clone()).unwrap());
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
             broker
                 .grant_capability(&GrantParams {
                     subject_id: "cons".into(),

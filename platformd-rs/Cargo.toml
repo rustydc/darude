@@ -5,6 +5,10 @@ members = [
     "crates/broker",
     "crates/sandbox",
     "crates/wire",
+    "crates/runtime",
+    "crates/apps/llm-openai-provider",
+    "crates/apps/llm-enforcer",
+    "crates/apps/basic-chat",
 ]
 
 [workspace.package]

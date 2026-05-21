@@ -9,6 +9,13 @@ publish.workspace = true
 name = "platformd"
 path = "src/main.rs"
 
+# Expose the platformd modules as a library too, so the integration
+# tests in tests/ can import them. The binary wraps `lib.rs` plus the
+# command-line entrypoint.
+[lib]
+name = "darude_platformd_lib"
+path = "src/lib.rs"
+
 [dependencies]
 darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
