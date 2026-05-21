@@ -1,14 +1,12 @@
-// platformd entrypoint. Slice 4: HTTP shell + auth + sessions wired up.
-// Listens on DARUDE_PORT (default 7777) and serves the shell + auth
-// routes. RPC bridge, supervisor, and subdomain routing land in later
-// slices per SLICES.md.
+// platformd entrypoint. Boots SQLite, seeds shared infra (provider +
+// enforcer), starts the supervisor on a LocalSet, and serves HTTP.
+// Per-user chat grains are auto-provisioned at user-creation time
+// (see owners::provision_user_chat).
 
-// The modules live in lib.rs (so integration tests can also reach
-// them); the binary just re-uses them via the lib crate.
-use darude_platformd_lib::{http, install, manifest, rpc, snapshot, state, supervisor, users};
+use darude_platformd_lib::{http, install, rpc, snapshot, state, supervisor};
 
 use anyhow::Result;
-use darude_broker::{Broker, Db};
+use darude_broker::{Broker, Db, GrantParams};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -65,19 +63,61 @@ async fn run() -> Result<()> {
         snapshot.clone(),
     ));
 
-    // First-run seed: if no admin and no instances, install the three
-    // default apps so e2e-mvp can find them. This mirrors what the TS
-    // platformd's seedSharedInfrastructure does.
-    if let Err(e) = maybe_seed_defaults(&db, &broker, &data_dir, &workspace_root) {
-        tracing::warn!("seed: {e}");
-    }
+    // First-run seed: provider + enforcer. Per-user chat grains land
+    // at user creation (see http::route_setup_post / route_users_post).
+    let enforcer_id = match maybe_seed_defaults(&db, &broker, &data_dir, &workspace_root) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("seed: {e}");
+            None
+        }
+    };
+    // Cache the enforcer's id so /setup and /api/users can wire each
+    // new user's chat into it. We pull it from disk if seeding was a
+    // no-op (e.g. on restart).
+    let enforcer_id = match enforcer_id {
+        Some(id) => Some(id),
+        None => db.with(|c| {
+            c.query_row(
+                "SELECT id FROM app_instances WHERE name = 'llm-enforcer' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        }),
+    };
 
-    // Start everything that's installed.
+    // Command channel: HTTP handlers ask for "please start the
+    // instance I just installed" without holding a direct ref to the
+    // !Send supervisor.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<state::SupervisorCmd>();
+
+    // Supervisor task: starts everything already installed, then
+    // listens on the channel for new-instance starts.
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
             if let Err(e) = sup.start_all().await {
                 tracing::error!("supervisor: start_all: {e}");
+            }
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    state::SupervisorCmd::StartInstance(instance_id) => {
+                        // Pull the row out of the DB and hand it to
+                        // start_instance.
+                        let row = sup.row_by_id(&instance_id).await;
+                        match row {
+                            Some(row) => {
+                                if let Err(e) = sup.start_instance(row).await {
+                                    tracing::error!(%instance_id, "start_instance: {e}");
+                                }
+                            }
+                            None => {
+                                tracing::warn!(%instance_id, "supervisor: no such instance");
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -92,72 +132,60 @@ async fn run() -> Result<()> {
         public_host,
         public_scheme,
         trust_proxy,
+        enforcer_instance_id: enforcer_id,
+        supervisor_tx: Some(tx),
     });
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
     http::serve(app_state, addr).await
 }
 
-/// Idempotent: if no admin yet, install + provision the three default
-/// apps so e2e-mvp can find them after the operator runs /setup.
+/// Returns the enforcer's new instance id if we just seeded it, or
+/// None if seeding was already done. The caller looks the id up from
+/// disk in the None branch.
 fn maybe_seed_defaults(
     db: &Db,
     broker: &Broker,
     data_dir: &std::path::Path,
     workspace_root: &std::path::Path,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let already: i64 = db.with(|c| {
         c.query_row(
-            "SELECT COUNT(*) FROM app_instances WHERE name IN ('llm-openai-provider','llm-enforcer','basic-chat')",
+            "SELECT COUNT(*) FROM app_instances WHERE name IN ('llm-openai-provider','llm-enforcer')",
             [],
             |r| r.get(0),
         )
     })?;
-    if already >= 3 {
-        return Ok(());
+    if already >= 2 {
+        return Ok(None);
     }
-    // Install from the platformd-rs Rust app crates (each has its
-    // own darude.app.yaml whose runtime command points at the Rust
-    // release binary).
-    let apps = [
-        "platformd-rs/crates/apps/llm-openai-provider",
-        "platformd-rs/crates/apps/llm-enforcer",
-        "platformd-rs/crates/apps/basic-chat",
-    ];
-    let mut instance_ids: std::collections::HashMap<String, String> = Default::default();
-    for app_rel in apps {
-        let app_dir = workspace_root.join(app_rel);
-        let pkg = install::install_app(db, workspace_root, &app_dir)?;
-        let inst = install::create_instance(db, &pkg, data_dir, Some(&pkg.manifest.id))?;
-        instance_ids.insert(pkg.manifest.id.clone(), inst.instance_id);
-    }
-    // Wire: enforcer→provider, chat→enforcer.
-    let provider = instance_ids.get("llm-openai-provider").cloned().unwrap();
-    let enforcer = instance_ids.get("llm-enforcer").cloned().unwrap();
-    let chat = instance_ids.get("basic-chat").cloned().unwrap();
-    use darude_broker::GrantParams;
+    let provider_pkg = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/llm-openai-provider"),
+    )?;
+    let provider_inst = install::create_instance(db, &provider_pkg, data_dir, Some("llm-openai-provider"))?;
+
+    let enforcer_pkg = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/llm-enforcer"),
+    )?;
+    let enforcer_inst = install::create_instance(db, &enforcer_pkg, data_dir, Some("llm-enforcer"))?;
+
+    // enforcer → provider
     broker.grant_capability(&GrantParams {
-        subject_id: enforcer.clone(),
-        object_id: provider.clone(),
+        subject_id: enforcer_inst.instance_id.clone(),
+        object_id: provider_inst.instance_id.clone(),
         interface: "llm.chat.v1".into(),
-        rights: vec![],
+        rights: vec!["complete".into()],
         parent_id: None,
         logical: Some("llm".into()),
         display_tag: None,
     })?;
+    // provider → egress
     broker.grant_capability(&GrantParams {
-        subject_id: chat.clone(),
-        object_id: enforcer.clone(),
-        interface: "llm.chat.v1".into(),
-        rights: vec![],
-        parent_id: None,
-        logical: Some("llm".into()),
-        display_tag: None,
-    })?;
-    // Provider also needs egress — the sandbox uses this to decide
-    // whether to --unshare-net.
-    broker.grant_capability(&GrantParams {
-        subject_id: provider.clone(),
+        subject_id: provider_inst.instance_id.clone(),
         object_id: "platform.egress".into(),
         interface: "egress".into(),
         rights: vec![],
@@ -165,21 +193,23 @@ fn maybe_seed_defaults(
         logical: Some("net".into()),
         display_tag: None,
     })?;
-    // Forward platform-level env into the provider's per-instance
-    // secrets so the bwrap'd child sees it. supervisor::start_instance
-    // reads these via read_instance_secrets and injects into the
-    // child's --setenv. Two cases (mirror of seed.ts):
-    //   - DARUDE_FAKE_OPENAI=1   → fake mode for e2e tests
-    //   - OPENAI_API_KEY=...     → real provider mode
+    // Forward platform env → provider secrets so bwrap'd child sees
+    // OPENAI_API_KEY / DARUDE_FAKE_OPENAI.
     if std::env::var("DARUDE_FAKE_OPENAI").as_deref() == Ok("1") {
-        install::set_instance_secret(db, &provider, "DARUDE_FAKE_OPENAI", "env", b"1")?;
+        install::set_instance_secret(db, &provider_inst.instance_id, "DARUDE_FAKE_OPENAI", "env", b"1")?;
     }
     if let Ok(k) = std::env::var("OPENAI_API_KEY") {
         if !k.is_empty() {
-            install::set_instance_secret(db, &provider, "OPENAI_API_KEY", "env", k.as_bytes())?;
+            install::set_instance_secret(
+                db,
+                &provider_inst.instance_id,
+                "OPENAI_API_KEY",
+                "env",
+                k.as_bytes(),
+            )?;
         }
     }
-    // The platform-egress sentinel object.
+    // platform-egress sentinel object.
     db.with(|c| -> Result<()> {
         c.execute(
             "INSERT OR IGNORE INTO objects (id, type, name, metadata_json, created_at)
@@ -188,10 +218,8 @@ fn maybe_seed_defaults(
         )?;
         Ok(())
     })?;
-    let _ = users::list_users; // keep unused-warning suppressed; will be used by /api/users
-    let _ = manifest::manifest_egress; // ditto
-    tracing::info!("seed: installed default apps (provider, enforcer, chat)");
-    Ok(())
+    tracing::info!("seed: installed shared infrastructure (provider + enforcer)");
+    Ok(Some(enforcer_inst.instance_id))
 }
 
 fn now_millis() -> i64 {

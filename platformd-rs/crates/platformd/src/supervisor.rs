@@ -126,6 +126,17 @@ impl Supervisor {
         }
     }
 
+    pub async fn row_by_id(&self, instance_id: &str) -> Option<AppInstanceRow> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT * FROM app_instances WHERE id = ?1",
+                params![instance_id],
+                AppInstanceRow::from_row,
+            )
+            .ok()
+        })
+    }
+
     pub fn http_socket(&self, instance_id: &str) -> Option<PathBuf> {
         self.state
             .borrow()

@@ -243,6 +243,10 @@ async fn route_setup_post(
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    // Auto-provision admin's chat grain (mirror of TS ensureUserChat).
+    if let Err(e) = provision_and_start_chat(&state, &user.id) {
+        tracing::error!("provision admin chat: {e}");
+    }
     let session = match create_session(&state.db, &user.id, None) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -254,6 +258,24 @@ async fn route_setup_post(
     resp.headers_mut()
         .insert("set-cookie", session_cookie(&session.id));
     resp
+}
+
+fn provision_and_start_chat(state: &AppState, user_id: &str) -> anyhow::Result<()> {
+    let Some(enforcer_id) = state.enforcer_instance_id.as_ref() else {
+        return Err(anyhow::anyhow!("enforcer not yet seeded"));
+    };
+    let instance_id = crate::owners::provision_user_chat(
+        &state.db,
+        &state.broker,
+        &state.workspace_root,
+        &state.data_dir,
+        user_id,
+        enforcer_id,
+    )?;
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id));
+    }
+    Ok(())
 }
 
 // Signup is share-link gated; the route still exists so the form works,
@@ -393,12 +415,19 @@ async fn route_api_instances(
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
     let snap = state.snapshot.list();
+    let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
+        None
+    } else {
+        match crate::owners::list_instances_for_user(&state.db, &user.id) {
+            Ok(v) => Some(v.into_iter().collect()),
+            Err(_) => Some(std::collections::HashSet::new()),
+        }
+    };
     let rows: Vec<serde_json::Value> = snap
         .iter()
-        .filter(|e| {
-            // Admin sees all; users see their owned instances. Owner
-            // lookup is on the instance_owners table.
-            user.is_admin || is_owner(&state, &user.id, &e.instance_id)
+        .filter(|e| match &allowed {
+            None => true,
+            Some(set) => set.contains(&e.instance_id),
         })
         .map(|e| {
             serde_json::json!({
@@ -408,7 +437,7 @@ async fn route_api_instances(
                 "status": e.status.as_str(),
                 "route_host": e.route_host,
                 "route_url": e.route_host.as_ref().map(|h| format!(
-                    "http://{}.{}", h, state.public_host
+                    "{}://{}.{}/", state.public_scheme, h, state.public_host
                 )),
             })
         })
@@ -416,6 +445,85 @@ async fn route_api_instances(
     json(StatusCode::OK, rows)
 }
 
+#[derive(Deserialize)]
+struct CreateUserPayload {
+    handle: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+    password: String,
+}
+
+async fn route_api_users_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateUserPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let new_user = match create_user(&state.db, &body.handle, &body.display_name, &body.password, false) {
+        Ok(u) => u,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if let Err(e) = provision_and_start_chat(&state, &new_user.id) {
+        tracing::error!("provision chat for {}: {e}", new_user.handle);
+    }
+    json(StatusCode::OK, sanitize_user(&new_user))
+}
+
+#[derive(Deserialize)]
+struct SharePayload {
+    handle: String,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(rename = "displayTag", default)]
+    display_tag: Option<String>,
+}
+
+async fn route_share_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    Json(body): Json<SharePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // Caller must own the instance (or be admin).
+    let owns = crate::owners::get_owner(&state.db, &instance_id)
+        .ok()
+        .flatten()
+        .as_deref() == Some(&user.id);
+    if !owns && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "not your instance");
+    }
+    let target = match crate::users::get_user_by_handle(&state.db, &body.handle) {
+        Ok(Some(u)) => u,
+        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+    };
+    use darude_broker::GrantParams;
+    let cap_id = match state.broker.grant_capability(&GrantParams {
+        subject_id: target.id.clone(),
+        object_id: instance_id.clone(),
+        interface: "http.route.v1".into(),
+        rights: body.permissions.clone(),
+        parent_id: None,
+        logical: None,
+        display_tag: body.display_tag.clone(),
+    }) {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "capabilityId": cap_id }),
+    )
+}
+
+#[allow(dead_code)]
 fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
     state.db.with(|c| {
         c.query_row(
@@ -529,6 +637,309 @@ async fn route_sever_capability(
     }
 }
 
+// --- Handoff dance --------------------------------------------------------
+//
+// /_handoff (on the shell host) — with the shell session in hand, mint a
+// signed handoff token and redirect to the grain's /_handoff_redeem.
+// If the user lacks access to the grain, returns 403 directly.
+async fn route_handoff_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        let target = format!("/login?next={}", urlencoding::encode("/_handoff"));
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", target)
+            .body(Body::empty())
+            .unwrap();
+    };
+    let Some(slug) = q.get("grain") else {
+        return err(StatusCode::BAD_REQUEST, "missing grain");
+    };
+    let Some(entry) = state.snapshot.lookup_route_host(slug) else {
+        return err(StatusCode::NOT_FOUND, "no such grain");
+    };
+    let access = crate::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
+        .ok()
+        .flatten();
+    if access.is_none() {
+        return err(StatusCode::FORBIDDEN, "no access");
+    }
+    let token = crate::handoff::mint_handoff_token(&state.server_salt, &user.id, &entry.instance_id);
+    let next = q
+        .get("next")
+        .and_then(|s| sanitize_next_path(Some(s)))
+        .unwrap_or_else(|| "/".to_string());
+    let url = format!(
+        "{}://{}.{}/_handoff_redeem?token={}&next={}",
+        state.public_scheme,
+        slug,
+        state.public_host,
+        urlencoding::encode(&token),
+        urlencoding::encode(&next)
+    );
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header("location", url)
+        .body(Body::empty())
+        .unwrap()
+}
+
+// /_handoff_redeem — on the grain subdomain. Validates the token,
+// sets a grain-scoped cookie, redirects to next.
+async fn route_handoff_redeem(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
+    let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
+    let Some(slug) = crate::grain::grain_slug_from_host(host, &shell_hosts) else {
+        return err(StatusCode::BAD_REQUEST, "_handoff_redeem must hit a grain subdomain");
+    };
+    let Some(entry) = state.snapshot.lookup_route_host(&slug) else {
+        return err(StatusCode::NOT_FOUND, "no such grain");
+    };
+    let Some(token) = q.get("token") else {
+        return err(StatusCode::BAD_REQUEST, "missing token");
+    };
+    let Some(payload) = crate::handoff::verify_handoff_token(&state.server_salt, token) else {
+        return err(StatusCode::BAD_REQUEST, "invalid handoff token");
+    };
+    if payload.grain_id != entry.instance_id {
+        return err(StatusCode::BAD_REQUEST, "token grain mismatch");
+    }
+    let cookie_val =
+        crate::handoff::mint_grain_cookie(&state.server_salt, &payload.user_id, &entry.instance_id);
+    let max_age = 7 * 24 * 3600;
+    let set_cookie = format!(
+        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}",
+        crate::handoff::GRAIN_COOKIE_NAME,
+        cookie_val,
+    );
+    let next = q
+        .get("next")
+        .and_then(|s| sanitize_next_path(Some(s)))
+        .unwrap_or_else(|| "/".to_string());
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header("set-cookie", set_cookie)
+        .header("location", next)
+        .body(Body::empty())
+        .unwrap()
+}
+
+// Catch-all on grain subdomains. Reads the grain cookie (set by
+// /_handoff_redeem). If absent or invalid, bounce to /_handoff. If
+// present, check live access (post-sever revocation lands here) and
+// proxy to the grain's http.sock.
+async fn route_grain_subdomain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> Response {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
+    let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
+    let Some(slug) = crate::grain::grain_slug_from_host(&host, &shell_hosts) else {
+        // Not a grain hostname → no route matches → 404.
+        return err(StatusCode::NOT_FOUND, "not found");
+    };
+    let Some(entry) = state.snapshot.lookup_route_host(&slug) else {
+        return err(StatusCode::NOT_FOUND, "no such grain");
+    };
+    // Read grain cookie.
+    let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+    let payload = cookies
+        .get(crate::handoff::GRAIN_COOKIE_NAME)
+        .and_then(|c| crate::handoff::verify_grain_cookie(&state.server_salt, c))
+        .filter(|p| p.grain_id == entry.instance_id);
+    let Some(payload) = payload else {
+        // No grain cookie → bounce via /_handoff. Caller (curl with
+        // -L + cookie jar) follows the redirect; libcurl downgrades
+        // POST→GET across 302, so the warm_grain pattern is required.
+        let next = format!(
+            "{}{}",
+            req.uri().path(),
+            req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+        );
+        let url = format!(
+            "{}://{}/_handoff?grain={}&next={}",
+            state.public_scheme,
+            state.public_host,
+            urlencoding::encode(&slug),
+            urlencoding::encode(&next)
+        );
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", url)
+            .body(Body::empty())
+            .unwrap();
+    };
+    // Look up the user from the cookie's payload.
+    let Some(user) = crate::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten() else {
+        return err(StatusCode::UNAUTHORIZED, "user gone");
+    };
+    // Re-verify access on every request — picks up post-sever
+    // revocation even if the grain cookie is still alive.
+    let access = crate::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
+        .ok()
+        .flatten();
+    let Some(rights_json) = access else {
+        // Drop the cookie + bounce back through handoff (which will
+        // return 403 to the caller).
+        let next = req.uri().path().to_string();
+        let url = format!(
+            "{}://{}/_handoff?grain={}&next={}",
+            state.public_scheme,
+            state.public_host,
+            urlencoding::encode(&slug),
+            urlencoding::encode(&next)
+        );
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(
+                "set-cookie",
+                format!(
+                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+                    crate::handoff::GRAIN_COOKIE_NAME
+                ),
+            )
+            .header("location", url)
+            .body(Body::empty())
+            .unwrap();
+    };
+    let Some(sock) = entry.http_socket else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
+    };
+    if !sock.exists() {
+        return err(StatusCode::BAD_GATEWAY, "socket missing");
+    }
+    // Build the outbound headers — scrub X-Darude-*, inject identity.
+    let mut out_headers = axum::http::HeaderMap::new();
+    for (k, v) in req.headers() {
+        let n = k.as_str().to_ascii_lowercase();
+        if n.starts_with("x-darude-") {
+            continue;
+        }
+        out_headers.insert(k, v.clone());
+    }
+    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &entry.instance_id, &user.id);
+    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert(
+        "x-darude-username",
+        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+    );
+    out_headers.insert(
+        "x-darude-display-name",
+        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+    );
+    // Convert the broker's rights_json into the comma-joined header
+    // form basic-chat reads.
+    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
+    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
+        == Some(&user.id)
+    {
+        "owner".to_string()
+    } else {
+        rights.join(",")
+    };
+    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    let path_and_query = format!(
+        "{}{}",
+        req.uri().path(),
+        req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+    );
+    match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("grain proxy: {e}");
+            err(StatusCode::BAD_GATEWAY, "upstream")
+        }
+    }
+}
+
+// Helper used by both /_handoff and the grain proxy.
+#[allow(dead_code)]
+fn err_with_clear_grain_cookie(status: StatusCode, msg: &str) -> Response {
+    let mut r = err(status, msg);
+    r.headers_mut().insert(
+        "set-cookie",
+        format!(
+            "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+            crate::handoff::GRAIN_COOKIE_NAME
+        )
+        .parse()
+        .unwrap(),
+    );
+    r
+}
+
+/// Top-level middleware: dispatch by Host header. If the request
+/// arrives on a grain subdomain, route it to the grain dispatcher;
+/// otherwise the normal shell routes match. /_handoff_redeem also
+/// must reach the grain side (different cookie scope), so we route
+/// it specially here too.
+async fn route_by_host(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let shell_hostname = state
+        .public_host
+        .split(':')
+        .next()
+        .unwrap_or("localhost")
+        .to_ascii_lowercase();
+    let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
+    let is_grain = match crate::grain::grain_slug_from_host(&host, &shell_hosts) {
+        Some(slug) => state.snapshot.lookup_route_host(&slug).is_some(),
+        None => false,
+    };
+    if !is_grain {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers.clone();
+    if path == "/_handoff_redeem" {
+        let q: HashMap<String, String> = parts
+            .uri
+            .query()
+            .map(|s| {
+                url::form_urlencoded::parse(s.as_bytes())
+                    .into_owned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        return route_handoff_redeem(
+            axum::extract::State(state),
+            headers,
+            axum::extract::Query(q),
+        )
+        .await;
+    }
+    let rebuilt = Request::from_parts(parts, body);
+    route_grain_subdomain(axum::extract::State(state), headers, rebuilt).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // The shell — index + login flow.
@@ -551,7 +962,25 @@ pub fn build_router(state: AppState) -> Router {
             post(route_sever_capability),
         )
         .route("/api/audit", get(route_api_audit))
+        .route("/api/users", post(route_api_users_post))
+        .route("/api/instances/:instance_id/share", post(route_share_instance))
+        // Shell-side handoff issuer (issues a token redirecting to the
+        // grain's /_handoff_redeem).
+        .route("/_handoff", get(route_handoff_issue))
+        // Grain-side handoff redeemer (consumes token + sets a per-
+        // grain cookie). Lives in the same router because it's matched
+        // by Host inside the handler.
+        .route("/_handoff_redeem", get(route_handoff_redeem))
+        // Path-based grain proxy — legacy /app/<id>/<path>. Also used
+        // by the e2e-mvp script.
         .route("/app/:instance_id/*rest", axum::routing::any(route_app_proxy))
+        // Catch-all: if Host matches a grain slug, do subdomain grain
+        // dispatch; else 404.
+        .fallback(route_grain_subdomain)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            route_by_host,
+        ))
         .with_state(state)
 }
 
@@ -590,6 +1019,8 @@ mod tests {
             public_host: "localhost:7777".into(),
             public_scheme: "http".into(),
             trust_proxy: false,
+            enforcer_instance_id: None,
+            supervisor_tx: None,
         })
     }
 

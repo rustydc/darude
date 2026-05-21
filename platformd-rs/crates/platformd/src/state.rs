@@ -1,13 +1,24 @@
 // Shared state held across all request handlers.
 //
 // Cheap to clone (Arc inside). Carries the database handle, the broker,
-// and platform-wide configuration. As the rewrite progresses this also
-// gets the supervisor, the routing table, and the cap-socket server.
+// platform-wide configuration, the snapshot bridge into supervisor
+// state, and the command channel out to the supervisor task. The
+// supervisor itself can't go directly into AppState — it holds !Send
+// state (Rc<InstanceState>, RefCells) tied to a LocalSet — so we
+// expose it via the snapshot for reads and a mpsc Sender for writes.
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone)]
+pub enum SupervisorCmd {
+    /// Boot a freshly-installed instance. The supervisor's
+    /// start_instance does manifest load + cap.sock + bwrap spawn.
+    StartInstance(String),
+}
 
 #[derive(Clone)]
 pub struct AppState(pub Arc<AppStateInner>);
@@ -15,8 +26,6 @@ pub struct AppState(pub Arc<AppStateInner>);
 pub struct AppStateInner {
     pub db: Db,
     pub broker: Arc<Broker>,
-    /// Snapshot of supervisor state — axum reads this, the supervisor
-    /// writes it. Bridges the Send / LocalSet boundary.
     pub snapshot: crate::snapshot::SupervisorSnapshot,
     pub data_dir: PathBuf,
     pub workspace_root: PathBuf,
@@ -24,12 +33,16 @@ pub struct AppStateInner {
     /// IDs (see users::compute_app_user_id). Persisted in the data dir
     /// so per-instance IDs are stable across restarts.
     pub server_salt: String,
-    /// Host:port the shell answers on (e.g. "localhost:7777"). For
-    /// dev that's the literal listener; for production it's the
-    /// public hostname behind whatever reverse proxy.
+    /// Host:port the shell answers on (e.g. "localhost:7777").
     pub public_host: String,
     pub public_scheme: String,
     pub trust_proxy: bool,
+    /// Set after seeding; None during the brief window before the
+    /// supervisor has its first instance.
+    pub enforcer_instance_id: Option<String>,
+    /// Channel to the supervisor task on the LocalSet. None in test
+    /// configurations that don't run the supervisor.
+    pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
 }
 
 impl AppState {
