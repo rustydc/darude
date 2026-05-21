@@ -61,6 +61,8 @@ async fn run() -> Result<()> {
         data_dir.clone(),
         workspace_root.clone(),
         snapshot.clone(),
+        public_scheme.clone(),
+        public_host.clone(),
     ));
 
     // First-run seed: provider + enforcer. Per-user chat grains land

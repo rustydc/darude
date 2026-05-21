@@ -37,6 +37,23 @@ cd /darude/state
 mkdir -p _sessions _deltas _accounts _attachments _indexes _certificates _thumbnail_patterns
 cp "$APP/server.config" reference.conf
 
+# Tell Wave its public hostname so the GWT client's self-URLs match
+# what the browser actually reached us on. Without this, Wave's
+# fallback path is http_frontend_addresses[0] = "localhost:9898" —
+# its internal Jetty bind — which the browser obviously can't reach,
+# and you see `:9898` showing up in the rendered HTML / WS URLs.
+#
+# DARUDE_GRAIN_HOST is injected by the platformd supervisor; it's
+# "<grain-slug>.<shellHost>:<port>" matching the URL the browser
+# used (so e.g. "wave-b22ea49c.localhost:7777" in dev,
+# "wave-b22ea49c.darude.example.com" behind TLS in prod).
+if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
+  # Use a delimiter that can't appear in a host:port.
+  sed -i \
+    -e "s|http_frontend_public_address : \"\"|http_frontend_public_address : \"$DARUDE_GRAIN_HOST\"|" \
+    reference.conf
+fi
+
 # --- 3. launch Wave in background ---
 "$JAVA" \
   -Djava.util.logging.config.file="$APP/wiab-logging.conf" \

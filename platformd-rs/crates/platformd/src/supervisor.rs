@@ -64,6 +64,14 @@ pub struct Supervisor {
     providers: ProvidersRegistry,
     data_dir: PathBuf,
     workspace_root: PathBuf,
+    /// Public-facing host:port the shell answers on, e.g.
+    /// "localhost:7777" or "darude.example.com". Used to construct
+    /// the DARUDE_GRAIN_HOST env an instance sees, so apps that
+    /// generate self-referential URLs (Wave's reference.conf,
+    /// anything with a `public_address` setting) can match what
+    /// the browser actually hit.
+    public_host: String,
+    public_scheme: String,
     state: RefCell<HashMap<String, Rc<InstanceState>>>,
     /// Read-only mirror that lives in axum-land (Send+Sync). The
     /// supervisor pushes here on every transition; HTTP handlers
@@ -100,6 +108,8 @@ impl Supervisor {
         data_dir: PathBuf,
         workspace_root: PathBuf,
         snapshot: crate::snapshot::SupervisorSnapshot,
+        public_scheme: String,
+        public_host: String,
     ) -> Self {
         Self {
             db,
@@ -107,6 +117,8 @@ impl Supervisor {
             providers,
             data_dir,
             workspace_root,
+            public_scheme,
+            public_host,
             state: RefCell::new(HashMap::new()),
             snapshot,
         }
@@ -249,6 +261,21 @@ impl Supervisor {
         }
         if http_socket_path.is_some() {
             env.push(("DARUDE_HTTP_SOCKET".into(), "/darude/run/http.sock".into()));
+        }
+        // Inject the grain's public-facing host so apps can match
+        // their self-referential URLs to what the browser will see.
+        // Wave reads this in start.sh to rewrite reference.conf's
+        // http_frontend_public_address; without it Wave's
+        // server.config fallback is "localhost:9898" (its internal
+        // Jetty bind) and the browser ends up trying to fetch from
+        // the wrong host.
+        if let Some(host) = &row.route_host {
+            let grain_host = format!("{}.{}", host, self.public_host);
+            env.push(("DARUDE_GRAIN_HOST".into(), grain_host.clone()));
+            env.push((
+                "DARUDE_GRAIN_URL".into(),
+                format!("{}://{grain_host}", self.public_scheme),
+            ));
         }
 
         // Substitute {{workspace}} → real workspace path in the
