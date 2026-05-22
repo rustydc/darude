@@ -15,10 +15,13 @@
 
 pub mod bootstrap;
 pub mod caretakers;
+pub mod powerbox;
 pub mod providers;
 pub mod server;
 
 #[allow(unused_imports)] // Will be used as the supervisor lands in slice 6.
+pub use powerbox::{PowerboxState, ResolveOutcome};
+#[allow(unused_imports)]
 pub use providers::ProvidersRegistry;
 #[allow(unused_imports)]
 pub use server::serve_cap_socket;

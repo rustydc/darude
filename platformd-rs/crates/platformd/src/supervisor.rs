@@ -62,6 +62,7 @@ pub struct Supervisor {
     db: Db,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
+    powerbox: crate::rpc::PowerboxState,
     data_dir: PathBuf,
     workspace_root: PathBuf,
     /// Public-facing host:port the shell answers on, e.g.
@@ -105,6 +106,7 @@ impl Supervisor {
         db: Db,
         broker: Arc<Broker>,
         providers: ProvidersRegistry,
+        powerbox: crate::rpc::PowerboxState,
         data_dir: PathBuf,
         workspace_root: PathBuf,
         snapshot: crate::snapshot::SupervisorSnapshot,
@@ -115,6 +117,7 @@ impl Supervisor {
             db,
             broker,
             providers,
+            powerbox,
             data_dir,
             workspace_root,
             public_scheme,
@@ -239,11 +242,12 @@ impl Supervisor {
         {
             let broker = self.broker.clone();
             let providers = self.providers.clone();
+            let powerbox = self.powerbox.clone();
             let instance_id = row.id.clone();
             let sock = cap_socket_path.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) =
-                    crate::rpc::serve_cap_socket(sock, broker, providers, instance_id).await
+                    crate::rpc::serve_cap_socket(sock, broker, providers, powerbox, instance_id).await
                 {
                     tracing::warn!("cap.sock listener exited: {e}");
                 }

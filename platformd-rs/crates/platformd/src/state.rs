@@ -43,6 +43,11 @@ pub struct AppStateInner {
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
+    /// Shared pending-request store for the Powerbox flow. Lives
+    /// alongside both the capnp Powerbox impls (which add entries
+    /// when grains call requestCap) and the HTTP routes (which let
+    /// the user resolve/cancel them).
+    pub powerbox: crate::rpc::PowerboxState,
 }
 
 impl AppState {

@@ -53,11 +53,13 @@ async fn run() -> Result<()> {
     let server_salt = state::load_or_create_salt(&data_dir)?;
     let snapshot = snapshot::SupervisorSnapshot::new();
     let providers = rpc::ProvidersRegistry::new();
+    let powerbox = rpc::PowerboxState::new();
 
     let supervisor = Rc::new(supervisor::Supervisor::new(
         db.clone(),
         broker.clone(),
         providers.clone(),
+        powerbox.clone(),
         data_dir.clone(),
         workspace_root.clone(),
         snapshot.clone(),
@@ -136,6 +138,7 @@ async fn run() -> Result<()> {
         trust_proxy,
         enforcer_instance_id: enforcer_id,
         supervisor_tx: Some(tx),
+        powerbox,
     });
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;

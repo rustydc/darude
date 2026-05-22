@@ -20,6 +20,9 @@ pub mod llm_chat_v1_capnp {
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
+pub mod powerbox_capnp {
+    include!(concat!(env!("OUT_DIR"), "/powerbox_capnp.rs"));
+}
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
@@ -44,7 +47,36 @@ pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
+pub const POWERBOX_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/powerbox.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
+
+/// Map a platform-known interface name (the same string used in
+/// manifest `requires:` and `provides:`) to its capnp type id and
+/// the CGR bytes for the .capnp file that defines it. Powerbox uses
+/// this to fill in OpaqueCap.interfaceId + OpaqueCap.schema when
+/// vending a cap.
+///
+/// Returns None for interfaces this platform doesn't know about.
+/// Add new entries as new schemas land.
+pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
+    use capnp::traits::HasTypeId;
+    match name {
+        "llm.chat.v1" => Some((
+            <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
+            LLM_CHAT_V1_SCHEMA,
+        )),
+        "powerbox.v1" => Some((
+            <powerbox_capnp::powerbox::Client as HasTypeId>::TYPE_ID,
+            POWERBOX_SCHEMA,
+        )),
+        "wave.v1" => Some((
+            <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,
+            WAVE_V1_SCHEMA,
+        )),
+        _ => None,
+    }
+}
