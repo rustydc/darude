@@ -1559,20 +1559,28 @@ async fn route_api_powerbox_offer(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if !user.is_admin {
-        let target_owner = crate::owners::get_owner(&state.db, &body.target)
+    // The user must hold a cap to both grains — anyone with access
+    // (owner OR share-granted) can pass it on. check_app_access_full
+    // walks owner rows + unrevoked share-grant chains.
+    let target_access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.target)
             .ok()
             .flatten();
-        if target_owner.as_deref() != Some(&user.id) {
-            return err(StatusCode::FORBIDDEN, "you don't own the target grain");
-        }
-        let source_owner = crate::owners::get_owner(&state.db, &body.source)
-            .ok()
-            .flatten();
-        if source_owner.as_deref() != Some(&user.id) {
-            return err(StatusCode::FORBIDDEN, "you don't own the source grain");
-        }
+    if target_access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to target grain");
     }
+    let source_access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
+            .ok()
+            .flatten();
+    if source_access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to source grain");
+    }
+    // Chain the new introduction grant under the user's source-side
+    // grant (if any) so revoking the original share transitively
+    // severs the introduction. None for owners — their access has
+    // no cap row, so the new grant lives independently.
+    let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1585,6 +1593,7 @@ async fn route_api_powerbox_offer(
             target: body.target,
             source: body.source,
             label: body.label,
+            parent_id,
             respond: resp_tx,
         })
         .is_err()

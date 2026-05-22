@@ -33,6 +33,11 @@ pub enum SupervisorCmd {
         /// prefix to keep two waves of the same interface
         /// distinguishable).
         label: Option<String>,
+        /// Capability id of the user's own access grant to the
+        /// source (if any). Threaded into the introduction grant's
+        /// parent_id so revoking the user's source-access also
+        /// severs the introduced cap. None for owners.
+        parent_id: Option<String>,
         respond: oneshot::Sender<Result<(), String>>,
     },
 }

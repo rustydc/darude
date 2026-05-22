@@ -153,6 +153,13 @@ pub struct AccessGrant {
     /// user got access via a share-link. Used by /_handoff to thread
     /// X-Darude-Share-Tag onto subsequent grain requests.
     pub display_tag: Option<String>,
+    /// Id of the capability row that grants this access, if the user
+    /// reached the instance via a share-grant. None for owners (whose
+    /// access is by row-membership in instance_owners, not a cap row).
+    /// Powerbox-offer uses this as the `parent_id` for the
+    /// introduction grant so revoking the user's source-share also
+    /// severs anywhere they introduced it.
+    pub cap_id: Option<String>,
 }
 
 pub fn check_app_access_full(
@@ -166,6 +173,7 @@ pub fn check_app_access_full(
             return Ok(Some(AccessGrant {
                 rights_json: "[\"owner\"]".into(),
                 display_tag: None,
+                cap_id: None,
             }));
         }
     }
@@ -201,5 +209,9 @@ pub fn check_app_access_full(
         (None, Some(pid)) => broker.get_capability(&pid).ok().flatten().and_then(|c| c.display_tag),
         (None, None) => None,
     };
-    Ok(Some(AccessGrant { rights_json, display_tag }))
+    Ok(Some(AccessGrant {
+        rights_json,
+        display_tag,
+        cap_id: Some(cap_id),
+    }))
 }

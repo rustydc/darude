@@ -39,6 +39,12 @@ pub struct OfferParams {
     /// "groceries"). Empty/None falls back to the source grain's
     /// app_instances.name; if that's missing, the instance id.
     pub label: Option<String>,
+    /// Capability id of the user's existing access grant on the
+    /// source, threaded as the introduction grant's parent_id. The
+    /// broker's transitive sever walk traverses parent_id, so
+    /// revoking the source-share also severs anywhere the user
+    /// passed it on. None when the user owns the source.
+    pub parent_id: Option<String>,
 }
 
 /// Execute an offer on the LocalSet. Looks up the source's primary
@@ -99,7 +105,7 @@ pub async fn offer_cap(
         object_id: source.clone(),
         interface: primary_iface.clone(),
         rights: vec![],
-        parent_id: None,
+        parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
     })?;
@@ -264,6 +270,7 @@ mod tests {
                     target: "target-grain".into(),
                     source: "source-grain".into(),
                     label: Some("lunch plans".into()),
+                    parent_id: None,
                 },
                 &db,
                 &broker,
@@ -308,6 +315,7 @@ mod tests {
                     target: "target-grain".into(),
                     source: "source-grain".into(),
                     label: None,
+                    parent_id: None,
                 },
                 &db,
                 &broker,
@@ -319,6 +327,124 @@ mod tests {
             assert_eq!(
                 rec2.label, "src",
                 "missing label should fall back to app_instances.name"
+            );
+        });
+    }
+
+    /// When the user re-shares a cap they hold via share-grant
+    /// (not ownership), the introduction grant's parent_id chains
+    /// back to the user's source-side cap. Revoking that cap
+    /// transitively severs the introduction — same broker walk
+    /// that handles every other share chain.
+    #[test]
+    fn parent_id_chains_introduction_to_users_source_grant() {
+        use capnp::capability::FromClientHook;
+        use capnp_rpc::new_client;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let tmp = std::env::temp_dir()
+                .join(format!("darude-offer-parent-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(
+                tmp.join("darude.app.yaml"),
+                "id: src\nname: Source\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: wave.v1\n    rights: []\n",
+            )
+            .unwrap();
+            let db = darude_broker::Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages (id, source_url, source_ref,
+                       resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg', ?1, 'local', 'local', '{}', 0)",
+                    rusqlite::params![format!("file://{}", tmp.display())],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO app_instances (id, package_id, name,
+                       state_path, route_path, status, created_at)
+                     VALUES ('source', 'pkg', 'src',
+                       '/tmp', '/app/source/', 'ready', 0)",
+                    [],
+                )
+                .unwrap();
+                for id in ["source", "target"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at)
+                         VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
+
+            // The user's existing share-grant on the source. In
+            // reality this would have been minted by the source's
+            // owner via /api/instances/:id/share. Here we mint it
+            // directly to stand in for that history.
+            let user_grant = broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: "alice".into(),
+                    object_id: "source".into(),
+                    interface: "http.route.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: Some("share-with-alice".into()),
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let source_cap: wave_v1_iface::Client = new_client(StubProvider);
+            providers.register("source", "wave.v1", source_cap.into_client_hook());
+            let recorded = Rc::new(RefCell::new(Recorded::default()));
+            let target_cap: accept_cap_iface::Client =
+                new_client(RecordingAcceptCap(recorded.clone()));
+            providers.register("target", "accept_cap.v1", target_cap.into_client_hook());
+
+            offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    label: Some("lunch plans".into()),
+                    parent_id: Some(user_grant.clone()),
+                },
+                &db,
+                &broker,
+                &providers,
+            )
+            .await
+            .expect("offer should succeed");
+
+            // The introduction grant's parent_id points at the
+            // user's source-side grant. list_capabilities_for_subject
+            // filters to bootstrap (parent_id IS NULL) rows, so we
+            // query directly for the child.
+            let intro_row: (String, Option<String>) = db.with(|c| {
+                c.query_row(
+                    "SELECT id, parent_id FROM capabilities
+                     WHERE subject_id = 'target' AND object_id = 'source'
+                       AND interface = 'wave.v1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            });
+            assert_eq!(intro_row.1.as_deref(), Some(user_grant.as_str()));
+
+            // Sever the user's source-side grant. The transitive
+            // walk should mark the introduction severed too.
+            broker.sever(&user_grant, "test").unwrap();
+            assert!(
+                broker.is_severed(&intro_row.0),
+                "introduction grant should be severed when its parent is"
             );
         });
     }
