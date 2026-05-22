@@ -384,6 +384,7 @@ dependencies = [
  "capnp-rpc",
  "darude-wire",
  "futures",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
