@@ -18,16 +18,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::caretakers::{CaretakerCtx, LlmChatV1Caretaker};
-use super::powerbox::{PowerboxImpl, PowerboxState};
 use super::providers::ProvidersRegistry;
-use darude_wire::powerbox_capnp::powerbox;
 
 const PROVIDER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BootstrapApiImpl {
     pub broker: Arc<Broker>,
     pub providers: ProvidersRegistry,
-    pub powerbox: PowerboxState,
     pub instance_id: String,
     /// Random per-connection id; threaded into the audit log so we can
     /// later cross-reference a chain of calls back to the HTTP session
@@ -69,7 +66,6 @@ impl bootstrap_api::Server for BootstrapApiImpl {
 
         let broker = self.broker.clone();
         let providers = self.providers.clone();
-        let powerbox_state = self.powerbox.clone();
         let session = self.session_id.clone();
         let subject = self.instance_id.clone();
 
@@ -81,20 +77,6 @@ impl bootstrap_api::Server for BootstrapApiImpl {
                 };
                 // Egress is sandbox-enforced, not caretaker-mediated.
                 if cap.interface == "egress" {
-                    continue;
-                }
-                // Powerbox is platform-synthesized: no upstream provider,
-                // no caretaker wrapping. We mint a fresh PowerboxImpl
-                // bound to this subject and hand it out.
-                if cap.interface == "powerbox.v1" {
-                    let impl_obj = PowerboxImpl {
-                        subject_id: subject.clone(),
-                        state: powerbox_state.clone(),
-                        broker: broker.clone(),
-                        providers: providers.clone(),
-                    };
-                    let client: powerbox::Client = capnp_rpc::new_client(impl_obj);
-                    out.push((logical, client.into_client_hook()));
                     continue;
                 }
                 let provider = providers

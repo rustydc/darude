@@ -1532,114 +1532,69 @@ async fn route_by_host(
     route_grain_subdomain(axum::extract::State(state), headers, rebuilt).await
 }
 
-// --- Powerbox -------------------------------------------------------------
+// --- Powerbox-offer -------------------------------------------------------
 
-/// Return every pending Powerbox request whose subject grain the
-/// current user owns. Admins see everything. The UI polls this
-/// endpoint and renders a picker.
-async fn route_api_powerbox_pending(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    let pending = state.powerbox.list(None);
-    let visible: Vec<&crate::rpc::powerbox::PendingView> = pending
-        .iter()
-        .filter(|p| {
-            if user.is_admin {
-                return true;
-            }
-            crate::owners::get_owner(&state.db, &p.subject_id)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(&user.id)
-        })
-        .collect();
-    Json(serde_json::json!(visible)).into_response()
-}
-
+/// Powerbox-offer endpoint. The user, while in the receiver grain's
+/// UI, picks a source grain to introduce. The receiver's frontend
+/// POSTs here; we validate ownership of both grains, then dispatch
+/// the actual capnp work to the supervisor's LocalSet (where
+/// ProvidersRegistry is reachable).
 #[derive(Deserialize)]
-struct PowerboxResolvePayload {
-    #[serde(rename = "grainId", alias = "grain_id")]
-    grain_id: String,
-}
-
-async fn route_api_powerbox_resolve(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path(req_id): axum::extract::Path<String>,
-    Json(body): Json<PowerboxResolvePayload>,
-) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    // Auth: only the subject grain's owner (or admin) can resolve.
-    let pending = state.powerbox.list(None);
-    let Some(req) = pending.iter().find(|p| p.id == req_id) else {
-        return err(StatusCode::NOT_FOUND, "no such pending request");
-    };
-    if !user.is_admin {
-        let owner = crate::owners::get_owner(&state.db, &req.subject_id)
-            .ok()
-            .flatten();
-        if owner.as_deref() != Some(&user.id) {
-            return err(StatusCode::FORBIDDEN, "not your grain's request");
-        }
-    }
-    // The user must also have some claim on the grain they're
-    // introducing — e.g. own it. Otherwise anyone could grant any
-    // grain to anyone. For v1 we require ownership.
-    if !user.is_admin {
-        let owner = crate::owners::get_owner(&state.db, &body.grain_id)
-            .ok()
-            .flatten();
-        if owner.as_deref() != Some(&user.id) {
-            return err(
-                StatusCode::FORBIDDEN,
-                "you don't own the grain being introduced",
-            );
-        }
-    }
-    match state.powerbox.resolve(&req_id, body.grain_id) {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
-        Err(msg) => err(StatusCode::CONFLICT, msg),
-    }
-}
-
-#[derive(Deserialize, Default)]
-struct PowerboxCancelPayload {
+struct PowerboxOfferPayload {
+    target: String,
+    source: String,
+    /// Optional human-readable name for this offered cap. Lets the
+    /// user disambiguate multiple caps of the same interface
+    /// (e.g. "lunch plans" vs "groceries" — both wave.v1). Empty
+    /// or missing falls back to the source grain's display name.
     #[serde(default)]
-    reason: Option<String>,
+    label: Option<String>,
 }
 
-async fn route_api_powerbox_cancel(
+async fn route_api_powerbox_offer(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::extract::Path(req_id): axum::extract::Path<String>,
-    Json(body): Json<PowerboxCancelPayload>,
+    Json(body): Json<PowerboxOfferPayload>,
 ) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let pending = state.powerbox.list(None);
-    let Some(req) = pending.iter().find(|p| p.id == req_id) else {
-        return err(StatusCode::NOT_FOUND, "no such pending request");
-    };
     if !user.is_admin {
-        let owner = crate::owners::get_owner(&state.db, &req.subject_id)
+        let target_owner = crate::owners::get_owner(&state.db, &body.target)
             .ok()
             .flatten();
-        if owner.as_deref() != Some(&user.id) {
-            return err(StatusCode::FORBIDDEN, "not your grain's request");
+        if target_owner.as_deref() != Some(&user.id) {
+            return err(StatusCode::FORBIDDEN, "you don't own the target grain");
+        }
+        let source_owner = crate::owners::get_owner(&state.db, &body.source)
+            .ok()
+            .flatten();
+        if source_owner.as_deref() != Some(&user.id) {
+            return err(StatusCode::FORBIDDEN, "you don't own the source grain");
         }
     }
-    let reason = body.reason.unwrap_or_else(|| "user dismissed".into());
-    match state.powerbox.cancel(&req_id, reason) {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
-        Err(msg) => err(StatusCode::CONFLICT, msg),
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "supervisor not running (test config)",
+        );
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::OfferCap {
+            target: body.target,
+            source: body.source,
+            label: body.label,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
 }
 
@@ -1682,16 +1637,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
         .route("/shared/:token", get(route_shared_redeem))
-        // Powerbox: user-mediated cap introduction.
-        .route("/api/powerbox/pending", get(route_api_powerbox_pending))
-        .route(
-            "/api/powerbox/resolve/:req_id",
-            post(route_api_powerbox_resolve),
-        )
-        .route(
-            "/api/powerbox/cancel/:req_id",
-            post(route_api_powerbox_cancel),
-        )
+        // Powerbox-offer: the receiver-grain's frontend POSTs here
+        // when the user picks a source grain to introduce.
+        .route("/api/powerbox/offer", post(route_api_powerbox_offer))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/_handoff", get(route_handoff_issue))
@@ -1749,7 +1697,6 @@ mod tests {
             trust_proxy: false,
             enforcer_instance_id: None,
             supervisor_tx: None,
-            powerbox: crate::rpc::PowerboxState::new(),
         })
     }
 

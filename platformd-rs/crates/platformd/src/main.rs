@@ -53,13 +53,11 @@ async fn run() -> Result<()> {
     let server_salt = state::load_or_create_salt(&data_dir)?;
     let snapshot = snapshot::SupervisorSnapshot::new();
     let providers = rpc::ProvidersRegistry::new();
-    let powerbox = rpc::PowerboxState::new();
 
     let supervisor = Rc::new(supervisor::Supervisor::new(
         db.clone(),
         broker.clone(),
         providers.clone(),
-        powerbox.clone(),
         data_dir.clone(),
         workspace_root.clone(),
         snapshot.clone(),
@@ -121,6 +119,31 @@ async fn run() -> Result<()> {
                             }
                         }
                     }
+                    state::SupervisorCmd::OfferCap {
+                        target,
+                        source,
+                        label,
+                        respond,
+                    } => {
+                        // The offer needs ProvidersRegistry (!Send),
+                        // so we must run it here on the LocalSet.
+                        let db = sup.db();
+                        let broker = sup.broker();
+                        let providers = sup.providers();
+                        let result = rpc::offer_cap(
+                            rpc::OfferParams {
+                                target,
+                                source,
+                                label,
+                            },
+                            &db,
+                            &broker,
+                            &providers,
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = respond.send(result);
+                    }
                 }
             }
         });
@@ -138,7 +161,6 @@ async fn run() -> Result<()> {
         trust_proxy,
         enforcer_instance_id: enforcer_id,
         supervisor_tx: Some(tx),
-        powerbox,
     });
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;

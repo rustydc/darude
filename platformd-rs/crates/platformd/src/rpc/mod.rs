@@ -15,12 +15,12 @@
 
 pub mod bootstrap;
 pub mod caretakers;
-pub mod powerbox;
+pub mod offer;
 pub mod providers;
 pub mod server;
 
 #[allow(unused_imports)] // Will be used as the supervisor lands in slice 6.
-pub use powerbox::{PowerboxState, ResolveOutcome};
+pub use offer::{offer_cap, OfferParams};
 #[allow(unused_imports)]
 pub use providers::ProvidersRegistry;
 #[allow(unused_imports)]

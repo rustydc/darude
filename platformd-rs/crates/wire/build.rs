@@ -16,10 +16,10 @@ fn main() {
     let schemas_dir = std::path::Path::new("../../schemas");
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let files = [
+        "accept-cap.capnp",
         "bootstrap.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
-        "powerbox.capnp",
         "shelf.capnp",
         "wave-v1.capnp",
     ];

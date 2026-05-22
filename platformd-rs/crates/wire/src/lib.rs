@@ -11,6 +11,9 @@
 // so silence the lints rather than patch generated output.
 #![allow(clippy::all, clippy::pedantic, missing_docs, unused_parens)]
 
+pub mod accept_cap_capnp {
+    include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
+}
 pub mod bootstrap_capnp {
     include!(concat!(env!("OUT_DIR"), "/bootstrap_capnp.rs"));
 }
@@ -19,9 +22,6 @@ pub mod llm_chat_v1_capnp {
 }
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
-}
-pub mod powerbox_capnp {
-    include!(concat!(env!("OUT_DIR"), "/powerbox_capnp.rs"));
 }
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
@@ -41,14 +41,14 @@ pub mod wave_v1_capnp {
 /// introspectable, so WAVE_V1_SCHEMA's CodeGeneratorRequest contains
 /// both interfaces' nodes — one parse gives the loader everything
 /// the receiver needs to dispatch.
+pub const ACCEPT_CAP_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
 pub const BOOTSTRAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
-pub const POWERBOX_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/powerbox.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
@@ -65,13 +65,13 @@ pub const WAVE_V1_SCHEMA: &[u8] =
 pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
     use capnp::traits::HasTypeId;
     match name {
+        "accept_cap.v1" => Some((
+            <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID,
+            ACCEPT_CAP_SCHEMA,
+        )),
         "llm.chat.v1" => Some((
             <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
             LLM_CHAT_V1_SCHEMA,
-        )),
-        "powerbox.v1" => Some((
-            <powerbox_capnp::powerbox::Client as HasTypeId>::TYPE_ID,
-            POWERBOX_SCHEMA,
         )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,

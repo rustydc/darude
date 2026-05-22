@@ -79,11 +79,7 @@ fn chat_to_enforcer_to_provider_fake_mode() {
             let id = instance_id.to_string();
             tokio::task::spawn_local(async move {
                 let _ = darude_platformd_lib::rpc::serve_cap_socket(
-                    sock,
-                    broker,
-                    providers,
-                    darude_platformd_lib::rpc::PowerboxState::new(),
-                    id,
+                    sock, broker, providers, id,
                 )
                 .await;
             });

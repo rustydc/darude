@@ -15,7 +15,6 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 
 use super::bootstrap::BootstrapApiImpl;
-use super::powerbox::PowerboxState;
 use super::providers::ProvidersRegistry;
 
 /// Listen on `socket_path`. Each accepted connection gets its own
@@ -27,7 +26,6 @@ pub async fn serve_cap_socket(
     socket_path: impl AsRef<Path>,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
-    powerbox: PowerboxState,
     instance_id: String,
 ) -> Result<()> {
     let path = socket_path.as_ref();
@@ -48,10 +46,9 @@ pub async fn serve_cap_socket(
         };
         let broker = broker.clone();
         let providers = providers.clone();
-        let powerbox = powerbox.clone();
         let instance_id = instance_id.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = run_session(stream, broker, providers, powerbox, instance_id).await {
+            if let Err(e) = run_session(stream, broker, providers, instance_id).await {
                 tracing::warn!("cap-socket session ended: {e}");
             }
         });
@@ -62,7 +59,6 @@ async fn run_session(
     stream: tokio::net::UnixStream,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
-    powerbox: PowerboxState,
     instance_id: String,
 ) -> Result<()> {
     let (read, write) = stream.into_split();
@@ -77,7 +73,6 @@ async fn run_session(
     let bootstrap_impl = BootstrapApiImpl {
         broker,
         providers,
-        powerbox,
         instance_id,
         session_id,
     };
@@ -127,14 +122,12 @@ mod tests {
             let listener_sock = sock.clone();
             let listener_broker = broker.clone();
             let listener_providers = providers.clone();
-            let listener_powerbox = crate::rpc::PowerboxState::new();
             let listener_instance = instance_id.clone();
             let listener_task = tokio::task::spawn_local(async move {
                 let _ = serve_cap_socket(
                     listener_sock,
                     listener_broker,
                     listener_providers,
-                    listener_powerbox,
                     listener_instance,
                 )
                 .await;
@@ -214,16 +207,14 @@ mod tests {
                 .unwrap();
 
             let providers = ProvidersRegistry::new();
-            let powerbox = crate::rpc::PowerboxState::new();
 
             // Provider listener.
             {
                 let s = prov_sock.clone();
                 let b = broker.clone();
                 let p = providers.clone();
-                let pb = powerbox.clone();
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, pb, "prov".into()).await;
+                    let _ = serve_cap_socket(s, b, p, "prov".into()).await;
                 });
             }
             // Consumer listener.
@@ -231,9 +222,8 @@ mod tests {
                 let s = cons_sock.clone();
                 let b = broker.clone();
                 let p = providers.clone();
-                let pb = powerbox.clone();
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, pb, "cons".into()).await;
+                    let _ = serve_cap_socket(s, b, p, "cons".into()).await;
                 });
             }
             for _ in 0..50 {

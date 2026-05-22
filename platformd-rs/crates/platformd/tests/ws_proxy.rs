@@ -105,7 +105,6 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         trust_proxy: false,
         enforcer_instance_id: None,
         supervisor_tx: None,
-        powerbox: darude_platformd_lib::rpc::PowerboxState::new(),
     });
 
     // 3. Pre-bake the grain cookie so the test doesn't need to do

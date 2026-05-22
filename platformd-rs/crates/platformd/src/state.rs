@@ -12,12 +12,29 @@ use darude_broker::{Broker, Db};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SupervisorCmd {
     /// Boot a freshly-installed instance. The supervisor's
     /// start_instance does manifest load + cap.sock + bwrap spawn.
     StartInstance(String),
+    /// Powerbox-offer: introduce `source` to `target` by calling
+    /// `target.acceptCap.accept(opaqueCap(source))`. Runs on the
+    /// supervisor's LocalSet because the providers registry is
+    /// !Send. The HTTP layer fires this and awaits the response
+    /// channel for the result.
+    OfferCap {
+        target: String,
+        source: String,
+        /// Human-readable label the user picked at offer time;
+        /// becomes OpaqueCap.label so the receiver can name the
+        /// cap (e.g. the LLM agent loop uses it as a tool-name
+        /// prefix to keep two waves of the same interface
+        /// distinguishable).
+        label: Option<String>,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -43,11 +60,6 @@ pub struct AppStateInner {
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
-    /// Shared pending-request store for the Powerbox flow. Lives
-    /// alongside both the capnp Powerbox impls (which add entries
-    /// when grains call requestCap) and the HTTP routes (which let
-    /// the user resolve/cancel them).
-    pub powerbox: crate::rpc::PowerboxState,
 }
 
 impl AppState {

@@ -19,10 +19,10 @@ set(CAPNPC_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/capnp-gen)
 file(MAKE_DIRECTORY ${CAPNPC_OUTPUT_DIR})
 
 capnp_generate_cpp(CAPNP_SRCS CAPNP_HDRS
+  ${SCHEMA_DIR}/accept-cap.capnp
   ${SCHEMA_DIR}/bootstrap.capnp
   ${SCHEMA_DIR}/llm-chat-v1.capnp
   ${SCHEMA_DIR}/introspectable.capnp
-  ${SCHEMA_DIR}/powerbox.capnp
   ${SCHEMA_DIR}/shelf.capnp
   ${SCHEMA_DIR}/wave-v1.capnp
 )
