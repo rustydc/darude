@@ -99,7 +99,8 @@ fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
 
 fn sanitize_user(u: &UserRow) -> serde_json::Value {
     // Field names are snake_case to match the shell HTML's reads
-    // (me.is_admin, me.display_name, etc. in shell/index.html).
+    // (me.is_admin, me.display_name, u.created_at, etc. in
+    // shell/index.html).
     serde_json::json!({
         "id": u.id,
         "handle": u.handle,
@@ -580,11 +581,20 @@ async fn route_api_instances(
             Some(set) => set.contains(&e.instance_id),
         })
         .map(|e| {
+            // shell HTML expects owner_id and route_path on each row:
+            //   - owner_id == me.id   → role "owner"   → share button rendered
+            //   - owner_id == null    → platform-owned (provider/enforcer)
+            //   - otherwise           → role "shared"
+            // route_path truthy means "has HTTP routes" → eligible for sharing.
+            let owner_id = crate::owners::get_owner(&state.db, &e.instance_id).ok().flatten();
+            let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
                 "app_id": e.app_id,
                 "status": e.status.as_str(),
+                "owner_id": owner_id,
+                "route_path": route_path,
                 "route_host": e.route_host,
                 "route_url": e.route_host.as_ref().map(|h| format!(
                     "{}://{}.{}/", state.public_scheme, h, state.public_host
@@ -601,6 +611,11 @@ struct CreateUserPayload {
     #[serde(rename = "displayName")]
     display_name: String,
     password: String,
+    // Shell's New-User dialog sends isAdmin: bool; default false so
+    // the e2e scripts' {handle, displayName, password} payloads still
+    // mint regular users.
+    #[serde(rename = "isAdmin", default)]
+    is_admin: bool,
 }
 
 #[derive(Deserialize)]
@@ -680,6 +695,91 @@ async fn route_api_users_get(
     json(StatusCode::OK, serde_json::Value::Array(arr))
 }
 
+async fn route_api_share_links_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    match crate::share_links::list_share_links_by_creator(&state.broker, &user.id) {
+        Ok(rows) => {
+            let json_rows: Vec<_> = rows
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "token": s.row.token,
+                        "capability_id": s.row.capability_id,
+                        "created_by": s.row.created_by,
+                        "expires_at": s.row.expires_at,
+                        "max_uses": s.row.max_uses,
+                        "uses": s.row.uses,
+                        "created_at": s.row.created_at,
+                        "revoked_at": s.row.revoked_at,
+                        "allow_anonymous": s.row.allow_anonymous,
+                        "allow_signup": s.row.allow_signup,
+                        "status": s.status.as_str(),
+                        "instance_id": s.instance_id,
+                        "display_tag": s.display_tag,
+                        "rights_json": s.rights_json,
+                    })
+                })
+                .collect();
+            json(StatusCode::OK, json_rows)
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn route_api_share_links_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // Owner-of-the-link OR admin. share_links::find tells us who
+    // created it; admin can revoke anyone's.
+    let row = match crate::share_links::find_share_token(&state.broker, &token) {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no such share link"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !user.is_admin && row.created_by != user.id {
+        return err(StatusCode::FORBIDDEN, "not your share link");
+    }
+    match crate::share_links::revoke_share_link(&state.broker, &token, &user.handle) {
+        Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(false) => err(StatusCode::NOT_FOUND, "no such share link"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn route_api_instance_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // Owner-or-admin gating, same as the share endpoint.
+    let owns = crate::owners::get_owner(&state.db, &instance_id)
+        .ok()
+        .flatten()
+        .as_deref() == Some(&user.id);
+    if !owns && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "not your instance");
+    }
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id.clone()));
+        json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
+    } else {
+        err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
+    }
+}
+
 async fn route_api_users_post(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -691,7 +791,7 @@ async fn route_api_users_post(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    let new_user = match create_user(&state.db, &body.handle, &body.display_name, &body.password, false) {
+    let new_user = match create_user(&state.db, &body.handle, &body.display_name, &body.password, body.is_admin) {
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -706,8 +806,10 @@ struct SharePayload {
     handle: String,
     #[serde(default)]
     permissions: Vec<String>,
-    #[serde(rename = "displayTag", default)]
-    display_tag: Option<String>,
+    // The shell HTML posts {handle, permissions, tag}; e2e tests use
+    // displayTag. Accept both. Same applies to share-link create.
+    #[serde(default, alias = "displayTag")]
+    tag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -955,7 +1057,7 @@ async fn route_share_instance(
         rights: body.permissions.clone(),
         parent_id: None,
         logical: None,
-        display_tag: body.display_tag.clone(),
+        display_tag: body.tag.clone(),
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -985,31 +1087,45 @@ async fn route_api_capabilities(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
-    }
-    match state.broker.list_capabilities() {
-        Ok(caps) => {
-            let rows: Vec<_> = caps
-                .into_iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "id": c.id,
-                        "subject_id": c.subject_id,
-                        "object_id": c.object_id,
-                        "interface": c.interface,
-                        "parent_id": c.parent_id,
-                        "logical": c.logical,
-                        "display_tag": c.display_tag,
-                        "created_at": c.created_at,
-                        "revoked_at": c.revoked_at,
-                    })
-                })
-                .collect();
-            json(StatusCode::OK, rows)
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    // Admin sees the whole capability table; non-admin sees only the
+    // caps where they are subject, OR caps for instances they own
+    // (so the share-links tab can render the chain for things they
+    // own). Same shape the TS server.ts produces.
+    let caps = match state.broker.list_capabilities() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let owned: std::collections::HashSet<String> = if user.is_admin {
+        std::collections::HashSet::new()
+    } else {
+        crate::owners::list_instances_for_user(&state.db, &user.id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+    let rows: Vec<_> = caps
+        .into_iter()
+        .filter(|c| {
+            user.is_admin
+                || c.subject_id == user.id
+                || owned.contains(&c.object_id)
+        })
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "subject_id": c.subject_id,
+                "object_id": c.object_id,
+                "interface": c.interface,
+                "rights_json": c.rights_json,
+                "parent_id": c.parent_id,
+                "logical": c.logical,
+                "display_tag": c.display_tag,
+                "created_at": c.created_at,
+                "revoked_at": c.revoked_at,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, rows)
 }
 
 async fn route_api_audit(
@@ -1440,6 +1556,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
         .route("/api/apps", post(route_install_app))
+        .route(
+            "/api/share-links",
+            get(route_api_share_links_get),
+        )
+        .route(
+            "/api/share-links/:token",
+            axum::routing::delete(route_api_share_links_delete),
+        )
+        .route(
+            "/api/instances/:instance_id/restart",
+            post(route_api_instance_restart),
+        )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
         .route("/shared/:token", get(route_shared_redeem))
