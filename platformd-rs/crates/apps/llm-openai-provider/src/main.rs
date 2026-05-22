@@ -7,6 +7,8 @@
 // that transit through. The chat app and enforcer cannot see this
 // process, its env, or anything in /darude/state on this instance.
 
+mod agent;
+
 use anyhow::Result;
 use capnp::capability::Promise;
 use capnp_rpc::pry;
@@ -120,6 +122,27 @@ impl llm_chat_v1::Server for OpenAIProvider {
                 resp.set_provider_response_id(id);
             }
             Ok(())
+        })
+    }
+
+    fn agent(
+        &mut self,
+        params: llm_chat_v1::AgentParams,
+        mut results: llm_chat_v1::AgentResults,
+    ) -> Promise<(), capnp::Error> {
+        let api_key = self.api_key.clone();
+        let fake = self.fake;
+        let http = self.http.clone();
+        Promise::from_future(async move {
+            let p = params.get().map_err(|e| capnp::Error::failed(e.to_string()))?;
+            // results.get() → agent_results::Builder, whose .init_resp()
+            // returns the AgentResponse::Builder the agent module fills
+            // in. Capnp's method-results wrapper has one pointer field
+            // for the named return value (`resp` here).
+            let response = results.get().init_resp();
+            agent::handle_agent(fake, &api_key, &http, p, response)
+                .await
+                .map_err(|e| capnp::Error::failed(e.to_string()))
         })
     }
 }
