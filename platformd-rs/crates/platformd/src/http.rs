@@ -25,7 +25,8 @@ use crate::auth::{
 };
 use crate::state::AppState;
 use crate::users::{
-    count_admins, create_user, get_password_hash, get_user_by_handle, get_user_by_id, UserRow,
+    count_admins, create_user, get_password_hash, get_user_by_handle, get_user_by_id, list_users,
+    UserRow,
 };
 
 // --- Shell asset bundling ---------------------------------------------------
@@ -97,12 +98,15 @@ fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
 }
 
 fn sanitize_user(u: &UserRow) -> serde_json::Value {
+    // Field names are snake_case to match the shell HTML's reads
+    // (me.is_admin, me.display_name, etc. in shell/index.html).
     serde_json::json!({
         "id": u.id,
         "handle": u.handle,
-        "displayName": u.display_name,
-        "isAdmin": u.is_admin,
-        "isAnonymous": u.is_anonymous,
+        "display_name": u.display_name,
+        "is_admin": u.is_admin,
+        "is_anonymous": u.is_anonymous,
+        "created_at": u.created_at,
     })
 }
 
@@ -653,6 +657,27 @@ async fn route_install_app(
             "routeUrl": route_url,
         }),
     )
+}
+
+async fn route_api_users_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let users = match list_users(&state.db) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("list users: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "list users");
+        }
+    };
+    let arr: Vec<serde_json::Value> = users.iter().map(sanitize_user).collect();
+    json(StatusCode::OK, serde_json::Value::Array(arr))
 }
 
 async fn route_api_users_post(
@@ -1413,7 +1438,7 @@ pub fn build_router(state: AppState) -> Router {
             post(route_sever_capability),
         )
         .route("/api/audit", get(route_api_audit))
-        .route("/api/users", post(route_api_users_post))
+        .route("/api/users", get(route_api_users_get).post(route_api_users_post))
         .route("/api/apps", post(route_install_app))
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
@@ -1502,7 +1527,7 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["user"]["handle"], "alice");
-        assert_eq!(v["user"]["isAdmin"], true);
+        assert_eq!(v["user"]["is_admin"], true);
     }
 
     #[tokio::test]

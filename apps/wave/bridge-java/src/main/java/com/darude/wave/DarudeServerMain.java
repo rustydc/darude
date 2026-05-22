@@ -4,6 +4,7 @@ package com.darude.wave;
 import com.google.inject.AbstractModule;
 import com.google.inject.Key;
 import com.google.inject.Module;
+import com.google.inject.Singleton;
 import com.google.inject.TypeLiteral;
 import com.google.inject.matcher.AbstractMatcher;
 import com.google.inject.name.Names;
@@ -52,6 +53,24 @@ public final class DarudeServerMain {
         bind(Config.class).toInstance(config);
         bind(Key.get(String.class, Names.named(CoreSettingsNames.WAVE_SERVER_DOMAIN)))
             .toInstance(config.getString("core.wave_server_domain"));
+
+        // Explicit Singleton bindings — belt-and-braces. The classes
+        // are already @Singleton-annotated, which IS enough for a
+        // plain JIT binding in the parent injector. But Wave's
+        // servlet pipeline lives in a CHILD injector
+        // (createChildInjector(servletModule) in
+        // ServerRpcProvider.startWebSocketServer), and Guice 3's
+        // child-injector JIT binding for a class-level-only scope
+        // doesn't reliably surface as singleton-scoped when
+        // FilterDefinition.init() runs Scopes.isSingleton(binding)
+        // on it — we hit
+        //   "Filters must be bound as singletons. Key[type=...] was
+        //    not bound in singleton scope."
+        // An explicit bind().in(Singleton.class) in the parent
+        // creates an explicit-scope binding the child resolves
+        // through, and the singleton check passes.
+        bind(DarudeAuthFilter.class).in(Singleton.class);
+        bind(DarudeWaveServlet.class).in(Singleton.class);
 
         // Guice 3 has TypeListener, not Guice 4's ProvisionListener.
         // The TypeListener fires once per matching type; the inner
