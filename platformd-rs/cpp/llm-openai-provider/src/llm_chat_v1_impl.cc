@@ -91,7 +91,7 @@ kj::Promise<void> LlmChatV1Impl::withTag(WithTagContext context) {
 }
 
 kj::Promise<void> LlmChatV1Impl::agent(AgentContext context) {
-  AgentConfig cfg{fake_, apiKey_};
+  AgentConfig cfg{fake_, apiKey_, fakeScript_};
   return handleAgent(cfg, context);
 }
 

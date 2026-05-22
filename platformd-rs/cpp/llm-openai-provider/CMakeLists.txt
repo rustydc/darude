@@ -92,8 +92,36 @@ target_link_libraries(test_agent PRIVATE
   nlohmann_json::nlohmann_json
 )
 
+add_executable(test_cap_ref
+  tests/test_cap_ref.cc
+  src/llm_chat_v1_impl.cc
+  src/openai_http.cc
+  src/tool_schema.cc
+  src/agent.cc
+  ${CAPNP_SRCS}
+  ${TEST_CAPNP_SRCS}
+)
+add_dependencies(test_cap_ref hello_schema_bin)
+target_include_directories(test_cap_ref PRIVATE
+  ${CMAKE_CURRENT_BINARY_DIR}
+  ${CAPNPC_OUTPUT_DIR}
+  src
+)
+target_link_libraries(test_cap_ref PRIVATE
+  CapnProto::capnp
+  CapnProto::capnp-rpc
+  CapnProto::kj
+  CapnProto::kj-async
+  CURL::libcurl
+  nlohmann_json::nlohmann_json
+)
+
 enable_testing()
 add_test(
   NAME test_agent
   COMMAND test_agent ${HELLO_SCHEMA_BIN}
+)
+add_test(
+  NAME test_cap_ref
+  COMMAND test_cap_ref ${HELLO_SCHEMA_BIN}
 )

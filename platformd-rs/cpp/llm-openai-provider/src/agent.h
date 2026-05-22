@@ -26,13 +26,22 @@
 #include "llm-chat-v1.capnp.h"
 
 #include <kj/async.h>
+#include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 namespace darude {
 
 struct AgentConfig {
   bool fake;
   std::string apiKey;
+  // Test-only escape hatch: if non-empty, fake mode replays this
+  // sequence of pre-baked OpenAI responses in order (one per step)
+  // instead of using the default "call first tool then return text"
+  // behavior. The N-th entry is returned for step N+1; if the loop
+  // runs past the script, the agent terminates with the final
+  // "done" text. Production callers leave this empty.
+  std::vector<nlohmann::json> fakeScript;
 };
 
 // Handle an LlmChatV1.agent call. `context` is the capnp call context;

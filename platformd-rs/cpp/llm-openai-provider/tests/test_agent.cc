@@ -132,8 +132,12 @@ int main(int argc, char** argv) {
         "step[0] is modelTurn (the tool_call decision)");
   check(steps[1].getKind() == LlmChatV1::StepKind::TOOL_RESULT,
         "step[1] is toolResult");
-  check(std::string(steps[1].getToolName().cStr()) == "Hello.greet",
-        "step[1].toolName == Hello.greet");
+  // The provider's registerCap uses the OpaqueCap label as the
+  // tool-name prefix when it's non-empty (so two caps of the same
+  // interface don't collide). We passed label="hello", so the
+  // method shows up as "hello.greet".
+  check(std::string(steps[1].getToolName().cStr()) == "hello.greet",
+        "step[1].toolName == hello.greet (label-prefixed)");
 
   // The proof: structToJson should have packaged HelloImpl::greet's
   // reply ("hello there", since fake mode sent empty args) into the

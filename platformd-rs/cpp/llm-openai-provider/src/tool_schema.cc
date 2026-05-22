@@ -39,8 +39,9 @@ bool typeHasUnsupported(capnp::Type t,
                         std::unordered_set<uint64_t>& visited) {
   using W = capnp::schema::Type::Which;
   switch (t.which()) {
-    case W::INTERFACE:
     case W::ANY_POINTER:
+      // AnyPointer is still unsupported — no schema to lower. Caps
+      // are fine now via cap-ref translation (see lowerType).
       return true;
     case W::LIST:
       return typeHasUnsupported(t.asList().getElementType(), visited);
@@ -97,11 +98,22 @@ json lowerType(capnp::Type t) {
     }
     case W::STRUCT:
       return lowerStruct(t.asStruct());
-    case W::INTERFACE:
+    case W::INTERFACE: {
+      // Cap-typed field. The LLM passes a cap-ref id string (e.g.
+      // "cap://7") that it received from a prior tool result. The
+      // agent loop's cap registry resolves the id to a real
+      // DynamicCapability::Client before dispatching.
+      std::string ifaceName = interfaceShortName(t.asInterface());
+      std::string desc = ifaceName.empty() || ifaceName == "Capability"
+          ? "Cap-ref id (e.g. 'cap://7') of a capability from a prior tool result"
+          : "Cap-ref id (e.g. 'cap://7') of a " + ifaceName +
+            " capability from a prior tool result";
+      return json{{"type", "string"}, {"description", desc}};
+    }
     case W::ANY_POINTER:
       // Should have been filtered by structHasUnsupported; if we get
       // here it's a bug. Return a placeholder.
-      return json{{"type", "null"}, {"x-error", "interface/anyPointer unsupported"}};
+      return json{{"type", "null"}, {"x-error", "anyPointer unsupported"}};
   }
   return json::object();
 }
