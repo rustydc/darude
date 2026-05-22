@@ -18,10 +18,6 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
 use std::collections::HashMap;
 
-pub mod schema_cache;
-pub mod tool_schema;
-pub use schema_cache::SchemaCache;
-pub use tool_schema::{lower as lower_to_tool_schema, ToolDialect};
 use std::path::Path;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 

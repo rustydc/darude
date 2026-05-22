@@ -3,10 +3,9 @@
 //
 // Each schema file additionally exposes its serialized
 // `CodeGeneratorRequest` bytes as a `pub const` (e.g.
-// WAVE_V1_SCHEMA). darude-runtime::SchemaCache uses these to ship a
-// cap's schema inline with the OpaqueCap struct on first per-
-// connection send. See platformd-rs/schemas/introspectable.capnp
-// for the protocol.
+// WAVE_V1_SCHEMA). Rust apps populating an OpaqueCap grab the matching
+// constant for the schema that defines their cap's interface.
+// See platformd-rs/schemas/introspectable.capnp for the protocol.
 
 // capnpc-generated code triggers various style lints. We don't own it,
 // so silence the lints rather than patch generated output.
@@ -29,10 +28,11 @@ pub mod wave_v1_capnp {
 }
 
 /// Raw `CodeGeneratorRequest` bytes for each .capnp file in the
-/// workspace, one constant per file. SchemaCache consumers grab the
-/// constant matching the schema that defines their cap's interface
-/// (e.g. WAVE_V1_SCHEMA for any cap implementing `wave.v1.WaveV1`)
-/// and pass it to `pack_send` / use it for parsing the SchemaProto.
+/// workspace, one constant per file. To send a cap as an OpaqueCap,
+/// the sender drops the matching constant into `OpaqueCap.schema`
+/// (e.g. WAVE_V1_SCHEMA for any cap implementing `wave.v1.WaveV1`).
+/// The receiver's SchemaLoader parses it once and dispatches calls
+/// dynamically — see platformd-rs/cpp/llm-openai-provider/src/agent.cc.
 ///
 /// Each blob is the file's transitive closure: e.g. wave-v1 imports
 /// introspectable, so WAVE_V1_SCHEMA's CodeGeneratorRequest contains

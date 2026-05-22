@@ -3,10 +3,10 @@
 //   1. A `<name>_capnp.rs` Rust module that lib.rs `include!`s,
 //      giving the typed Reader/Builder/Client/Server APIs.
 //   2. A `<name>.schema.bin` containing the serialized
-//      capnp::schema::CodeGeneratorRequest for that file. Used by
-//      darude-runtime::SchemaCache to ship a cap's schema inline
-//      when it's first sent on a connection (see the OpaqueCap
-//      protocol in introspectable.capnp).
+//      capnp::schema::CodeGeneratorRequest for that file. Senders
+//      drop this into OpaqueCap.schema so the receiver can parse
+//      it with a runtime SchemaLoader (see the OpaqueCap protocol
+//      in introspectable.capnp).
 //
 // Adding a new schema = adding it to this list.
 
@@ -35,10 +35,9 @@ fn main() {
 
     // 2. Also drop the raw CodeGeneratorRequest bytes for each file
     // into OUT_DIR. `capnp compile -o-` writes the binary
-    // CodeGeneratorRequest to stdout — we capture it per-file so
-    // SchemaCache can ship just the relevant schema (not every
-    // interface in the workspace) when a cap of that interface
-    // crosses a connection for the first time.
+    // CodeGeneratorRequest to stdout — we capture it per-file so a
+    // sender can ship just the relevant schema (not every interface
+    // in the workspace) when packaging a cap as an OpaqueCap.
     for f in files {
         let p = schemas_dir.join(f);
         let stem = std::path::Path::new(f)

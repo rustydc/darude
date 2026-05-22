@@ -165,15 +165,10 @@ fn maybe_seed_defaults(
     // DynamicCapability for runtime tool dispatch, which capnp-rust
     // 0.20 doesn't expose. The wire stays plain capnp-rpc, so it
     // connects to platformd over cap.sock the same as any Rust grain.
-    // Override DARUDE_PROVIDER_DIR (relative to workspace) to point at
-    // a different provider, e.g. the legacy Rust one at
-    // platformd-rs/crates/apps/llm-openai-provider.
-    let provider_rel = std::env::var("DARUDE_PROVIDER_DIR")
-        .unwrap_or_else(|_| "platformd-rs/cpp/llm-openai-provider".to_string());
     let provider_pkg = install::install_app(
         db,
         workspace_root,
-        &workspace_root.join(&provider_rel),
+        &workspace_root.join("platformd-rs/cpp/llm-openai-provider"),
     )?;
     let provider_inst = install::create_instance(db, &provider_pkg, data_dir, Some("llm-openai-provider"))?;
 
