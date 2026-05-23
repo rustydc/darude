@@ -13,6 +13,8 @@
 # as llm.chat.v1's withTag().
 
 using TextWriter = import "text-writer.capnp".TextWriter;
+using ChangeListener = import "change-listener.capnp".ChangeListener;
+using ChangeSubscription = import "change-listener.capnp".Subscription;
 
 interface WaveV1 {
   # Mint a child cap that fixes the participant for every call
@@ -38,6 +40,15 @@ interface WaveV1 {
   # into per-connection queues. Events arrive in commit order per
   # wavelet; no ordering guarantee across wavelets.
   subscribe  @6 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
+
+  # Lightweight text-only change notifications. Same wire mechanism
+  # as subscribe() (the bridge taps the SSE stream once per wave)
+  # but formats each event as a human-readable description that the
+  # LLM can consume directly. listen() is the cap-agnostic shape
+  # (rustpad.v1.listen returns the same Subscription type), so an
+  # agent can hold one ChangeListener and route both wave + pad
+  # events through it.
+  listen @8 (listener :ChangeListener) -> (subscription :ChangeSubscription);
 
   # Open a streaming writer onto an existing blip. Holding the
   # returned cap holds the writer; every append() commits a small

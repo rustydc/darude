@@ -264,6 +264,38 @@ impl wave_v1::Server for WaveBridge {
         Promise::ok(())
     }
 
+    fn listen(
+        &mut self,
+        params: wave_v1::ListenParams,
+        mut results: wave_v1::ListenResults,
+    ) -> Promise<(), capnp::Error> {
+        let params = pry!(params.get());
+        let listener = pry!(params.get_listener());
+        let inner = self.inner.clone();
+        let participant = self.participant.clone();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        // listen() doesn't take a wave-id filter (the LLM agent
+        // listens to whichever wave the cap points at; we use the
+        // bridge's identity-bound view). Pass an empty filter so
+        // wave's SSE endpoint streams every event the participant
+        // can see.
+        let task = tokio::task::spawn_local(async move {
+            if let Err(e) =
+                run_listen_stream(inner, participant, listener, cancel_rx).await
+            {
+                tracing::warn!("wave listen ended: {e}");
+            }
+        });
+        let sub: darude_wire::change_listener_capnp::subscription::Client =
+            capnp_rpc::new_client(SubscriptionImpl {
+                cancel: Some(cancel_tx),
+                _task: task,
+            });
+        results.get().set_subscription(sub);
+        Promise::ok(())
+    }
+
     fn append_blip(
         &mut self,
         params: wave_v1::AppendBlipParams,
@@ -466,6 +498,9 @@ struct SubscriptionImpl {
 }
 
 impl wave_v1::subscription::Server for SubscriptionImpl {}
+// listen() returns the shared change_listener Subscription type;
+// the implementation is the same opaque-handle stub.
+impl darude_wire::change_listener_capnp::subscription::Server for SubscriptionImpl {}
 
 impl Drop for SubscriptionImpl {
     fn drop(&mut self) {
@@ -581,6 +616,96 @@ async fn dispatch_event(
             _ => wave_v1::EventKind::Other,
         });
     }
+    req.send().promise.await.map(|_| ())
+}
+
+/// listen() variant of the streaming task. Same SSE wire format as
+/// run_subscription_stream, but each event is formatted as a text
+/// description and delivered via ChangeListener.changed(text)
+/// instead of the typed Subscriber.event(ChangeEvent).
+async fn run_listen_stream(
+    inner: Rc<Inner>,
+    participant: String,
+    listener: darude_wire::change_listener_capnp::change_listener::Client,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), capnp::Error> {
+    use futures::StreamExt;
+    let resp = inner
+        .http
+        .post(&format!("{WAVE_BASE}/_darude/wave/events"))
+        .header("X-Darude-Username", &participant)
+        .header("Accept", "text/event-stream")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| capnp::Error::failed(format!("wave listen: {e}")))?;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(()),
+            chunk = stream.next() => {
+                let Some(chunk) = chunk else { return Ok(()) };
+                let chunk = chunk.map_err(|e|
+                    capnp::Error::failed(format!("wave listen stream: {e}")))?;
+                buf.extend_from_slice(&chunk);
+                // Line-by-line SSE parse — same loop the subscribe
+                // path uses; reformat each data: line to text and
+                // dispatch.
+                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=nl).collect();
+                    let mut end = line.len();
+                    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+                        end -= 1;
+                    }
+                    let line = match std::str::from_utf8(&line[..end]) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    if line.is_empty() || line.starts_with(':') {
+                        continue;
+                    }
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        if let Err(e) = dispatch_listen_event(&listener, data).await {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_listen_event(
+    listener: &darude_wire::change_listener_capnp::change_listener::Client,
+    json: &str,
+) -> Result<(), capnp::Error> {
+    let parsed: WireChangeEvent = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("wave listen: malformed event JSON ({e}): {json}");
+            return Ok(());
+        }
+    };
+    // Short human-readable summary. The LLM agent uses this as a
+    // tool result string, so keep it parseable but informal.
+    let mut desc = format!(
+        "wave {wave} wavelet {wavelet} v{version} by {author}",
+        wave = parsed.waveId,
+        wavelet = parsed.waveletId,
+        version = parsed.version,
+        author = parsed.author,
+    );
+    if !parsed.kind.is_empty() {
+        desc.push_str(&format!(" [{}]", parsed.kind));
+    }
+    if !parsed.blipId.is_empty() {
+        desc.push_str(&format!(" blip {}", parsed.blipId));
+    }
+    let mut req = listener.changed_request();
+    req.get().set_description(&desc);
     req.send().promise.await.map(|_| ())
 }
 

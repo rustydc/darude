@@ -15,6 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
+use darude_wire::change_listener_capnp::{change_listener, subscription};
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::stream::{SplitSink, SplitStream};
@@ -123,6 +124,24 @@ impl rustpad_v1::Server for RustpadBridge {
                 .map_err(|e| capnp::Error::failed(format!("open writer: {e}")))?;
             let cap: text_writer::Client = capnp_rpc::new_client(writer);
             results.get().set_writer(cap);
+            Ok(())
+        })
+    }
+
+    fn listen(
+        &mut self,
+        params: rustpad_v1::ListenParams,
+        mut results: rustpad_v1::ListenResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let pad_id = pry!(pry!(p.get_pad_id()).to_str()).to_string();
+        let listener = pry!(p.get_listener());
+        Promise::from_future(async move {
+            let sub = ListenSubscription::open(&pad_id, listener)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("listen: {e}")))?;
+            let cap: subscription::Client = capnp_rpc::new_client(sub);
+            results.get().set_subscription(cap);
             Ok(())
         })
     }
@@ -385,6 +404,102 @@ async fn append_via_writer(
         }
         notify.notified().await;
     }
+}
+
+// ---------------------------------------------------------------
+// listen(): hold a long-lived WS, format each History broadcast as
+// a text description and deliver via ChangeListener.changed.
+
+struct ListenSubscription {
+    /// Aborted on Drop; tungstenite closes the WS on its way out.
+    read_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ListenSubscription {
+    fn drop(&mut self) {
+        self.read_task.abort();
+    }
+}
+
+impl ListenSubscription {
+    async fn open(pad_id: &str, listener: change_listener::Client) -> Result<Self> {
+        let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
+        let (ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .with_context(|| format!("connect ws {url}"))?;
+        let (_tx, mut rx) = ws.split();
+        // Skip the initial History — listen() is for *changes*; the
+        // pad's current state is something callers fetch separately
+        // via getText. Walk inbound until we've seen any one History
+        // (signals the WS has primed), then start dispatching new
+        // broadcasts as descriptions.
+        let pad_id = pad_id.to_string();
+        let read_task = tokio::task::spawn_local(async move {
+            let mut seen_initial = false;
+            let mut revision: usize = 0;
+            while let Some(msg) = rx.next().await {
+                let Ok(msg) = msg else { break };
+                let Message::Text(s) = msg else { continue };
+                let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
+                    continue;
+                };
+                let ServerMsg::History { start, operations } = parsed else {
+                    continue;
+                };
+                let new_rev = start + operations.len();
+                if !seen_initial {
+                    seen_initial = true;
+                    revision = new_rev;
+                    continue;
+                }
+                if new_rev <= revision {
+                    continue;
+                }
+                // Summarise: how many new ops, what their net text
+                // effect was. Don't try to reconstruct the doc —
+                // that's getText's job; listen is for "something
+                // changed, go look."
+                let n = operations.len();
+                let mut desc = format!(
+                    "pad {pad}: {n} op{plural} (rev {revision} → {new_rev})",
+                    pad = pad_id,
+                    n = n,
+                    plural = if n == 1 { "" } else { "s" },
+                );
+                // Surface the first inserted text if any, capped, so
+                // an LLM agent gets a concrete excerpt of what was
+                // added without a separate getText round-trip.
+                if let Some(snippet) = first_insert_snippet(&operations, 80) {
+                    desc.push_str(&format!(": \"{snippet}\""));
+                }
+                let mut req = listener.changed_request();
+                req.get().set_description(&desc);
+                if req.send().promise.await.is_err() {
+                    // Listener unreachable; stop.
+                    break;
+                }
+                revision = new_rev;
+            }
+        });
+        Ok(Self { read_task })
+    }
+}
+
+impl subscription::Server for ListenSubscription {}
+
+/// Look at the first inserted text across all ops in the broadcast.
+/// Returns None if the broadcast only contains retains/deletes.
+fn first_insert_snippet(ops: &[UserOperation], max_chars: usize) -> Option<String> {
+    use operational_transform::Operation;
+    for u in ops {
+        for op in u.operation.ops() {
+            if let Operation::Insert(s) = op {
+                let take: String = s.chars().take(max_chars).collect();
+                return Some(take);
+            }
+        }
+    }
+    None
 }
 
 fn main() -> Result<()> {

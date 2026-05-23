@@ -10,6 +10,8 @@
 # offer of a pad cap is the natural acquisition path.
 
 using TextWriter = import "text-writer.capnp".TextWriter;
+using ChangeListener = import "change-listener.capnp".ChangeListener;
+using ChangeSubscription = import "change-listener.capnp".Subscription;
 
 interface RustpadV1 {
   # Fetch the current text of a pad. The pad is created on first
@@ -32,4 +34,12 @@ interface RustpadV1 {
   # without per-call WebSocket handshake. Holding the cap keeps the
   # WS alive; drop it (or sever via broker) and the bridge closes.
   openWriter @2 (padId :Text) -> (writer :TextWriter);
+
+  # Subscribe to pad changes. The bridge keeps a WebSocket open to
+  # rustpad-server; on each History broadcast it calls
+  # listener.changed(description) with a textual summary of what
+  # changed (e.g. "5 ops applied, doc now 142 chars"). Holding the
+  # returned Subscription cap keeps the WS alive; drop it (or
+  # sever via broker) and the bridge closes.
+  listen @3 (padId :Text, listener :ChangeListener) -> (subscription :ChangeSubscription);
 }
