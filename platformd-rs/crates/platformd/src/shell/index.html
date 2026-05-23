@@ -552,8 +552,16 @@
     }
     let sourceCount = 0;
     for (const i of arr) {
-      const offerable = (i.provides || []).filter((p) => p !== "accept_cap.v1");
-      for (const iface of offerable) {
+      // One row per advertised interface, including accept_cap.v1
+      // — offering a grain's acceptCap to another grain is a
+      // legitimate orchestration pattern. Non-acceptCap rows
+      // come first since they're the common case.
+      const provides = i.provides || [];
+      const ordered = [
+        ...provides.filter((p) => p !== "accept_cap.v1"),
+        ...provides.filter((p) => p === "accept_cap.v1"),
+      ];
+      for (const iface of ordered) {
         const opt = document.createElement("option");
         // Encode both grain id and interface in the value, joined
         // by "|"; we split on submit. Interface names can't

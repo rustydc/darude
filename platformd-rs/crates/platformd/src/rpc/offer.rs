@@ -77,21 +77,17 @@ pub async fn offer_cap(
         .unwrap_or_else(|| source.clone());
 
     // 1. Determine which of the source's provided interfaces to
-    // introduce. If the caller pinned one, validate it: it must be
-    // in the source's provides set AND not accept_cap.v1 (we don't
-    // chain receivers' opt-in caps to each other). Otherwise pick
-    // the first non-acceptCap interface — the typical case for
-    // single-interface grains like wave.
+    // introduce. If the caller pinned one, validate it's actually
+    // advertised. Otherwise pick the first non-acceptCap entry —
+    // the typical "I want to share this wave" case; the user can
+    // explicitly pick `accept_cap.v1` to chain receivers (e.g. an
+    // automation grain that introduces caps to a chat on the
+    // user's behalf), but defaulting to it would surprise.
     let manifest = read_manifest_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
     let advertised: Vec<&str> = manifest.provides.iter().map(|p| p.interface.as_str()).collect();
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
-            if iface == "accept_cap.v1" {
-                return Err(anyhow!(
-                    "accept_cap.v1 is the receiver-side opt-in, not offerable"
-                ));
-            }
             if !advertised.iter().any(|a| *a == iface) {
                 return Err(anyhow!(
                     "source grain {source} does not advertise interface {iface}"
@@ -103,7 +99,7 @@ pub async fn offer_cap(
             .iter()
             .find(|iface| **iface != "accept_cap.v1")
             .ok_or_else(|| {
-                anyhow!("source grain {source} has no offerable interface in its provides:")
+                anyhow!("source grain {source} has no non-acceptCap interface; pin one explicitly to offer accept_cap.v1")
             })?
             .to_string(),
     };
@@ -599,14 +595,37 @@ mod tests {
                 "error should mention the rejected interface: {err}"
             );
 
-            // 3. Pin accept_cap.v1 explicitly → also rejected (it's
-            // the receiver-side opt-in, not an offerable cap).
-            let err = offer_cap(
+            // 3. Pin accept_cap.v1 explicitly. This is a legitimate
+            // pattern: an automation grain holding a chat's
+            // acceptCap can introduce caps to the chat without the
+            // user clicking through the picker each time. The
+            // platform allows it; we just don't default to it.
+            // Register an acceptCap on the source for the lookup
+            // to succeed, then add it to the manifest provides.
+            let extra_target_recorded = Rc::new(RefCell::new(Recorded::default()));
+            let extra_target_cap: accept_cap_iface::Client =
+                new_client(RecordingAcceptCap(extra_target_recorded.clone()));
+            providers.register(
+                "source",
+                "accept_cap.v1",
+                extra_target_cap.into_client_hook(),
+            );
+            // Rewrite the manifest to also advertise accept_cap.v1.
+            std::fs::write(
+                tmp.join("darude.app.yaml"),
+                "id: multi\nname: Multi\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: wave.v1\n    rights: []\n\
+                 \x20\x20- interface: llm.chat.v1\n    rights: []\n\
+                 \x20\x20- interface: accept_cap.v1\n    rights: []\n",
+            )
+            .unwrap();
+            offer_cap(
                 OfferParams {
                     target: "target".into(),
                     source: "source".into(),
                     interface: Some("accept_cap.v1".into()),
-                    label: None,
+                    label: Some("source's acceptCap".into()),
                     parent_id: None,
                 },
                 &db,
@@ -614,8 +633,16 @@ mod tests {
                 &providers,
             )
             .await
-            .expect_err("accept_cap.v1 should be unofferable");
-            assert!(err.to_string().contains("accept_cap.v1"));
+            .expect("offering accept_cap.v1 explicitly should be allowed");
+            {
+                use capnp::traits::HasTypeId;
+                let rec = recorded.borrow();
+                assert_eq!(
+                    rec.iface_id,
+                    <accept_cap_iface::Client as HasTypeId>::TYPE_ID,
+                    "explicit accept_cap.v1 pick should land as that iface"
+                );
+            }
         });
     }
 }
