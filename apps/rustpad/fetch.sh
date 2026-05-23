@@ -30,16 +30,26 @@ fi
 
 (
   cd upstream
-  # Disable wasm-opt — wasm-pack would otherwise try to download
-  # binaryen from github's release CDN, which fails in restricted
-  # build environments. The unoptimised wasm is bigger but works.
-  if ! grep -q "^\[package.metadata.wasm-pack.profile.release\]" rustpad-wasm/Cargo.toml; then
-    cat >> rustpad-wasm/Cargo.toml <<'EOF'
+  # Apply our local patches:
+  #   - inject `<meta name="darude-user">` into served index.html
+  #     and read it in App.tsx as the default nickname.
+  #   - disable wasm-opt in rustpad-wasm/Cargo.toml; wasm-pack
+  #     would otherwise try to download binaryen from github's
+  #     release CDN, which fails in restricted environments.
+  # Apply each .patch file with git apply, skipping any already
+  # applied (so re-running fetch.sh is idempotent).
+  for p in ../patches/*.patch; do
+    if git apply --reverse --check "$p" 2>/dev/null; then
+      echo "patch already applied: $(basename "$p")"
+    else
+      git apply "$p"
+      echo "applied: $(basename "$p")"
+    fi
+  done
+)
 
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = false
-EOF
-  fi
+(
+  cd upstream
   # 1. Build the WASM crate that the frontend depends on.
   wasm-pack build --target web rustpad-wasm
   # 2. Frontend (Vite + React).

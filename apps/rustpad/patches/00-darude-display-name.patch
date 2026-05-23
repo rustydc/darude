@@ -1,0 +1,93 @@
+diff --git a/rustpad-server/src/lib.rs b/rustpad-server/src/lib.rs
+index b986df5..e6394ae 100644
+--- a/rustpad-server/src/lib.rs
++++ b/rustpad-server/src/lib.rs
+@@ -98,7 +98,43 @@ pub fn server(config: ServerConfig) -> BoxedFilter<(impl Reply,)> {
+ 
+ /// Construct routes for static files from React.
+ fn frontend() -> BoxedFilter<(impl Reply,)> {
+-    warp::fs::dir("dist").boxed()
++    // For the entry-point HTML (any path that should resolve to
++    // index.html — root, or a /<pad-id> SPA route), inject a
++    // `<meta name="darude-user">` tag from the darude platform's
++    // X-Darude-Display-Name header. The React app reads it as the
++    // default nickname. Other static assets fall through to fs::dir.
++    let index = warp::path::end()
++        .and(warp::header::optional::<String>("x-darude-display-name"))
++        .map(serve_index);
++    let pad = warp::path::param::<String>()
++        .and(warp::path::end())
++        .and(warp::header::optional::<String>("x-darude-display-name"))
++        .map(|_pad_id: String, name| serve_index(name));
++    let assets = warp::fs::dir("dist");
++    index.or(pad).or(assets).boxed()
++}
++
++fn serve_index(darude_user: Option<String>) -> warp::reply::Html<String> {
++    let html = std::fs::read_to_string("dist/index.html").unwrap_or_default();
++    let injected = match darude_user {
++        Some(name) => {
++            let escaped = name
++                .replace('&', "&amp;")
++                .replace('<', "&lt;")
++                .replace('>', "&gt;")
++                .replace('"', "&quot;");
++            html.replacen(
++                "<head>",
++                &format!(
++                    "<head>\n    <meta name=\"darude-user\" content=\"{}\">",
++                    escaped
++                ),
++                1,
++            )
++        }
++        None => html,
++    };
++    warp::reply::html(injected)
+ }
+ 
+ /// Construct backend routes, including WebSocket handlers.
+diff --git a/rustpad-wasm/Cargo.toml b/rustpad-wasm/Cargo.toml
+index 94ada80..61001e4 100644
+--- a/rustpad-wasm/Cargo.toml
++++ b/rustpad-wasm/Cargo.toml
+@@ -21,3 +21,6 @@ js-sys = "0.3.51"
+ 
+ [dev-dependencies]
+ wasm-bindgen-test = "0.3"
++
++[package.metadata.wasm-pack.profile.release]
++wasm-opt = false
+diff --git a/src/App.tsx b/src/App.tsx
+index d2728a1..00b5c85 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -28,6 +28,19 @@ function generateHue() {
+   return Math.floor(Math.random() * 360);
+ }
+ 
++// The darude platform's reverse proxy injects a meta tag with the
++// user's display name (see rustpad-server's serve_index). Use it as
++// the initial nickname when present; fall back to the random word
++// generator. Subsequent renames are still persisted in localStorage,
++// so once a user picks a name, that wins.
++function defaultName(): string {
++  const meta = document.querySelector<HTMLMetaElement>(
++    'meta[name="darude-user"]'
++  );
++  const v = meta?.content?.trim();
++  return v ? v : generateName();
++}
++
+ function App() {
+   const toast = useToast();
+   const [language, setLanguage] = useState("plaintext");
+@@ -36,7 +49,7 @@ function App() {
+   >("disconnected");
+   const [users, setUsers] = useState<Record<number, UserInfo>>({});
+   const [name, setName] = useLocalStorageState("name", {
+-    defaultValue: generateName,
++    defaultValue: defaultName,
+   });
+   const [hue, setHue] = useLocalStorageState("hue", {
+     defaultValue: generateHue,
