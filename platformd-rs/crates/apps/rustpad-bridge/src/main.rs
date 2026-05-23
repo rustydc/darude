@@ -1,0 +1,209 @@
+// Rustpad bridge — capnp <-> rustpad-server HTTP/WebSocket.
+//
+// Runs as a sidecar inside the rustpad grain's sandbox (the
+// rustpad grain's start.sh launches rustpad-server + this binary
+// + socat). Connects to platformd's cap.sock and registers
+// rustpad.v1 in the bootstrap handshake. Translates each capnp
+// method into a call against rustpad-server on localhost:3030.
+//
+// getText is one HTTP GET. appendText opens a short-lived
+// WebSocket, walks the initial History broadcast to compute the
+// document's current length + revision, sends an Edit op
+// (retain + insert), waits for the server's echo, and closes.
+
+use anyhow::{anyhow, Context, Result};
+use capnp::capability::{FromClientHook, Promise};
+use capnp_rpc::pry;
+use darude_runtime::connect_to_platform;
+use darude_wire::rustpad_v1_capnp::rustpad_v1;
+use futures::{SinkExt, StreamExt};
+use operational_transform::OperationSeq;
+use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::Message;
+
+const RUSTPAD_HOST: &str = "127.0.0.1:3030";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UserOperation {
+    id: u64,
+    operation: OperationSeq,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ServerMsg {
+    Identity(u64),
+    History {
+        start: usize,
+        operations: Vec<UserOperation>,
+    },
+    Language(String),
+    UserInfo {
+        id: u64,
+        info: Option<serde_json::Value>,
+    },
+    UserCursor {
+        id: u64,
+        data: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ClientMsg {
+    Edit {
+        revision: usize,
+        operation: OperationSeq,
+    },
+    SetLanguage(String),
+    ClientInfo(serde_json::Value),
+    CursorData(serde_json::Value),
+}
+
+struct RustpadBridge {
+    http: reqwest::Client,
+}
+
+impl rustpad_v1::Server for RustpadBridge {
+    fn get_text(
+        &mut self,
+        params: rustpad_v1::GetTextParams,
+        mut results: rustpad_v1::GetTextResults,
+    ) -> Promise<(), capnp::Error> {
+        let pad_id = pry!(pry!(pry!(params.get()).get_pad_id()).to_str()).to_string();
+        let http = self.http.clone();
+        Promise::from_future(async move {
+            let url = format!("http://{RUSTPAD_HOST}/api/text/{pad_id}");
+            let resp = http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("rustpad GET: {e}")))?;
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("rustpad GET body: {e}")))?;
+            results.get().set_text(&text);
+            Ok(())
+        })
+    }
+
+    fn append_text(
+        &mut self,
+        params: rustpad_v1::AppendTextParams,
+        _results: rustpad_v1::AppendTextResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let pad_id = pry!(pry!(p.get_pad_id()).to_str()).to_string();
+        let text = pry!(pry!(p.get_text()).to_str()).to_string();
+        Promise::from_future(async move {
+            append_text_via_ws(&pad_id, &text)
+                .await
+                .map_err(|e| capnp::Error::failed(e.to_string()))
+        })
+    }
+}
+
+/// Open a one-shot WS to rustpad-server, walk the initial History,
+/// send a single Edit op (retain(len) + insert(text)), wait for the
+/// broadcast echo, and close.
+async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
+    let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
+    let (ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .with_context(|| format!("connect ws {url}"))?;
+    let (mut tx, mut rx) = ws.split();
+
+    // Walk inbound messages until we've seen the initial History.
+    // rustpad-server sends Identity first, then (after a moment)
+    // a History containing every op so far. After that it'd send
+    // Language / UserInfo / etc. We read History to learn the
+    // current revision + document length.
+    let mut current_len: u64 = 0;
+    let mut revision: usize = 0;
+    let mut got_history = false;
+    while let Some(msg) = rx.next().await {
+        let msg = msg.with_context(|| "ws read")?;
+        let Message::Text(s) = msg else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
+            // rustpad occasionally sends shapes we don't model
+            // (e.g. user info we don't care about); ignore.
+            continue;
+        };
+        if let ServerMsg::History { start, operations } = parsed {
+            let mut composed = OperationSeq::default();
+            for u in &operations {
+                composed = composed
+                    .compose(&u.operation)
+                    .map_err(|e| anyhow!("compose history op: {e}"))?;
+            }
+            current_len = composed.target_len() as u64;
+            revision = start + operations.len();
+            got_history = true;
+            break;
+        }
+    }
+    if !got_history {
+        return Err(anyhow!("ws closed before History"));
+    }
+
+    // retain(current_len) + insert(text) puts the text at end.
+    let mut op = OperationSeq::default();
+    op.retain(current_len);
+    op.insert(text);
+    let edit = ClientMsg::Edit {
+        revision,
+        operation: op,
+    };
+    let payload = serde_json::to_string(&edit)?;
+    tx.send(Message::Text(payload.into()))
+        .await
+        .with_context(|| "ws send edit")?;
+
+    // Wait for our op to come back in a History broadcast.
+    let target_rev = revision + 1;
+    while let Some(msg) = rx.next().await {
+        let msg = msg.with_context(|| "ws read echo")?;
+        let Message::Text(s) = msg else { continue };
+        let Ok(ServerMsg::History { start, operations }) = serde_json::from_str::<ServerMsg>(&s)
+        else {
+            continue;
+        };
+        if start + operations.len() >= target_rev {
+            break;
+        }
+    }
+    // Drop the tx/rx half; tungstenite sends a close frame.
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?;
+        let impl_obj = RustpadBridge { http };
+        let impl_client: rustpad_v1::Client = capnp_rpc::new_client(impl_obj);
+        let provides = vec![(
+            "rustpad.v1".to_string(),
+            impl_client.into_client_hook(),
+        )];
+        let (_requires, _handle) = connect_to_platform(provides)
+            .await
+            .map_err(|e| anyhow!("bootstrap: {e}"))?;
+        println!("rustpad-bridge: ready (rustpad.v1 provided)");
+        std::future::pending::<()>().await;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}

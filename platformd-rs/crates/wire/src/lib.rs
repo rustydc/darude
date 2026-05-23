@@ -23,6 +23,9 @@ pub mod llm_chat_v1_capnp {
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
+pub mod rustpad_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
+}
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
@@ -49,6 +52,8 @@ pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
+pub const RUSTPAD_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
@@ -72,6 +77,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "llm.chat.v1" => Some((
             <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
             LLM_CHAT_V1_SCHEMA,
+        )),
+        "rustpad.v1" => Some((
+            <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
+            RUSTPAD_V1_SCHEMA,
         )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,

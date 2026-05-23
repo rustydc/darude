@@ -9,6 +9,7 @@ members = [
     "crates/apps/llm-enforcer",
     "crates/apps/llm-fake",
     "crates/apps/basic-chat",
+    "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",
 ]
 

@@ -16,6 +16,7 @@ set -e
 
 APP=/darude/workspace/apps/rustpad
 SERVER="$APP/bin/rustpad-server"
+BRIDGE=/darude/workspace/platformd-rs/target/release/rustpad-bridge
 PORT=3030
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
@@ -51,12 +52,32 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 
+# Launch the rustpad-bridge sidecar. It connects to platformd's
+# cap.sock, registers rustpad.v1, and translates incoming capnp
+# calls into HTTP/WS calls against rustpad-server above. Optional
+# — if the binary's missing, the grain still serves HTTP fine; we
+# just don't provide the capnp surface (so LLM agents won't be
+# able to attach via powerbox-offer).
+if [ -x "$BRIDGE" ]; then
+  "$BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "rustpad: rustpad-bridge binary missing at $BRIDGE; rustpad.v1 will not be provided." >&2
+  echo "rustpad: (run 'cd platformd-rs && cargo build --release -p darude-rustpad-bridge')" >&2
+  BRIDGE_PID=
+fi
+
 rm -f "$DARUDE_HTTP_SOCKET"
 /usr/bin/socat -T 86400 -d \
   UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
 
-wait -n $SERVER_PID $SOCAT_PID
-kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+if [ -n "$BRIDGE_PID" ]; then
+  wait -n $SERVER_PID $SOCAT_PID $BRIDGE_PID
+  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+else
+  wait -n $SERVER_PID $SOCAT_PID
+  kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+fi
 exit 0

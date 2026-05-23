@@ -20,6 +20,7 @@ fn main() {
         "bootstrap.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "rustpad-v1.capnp",
         "shelf.capnp",
         "wave-v1.capnp",
     ];

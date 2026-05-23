@@ -23,6 +23,14 @@ routes:
   - path: /
     type: http
 
+# rustpad.v1 is the capnp surface for the pad server, vended by the
+# rustpad-bridge sidecar launched alongside rustpad-server in
+# start.sh. Lets other grains (notably LLM agents) read pad contents
+# and append text via the broker.
+provides:
+  - interface: rustpad.v1
+    rights: [read, write]
+
 permissions:
   - owner
   - edit
