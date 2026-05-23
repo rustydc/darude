@@ -50,15 +50,17 @@ curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
 echo "PASS: admin alice created"
 
 # Wait for alice's chat + provider + enforcer = 3 ready.
-ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT")
+PROV_ID=$(launch_provider_fake "$ACOOK" "$PORT")
+[ -n "$PROV_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
+ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$PROV_ID")
 [ -n "$ACHAT_ID" ] || { echo "FAIL: couldn't launch alice's chat"; tail -50 "$LOG"; exit 1; }
 for i in $(seq 1 20); do
   sleep 1
   N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0)
-  [ "$N" = "3" ] && break
+  [ "$N" = "2" ] && break
 done
-[ "$N" = "3" ] || { echo "FAIL: only $N/3 ready"; tail -50 "$LOG"; exit 1; }
-echo "PASS: alice launched a chat grain (3 instances ready)"
+[ "$N" = "2" ] || { echo "FAIL: only $N/2 ready"; tail -50 "$LOG"; exit 1; }
+echo "PASS: alice launched provider + chat (2 instances ready)"
 ACHAT_URL=$(api_route_url "$ACOOK" "$PORT" "$ACHAT_ID")
 [ -n "$ACHAT_URL" ] || { echo "FAIL: no route_url for alice's chat"; exit 1; }
 

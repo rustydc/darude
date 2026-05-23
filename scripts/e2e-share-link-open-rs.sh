@@ -33,9 +33,11 @@ curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
   --data "{\"token\":\"$TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"password123\"}" \
   "http://localhost:$PORT/setup" > /dev/null
 
-ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT")
+PROV_ID=$(launch_provider_fake "$ACOOK" "$PORT")
+[ -n "$PROV_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
+ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$PROV_ID")
 [ -n "$ACHAT_ID" ] || { echo "FAIL: couldn't launch alice's chat"; tail -50 "$LOG"; exit 1; }
-for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "3" ] && break; done
+for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "2" ] && break; done
 ACHAT_URL=$(api_route_url "$ACOOK" "$PORT" "$ACHAT_ID")
 warm_grain "$ACOOK" "$ACHAT_URL"
 echo "PASS: alice up, chat ready at $ACHAT_URL"

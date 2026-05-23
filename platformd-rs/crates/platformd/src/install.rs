@@ -16,15 +16,13 @@
 //                          validate the binding grain provides the
 //                          required interface, then mint a broker grant
 //                          chaining parent_id from the binder's access.
-//   auto_bindings        — fill in conventional bindings the platform
-//                          knows about (today only: llm.chat.v1 →
-//                          enforcer singleton). Callers layer explicit
-//                          user picks on top.
 //
 // Composition: the launch path (POST /api/apps/:id/launch) runs
-//   create_instance → auto_bindings → grant_bindings → supervisor
-//   start. The seed code does the same for the platform singletons
-//   (provider, enforcer). No per-app code paths.
+//   create_instance → grant_bindings → supervisor start. No platform-
+//   side auto-binding — the caller decides every binding explicitly,
+//   even if there's only one candidate to pick. (No layering
+//   violations of the form "the platform knows interface X belongs
+//   with grain Y.")
 
 use anyhow::{anyhow, Context, Result};
 use darude_broker::Db;
@@ -228,32 +226,6 @@ pub fn grant_bindings(
         })?;
     }
     Ok(())
-}
-
-/// Fill in platform-conventional bindings the launcher didn't
-/// explicitly pick. Currently the only convention is:
-///   llm.chat.v1 → enforcer singleton (looked up via the
-///                 enforcer_instance_id state field).
-///
-/// Returns the inferred map. Caller layers it under explicit picks
-/// (explicit beats auto). Unknown-convention requires entries are
-/// left unbound — the launch HTTP route surfaces them as a prompt.
-pub fn auto_bindings(
-    manifest: &Manifest,
-    enforcer_instance_id: Option<&str>,
-) -> std::collections::BTreeMap<String, String> {
-    use crate::manifest::Requirement;
-    let mut out = std::collections::BTreeMap::new();
-    for (logical, req) in &manifest.requires {
-        if let Requirement::Interface { interface, .. } = req {
-            if interface == "llm.chat.v1" {
-                if let Some(eid) = enforcer_instance_id {
-                    out.insert(logical.clone(), eid.to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 pub fn set_instance_secret(db: &Db, instance_id: &str, env: &str, kind: &str, value: &[u8]) -> Result<()> {

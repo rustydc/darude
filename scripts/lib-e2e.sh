@@ -1,19 +1,67 @@
-# Launch a basic-chat instance for the given cookie jar; echoes the
-# new instance id. The platform seeds basic-chat as a package on
-# first run; users used to auto-get one but now have to launch it.
-# llm.chat.v1 auto-binds to the enforcer singleton, so no explicit
-# bindings are needed.
-launch_basic_chat() {
+# Find an installed package by its manifest app_id; echoes the
+# package id.
+find_package() {
+  local cookies="$1" port="$2" app_id="$3"
+  curl -sf -b "$cookies" "http://localhost:$port/api/apps" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([p['id'] for p in a if p['app_id']=='$app_id'][0])"
+}
+
+# Find a running instance by app_id (matches manifest id). Echoes
+# the instance id.
+find_instance_by_app() {
+  local cookies="$1" port="$2" app_id="$3"
+  curl -sf -b "$cookies" "http://localhost:$port/api/instances" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i.get('app_id')=='$app_id'][0])"
+}
+
+# Launch the llm-openai-provider, passing DARUDE_FAKE_OPENAI=1 as a
+# secret so it doesn't try to actually call OpenAI. Caller must be
+# admin (the launch endpoint gates secrets on admin). Echoes the
+# new instance id.
+launch_provider_fake() {
   local cookies="$1" port="$2"
   local pkg
-  pkg=$(curl -sf -b "$cookies" "http://localhost:$port/api/apps" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print([p['id'] for p in a if p['app_id']=='basic-chat'][0])")
+  pkg=$(find_package "$cookies" "$port" llm-openai-provider)
+  if [ -z "$pkg" ]; then
+    echo "launch_provider_fake: provider package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"llm-openai-provider","secrets":{"DARUDE_FAKE_OPENAI":"1"}}' \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Launch a basic-chat instance bound to the given llm grain. Echoes
+# the new instance id. There's no auto-binding for llm anymore —
+# callers pass an explicit instance id (the provider singleton, or
+# their own enforcer instance, etc.).
+launch_basic_chat() {
+  local cookies="$1" port="$2" llm_instance_id="$3"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" basic-chat)
   if [ -z "$pkg" ]; then
     echo "launch_basic_chat: basic-chat package not in /api/apps" >&2
     return 1
   fi
   curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data '{"name":"basic-chat"}' \
+    --data "{\"name\":\"basic-chat\",\"requiresBindings\":{\"llm\":\"$llm_instance_id\"}}" \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Launch an enforcer instance bound to the given upstream llm grain
+# (typically the provider singleton). Echoes the new instance id.
+launch_enforcer() {
+  local cookies="$1" port="$2" upstream_llm_id="$3"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" llm-enforcer)
+  if [ -z "$pkg" ]; then
+    echo "launch_enforcer: llm-enforcer package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"name\":\"llm-enforcer\",\"requiresBindings\":{\"llm\":\"$upstream_llm_id\"}}" \
     "http://localhost:$port/api/apps/$pkg/launch" \
     | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
 }

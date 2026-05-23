@@ -6,7 +6,7 @@
 use darude_platformd_lib::{http, install, rpc, snapshot, state, supervisor};
 
 use anyhow::Result;
-use darude_broker::{Broker, Db, GrantParams};
+use darude_broker::{Broker, Db};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -65,29 +65,12 @@ async fn run() -> Result<()> {
         public_host.clone(),
     ));
 
-    // First-run seed: provider + enforcer. Per-user chat grains land
-    // at user creation (see http::route_setup_post / route_users_post).
-    let enforcer_id = match maybe_seed_defaults(&db, &broker, &data_dir, &workspace_root) {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::warn!("seed: {e}");
-            None
-        }
-    };
-    // Cache the enforcer's id so /setup and /api/users can wire each
-    // new user's chat into it. We pull it from disk if seeding was a
-    // no-op (e.g. on restart).
-    let enforcer_id = match enforcer_id {
-        Some(id) => Some(id),
-        None => db.with(|c| {
-            c.query_row(
-                "SELECT id FROM app_instances WHERE name = 'llm-enforcer' LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-        }),
-    };
+    // First-run seed: install the provider singleton + register the
+    // enforcer and basic-chat as available packages. Users launch
+    // whatever they want from the shell; no auto-wiring.
+    if let Err(e) = maybe_seed_defaults(&db, &broker, &data_dir, &workspace_root) {
+        tracing::warn!("seed: {e}");
+    }
 
     // Command channel: HTTP handlers ask for "please start the
     // instance I just installed" without holding a direct ref to the
@@ -163,7 +146,6 @@ async fn run() -> Result<()> {
         public_host,
         public_scheme,
         trust_proxy,
-        enforcer_instance_id: enforcer_id,
         supervisor_tx: Some(tx),
     });
 
@@ -173,99 +155,42 @@ async fn run() -> Result<()> {
 
 /// Returns the enforcer's new instance id if we just seeded it, or
 /// None if seeding was already done. The caller looks the id up from
-/// disk in the None branch.
+/// First-run seed. Pure catalog: install the three known packages so
+/// they show up in /api/apps. No instances created, no grants minted,
+/// no platform-owned resources — admin launches whatever they want
+/// (typically: provider first with the API key as a secret, then
+/// users launch their own chat bound to it).
 fn maybe_seed_defaults(
     db: &Db,
-    broker: &Broker,
-    data_dir: &std::path::Path,
+    _broker: &Broker,
+    _data_dir: &std::path::Path,
     workspace_root: &std::path::Path,
-) -> Result<Option<String>> {
+) -> Result<()> {
     let already: i64 = db.with(|c| {
-        c.query_row(
-            "SELECT COUNT(*) FROM app_instances WHERE name IN ('llm-openai-provider','llm-enforcer')",
-            [],
-            |r| r.get(0),
-        )
+        c.query_row("SELECT COUNT(*) FROM app_packages", [], |r| r.get(0))
     })?;
-    if already >= 2 {
-        return Ok(None);
+    if already > 0 {
+        // Catalog seeded; re-running install_app would create
+        // duplicate package rows.
+        return Ok(());
     }
-    // The provider is C++ — agent() needs capnp's SchemaLoader +
-    // DynamicCapability for runtime tool dispatch, which capnp-rust
-    // 0.20 doesn't expose. The wire stays plain capnp-rpc, so it
-    // connects to platformd over cap.sock the same as any Rust grain.
-    let provider_pkg = install::install_app(
+    let _ = install::install_app(
         db,
         workspace_root,
         &workspace_root.join("platformd-rs/cpp/llm-openai-provider"),
-    )?;
-    let provider_inst = install::create_instance(db, &provider_pkg, data_dir, Some("llm-openai-provider"))?;
-
-    let enforcer_pkg = install::install_app(
+    );
+    let _ = install::install_app(
         db,
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/llm-enforcer"),
-    )?;
-    let enforcer_inst = install::create_instance(db, &enforcer_pkg, data_dir, Some("llm-enforcer"))?;
-
-    // enforcer → provider
-    broker.grant_capability(&GrantParams {
-        subject_id: enforcer_inst.instance_id.clone(),
-        object_id: provider_inst.instance_id.clone(),
-        interface: "llm.chat.v1".into(),
-        rights: vec!["complete".into()],
-        parent_id: None,
-        logical: Some("llm".into()),
-        display_tag: None,
-    })?;
-    // provider → egress
-    broker.grant_capability(&GrantParams {
-        subject_id: provider_inst.instance_id.clone(),
-        object_id: "platform.egress".into(),
-        interface: "egress".into(),
-        rights: vec![],
-        parent_id: None,
-        logical: Some("net".into()),
-        display_tag: None,
-    })?;
-    // Forward platform env → provider secrets so bwrap'd child sees
-    // OPENAI_API_KEY / DARUDE_FAKE_OPENAI.
-    if std::env::var("DARUDE_FAKE_OPENAI").as_deref() == Ok("1") {
-        install::set_instance_secret(db, &provider_inst.instance_id, "DARUDE_FAKE_OPENAI", "env", b"1")?;
-    }
-    if let Ok(k) = std::env::var("OPENAI_API_KEY") {
-        if !k.is_empty() {
-            install::set_instance_secret(
-                db,
-                &provider_inst.instance_id,
-                "OPENAI_API_KEY",
-                "env",
-                k.as_bytes(),
-            )?;
-        }
-    }
-    // platform-egress sentinel object.
-    db.with(|c| -> Result<()> {
-        c.execute(
-            "INSERT OR IGNORE INTO objects (id, type, name, metadata_json, created_at)
-             VALUES ('platform.egress', 'platform_resource', 'platform.egress', '{}', ?1)",
-            rusqlite::params![now_millis()],
-        )?;
-        Ok(())
-    })?;
-    // Also install basic-chat as a *package* so it shows up in the
-    // shell's apps list ready to launch. We don't create an instance
-    // — users do that via POST /api/apps/:id/launch. This is the
-    // "users land empty" model: the platform comes with a catalog of
-    // installable apps; users explicitly pick what to run.
+    );
     let _ = install::install_app(
         db,
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/basic-chat"),
     );
-
-    tracing::info!("seed: installed shared infrastructure (provider + enforcer) + basic-chat package");
-    Ok(Some(enforcer_inst.instance_id))
+    tracing::info!("seed: catalog populated (provider + enforcer + basic-chat packages)");
+    Ok(())
 }
 
 fn now_millis() -> i64 {

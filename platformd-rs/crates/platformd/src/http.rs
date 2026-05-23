@@ -689,13 +689,18 @@ struct LaunchPayload {
     /// Display name for the new instance (defaults to the app id).
     #[serde(default)]
     name: Option<String>,
-    /// Map of logical-name → grain id for the manifest's requires
-    /// entries the launcher wants to pick explicitly. Empty/missing
-    /// = use auto_bindings (e.g. llm.chat.v1 → enforcer) for what
-    /// the platform knows; any remaining unfilled entries fail the
-    /// launch with a message naming the unbound logical.
+    /// Map of logical-name → grain id for every interface-typed
+    /// `requires:` entry in the manifest. There's no platform-side
+    /// auto-binding — the caller picks each one explicitly. Missing
+    /// entries fail the launch with a message naming the unbound
+    /// logical.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
+    /// Env vars written as per-instance secrets the supervisor
+    /// injects into the bwrap'd child (see install::set_instance_secret).
+    /// Admin-only — these can carry API keys.
+    #[serde(default)]
+    secrets: std::collections::BTreeMap<String, String>,
 }
 
 /// POST /api/apps/:package_id/launch — create + bind + start a new
@@ -726,16 +731,9 @@ async fn route_api_apps_launch(
         app_dir_rel: String::new(),
     };
 
-    // Auto-fill conventional bindings, layer explicit user picks
-    // on top (explicit wins).
-    let mut bindings =
-        crate::install::auto_bindings(&manifest, state.enforcer_instance_id.as_deref());
-    for (k, v) in body.requires_bindings {
-        bindings.insert(k, v);
-    }
-
-    // Validate: every interface-typed `requires:` entry must now
-    // have a binding. Egress/etc. aren't logical-name bindings, skip.
+    let bindings = body.requires_bindings;
+    // Validate: every interface-typed `requires:` entry must have a
+    // binding. Egress/etc. aren't logical-name bindings, skip.
     use crate::manifest::Requirement;
     for (logical, req) in &manifest.requires {
         if matches!(req, Requirement::Interface { .. }) && !bindings.contains_key(logical) {
@@ -746,17 +744,11 @@ async fn route_api_apps_launch(
         }
     }
 
-    // Auth on explicit bindings: caller must have access to each
-    // grain they're binding into. Skip the check for auto-bindings
-    // (the platform's convention picks (e.g. enforcer) are
-    // platform-owned and not generally user-accessible). We detect
-    // auto vs explicit by re-running auto_bindings.
-    let auto = crate::install::auto_bindings(&manifest, state.enforcer_instance_id.as_deref());
+    // Auth on bindings: caller must have access to every grain
+    // they're binding into. Same access semantics as the powerbox
+    // offer endpoint — owner OR share-grantee.
     if !user.is_admin {
         for (logical, grain_id) in &bindings {
-            if auto.get(logical) == Some(grain_id) {
-                continue;
-            }
             let has = crate::owners::check_app_access(&state.broker, &state.db, &user.id, grain_id)
                 .ok()
                 .flatten()
@@ -790,6 +782,22 @@ async fn route_api_apps_launch(
         Some(&user.id),
     ) {
         return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    // Secrets: admin-only because they can carry API keys + other
+    // credentials. Non-admins setting an env var on their own grain
+    // would still be safe in principle (it's their grain) but we
+    // gate it for now to keep the trust story simple.
+    if !body.secrets.is_empty() {
+        if !user.is_admin {
+            return err(StatusCode::FORBIDDEN, "admin only: secrets");
+        }
+        for (k, v) in &body.secrets {
+            if let Err(e) =
+                crate::install::set_instance_secret(&state.db, &inst.instance_id, k, "env", v.as_bytes())
+            {
+                tracing::warn!("set secret {k} on {}: {e}", inst.instance_id);
+            }
+        }
     }
     if let Some(tx) = &state.supervisor_tx {
         let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
@@ -1893,7 +1901,6 @@ mod tests {
             public_host: "localhost:7777".into(),
             public_scheme: "http".into(),
             trust_proxy: false,
-            enforcer_instance_id: None,
             supervisor_tx: None,
         })
     }

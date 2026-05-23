@@ -62,9 +62,6 @@ pub struct AppStateInner {
     pub public_host: String,
     pub public_scheme: String,
     pub trust_proxy: bool,
-    /// Set after seeding; None during the brief window before the
-    /// supervisor has its first instance.
-    pub enforcer_instance_id: Option<String>,
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
