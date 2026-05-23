@@ -33,6 +33,12 @@ use crate::manifest::{parse as parse_manifest, Manifest};
 pub struct OfferParams {
     pub target: String,
     pub source: String,
+    /// Which of the source's provided interfaces to introduce. None
+    /// = pick the first non-acceptCap interface (the typical case
+    /// for single-interface grains like wave). Used when the source
+    /// advertises more than one offerable interface and the user
+    /// wants to pick which.
+    pub interface: Option<String>,
     /// Human-readable name the user picked at offer time. Lands in
     /// OpaqueCap.label so the receiver can disambiguate caps of the
     /// same interface (e.g. two waves named "lunch plans" and
@@ -70,22 +76,37 @@ pub async fn offer_cap(
         .or_else(|| instance_display_name(db, &source).ok().flatten())
         .unwrap_or_else(|| source.clone());
 
-    // 1. Determine the source's primary provided interface. Walk
-    // its installed-package manifest, pick the first `provides:`
-    // entry that isn't `accept_cap.v1` itself (a grain can both
-    // offer and be a target — we don't introduce its acceptCap to
-    // someone else's acceptCap, that's nonsense).
+    // 1. Determine which of the source's provided interfaces to
+    // introduce. If the caller pinned one, validate it: it must be
+    // in the source's provides set AND not accept_cap.v1 (we don't
+    // chain receivers' opt-in caps to each other). Otherwise pick
+    // the first non-acceptCap interface — the typical case for
+    // single-interface grains like wave.
     let manifest = read_manifest_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
-    let primary_iface = manifest
-        .provides
-        .iter()
-        .map(|p| p.interface.as_str())
-        .find(|iface| *iface != "accept_cap.v1")
-        .ok_or_else(|| {
-            anyhow!("source grain {source} has no offerable interface in its provides:")
-        })?
-        .to_string();
+    let advertised: Vec<&str> = manifest.provides.iter().map(|p| p.interface.as_str()).collect();
+    let primary_iface = match params.interface.as_deref() {
+        Some(iface) => {
+            if iface == "accept_cap.v1" {
+                return Err(anyhow!(
+                    "accept_cap.v1 is the receiver-side opt-in, not offerable"
+                ));
+            }
+            if !advertised.iter().any(|a| *a == iface) {
+                return Err(anyhow!(
+                    "source grain {source} does not advertise interface {iface}"
+                ));
+            }
+            iface.to_string()
+        }
+        None => advertised
+            .iter()
+            .find(|iface| **iface != "accept_cap.v1")
+            .ok_or_else(|| {
+                anyhow!("source grain {source} has no offerable interface in its provides:")
+            })?
+            .to_string(),
+    };
 
     // 2. Source's cap, target's accept_cap. Both come from the
     // providers registry; both must already have handshaked.
@@ -269,6 +290,7 @@ mod tests {
                 OfferParams {
                     target: "target-grain".into(),
                     source: "source-grain".into(),
+                    interface: None,
                     label: Some("lunch plans".into()),
                     parent_id: None,
                 },
@@ -314,6 +336,7 @@ mod tests {
                 OfferParams {
                     target: "target-grain".into(),
                     source: "source-grain".into(),
+                    interface: None,
                     label: None,
                     parent_id: None,
                 },
@@ -413,6 +436,7 @@ mod tests {
                 OfferParams {
                     target: "target".into(),
                     source: "source".into(),
+                    interface: None,
                     label: Some("lunch plans".into()),
                     parent_id: Some(user_grant.clone()),
                 },
@@ -446,6 +470,152 @@ mod tests {
                 broker.is_severed(&intro_row.0),
                 "introduction grant should be severed when its parent is"
             );
+        });
+    }
+
+    /// When the source advertises multiple interfaces, the caller
+    /// can pin which one to introduce via OfferParams.interface.
+    /// Without a pin, the helper picks the first non-acceptCap one;
+    /// with a pin, it uses that (and rejects bogus picks).
+    #[test]
+    fn explicit_interface_pins_which_capability_is_offered() {
+        use capnp::capability::FromClientHook;
+        use capnp_rpc::new_client;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            // Source manifest advertises BOTH wave.v1 (first) and
+            // llm.chat.v1 (second). Without an explicit pick, the
+            // helper goes with wave.v1; the test then pins to
+            // llm.chat.v1 and checks the resulting OpaqueCap.
+            let tmp = std::env::temp_dir()
+                .join(format!("darude-offer-iface-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(
+                tmp.join("darude.app.yaml"),
+                "id: multi\nname: Multi\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: wave.v1\n    rights: []\n\
+                 \x20\x20- interface: llm.chat.v1\n    rights: []\n",
+            )
+            .unwrap();
+            let db = darude_broker::Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages (id, source_url, source_ref,
+                       resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg', ?1, 'local', 'local', '{}', 0)",
+                    rusqlite::params![format!("file://{}", tmp.display())],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO app_instances (id, package_id, name,
+                       state_path, route_path, status, created_at)
+                     VALUES ('source', 'pkg', 'multi',
+                       '/tmp', '/app/source/', 'ready', 0)",
+                    [],
+                )
+                .unwrap();
+                for id in ["source", "target"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at)
+                         VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
+
+            // Register both interfaces under the same source grain
+            // so each pick has a real cap to find.
+            let providers = ProvidersRegistry::new();
+            let wave_cap: wave_v1_iface::Client = new_client(StubProvider);
+            providers.register("source", "wave.v1", wave_cap.into_client_hook());
+            // For llm.chat.v1 we need a typed stub; reuse the
+            // RecordingAcceptCap shape — any Server impl works,
+            // but we want the right interface type. Wave's stub
+            // satisfies a Wave shape; for chat we use the local
+            // chat impl shape via a fresh stub.
+            struct ChatStub;
+            impl darude_wire::llm_chat_v1_capnp::llm_chat_v1::Server for ChatStub {}
+            let chat_cap: darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client =
+                new_client(ChatStub);
+            providers.register("source", "llm.chat.v1", chat_cap.into_client_hook());
+
+            let recorded = Rc::new(RefCell::new(Recorded::default()));
+            let target_cap: accept_cap_iface::Client =
+                new_client(RecordingAcceptCap(recorded.clone()));
+            providers.register("target", "accept_cap.v1", target_cap.into_client_hook());
+
+            // 1. Pin interface to llm.chat.v1 — the second advertised
+            // entry — to prove it's not just first-wins.
+            offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    interface: Some("llm.chat.v1".into()),
+                    label: Some("pinned chat".into()),
+                    parent_id: None,
+                },
+                &db,
+                &broker,
+                &providers,
+            )
+            .await
+            .expect("pinned offer should succeed");
+            {
+                let rec = recorded.borrow();
+                use capnp::traits::HasTypeId;
+                assert_eq!(
+                    rec.iface_id,
+                    <darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
+                    "explicit interface pick should win over first-non-acceptCap"
+                );
+            }
+
+            // 2. Pin an interface the source doesn't advertise →
+            // error, with a message that includes the iface name.
+            let err = offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    interface: Some("shelf.v1".into()),
+                    label: None,
+                    parent_id: None,
+                },
+                &db,
+                &broker,
+                &providers,
+            )
+            .await
+            .expect_err("unadvertised interface should fail");
+            assert!(
+                err.to_string().contains("shelf.v1"),
+                "error should mention the rejected interface: {err}"
+            );
+
+            // 3. Pin accept_cap.v1 explicitly → also rejected (it's
+            // the receiver-side opt-in, not an offerable cap).
+            let err = offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    interface: Some("accept_cap.v1".into()),
+                    label: None,
+                    parent_id: None,
+                },
+                &db,
+                &broker,
+                &providers,
+            )
+            .await
+            .expect_err("accept_cap.v1 should be unofferable");
+            assert!(err.to_string().contains("accept_cap.v1"));
         });
     }
 }

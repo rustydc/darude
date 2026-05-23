@@ -27,6 +27,9 @@ pub enum SupervisorCmd {
     OfferCap {
         target: String,
         source: String,
+        /// Which of the source's provided interfaces to introduce.
+        /// None means "pick the first non-acceptCap interface".
+        interface: Option<String>,
         /// Human-readable label the user picked at offer time;
         /// becomes OpaqueCap.label so the receiver can name the
         /// cap (e.g. the LLM agent loop uses it as a tool-name

@@ -1555,6 +1555,14 @@ async fn route_by_host(
 struct PowerboxOfferPayload {
     target: String,
     source: String,
+    /// Optional explicit interface to offer. When the source grain
+    /// advertises multiple interfaces, the user picks which one
+    /// here (the shell's powerbox UI flattens its source picker
+    /// to one row per grain×interface so this is filled in).
+    /// Missing/empty defaults to the source's first non-acceptCap
+    /// interface, which is the typical case.
+    #[serde(default)]
+    interface: Option<String>,
     /// Optional human-readable name for this offered cap. Lets the
     /// user disambiguate multiple caps of the same interface
     /// (e.g. "lunch plans" vs "groceries" — both wave.v1). Empty
@@ -1604,6 +1612,7 @@ async fn route_api_powerbox_offer(
         .send(crate::state::SupervisorCmd::OfferCap {
             target: body.target,
             source: body.source,
+            interface: body.interface,
             label: body.label,
             parent_id,
             respond: resp_tx,

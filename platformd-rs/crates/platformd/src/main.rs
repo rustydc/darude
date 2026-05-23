@@ -122,6 +122,7 @@ async fn run() -> Result<()> {
                     state::SupervisorCmd::OfferCap {
                         target,
                         source,
+                        interface,
                         label,
                         parent_id,
                         respond,
@@ -135,6 +136,7 @@ async fn run() -> Result<()> {
                             rpc::OfferParams {
                                 target,
                                 source,
+                                interface,
                                 label,
                                 parent_id,
                             },

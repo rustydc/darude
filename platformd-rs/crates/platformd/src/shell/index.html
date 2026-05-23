@@ -531,10 +531,11 @@
   async function loadPowerbox() {
     // Fetch /api/instances and split into:
     //   targets = grains that advertise accept_cap.v1
-    //   sources = all grains the user has access to (we let the
-    //             platform reject invalid pairings — its
-    //             offer_cap picks the source's primary
-    //             non-acceptCap interface and errors if none).
+    //   sources = one row per (grain × offerable interface). A grain
+    //             that provides only accept_cap.v1 yields zero rows
+    //             (nothing offerable). A grain providing both
+    //             wave.v1 and shelf.v1 yields two rows so the user
+    //             picks which one to hand over.
     const r = await fetch("/api/instances");
     if (!r.ok) return;
     const arr = await r.json();
@@ -549,25 +550,44 @@
       opt.textContent = `${i.name} (${i.id.slice(0, 8)})`;
       targetSel.appendChild(opt);
     }
+    let sourceCount = 0;
     for (const i of arr) {
-      const opt = document.createElement("option");
-      opt.value = i.id;
-      opt.textContent = `${i.name} (${i.id.slice(0, 8)}) — provides ${(i.provides || []).join(", ") || "?"}`;
-      sourceSel.appendChild(opt);
+      const offerable = (i.provides || []).filter((p) => p !== "accept_cap.v1");
+      for (const iface of offerable) {
+        const opt = document.createElement("option");
+        // Encode both grain id and interface in the value, joined
+        // by "|"; we split on submit. Interface names can't
+        // contain "|" so the split is safe.
+        opt.value = `${i.id}|${iface}`;
+        opt.textContent = `${i.name} (${i.id.slice(0, 8)}) — ${iface}`;
+        sourceSel.appendChild(opt);
+        sourceCount++;
+      }
     }
-    if (targets.length === 0) {
-      document.getElementById("pb-result").textContent =
-        "no grains expose accept_cap.v1 yet — install / boot one first";
+    const result = document.getElementById("pb-result");
+    if (targets.length === 0 && sourceCount === 0) {
+      result.textContent = "no acceptCap targets and no offerable sources yet";
+    } else if (targets.length === 0) {
+      result.textContent = "no grains expose accept_cap.v1 yet — install / boot one first";
+    } else if (sourceCount === 0) {
+      result.textContent = "no grains advertise an offerable interface";
+    } else {
+      result.textContent = "";
     }
   }
 
   document.getElementById("pb-offer").addEventListener("click", async () => {
     const target = document.getElementById("pb-target").value;
-    const source = document.getElementById("pb-source").value;
+    const raw = document.getElementById("pb-source").value;
     const label = document.getElementById("pb-label").value.trim();
     const result = document.getElementById("pb-result");
+    if (!target || !raw) {
+      result.textContent = "pick a target and source first";
+      return;
+    }
+    const [source, iface] = raw.split("|");
     result.textContent = "...";
-    const body = { target, source };
+    const body = { target, source, interface: iface };
     if (label) body.label = label;
     const r = await fetch("/api/powerbox/offer", {
       method: "POST",
@@ -575,7 +595,7 @@
       body: JSON.stringify(body),
     });
     if (r.ok) {
-      result.textContent = `offered ${source.slice(0, 8)} → ${target.slice(0, 8)}` +
+      result.textContent = `offered ${source.slice(0, 8)}'s ${iface} → ${target.slice(0, 8)}` +
         (label ? ` as "${label}"` : "");
       document.getElementById("pb-label").value = "";
     } else {
