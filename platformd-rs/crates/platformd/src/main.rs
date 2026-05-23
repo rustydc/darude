@@ -194,7 +194,18 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/basic-chat"),
     );
-    tracing::info!("seed: catalog populated (provider + enforcer + llm-fake + basic-chat packages)");
+    // Apache Wave 0.4 grain (Java + Rust sidecar via start.sh).
+    // Requires the wave JAR + bridge JAR to be fetched/built on the
+    // host before a user can actually launch it — see apps/wave's
+    // start.sh for the preflight bail-out if they're missing.
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("apps/wave"),
+    );
+    tracing::info!(
+        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + wave packages)"
+    );
     Ok(())
 }
 
