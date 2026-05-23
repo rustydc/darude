@@ -187,9 +187,14 @@ fn maybe_seed_defaults(
     let _ = install::install_app(
         db,
         workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/llm-fake"),
+    );
+    let _ = install::install_app(
+        db,
+        workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/basic-chat"),
     );
-    tracing::info!("seed: catalog populated (provider + enforcer + basic-chat packages)");
+    tracing::info!("seed: catalog populated (provider + enforcer + llm-fake + basic-chat packages)");
     Ok(())
 }
 

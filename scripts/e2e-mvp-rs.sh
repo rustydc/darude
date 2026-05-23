@@ -40,7 +40,7 @@ pkill -9 -f basic-chat 2>/dev/null || true
 sleep 1
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" DARUDE_FAKE_OPENAI=1 \
+DARUDE_WORKSPACE="$(pwd)" \
   "$BIN" > "$LOG" 2>&1 &
 PLATFORMD_PID=$!
 trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true" EXIT
@@ -64,12 +64,15 @@ echo "PASS: admin created via /setup"
 api() { curl -sf -b "$COOKIES" "$@"; }
 
 # Users land empty. Admin launches the chain explicitly:
-#   provider (with DARUDE_FAKE_OPENAI=1 secret) → enforcer →
-#   basic-chat. This exercises the two-hop caretaker chain the
-#   audit assertion below verifies.
-PROV_ID=$(launch_provider_fake "$COOKIES" "$PORT")
-[ -n "$PROV_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
-ENF_ID=$(launch_enforcer "$COOKIES" "$PORT" "$PROV_ID")
+#   llm-fake → enforcer → basic-chat. The two-hop caretaker chain
+#   (chat-caretaker → enforcer-caretaker → fake) is what the audit
+#   assertion below verifies. llm-fake is a tiny Rust grain that
+#   advertises llm.chat.v1 and returns "fake-echo: ..." responses
+#   without any network — replaces the old DARUDE_FAKE_OPENAI flag
+#   on the C++ provider.
+LLM_ID=$(launch_fake_llm "$COOKIES" "$PORT")
+[ -n "$LLM_ID" ] || { echo "FAIL: couldn't launch llm-fake"; tail -50 "$LOG"; exit 1; }
+ENF_ID=$(launch_enforcer "$COOKIES" "$PORT" "$LLM_ID")
 [ -n "$ENF_ID" ] || { echo "FAIL: couldn't launch enforcer"; tail -50 "$LOG"; exit 1; }
 CHAT_ID=$(launch_basic_chat "$COOKIES" "$PORT" "$ENF_ID")
 [ -n "$CHAT_ID" ] || { echo "FAIL: couldn't launch chat"; tail -50 "$LOG"; exit 1; }
@@ -123,9 +126,9 @@ STATUS=$(api "http://localhost:$PORT/api/instances" \
 echo "post-sever statuses: $STATUS"
 echo "$STATUS" | grep -q 'llm-enforcer=ready' \
   || { echo "FAIL: enforcer not still ready"; exit 1; }
-echo "$STATUS" | grep -q 'llm-openai-provider=ready' \
-  || { echo "FAIL: provider not still ready"; exit 1; }
-echo "PASS: enforcer and provider unaffected by chat's sever"
+echo "$STATUS" | grep -q 'llm-fake=ready' \
+  || { echo "FAIL: llm-fake not still ready"; exit 1; }
+echo "PASS: enforcer and llm-fake unaffected by chat's sever"
 
 kill -TERM $PLATFORMD_PID
 wait $PLATFORMD_PID 2>/dev/null || true

@@ -14,20 +14,20 @@ find_instance_by_app() {
     | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i.get('app_id')=='$app_id'][0])"
 }
 
-# Launch the llm-openai-provider, passing DARUDE_FAKE_OPENAI=1 as a
-# secret so it doesn't try to actually call OpenAI. Caller must be
-# admin (the launch endpoint gates secrets on admin). Echoes the
-# new instance id.
-launch_provider_fake() {
+# Launch the fake LLM grain. Wire-compatible with the real provider
+# (provides llm.chat.v1) but hardcoded fake-echo responses. No
+# secrets, no admin gate, no network — pure stand-in for tests.
+# Echoes the new instance id.
+launch_fake_llm() {
   local cookies="$1" port="$2"
   local pkg
-  pkg=$(find_package "$cookies" "$port" llm-openai-provider)
+  pkg=$(find_package "$cookies" "$port" llm-fake)
   if [ -z "$pkg" ]; then
-    echo "launch_provider_fake: provider package not in /api/apps" >&2
+    echo "launch_fake_llm: llm-fake package not in /api/apps" >&2
     return 1
   fi
   curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data '{"name":"llm-openai-provider","secrets":{"DARUDE_FAKE_OPENAI":"1"}}' \
+    --data '{"name":"llm-fake"}' \
     "http://localhost:$port/api/apps/$pkg/launch" \
     | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
 }

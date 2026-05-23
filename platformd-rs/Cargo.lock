@@ -308,6 +308,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-llm-fake"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-platformd"
 version = "0.0.0"
 dependencies = [

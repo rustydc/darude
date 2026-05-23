@@ -30,7 +30,7 @@ pkill -9 -f basic-chat 2>/dev/null || true
 sleep 1
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" DARUDE_FAKE_OPENAI=1 \
+DARUDE_WORKSPACE="$(pwd)" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true; rm -f $ACOOK $BCOOK" EXIT
@@ -50,9 +50,9 @@ curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
 echo "PASS: admin alice created"
 
 # Wait for alice's chat + provider + enforcer = 3 ready.
-PROV_ID=$(launch_provider_fake "$ACOOK" "$PORT")
-[ -n "$PROV_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
-ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$PROV_ID")
+LLM_ID=$(launch_fake_llm "$ACOOK" "$PORT")
+[ -n "$LLM_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
+ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$LLM_ID")
 [ -n "$ACHAT_ID" ] || { echo "FAIL: couldn't launch alice's chat"; tail -50 "$LOG"; exit 1; }
 for i in $(seq 1 20); do
   sleep 1

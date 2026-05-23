@@ -72,16 +72,13 @@ int main(int /*argc*/, char** /*argv*/) {
   }
   const char* keyEnv = std::getenv("OPENAI_API_KEY");
   std::string apiKey = keyEnv ? keyEnv : "";
-  const char* fakeEnv = std::getenv("DARUDE_FAKE_OPENAI");
-  bool fake = (fakeEnv && std::string(fakeEnv) == "1");
-
-  if (apiKey.empty() && !fake) {
+  // No DARUDE_FAKE_OPENAI here anymore — the test surface lives in
+  // llm-fake (a separate grain). The C++ provider always runs
+  // against real OpenAI; if OPENAI_API_KEY isn't set, calls will
+  // fail at the network layer with a useful error.
+  if (apiKey.empty()) {
     std::cerr << "openai-provider-cpp: OPENAI_API_KEY not set; "
-                 "provider will refuse real requests" << std::endl;
-  }
-  if (fake) {
-    std::cout << "openai-provider-cpp: FAKE mode (no real API calls)"
-              << std::endl;
+                 "calls to OpenAI will fail" << std::endl;
   }
 
   curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -100,7 +97,11 @@ int main(int /*argc*/, char** /*argv*/) {
     auto entries = req.initProvides(1);
     auto e = entries[0];
     e.setName("llm.chat.v1");
-    LlmChatV1::Client serverCap = kj::heap<LlmChatV1Impl>(apiKey, fake);
+    // Binary always runs the real-OpenAI path; tests construct
+    // LlmChatV1Impl with fake=true directly (see test_agent.cc /
+    // test_cap_ref.cc) without going through main().
+    LlmChatV1::Client serverCap =
+        kj::heap<LlmChatV1Impl>(apiKey, /*fake=*/false);
     e.setCap(kj::mv(serverCap));
   }
   // Send + wait for handshake. We don't need the `requires` set

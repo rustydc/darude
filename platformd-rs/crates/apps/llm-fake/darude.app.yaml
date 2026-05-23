@@ -1,0 +1,22 @@
+id: llm-fake
+name: Fake LLM (test)
+version: 0.1.0
+
+# A stand-in for the real llm-openai-provider with the same wire
+# interface (llm.chat.v1) but hardcoded "fake-echo: ..." responses.
+# Provisioned and bound by the e2e scripts so tests don't need
+# OpenAI keys or even network egress. Production users would never
+# launch this — they'd install the real provider.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
+
+routes: []
+
+provides:
+  - interface: llm.chat.v1
+    rights: [complete]
+
+permissions:
+  - owner
