@@ -20,8 +20,10 @@
 // impl on the platform side ports the TS withTag pattern.
 
 use anyhow::Result;
-use capnp::capability::FromClientHook;
-use darude_runtime::{connect_to_platform, llm_chat_v1};
+use capnp::capability::{FromClientHook, Promise};
+use capnp::private::capability::ClientHook;
+use capnp_rpc::pry;
+use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -34,6 +36,18 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// One cap the user offered into this grain via the powerbox.
+/// Stored grain-wide (basic-chat is per-user-owner; we don't try
+/// to per-user the stash because the AcceptCap.accept call doesn't
+/// carry user identity). On each agent() turn we package these
+/// back into OpaqueCap tools for the provider's loop.
+struct StashedCap {
+    cap: Box<dyn ClientHook>,
+    iface_id: u64,
+    label: String,
+    schema: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Message {
@@ -84,6 +98,128 @@ struct AppCtx {
     /// because `capnp::capability::Client` isn't Clone; we
     /// reconstruct typed clients on retrieval via add_ref.
     tagged: Rc<RefCell<HashMap<String, Box<dyn capnp::private::capability::ClientHook>>>>,
+    /// Caps the user has powerbox-offered into this chat. Included
+    /// in every agent() turn so the LLM can dispatch on them.
+    stash: Rc<RefCell<Vec<StashedCap>>>,
+}
+
+/// AcceptCap server. Each accept() call pushes one StashedCap onto
+/// the shared stash. The chat's send-message handler reads the
+/// stash on every turn and forwards it as the agent() tools list.
+struct AcceptCapImpl {
+    stash: Rc<RefCell<Vec<StashedCap>>>,
+}
+
+impl accept_cap::Server for AcceptCapImpl {
+    fn accept(
+        &mut self,
+        params: accept_cap::AcceptParams,
+        _: accept_cap::AcceptResults,
+    ) -> Promise<(), capnp::Error> {
+        let oc = pry!(pry!(params.get()).get_cap());
+        let iface_id = oc.get_interface_id();
+        let label = pry!(pry!(oc.get_label()).to_str()).to_string();
+        let schema = pry!(oc.get_schema()).to_vec();
+        // Extract the cap as a hook via any typed carrier.
+        let carrier: darude_runtime::bootstrap_api::Client =
+            pry!(oc.get_cap().get_as_capability());
+        let cap_hook = carrier.into_client_hook();
+        self.stash.borrow_mut().push(StashedCap {
+            cap: cap_hook,
+            iface_id,
+            label,
+            schema,
+        });
+        Promise::ok(())
+    }
+}
+
+/// Plain chat() — no tools. Returns (text, model, input_tokens,
+/// output_tokens). Mirrors the pre-stash behavior so existing e2e
+/// assertions (fake-echo shape, gpt-4o-mini-fake model name)
+/// keep passing when no caps have been offered.
+async fn send_chat(
+    llm: &llm_chat_v1::Client,
+    messages: &[Message],
+) -> Result<(String, String, u32, u32), String> {
+    let mut req = llm.chat_request();
+    {
+        let mut req_b = req.get().init_req();
+        let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+        for (i, m) in messages.iter().enumerate() {
+            let mut entry = msgs_b.reborrow().get(i as u32);
+            entry.set_role(role_for(m));
+            entry.set_content(&m.content);
+        }
+    }
+    let resp = req.send().promise.await.map_err(|e| e.to_string())?;
+    let r = resp.get().map_err(|e| e.to_string())?;
+    let inner = r.get_resp().map_err(|e| e.to_string())?;
+    Ok((
+        inner.get_text().map_err(|e| e.to_string())?.to_str().unwrap_or("").to_string(),
+        inner.get_model().map_err(|e| e.to_string())?.to_str().unwrap_or("").to_string(),
+        inner.get_input_tokens(),
+        inner.get_output_tokens(),
+    ))
+}
+
+/// agent() — pass the stashed caps as OpaqueCap tools. The provider's
+/// loop introspects each, lowers to LLM tool definitions, dispatches
+/// each tool_call dynamically. Returns the same shape send_chat does
+/// so callers don't branch on the response.
+async fn send_agent(
+    llm: &llm_chat_v1::Client,
+    stash: &Rc<RefCell<Vec<StashedCap>>>,
+    messages: &[Message],
+) -> Result<(String, String, u32, u32), String> {
+    let mut req = llm.agent_request();
+    {
+        let mut req_b = req.get().init_req();
+        // Messages.
+        let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+        for (i, m) in messages.iter().enumerate() {
+            let mut entry = msgs_b.reborrow().get(i as u32);
+            entry.set_role(role_for(m));
+            entry.set_content(&m.content);
+        }
+        // Tools: one OpaqueCap per stashed cap.
+        let s = stash.borrow();
+        let mut tools_b = req_b.reborrow().init_tools(s.len() as u32);
+        for (i, sc) in s.iter().enumerate() {
+            let mut oc = tools_b.reborrow().get(i as u32);
+            oc.set_interface_id(sc.iface_id);
+            oc.set_label(&sc.label);
+            oc.set_schema(&sc.schema);
+            oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
+        }
+        // Default model + leave temperature/maxSteps unset (provider
+        // applies its defaults).
+        req_b.set_temperature(f32::NAN);
+    }
+    let resp = req.send().promise.await.map_err(|e| e.to_string())?;
+    let r = resp.get().map_err(|e| e.to_string())?;
+    let inner = r.get_resp().map_err(|e| e.to_string())?;
+    let text = inner.get_text().map_err(|e| e.to_string())?.to_str().unwrap_or("").to_string();
+    let err = inner.get_error().map_err(|e| e.to_string())?.to_str().unwrap_or("");
+    if !err.is_empty() && text.is_empty() {
+        return Err(err.to_string());
+    }
+    // Sum token usage across the loop's steps.
+    let mut input_tokens: u32 = 0;
+    let mut output_tokens: u32 = 0;
+    for s in inner.get_steps().map_err(|e| e.to_string())?.iter() {
+        input_tokens = input_tokens.saturating_add(s.get_input_tokens());
+        output_tokens = output_tokens.saturating_add(s.get_output_tokens());
+    }
+    Ok((text, String::new(), input_tokens, output_tokens))
+}
+
+fn role_for(m: &Message) -> llm_chat_v1::Role {
+    match m.role.as_str() {
+        "system" => llm_chat_v1::Role::System,
+        "assistant" => llm_chat_v1::Role::Assistant,
+        _ => llm_chat_v1::Role::User,
+    }
 }
 
 async fn llm_for(
@@ -272,39 +408,41 @@ async fn handle(
                         return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
                     }
                 };
-                let mut req = llm.chat_request();
-                {
-                    let mut req_b = req.get().init_req();
-                    let mut msgs_b = req_b.reborrow().init_messages(msgs_snapshot.len() as u32);
-                    for (i, m) in msgs_snapshot.iter().enumerate() {
-                        let mut entry = msgs_b.reborrow().get(i as u32);
-                        entry.set_role(match m.role.as_str() {
-                            "system" => llm_chat_v1::Role::System,
-                            "assistant" => llm_chat_v1::Role::Assistant,
-                            _ => llm_chat_v1::Role::User,
-                        });
-                        entry.set_content(&m.content);
+                // Branch: if the user has offered any caps into this
+                // chat (via powerbox), use the agent() loop so the
+                // LLM can dispatch them as tools. Otherwise fall
+                // back to plain chat() — same wire shape, lower
+                // overhead, preserves the existing e2e behavior.
+                let has_tools = !ctx.stash.borrow().is_empty();
+                let (text, model, inp, out) = if has_tools {
+                    match send_agent(&llm, &ctx.stash, &msgs_snapshot).await {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            let mut users = ctx.users.borrow_mut();
+                            let conv =
+                                &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
+                            conv.messages.push(Message {
+                                role: "assistant".into(),
+                                content: format!("[error] {msg}"),
+                            });
+                            return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
+                        }
                     }
-                }
-                let reply = match req.send().promise.await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let mut users = ctx.users.borrow_mut();
-                        let conv = &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
-                        conv.messages.push(Message {
-                            role: "assistant".into(),
-                            content: format!("[error] {msg}"),
-                        });
-                        return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
+                } else {
+                    match send_chat(&llm, &msgs_snapshot).await {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            let mut users = ctx.users.borrow_mut();
+                            let conv =
+                                &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
+                            conv.messages.push(Message {
+                                role: "assistant".into(),
+                                content: format!("[error] {msg}"),
+                            });
+                            return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
+                        }
                     }
                 };
-                let r = reply.get().unwrap();
-                let inner = r.get_resp().unwrap();
-                let text = inner.get_text().unwrap().to_str().unwrap_or("").to_string();
-                let model = inner.get_model().unwrap().to_str().unwrap_or("").to_string();
-                let inp = inner.get_input_tokens();
-                let out = inner.get_output_tokens();
                 {
                     let mut users = ctx.users.borrow_mut();
                     let conv = &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
@@ -354,7 +492,20 @@ fn main() -> Result<()> {
     local.block_on(&rt, async {
         let socket_path = std::env::var("DARUDE_HTTP_SOCKET")
             .map_err(|_| anyhow::anyhow!("DARUDE_HTTP_SOCKET not set"))?;
-        let (requires, _handle) = connect_to_platform(vec![])
+
+        // Build the AcceptCap impl + shared stash up-front so we
+        // can hand the platform a real cap to register in our
+        // provides set. The stash is shared with AppCtx so the
+        // send-message handler can read it.
+        let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
+        let accept_impl = AcceptCapImpl { stash: stash.clone() };
+        let accept_client: accept_cap::Client = capnp_rpc::new_client(accept_impl);
+        let provides = vec![(
+            "accept_cap.v1".to_string(),
+            accept_client.into_client_hook(),
+        )];
+
+        let (requires, _handle) = connect_to_platform(provides)
             .await
             .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
         let llm: llm_chat_v1::Client = requires
@@ -364,6 +515,7 @@ fn main() -> Result<()> {
             users: Rc::new(RefCell::new(HashMap::new())),
             llm: Rc::new(RefCell::new(Some(llm))),
             tagged: Rc::new(RefCell::new(HashMap::new())),
+            stash,
         };
 
         let _ = std::fs::remove_file(&socket_path);

@@ -463,7 +463,7 @@ fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
     })
 }
 
-fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {
+pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {
     let path = db.with(|c| -> Result<String> {
         // Resolve instance_id → package's source_url, then read
         // the manifest off disk. The TS port stores manifest_json

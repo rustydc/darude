@@ -588,6 +588,17 @@ async fn route_api_instances(
             // route_path truthy means "has HTTP routes" → eligible for sharing.
             let owner_id = crate::owners::get_owner(&state.db, &e.instance_id).ok().flatten();
             let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
+            // Pluck the manifest's `provides:` interface names so
+            // the shell can filter which grains are valid powerbox
+            // targets (must provide accept_cap.v1) vs valid sources
+            // (must have at least one non-acceptCap interface).
+            // Missing/unreadable manifest → empty list rather than
+            // erroring the whole call.
+            let provides: Vec<String> = crate::rpc::offer::read_manifest_for_instance(
+                &state.db, &e.instance_id,
+            )
+            .map(|m| m.provides.into_iter().map(|p| p.interface).collect())
+            .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -599,6 +610,7 @@ async fn route_api_instances(
                 "route_url": e.route_host.as_ref().map(|h| format!(
                     "{}://{}.{}/", state.public_scheme, h, state.public_host
                 )),
+                "provides": provides,
             })
         })
         .collect();

@@ -21,7 +21,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::bootstrap_capnp::bootstrap_api;
+pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 
 /// What the platform handed back: each entry is the cap the app
