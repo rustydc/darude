@@ -12,6 +12,8 @@
 # a child caretaker that pre-binds the participant — the same shape
 # as llm.chat.v1's withTag().
 
+using TextWriter = import "text-writer.capnp".TextWriter;
+
 interface WaveV1 {
   # Mint a child cap that fixes the participant for every call
   # made through it. Per-user attribution without spamming the
@@ -54,19 +56,12 @@ interface WaveV1 {
   # Across multiple writer caps on the same blip there's no
   # cross-writer ordering — the bridge submits in whatever interleave
   # the runtime picks.
-  openBlipWriter @7 (req :OpenBlipWriterRequest) -> (writer :BlipWriter);
-
-  # A handle whose lifetime is one streaming session. Drop it (or
-  # have the broker sever it) and the bridge stops accepting
-  # appends through it. There is no explicit close — the cap going
-  # away IS the close.
-  interface BlipWriter {
-    # Append `text` at the end of the blip. The call resolves once
-    # the resulting delta has been submitted to the WaveletProvider;
-    # OT against concurrent edits happens server-side. Subsequent
-    # appends on the same writer wait for this one to return.
-    append @0 (text :Text) -> ();
-  }
+  # The returned cap implements TextWriter (shared with
+  # rustpad.v1.openWriter). Holding the cap holds the writer; drop
+  # it (or sever via broker) and the bridge stops accepting
+  # appends. There is no explicit close — the cap going away IS
+  # the close.
+  openBlipWriter @7 (req :OpenBlipWriterRequest) -> (writer :TextWriter);
 
   struct OpenBlipWriterRequest {
     waveId @0 :Text;

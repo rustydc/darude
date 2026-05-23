@@ -214,7 +214,10 @@ impl wave_v1::Server for WaveBridge {
             // chunks land in send order at the Wave side too.
             write_lock: Rc::new(tokio::sync::Mutex::new(())),
         };
-        let cap: wave_v1::blip_writer::Client = capnp_rpc::new_client(writer);
+        // openBlipWriter returns a TextWriter (shared interface;
+        // rustpad-bridge's openWriter returns the same type).
+        let cap: darude_wire::text_writer_capnp::text_writer::Client =
+            capnp_rpc::new_client(writer);
         results.get().set_writer(cap);
         Promise::ok(())
     }
@@ -393,13 +396,12 @@ mod urlencoding {
     }
 }
 
-/// BlipWriter cap — one writer = one in-flight stream of chunks
-/// into a specific blip. The shared `write_lock` serialises appends
-/// on this writer; capnp-rpc dispatches incoming calls in order, and
-/// the FIFO Mutex ensures each call's HTTP POST completes before the
-/// next acquires the lock. So chunks arrive at Wave in send order
-/// even though WaveletProvider would accept them in any order and OT
-/// the result.
+/// TextWriter impl bound to a specific Wave blip. The shared
+/// `write_lock` serialises appends on this writer; capnp-rpc
+/// dispatches incoming calls in order, and the FIFO Mutex ensures
+/// each call's HTTP POST completes before the next acquires the
+/// lock. So chunks arrive at Wave in send order even though
+/// WaveletProvider would accept them in any order and OT the result.
 ///
 /// No explicit close — the cap going away (caller dropped the
 /// reference, broker severed a caretaker) drops this struct, which
@@ -413,11 +415,11 @@ struct BlipWriterImpl {
     write_lock: Rc<tokio::sync::Mutex<()>>,
 }
 
-impl wave_v1::blip_writer::Server for BlipWriterImpl {
+impl darude_wire::text_writer_capnp::text_writer::Server for BlipWriterImpl {
     fn append(
         &mut self,
-        params: wave_v1::blip_writer::AppendParams,
-        _results: wave_v1::blip_writer::AppendResults,
+        params: darude_wire::text_writer_capnp::text_writer::AppendParams,
+        _results: darude_wire::text_writer_capnp::text_writer::AppendResults,
     ) -> Promise<(), capnp::Error> {
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         if text.is_empty() {

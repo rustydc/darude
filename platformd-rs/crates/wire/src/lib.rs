@@ -29,6 +29,9 @@ pub mod rustpad_v1_capnp {
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
+pub mod text_writer_capnp {
+    include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
+}
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
 }
@@ -56,6 +59,8 @@ pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
+pub const TEXT_WRITER_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 
@@ -81,6 +86,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "rustpad.v1" => Some((
             <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
             RUSTPAD_V1_SCHEMA,
+        )),
+        "text_writer.v1" => Some((
+            <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID,
+            TEXT_WRITER_SCHEMA,
         )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,

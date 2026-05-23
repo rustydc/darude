@@ -22,6 +22,7 @@ fn main() {
         "introspectable.capnp",
         "rustpad-v1.capnp",
         "shelf.capnp",
+        "text-writer.capnp",
         "wave-v1.capnp",
     ];
 
