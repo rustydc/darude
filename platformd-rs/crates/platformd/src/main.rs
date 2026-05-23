@@ -203,8 +203,18 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("apps/wave"),
     );
+    // Rustpad — real-time collaborative code editor, vendored from
+    // upstream. Same shape as wave: apps/rustpad/fetch.sh builds
+    // the server + frontend on the host before a user can launch
+    // (start.sh bails with a clear message if the artifacts are
+    // missing).
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("apps/rustpad"),
+    );
     tracing::info!(
-        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + wave packages)"
+        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + wave + rustpad packages)"
     );
     Ok(())
 }

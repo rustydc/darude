@@ -1,0 +1,62 @@
+#!/bin/bash
+# Rustpad launcher inside the darude sandbox.
+#
+#   1. bring up loopback in the per-instance netns (/sbin/ip via
+#      --ro-bind /usr; CAP_NET_ADMIN holds in our user namespace).
+#   2. cd to apps/rustpad so warp::fs::dir("dist") finds the assets.
+#   3. launch rustpad-server bound to TCP 127.0.0.1:3030.
+#   4. wait for the port to accept connections.
+#   5. socat-bridge UDS ↔ TCP for the platform proxy.
+#
+# `-T 86400` on socat: rustpad's WebSocket connections idle for the
+# duration of a pad-editing session; the default 0.5s half-close
+# timeout kills them prematurely (same fix as wave/start.sh).
+
+set -e
+
+APP=/darude/workspace/apps/rustpad
+SERVER="$APP/bin/rustpad-server"
+PORT=3030
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "rustpad: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -x "$SERVER" ]; then
+  echo "rustpad: server binary missing at $SERVER. Run apps/rustpad/fetch.sh on the host." >&2
+  exit 1
+fi
+if [ ! -d "$APP/dist" ]; then
+  echo "rustpad: frontend dist missing at $APP/dist. Run apps/rustpad/fetch.sh on the host." >&2
+  exit 1
+fi
+
+/sbin/ip link set lo up
+
+# Server reads `dist/` relative to cwd. The sandbox bind-mounts the
+# whole workspace read-only, so cd into the app dir directly.
+cd "$APP"
+
+PORT="$PORT" RUST_LOG=info "$SERVER" &
+SERVER_PID=$!
+
+for _ in $(seq 1 60); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $SERVER_PID 2>/dev/null; then
+    echo "rustpad: server exited before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 -d \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+wait -n $SERVER_PID $SOCAT_PID
+kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+exit 0
