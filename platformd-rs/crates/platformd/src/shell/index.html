@@ -99,6 +99,27 @@
     </tr></thead><tbody></tbody></table>
   </section>
 
+  <section id="tab-powerbox" hidden>
+    <h2>powerbox — hand caps between grains</h2>
+    <p class="status">
+      Pick a target (must advertise <code>accept_cap.v1</code> — e.g. a chat
+      grain) and a source (any grain you can use). The platform introduces
+      the source's primary interface to the target; the target stashes it
+      and surfaces it however it wants (the basic-chat exposes incoming
+      caps as LLM tools on the next message).
+    </p>
+    <div class="powerbox-form">
+      <label>target (the grain that accepts the cap)</label>
+      <select id="pb-target"></select>
+      <label>source (the grain whose cap you're handing over)</label>
+      <select id="pb-source"></select>
+      <label>label <span class="status">(optional — appears as the LLM's tool-name prefix)</span></label>
+      <input id="pb-label" placeholder="e.g. lunch plans" />
+      <button id="pb-offer">offer</button>
+      <div id="pb-result" class="status"></div>
+    </div>
+  </section>
+
   <section id="tab-share-links" hidden>
     <h2>share links</h2>
     <p class="status">Links you've created. Revoking a link severs the parent capability — every redemption descended from it dies transitively, audited as such.</p>
@@ -205,8 +226,8 @@
   }
   function buildNav() {
     const tabs = me.is_admin
-      ? ["instances", "capabilities", "audit", "share-links", "users"]
-      : ["instances", "capabilities", "audit", "share-links"];
+      ? ["instances", "capabilities", "audit", "share-links", "powerbox", "users"]
+      : ["instances", "capabilities", "audit", "share-links", "powerbox"];
     const nav = document.getElementById("nav");
     nav.innerHTML = "";
     for (const t of tabs) {
@@ -218,7 +239,7 @@
     }
   }
   function showTab(name) {
-    for (const t of ["instances", "capabilities", "audit", "share-links", "users"]) {
+    for (const t of ["instances", "capabilities", "audit", "share-links", "powerbox", "users"]) {
       const s = document.getElementById("tab-" + t);
       if (s) s.hidden = (t !== name);
     }
@@ -229,6 +250,7 @@
     if (name === "capabilities") loadCapabilities();
     if (name === "audit") loadAudit();
     if (name === "share-links") loadShareLinks();
+    if (name === "powerbox") loadPowerbox();
     if (name === "users") loadUsers();
   }
   function short(id) { return (id ?? "").slice(0, 8); }
@@ -503,6 +525,90 @@
       input.value = fullUrl;
       document.getElementById("share-link-result").hidden = false;
       input.focus(); input.select();
+    }
+  });
+
+  async function loadPowerbox() {
+    // Fetch /api/instances and split into:
+    //   targets = grains that advertise accept_cap.v1
+    //   sources = one row per (grain × offerable interface). A grain
+    //             that provides only accept_cap.v1 yields zero rows
+    //             (nothing offerable). A grain providing both
+    //             wave.v1 and shelf.v1 yields two rows so the user
+    //             picks which one to hand over.
+    const r = await fetch("/api/instances");
+    if (!r.ok) return;
+    const arr = await r.json();
+    const targets = arr.filter((i) => (i.provides || []).includes("accept_cap.v1"));
+    const targetSel = document.getElementById("pb-target");
+    const sourceSel = document.getElementById("pb-source");
+    targetSel.innerHTML = "";
+    sourceSel.innerHTML = "";
+    for (const i of targets) {
+      const opt = document.createElement("option");
+      opt.value = i.id;
+      opt.textContent = `${i.name} (${i.id.slice(0, 8)})`;
+      targetSel.appendChild(opt);
+    }
+    let sourceCount = 0;
+    for (const i of arr) {
+      // One row per advertised interface, including accept_cap.v1
+      // — offering a grain's acceptCap to another grain is a
+      // legitimate orchestration pattern. Non-acceptCap rows
+      // come first since they're the common case.
+      const provides = i.provides || [];
+      const ordered = [
+        ...provides.filter((p) => p !== "accept_cap.v1"),
+        ...provides.filter((p) => p === "accept_cap.v1"),
+      ];
+      for (const iface of ordered) {
+        const opt = document.createElement("option");
+        // Encode both grain id and interface in the value, joined
+        // by "|"; we split on submit. Interface names can't
+        // contain "|" so the split is safe.
+        opt.value = `${i.id}|${iface}`;
+        opt.textContent = `${i.name} (${i.id.slice(0, 8)}) — ${iface}`;
+        sourceSel.appendChild(opt);
+        sourceCount++;
+      }
+    }
+    const result = document.getElementById("pb-result");
+    if (targets.length === 0 && sourceCount === 0) {
+      result.textContent = "no acceptCap targets and no offerable sources yet";
+    } else if (targets.length === 0) {
+      result.textContent = "no grains expose accept_cap.v1 yet — install / boot one first";
+    } else if (sourceCount === 0) {
+      result.textContent = "no grains advertise an offerable interface";
+    } else {
+      result.textContent = "";
+    }
+  }
+
+  document.getElementById("pb-offer").addEventListener("click", async () => {
+    const target = document.getElementById("pb-target").value;
+    const raw = document.getElementById("pb-source").value;
+    const label = document.getElementById("pb-label").value.trim();
+    const result = document.getElementById("pb-result");
+    if (!target || !raw) {
+      result.textContent = "pick a target and source first";
+      return;
+    }
+    const [source, iface] = raw.split("|");
+    result.textContent = "...";
+    const body = { target, source, interface: iface };
+    if (label) body.label = label;
+    const r = await fetch("/api/powerbox/offer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) {
+      result.textContent = `offered ${source.slice(0, 8)}'s ${iface} → ${target.slice(0, 8)}` +
+        (label ? ` as "${label}"` : "");
+      document.getElementById("pb-label").value = "";
+    } else {
+      const t = await r.text();
+      result.textContent = `failed: ${t}`;
     }
   });
 

@@ -187,4 +187,84 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         results.get().set_cap(client);
         Promise::ok(())
     }
+
+    fn agent(
+        &mut self,
+        params: llm_chat_v1::AgentParams,
+        mut results: llm_chat_v1::AgentResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.ctx.broker.is_severed(&self.ctx.capability_id) {
+            self.audit(
+                AuditStatus::Revoked,
+                Some("capability severed".into()),
+                None,
+                None,
+                None,
+            );
+            return Promise::err(capnp::Error::failed(format!(
+                "capability {} has been revoked",
+                self.ctx.capability_id
+            )));
+        }
+        let upstream = self.wrapped();
+        let mut req = upstream.agent_request();
+        // set_req on the auto-generated wrapper copies the
+        // AgentRequest struct including the tools list of OpaqueCap
+        // — capnp's pointer copy threads each cap reference through
+        // to the upstream call, so tools the user offered to the
+        // chat (via /api/powerbox/offer) reach the provider intact.
+        let in_req = pry!(pry!(params.get()).get_req());
+        pry!(req.get().set_req(in_req));
+
+        let broker = self.ctx.broker.clone();
+        let cap_id = self.ctx.capability_id.clone();
+        let subject = self.ctx.subject_id.clone();
+        let session = self.ctx.session_id.clone();
+        Promise::from_future(async move {
+            match req.send().promise.await {
+                Ok(resp) => {
+                    let r = resp.get()?;
+                    let inner = r.get_resp()?;
+                    // Sum input/output tokens across the loop's
+                    // model-turn steps; the agent loop already
+                    // recorded them per turn.
+                    let mut total_in: u32 = 0;
+                    let mut total_out: u32 = 0;
+                    for s in inner.get_steps()?.iter() {
+                        total_in = total_in.saturating_add(s.get_input_tokens());
+                        total_out = total_out.saturating_add(s.get_output_tokens());
+                    }
+                    results.get().set_resp(inner)?;
+                    let _ = broker.audit(&AuditInput {
+                        caretaker_id: cap_id,
+                        subject_id: subject,
+                        session_id: session,
+                        interface: Some("llm.chat.v1".into()),
+                        operation: "agent".into(),
+                        model: None,
+                        input_tokens: Some(total_in),
+                        output_tokens: Some(total_out),
+                        status: AuditStatus::Ok,
+                        error: None,
+                    });
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = broker.audit(&AuditInput {
+                        caretaker_id: cap_id,
+                        subject_id: subject,
+                        session_id: session,
+                        interface: Some("llm.chat.v1".into()),
+                        operation: "agent".into(),
+                        model: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        status: AuditStatus::Error,
+                        error: Some(e.to_string()),
+                    });
+                    Err(e)
+                }
+            }
+        })
+    }
 }

@@ -10,6 +10,13 @@ routes:
   - path: /
     type: http
 
+provides:
+  # Opt in to the powerbox-offer flow: the user can hand caps to
+  # this chat via /api/powerbox/offer, which lands on
+  # AcceptCap.accept and gets stashed for the next agent() turn.
+  - interface: accept_cap.v1
+    rights: []
+
 requires:
   llm:
     interface: llm.chat.v1

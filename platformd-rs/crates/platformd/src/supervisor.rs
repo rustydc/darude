@@ -124,6 +124,16 @@ impl Supervisor {
         }
     }
 
+    pub fn db(&self) -> Db {
+        self.db.clone()
+    }
+    pub fn broker(&self) -> Arc<Broker> {
+        self.broker.clone()
+    }
+    pub fn providers(&self) -> ProvidersRegistry {
+        self.providers.clone()
+    }
+
     fn push_snapshot(&self, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {

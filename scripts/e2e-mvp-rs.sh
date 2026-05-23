@@ -22,11 +22,14 @@ LOG=${LOG:-/tmp/darude-rs-e2e.log}
 COOKIES=/tmp/darude-rs-e2e.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+source "$(dirname "$0")/lib-e2e.sh"
+
 if [ ! -x "$BIN" ]; then
   echo "rebuilding platformd..."
   (cd platformd-rs && cargo build --release --bin platformd --bins) || {
     echo "FAIL: cargo build"; exit 1; }
 fi
+ensure_cpp_provider_built
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true

@@ -78,8 +78,10 @@ fn chat_to_enforcer_to_provider_fake_mode() {
             let providers = providers.clone();
             let id = instance_id.to_string();
             tokio::task::spawn_local(async move {
-                let _ = darude_platformd_lib::rpc::serve_cap_socket(sock, broker, providers, id)
-                    .await;
+                let _ = darude_platformd_lib::rpc::serve_cap_socket(
+                    sock, broker, providers, id,
+                )
+                .await;
             });
         }
         wait_for_socks(&[
@@ -107,8 +109,25 @@ fn chat_to_enforcer_to_provider_fake_mode() {
             ],
             None,
         );
-        // Give the provider + enforcer a moment to handshake.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Give the provider + enforcer a moment to handshake. The
+        // provider is C++ — first start dynamically links libcapnp /
+        // libcurl / libstdc++ which takes a beat. We wait for the
+        // providers registry to actually see "llm.chat.v1" from the
+        // prov instance instead of using a fixed sleep.
+        for _ in 0..200 {
+            if providers.get("prov", "llm.chat.v1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            providers.get("prov", "llm.chat.v1").is_some(),
+            "provider didn't register llm.chat.v1 within 5s"
+        );
+        // Then a brief pause for the enforcer's bootstrap requires to
+        // resolve (the broker hands it the provider cap, which it
+        // stashes in upstream_holder).
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Act as the chat: connect to its cap.sock and do the
         // bootstrap handshake (no provides — chat is leaf-side).
@@ -240,7 +259,26 @@ fn workspace_target_release() -> PathBuf {
 }
 
 fn spawn_app(name: &str, sock: &std::path::Path, env: &[(&str, &str)], _: Option<()>) -> Child {
-    let bin = workspace_target_release().join(name);
+    // The OpenAI provider is C++; everything else is a Rust binary
+    // in target/release/. The C++ binary lives next to its sources
+    // under platformd-rs/cpp/llm-openai-provider/build/, built by
+    // the e2e scripts (or by hand). We assume it's present here —
+    // the test panics with a clear message if not.
+    let bin = if name == "llm-openai-provider" {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace = manifest_dir.parent().unwrap().parent().unwrap();
+        let p = workspace.join("cpp/llm-openai-provider/build/llm-openai-provider");
+        assert!(
+            p.exists(),
+            "missing C++ provider binary at {} — run \
+             `cd platformd-rs/cpp/llm-openai-provider && mkdir -p build && \
+             cd build && cmake -DFOUND_LIBATOMIC=ON .. && cmake --build . -j`",
+            p.display()
+        );
+        p
+    } else {
+        workspace_target_release().join(name)
+    };
     let mut cmd = Command::new(&bin);
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())

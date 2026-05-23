@@ -12,12 +12,37 @@ use darude_broker::{Broker, Db};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SupervisorCmd {
     /// Boot a freshly-installed instance. The supervisor's
     /// start_instance does manifest load + cap.sock + bwrap spawn.
     StartInstance(String),
+    /// Powerbox-offer: introduce `source` to `target` by calling
+    /// `target.acceptCap.accept(opaqueCap(source))`. Runs on the
+    /// supervisor's LocalSet because the providers registry is
+    /// !Send. The HTTP layer fires this and awaits the response
+    /// channel for the result.
+    OfferCap {
+        target: String,
+        source: String,
+        /// Which of the source's provided interfaces to introduce.
+        /// None means "pick the first non-acceptCap interface".
+        interface: Option<String>,
+        /// Human-readable label the user picked at offer time;
+        /// becomes OpaqueCap.label so the receiver can name the
+        /// cap (e.g. the LLM agent loop uses it as a tool-name
+        /// prefix to keep two waves of the same interface
+        /// distinguishable).
+        label: Option<String>,
+        /// Capability id of the user's own access grant to the
+        /// source (if any). Threaded into the introduction grant's
+        /// parent_id so revoking the user's source-access also
+        /// severs the introduced cap. None for owners.
+        parent_id: Option<String>,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Clone)]

@@ -588,6 +588,17 @@ async fn route_api_instances(
             // route_path truthy means "has HTTP routes" → eligible for sharing.
             let owner_id = crate::owners::get_owner(&state.db, &e.instance_id).ok().flatten();
             let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
+            // Pluck the manifest's `provides:` interface names so
+            // the shell can filter which grains are valid powerbox
+            // targets (must provide accept_cap.v1) vs valid sources
+            // (must have at least one non-acceptCap interface).
+            // Missing/unreadable manifest → empty list rather than
+            // erroring the whole call.
+            let provides: Vec<String> = crate::rpc::offer::read_manifest_for_instance(
+                &state.db, &e.instance_id,
+            )
+            .map(|m| m.provides.into_iter().map(|p| p.interface).collect())
+            .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -599,6 +610,7 @@ async fn route_api_instances(
                 "route_url": e.route_host.as_ref().map(|h| format!(
                     "{}://{}.{}/", state.public_scheme, h, state.public_host
                 )),
+                "provides": provides,
             })
         })
         .collect();
@@ -1532,6 +1544,90 @@ async fn route_by_host(
     route_grain_subdomain(axum::extract::State(state), headers, rebuilt).await
 }
 
+// --- Powerbox-offer -------------------------------------------------------
+
+/// Powerbox-offer endpoint. The user, while in the receiver grain's
+/// UI, picks a source grain to introduce. The receiver's frontend
+/// POSTs here; we validate ownership of both grains, then dispatch
+/// the actual capnp work to the supervisor's LocalSet (where
+/// ProvidersRegistry is reachable).
+#[derive(Deserialize)]
+struct PowerboxOfferPayload {
+    target: String,
+    source: String,
+    /// Optional explicit interface to offer. When the source grain
+    /// advertises multiple interfaces, the user picks which one
+    /// here (the shell's powerbox UI flattens its source picker
+    /// to one row per grain×interface so this is filled in).
+    /// Missing/empty defaults to the source's first non-acceptCap
+    /// interface, which is the typical case.
+    #[serde(default)]
+    interface: Option<String>,
+    /// Optional human-readable name for this offered cap. Lets the
+    /// user disambiguate multiple caps of the same interface
+    /// (e.g. "lunch plans" vs "groceries" — both wave.v1). Empty
+    /// or missing falls back to the source grain's display name.
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn route_api_powerbox_offer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PowerboxOfferPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // The user must hold a cap to both grains — anyone with access
+    // (owner OR share-granted) can pass it on. check_app_access_full
+    // walks owner rows + unrevoked share-grant chains.
+    let target_access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.target)
+            .ok()
+            .flatten();
+    if target_access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to target grain");
+    }
+    let source_access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
+            .ok()
+            .flatten();
+    if source_access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to source grain");
+    }
+    // Chain the new introduction grant under the user's source-side
+    // grant (if any) so revoking the original share transitively
+    // severs the introduction. None for owners — their access has
+    // no cap row, so the new grant lives independently.
+    let parent_id = source_access.and_then(|g| g.cap_id);
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "supervisor not running (test config)",
+        );
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::OfferCap {
+            target: body.target,
+            source: body.source,
+            interface: body.interface,
+            label: body.label,
+            parent_id,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // The shell — index + login flow.
@@ -1571,6 +1667,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
         .route("/shared/:token", get(route_shared_redeem))
+        // Powerbox-offer: the receiver-grain's frontend POSTs here
+        // when the user picks a source grain to introduce.
+        .route("/api/powerbox/offer", post(route_api_powerbox_offer))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/_handoff", get(route_handoff_issue))

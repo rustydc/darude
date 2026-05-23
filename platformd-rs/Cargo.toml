@@ -6,7 +6,6 @@ members = [
     "crates/sandbox",
     "crates/wire",
     "crates/runtime",
-    "crates/apps/llm-openai-provider",
     "crates/apps/llm-enforcer",
     "crates/apps/basic-chat",
     "crates/apps/wave-bridge",

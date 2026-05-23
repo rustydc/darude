@@ -119,6 +119,35 @@ async fn run() -> Result<()> {
                             }
                         }
                     }
+                    state::SupervisorCmd::OfferCap {
+                        target,
+                        source,
+                        interface,
+                        label,
+                        parent_id,
+                        respond,
+                    } => {
+                        // The offer needs ProvidersRegistry (!Send),
+                        // so we must run it here on the LocalSet.
+                        let db = sup.db();
+                        let broker = sup.broker();
+                        let providers = sup.providers();
+                        let result = rpc::offer_cap(
+                            rpc::OfferParams {
+                                target,
+                                source,
+                                interface,
+                                label,
+                                parent_id,
+                            },
+                            &db,
+                            &broker,
+                            &providers,
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = respond.send(result);
+                    }
                 }
             }
         });
@@ -161,10 +190,14 @@ fn maybe_seed_defaults(
     if already >= 2 {
         return Ok(None);
     }
+    // The provider is C++ — agent() needs capnp's SchemaLoader +
+    // DynamicCapability for runtime tool dispatch, which capnp-rust
+    // 0.20 doesn't expose. The wire stays plain capnp-rpc, so it
+    // connects to platformd over cap.sock the same as any Rust grain.
     let provider_pkg = install::install_app(
         db,
         workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/llm-openai-provider"),
+        &workspace_root.join("platformd-rs/cpp/llm-openai-provider"),
     )?;
     let provider_inst = install::create_instance(db, &provider_pkg, data_dir, Some("llm-openai-provider"))?;
 
