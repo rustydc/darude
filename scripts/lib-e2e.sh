@@ -1,3 +1,23 @@
+# Launch a basic-chat instance for the given cookie jar; echoes the
+# new instance id. The platform seeds basic-chat as a package on
+# first run; users used to auto-get one but now have to launch it.
+# llm.chat.v1 auto-binds to the enforcer singleton, so no explicit
+# bindings are needed.
+launch_basic_chat() {
+  local cookies="$1" port="$2"
+  local pkg
+  pkg=$(curl -sf -b "$cookies" "http://localhost:$port/api/apps" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([p['id'] for p in a if p['app_id']=='basic-chat'][0])")
+  if [ -z "$pkg" ]; then
+    echo "launch_basic_chat: basic-chat package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"basic-chat"}' \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
 # Ensure the C++ llm-openai-provider is built. cmake is run on first
 # use; subsequent calls only rebuild if sources changed. Called from
 # every e2e script before starting platformd, because the LLM

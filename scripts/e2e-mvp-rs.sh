@@ -63,7 +63,21 @@ echo "PASS: admin created via /setup"
 
 api() { curl -sf -b "$COOKIES" "$@"; }
 
-# Wait for all 3 instances ready.
+# Users land empty; launch basic-chat explicitly. The platform seeds
+# its package on first run, so it's already in /api/apps for the
+# launch endpoint. llm.chat.v1 auto-binds to the enforcer singleton.
+CHAT_PKG=$(api "http://127.0.0.1:$PORT/api/apps" \
+  | python3 -c "import sys,json;a=json.load(sys.stdin);print([p['id'] for p in a if p['app_id']=='basic-chat'][0])")
+[ -n "$CHAT_PKG" ] || { echo "FAIL: basic-chat package not in /api/apps"; tail -50 "$LOG"; exit 1; }
+LAUNCH=$(api -X POST -H 'content-type: application/json' \
+  --data '{"name":"basic-chat"}' \
+  "http://127.0.0.1:$PORT/api/apps/$CHAT_PKG/launch")
+CHAT_ID=$(echo "$LAUNCH" | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])")
+[ -n "$CHAT_ID" ] || { echo "FAIL: launch didn't return instanceId; got $LAUNCH"; exit 1; }
+echo "PASS: launched basic-chat as $CHAT_ID"
+
+# Wait for all 3 instances ready (provider + enforcer + the chat we
+# just launched).
 READY=0
 for i in $(seq 1 30); do
   sleep 1
@@ -73,9 +87,6 @@ for i in $(seq 1 30); do
 done
 [ "$READY" = "3" ] || { echo "FAIL: only $READY/3 ready"; tail -50 "$LOG"; exit 1; }
 echo "PASS: all three instances ready"
-
-CHAT_ID=$(api "http://127.0.0.1:$PORT/api/instances" \
-  | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i['name']=='basic-chat'][0])")
 
 # Send a message through the chain.
 REPLY=$(api -X POST -H 'content-type: application/json' \

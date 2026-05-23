@@ -661,12 +661,8 @@ fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
 }
 
 pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {
-    let path = db.with(|c| -> Result<String> {
-        // Resolve instance_id → package's source_url, then read
-        // the manifest off disk. The TS port stores manifest_json
-        // in the package row but only a stub; the real manifest
-        // file lives next to the source.
-        let source_url: String = c.query_row(
+    let source_url = db.with(|c| -> Result<String> {
+        let s: String = c.query_row(
             "SELECT p.source_url
              FROM app_instances i
              JOIN app_packages p ON p.id = i.package_id
@@ -674,13 +670,28 @@ pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest
             rusqlite::params![instance_id],
             |r| r.get(0),
         )?;
-        let path = source_url
-            .strip_prefix("file://")
-            .ok_or_else(|| anyhow!("non-file source_url: {source_url}"))?
-            .to_string();
-        Ok(path)
+        Ok(s)
     })?;
-    let manifest_path = std::path::Path::new(&path).join("darude.app.yaml");
+    read_manifest_from_source_url(&source_url)
+}
+
+pub fn read_manifest_for_package(db: &Db, package_id: &str) -> Result<Manifest> {
+    let source_url = db.with(|c| -> Result<String> {
+        let s: String = c.query_row(
+            "SELECT source_url FROM app_packages WHERE id = ?1",
+            rusqlite::params![package_id],
+            |r| r.get(0),
+        )?;
+        Ok(s)
+    })?;
+    read_manifest_from_source_url(&source_url)
+}
+
+fn read_manifest_from_source_url(source_url: &str) -> Result<Manifest> {
+    let path = source_url
+        .strip_prefix("file://")
+        .ok_or_else(|| anyhow!("non-file source_url: {source_url}"))?;
+    let manifest_path = std::path::Path::new(path).join("darude.app.yaml");
     let raw = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     parse_manifest(&raw)

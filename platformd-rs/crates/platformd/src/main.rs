@@ -253,7 +253,18 @@ fn maybe_seed_defaults(
         )?;
         Ok(())
     })?;
-    tracing::info!("seed: installed shared infrastructure (provider + enforcer)");
+    // Also install basic-chat as a *package* so it shows up in the
+    // shell's apps list ready to launch. We don't create an instance
+    // — users do that via POST /api/apps/:id/launch. This is the
+    // "users land empty" model: the platform comes with a catalog of
+    // installable apps; users explicitly pick what to run.
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/basic-chat"),
+    );
+
+    tracing::info!("seed: installed shared infrastructure (provider + enforcer) + basic-chat package");
     Ok(Some(enforcer_inst.instance_id))
 }
 
