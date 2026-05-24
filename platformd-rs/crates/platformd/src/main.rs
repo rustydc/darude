@@ -124,6 +124,10 @@ async fn run() -> Result<()> {
                         let db = sup.db();
                         let broker = sup.broker();
                         let providers = sup.providers();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter {
+                                sup: sup.clone(),
+                            });
                         let result = rpc::offer_cap(
                             rpc::OfferParams {
                                 target,
@@ -135,6 +139,7 @@ async fn run() -> Result<()> {
                             &db,
                             &broker,
                             &providers,
+                            starter,
                         )
                         .await
                         .map_err(|e| e.to_string());

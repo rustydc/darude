@@ -63,6 +63,7 @@ pub async fn offer_cap(
     db: &Db,
     broker: &Arc<Broker>,
     providers: &ProvidersRegistry,
+    starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
 ) -> Result<()> {
     let target = params.target;
     let source = params.source;
@@ -104,11 +105,9 @@ pub async fn offer_cap(
             .to_string(),
     };
 
-    // 2. Source's cap, target's accept_cap. Both come from the
-    // providers registry; both must already have handshaked.
-    let source_cap_hook = providers
-        .get(&source, &primary_iface)
-        .ok_or_else(|| anyhow!("source {source} has not registered {primary_iface}"))?;
+    // 2. Target's accept_cap (the receiver). The source cap is NOT
+    // pulled raw — we wrap it in a caretaker below so all the
+    // standard broker plumbing (audit, sever, save) applies.
     let target_accept_hook = providers
         .get(&target, "accept_cap.v1")
         .ok_or_else(|| anyhow!("target {target} does not provide accept_cap.v1"))?;
@@ -116,8 +115,10 @@ pub async fn offer_cap(
     // 3. Record a broker grant so the introduction shows up in the
     // audit trail and the user can revoke it later. Keyed by
     // display_tag = "powerbox:<source>" so the UI can recognize
-    // powerbox-mediated grants.
-    broker.grant_capability(&GrantParams {
+    // powerbox-mediated grants. The new cap id becomes the parent
+    // of the caretaker we mint below, so receiver-side calls
+    // attribute to this grant.
+    let intro_cap_id = broker.grant_capability(&GrantParams {
         subject_id: target.clone(),
         object_id: source.clone(),
         interface: primary_iface.clone(),
@@ -127,11 +128,68 @@ pub async fn offer_cap(
         display_tag: Some(format!("powerbox:{source}")),
     })?;
 
-    // 4. Construct the AcceptCap.accept call. The capnp method is
+    // 4. Wrap the source cap in a caretaker if one's registered for
+    // this interface. Pre-this-change the receiver got the raw
+    // provider hook, which meant every method call bypassed the
+    // broker — no audit, no sever check, no cap.save(). Routing
+    // through mint_caretaker fixes all three for any interface
+    // that has a caretaker impl.
+    //
+    // Fallback: if no caretaker exists for the interface (e.g.
+    // wave.v1, accept_cap.v1 — anything we haven't ported), deliver
+    // the raw provider hook with a warning. The broker introduction
+    // grant is still recorded (sever-at-grant still works); only
+    // per-call audit and cap.save() are missing. Adding the
+    // caretaker for that interface is the fix.
+    let cap_row = darude_broker::CapabilityRow {
+        id: intro_cap_id.clone(),
+        subject_id: target.clone(),
+        object_id: source.clone(),
+        interface: primary_iface.clone(),
+        rights_json: "[]".into(),
+        parent_id: params.parent_id.clone(),
+        logical: None,
+        display_tag: Some(format!("powerbox:{source}")),
+        created_at: 0,
+        expires_at: None,
+        revoked_at: None,
+    };
+    let lp = super::lazy_provider::LazyProvider::direct(
+        source.clone(),
+        primary_iface.clone(),
+        providers.clone(),
+        starter,
+    );
+    let offered_hook = match super::bootstrap::mint_caretaker(
+        broker,
+        &cap_row,
+        &target,
+        "powerbox", // session_id placeholder for audit attribution
+        lp,
+    ) {
+        Some(h) => h,
+        None => {
+            tracing::warn!(
+                iface = %primary_iface,
+                target = %target,
+                source = %source,
+                "powerbox: no caretaker for interface; delivering raw \
+                 hook (no per-call audit, no cap.save). Add a \
+                 caretaker for this interface to close the gap."
+            );
+            providers
+                .get(&source, &primary_iface)
+                .ok_or_else(|| {
+                    anyhow!("source {source} has not registered {primary_iface}")
+                })?
+        }
+    };
+
+    // 5. Construct the AcceptCap.accept call. The capnp method is
     // `accept(cap :OpaqueCap)`, so we fill the request's `cap`
     // field — an OpaqueCap struct — with the source's interface
-    // id, label (source grain id), inline CGR bytes, and the cap
-    // itself.
+    // id, label (source grain id), inline CGR bytes, and the
+    // caretaker-wrapped cap.
     let (type_id, schema_bytes) =
         darude_wire::schema_for_interface(&primary_iface).ok_or_else(|| {
             anyhow!("no schema registered for interface {primary_iface}")
@@ -143,7 +201,7 @@ pub async fn offer_cap(
         oc.set_interface_id(type_id);
         oc.set_label(&label);
         oc.set_schema(schema_bytes);
-        oc.reborrow().init_cap().set_as_capability(source_cap_hook);
+        oc.reborrow().init_cap().set_as_capability(offered_hook);
     }
     req.send()
         .promise
@@ -293,6 +351,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect("offer should succeed");
@@ -339,6 +399,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect("second offer should succeed");
@@ -439,6 +501,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect("offer should succeed");
@@ -562,6 +626,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect("pinned offer should succeed");
@@ -588,6 +654,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect_err("unadvertised interface should fail");
@@ -632,6 +700,8 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
             .await
             .expect("offering accept_cap.v1 explicitly should be allowed");
@@ -644,6 +714,140 @@ mod tests {
                     "explicit accept_cap.v1 pick should land as that iface"
                 );
             }
+        });
+    }
+
+    /// Offered caps of an interface with a registered caretaker
+    /// (llm.chat.v1) now arrive wrapped: the receiver can call
+    /// cap.save() to mint a SturdyRef, and per-call audit applies.
+    /// Pre-this-change those caps were raw hooks and save() hit the
+    /// raw provider's default "unimplemented."
+    #[test]
+    fn offered_llm_cap_supports_save() {
+        use capnp::capability::FromClientHook;
+        use capnp_rpc::new_client;
+        use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+        use darude_wire::persistent_capnp::persistent;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use tokio::task::LocalSet;
+
+        struct ChatStub;
+        impl llm_chat_v1::Server for ChatStub {}
+        impl darude_wire::persistent_capnp::persistent::Server for ChatStub {}
+
+        // AcceptCap stub that grabs the offered cap into a RefCell
+        // (as an LlmChatV1 client — get_as_capability needs a typed
+        // FromClientHook target). The test re-casts to Persistent
+        // afterward to call save().
+        struct Capture(Rc<RefCell<Option<llm_chat_v1::Client>>>);
+        impl darude_wire::accept_cap_capnp::accept_cap::Server for Capture {
+            fn accept(
+                &mut self,
+                params: darude_wire::accept_cap_capnp::accept_cap::AcceptParams,
+                _: darude_wire::accept_cap_capnp::accept_cap::AcceptResults,
+            ) -> capnp::capability::Promise<(), capnp::Error> {
+                let oc = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_cap());
+                let inner: llm_chat_v1::Client =
+                    capnp_rpc::pry!(oc.get_cap().get_as_capability());
+                *self.0.borrow_mut() = Some(inner);
+                capnp::capability::Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            // Manifest for the source advertises llm.chat.v1.
+            let tmp = std::env::temp_dir()
+                .join(format!("darude-offer-save-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(
+                tmp.join("darude.app.yaml"),
+                "id: src\nname: Source\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: llm.chat.v1\n    rights: []\n",
+            )
+            .unwrap();
+
+            let db = darude_broker::Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages (id, source_url, source_ref,
+                       resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg', ?1, 'local', 'local', '{}', 0)",
+                    rusqlite::params![format!("file://{}", tmp.display())],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO app_instances (id, package_id, name,
+                       state_path, route_path, status, created_at)
+                     VALUES ('source', 'pkg', 'src',
+                       '/tmp', '/x/', 'ready', 0)",
+                    [],
+                )
+                .unwrap();
+                for id in ["source", "target"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at)
+                         VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
+
+            let providers = ProvidersRegistry::new();
+            let chat: llm_chat_v1::Client = new_client(ChatStub);
+            providers.register("source", "llm.chat.v1", chat.into_client_hook());
+            let captured: Rc<RefCell<Option<llm_chat_v1::Client>>> =
+                Rc::new(RefCell::new(None));
+            let target_cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+                new_client(Capture(captured.clone()));
+            providers.register(
+                "target",
+                "accept_cap.v1",
+                target_cap.into_client_hook(),
+            );
+
+            offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    interface: None,
+                    label: None,
+                    parent_id: None,
+                },
+                &db,
+                &broker,
+                &providers,
+                Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
+            )
+            .await
+            .expect("offer should succeed");
+
+            // The receiver got a CARETAKER-wrapped cap. Cast to
+            // Persistent and call save(); the caretaker mints a
+            // SturdyRef. With raw delivery this would have errored
+            // with "unimplemented" because ChatStub's default save
+            // returns that.
+            let received = captured.borrow().clone().expect("accept fired");
+            let persistent_view: persistent::Client =
+                FromClientHook::new(received.into_client_hook());
+            let save_resp = persistent_view
+                .save_request()
+                .send()
+                .promise
+                .await
+                .expect("save on offered cap should succeed");
+            let token = save_resp.get().unwrap().get_token().unwrap().to_vec();
+            assert!(!token.is_empty());
         });
     }
 }

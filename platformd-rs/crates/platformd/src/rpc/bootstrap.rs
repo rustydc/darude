@@ -343,7 +343,7 @@ impl BootstrapApiImpl {
 /// Returns the wrapped client as a ClientHook (untyped). None means
 /// "no Rust caretaker registered for this interface" — currently
 /// only llm.chat.v1 is implemented; the others land as we add them.
-fn mint_caretaker(
+pub fn mint_caretaker(
     broker: &Arc<Broker>,
     cap: &CapabilityRow,
     subject: &str,
