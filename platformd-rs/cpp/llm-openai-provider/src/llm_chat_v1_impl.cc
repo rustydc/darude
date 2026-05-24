@@ -91,59 +91,18 @@ kj::Promise<void> LlmChatV1Impl::withTag(WithTagContext context) {
 }
 
 kj::Promise<void> LlmChatV1Impl::agent(AgentContext context) {
-  AgentConfig cfg{fake_, apiKey_, fakeScript_};
-  return handleAgent(cfg, context);
+  AgentConfig cfg{fake_, apiKey_, fakeScript_, {}};
+  return handleAgent(kj::mv(cfg), context);
 }
 
 kj::Promise<void> LlmChatV1Impl::agentStream(AgentStreamContext context) {
-  // Degraded streaming for v1: run the regular agent loop to
-  // completion, then call sink.append once with the full text so
-  // the wire shape is symmetric with llm-fake's real chunking.
-  // Real OpenAI SSE-streaming requires libcurl integration with
-  // kj's event loop + cross-thread sink dispatch — separate slice.
-  //
-  // We can't reuse handleAgent directly because its CallContext
-  // type is AgentContext (different params struct). Inline the
-  // essentials: read req + sink from agentStream's params, run
-  // the agent loop into an in-memory AgentResponse builder, copy
-  // it into the agentStream result, fire one sink.append at the
-  // end with the final text.
-  auto sink = context.getParams().getSink();
-  // The agent loop builds its result into an AgentResults
-  // (init_resp), but agentStream's results struct has the same
-  // resp field. We allocate a scratch MallocMessageBuilder for
-  // the AgentResponse, drive handleAgent against it via a small
-  // adapter context, then copy the result over.
-  //
-  // Simpler: just synthesize an AgentRequest from the streaming
-  // params and pipe through the existing agent loop with the same
-  // CallContextHook shape... actually too entangled. Easiest:
-  // dispatch through the local cap by sending an `agent()` call
-  // to ourselves.
-  auto self =
-      capnp::Capability::Client(kj::heap<LlmChatV1Impl>(apiKey_, fake_))
-          .castAs<LlmChatV1>();
-  auto inner = self.agentRequest();
-  inner.setReq(context.getParams().getReq());
-  return inner.send().then(
-      [sink = kj::mv(sink),
-       context = kj::mv(context)](capnp::Response<LlmChatV1::AgentResults> resp) mutable
-          -> kj::Promise<void> {
-        auto r = resp.getResp();
-        std::string text = r.getText().cStr();
-        context.getResults().setResp(r);
-        // One-shot append. We allow a tail of degraded "we got
-        // here in one chunk" behaviour; clients that want
-        // per-token streaming get it once the SSE-curl integration
-        // lands. llm-fake already exercises the chunked path so
-        // the chat-app's SSE pipeline is tested end-to-end.
-        if (text.empty()) {
-          return kj::READY_NOW;
-        }
-        auto req = sink.appendRequest();
-        req.setText(text);
-        return req.send().ignoreResult();
-      });
+  // Real streaming via openaiPostStream — agent.cc's realOpenAiStep
+  // checks cfg.sink and routes there when set. Per-token deltas
+  // are pushed to the sink as they arrive; the AgentResponse
+  // (with the full text + steps + token totals) lands in the
+  // result builder when the loop terminates.
+  AgentConfig cfg{fake_, apiKey_, fakeScript_, {}};
+  return handleAgentStream(kj::mv(cfg), context);
 }
 
 }  // namespace darude
