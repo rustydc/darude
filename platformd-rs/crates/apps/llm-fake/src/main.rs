@@ -63,6 +63,67 @@ impl llm_chat_v1::Server for FakeLlm {
         let _ = resp.init_steps(0);
         Promise::ok(())
     }
+
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        // Take the last user message and echo it back through the
+        // sink word-by-word with a small delay — visibly streams
+        // through the chat-app's SSE pipeline.
+        let req = pry!(pry!(params.get()).get_req());
+        let mut last_user = String::new();
+        let msgs = pry!(req.get_messages());
+        for i in (0..msgs.len()).rev() {
+            let m = msgs.get(i);
+            if matches!(pry!(m.get_role()), llm_chat_v1::Role::User) {
+                last_user = pry!(pry!(m.get_content()).to_str()).to_string();
+                break;
+            }
+        }
+        let sink: darude_wire::text_writer_capnp::text_writer::Client =
+            pry!(pry!(params.get()).get_sink());
+        let full = format!("fake-stream: {last_user}");
+        let chunks: Vec<String> = split_for_streaming(&full);
+        Promise::from_future(async move {
+            for chunk in &chunks {
+                let mut req = sink.append_request();
+                req.get().set_text(chunk);
+                if req.send().promise.await.is_err() {
+                    // Sink unreachable; stop early but still return
+                    // a valid AgentResponse so the caller can see
+                    // partial output in resp.text.
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            let mut resp = results.get().init_resp();
+            resp.set_text(&full);
+            resp.set_error("");
+            let _ = resp.init_steps(0);
+            Ok(())
+        })
+    }
+}
+
+/// Split a string for visible chunked streaming. Splits on
+/// whitespace, keeping the trailing space on each chunk so the
+/// receiver can append() and see words land sequentially without
+/// having to insert spaces themselves.
+fn split_for_streaming(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for c in s.chars() {
+        current.push(c);
+        if c == ' ' {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 fn now_millis() -> u128 {

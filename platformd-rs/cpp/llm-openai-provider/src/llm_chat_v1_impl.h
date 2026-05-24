@@ -27,6 +27,7 @@ class LlmChatV1Impl final : public LlmChatV1::Server {
   kj::Promise<void> chat(ChatContext context) override;
   kj::Promise<void> withTag(WithTagContext context) override;
   kj::Promise<void> agent(AgentContext context) override;
+  kj::Promise<void> agentStream(AgentStreamContext context) override;
 
  private:
   std::string apiKey_;
