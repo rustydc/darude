@@ -491,6 +491,276 @@ mod tests {
         });
     }
 
+    /// saveBy + restore round-trip through a real cap.sock session.
+    /// The consumer grain handshakes (gets `llm` cap), calls
+    /// `saveBy("llm")` to mint a token, then calls `restore(token)`
+    /// and exercises the recovered cap. Proves Phase 2 end-to-end.
+    #[test]
+    fn save_by_then_restore_round_trip() {
+        use crate::rpc::lazy_provider::InstanceStarter;
+        use std::cell::RefCell;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        // Same LateStarter shape as the wake-on-call test: the
+        // provider only registers once ensure_running is invoked.
+        struct LateStarter {
+            providers: ProvidersRegistry,
+            calls: RefCell<usize>,
+        }
+        impl InstanceStarter for LateStarter {
+            fn ensure_running<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
+                *self.calls.borrow_mut() += 1;
+                if self.providers.get("prov", "llm.chat.v1").is_none() {
+                    let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+                    self.providers.register(
+                        "prov",
+                        "llm.chat.v1",
+                        capnp::capability::FromClientHook::into_client_hook(stub),
+                    );
+                }
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let cons_sock = dir.join("cons.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for id in ["prov", "cons"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(Broker::new(db).unwrap());
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "cons".into(),
+                    object_id: "prov".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let starter = std::rc::Rc::new(LateStarter {
+                providers: providers.clone(),
+                calls: RefCell::new(0),
+            });
+            let starter_dyn: std::rc::Rc<dyn InstanceStarter> = starter.clone();
+
+            let sock = cons_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st = starter_dyn.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st, "cons".into()).await;
+            });
+            for _ in 0..50 {
+                if cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Connect, handshake, mint a token.
+            let stream = tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+
+            boot.handshake_request().send().promise.await.unwrap();
+
+            let save_resp = {
+                let mut req = boot.save_by_request();
+                req.get().set_logical("llm");
+                req.send().promise.await.unwrap()
+            };
+            let token = save_resp.get().unwrap().get_token().unwrap().to_vec();
+            assert!(!token.is_empty(), "token should be non-empty");
+
+            // Restore. The cap returned should be a fresh caretaker
+            // pointing at the same provider; calling chat() proves it.
+            let restore_resp = {
+                let mut req = boot.restore_request();
+                req.get().set_token(&token);
+                req.send().promise.await.unwrap()
+            };
+            let restored: llm_chat_v1::Client = restore_resp
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            let mut chat_req: capnp::capability::Request<
+                llm_chat_v1::chat_params::Owned,
+                llm_chat_v1::chat_results::Owned,
+            > = restored.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("via restore");
+            }
+            let resp = chat_req.send().promise.await.unwrap();
+            let text = resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: via restore");
+            assert!(
+                *starter.calls.borrow() >= 1,
+                "restored cap should also wake-on-call",
+            );
+
+            // Restoring an unknown token errors.
+            let mut req = boot.restore_request();
+            req.get().set_token(b"bogus");
+            let err = match req.send().promise.await {
+                Ok(_) => panic!("unknown token should fail"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("unknown token") || err.to_string().contains("restore"),
+                "unexpected error: {err}",
+            );
+        });
+    }
+
+    /// SaveBy persists with a parent_cap_id pointing at the handshake
+    /// grant. Severing that grant invalidates the token: restore
+    /// returns an error rather than yielding a usable cap.
+    #[test]
+    fn restore_fails_after_parent_severed() {
+        use crate::rpc::lazy_provider::NoopStarter;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let cons_sock = dir.join("cons.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for id in ["prov", "cons"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(Broker::new(db).unwrap());
+            let cap_id = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "cons".into(),
+                    object_id: "prov".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            // Pre-register so handshake/saveBy works.
+            let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+            providers.register("prov", "llm.chat.v1", stub.into_client_hook());
+            let st: std::rc::Rc<dyn crate::rpc::InstanceStarter> = std::rc::Rc::new(NoopStarter);
+
+            let sock = cons_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st_clone = st.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+            });
+            for _ in 0..50 {
+                if cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let stream = tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+            boot.handshake_request().send().promise.await.unwrap();
+
+            let mut req = boot.save_by_request();
+            req.get().set_logical("llm");
+            let token = req
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_token()
+                .unwrap()
+                .to_vec();
+
+            // Sever the underlying grant — the token's parent.
+            broker.sever(&cap_id, "owner revoked share").unwrap();
+
+            // Restore now fails.
+            let mut req = boot.restore_request();
+            req.get().set_token(&token);
+            let err = match req.send().promise.await {
+                Ok(_) => panic!("restore should fail after sever"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().to_lowercase().contains("sever")
+                    || err.to_string().contains("unknown"),
+                "expected sever-related error, got: {err}",
+            );
+        });
+    }
+
     fn tempdir() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("darude-rpc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();

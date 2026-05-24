@@ -35,6 +35,18 @@ pub struct GrantParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct SturdyRefRow {
+    pub token: String,
+    pub provider_id: String,
+    pub interface: String,
+    pub object_id: Option<String>,
+    pub owner_subject: String,
+    pub parent_cap_id: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AuditInput {
     pub caretaker_id: String,
     pub subject_id: String,
@@ -290,6 +302,99 @@ impl Broker {
         })
     }
 
+    /// Mint a SturdyRef token for (provider_id, interface) on behalf
+    /// of `owner_subject`. The `parent_cap_id` is the broker grant
+    /// that authorized this save — restore walks the parent chain to
+    /// detect revocation. Returns the opaque token (url-safe base64).
+    pub fn mint_sturdy_ref(
+        &self,
+        provider_id: &str,
+        interface: &str,
+        object_id: Option<&str>,
+        owner_subject: &str,
+        parent_cap_id: Option<&str>,
+    ) -> Result<String> {
+        use base64::Engine;
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("rng failure: {e}"))?;
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO sturdy_refs (
+                    token, provider_id, interface, object_id,
+                    owner_subject, parent_cap_id, created_at, last_used_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![
+                    token,
+                    provider_id,
+                    interface,
+                    object_id,
+                    owner_subject,
+                    parent_cap_id,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(token)
+    }
+
+    /// Look up a SturdyRef. Returns the row only if (a) the row
+    /// exists, (b) the requesting subject is the owner, and (c) the
+    /// parent_cap_id (if set) is not severed. The "owner" check is
+    /// per-instance for now — phase 3+ may relax via delegated
+    /// SturdyRef grants. Updates last_used_at on success.
+    pub fn restore_sturdy_ref(
+        &self,
+        token: &str,
+        requesting_subject: &str,
+    ) -> Result<Option<SturdyRefRow>> {
+        let row = self.db.with(|c| -> Result<Option<SturdyRefRow>> {
+            let mut stmt = c.prepare(
+                "SELECT token, provider_id, interface, object_id,
+                        owner_subject, parent_cap_id, created_at, last_used_at
+                 FROM sturdy_refs WHERE token = ?1",
+            )?;
+            let mut q = stmt.query(params![token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(SturdyRefRow {
+                    token: r.get(0)?,
+                    provider_id: r.get(1)?,
+                    interface: r.get(2)?,
+                    object_id: r.get(3)?,
+                    owner_subject: r.get(4)?,
+                    parent_cap_id: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_used_at: r.get(7)?,
+                })),
+                None => Ok(None),
+            }
+        })?;
+        let Some(row) = row else { return Ok(None) };
+        if row.owner_subject != requesting_subject {
+            return Ok(None);
+        }
+        if let Some(p) = &row.parent_cap_id {
+            if self.is_severed(p) {
+                return Ok(None);
+            }
+        }
+        let now = (self.now)();
+        let token = row.token.clone();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE sturdy_refs SET last_used_at = ?1 WHERE token = ?2",
+                params![now, token],
+            )?;
+            Ok(())
+        })?;
+        let mut row = row;
+        row.last_used_at = Some(now);
+        Ok(Some(row))
+    }
+
     pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
         self.listeners.lock().unwrap().push(Box::new(listener));
     }
@@ -463,6 +568,54 @@ mod tests {
             .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
             .unwrap();
         assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn sturdy_ref_mint_and_restore_roundtrip() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "llm.chat.v1", None, "owner-grain", Some(&parent))
+            .unwrap();
+        // The owner can restore.
+        let row = b
+            .restore_sturdy_ref(&token, "owner-grain")
+            .unwrap()
+            .expect("restore should succeed for owner");
+        assert_eq!(row.provider_id, "prov");
+        assert_eq!(row.interface, "llm.chat.v1");
+        assert_eq!(row.parent_cap_id.as_deref(), Some(parent.as_str()));
+        // Last-used got bumped.
+        assert!(row.last_used_at.is_some());
+    }
+
+    #[test]
+    fn sturdy_ref_rejects_non_owner() {
+        let b = fresh();
+        let token = b
+            .mint_sturdy_ref("prov", "llm.chat.v1", None, "alice", None)
+            .unwrap();
+        let r = b.restore_sturdy_ref(&token, "mallory").unwrap();
+        assert!(r.is_none(), "restore should reject non-owner");
+    }
+
+    #[test]
+    fn sturdy_ref_rejects_when_parent_severed() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "llm.chat.v1", None, "owner", Some(&parent))
+            .unwrap();
+        b.sever(&parent, "test").unwrap();
+        let r = b.restore_sturdy_ref(&token, "owner").unwrap();
+        assert!(r.is_none(), "restore should refuse after sever");
+    }
+
+    #[test]
+    fn sturdy_ref_unknown_token_returns_none() {
+        let b = fresh();
+        let r = b.restore_sturdy_ref("nope", "owner").unwrap();
+        assert!(r.is_none());
     }
 
     #[test]

@@ -107,6 +107,117 @@ impl bootstrap_api::Server for BootstrapApiImpl {
         }
         Promise::ok(())
     }
+
+    fn save_by(
+        &mut self,
+        params: bootstrap_api::SaveByParams,
+        mut results: bootstrap_api::SaveByResults,
+    ) -> Promise<(), capnp::Error> {
+        let logical = pry!(pry!(pry!(params.get()).get_logical()).to_str()).to_string();
+        // Look up the capability row keyed by (subject, logical).
+        // saveBy is intentionally restricted to handshake-time caps —
+        // those are the ones with a non-null `logical` column.
+        let cap = match self.broker.list_capabilities_for_subject(&self.instance_id) {
+            Ok(caps) => caps.into_iter().find(|c| c.logical.as_deref() == Some(&logical)),
+            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
+        };
+        let Some(cap) = cap else {
+            return Promise::err(capnp::Error::failed(format!(
+                "saveBy: no cap with logical '{logical}' for instance {}",
+                self.instance_id
+            )));
+        };
+        if self.broker.is_severed(&cap.id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "saveBy: cap '{logical}' has been revoked"
+            )));
+        }
+        match self.broker.mint_sturdy_ref(
+            &cap.object_id,
+            &cap.interface,
+            None,
+            &self.instance_id,
+            Some(&cap.id),
+        ) {
+            Ok(token) => {
+                results.get().set_token(token.as_bytes());
+                Promise::ok(())
+            }
+            Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
+        }
+    }
+
+    fn restore(
+        &mut self,
+        params: bootstrap_api::RestoreParams,
+        mut results: bootstrap_api::RestoreResults,
+    ) -> Promise<(), capnp::Error> {
+        let token_bytes = pry!(pry!(params.get()).get_token());
+        let token = match std::str::from_utf8(token_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => return Promise::err(capnp::Error::failed("restore: token not utf-8".into())),
+        };
+        let row = match self.broker.restore_sturdy_ref(&token, &self.instance_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Promise::err(capnp::Error::failed(
+                    "restore: unknown token, sever, or owner mismatch".into(),
+                ));
+            }
+            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
+        };
+        // Mint a fresh broker capability row to back the restored
+        // caretaker. parent_id chains to the original grant so a
+        // sever upstream cascades to this restored cap too.
+        let new_cap_id = match self.broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: self.instance_id.clone(),
+            object_id: row.provider_id.clone(),
+            interface: row.interface.clone(),
+            rights: vec![],
+            parent_id: row.parent_cap_id.clone(),
+            logical: None,
+            display_tag: Some(format!("restore:{}", &token[..8.min(token.len())])),
+        }) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
+        };
+        let cap_row = darude_broker::CapabilityRow {
+            id: new_cap_id,
+            subject_id: self.instance_id.clone(),
+            object_id: row.provider_id.clone(),
+            interface: row.interface.clone(),
+            rights_json: "[]".into(),
+            parent_id: row.parent_cap_id.clone(),
+            logical: None,
+            display_tag: None,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let provider = LazyProvider::new(
+            row.provider_id.clone(),
+            row.interface.clone(),
+            self.providers.clone(),
+            self.starter.clone(),
+        );
+        let hook = match mint_caretaker(
+            &self.broker,
+            &cap_row,
+            &self.instance_id,
+            &self.session_id,
+            provider,
+        ) {
+            Some(h) => h,
+            None => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "restore: no caretaker registered for interface {}",
+                    row.interface
+                )));
+            }
+        };
+        results.get().get_cap().set_as_capability(hook);
+        Promise::ok(())
+    }
 }
 
 /// Build a server-side caretaker for one (interface, capability_row).

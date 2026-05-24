@@ -21,6 +21,35 @@ interface BootstrapApi {
   # name it consumes ("llm.chat.v1"). The TS does it the same way.
   handshake @0 (provides :List(Entry)) -> (requires :List(Entry));
 
+  # Restore a SturdyRef previously minted via `saveBy`. The platform:
+  #   1. looks up the token in its sturdy_refs table,
+  #   2. checks the requesting grain owns the token,
+  #   3. checks the underlying broker grant is not severed,
+  #   4. wakes the provider grain via Supervisor.ensure_running if it
+  #      has hibernated (the returned caretaker is lazy-resolving,
+  #      so even after restore the provider may sleep until first
+  #      call — same machinery as the handshake-time caretakers),
+  #   5. returns a fresh caretaker pointing at the provider.
+  # The returned cap is opaque (capnp Capability) — the caller casts
+  # to the interface they expect (and stored knowledge of). Restore
+  # fails (returns a failed promise) on unknown token, sever, or
+  # owner mismatch.
+  restore @1 (token :Data) -> (cap :Capability);
+
+  # Persist a cap the platform vended at handshake time, keyed by
+  # its logical name. The platform mints an opaque random token and
+  # records (provider_id, interface, owner=this_grain, parent grant).
+  # Calling saveBy twice yields two distinct tokens that both
+  # resolve to the same cap — same shape as Cap'n Proto's standard
+  # Persistent.save (which permits non-deterministic tokens). The
+  # token is plain bytes — store it in your state dir, send it to
+  # another grain, whatever; restore(token) is the inverse.
+  #
+  # Limited to caps from `requires:` for now (i.e. handshake-time
+  # caps). Powerbox/offered caps will gain saveability in a later
+  # phase that wires Persistent into the caretaker dispatch.
+  saveBy @2 (logical :Text) -> (token :Data);
+
   struct Entry {
     name @0 :Text;             # interface name (for provides) /
                                 # logical name (for requires)

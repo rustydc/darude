@@ -21,6 +21,7 @@ fn main() {
         "change-listener.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "persistent.capnp",
         "rustpad-v1.capnp",
         "shelf.capnp",
         "text-writer.capnp",
