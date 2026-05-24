@@ -23,7 +23,6 @@ use darude_broker::{Broker, CapabilityRow};
 use darude_wire::bootstrap_capnp::bootstrap_api;
 use std::rc::Rc;
 
-use super::caretakers::{CaretakerCtx, LlmChatV1Caretaker};
 use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::providers::ProvidersRegistry;
 
@@ -340,15 +339,12 @@ impl BootstrapApiImpl {
 }
 
 /// Build a server-side caretaker for one (interface, capability_row).
-/// Returns the wrapped client as a ClientHook (untyped).
-///
-/// Dispatch:
-///   - Interfaces with a typed caretaker registered (rich audit:
-///     llm.chat.v1 records token counts) get the typed impl.
-///   - Everything else gets the GenericCaretaker — broker-membrane
-///     forwarding via raw ClientHook dispatch, no per-interface
-///     code in platformd. New interfaces in the ecosystem land
-///     with zero changes here.
+/// Always returns a GenericCaretaker — interface-agnostic broker-
+/// membrane forwarding. Audit records method_id + status; rich
+/// per-interface accounting (token counts, budget tracking) is the
+/// responsibility of dedicated enforcer grains in front of the
+/// provider, not of platformd. Keeping the platform interface-blind
+/// is the architectural property worth preserving here.
 pub fn mint_caretaker(
     broker: &Arc<Broker>,
     cap: &CapabilityRow,
@@ -356,37 +352,13 @@ pub fn mint_caretaker(
     session: &str,
     provider: LazyProvider,
 ) -> Option<Box<dyn ClientHook>> {
-    match cap.interface.as_str() {
-        // Typed override: token-count audit on every call. The
-        // generic caretaker would still work for llm.chat.v1, but
-        // would only record method-id-level audit; the typed one
-        // extracts model name + input_tokens + output_tokens.
-        "llm.chat.v1" => {
-            use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
-            let ctx = CaretakerCtx {
-                broker: broker.clone(),
-                capability_id: cap.id.clone(),
-                subject_id: subject.into(),
-                session_id: Some(session.into()),
-                display_tag: cap.display_tag.clone(),
-                provider,
-            };
-            let ct = LlmChatV1Caretaker::new(ctx);
-            let client: llm_chat_v1::Client = capnp_rpc::new_client(ct);
-            Some(client.into_client_hook())
-        }
-        // Default path: generic forwarding caretaker. Works for any
-        // interface, any method. Audit is method-id + status only.
-        _ => {
-            let g = super::generic_caretaker::GenericCaretaker {
-                broker: broker.clone(),
-                capability_id: cap.id.clone(),
-                subject_id: subject.into(),
-                session_id: Some(session.into()),
-                interface: cap.interface.clone(),
-                provider,
-            };
-            Some(g.into_client_hook())
-        }
-    }
+    let g = super::generic_caretaker::GenericCaretaker {
+        broker: broker.clone(),
+        capability_id: cap.id.clone(),
+        subject_id: subject.into(),
+        session_id: Some(session.into()),
+        interface: cap.interface.clone(),
+        provider,
+    };
+    Some(g.into_client_hook())
 }

@@ -4,18 +4,20 @@
 // method_id) to an upstream cap resolved lazily through
 // LazyProvider, while interposing:
 //   - sever check (broker.is_severed before every call)
-//   - audit emission (one row per forwarded call, status only —
-//     rich audit fields like token counts stay in typed caretaker
-//     overrides for the interfaces that care)
+//   - audit emission (one row per forwarded call, method id +
+//     status). Anything richer — token counts, model attribution,
+//     budget tracking — is the job of an enforcer grain in front
+//     of the provider, NOT of platformd. The platform stays
+//     interface-blind.
 //   - Persistent.save dispatch (mints a SturdyRef instead of
 //     forwarding) so cap.save() works on every saveable interface
 //     without per-interface plumbing
 //
 // This is what removes platformd's hardcoded knowledge of specific
 // interfaces. The old `mint_caretaker` had a `match cap.interface
-// { "llm.chat.v1" => ... }` — every new offerable interface needed
-// a 600-LOC hand-written caretaker. With this hook a new interface
-// is zero platformd code; the platform just wires it up generically.
+// { "llm.chat.v1" => ... }` — and the typed branch existed solely
+// to record llm-flavored audit fields (model name, token counts).
+// That's grain business, not platform business; it's gone now.
 //
 // new_call is allocated via capnp-rpc's local::Request (exposed by
 // the workspace fork at vendor/capnp-rpc) so we don't have to
