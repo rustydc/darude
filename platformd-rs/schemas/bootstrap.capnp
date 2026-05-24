@@ -45,9 +45,12 @@ interface BootstrapApi {
   # token is plain bytes — store it in your state dir, send it to
   # another grain, whatever; restore(token) is the inverse.
   #
-  # Limited to caps from `requires:` for now (i.e. handshake-time
-  # caps). Powerbox/offered caps will gain saveability in a later
-  # phase that wires Persistent into the caretaker dispatch.
+  # Limited to caps from `requires:` (handshake-time). The cleaner
+  # API is `cap.save()` directly: every saveable interface extends
+  # Persistent (see persistent.capnp + e.g. llm-chat-v1.capnp), so
+  # grains can call save() on the typed cap itself. saveBy stays
+  # because it's convenient when the grain wants to persist by
+  # logical name without keeping the cap around.
   saveBy @2 (logical :Text) -> (token :Data);
 
   # Persist a reference to one of the CALLING GRAIN's sub-objects.

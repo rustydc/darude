@@ -245,6 +245,7 @@ mod tests {
 
             struct Stub;
             impl llm_chat_v1::Server for Stub {}
+            impl darude_wire::persistent_capnp::persistent::Server for Stub {}
             let starter = Rc::new(CountingStarter {
                 calls: RefCell::new(0),
                 on_call: Box::new(move || {

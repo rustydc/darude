@@ -22,6 +22,7 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_broker::{AuditInput, AuditStatus, Broker};
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+use darude_wire::persistent_capnp::persistent;
 use std::sync::Arc;
 
 use super::lazy_provider::LazyProvider;
@@ -90,6 +91,54 @@ impl LlmChatV1Caretaker {
 /// shape so caretaker bodies can `?` on it.
 fn lazy_err(e: anyhow::Error) -> capnp::Error {
     capnp::Error::failed(format!("provider resolution failed: {e}"))
+}
+
+/// LlmChatV1 extends(Persistent), so every LlmChatV1::Server impl
+/// must also be a persistent::Server. The caretaker's save() is the
+/// one place this actually does work: it asks the broker to mint a
+/// SturdyRef pointing at THIS caretaker's underlying (provider,
+/// interface) pair, parented to this caretaker's broker capability
+/// row. Restore via `BootstrapApi.restore(token)` walks the same
+/// path as `saveBy`-minted tokens — both end up in the sturdy_refs
+/// table, both honor the parent-chain sever check.
+impl persistent::Server for LlmChatV1Caretaker {
+    fn save(
+        &mut self,
+        _params: persistent::SaveParams,
+        mut results: persistent::SaveResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.ctx.broker.is_severed(&self.ctx.capability_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "save: capability {} has been revoked",
+                self.ctx.capability_id
+            )));
+        }
+        match self.ctx.broker.mint_sturdy_ref(
+            &self.ctx.provider.provider_id,
+            &self.ctx.provider.interface,
+            // Carry through the sub-object marker if this caretaker
+            // is itself a sub-object cap (Phase 3). Re-saving a
+            // restored sub-object cap yields a token that points at
+            // the same (grain, objectId), not a new top-level one.
+            self.ctx
+                .provider
+                .object_id
+                .as_ref()
+                .map(|b| {
+                    use base64::Engine;
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+                })
+                .as_deref(),
+            &self.ctx.subject_id,
+            Some(&self.ctx.capability_id),
+        ) {
+            Ok(token) => {
+                results.get().set_token(token.as_bytes());
+                Promise::ok(())
+            }
+            Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
+        }
+    }
 }
 
 impl llm_chat_v1::Server for LlmChatV1Caretaker {

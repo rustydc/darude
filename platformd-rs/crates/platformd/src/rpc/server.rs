@@ -921,6 +921,140 @@ mod tests {
         });
     }
 
+    /// `cap.save()` directly on a typed cap: schema-level extends
+    /// gives LlmChatV1 a save() method, and the caretaker overrides
+    /// it to mint a SturdyRef token equivalent to saveBy. The
+    /// returned token round-trips through restore() and yields a
+    /// working cap.
+    #[test]
+    fn typed_cap_save_then_restore_round_trip() {
+        use crate::rpc::lazy_provider::NoopStarter;
+        use darude_wire::persistent_capnp::persistent;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let cons_sock = dir.join("cons.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for id in ["prov", "cons"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(Broker::new(db).unwrap());
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "cons".into(),
+                    object_id: "prov".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+            providers.register("prov", "llm.chat.v1", stub.into_client_hook());
+            let st: std::rc::Rc<dyn crate::rpc::InstanceStarter> = std::rc::Rc::new(NoopStarter);
+
+            let sock = cons_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st_clone = st.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+            });
+            for _ in 0..50 {
+                if cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let stream = tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+
+            let requires_resp = boot.handshake_request().send().promise.await.unwrap();
+            let requires = requires_resp.get().unwrap().get_requires().unwrap();
+            let llm: llm_chat_v1::Client =
+                requires.get(0).get_cap().get_as_capability().unwrap();
+
+            // Direct cap.save() — no logical name needed. The
+            // caretaker's persistent::Server impl handles dispatch.
+            // We cast through Persistent's typed client (the
+            // server-side dispatch routes by interface_id).
+            let persistent_view: persistent::Client =
+                capnp::capability::FromClientHook::new(llm.clone().into_client_hook());
+            let save_resp = persistent_view
+                .save_request()
+                .send()
+                .promise
+                .await
+                .unwrap();
+            let token = save_resp.get().unwrap().get_token().unwrap().to_vec();
+            assert!(!token.is_empty(), "save should yield a non-empty token");
+
+            // Restore the token; the resulting cap forwards chat
+            // through to EchoLlm, proving the wire is intact.
+            let mut req = boot.restore_request();
+            req.get().set_token(&token);
+            let restored: llm_chat_v1::Client = req
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            let mut chat_req: capnp::capability::Request<
+                llm_chat_v1::chat_params::Owned,
+                llm_chat_v1::chat_results::Owned,
+            > = restored.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("typed save");
+            }
+            let resp = chat_req.send().promise.await.unwrap();
+            let text = resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: typed save");
+        });
+    }
+
     fn tempdir() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("darude-rpc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
@@ -931,6 +1065,7 @@ mod tests {
     /// Used to prove the caretaker forward path works without
     /// involving a real OpenAI provider.
     struct EchoLlm;
+    impl darude_wire::persistent_capnp::persistent::Server for EchoLlm {}
     impl llm_chat_v1::Server for EchoLlm {
         fn chat(
             &mut self,

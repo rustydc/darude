@@ -539,6 +539,7 @@ mod tests {
             // chat impl shape via a fresh stub.
             struct ChatStub;
             impl darude_wire::llm_chat_v1_capnp::llm_chat_v1::Server for ChatStub {}
+            impl darude_wire::persistent_capnp::persistent::Server for ChatStub {}
             let chat_cap: darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client =
                 new_client(ChatStub);
             providers.register("source", "llm.chat.v1", chat_cap.into_client_hook());
