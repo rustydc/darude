@@ -2,22 +2,29 @@
 // packages/platformd/src/caretakers.ts.
 //
 // A caretaker is the server side of a capnp interface that wraps a
-// remote Client (the actual provider's cap, stashed in
-// ProvidersRegistry). Every method:
+// remote Client (the actual provider's cap). Every method:
 //   1. Calls broker.is_severed(cap_id); throws CapabilityRevoked if so.
-//   2. Forwards to the wrapped client.
+//   2. Resolves the upstream via LazyProvider (waking the provider
+//      grain if needed) and forwards.
 //   3. Audits the call (ok / error / revoked).
 //   4. Re-wraps any Capability returned, so the membrane stays
 //      transitive — apps never see a raw provider cap.
 //
+// As of the wake-on-call slice the caretaker no longer caches the
+// provider's ClientHook. Each forwarded method calls
+// `self.ctx.provider.resolve().await` to get a fresh hook, so a
+// hibernated/restarted provider re-binds transparently. The cost is
+// one hashmap lookup per call (the ProvidersRegistry is in-process).
+//
 // New interfaces get a new file/impl; never bypass step 4.
 
 use capnp::capability::{FromClientHook, Promise};
-use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_broker::{AuditInput, AuditStatus, Broker};
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 use std::sync::Arc;
+
+use super::lazy_provider::LazyProvider;
 
 /// Live context shared by every method on a caretaker. The capability
 /// id identifies the durable cap row this caretaker stands in for;
@@ -28,31 +35,36 @@ pub struct CaretakerCtx {
     pub subject_id: String,
     pub session_id: Option<String>,
     pub display_tag: Option<String>,
+    /// Lazy reference to the upstream provider's cap. Resolved per
+    /// call so provider restarts don't dangle the caretaker.
+    pub provider: LazyProvider,
+}
+
+impl CaretakerCtx {
+    fn clone_for_child(&self, capability_id: String, display_tag: Option<String>) -> Self {
+        Self {
+            broker: self.broker.clone(),
+            capability_id,
+            subject_id: self.subject_id.clone(),
+            session_id: self.session_id.clone(),
+            display_tag,
+            provider: self.provider.clone(),
+        }
+    }
 }
 
 pub struct LlmChatV1Caretaker {
     ctx: CaretakerCtx,
-    /// The wrapped target — typed Client to the actual provider's
-    /// llm.chat.v1 export, stashed by the platform's providers
-    /// registry. We hold the raw hook so with_tag can clone it
-    /// (capnp::capability::Client itself is !Clone).
-    wrapped_hook: Box<dyn ClientHook>,
 }
 
 impl LlmChatV1Caretaker {
-    pub fn new(ctx: CaretakerCtx, wrapped: llm_chat_v1::Client) -> Self {
-        Self {
-            ctx,
-            wrapped_hook: wrapped.into_client_hook(),
-        }
-    }
-
-    fn wrapped(&self) -> llm_chat_v1::Client {
-        FromClientHook::new(self.wrapped_hook.add_ref())
+    pub fn new(ctx: CaretakerCtx) -> Self {
+        Self { ctx }
     }
 
     fn audit(
         &self,
+        operation: &str,
         status: AuditStatus,
         error: Option<String>,
         model: Option<String>,
@@ -64,9 +76,7 @@ impl LlmChatV1Caretaker {
             subject_id: self.ctx.subject_id.clone(),
             session_id: self.ctx.session_id.clone(),
             interface: Some("llm.chat.v1".into()),
-            // Operation name matches the TS side ("complete") so the
-            // same e2e queries work against both implementations.
-            operation: "complete".into(),
+            operation: operation.into(),
             model,
             input_tokens,
             output_tokens,
@@ -74,6 +84,12 @@ impl LlmChatV1Caretaker {
             error,
         });
     }
+}
+
+/// Helper: convert a LazyProvider-resolution Result into a capnp Error
+/// shape so caretaker bodies can `?` on it.
+fn lazy_err(e: anyhow::Error) -> capnp::Error {
+    capnp::Error::failed(format!("provider resolution failed: {e}"))
 }
 
 impl llm_chat_v1::Server for LlmChatV1Caretaker {
@@ -84,6 +100,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
     ) -> Promise<(), capnp::Error> {
         if self.ctx.broker.is_severed(&self.ctx.capability_id) {
             self.audit(
+                "complete",
                 AuditStatus::Revoked,
                 Some("capability severed".into()),
                 None,
@@ -95,16 +112,19 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                 self.ctx.capability_id
             )));
         }
-        let upstream = self.wrapped();
-        let mut req = upstream.chat_request();
-        let in_req = pry!(pry!(params.get()).get_req());
-        pry!(req.get().set_req(in_req));
 
         let broker = self.ctx.broker.clone();
         let cap_id = self.ctx.capability_id.clone();
         let subject = self.ctx.subject_id.clone();
         let session = self.ctx.session_id.clone();
+        let provider = self.ctx.provider.clone();
+
         Promise::from_future(async move {
+            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
+            let mut req = upstream.chat_request();
+            let in_req = params.get()?.get_req()?;
+            req.get().set_req(in_req)?;
             match req.send().promise.await {
                 Ok(resp) => {
                     let r = resp.get()?;
@@ -172,17 +192,8 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
             Ok(id) => id,
             Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
         };
-        let child_ctx = CaretakerCtx {
-            broker: self.ctx.broker.clone(),
-            capability_id: child_cap_id,
-            subject_id: self.ctx.subject_id.clone(),
-            session_id: self.ctx.session_id.clone(),
-            display_tag: Some(tag),
-        };
-        let child = LlmChatV1Caretaker {
-            ctx: child_ctx,
-            wrapped_hook: self.wrapped_hook.add_ref(),
-        };
+        let child_ctx = self.ctx.clone_for_child(child_cap_id, Some(tag));
+        let child = LlmChatV1Caretaker::new(child_ctx);
         let client: llm_chat_v1::Client = capnp_rpc::new_client(child);
         results.get().set_cap(client);
         Promise::ok(())
@@ -195,6 +206,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
     ) -> Promise<(), capnp::Error> {
         if self.ctx.broker.is_severed(&self.ctx.capability_id) {
             self.audit(
+                "agentStream",
                 AuditStatus::Revoked,
                 Some("capability severed".into()),
                 None,
@@ -206,19 +218,23 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                 self.ctx.capability_id
             )));
         }
-        let upstream = self.wrapped();
-        let mut req = upstream.agent_stream_request();
-        let p = pry!(params.get());
-        let in_req = pry!(p.get_req());
-        let sink = pry!(p.get_sink());
-        pry!(req.get().set_req(in_req));
-        req.get().set_sink(sink);
 
         let broker = self.ctx.broker.clone();
         let cap_id = self.ctx.capability_id.clone();
         let subject = self.ctx.subject_id.clone();
         let session = self.ctx.session_id.clone();
+        let provider = self.ctx.provider.clone();
+
         Promise::from_future(async move {
+            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
+            let mut req = upstream.agent_stream_request();
+            let p = params.get()?;
+            let in_req = p.get_req()?;
+            let sink = p.get_sink()?;
+            req.get().set_req(in_req)?;
+            req.get().set_sink(sink);
+
             match req.send().promise.await {
                 Ok(resp) => {
                     let r = resp.get()?;
@@ -270,6 +286,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
     ) -> Promise<(), capnp::Error> {
         if self.ctx.broker.is_severed(&self.ctx.capability_id) {
             self.audit(
+                "agent",
                 AuditStatus::Revoked,
                 Some("capability severed".into()),
                 None,
@@ -281,21 +298,25 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
                 self.ctx.capability_id
             )));
         }
-        let upstream = self.wrapped();
-        let mut req = upstream.agent_request();
-        // set_req on the auto-generated wrapper copies the
-        // AgentRequest struct including the tools list of OpaqueCap
-        // — capnp's pointer copy threads each cap reference through
-        // to the upstream call, so tools the user offered to the
-        // chat (via /api/powerbox/offer) reach the provider intact.
-        let in_req = pry!(pry!(params.get()).get_req());
-        pry!(req.get().set_req(in_req));
 
         let broker = self.ctx.broker.clone();
         let cap_id = self.ctx.capability_id.clone();
         let subject = self.ctx.subject_id.clone();
         let session = self.ctx.session_id.clone();
+        let provider = self.ctx.provider.clone();
+
         Promise::from_future(async move {
+            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
+            let mut req = upstream.agent_request();
+            // set_req on the auto-generated wrapper copies the
+            // AgentRequest struct including the tools list of OpaqueCap
+            // — capnp's pointer copy threads each cap reference through
+            // to the upstream call, so tools the user offered to the
+            // chat (via /api/powerbox/offer) reach the provider intact.
+            let in_req = params.get()?.get_req()?;
+            req.get().set_req(in_req)?;
+
             match req.send().promise.await {
                 Ok(resp) => {
                     let r = resp.get()?;

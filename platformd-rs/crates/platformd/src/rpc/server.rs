@@ -15,17 +15,24 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 
 use super::bootstrap::BootstrapApiImpl;
+use super::lazy_provider::InstanceStarter;
 use super::providers::ProvidersRegistry;
 
 /// Listen on `socket_path`. Each accepted connection gets its own
 /// capnp-rpc session bound to a fresh BootstrapApiImpl. The future
 /// returns only on listener failure (or cancellation).
 ///
+/// `starter` is the wake-on-call hook: caretakers vended through this
+/// listener call it before forwarding a method, so providers that
+/// have hibernated (or never started) come up on first use. Tests
+/// pass `Rc::new(NoopStarter)`; production passes `SupervisorStarter`.
+///
 /// MUST be called from a tokio LocalSet — capnp-rpc types are !Send.
 pub async fn serve_cap_socket(
     socket_path: impl AsRef<Path>,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
+    starter: Rc<dyn InstanceStarter>,
     instance_id: String,
 ) -> Result<()> {
     let path = socket_path.as_ref();
@@ -46,9 +53,10 @@ pub async fn serve_cap_socket(
         };
         let broker = broker.clone();
         let providers = providers.clone();
+        let starter = starter.clone();
         let instance_id = instance_id.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = run_session(stream, broker, providers, instance_id).await {
+            if let Err(e) = run_session(stream, broker, providers, starter, instance_id).await {
                 tracing::warn!("cap-socket session ended: {e}");
             }
         });
@@ -59,6 +67,7 @@ async fn run_session(
     stream: tokio::net::UnixStream,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
+    starter: Rc<dyn InstanceStarter>,
     instance_id: String,
 ) -> Result<()> {
     let (read, write) = stream.into_split();
@@ -73,12 +82,13 @@ async fn run_session(
     let bootstrap_impl = BootstrapApiImpl {
         broker,
         providers,
+        starter,
         instance_id,
         session_id,
     };
     let bootstrap_client: bootstrap_api::Client = capnp_rpc::new_client(bootstrap_impl);
 
-    let mut rpc_system = RpcSystem::new(
+    let rpc_system = RpcSystem::new(
         Box::new(network),
         Some(capnp::capability::Client::new(
             bootstrap_client.into_client_hook(),
@@ -94,6 +104,7 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::lazy_provider::NoopStarter;
     use darude_broker::{Broker, Db, GrantParams};
     use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
     use std::time::Duration;
@@ -128,6 +139,7 @@ mod tests {
                     listener_sock,
                     listener_broker,
                     listener_providers,
+                    Rc::new(NoopStarter) as Rc<dyn InstanceStarter>,
                     listener_instance,
                 )
                 .await;
@@ -213,8 +225,9 @@ mod tests {
                 let s = prov_sock.clone();
                 let b = broker.clone();
                 let p = providers.clone();
+                let st: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, "prov".into()).await;
+                    let _ = serve_cap_socket(s, b, p, st, "prov".into()).await;
                 });
             }
             // Consumer listener.
@@ -222,8 +235,9 @@ mod tests {
                 let s = cons_sock.clone();
                 let b = broker.clone();
                 let p = providers.clone();
+                let st: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, "cons".into()).await;
+                    let _ = serve_cap_socket(s, b, p, st, "cons".into()).await;
                 });
             }
             for _ in 0..50 {
@@ -303,6 +317,177 @@ mod tests {
             let resp_struct = chat_resp.get().unwrap().get_resp().unwrap();
             let text = resp_struct.get_text().unwrap().to_str().unwrap();
             assert_eq!(text, "echo: hi");
+        });
+    }
+
+    /// Wake-on-call: the consumer's handshake completes BEFORE the
+    /// provider has registered. The caretaker's first chat() call is
+    /// what triggers the (test-supplied) starter, which then plugs the
+    /// provider hook into the registry. Proves the lazy-resolve path
+    /// end-to-end through a real capnp-rpc session.
+    #[test]
+    fn caretaker_wakes_provider_on_first_call() {
+        use crate::rpc::lazy_provider::InstanceStarter;
+        use std::cell::RefCell;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        // Starter that registers the provider hook the first time it's
+        // called. The test counts calls to assert wake-on-call vs cold
+        // dispatch.
+        struct LateStarter {
+            providers: ProvidersRegistry,
+            calls: RefCell<usize>,
+        }
+        impl InstanceStarter for LateStarter {
+            fn ensure_running<'a>(
+                &'a self,
+                _instance_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
+                *self.calls.borrow_mut() += 1;
+                if self.providers.get("prov", "llm.chat.v1").is_none() {
+                    let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+                    self.providers.register(
+                        "prov",
+                        "llm.chat.v1",
+                        capnp::capability::FromClientHook::into_client_hook(stub),
+                    );
+                }
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let cons_sock = dir.join("consumer.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for id in ["prov", "cons"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(Broker::new(db).unwrap());
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "cons".into(),
+                    object_id: "prov".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let starter = std::rc::Rc::new(LateStarter {
+                providers: providers.clone(),
+                calls: RefCell::new(0),
+            });
+            // Provider is NOT pre-registered. Crucially we don't
+            // start a listener for the provider — the test proves the
+            // caretaker's call triggers ensure_running, which is the
+            // hook the real Supervisor uses to spawn bwrap.
+
+            // Consumer listener only.
+            let starter_dyn: std::rc::Rc<dyn InstanceStarter> = starter.clone();
+            let cons_starter = starter_dyn.clone();
+            let cons_sock_clone = cons_sock.clone();
+            let cons_broker = broker.clone();
+            let cons_providers = providers.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(
+                    cons_sock_clone,
+                    cons_broker,
+                    cons_providers,
+                    cons_starter,
+                    "cons".into(),
+                )
+                .await;
+            });
+            for _ in 0..50 {
+                if cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let cons_stream =
+                tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = cons_stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut cons_rpc = RpcSystem::new(Box::new(net), None);
+            let cons_boot: bootstrap_api::Client =
+                cons_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(cons_rpc);
+
+            // Handshake completes immediately even though the provider
+            // is absent. Pre-wake refactor this would have blocked for
+            // 15s in providers.resolve before returning an empty
+            // requires list.
+            let resp = cons_boot
+                .handshake_request()
+                .send()
+                .promise
+                .await
+                .unwrap();
+            let requires = resp.get().unwrap().get_requires().unwrap();
+            assert_eq!(requires.len(), 1);
+            assert_eq!(*starter.calls.borrow(), 0, "starter not called yet");
+
+            let llm: llm_chat_v1::Client =
+                requires.get(0).get_cap().get_as_capability().unwrap();
+            let mut chat_req = llm.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("hi");
+            }
+            let chat_resp = chat_req.send().promise.await.unwrap();
+            let text = chat_resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: hi");
+            assert_eq!(*starter.calls.borrow(), 1, "starter called by chat()");
+
+            // A second call should still go through, exercising the
+            // resolve-per-call path. Starter called again
+            // (idempotent in real Supervisor; LateStarter just
+            // increments).
+            let mut chat_req = llm.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("bye");
+            }
+            let _ = chat_req.send().promise.await.unwrap();
+            assert_eq!(*starter.calls.borrow(), 2, "starter called on every call");
         });
     }
 

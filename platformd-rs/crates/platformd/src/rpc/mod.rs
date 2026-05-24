@@ -15,12 +15,15 @@
 
 pub mod bootstrap;
 pub mod caretakers;
+pub mod lazy_provider;
 pub mod offer;
 pub mod providers;
 pub mod server;
 
 #[allow(unused_imports)] // Will be used as the supervisor lands in slice 6.
 pub use offer::{offer_cap, OfferParams};
+#[allow(unused_imports)]
+pub use lazy_provider::{InstanceStarter, LazyProvider, NoopStarter};
 #[allow(unused_imports)]
 pub use providers::ProvidersRegistry;
 #[allow(unused_imports)]

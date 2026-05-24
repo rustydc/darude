@@ -28,8 +28,10 @@ use crate::install::read_instance_secrets;
 use crate::manifest::{
     manifest_command, manifest_egress, manifest_has_http, manifest_needs_rpc, parse as parse_manifest, Manifest,
 };
-use crate::rpc::ProvidersRegistry;
+use crate::rpc::{InstanceStarter, ProvidersRegistry};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
+use std::future::Future;
+use std::pin::Pin;
 
 #[derive(Debug, Clone)]
 pub struct AppInstanceRow {
@@ -251,9 +253,12 @@ impl Supervisor {
             let providers = self.providers.clone();
             let instance_id = row.id.clone();
             let sock = cap_socket_path.clone();
+            let starter: Rc<dyn InstanceStarter> =
+                Rc::new(SupervisorStarter { sup: self.clone() });
             tokio::task::spawn_local(async move {
                 if let Err(e) =
-                    crate::rpc::serve_cap_socket(sock, broker, providers, instance_id).await
+                    crate::rpc::serve_cap_socket(sock, broker, providers, starter, instance_id)
+                        .await
                 {
                     tracing::warn!("cap.sock listener exited: {e}");
                 }
@@ -406,6 +411,64 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Idempotent "make sure this grain is up." Returns immediately
+    /// if Ready, awaits the readiness Notify if Starting, otherwise
+    /// kicks off start_instance and waits. The wake-on-call path:
+    /// caretakers call this before forwarding so a hibernated/never-
+    /// started provider transparently comes up.
+    pub async fn ensure_running(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        // Fast path: already running.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            if matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                return Ok(());
+            }
+        }
+        // Slow path: state present but not Ready, OR no state at all.
+        // For the "state present, Starting/Stopping" case we just wait
+        // on the existing notify. For "state present, Stopped" we
+        // restart by calling start_instance again. For "no state" we
+        // load the row from the DB and start cold.
+        let needs_start = match self.state.borrow().get(instance_id).cloned() {
+            Some(s) => match *s.status.borrow() {
+                InstanceStatus::Starting => false, // someone else is starting it
+                InstanceStatus::Ready => false,    // already checked above; race
+                InstanceStatus::Stopped | InstanceStatus::Stopping => true,
+            },
+            None => true,
+        };
+        if needs_start {
+            let row = self
+                .row_by_id(instance_id)
+                .await
+                .ok_or_else(|| anyhow!("ensure_running: no such instance {instance_id}"))?;
+            self.start_instance(row).await?;
+        }
+        // Now wait for Ready.
+        let state = self
+            .state
+            .borrow()
+            .get(instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("ensure_running: state missing after start for {instance_id}"))?;
+        loop {
+            // Subscribe BEFORE reading status to avoid a missed-notify
+            // race: if the grain transitions to Ready between our read
+            // and the .await, the next notify still resolves us.
+            let waited = state.status_change.notified();
+            tokio::pin!(waited);
+            match *state.status.borrow() {
+                InstanceStatus::Ready => return Ok(()),
+                InstanceStatus::Stopped => {
+                    return Err(anyhow!(
+                        "ensure_running: instance {instance_id} stopped before becoming ready"
+                    ));
+                }
+                _ => {}
+            }
+            waited.await;
+        }
+    }
+
     fn mark_ready(&self, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
@@ -458,6 +521,25 @@ impl Supervisor {
         let rel = pathdiff::diff_paths(&path, &self.workspace_root)
             .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
         Ok(rel.to_string_lossy().into_owned())
+    }
+}
+
+/// `InstanceStarter` impl exposed to the cap.sock layer so caretakers
+/// can wake providers on demand without depending on the Supervisor
+/// type directly. Lives in supervisor.rs because the impl needs
+/// `Rc<Supervisor>` (for `ensure_running`'s `self: &Rc<Self>` shape).
+pub struct SupervisorStarter {
+    pub sup: Rc<Supervisor>,
+}
+
+impl InstanceStarter for SupervisorStarter {
+    fn ensure_running<'a>(
+        &'a self,
+        instance_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let sup = self.sup.clone();
+        let id = instance_id.to_string();
+        Box::pin(async move { sup.ensure_running(&id).await })
     }
 }
 

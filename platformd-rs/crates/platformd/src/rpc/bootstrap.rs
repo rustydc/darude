@@ -7,24 +7,33 @@ use std::sync::Arc;
 // built by walking the capabilities table for this subject; every row
 // with a logical name and a known interface yields a caretaker
 // pointing at the provider cap.
+//
+// As of the wake-on-call slice, the handshake no longer resolves the
+// provider's hook eagerly — it just hands back a LazyProvider-backed
+// caretaker. The first method call on that caretaker is what starts
+// the provider grain (if needed) and resolves the live hook. This
+// means a consumer can complete its handshake before its providers
+// have ever booted, which is what makes hibernation + lazy-restore
+// work.
 
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_broker::{Broker, CapabilityRow};
 use darude_wire::bootstrap_capnp::bootstrap_api;
-use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 use std::rc::Rc;
-use std::time::Duration;
 
 use super::caretakers::{CaretakerCtx, LlmChatV1Caretaker};
+use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::providers::ProvidersRegistry;
-
-const PROVIDER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BootstrapApiImpl {
     pub broker: Arc<Broker>,
     pub providers: ProvidersRegistry,
+    /// Wake-on-call hook. Caretakers minted in this session hold a
+    /// clone of this and call ensure_running before every forwarded
+    /// method.
+    pub starter: Rc<dyn InstanceStarter>,
     pub instance_id: String,
     /// Random per-connection id; threaded into the audit log so we can
     /// later cross-reference a chain of calls back to the HTTP session
@@ -56,58 +65,47 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             self.providers.register(&self.instance_id, &name, hook);
         }
 
-        // 2. Find this subject's bootstrap caps and build one
-        //    caretaker per (interface, logical) — same as
-        //    supervisor.ts listBootstrapCaps + the iteration below.
+        // 2. Find this subject's bootstrap caps. Each (interface,
+        //    logical) row becomes a caretaker wrapping a LazyProvider
+        //    — resolution happens on first method call, not here.
         let caps = match self.broker.list_capabilities_for_subject(&self.instance_id) {
             Ok(v) => v,
             Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
         };
 
-        let broker = self.broker.clone();
-        let providers = self.providers.clone();
-        let session = self.session_id.clone();
-        let subject = self.instance_id.clone();
-
-        Promise::from_future(async move {
-            let mut out: Vec<(String, Box<dyn ClientHook>)> = Vec::new();
-            for cap in caps {
-                let Some(logical) = cap.logical.clone() else {
-                    continue;
-                };
-                // Egress is sandbox-enforced, not caretaker-mediated.
-                if cap.interface == "egress" {
-                    continue;
-                }
-                let provider = providers
-                    .resolve(&cap.object_id, &cap.interface, PROVIDER_RESOLVE_TIMEOUT)
-                    .await;
-                let Some(provider) = provider else {
-                    tracing::warn!(
-                        instance = %subject,
-                        object = %cap.object_id,
-                        iface = %cap.interface,
-                        "bootstrap: provider did not export interface in time"
-                    );
-                    continue;
-                };
-                if let Some(hook) =
-                    mint_caretaker(&broker, &cap, &subject, &session, provider)
-                {
-                    out.push((logical, hook));
-                }
+        let mut out: Vec<(String, Box<dyn ClientHook>)> = Vec::new();
+        for cap in caps {
+            let Some(logical) = cap.logical.clone() else {
+                continue;
+            };
+            // Egress is sandbox-enforced, not caretaker-mediated.
+            if cap.interface == "egress" {
+                continue;
             }
-
-            let mut requires = results.get().init_requires(out.len() as u32);
-            for (i, (name, hook)) in out.into_iter().enumerate() {
-                let mut entry = requires.reborrow().get(i as u32);
-                entry.set_name(&name);
-                entry
-                    .get_cap()
-                    .set_as_capability(hook);
+            let provider = LazyProvider::new(
+                cap.object_id.clone(),
+                cap.interface.clone(),
+                self.providers.clone(),
+                self.starter.clone(),
+            );
+            if let Some(hook) = mint_caretaker(
+                &self.broker,
+                &cap,
+                &self.instance_id,
+                &self.session_id,
+                provider,
+            ) {
+                out.push((logical, hook));
             }
-            Ok(())
-        })
+        }
+
+        let mut requires = results.get().init_requires(out.len() as u32);
+        for (i, (name, hook)) in out.into_iter().enumerate() {
+            let mut entry = requires.reborrow().get(i as u32);
+            entry.set_name(&name);
+            entry.get_cap().set_as_capability(hook);
+        }
+        Promise::ok(())
     }
 }
 
@@ -120,7 +118,7 @@ fn mint_caretaker(
     cap: &CapabilityRow,
     subject: &str,
     session: &str,
-    provider_hook: Box<dyn ClientHook>,
+    provider: LazyProvider,
 ) -> Option<Box<dyn ClientHook>> {
     let ctx = CaretakerCtx {
         broker: broker.clone(),
@@ -128,11 +126,12 @@ fn mint_caretaker(
         subject_id: subject.into(),
         session_id: Some(session.into()),
         display_tag: cap.display_tag.clone(),
+        provider,
     };
     match cap.interface.as_str() {
         "llm.chat.v1" => {
-            let wrapped: llm_chat_v1::Client = FromClientHook::new(provider_hook);
-            let ct = LlmChatV1Caretaker::new(ctx, wrapped);
+            use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+            let ct = LlmChatV1Caretaker::new(ctx);
             let client: llm_chat_v1::Client = capnp_rpc::new_client(ct);
             Some(client.into_client_hook())
         }
