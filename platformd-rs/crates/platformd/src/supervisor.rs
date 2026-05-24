@@ -284,10 +284,13 @@ impl Supervisor {
             let sock = cap_socket_path.clone();
             let starter: Rc<dyn InstanceStarter> =
                 Rc::new(SupervisorStarter { sup: self.clone() });
+            let data_dir = self.data_dir.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) =
-                    crate::rpc::serve_cap_socket(sock, broker, providers, starter, instance_id)
-                        .await
+                    crate::rpc::serve_cap_socket(
+                        sock, broker, providers, starter, data_dir, instance_id,
+                    )
+                    .await
                 {
                     tracing::warn!("cap.sock listener exited: {e}");
                 }

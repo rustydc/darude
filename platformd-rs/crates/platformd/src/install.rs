@@ -228,6 +228,42 @@ pub fn grant_bindings(
     Ok(())
 }
 
+/// Auto-grant Spawn caps for any `requires:` entries in the
+/// manifest whose interface is "spawn.v1". Called at install time
+/// (and on launch) so the grain receives a Spawn cap from its
+/// next handshake. The object_id is the grain's own instance id
+/// (a self-reference, since platform-vended caps have no upstream
+/// grain); the logical name is whatever the manifest used so the
+/// grain's `requires.<name>` lookup works.
+pub fn grant_spawn_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    manifest: &Manifest,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &manifest.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "spawn.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            // Self-reference: spawn caps don't point at another
+            // grain. The handshake recognizes spawn.v1 and routes
+            // to a SpawnImpl regardless of object_id.
+            object_id: instance_id.into(),
+            interface: interface.clone(),
+            rights: vec![],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:spawn".into()),
+        })?;
+    }
+    Ok(())
+}
+
 pub fn set_instance_secret(db: &Db, instance_id: &str, env: &str, kind: &str, value: &[u8]) -> Result<()> {
     let now = wall_clock_millis();
     let name = format!("{instance_id}:{env}");

@@ -33,6 +33,7 @@ pub async fn serve_cap_socket(
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
     starter: Rc<dyn InstanceStarter>,
+    data_dir: std::path::PathBuf,
     instance_id: String,
 ) -> Result<()> {
     let path = socket_path.as_ref();
@@ -54,9 +55,10 @@ pub async fn serve_cap_socket(
         let broker = broker.clone();
         let providers = providers.clone();
         let starter = starter.clone();
+        let data_dir = data_dir.clone();
         let instance_id = instance_id.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = run_session(stream, broker, providers, starter, instance_id).await {
+            if let Err(e) = run_session(stream, broker, providers, starter, data_dir, instance_id).await {
                 tracing::warn!("cap-socket session ended: {e}");
             }
         });
@@ -68,6 +70,7 @@ async fn run_session(
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
     starter: Rc<dyn InstanceStarter>,
+    data_dir: std::path::PathBuf,
     instance_id: String,
 ) -> Result<()> {
     let (read, write) = stream.into_split();
@@ -83,6 +86,7 @@ async fn run_session(
         broker,
         providers,
         starter,
+        data_dir,
         instance_id,
         session_id,
     };
@@ -140,6 +144,7 @@ mod tests {
                     listener_broker,
                     listener_providers,
                     Rc::new(NoopStarter) as Rc<dyn InstanceStarter>,
+                    std::path::PathBuf::from("/tmp"),
                     listener_instance,
                 )
                 .await;
@@ -227,7 +232,7 @@ mod tests {
                 let p = providers.clone();
                 let st: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, st, "prov".into()).await;
+                    let _ = serve_cap_socket(s, b, p, st, std::path::PathBuf::from("/tmp"), "prov".into()).await;
                 });
             }
             // Consumer listener.
@@ -237,7 +242,7 @@ mod tests {
                 let p = providers.clone();
                 let st: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
                 tokio::task::spawn_local(async move {
-                    let _ = serve_cap_socket(s, b, p, st, "cons".into()).await;
+                    let _ = serve_cap_socket(s, b, p, st, std::path::PathBuf::from("/tmp"), "cons".into()).await;
                 });
             }
             for _ in 0..50 {
@@ -417,6 +422,7 @@ mod tests {
                     cons_broker,
                     cons_providers,
                     cons_starter,
+                    std::path::PathBuf::from("/tmp"),
                     "cons".into(),
                 )
                 .await;
@@ -582,7 +588,7 @@ mod tests {
             let p = providers.clone();
             let st = starter_dyn.clone();
             tokio::task::spawn_local(async move {
-                let _ = serve_cap_socket(sock, b, p, st, "cons".into()).await;
+                let _ = serve_cap_socket(sock, b, p, st, std::path::PathBuf::from("/tmp"), "cons".into()).await;
             });
             for _ in 0..50 {
                 if cons_sock.exists() {
@@ -720,7 +726,7 @@ mod tests {
             let p = providers.clone();
             let st_clone = st.clone();
             tokio::task::spawn_local(async move {
-                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+                let _ = serve_cap_socket(sock, b, p, st_clone, std::path::PathBuf::from("/tmp"), "cons".into()).await;
             });
             for _ in 0..50 {
                 if cons_sock.exists() {
@@ -841,7 +847,7 @@ mod tests {
             let p = providers.clone();
             let st_clone = st.clone();
             tokio::task::spawn_local(async move {
-                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+                let _ = serve_cap_socket(sock, b, p, st_clone, std::path::PathBuf::from("/tmp"), "cons".into()).await;
             });
             for _ in 0..50 {
                 if cons_sock.exists() {
@@ -973,7 +979,7 @@ mod tests {
             let p = providers.clone();
             let st_clone = st.clone();
             tokio::task::spawn_local(async move {
-                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+                let _ = serve_cap_socket(sock, b, p, st_clone, std::path::PathBuf::from("/tmp"), "cons".into()).await;
             });
             for _ in 0..50 {
                 if cons_sock.exists() {
@@ -1052,6 +1058,233 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert_eq!(text, "echo: typed save");
+        });
+    }
+
+    /// Handshake vends a Spawn cap when the spawner's manifest
+    /// declared `requires: { spawner: { interface: spawn.v1 } }`,
+    /// and calling spawn() on it creates a new app_instance row
+    /// + returns a working cap parented to the spawner's authority.
+    #[test]
+    fn spawn_cap_handshake_and_invoke() {
+        use darude_wire::spawn_capnp::spawn;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let spawner_sock = dir.join("spawner.sock");
+
+            // Target package: lives on disk so
+            // read_manifest_for_package can parse it. Provides
+            // llm.chat.v1 so spawn() has an interface to vend.
+            let target_pkg_dir = dir.join("target-pkg");
+            std::fs::create_dir_all(&target_pkg_dir).unwrap();
+            std::fs::write(
+                target_pkg_dir.join("darude.app.yaml"),
+                "id: targetapp\nname: Target\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: llm.chat.v1\n    rights: []\n",
+            )
+            .unwrap();
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages (id, source_url, source_ref,
+                       resolved_commit, manifest_json, created_at)
+                     VALUES ('target-pkg', ?1, 'local', 'local', '{}', 0)",
+                    rusqlite::params![format!("file://{}", target_pkg_dir.display())],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO objects (id, type, name, created_at)
+                     VALUES ('spawner', 'instance', 'spawner', 0)",
+                    [],
+                )
+                .unwrap();
+            });
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
+
+            // Pre-mint the spawn.v1 grant for the spawner — what
+            // install::grant_spawn_caps would do at install time.
+            // Logical name "spawner" matches what we'd put in the
+            // spawner's manifest's requires map.
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "spawner".into(),
+                    object_id: "spawner".into(), // self-ref convention
+                    interface: "spawn.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("spawner".into()),
+                    display_tag: Some("platform:spawn".into()),
+                })
+                .unwrap();
+
+            // Custom starter: instead of actually starting bwrap,
+            // pre-register a stub llm.chat.v1 cap under the new
+            // instance id the moment ensure_running is called.
+            // Captures the instance id so the test can verify it.
+            struct FakeBoot {
+                providers: ProvidersRegistry,
+            }
+            impl crate::rpc::lazy_provider::InstanceStarter for FakeBoot {
+                fn ensure_running<'a>(
+                    &'a self,
+                    instance_id: &'a str,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>,
+                > {
+                    let providers = self.providers.clone();
+                    let id = instance_id.to_string();
+                    Box::pin(async move {
+                        let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+                        providers.register(
+                            &id,
+                            "llm.chat.v1",
+                            FromClientHook::into_client_hook(stub),
+                        );
+                        Ok(())
+                    })
+                }
+                fn note_call_start(
+                    &self,
+                    _: &str,
+                ) -> Box<dyn crate::rpc::CallGuard> {
+                    Box::new(crate::rpc::NoopGuard)
+                }
+            }
+
+            let providers = ProvidersRegistry::new();
+            let starter: Rc<dyn crate::rpc::InstanceStarter> = Rc::new(FakeBoot {
+                providers: providers.clone(),
+            });
+            // Also need a no-op starter ahead of spawn time for
+            // the SPAWNER itself; the FakeBoot is what spawn() will
+            // call on the NEW instance. Spawner is never started
+            // by ensure_running (test connects directly).
+
+            // Spawner cap.sock listener. data_dir is real because
+            // spawn() will call create_instance which writes dirs.
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let sock = spawner_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st = starter.clone();
+            let dd = data_dir.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st, dd, "spawner".into()).await;
+            });
+            for _ in 0..50 {
+                if spawner_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Handshake: requires.spawner = a spawn.v1 cap.
+            let stream = tokio::net::UnixStream::connect(&spawner_sock)
+                .await
+                .unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+
+            let resp = boot.handshake_request().send().promise.await.unwrap();
+            let requires = resp.get().unwrap().get_requires().unwrap();
+            assert_eq!(requires.len(), 1);
+            assert_eq!(
+                requires.get(0).get_name().unwrap().to_str().unwrap(),
+                "spawner"
+            );
+            let spawner_cap: spawn::Client = requires
+                .get(0)
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            // Call spawn(target-pkg, llm.chat.v1). The FakeBoot
+            // starter registers the cap under the new instance id;
+            // spawn() resolves it, mints a caretaker, returns.
+            let mut req = spawner_cap.spawn_request();
+            {
+                let mut r = req.get();
+                r.set_package_id("target-pkg");
+                r.set_interface("llm.chat.v1");
+                r.set_params(b"");
+            }
+            let spawn_resp = req
+                .send()
+                .promise
+                .await
+                .expect("spawn should succeed");
+            let new_instance_id = spawn_resp
+                .get()
+                .unwrap()
+                .get_instance_id()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(!new_instance_id.is_empty());
+            let new_cap: llm_chat_v1::Client = spawn_resp
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            // The returned cap forwards through to EchoLlm.
+            let mut chat_req: capnp::capability::Request<
+                llm_chat_v1::chat_params::Owned,
+                llm_chat_v1::chat_results::Owned,
+            > = new_cap.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("via spawn");
+            }
+            let chat_resp = chat_req.send().promise.await.unwrap();
+            let text = chat_resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: via spawn");
+
+            // The broker recorded a row: new instance is owned by
+            // the spawner, parented to its spawn.v1 grant.
+            let intro: (String, Option<String>) = db.with(|c| {
+                c.query_row(
+                    "SELECT id, parent_id FROM capabilities
+                     WHERE subject_id = 'spawner'
+                       AND object_id = ?1
+                       AND interface = 'llm.chat.v1'",
+                    rusqlite::params![new_instance_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            });
+            assert!(intro.1.is_some(), "spawn grant should have parent_id");
         });
     }
 

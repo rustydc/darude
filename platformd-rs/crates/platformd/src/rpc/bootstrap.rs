@@ -33,6 +33,9 @@ pub struct BootstrapApiImpl {
     /// clone of this and call ensure_running before every forwarded
     /// method.
     pub starter: Rc<dyn InstanceStarter>,
+    /// Data dir root. Spawn caps need this to materialize new
+    /// instances' state/run directories via install::create_instance.
+    pub data_dir: std::path::PathBuf,
     pub instance_id: String,
     /// Random per-connection id; threaded into the audit log so we can
     /// later cross-reference a chain of calls back to the HTTP session
@@ -79,6 +82,26 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             };
             // Egress is sandbox-enforced, not caretaker-mediated.
             if cap.interface == "egress" {
+                continue;
+            }
+            // Platform-vended Spawn cap. Recognized by interface
+            // name; bypasses the providers-registry path because
+            // there's no upstream grain — SpawnImpl is hosted by
+            // platformd itself.
+            if cap.interface == "spawn.v1" {
+                use darude_wire::spawn_capnp::spawn;
+                let spawn_impl = super::spawner::SpawnImpl {
+                    db: self.broker.db(),
+                    broker: self.broker.clone(),
+                    providers: self.providers.clone(),
+                    starter: self.starter.clone(),
+                    data_dir: self.data_dir.clone(),
+                    spawner_instance_id: self.instance_id.clone(),
+                    authority_cap_id: cap.id.clone(),
+                    session_id: self.session_id.clone(),
+                };
+                let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
+                out.push((logical, client.into_client_hook()));
                 continue;
             }
             let provider = LazyProvider::new(

@@ -81,7 +81,12 @@ fn chat_to_enforcer_to_provider_fake_mode() {
                 std::rc::Rc::new(darude_platformd_lib::rpc::NoopStarter);
             tokio::task::spawn_local(async move {
                 let _ = darude_platformd_lib::rpc::serve_cap_socket(
-                    sock, broker, providers, starter, id,
+                    sock,
+                    broker,
+                    providers,
+                    starter,
+                    std::path::PathBuf::from("/tmp"),
+                    id,
                 )
                 .await;
             });

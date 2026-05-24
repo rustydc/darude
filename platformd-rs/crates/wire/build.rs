@@ -25,6 +25,7 @@ fn main() {
         "restorable.capnp",
         "rustpad-v1.capnp",
         "shelf.capnp",
+        "spawn.capnp",
         "text-writer.capnp",
         "wave-v1.capnp",
     ];
