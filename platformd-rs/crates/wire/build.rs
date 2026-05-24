@@ -22,6 +22,7 @@ fn main() {
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "persistent.capnp",
+        "restorable.capnp",
         "rustpad-v1.capnp",
         "shelf.capnp",
         "text-writer.capnp",

@@ -11,6 +11,18 @@
 // call goes through .resolve(), so a hibernated provider transparently
 // comes back up.
 //
+// Two flavors:
+//   - Direct: a handshake-time cap. `resolve` does ensure_running on
+//     the provider grain and looks up (provider_id, interface) in
+//     the providers registry.
+//   - SubObject: a Phase-3 sub-object cap reconstituted via the
+//     owning grain's restorable.v1 callback. `resolve` does the same
+//     ensure_running, fetches the grain's restorable cap, and calls
+//     `restore(objectId)` to get a fresh sub-object cap. This means
+//     every caretaker call costs one extra round-trip to the grain
+//     — acceptable for now; future work can cache the
+//     reconstituted cap until the grain restarts.
+//
 // !Send by design — lives on the same LocalSet as everything else
 // capnp-rpc.
 
@@ -20,6 +32,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use capnp::capability::FromClientHook;
 use capnp::private::capability::ClientHook;
 
 use super::providers::ProvidersRegistry;
@@ -40,8 +53,6 @@ pub trait InstanceStarter {
 }
 
 /// Test/standalone seam: never tries to start anything, just succeeds.
-/// Use when the caller has already arranged for the provider to be
-/// running (e.g. unit tests that wire up an EchoLlm impl directly).
 pub struct NoopStarter;
 
 impl InstanceStarter for NoopStarter {
@@ -59,10 +70,14 @@ pub struct LazyProvider {
     pub interface: String,
     pub providers: ProvidersRegistry,
     pub starter: Rc<dyn InstanceStarter>,
+    /// Sub-object marker. None = direct handshake cap (Phase 1/2).
+    /// Some(bytes) = Phase-3 sub-object — `resolve` reconstitutes via
+    /// the provider's restorable.v1 cap on every call.
+    pub object_id: Option<Vec<u8>>,
 }
 
 impl LazyProvider {
-    pub fn new(
+    pub fn direct(
         provider_id: impl Into<String>,
         interface: impl Into<String>,
         providers: ProvidersRegistry,
@@ -73,26 +88,88 @@ impl LazyProvider {
             interface: interface.into(),
             providers,
             starter,
+            object_id: None,
         }
     }
 
-    /// Ensure the provider grain is running, then look up its
-    /// registered cap for our interface. Returns a fresh ClientHook
-    /// every call — caretakers must call this on each forwarded
-    /// method, not cache.
+    pub fn sub_object(
+        provider_id: impl Into<String>,
+        interface: impl Into<String>,
+        object_id: Vec<u8>,
+        providers: ProvidersRegistry,
+        starter: Rc<dyn InstanceStarter>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            interface: interface.into(),
+            providers,
+            starter,
+            object_id: Some(object_id),
+        }
+    }
+
+    /// Backwards-compat constructor used by call sites that haven't
+    /// been updated to pick a flavor explicitly. Defaults to direct.
+    pub fn new(
+        provider_id: impl Into<String>,
+        interface: impl Into<String>,
+        providers: ProvidersRegistry,
+        starter: Rc<dyn InstanceStarter>,
+    ) -> Self {
+        Self::direct(provider_id, interface, providers, starter)
+    }
+
+    /// Ensure the provider grain is running, then resolve the cap.
+    /// For direct refs, look up (provider, interface) in the
+    /// providers registry. For sub-object refs, fetch the provider's
+    /// restorable.v1 cap and call `restore(objectId)` to get a fresh
+    /// sub-cap. Returns a new ClientHook every call.
     pub async fn resolve(&self) -> Result<Box<dyn ClientHook>> {
         self.starter.ensure_running(&self.provider_id).await?;
-        self.providers
-            .resolve(&self.provider_id, &self.interface, PROVIDER_RESOLVE_TIMEOUT)
+        match &self.object_id {
+            None => self
+                .providers
+                .resolve(&self.provider_id, &self.interface, PROVIDER_RESOLVE_TIMEOUT)
+                .await
+                .ok_or_else(|| {
+                    anyhow!(
+                        "provider {} did not register {} within {}s after wake",
+                        self.provider_id,
+                        self.interface,
+                        PROVIDER_RESOLVE_TIMEOUT.as_secs(),
+                    )
+                }),
+            Some(obj) => self.resolve_sub_object(obj).await,
+        }
+    }
+
+    async fn resolve_sub_object(&self, object_id: &[u8]) -> Result<Box<dyn ClientHook>> {
+        use darude_wire::restorable_capnp::restorable;
+        let restorable_hook = self
+            .providers
+            .resolve(&self.provider_id, "restorable.v1", PROVIDER_RESOLVE_TIMEOUT)
             .await
             .ok_or_else(|| {
                 anyhow!(
-                    "provider {} did not register {} within {}s after wake",
+                    "provider {} did not register restorable.v1 after wake — \
+                     sub-object SturdyRef can't be restored",
                     self.provider_id,
-                    self.interface,
-                    PROVIDER_RESOLVE_TIMEOUT.as_secs(),
                 )
-            })
+            })?;
+        let restorable: restorable::Client = FromClientHook::new(restorable_hook);
+        let mut req = restorable.restore_request();
+        req.get().set_object_id(object_id);
+        let resp = req
+            .send()
+            .promise
+            .await
+            .map_err(|e| anyhow!("grain restorable.restore failed: {e}"))?;
+        // Use a typed Client (any will do — the hook carries the
+        // dispatch) to extract the cap from the AnyPointer. We hand
+        // the underlying ClientHook back; the caller wraps it in
+        // whatever typed Client they expect.
+        let cap: restorable::Client = resp.get()?.get_cap().get_as_capability()?;
+        Ok(cap.into_client_hook())
     }
 }
 
@@ -125,7 +202,6 @@ mod tests {
     /// "lazy start + wait for handshake" sequence works.
     #[test]
     fn resolve_calls_starter_then_waits_for_registry() {
-        use capnp::capability::FromClientHook;
         use capnp_rpc::new_client;
         use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 
@@ -138,9 +214,6 @@ mod tests {
             let providers = ProvidersRegistry::new();
             let providers_for_starter = providers.clone();
 
-            // Starter "boots" the grain by registering a cap when
-            // called. In real life the supervisor would spawn bwrap;
-            // here we just simulate the post-handshake state.
             struct Stub;
             impl llm_chat_v1::Server for Stub {}
             let starter = Rc::new(CountingStarter {
@@ -157,7 +230,7 @@ mod tests {
             });
             let counted = starter.clone();
 
-            let lp = LazyProvider::new(
+            let lp = LazyProvider::direct(
                 "prov",
                 "llm.chat.v1",
                 providers.clone(),
@@ -165,16 +238,10 @@ mod tests {
             );
             let hook = lp.resolve().await.expect("resolve");
             assert_eq!(*counted.calls.borrow(), 1);
-            // Hook is usable — round-trip to the stub.
             let _client: llm_chat_v1::Client = FromClientHook::new(hook);
         });
     }
 
-    /// If the starter succeeds but the provider never registers, the
-    /// resolve eventually times out with a descriptive error. We use
-    /// a no-op starter and an empty registry, with the test's
-    /// PROVIDER_RESOLVE_TIMEOUT being too long to wait for in a unit
-    /// test — so this test is gated behind a feature/manual run.
     /// Skipped by default to keep `cargo test` fast.
     #[test]
     #[ignore = "intentionally waits for PROVIDER_RESOLVE_TIMEOUT"]
@@ -187,7 +254,7 @@ mod tests {
         local.block_on(&rt, async {
             let providers = ProvidersRegistry::new();
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            let lp = LazyProvider::new("prov", "llm.chat.v1", providers, starter);
+            let lp = LazyProvider::direct("prov", "llm.chat.v1", providers, starter);
             let err = match lp.resolve().await {
                 Ok(_) => panic!("expected timeout, got Ok"),
                 Err(e) => e,

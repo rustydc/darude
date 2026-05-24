@@ -147,6 +147,40 @@ impl bootstrap_api::Server for BootstrapApiImpl {
         }
     }
 
+    fn save_sub_object(
+        &mut self,
+        params: bootstrap_api::SaveSubObjectParams,
+        mut results: bootstrap_api::SaveSubObjectResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let interface = pry!(pry!(p.get_interface()).to_str()).to_string();
+        let object_id_bytes = pry!(p.get_object_id());
+        // Encode object_id as base64 so it fits cleanly in the
+        // sturdy_refs table's TEXT column. The grain hands us
+        // arbitrary bytes; restore decodes back before passing to
+        // restorable.restore.
+        use base64::Engine;
+        let object_id_str =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id_bytes);
+        // Provider for sub-object refs is the calling grain itself.
+        // No parent_cap_id: the grain is saving its own data, not a
+        // delegated cap. (If the cap was acquired via grant, future
+        // phases can thread the receiving grant's id here.)
+        match self.broker.mint_sturdy_ref(
+            &self.instance_id,
+            &interface,
+            Some(&object_id_str),
+            &self.instance_id,
+            None,
+        ) {
+            Ok(token) => {
+                results.get().set_token(token.as_bytes());
+                Promise::ok(())
+            }
+            Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
+        }
+    }
+
     fn restore(
         &mut self,
         params: bootstrap_api::RestoreParams,
@@ -166,6 +200,12 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             }
             Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
         };
+        // Sub-object refs go down a different path: ask the owning
+        // grain's restorable.v1 cap to reconstruct. The platform
+        // wraps the resulting cap in a caretaker (for audit/sever).
+        if let Some(obj_b64) = row.object_id.clone() {
+            return self.restore_sub_object(row, obj_b64, results);
+        }
         // Mint a fresh broker capability row to back the restored
         // caretaker. parent_id chains to the original grant so a
         // sever upstream cascades to this restored cap too.
@@ -211,6 +251,85 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             None => {
                 return Promise::err(capnp::Error::failed(format!(
                     "restore: no caretaker registered for interface {}",
+                    row.interface
+                )));
+            }
+        };
+        results.get().get_cap().set_as_capability(hook);
+        Promise::ok(())
+    }
+}
+
+impl BootstrapApiImpl {
+    /// Sub-object restore: mint a caretaker whose LazyProvider knows
+    /// how to call back into the owning grain's `restorable.v1` cap.
+    /// Every method on the returned caretaker triggers a fresh
+    /// `restorable.restore(objectId)` round-trip — that's what makes
+    /// the cap survive grain restarts. Cost: one extra call per
+    /// forwarded method, on top of the usual caretaker overhead.
+    fn restore_sub_object(
+        &mut self,
+        row: darude_broker::SturdyRefRow,
+        object_id_b64: String,
+        mut results: bootstrap_api::RestoreResults,
+    ) -> Promise<(), capnp::Error> {
+        use base64::Engine;
+        let object_id = match base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&object_id_b64)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "restore_sub_object: bad object_id encoding: {e}"
+                )));
+            }
+        };
+        let new_cap_id = match self.broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: self.instance_id.clone(),
+            object_id: row.provider_id.clone(),
+            interface: row.interface.clone(),
+            rights: vec![],
+            parent_id: row.parent_cap_id.clone(),
+            logical: None,
+            display_tag: Some(format!(
+                "restore-sub:{}",
+                &object_id_b64[..8.min(object_id_b64.len())]
+            )),
+        }) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
+        };
+        let cap_row = CapabilityRow {
+            id: new_cap_id,
+            subject_id: self.instance_id.clone(),
+            object_id: row.provider_id.clone(),
+            interface: row.interface.clone(),
+            rights_json: "[]".into(),
+            parent_id: row.parent_cap_id.clone(),
+            logical: None,
+            display_tag: None,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let lp = LazyProvider::sub_object(
+            row.provider_id.clone(),
+            row.interface.clone(),
+            object_id,
+            self.providers.clone(),
+            self.starter.clone(),
+        );
+        let hook = match mint_caretaker(
+            &self.broker,
+            &cap_row,
+            &self.instance_id,
+            &self.session_id,
+            lp,
+        ) {
+            Some(h) => h,
+            None => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "restore_sub_object: no caretaker for interface {}",
                     row.interface
                 )));
             }

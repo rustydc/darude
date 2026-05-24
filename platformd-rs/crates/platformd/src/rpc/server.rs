@@ -761,6 +761,154 @@ mod tests {
         });
     }
 
+    /// Phase 3: a grain saves one of its sub-objects via
+    /// saveSubObject(interface, objectId), gets a token, restores
+    /// it later, and the platform calls back into the grain's
+    /// restorable.v1 cap to reconstitute. The test grain hands
+    /// every restore-request the same chat impl, so a chat round-
+    /// trip on the restored cap proves the full path works.
+    #[test]
+    fn save_sub_object_round_trip_via_restorable() {
+        use crate::rpc::lazy_provider::NoopStarter;
+        use darude_wire::restorable_capnp::restorable;
+
+        // A restorable.v1 impl that returns an EchoLlm for any
+        // object_id. Real grains would key off the bytes; for the
+        // test the body doesn't matter — we just need the wire to
+        // round-trip.
+        struct RestorableImpl;
+        impl restorable::Server for RestorableImpl {
+            fn restore(
+                &mut self,
+                _params: restorable::RestoreParams,
+                mut results: restorable::RestoreResults,
+            ) -> capnp::capability::Promise<(), capnp::Error> {
+                let stub: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+                results
+                    .get()
+                    .get_cap()
+                    .set_as_capability(stub.into_client_hook());
+                capnp::capability::Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let cons_sock = dir.join("cons.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO objects (id, type, name, created_at) VALUES ('cons', 'instance', 'cons', 0)",
+                    [],
+                )
+                .unwrap();
+            });
+            let broker = Arc::new(Broker::new(db).unwrap());
+
+            // The consumer is ALSO the provider of restorable.v1 —
+            // grains save their OWN sub-objects. Pre-register the
+            // restorable impl so the platform can reach it.
+            let providers = ProvidersRegistry::new();
+            let restorable_cap: restorable::Client = capnp_rpc::new_client(RestorableImpl);
+            providers.register(
+                "cons",
+                "restorable.v1",
+                restorable_cap.into_client_hook(),
+            );
+
+            let st: std::rc::Rc<dyn crate::rpc::InstanceStarter> = std::rc::Rc::new(NoopStarter);
+
+            let sock = cons_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st_clone = st.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st_clone, "cons".into()).await;
+            });
+            for _ in 0..50 {
+                if cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let stream = tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+            boot.handshake_request().send().promise.await.unwrap();
+
+            // Mint a sub-object token. ObjectId = arbitrary bytes
+            // ("row-42") that only the grain interprets.
+            let mut req = boot.save_sub_object_request();
+            req.get().set_interface("llm.chat.v1");
+            req.get().set_object_id(b"row-42");
+            let token = req
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_token()
+                .unwrap()
+                .to_vec();
+
+            // Restore. Platform mints a caretaker whose every chat()
+            // call back-asks the grain's restorable.v1 for the cap,
+            // then forwards through it.
+            let mut req = boot.restore_request();
+            req.get().set_token(&token);
+            let restored: llm_chat_v1::Client = req
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            let mut chat_req: capnp::capability::Request<
+                llm_chat_v1::chat_params::Owned,
+                llm_chat_v1::chat_results::Owned,
+            > = restored.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("sub-obj");
+            }
+            let resp = chat_req.send().promise.await.unwrap();
+            let text = resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: sub-obj");
+        });
+    }
+
     fn tempdir() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("darude-rpc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();

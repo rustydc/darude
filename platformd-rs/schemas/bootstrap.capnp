@@ -50,6 +50,16 @@ interface BootstrapApi {
   # phase that wires Persistent into the caretaker dispatch.
   saveBy @2 (logical :Text) -> (token :Data);
 
+  # Persist a reference to one of the CALLING GRAIN's sub-objects.
+  # `interface` is the capnp interface the sub-object exposes (so
+  # restore knows what to cast to); `objectId` is grain-defined
+  # opaque bytes — a row key, document id, whatever the grain needs
+  # to reconstruct the cap later. The grain must advertise
+  # `provides: restorable.v1` so the platform has a callback to
+  # route restore() through. The minted token's provider_id is the
+  # calling grain itself.
+  saveSubObject @3 (interface :Text, objectId :Data) -> (token :Data);
+
   struct Entry {
     name @0 :Text;             # interface name (for provides) /
                                 # logical name (for requires)
