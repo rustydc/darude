@@ -90,6 +90,8 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             // platformd itself.
             if cap.interface == "spawn.v1" {
                 use darude_wire::spawn_capnp::spawn;
+                let allow_packages =
+                    super::spawner::parse_spawn_allowlist(&cap.rights_json);
                 let spawn_impl = super::spawner::SpawnImpl {
                     db: self.broker.db(),
                     broker: self.broker.clone(),
@@ -98,6 +100,7 @@ impl bootstrap_api::Server for BootstrapApiImpl {
                     data_dir: self.data_dir.clone(),
                     spawner_instance_id: self.instance_id.clone(),
                     authority_cap_id: cap.id.clone(),
+                    allow_packages,
                     session_id: self.session_id.clone(),
                 };
                 let client: spawn::Client = capnp_rpc::new_client(spawn_impl);

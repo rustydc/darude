@@ -1118,7 +1118,8 @@ mod tests {
                     subject_id: "spawner".into(),
                     object_id: "spawner".into(), // self-ref convention
                     interface: "spawn.v1".into(),
-                    rights: vec![],
+                    // Allowlist scopes the cap to target-pkg.
+                    rights: vec!["spawn:target-pkg".into()],
                     parent_id: None,
                     logical: Some("spawner".into()),
                     display_tag: Some("platform:spawn".into()),
@@ -1285,6 +1286,154 @@ mod tests {
                 .unwrap()
             });
             assert!(intro.1.is_some(), "spawn grant should have parent_id");
+        });
+    }
+
+    /// A Spawn cap scoped to package A must refuse to spawn package
+    /// B. Proves the allowlist is enforced (default-deny), not just
+    /// recorded. Setup mirrors the positive test but grants
+    /// rights=[spawn:allowed-pkg] then asks to spawn other-pkg.
+    #[test]
+    fn spawn_cap_rejects_out_of_allowlist_package() {
+        use darude_wire::spawn_capnp::spawn;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let spawner_sock = dir.join("spawner.sock");
+
+            // Two packages on disk. The spawner is allowed to spawn
+            // "allowed-pkg" but will try "other-pkg".
+            for (pkg_id, app_id) in [("allowed-pkg", "allowedapp"), ("other-pkg", "otherapp")] {
+                let pkg_dir = dir.join(pkg_id);
+                std::fs::create_dir_all(&pkg_dir).unwrap();
+                std::fs::write(
+                    pkg_dir.join("darude.app.yaml"),
+                    format!(
+                        "id: {app_id}\nname: X\nversion: 0.0.0\n\
+                         runtime:\n  type: command\n  command: [/bin/true]\n\
+                         provides:\n  - interface: llm.chat.v1\n    rights: []\n"
+                    ),
+                )
+                .unwrap();
+            }
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for (pkg_id, dir_name) in
+                    [("allowed-pkg", "allowed-pkg"), ("other-pkg", "other-pkg")]
+                {
+                    c.execute(
+                        "INSERT INTO app_packages (id, source_url, source_ref,
+                           resolved_commit, manifest_json, created_at)
+                         VALUES (?1, ?2, 'local', 'local', '{}', 0)",
+                        rusqlite::params![
+                            pkg_id,
+                            format!("file://{}", dir.join(dir_name).display())
+                        ],
+                    )
+                    .unwrap();
+                }
+                c.execute(
+                    "INSERT INTO objects (id, type, name, created_at)
+                     VALUES ('spawner', 'instance', 'spawner', 0)",
+                    [],
+                )
+                .unwrap();
+            });
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "spawner".into(),
+                    object_id: "spawner".into(),
+                    interface: "spawn.v1".into(),
+                    rights: vec!["spawn:allowed-pkg".into()], // NOT other-pkg
+                    parent_id: None,
+                    logical: Some("spawner".into()),
+                    display_tag: Some("platform:spawn".into()),
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let starter: Rc<dyn crate::rpc::InstanceStarter> =
+                Rc::new(crate::rpc::lazy_provider::NoopStarter);
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+
+            let sock = spawner_sock.clone();
+            let b = broker.clone();
+            let p = providers.clone();
+            let st = starter.clone();
+            let dd = data_dir.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_cap_socket(sock, b, p, st, dd, "spawner".into()).await;
+            });
+            for _ in 0..50 {
+                if spawner_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let stream = tokio::net::UnixStream::connect(&spawner_sock)
+                .await
+                .unwrap();
+            let (r, w) = stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(net), None);
+            let boot: bootstrap_api::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(rpc);
+
+            let resp = boot.handshake_request().send().promise.await.unwrap();
+            let spawner_cap: spawn::Client = resp
+                .get()
+                .unwrap()
+                .get_requires()
+                .unwrap()
+                .get(0)
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            // Allowed package → would succeed (but NoopStarter never
+            // registers, so we don't actually exercise it here).
+            // The point of this test is the DENY path:
+            let mut req = spawner_cap.spawn_request();
+            {
+                let mut r = req.get();
+                r.set_package_id("other-pkg"); // not on allowlist
+                r.set_interface("llm.chat.v1");
+                r.set_params(b"");
+            }
+            let err = match req.send().promise.await {
+                Ok(_) => panic!("spawn of out-of-allowlist package should fail"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("not authorized")
+                    && err.to_string().contains("other-pkg"),
+                "expected authorization error, got: {err}"
+            );
+
+            // No instance row should have been created for other-pkg.
+            let count: i64 = db.with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM app_instances WHERE package_id = 'other-pkg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(count, 0, "denied spawn must not create an instance");
         });
     }
 

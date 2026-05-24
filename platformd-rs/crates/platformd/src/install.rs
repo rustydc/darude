@@ -235,10 +235,17 @@ pub fn grant_bindings(
 /// (a self-reference, since platform-vended caps have no upstream
 /// grain); the logical name is whatever the manifest used so the
 /// grain's `requires.<name>` lookup works.
+///
+/// Authorization defaults to SIBLING-ONLY: the granted cap is
+/// scoped to instantiate only `own_package_id` (encoded as a
+/// `spawn:<package>` entry in rights). A grain can't spawn outside
+/// its own package without an explicit wider grant (admin / UI).
+/// SpawnImpl is fail-safe — no spawn entries means spawn nothing.
 pub fn grant_spawn_caps(
     broker: &darude_broker::Broker,
     instance_id: &str,
     manifest: &Manifest,
+    own_package_id: &str,
 ) -> Result<()> {
     use crate::manifest::Requirement;
     for (logical, req) in &manifest.requires {
@@ -255,7 +262,9 @@ pub fn grant_spawn_caps(
             // to a SpawnImpl regardless of object_id.
             object_id: instance_id.into(),
             interface: interface.clone(),
-            rights: vec![],
+            // Sibling-only allowlist. Wider scopes (cross-package)
+            // are minted out-of-band, not from the manifest.
+            rights: vec![format!("spawn:{own_package_id}")],
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:spawn".into()),

@@ -56,7 +56,27 @@ pub struct SpawnImpl {
     /// parent_id on every grant minted by spawn() calls, so
     /// revoking this cap severs all descendants transitively.
     pub authority_cap_id: String,
+    /// Package ids this cap is allowed to instantiate. Parsed from
+    /// the grant's rights_json (`spawn:<package_id>` entries). The
+    /// default-grant at install scopes this to the grain's own
+    /// package (sibling-only); an empty list means "spawn nothing"
+    /// — fail-safe, never fail-open.
+    pub allow_packages: Vec<String>,
     pub session_id: String,
+}
+
+/// Parse the spawn allowlist out of a grant's rights_json. Rights
+/// are a JSON array of opaque strings; spawn entries are
+/// `spawn:<package_id>`. Anything else is ignored. A malformed
+/// blob yields an empty allowlist (deny-all), never a panic.
+pub fn parse_spawn_allowlist(rights_json: &str) -> Vec<String> {
+    let Ok(rights) = serde_json::from_str::<Vec<String>>(rights_json) else {
+        return Vec::new();
+    };
+    rights
+        .into_iter()
+        .filter_map(|r| r.strip_prefix("spawn:").map(|s| s.to_string()))
+        .collect()
 }
 
 impl spawn::Server for SpawnImpl {
@@ -75,6 +95,18 @@ impl spawn::Server for SpawnImpl {
         let package_id = pry!(pry!(p.get_package_id()).to_str()).to_string();
         let interface = pry!(pry!(p.get_interface()).to_str()).to_string();
         let init_params = pry!(p.get_params()).to_vec();
+
+        // Authorization: the requested package must be on this cap's
+        // allowlist. Default-deny — an empty allowlist spawns
+        // nothing. This is what keeps a Spawn cap from being a
+        // spawn-anything cap.
+        if !self.allow_packages.iter().any(|p| p == &package_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "spawn: cap not authorized to spawn package {package_id} \
+                 (allowed: {:?})",
+                self.allow_packages
+            )));
+        }
 
         let db = self.db.clone();
         let broker = self.broker.clone();
