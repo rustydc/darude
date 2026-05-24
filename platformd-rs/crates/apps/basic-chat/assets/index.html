@@ -48,6 +48,14 @@
   }
   .msg .role { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
   .msg.user { background: rgba(37, 99, 235, 0.07); border-color: rgba(37, 99, 235, 0.2); }
+  .step { max-width: 720px; margin: 0 auto; width: 100%; padding: 6px 12px;
+    border-radius: 6px; border: 1px dashed var(--border); font-size: 12px;
+    color: var(--muted); background: transparent; }
+  .step.tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .step .tool-name { color: var(--fg); font-weight: 600; }
+  .step pre { margin: 4px 0 0; white-space: pre-wrap; word-wrap: break-word; }
+  .live-cursor::after { content: "▍"; opacity: 0.6; animation: blink 1s steps(2, end) infinite; }
+  @keyframes blink { to { visibility: hidden; } }
   footer {
     padding: 12px 16px; border-top: 1px solid var(--border); background: var(--card);
   }
@@ -134,24 +142,111 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  // Append a node to the message log and keep the view pinned to
+  // the bottom. Returns the node so callers can keep mutating it
+  // (live-streaming assistant text, expanding tool results, etc.).
+  function appendNode(node) {
+    log.appendChild(node);
+    log.scrollTop = log.scrollHeight;
+    return node;
+  }
+
+  function newMessage(role) {
+    const div = document.createElement("div");
+    div.className = "msg " + role;
+    div.innerHTML = `<div class="role">${role}</div><span class="body"></span>`;
+    return appendNode(div);
+  }
+
+  function newStep(kind, toolName, toolArgs) {
+    const div = document.createElement("div");
+    div.className = "step " + (kind === "toolResult" ? "tool" : "model");
+    if (kind === "toolResult") {
+      div.innerHTML =
+        `<span class="tool-name">${escapeHtml(toolName)}</span>(${escapeHtml(toolArgs || "{}")}) ` +
+        `<pre class="result"></pre>`;
+    } else {
+      div.textContent = "(model turn)";
+    }
+    return appendNode(div);
+  }
+
   async function send() {
     const content = input.value.trim();
     if (!content) return;
     input.value = "";
     err.textContent = "";
     sendBtn.disabled = true;
+
+    // Optimistically render the user message — the SSE stream is
+    // already echoing per-step events, no need for refreshLog()
+    // mid-stream. The final GET at the end reconciles in case the
+    // server stored anything we missed.
+    const userMsg = newMessage("user");
+    userMsg.querySelector(".body").textContent = content;
+    const assistantMsg = newMessage("assistant");
+    const assistantBody = assistantMsg.querySelector(".body");
+    assistantBody.classList.add("live-cursor");
+    assistantBody.textContent = "";
+
+    let buf = "";
+    let lastModelText = "";
     try {
-      const r = await fetch(`/api/conversations/${conversationId}/send`, {
+      const r = await fetch(`/api/conversations/${conversationId}/send-stream`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "accept": "text/event-stream" },
         body: JSON.stringify({ content }),
       });
-      if (!r.ok) {
-        const e = await r.json().catch(() => ({}));
-        err.textContent = e.error ?? `error ${r.status}`;
+      if (!r.ok || !r.body) {
+        const ebody = await r.json().catch(() => ({}));
+        err.textContent = ebody.error ?? `error ${r.status}`;
+        return;
       }
-      await refreshLog();
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      // SSE parsing: split on blank lines, then on each chunk parse
+      // the `event:` and `data:` fields. We don't need full SSE
+      // semantics (no retries, no id/comment lines), so a tiny
+      // parser is enough.
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let ev = "message", data = "";
+          for (const line of chunk.split("\n")) {
+            if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) data += line.slice(5).trim();
+          }
+          let payload;
+          try { payload = JSON.parse(data); } catch { continue; }
+          if (ev === "step") {
+            if (payload.kind === "modelTurn") {
+              lastModelText = payload.text || "";
+              // Render model's interim text inline on the assistant
+              // bubble. If there are no tool calls, this becomes the
+              // final answer (the `done` event will set it again).
+              if (lastModelText) assistantBody.textContent = lastModelText;
+            } else if (payload.kind === "toolResult") {
+              const node = newStep("toolResult", payload.toolName, payload.toolArgs);
+              node.querySelector(".result").textContent = payload.text || "";
+            }
+          } else if (ev === "done") {
+            assistantBody.classList.remove("live-cursor");
+            assistantBody.textContent = payload.text || lastModelText || "";
+            if (payload.error) {
+              err.textContent = payload.error;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      err.textContent = String(e);
     } finally {
+      assistantBody.classList.remove("live-cursor");
       sendBtn.disabled = false;
       input.focus();
     }

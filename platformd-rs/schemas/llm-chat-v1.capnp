@@ -36,6 +36,29 @@ interface LlmChatV1 {
   # rows attributing the writes to alice [agent].
   agent @2 (req :AgentRequest) -> (resp :AgentResponse);
 
+  # Streaming variant of agent(). Identical semantics, but events
+  # fire as the loop progresses: the caller's `events.step(step)`
+  # is invoked once per step (model turn or tool result) in event
+  # order, before the final AgentResponse resolves. Same shape as
+  # wave.v1's subscribe(): the events cap IS the subscription — drop
+  # it (or have the broker sever it) and the next step push fails,
+  # which the provider treats as a request to abort the loop.
+  #
+  # The resolved AgentResponse still carries the full step list +
+  # final text, so a caller can use both: live updates via the
+  # subscriber, and a complete transcript on resolution.
+  agentStream @3 (req :AgentRequest, events :AgentEvents)
+              -> (resp :AgentResponse);
+
+  interface AgentEvents {
+    # Called once per step. Fields mirror the Step struct. Provider
+    # makes the call after appending the step to the cumulative list
+    # — so a successful return doesn't imply the caller has stored
+    # the step, only that it's been told. Errors from this call
+    # abort the loop with that error text.
+    step @0 (step :Step) -> ();
+  }
+
   struct Message {
     role    @0 :Role;
     content @1 :Text;

@@ -24,8 +24,8 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
+use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -34,8 +34,41 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Body that pulls SSE-formatted frames from a tokio mpsc receiver.
+/// Dropping the body closes the receiver; the sending task observes
+/// the resulting send error and tears down the in-flight agent_stream
+/// call — that path is what lets a closed browser tab abort the
+/// agent loop instead of letting it run on.
+struct ChannelBody {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+type RespBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
+
+fn full_body(b: impl Into<Bytes>) -> RespBody {
+    Full::new(b.into()).boxed_unsync()
+}
 
 /// One cap the user offered into this grain via the powerbox.
 /// Stored grain-wide (basic-chat is per-user-owner; we don't try
@@ -161,6 +194,100 @@ async fn send_chat(
         inner.get_input_tokens(),
         inner.get_output_tokens(),
     ))
+}
+
+/// agent_events::Server impl. The provider invokes `step(step)` once
+/// per agent-loop step (in order); we format each as an SSE frame and
+/// push it to the response body's channel. A closed channel (browser
+/// gone) bubbles back to the provider as a capnp error on the next
+/// step(), which the provider treats as a request to abort the loop.
+struct AgentEventsImpl {
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+}
+
+impl llm_chat_v1::agent_events::Server for AgentEventsImpl {
+    fn step(
+        &mut self,
+        params: llm_chat_v1::agent_events::StepParams,
+        _: llm_chat_v1::agent_events::StepResults,
+    ) -> Promise<(), capnp::Error> {
+        let step = pry!(pry!(params.get()).get_step());
+        let kind = match step.get_kind() {
+            Ok(llm_chat_v1::StepKind::ModelTurn) => "modelTurn",
+            Ok(llm_chat_v1::StepKind::ToolResult) => "toolResult",
+            Err(_) => "unknown",
+        };
+        let text = pry!(pry!(step.get_text()).to_str()).to_string();
+        let tool_name = pry!(pry!(step.get_tool_name()).to_str()).to_string();
+        let tool_args = pry!(pry!(step.get_tool_args()).to_str()).to_string();
+        let payload = serde_json::json!({
+            "kind": kind,
+            "text": text,
+            "toolName": tool_name,
+            "toolArgs": tool_args,
+            "inputTokens": step.get_input_tokens(),
+            "outputTokens": step.get_output_tokens(),
+        });
+        let frame = format!("event: step\ndata: {payload}\n\n");
+        if self.tx.send(Bytes::from(frame)).is_err() {
+            return Promise::err(capnp::Error::failed("client disconnected".into()));
+        }
+        Promise::ok(())
+    }
+}
+
+/// Streaming counterpart to send_agent. Same agent loop, but emits an
+/// SSE frame to `tx` for each step as it happens, plus a final `done`
+/// frame with the resolved AgentResponse fields. Returns the resolved
+/// final text so the caller can append it to the conversation.
+async fn send_agent_stream(
+    llm: &llm_chat_v1::Client,
+    stash: &Rc<RefCell<Vec<StashedCap>>>,
+    messages: &[Message],
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+) -> Result<(String, u32, u32), String> {
+    let events_impl = AgentEventsImpl { tx: tx.clone() };
+    let events_client: llm_chat_v1::agent_events::Client = capnp_rpc::new_client(events_impl);
+
+    let mut req = llm.agent_stream_request();
+    {
+        let mut p = req.get();
+        {
+            let mut req_b = p.reborrow().init_req();
+            let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+            for (i, m) in messages.iter().enumerate() {
+                let mut entry = msgs_b.reborrow().get(i as u32);
+                entry.set_role(role_for(m));
+                entry.set_content(&m.content);
+            }
+            let s = stash.borrow();
+            let mut tools_b = req_b.reborrow().init_tools(s.len() as u32);
+            for (i, sc) in s.iter().enumerate() {
+                let mut oc = tools_b.reborrow().get(i as u32);
+                oc.set_interface_id(sc.iface_id);
+                oc.set_label(&sc.label);
+                oc.set_schema(&sc.schema);
+                oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
+            }
+            req_b.set_temperature(f32::NAN);
+        }
+        p.set_events(events_client);
+    }
+    let resp = req.send().promise.await.map_err(|e| e.to_string())?;
+    let r = resp.get().map_err(|e| e.to_string())?;
+    let inner = r.get_resp().map_err(|e| e.to_string())?;
+    let text = inner.get_text().map_err(|e| e.to_string())?.to_str().unwrap_or("").to_string();
+    let err = inner.get_error().map_err(|e| e.to_string())?.to_str().unwrap_or("");
+    if !err.is_empty() && text.is_empty() {
+        return Err(err.to_string());
+    }
+    let mut input_tokens: u32 = 0;
+    let mut output_tokens: u32 = 0;
+    for s in inner.get_steps().map_err(|e| e.to_string())?.iter() {
+        input_tokens = input_tokens.saturating_add(s.get_input_tokens());
+        output_tokens = output_tokens.saturating_add(s.get_output_tokens());
+    }
+    Ok((text, input_tokens, output_tokens))
 }
 
 /// agent() — pass the stashed caps as OpaqueCap tools. The provider's
@@ -289,16 +416,16 @@ impl HeaderUser {
     }
 }
 
-fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<RespBody> {
     let body = serde_json::to_vec(body).unwrap_or_default();
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
+        .body(full_body(body))
         .unwrap()
 }
 
-fn err_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn err_resp(status: StatusCode, msg: &str) -> Response<RespBody> {
     json_resp(status, &serde_json::json!({ "error": msg }))
 }
 
@@ -307,7 +434,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 async fn handle(
     ctx: AppCtx,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<RespBody>, std::convert::Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -315,7 +442,7 @@ async fn handle(
         return Ok(Response::builder()
             .status(200)
             .header("content-type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(INDEX_HTML)))
+            .body(full_body(INDEX_HTML))
             .unwrap());
     }
 
@@ -354,6 +481,122 @@ async fn handle(
                     Some(c) => json_resp(StatusCode::OK, c),
                     None => err_resp(StatusCode::NOT_FOUND, "not found"),
                 });
+            }
+        }
+    }
+
+    // /api/conversations/<id>/send-stream — SSE-streamed agent loop.
+    // Same body as /send but the response is text/event-stream: one
+    // `step` event per provider step (model turn / tool result) and a
+    // terminal `done` event with the final text + token totals. The
+    // browser closes the body by navigating away; the dropped channel
+    // bubbles into a capnp error on the next step push, which the
+    // provider treats as an abort signal.
+    if method == Method::POST {
+        if let Some(rest) = path.strip_prefix("/api/conversations/") {
+            if let Some(id) = rest.strip_suffix("/send-stream") {
+                if !u.has_write() {
+                    return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+                }
+                let conv_idx = state.conversations.iter().position(|c| c.id == id);
+                let Some(idx) = conv_idx else {
+                    return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+                };
+                let id = id.to_string();
+                drop(users);
+
+                let body_bytes = match req.collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+                };
+                #[derive(Deserialize)]
+                struct SendBody { content: Option<String> }
+                let content = serde_json::from_slice::<SendBody>(&body_bytes)
+                    .ok()
+                    .and_then(|s| s.content)
+                    .unwrap_or_default();
+                if content.trim().is_empty() {
+                    return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
+                }
+
+                {
+                    let mut users = ctx.users.borrow_mut();
+                    let state = users.get_mut(&u.user_id).unwrap();
+                    state.conversations[idx]
+                        .messages
+                        .push(Message { role: "user".into(), content: content.clone() });
+                }
+                let msgs_snapshot = {
+                    let users = ctx.users.borrow();
+                    users.get(&u.user_id).unwrap().conversations[idx].messages.clone()
+                };
+                let Some(root_llm) = ctx.llm.borrow().clone() else {
+                    return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
+                };
+                let llm = match llm_for(&ctx, &u, &root_llm).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+                    }
+                };
+
+                // Wire up the SSE body. The sender lives on the
+                // local task driving agent_stream; the receiver is
+                // owned by ChannelBody, which hyper drives.
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+                let body = ChannelBody { rx }.boxed_unsync();
+
+                let ctx_task = ctx.clone();
+                let user_id = u.user_id.clone();
+                let stash = ctx.stash.clone();
+                let conv_title_seed = content.clone();
+                tokio::task::spawn_local(async move {
+                    let result =
+                        send_agent_stream(&llm, &stash, &msgs_snapshot, tx.clone()).await;
+                    let (final_text, err_text, inp, out) = match result {
+                        Ok((text, inp, out)) => (text, String::new(), inp, out),
+                        Err(msg) => (String::new(), msg, 0, 0),
+                    };
+                    // Append the final assistant message + title.
+                    // Matches the /send handler's bookkeeping so a
+                    // GET /api/conversations/<id> reload reflects
+                    // exactly what was streamed.
+                    {
+                        let mut users = ctx_task.users.borrow_mut();
+                        if let Some(state) = users.get_mut(&user_id) {
+                            if let Some(c) = state.conversations.iter_mut().find(|c| c.id == id) {
+                                let text = if err_text.is_empty() {
+                                    final_text.clone()
+                                } else {
+                                    format!("[error] {err_text}")
+                                };
+                                c.messages.push(Message {
+                                    role: "assistant".into(),
+                                    content: text,
+                                });
+                                if c.title == "new chat" {
+                                    c.title = conv_title_seed.chars().take(40).collect();
+                                }
+                            }
+                        }
+                    }
+                    let done = serde_json::json!({
+                        "text": final_text,
+                        "error": err_text,
+                        "inputTokens": inp,
+                        "outputTokens": out,
+                    });
+                    let _ = tx.send(Bytes::from(format!("event: done\ndata: {done}\n\n")));
+                    // Sender dropped at end-of-scope → body completes.
+                });
+
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .header("cache-control", "no-cache")
+                    .header("x-accel-buffering", "no")
+                    .body(body)
+                    .unwrap());
             }
         }
     }

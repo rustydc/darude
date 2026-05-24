@@ -113,6 +113,57 @@ impl llm_chat_v1::Server for Enforcer {
             Ok(())
         })
     }
+
+    /// Streaming variant. Same budget gate + token accounting as
+    /// agent(); the events cap is forwarded verbatim to the upstream
+    /// provider so per-step pushes go straight from provider to the
+    /// chat without the enforcer mediating the stream.
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        let used = {
+            let l = self.ledger.borrow();
+            l.total_input_tokens + l.total_output_tokens
+        };
+        if used >= self.budget_tokens {
+            return Promise::err(capnp::Error::failed(format!(
+                "enforcer: budget exhausted (used {used}/{budget})",
+                budget = self.budget_tokens
+            )));
+        }
+        let Some(upstream) = self.upstream.borrow().clone() else {
+            return Promise::err(capnp::Error::failed("enforcer: upstream not bound yet".into()));
+        };
+        let mut req = upstream.agent_stream_request();
+        let params = pry!(params.get());
+        let in_req = pry!(params.get_req());
+        let events = pry!(params.get_events());
+        {
+            let mut b = req.get();
+            pry!(b.reborrow().set_req(in_req));
+            b.set_events(events);
+        }
+        let ledger = self.ledger.clone();
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            let r = resp.get()?;
+            let inner = r.get_resp()?;
+            let mut total_in: u64 = 0;
+            let mut total_out: u64 = 0;
+            for s in inner.get_steps()?.iter() {
+                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
+                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
+            }
+            results.get().set_resp(inner)?;
+            let mut l = ledger.borrow_mut();
+            l.total_calls += 1;
+            l.total_input_tokens += total_in;
+            l.total_output_tokens += total_out;
+            Ok(())
+        })
+    }
 }
 
 fn main() -> Result<()> {

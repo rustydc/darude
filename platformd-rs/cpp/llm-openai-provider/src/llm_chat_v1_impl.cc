@@ -95,4 +95,9 @@ kj::Promise<void> LlmChatV1Impl::agent(AgentContext context) {
   return handleAgent(cfg, context);
 }
 
+kj::Promise<void> LlmChatV1Impl::agentStream(AgentStreamContext context) {
+  AgentConfig cfg{fake_, apiKey_, fakeScript_};
+  return handleAgentStream(cfg, context);
+}
+
 }  // namespace darude

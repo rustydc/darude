@@ -97,6 +97,11 @@ struct AgentState {
   std::vector<StepRecord> steps;
   std::string finalText;
   std::string errorText;
+
+  // Optional subscriber cap. When present, each step is also pushed
+  // here (via step()) right after being appended to `steps`. A null
+  // client means unary mode — no per-step push.
+  kj::Maybe<LlmChatV1::AgentEvents::Client> events;
 };
 
 namespace {
@@ -568,6 +573,32 @@ kj::Promise<json> dispatchOne(std::shared_ptr<AgentState> st,
 
 kj::Promise<void> runLoop(std::shared_ptr<AgentState> st, uint32_t step);
 
+// Append a step to the cumulative list AND, in streaming mode, push
+// it to the caller's events cap. We await the push so a slow consumer
+// applies backpressure to the loop and so an aborted subscriber
+// stops the agent on its next emission instead of running on
+// uselessly. Failure of the events call writes errorText and resolves
+// normally; runLoop's errorText check then short-circuits the loop.
+kj::Promise<void> emitStep(std::shared_ptr<AgentState> st, StepRecord rec) {
+  st->steps.push_back(rec);
+  KJ_IF_MAYBE(events, st->events) {
+    auto req = events->stepRequest();
+    auto stepB = req.initStep();
+    stepB.setKind(rec.kind);
+    stepB.setText(rec.text);
+    stepB.setToolName(rec.toolName);
+    stepB.setToolArgs(rec.toolArgs);
+    stepB.setInputTokens(rec.inputTokens);
+    stepB.setOutputTokens(rec.outputTokens);
+    return req.send().ignoreResult().catch_(
+        [st](kj::Exception&& e) {
+          st->errorText = std::string("agent events: ") +
+                          e.getDescription().cStr();
+        });
+  }
+  return kj::READY_NOW;
+}
+
 kj::Promise<void> runTurn(std::shared_ptr<AgentState> st, uint32_t step) {
   return openAiStep(st->cfg, st->model, st->temperature,
                     st->conversation, st->tools, step)
@@ -576,55 +607,60 @@ kj::Promise<void> runTurn(std::shared_ptr<AgentState> st, uint32_t step) {
             resp.value("/choices/0/message/content"_json_pointer, std::string());
         uint32_t inT = resp.value("/usage/prompt_tokens"_json_pointer, 0);
         uint32_t outT = resp.value("/usage/completion_tokens"_json_pointer, 0);
-        st->steps.push_back({
-            LlmChatV1::StepKind::MODEL_TURN, assistantContent, "", "", inT, outT,
-        });
         json toolCalls = resp.value(
             "/choices/0/message/tool_calls"_json_pointer, json(nullptr));
         json assistantMsg = resp.value(
             "/choices/0/message"_json_pointer,
             json{{"role", "assistant"}, {"content", ""}});
         st->conversation.push_back(assistantMsg);
-        if (!toolCalls.is_array() || toolCalls.empty()) {
-          st->finalText = assistantContent;
-          return kj::READY_NOW;
-        }
-        kj::Promise<void> chain = kj::READY_NOW;
-        for (auto& call : toolCalls) {
-          std::string id   = call.value("/id"_json_pointer, std::string());
-          std::string name = call.value("/function/name"_json_pointer, std::string());
-          std::string argsStr = call.value("/function/arguments"_json_pointer,
-                                           std::string("{}"));
-          json args = json::parse(argsStr, nullptr, false);
-          if (args.is_discarded()) args = json::object();
-          chain = chain.then(
-              [st, id, name, argsStr = std::move(argsStr), args = std::move(args)]() mutable
-                  -> kj::Promise<void> {
-                auto it = st->registry.find(name);
-                kj::Promise<json> result = kj::Promise<json>(json::object());
-                if (it == st->registry.end()) {
-                  result = kj::Promise<json>(json{{"error", "no such tool: " + name}});
-                } else {
-                  result = dispatchOne(st, it->second, args)
-                      .catch_([](kj::Exception&& e) -> json {
-                        return json{{"error", std::string(e.getDescription().cStr())}};
-                      });
-                }
-                return result.then([st, id, name, argsStr](json r) {
-                  st->steps.push_back({
-                      LlmChatV1::StepKind::TOOL_RESULT,
-                      r.dump(), name, argsStr, 0u, 0u,
-                  });
-                  st->conversation.push_back(json{
-                      {"role", "tool"},
-                      {"tool_call_id", id},
-                      {"content", r.dump()},
+
+        return emitStep(st, StepRecord{
+            LlmChatV1::StepKind::MODEL_TURN, assistantContent, "", "", inT, outT,
+        }).then([st, step, assistantContent = std::move(assistantContent),
+                 toolCalls = std::move(toolCalls)]() mutable -> kj::Promise<void> {
+          if (!st->errorText.empty()) return kj::READY_NOW;
+          if (!toolCalls.is_array() || toolCalls.empty()) {
+            st->finalText = assistantContent;
+            return kj::READY_NOW;
+          }
+          kj::Promise<void> chain = kj::READY_NOW;
+          for (auto& call : toolCalls) {
+            std::string id   = call.value("/id"_json_pointer, std::string());
+            std::string name = call.value("/function/name"_json_pointer, std::string());
+            std::string argsStr = call.value("/function/arguments"_json_pointer,
+                                             std::string("{}"));
+            json args = json::parse(argsStr, nullptr, false);
+            if (args.is_discarded()) args = json::object();
+            chain = chain.then(
+                [st, id, name, argsStr = std::move(argsStr),
+                 args = std::move(args)]() mutable -> kj::Promise<void> {
+                  auto it = st->registry.find(name);
+                  kj::Promise<json> result = kj::Promise<json>(json::object());
+                  if (it == st->registry.end()) {
+                    result = kj::Promise<json>(json{{"error", "no such tool: " + name}});
+                  } else {
+                    result = dispatchOne(st, it->second, args)
+                        .catch_([](kj::Exception&& e) -> json {
+                          return json{{"error", std::string(e.getDescription().cStr())}};
+                        });
+                  }
+                  return result.then([st, id, name, argsStr](json r) -> kj::Promise<void> {
+                    std::string body = r.dump();
+                    st->conversation.push_back(json{
+                        {"role", "tool"},
+                        {"tool_call_id", id},
+                        {"content", body},
+                    });
+                    return emitStep(st, StepRecord{
+                        LlmChatV1::StepKind::TOOL_RESULT,
+                        body, name, argsStr, 0u, 0u,
+                    });
                   });
                 });
-              });
-        }
-        return chain.then([st, step]() {
-          return runLoop(st, step + 1);
+          }
+          return chain.then([st, step]() {
+            return runLoop(st, step + 1);
+          });
         });
       });
 }
@@ -636,23 +672,23 @@ kj::Promise<void> runLoop(std::shared_ptr<AgentState> st, uint32_t step) {
     }
     return kj::READY_NOW;
   }
+  // Subscriber went away or refused a step push — no point continuing.
+  if (!st->errorText.empty()) return kj::READY_NOW;
   if (!st->finalText.empty()) return kj::READY_NOW;
   return runTurn(st, step);
 }
 
-}  // namespace
-
-kj::Promise<void> handleAgent(
-    const AgentConfig& cfg,
-    capnp::CallContext<LlmChatV1::AgentParams, LlmChatV1::AgentResults> context) {
+// Build AgentState from the common AgentRequest fields: maxSteps,
+// tools list (OpaqueCaps), seed messages, model, temperature.
+// Returns nullptr (and writes errorText into a fresh state) on schema
+// load failure so the caller can emit a clean error response without
+// running the loop.
+std::shared_ptr<AgentState> buildAgentState(
+    const AgentConfig& cfg, LlmChatV1::AgentRequest::Reader req) {
   auto st = std::make_shared<AgentState>();
   st->cfg = cfg;
-  auto req = context.getParams().getReq();
   st->maxSteps = req.getMaxSteps() > 0 ? req.getMaxSteps() : kDefaultMaxSteps;
 
-  // 1+2. Build SchemaLoader + tool registry from the OpaqueCaps.
-  // registerCap handles everything: load schema, mint cap-ref,
-  // lower iface, push tool entries + tool JSON.
   for (auto oc : req.getTools()) {
     uint64_t ifaceId = oc.getInterfaceId();
     auto schemaBytes = oc.getSchema();
@@ -665,17 +701,13 @@ kj::Promise<void> handleAgent(
     } catch (kj::Exception& e) {
       st->errorText = std::string("load schema failed: ") +
                       e.getDescription().cStr();
-      auto resp = context.initResults().initResp();
-      resp.setText("");
-      resp.setError(st->errorText);
-      return kj::READY_NOW;
+      return st;
     }
     auto capClient = oc.getCap().castAs<DynamicCapability>(iface);
     std::string label(oc.getLabel().cStr(), oc.getLabel().size());
     registerCap(*st, kj::mv(capClient), iface, label);
   }
 
-  // Seed conversation.
   for (auto m : req.getMessages()) {
     const char* role = "user";
     switch (m.getRole()) {
@@ -696,22 +728,54 @@ kj::Promise<void> handleAgent(
     float t = req.getTemperature();
     if (!std::isnan(t)) st->temperature = t;
   }
+  return st;
+}
 
+void writeAgentResponse(LlmChatV1::AgentResponse::Builder resp,
+                        const AgentState& st) {
+  resp.setText(st.finalText);
+  resp.setError(st.errorText);
+  auto stepsB = resp.initSteps(st.steps.size());
+  for (size_t i = 0; i < st.steps.size(); ++i) {
+    const auto& s = st.steps[i];
+    auto e = stepsB[i];
+    e.setKind(s.kind);
+    e.setText(s.text);
+    e.setToolName(s.toolName);
+    e.setToolArgs(s.toolArgs);
+    e.setInputTokens(s.inputTokens);
+    e.setOutputTokens(s.outputTokens);
+  }
+}
+
+}  // namespace
+
+kj::Promise<void> handleAgent(
+    const AgentConfig& cfg,
+    capnp::CallContext<LlmChatV1::AgentParams, LlmChatV1::AgentResults> context) {
+  auto st = buildAgentState(cfg, context.getParams().getReq());
+  if (!st->errorText.empty()) {
+    writeAgentResponse(context.initResults().initResp(), *st);
+    return kj::READY_NOW;
+  }
   return runLoop(st, 1).then([st, context]() mutable {
-    auto resp = context.initResults().initResp();
-    resp.setText(st->finalText);
-    resp.setError(st->errorText);
-    auto stepsB = resp.initSteps(st->steps.size());
-    for (size_t i = 0; i < st->steps.size(); ++i) {
-      auto& s = st->steps[i];
-      auto e = stepsB[i];
-      e.setKind(s.kind);
-      e.setText(s.text);
-      e.setToolName(s.toolName);
-      e.setToolArgs(s.toolArgs);
-      e.setInputTokens(s.inputTokens);
-      e.setOutputTokens(s.outputTokens);
-    }
+    writeAgentResponse(context.initResults().initResp(), *st);
+  });
+}
+
+kj::Promise<void> handleAgentStream(
+    const AgentConfig& cfg,
+    capnp::CallContext<LlmChatV1::AgentStreamParams,
+                       LlmChatV1::AgentStreamResults> context) {
+  auto params = context.getParams();
+  auto st = buildAgentState(cfg, params.getReq());
+  st->events = params.getEvents();
+  if (!st->errorText.empty()) {
+    writeAgentResponse(context.initResults().initResp(), *st);
+    return kj::READY_NOW;
+  }
+  return runLoop(st, 1).then([st, context]() mutable {
+    writeAgentResponse(context.initResults().initResp(), *st);
   });
 }
 

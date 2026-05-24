@@ -50,4 +50,15 @@ kj::Promise<void> handleAgent(
     const AgentConfig& cfg,
     capnp::CallContext<LlmChatV1::AgentParams, LlmChatV1::AgentResults> context);
 
+// Streaming variant. Identical behaviour to handleAgent, plus: after
+// recording each step we call `events.step(step)` on the supplied
+// subscriber cap. The eventual AgentResponse still resolves with the
+// cumulative step list. If a step push errors (typically because the
+// caller dropped the cap), the loop aborts and the error surfaces in
+// AgentResponse.error.
+kj::Promise<void> handleAgentStream(
+    const AgentConfig& cfg,
+    capnp::CallContext<LlmChatV1::AgentStreamParams,
+                       LlmChatV1::AgentStreamResults> context);
+
 }  // namespace darude
