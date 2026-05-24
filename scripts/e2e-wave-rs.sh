@@ -23,7 +23,7 @@ pkill -9 -f 'java -cp dist Main' 2>/dev/null || true
 sleep 1
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" DARUDE_FAKE_OPENAI=1 \
+DARUDE_WORKSPACE="$(pwd)" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true; pkill -9 -f 'java -cp dist Main' 2>/dev/null || true; rm -f $ACOOK $BCOOK $CCOOK" EXIT

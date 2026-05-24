@@ -1,0 +1,37 @@
+id: rustpad
+name: Rustpad
+version: 0.1.0
+
+# Rustpad — collaborative code editor (real-time, OT-based) ported
+# from https://github.com/ekzhang/rustpad. Same shape as the wave
+# port: vendor upstream + a small start.sh wrapper. No persistence
+# (rustpad keeps state in memory per-pad).
+#
+# Identity: rustpad has no auth model — users type a nickname in the
+# UI. The platform's X-Darude-Display-Name header is available but
+# not yet wired through; users currently pick their own name.
+#
+# Networking: rustpad-server binds TCP localhost:3030. start.sh
+# brings the loopback up in the per-instance netns and socat-bridges
+# UDS ↔ TCP, the same trick wave uses.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+
+routes:
+  - path: /
+    type: http
+
+# rustpad.v1 is the capnp surface for the pad server, vended by the
+# rustpad-bridge sidecar launched alongside rustpad-server in
+# start.sh. Lets other grains (notably LLM agents) read pad contents
+# and append text via the broker.
+provides:
+  - interface: rustpad.v1
+    rights: [read, write]
+
+permissions:
+  - owner
+  - edit
+  - view

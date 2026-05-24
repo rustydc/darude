@@ -188,6 +188,81 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         Promise::ok(())
     }
 
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.ctx.broker.is_severed(&self.ctx.capability_id) {
+            self.audit(
+                AuditStatus::Revoked,
+                Some("capability severed".into()),
+                None,
+                None,
+                None,
+            );
+            return Promise::err(capnp::Error::failed(format!(
+                "capability {} has been revoked",
+                self.ctx.capability_id
+            )));
+        }
+        let upstream = self.wrapped();
+        let mut req = upstream.agent_stream_request();
+        let p = pry!(params.get());
+        let in_req = pry!(p.get_req());
+        let sink = pry!(p.get_sink());
+        pry!(req.get().set_req(in_req));
+        req.get().set_sink(sink);
+
+        let broker = self.ctx.broker.clone();
+        let cap_id = self.ctx.capability_id.clone();
+        let subject = self.ctx.subject_id.clone();
+        let session = self.ctx.session_id.clone();
+        Promise::from_future(async move {
+            match req.send().promise.await {
+                Ok(resp) => {
+                    let r = resp.get()?;
+                    let inner = r.get_resp()?;
+                    let mut total_in: u32 = 0;
+                    let mut total_out: u32 = 0;
+                    for s in inner.get_steps()?.iter() {
+                        total_in = total_in.saturating_add(s.get_input_tokens());
+                        total_out = total_out.saturating_add(s.get_output_tokens());
+                    }
+                    results.get().set_resp(inner)?;
+                    let _ = broker.audit(&AuditInput {
+                        caretaker_id: cap_id,
+                        subject_id: subject,
+                        session_id: session,
+                        interface: Some("llm.chat.v1".into()),
+                        operation: "agentStream".into(),
+                        model: None,
+                        input_tokens: Some(total_in),
+                        output_tokens: Some(total_out),
+                        status: AuditStatus::Ok,
+                        error: None,
+                    });
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = broker.audit(&AuditInput {
+                        caretaker_id: cap_id,
+                        subject_id: subject,
+                        session_id: session,
+                        interface: Some("llm.chat.v1".into()),
+                        operation: "agentStream".into(),
+                        model: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        status: AuditStatus::Error,
+                        error: Some(e.to_string()),
+                    });
+                    Err(e)
+                }
+            }
+        })
+    }
+
     fn agent(
         &mut self,
         params: llm_chat_v1::AgentParams,

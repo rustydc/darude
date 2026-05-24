@@ -18,9 +18,12 @@ fn main() {
     let files = [
         "accept-cap.capnp",
         "bootstrap.capnp",
+        "change-listener.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "rustpad-v1.capnp",
         "shelf.capnp",
+        "text-writer.capnp",
         "wave-v1.capnp",
     ];
 

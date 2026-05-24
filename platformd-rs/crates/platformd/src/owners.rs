@@ -1,95 +1,11 @@
-// Per-user chat-grain provisioning — port of users.ts:provisionUserChat.
-//
-// Each new user gets their own basic-chat grain wired to the
-// platform-shared enforcer. Idempotent: a second call for the same
-// user returns the existing instance id.
+// Per-user grain provisioning helpers. The auto-chat-per-user
+// behavior is gone — users land empty and explicitly launch apps
+// from the shell. Only set_owner / get_owner / access-check helpers
+// remain.
 
-use anyhow::{anyhow, Result};
-use darude_broker::{Broker, Db, GrantParams};
+use anyhow::Result;
+use darude_broker::{Broker, Db};
 use rusqlite::params;
-use std::path::Path;
-
-use crate::install::{create_instance, install_app, InstalledPackage};
-use crate::manifest::parse as parse_manifest;
-
-pub fn provision_user_chat(
-    db: &Db,
-    broker: &Broker,
-    workspace_root: &Path,
-    data_dir: &Path,
-    user_id: &str,
-    enforcer_instance_id: &str,
-) -> Result<String> {
-    // Already provisioned?
-    let existing: Option<String> = db.with(|c| {
-        c.query_row(
-            "SELECT i.id FROM app_instances i
-             JOIN instance_owners o ON o.instance_id = i.id
-             JOIN app_packages p ON p.id = i.package_id
-             WHERE o.user_id = ?1 AND p.manifest_json LIKE '%basic-chat%'
-             ORDER BY i.created_at DESC LIMIT 1",
-            params![user_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    });
-    if let Some(id) = existing {
-        return Ok(id);
-    }
-    // Reuse the existing chat package if one's already installed.
-    let pkg: InstalledPackage = match find_existing_chat_package(db, workspace_root)? {
-        Some(p) => p,
-        None => {
-            let app_dir = workspace_root.join("platformd-rs/crates/apps/basic-chat");
-            install_app(db, workspace_root, &app_dir)?
-        }
-    };
-    let inst = create_instance(db, &pkg, data_dir, Some(&pkg.manifest.id))?;
-    set_owner(db, &inst.instance_id, user_id)?;
-    broker.grant_capability(&GrantParams {
-        subject_id: inst.instance_id.clone(),
-        object_id: enforcer_instance_id.into(),
-        interface: "llm.chat.v1".into(),
-        rights: vec!["complete".into()],
-        parent_id: None,
-        logical: Some("llm".into()),
-        display_tag: None,
-    })?;
-    Ok(inst.instance_id)
-}
-
-fn find_existing_chat_package(
-    db: &Db,
-    workspace_root: &Path,
-) -> Result<Option<InstalledPackage>> {
-    let row: Option<(String, String, String)> = db.with(|c| {
-        c.query_row(
-            "SELECT id, source_url, manifest_json FROM app_packages
-             WHERE manifest_json LIKE '%basic-chat%'
-             ORDER BY created_at DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok()
-    });
-    let Some((id, source_url, _manifest_json)) = row else {
-        return Ok(None);
-    };
-    let app_dir = source_url
-        .strip_prefix("file://")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| anyhow!("bad source_url {source_url}"))?;
-    let manifest_yaml = std::fs::read_to_string(app_dir.join("darude.app.yaml"))?;
-    let manifest = parse_manifest(&manifest_yaml)?;
-    let rel = pathdiff::diff_paths(&app_dir, workspace_root)
-        .ok_or_else(|| anyhow!("app dir {} not under workspace", app_dir.display()))?;
-    Ok(Some(InstalledPackage {
-        package_id: id,
-        manifest,
-        app_dir,
-        app_dir_rel: rel.to_string_lossy().into_owned(),
-    }))
-}
 
 pub fn set_owner(db: &Db, instance_id: &str, user_id: &str) -> Result<()> {
     let now = crate::auth::wall_clock_millis();

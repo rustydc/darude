@@ -248,10 +248,10 @@ async fn route_setup_post(
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    // Auto-provision admin's chat grain (mirror of TS ensureUserChat).
-    if let Err(e) = provision_and_start_chat(&state, &user.id) {
-        tracing::error!("provision admin chat: {e}");
-    }
+    // No more auto-chat: users land empty and launch apps explicitly
+    // from the shell's apps tab. The provider + enforcer singletons
+    // are still seeded so that an LLM cap exists for whatever a user
+    // launches first.
     let session = match create_session(&state.db, &user.id, None) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -263,24 +263,6 @@ async fn route_setup_post(
     resp.headers_mut()
         .insert("set-cookie", session_cookie(&session.id));
     resp
-}
-
-fn provision_and_start_chat(state: &AppState, user_id: &str) -> anyhow::Result<()> {
-    let Some(enforcer_id) = state.enforcer_instance_id.as_ref() else {
-        return Err(anyhow::anyhow!("enforcer not yet seeded"));
-    };
-    let instance_id = crate::owners::provision_user_chat(
-        &state.db,
-        &state.broker,
-        &state.workspace_root,
-        &state.data_dir,
-        user_id,
-        enforcer_id,
-    )?;
-    if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id));
-    }
-    Ok(())
 }
 
 // Signup is share-link gated; the route still exists so the form works,
@@ -640,6 +622,203 @@ struct InstallAppPayload {
     provision: Option<bool>,
 }
 
+/// GET /api/apps — list installed packages with manifest metadata.
+/// Anyone logged in can see; this is the source of the shell's apps
+/// tab. Returns id, name, provides[], requires{} for each package.
+async fn route_api_apps_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    let rows: Vec<(String, String, i64)> = match state.db.with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, source_url, created_at FROM app_packages ORDER BY created_at ASC",
+        )?;
+        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for r in it {
+            out.push(r?);
+        }
+        Ok::<_, rusqlite::Error>(out)
+    }) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for (id, _source_url, created_at) in rows {
+        // Read the manifest off disk — same source of truth as the
+        // launch path uses. Skip packages whose manifest is missing
+        // or broken (could happen if the source dir was moved); the
+        // shell shouldn't render broken entries.
+        let Ok(manifest) = crate::rpc::offer::read_manifest_for_package(&state.db, &id) else {
+            continue;
+        };
+        let requires: serde_json::Value = manifest
+            .requires
+            .iter()
+            .map(|(logical, req)| {
+                let v = match req {
+                    crate::manifest::Requirement::Interface { interface, rights } => {
+                        serde_json::json!({ "interface": interface, "rights": rights })
+                    }
+                    crate::manifest::Requirement::Egress { enabled } => {
+                        serde_json::json!({ "egress": enabled })
+                    }
+                };
+                (logical.clone(), v)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        out.push(serde_json::json!({
+            "id": id,
+            "app_id": manifest.id,
+            "name": manifest.name,
+            "version": manifest.version,
+            "provides": manifest.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
+            "requires": requires,
+            "created_at": created_at,
+        }));
+    }
+    json(StatusCode::OK, out)
+}
+
+#[derive(Deserialize, Default)]
+struct LaunchPayload {
+    /// Display name for the new instance (defaults to the app id).
+    #[serde(default)]
+    name: Option<String>,
+    /// Map of logical-name → grain id for every interface-typed
+    /// `requires:` entry in the manifest. There's no platform-side
+    /// auto-binding — the caller picks each one explicitly. Missing
+    /// entries fail the launch with a message naming the unbound
+    /// logical.
+    #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
+    requires_bindings: std::collections::BTreeMap<String, String>,
+    /// Env vars written as per-instance secrets the supervisor
+    /// injects into the bwrap'd child (see install::set_instance_secret).
+    /// Admin-only — these can carry API keys.
+    #[serde(default)]
+    secrets: std::collections::BTreeMap<String, String>,
+}
+
+/// POST /api/apps/:package_id/launch — create + bind + start a new
+/// instance from an installed package. The caller becomes the owner;
+/// any explicit bindings must point at grains the caller can access.
+async fn route_api_apps_launch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+    Json(body): Json<LaunchPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // Read the package's manifest.
+    let manifest = match crate::rpc::offer::read_manifest_for_package(&state.db, &package_id) {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
+    };
+
+    // Find the InstalledPackage shell we need for create_instance.
+    // create_instance only reads .manifest, so synthesize a thin
+    // value rather than re-querying.
+    let pkg = crate::install::InstalledPackage {
+        package_id: package_id.clone(),
+        manifest: manifest.clone(),
+        app_dir: std::path::PathBuf::new(), // unused by create_instance
+        app_dir_rel: String::new(),
+    };
+
+    let bindings = body.requires_bindings;
+    // Validate: every interface-typed `requires:` entry must have a
+    // binding. Egress/etc. aren't logical-name bindings, skip.
+    use crate::manifest::Requirement;
+    for (logical, req) in &manifest.requires {
+        if matches!(req, Requirement::Interface { .. }) && !bindings.contains_key(logical) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                &format!("requires.{logical} unbound; pass it in requiresBindings"),
+            );
+        }
+    }
+
+    // Auth on bindings: caller must have access to every grain
+    // they're binding into. Same access semantics as the powerbox
+    // offer endpoint — owner OR share-grantee.
+    if !user.is_admin {
+        for (logical, grain_id) in &bindings {
+            let has = crate::owners::check_app_access(&state.broker, &state.db, &user.id, grain_id)
+                .ok()
+                .flatten()
+                .is_some();
+            if !has {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    &format!("no access to grain bound at requires.{logical}"),
+                );
+            }
+        }
+    }
+
+    let display_name = body.name.unwrap_or_else(|| manifest.id.clone());
+    let inst = match crate::install::create_instance(
+        &state.db,
+        &pkg,
+        &state.data_dir,
+        Some(&display_name),
+    ) {
+        Ok(i) => i,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let _ = crate::owners::set_owner(&state.db, &inst.instance_id, &user.id);
+    if let Err(e) = crate::install::grant_bindings(
+        &state.db,
+        &state.broker,
+        &inst.instance_id,
+        &manifest,
+        &bindings,
+        Some(&user.id),
+    ) {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    // Secrets: admin-only because they can carry API keys + other
+    // credentials. Non-admins setting an env var on their own grain
+    // would still be safe in principle (it's their grain) but we
+    // gate it for now to keep the trust story simple.
+    if !body.secrets.is_empty() {
+        if !user.is_admin {
+            return err(StatusCode::FORBIDDEN, "admin only: secrets");
+        }
+        for (k, v) in &body.secrets {
+            if let Err(e) =
+                crate::install::set_instance_secret(&state.db, &inst.instance_id, k, "env", v.as_bytes())
+            {
+                tracing::warn!("set secret {k} on {}: {e}", inst.instance_id);
+            }
+        }
+    }
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+            inst.instance_id.clone(),
+        ));
+    }
+    let route_url = inst.route_host.as_ref().map(|h| {
+        format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
+    });
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "instanceId": inst.instance_id,
+            "packageId": package_id,
+            "routeHost": inst.route_host,
+            "routeUrl": route_url,
+        }),
+    )
+}
+
 /// POST /api/apps — install + provision an app from a workspace dir.
 /// Admin-only. Mirrors server.ts:/api/apps in the TS code.
 async fn route_install_app(
@@ -807,9 +986,6 @@ async fn route_api_users_post(
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    if let Err(e) = provision_and_start_chat(&state, &new_user.id) {
-        tracing::error!("provision chat for {}: {e}", new_user.handle);
-    }
     json(StatusCode::OK, sanitize_user(&new_user))
 }
 
@@ -1009,11 +1185,10 @@ async fn route_signup_with_token(
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    // Auto-provision a chat grain so the new user has their own
-    // grain to land in (matches multi-user expectations).
-    if let Err(e) = provision_and_start_chat(&state, &new_user.id) {
-        tracing::warn!("provision chat for signup {}: {e}", new_user.handle);
-    }
+    // No auto-chat on signup; the user picks what to launch from the
+    // shell's apps tab. The share-link redemption below still gives
+    // them an entry point to the grain that invited them.
+    //
     // Redeem the share so the signup also lands on the SHARED grain.
     let outcome = crate::share_links::redeem_share_token(&state.broker, &body.token, &new_user.id);
     let route_url = match outcome {
@@ -1651,7 +1826,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
-        .route("/api/apps", post(route_install_app))
+        .route("/api/apps", get(route_api_apps_list).post(route_install_app))
+        .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
         .route(
             "/api/share-links",
             get(route_api_share_links_get),
@@ -1725,7 +1901,6 @@ mod tests {
             public_host: "localhost:7777".into(),
             public_scheme: "http".into(),
             trust_proxy: false,
-            enforcer_instance_id: None,
             supervisor_tx: None,
         })
     }

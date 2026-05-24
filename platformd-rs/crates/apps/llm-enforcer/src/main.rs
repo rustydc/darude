@@ -70,6 +70,50 @@ impl llm_chat_v1::Server for Enforcer {
         })
     }
 
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        let used = {
+            let l = self.ledger.borrow();
+            l.total_input_tokens + l.total_output_tokens
+        };
+        if used >= self.budget_tokens {
+            return Promise::err(capnp::Error::failed(format!(
+                "enforcer: budget exhausted (used {used}/{budget})",
+                budget = self.budget_tokens
+            )));
+        }
+        let Some(upstream) = self.upstream.borrow().clone() else {
+            return Promise::err(capnp::Error::failed("enforcer: upstream not bound yet".into()));
+        };
+        let mut req = upstream.agent_stream_request();
+        let p = pry!(params.get());
+        let in_req = pry!(p.get_req());
+        let sink = pry!(p.get_sink());
+        pry!(req.get().set_req(in_req));
+        req.get().set_sink(sink);
+        let ledger = self.ledger.clone();
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            let r = resp.get()?;
+            let inner = r.get_resp()?;
+            let mut total_in: u64 = 0;
+            let mut total_out: u64 = 0;
+            for s in inner.get_steps()?.iter() {
+                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
+                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
+            }
+            results.get().set_resp(inner)?;
+            let mut l = ledger.borrow_mut();
+            l.total_calls += 1;
+            l.total_input_tokens += total_in;
+            l.total_output_tokens += total_out;
+            Ok(())
+        })
+    }
+
     /// Forward agent() through, summing per-step token usage into
     /// the ledger so the budget check accounts for tool-using
     /// conversations the same way it accounts for plain chat.

@@ -91,8 +91,18 @@ kj::Promise<void> LlmChatV1Impl::withTag(WithTagContext context) {
 }
 
 kj::Promise<void> LlmChatV1Impl::agent(AgentContext context) {
-  AgentConfig cfg{fake_, apiKey_, fakeScript_};
-  return handleAgent(cfg, context);
+  AgentConfig cfg{fake_, apiKey_, fakeScript_, {}};
+  return handleAgent(kj::mv(cfg), context);
+}
+
+kj::Promise<void> LlmChatV1Impl::agentStream(AgentStreamContext context) {
+  // Real streaming via openaiPostStream — agent.cc's realOpenAiStep
+  // checks cfg.sink and routes there when set. Per-token deltas
+  // are pushed to the sink as they arrive; the AgentResponse
+  // (with the full text + steps + token totals) lands in the
+  // result builder when the loop terminates.
+  AgentConfig cfg{fake_, apiKey_, fakeScript_, {}};
+  return handleAgentStream(kj::mv(cfg), context);
 }
 
 }  // namespace darude

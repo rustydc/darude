@@ -99,6 +99,31 @@
     </tr></thead><tbody></tbody></table>
   </section>
 
+  <section id="tab-apps" hidden>
+    <h2>installed apps</h2>
+    <p class="status">
+      Each row is an installed package. <code>launch</code> creates a
+      new instance owned by you. Conventional bindings
+      (<code>llm.chat.v1</code>) fill in automatically; other
+      <code>requires:</code> entries prompt you for a grain to bind.
+    </p>
+    <table id="apps-table"><thead><tr>
+      <th>name</th><th>id</th><th>provides</th><th>requires</th><th></th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+
+  <dialog id="launch-dialog"><div class="body">
+    <h3>launch <span id="launch-app-name"></span></h3>
+    <div id="launch-bindings"></div>
+    <label>display name <span class="status">(optional)</span></label>
+    <input id="launch-name" />
+    <div class="dialog-actions">
+      <button id="launch-cancel">cancel</button>
+      <button id="launch-go">launch</button>
+    </div>
+    <div id="launch-result" class="status"></div>
+  </div></dialog>
+
   <section id="tab-powerbox" hidden>
     <h2>powerbox — hand caps between grains</h2>
     <p class="status">
@@ -226,8 +251,8 @@
   }
   function buildNav() {
     const tabs = me.is_admin
-      ? ["instances", "capabilities", "audit", "share-links", "powerbox", "users"]
-      : ["instances", "capabilities", "audit", "share-links", "powerbox"];
+      ? ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"]
+      : ["instances", "apps", "capabilities", "audit", "share-links", "powerbox"];
     const nav = document.getElementById("nav");
     nav.innerHTML = "";
     for (const t of tabs) {
@@ -239,7 +264,7 @@
     }
   }
   function showTab(name) {
-    for (const t of ["instances", "capabilities", "audit", "share-links", "powerbox", "users"]) {
+    for (const t of ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"]) {
       const s = document.getElementById("tab-" + t);
       if (s) s.hidden = (t !== name);
     }
@@ -247,6 +272,7 @@
       a.classList.toggle("active", a.dataset.tab === name);
     }
     if (name === "instances") loadInstances();
+    if (name === "apps") loadApps();
     if (name === "capabilities") loadCapabilities();
     if (name === "audit") loadAudit();
     if (name === "share-links") loadShareLinks();
@@ -525,6 +551,135 @@
       input.value = fullUrl;
       document.getElementById("share-link-result").hidden = false;
       input.focus(); input.select();
+    }
+  });
+
+  // --- apps tab: list installed packages, launch one --------------
+
+  // Conventions the platform auto-binds in launch_instance. Mirroring
+  // here lets the launch dialog show which requires entries it'll
+  // skip prompting for (and which it'll prompt for).
+  const AUTO_BIND_INTERFACES = new Set(["llm.chat.v1"]);
+
+  let appsCache = []; // last GET /api/apps response
+
+  async function loadApps() {
+    const r = await fetch("/api/apps");
+    if (!r.ok) return;
+    appsCache = await r.json();
+    const tbody = document.querySelector("#apps-table tbody");
+    tbody.innerHTML = "";
+    for (const a of appsCache) {
+      const provides = (a.provides || []).join(", ") || "—";
+      // Requires display: list each logical→interface pair, marking
+      // ones that auto-bind so the user knows what's prompted vs.
+      // filled in.
+      const reqEntries = Object.entries(a.requires || {});
+      const requires = reqEntries.length === 0
+        ? "—"
+        : reqEntries.map(([logical, r]) => {
+            if (r.interface) {
+              const auto = AUTO_BIND_INTERFACES.has(r.interface) ? " (auto)" : "";
+              return `${logical}: ${r.interface}${auto}`;
+            }
+            if (r.egress !== undefined) {
+              return `${logical}: egress=${r.egress}`;
+            }
+            return `${logical}: ?`;
+          }).join("<br>");
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${escapeHtml(a.name || a.app_id)}</td>
+        <td><code class="id">${short(a.id)}</code></td>
+        <td>${escapeHtml(provides)}</td>
+        <td>${requires}</td>
+        <td><button data-launch="${a.id}">launch</button></td>`;
+      tbody.appendChild(tr);
+    }
+    for (const b of tbody.querySelectorAll("[data-launch]")) {
+      b.addEventListener("click", () => openLaunchDialog(b.dataset.launch));
+    }
+  }
+
+  function openLaunchDialog(packageId) {
+    const pkg = appsCache.find((a) => a.id === packageId);
+    if (!pkg) return;
+    document.getElementById("launch-app-name").textContent = pkg.name || pkg.app_id;
+    document.getElementById("launch-name").value = "";
+    document.getElementById("launch-result").textContent = "";
+    // Build per-requires pickers. Skip auto-bound interfaces and
+    // non-interface requires (egress).
+    const bindings = document.getElementById("launch-bindings");
+    bindings.innerHTML = "";
+    bindings.dataset.packageId = packageId;
+    fetch("/api/instances").then((r) => r.json()).then((insts) => {
+      const reqEntries = Object.entries(pkg.requires || {});
+      const promptable = reqEntries.filter(([_, r]) =>
+        r.interface && !AUTO_BIND_INTERFACES.has(r.interface));
+      if (promptable.length === 0) {
+        const note = document.createElement("p");
+        note.className = "status";
+        note.textContent = "all requires auto-fill; nothing to pick.";
+        bindings.appendChild(note);
+        return;
+      }
+      for (const [logical, r] of promptable) {
+        const candidates = insts.filter((i) =>
+          (i.provides || []).includes(r.interface));
+        const label = document.createElement("label");
+        label.textContent = `requires.${logical} — ${r.interface}`;
+        bindings.appendChild(label);
+        const sel = document.createElement("select");
+        sel.dataset.logical = logical;
+        if (candidates.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = `(no grain provides ${r.interface})`;
+          sel.appendChild(opt);
+          sel.disabled = true;
+        } else {
+          for (const i of candidates) {
+            const opt = document.createElement("option");
+            opt.value = i.id;
+            opt.textContent = `${i.name} (${i.id.slice(0, 8)})`;
+            sel.appendChild(opt);
+          }
+        }
+        bindings.appendChild(sel);
+      }
+    });
+    document.getElementById("launch-dialog").showModal();
+  }
+
+  document.getElementById("launch-cancel").addEventListener("click", () => {
+    document.getElementById("launch-dialog").close();
+  });
+  document.getElementById("launch-go").addEventListener("click", async () => {
+    const pkgId = document.getElementById("launch-bindings").dataset.packageId;
+    const name = document.getElementById("launch-name").value.trim();
+    const requiresBindings = {};
+    for (const sel of document.querySelectorAll("#launch-bindings select")) {
+      if (sel.value) requiresBindings[sel.dataset.logical] = sel.value;
+    }
+    const body = { requiresBindings };
+    if (name) body.name = name;
+    const result = document.getElementById("launch-result");
+    result.textContent = "launching...";
+    const r = await fetch(`/api/apps/${pkgId}/launch`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) {
+      const j = await r.json();
+      result.textContent = `launched ${j.instanceId.slice(0, 8)}`;
+      setTimeout(() => {
+        document.getElementById("launch-dialog").close();
+        showTab("instances");
+      }, 600);
+    } else {
+      const t = await r.text();
+      result.textContent = `failed: ${t}`;
     }
   });
 

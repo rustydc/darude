@@ -95,9 +95,9 @@ fn chat_to_enforcer_to_provider_fake_mode() {
         // Provider goes first so its handshake completes before the
         // enforcer asks for its cap.
         let mut prov_child = spawn_app(
-            "llm-openai-provider",
+            "llm-fake",
             &provider_run.join("cap.sock"),
-            &[("DARUDE_FAKE_OPENAI", "1"), ("DARUDE_INSTANCE_ID", "prov")],
+            &[("DARUDE_INSTANCE_ID", "prov")],
             None,
         );
         let mut enf_child = spawn_app(
@@ -210,7 +210,7 @@ fn chat_to_enforcer_to_provider_fake_mode() {
 fn seed_instances_and_caps(db: &Db, broker: &Broker) -> Result<()> {
     db.with(|c| {
         for (id, name) in [
-            ("prov", "llm-openai-provider"),
+            ("prov", "llm-fake"),
             ("enf", "llm-enforcer"),
             ("chat", "basic-chat"),
         ] {
@@ -259,26 +259,12 @@ fn workspace_target_release() -> PathBuf {
 }
 
 fn spawn_app(name: &str, sock: &std::path::Path, env: &[(&str, &str)], _: Option<()>) -> Child {
-    // The OpenAI provider is C++; everything else is a Rust binary
-    // in target/release/. The C++ binary lives next to its sources
-    // under platformd-rs/cpp/llm-openai-provider/build/, built by
-    // the e2e scripts (or by hand). We assume it's present here —
-    // the test panics with a clear message if not.
-    let bin = if name == "llm-openai-provider" {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace = manifest_dir.parent().unwrap().parent().unwrap();
-        let p = workspace.join("cpp/llm-openai-provider/build/llm-openai-provider");
-        assert!(
-            p.exists(),
-            "missing C++ provider binary at {} — run \
-             `cd platformd-rs/cpp/llm-openai-provider && mkdir -p build && \
-             cd build && cmake -DFOUND_LIBATOMIC=ON .. && cmake --build . -j`",
-            p.display()
-        );
-        p
-    } else {
-        workspace_target_release().join(name)
-    };
+    // All apps are Rust binaries in target/release/ — including
+    // llm-fake, the test stand-in for the C++ provider. (The real
+    // provider would also work here if we built the C++ binary
+    // first, but llm-fake is the right choice for an integration
+    // test that just wants a wire-compatible llm.chat.v1 cap.)
+    let bin = workspace_target_release().join(name);
     let mut cmd = Command::new(&bin);
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())

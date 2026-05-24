@@ -24,8 +24,11 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use darude_wire::text_writer_capnp::text_writer;
+use futures::StreamExt;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -36,6 +39,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Boxed body so we can return either a buffered JSON response
+/// (e2e path) or a streaming SSE body from the same handler.
+type ChatBody = BoxBody<Bytes, std::convert::Infallible>;
+
+fn full_body(b: impl Into<Bytes>) -> ChatBody {
+    Full::new(b.into()).boxed()
+}
 
 /// One cap the user offered into this grain via the powerbox.
 /// Stored grain-wide (basic-chat is per-user-owner; we don't try
@@ -214,6 +225,190 @@ async fn send_agent(
     Ok((text, String::new(), input_tokens, output_tokens))
 }
 
+/// TextWriter::Server bound to an mpsc Sender. Each .append() pushes
+/// one chunk of model output into the channel; the HTTP body
+/// drains it.
+struct StreamSink {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl text_writer::Server for StreamSink {
+    fn append(
+        &mut self,
+        params: text_writer::AppendParams,
+        _results: text_writer::AppendResults,
+    ) -> Promise<(), capnp::Error> {
+        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        // If the receiver was dropped (client disconnected) we
+        // ignore the error — the upstream LLM call will eventually
+        // return; we drop chunks for a closed connection.
+        let _ = self.tx.send(text);
+        Promise::ok(())
+    }
+}
+
+/// Encode an SSE event with no event name. The chat HTML's reader
+/// splits on "\n\n" and reads `data:` lines.
+fn sse_chunk(data: &str) -> Bytes {
+    let mut s = String::new();
+    for line in data.split('\n') {
+        s.push_str("data: ");
+        s.push_str(line);
+        s.push('\n');
+    }
+    s.push('\n');
+    Bytes::from(s)
+}
+
+fn sse_event(event: &str, data: &str) -> Bytes {
+    let mut s = String::new();
+    s.push_str("event: ");
+    s.push_str(event);
+    s.push('\n');
+    for line in data.split('\n') {
+        s.push_str("data: ");
+        s.push_str(line);
+        s.push('\n');
+    }
+    s.push('\n');
+    Bytes::from(s)
+}
+
+/// Build a Response<ChatBody> with SSE content type, backed by a
+/// streaming body that drains the chunk channel. The agent_stream
+/// call runs on the LocalSet; chunks land in `rx`; we map each
+/// chunk to a Frame::data and pipe into a StreamBody.
+fn start_streaming_send(
+    ctx: AppCtx,
+    user_id: String,
+    idx: usize,
+    user_content: String,
+    llm: llm_chat_v1::Client,
+    stash: Rc<RefCell<Vec<StashedCap>>>,
+    messages: Vec<Message>,
+) -> Response<ChatBody> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let tx_chunks = tx.clone();
+    let chunk_sink_tx = {
+        // Separate channel for raw text chunks → we transform each
+        // into an SSE frame before pushing to `tx`. Keeps the body
+        // stream's type uniform (Bytes only).
+        let (text_tx, mut text_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let chunks_tx = tx_chunks.clone();
+        tokio::task::spawn_local(async move {
+            while let Some(chunk) = text_rx.recv().await {
+                if chunks_tx.send(sse_chunk(&chunk)).is_err() {
+                    break;
+                }
+            }
+        });
+        text_tx
+    };
+
+    // Spawn the agent_stream call. Built-in retries / errors land
+    // as SSE error events; the channel drops trigger the body to
+    // close.
+    let agent_done_tx = tx.clone();
+    let users_for_done = ctx.users.clone();
+    let user_id_done = user_id.clone();
+    let user_content_done = user_content.clone();
+    tokio::task::spawn_local(async move {
+        let sink_impl = StreamSink { tx: chunk_sink_tx };
+        let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
+
+        // Build the agent_stream request.
+        let mut req = llm.agent_stream_request();
+        {
+            let mut req_b = req.get().init_req();
+            let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+            for (i, m) in messages.iter().enumerate() {
+                let mut entry = msgs_b.reborrow().get(i as u32);
+                entry.set_role(role_for(m));
+                entry.set_content(&m.content);
+            }
+            // Tools from the stash, same as send_agent.
+            let s = stash.borrow();
+            let mut tools_b = req_b.reborrow().init_tools(s.len() as u32);
+            for (i, sc) in s.iter().enumerate() {
+                let mut oc = tools_b.reborrow().get(i as u32);
+                oc.set_interface_id(sc.iface_id);
+                oc.set_label(&sc.label);
+                oc.set_schema(&sc.schema);
+                oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
+            }
+            req_b.set_temperature(f32::NAN);
+        }
+        req.get().set_sink(sink);
+
+        match req.send().promise.await {
+            Ok(resp) => {
+                let r = resp.get().ok();
+                let inner = r.as_ref().and_then(|r| r.get_resp().ok());
+                let mut text = String::new();
+                let mut in_tok = 0u32;
+                let mut out_tok = 0u32;
+                if let Some(inner) = inner {
+                    text = inner
+                        .get_text()
+                        .ok()
+                        .and_then(|t| t.to_str().ok())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    if let Ok(steps) = inner.get_steps() {
+                        for s in steps.iter() {
+                            in_tok = in_tok.saturating_add(s.get_input_tokens());
+                            out_tok = out_tok.saturating_add(s.get_output_tokens());
+                        }
+                    }
+                }
+                // Persist user + assistant messages, then send the
+                // final 'done' SSE event with metadata.
+                {
+                    let mut users = users_for_done.borrow_mut();
+                    let state = users.get_mut(&user_id_done).unwrap();
+                    state.conversations[idx]
+                        .messages
+                        .push(Message {
+                            role: "user".into(),
+                            content: user_content_done.clone(),
+                        });
+                    state.conversations[idx].messages.push(Message {
+                        role: "assistant".into(),
+                        content: text.clone(),
+                    });
+                    if state.conversations[idx].title == "new chat" {
+                        state.conversations[idx].title =
+                            user_content_done.chars().take(40).collect();
+                    }
+                }
+                let meta = serde_json::json!({
+                    "reply": text,
+                    "inputTokens": in_tok,
+                    "outputTokens": out_tok,
+                });
+                let _ = agent_done_tx.send(sse_event("done", &meta.to_string()));
+            }
+            Err(e) => {
+                let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
+            }
+        }
+        // Drop the sender so the body stream sees EOF.
+        drop(agent_done_tx);
+    });
+
+    let rx_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|b| Ok::<_, std::convert::Infallible>(Frame::data(b)));
+    let stream_body: StreamBody<_> = StreamBody::new(rx_stream);
+    let body: ChatBody = BodyExt::boxed(stream_body);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .unwrap()
+}
+
 fn role_for(m: &Message) -> llm_chat_v1::Role {
     match m.role.as_str() {
         "system" => llm_chat_v1::Role::System,
@@ -289,16 +484,16 @@ impl HeaderUser {
     }
 }
 
-fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<ChatBody> {
     let body = serde_json::to_vec(body).unwrap_or_default();
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
+        .body(full_body(body))
         .unwrap()
 }
 
-fn err_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn err_resp(status: StatusCode, msg: &str) -> Response<ChatBody> {
     json_resp(status, &serde_json::json!({ "error": msg }))
 }
 
@@ -307,7 +502,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 async fn handle(
     ctx: AppCtx,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<ChatBody>, std::convert::Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -315,7 +510,7 @@ async fn handle(
         return Ok(Response::builder()
             .status(200)
             .header("content-type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(INDEX_HTML)))
+            .body(full_body(INDEX_HTML))
             .unwrap());
     }
 
@@ -372,6 +567,15 @@ async fn handle(
                 };
                 drop(users);
 
+                // Read Accept header before consuming req for the
+                // body — controls whether we'll stream via SSE or
+                // return a one-shot JSON reply.
+                let wants_stream = req
+                    .headers()
+                    .get("accept")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.contains("text/event-stream"))
+                    .unwrap_or(false);
                 // Read body and parse.
                 let body_bytes = match req.collect().await {
                     Ok(b) => b.to_bytes(),
@@ -408,6 +612,21 @@ async fn handle(
                         return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
                     }
                 };
+                // Streaming branch: when the caller set
+                // `Accept: text/event-stream` (read above before the
+                // body was consumed), switch from JSON to SSE. The
+                // chat HTML opts in; e2e doesn't.
+                if wants_stream {
+                    return Ok(start_streaming_send(
+                        ctx.clone(),
+                        u.user_id.clone(),
+                        idx,
+                        content.clone(),
+                        llm,
+                        ctx.stash.clone(),
+                        msgs_snapshot,
+                    ));
+                }
                 // Branch: if the user has offered any caps into this
                 // chat (via powerbox), use the agent() loop so the
                 // LLM can dispatch them as tools. Otherwise fall

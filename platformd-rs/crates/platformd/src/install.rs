@@ -1,6 +1,28 @@
-// Install + create-instance — direct port of packages/platformd/src/
+// install + create-instance — direct port of packages/platformd/src/
 // install.ts. Same SQL writes, same dir layout, same hostname slug
 // derivation.
+//
+// Layering:
+//   install_app          — register a package row from a manifest dir.
+//                          Idempotent across calls but creates a new
+//                          package_id each time (the platform allows
+//                          multiple versions of the same app).
+//   create_instance      — create one running-instance row + state dirs
+//                          from an installed package. Pure side-effect;
+//                          no broker grants, no supervisor start.
+//   grant_bindings       — apply `requires_bindings` for an instance:
+//                          for each (logical, grain_id) pair, look up
+//                          the matching requires entry on the manifest,
+//                          validate the binding grain provides the
+//                          required interface, then mint a broker grant
+//                          chaining parent_id from the binder's access.
+//
+// Composition: the launch path (POST /api/apps/:id/launch) runs
+//   create_instance → grant_bindings → supervisor start. No platform-
+//   side auto-binding — the caller decides every binding explicitly,
+//   even if there's only one candidate to pick. (No layering
+//   violations of the form "the platform knows interface X belongs
+//   with grain Y.")
 
 use anyhow::{anyhow, Context, Result};
 use darude_broker::Db;
@@ -139,6 +161,71 @@ pub fn create_instance(
         run_dir,
         route_host,
     })
+}
+
+/// Apply `requires_bindings` to a newly-created instance. For each
+/// pair, look up the manifest's matching requires entry, verify the
+/// binding grain advertises the required interface, then mint a
+/// broker grant subject=instance → object=binding, parent_id chained
+/// from the binder's own access.
+///
+/// `binder_user_id` is used to walk the binder's access (so revoking
+/// the user's source share also severs anything they bound it into);
+/// pass `None` when the platform itself does the binding (seed
+/// singletons), which yields parent_id=None.
+pub fn grant_bindings(
+    db: &Db,
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    manifest: &Manifest,
+    bindings: &std::collections::BTreeMap<String, String>,
+    binder_user_id: Option<&str>,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, binding_grain) in bindings {
+        let req = manifest.requires.get(logical).ok_or_else(|| {
+            anyhow!("manifest has no requires entry `{logical}`")
+        })?;
+        let Requirement::Interface { interface, rights } = req else {
+            return Err(anyhow!(
+                "requires.{logical} is not an interface entry; can't bind"
+            ));
+        };
+        // Validate the binding grain actually advertises the
+        // requested interface. We read its manifest off disk via
+        // the offer module's helper — same source of truth used by
+        // the powerbox path.
+        let bindee_manifest = crate::rpc::offer::read_manifest_for_instance(db, binding_grain)
+            .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
+        if !bindee_manifest
+            .provides
+            .iter()
+            .any(|p| &p.interface == interface)
+        {
+            return Err(anyhow!(
+                "grain {binding_grain} does not advertise interface {interface}"
+            ));
+        }
+        // parent_id: chain through the binder's own access. None when
+        // the binder is the platform itself (seed time), or when the
+        // user owns the binding grain (their access has no cap row).
+        let parent_id = binder_user_id.and_then(|uid| {
+            crate::owners::check_app_access_full(broker, db, uid, binding_grain)
+                .ok()
+                .flatten()
+                .and_then(|g| g.cap_id)
+        });
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.to_string(),
+            object_id: binding_grain.clone(),
+            interface: interface.clone(),
+            rights: rights.clone(),
+            parent_id,
+            logical: Some(logical.clone()),
+            display_tag: None,
+        })?;
+    }
+    Ok(())
 }
 
 pub fn set_instance_secret(db: &Db, instance_id: &str, env: &str, kind: &str, value: &[u8]) -> Result<()> {

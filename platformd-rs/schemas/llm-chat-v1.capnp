@@ -5,6 +5,7 @@
 # rate limits) is private to whichever component enforces them.
 
 using Intro = import "introspectable.capnp";
+using TextWriter = import "text-writer.capnp".TextWriter;
 
 interface LlmChatV1 {
   chat @0 (req :Request) -> (resp :Response);
@@ -35,6 +36,23 @@ interface LlmChatV1 {
   # tagged `withParticipant("alice@local.net")` produces audit
   # rows attributing the writes to alice [agent].
   agent @2 (req :AgentRequest) -> (resp :AgentResponse);
+
+  # Streaming variant of agent(). Same semantics — the model loops
+  # through tool calls until it produces final text — but final-text
+  # chunks are emitted to `sink` as they're generated (each call
+  # appears as one TextWriter.append). The non-streaming
+  # AgentResponse is still returned at the end with the full text,
+  # step trace, and token totals so callers can audit + display the
+  # final state. Tool dispatch happens internally; tool calls and
+  # their results are NOT streamed to the sink (they show up in
+  # resp.steps).
+  #
+  # Why share TextWriter with wave.v1 + rustpad.v1: the chat app
+  # passes whatever sink it wants — typically its own HTTP-SSE
+  # sink, but in principle could be a wave's blip writer (LLM
+  # output streams straight into a wave blip) or a pad writer
+  # (output streams into a pad). No new schema needed for those.
+  agentStream @3 (req :AgentRequest, sink :TextWriter) -> (resp :AgentResponse);
 
   struct Message {
     role    @0 :Role;

@@ -103,7 +103,6 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         public_host: "localhost:0".into(),
         public_scheme: "http".into(),
         trust_proxy: false,
-        enforcer_instance_id: None,
         supervisor_tx: None,
     });
 

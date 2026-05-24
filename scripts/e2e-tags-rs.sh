@@ -26,7 +26,7 @@ pkill -9 -f basic-chat 2>/dev/null || true
 sleep 1
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" DARUDE_FAKE_OPENAI=1 \
+DARUDE_WORKSPACE="$(pwd)" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true; rm -f $ACOOK $BCOOK" EXIT
@@ -38,8 +38,11 @@ curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
   --data "{\"token\":\"$TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"password123\"}" \
   "http://localhost:$PORT/setup" > /dev/null
 
-for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "3" ] && break; done
-ACHAT_ID=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i['name']=='basic-chat'][0])")
+LLM_ID=$(launch_fake_llm "$ACOOK" "$PORT")
+[ -n "$LLM_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
+ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$LLM_ID")
+[ -n "$ACHAT_ID" ] || { echo "FAIL: couldn't launch alice's chat"; tail -50 "$LOG"; exit 1; }
+for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "2" ] && break; done
 ACHAT_URL=$(api_route_url "$ACOOK" "$PORT" "$ACHAT_ID")
 warm_grain "$ACOOK" "$ACHAT_URL"
 echo "PASS: alice up; her chat ready at $ACHAT_URL"
@@ -62,7 +65,7 @@ echo "PASS: alice's call audited with display_tag='alice'"
 curl -sf -b "$ACOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"bob","displayName":"Bob","password":"password456"}' \
   "http://localhost:$PORT/api/users" > /dev/null
-for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "4" ] && break; done
+for i in $(seq 1 20); do sleep 1; N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0); [ "$N" = "2" ] && break; done
 curl -sf -c "$BCOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"bob","password":"password456"}' "http://localhost:$PORT/login" > /dev/null
 

@@ -1,3 +1,71 @@
+# Find an installed package by its manifest app_id; echoes the
+# package id.
+find_package() {
+  local cookies="$1" port="$2" app_id="$3"
+  curl -sf -b "$cookies" "http://localhost:$port/api/apps" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([p['id'] for p in a if p['app_id']=='$app_id'][0])"
+}
+
+# Find a running instance by app_id (matches manifest id). Echoes
+# the instance id.
+find_instance_by_app() {
+  local cookies="$1" port="$2" app_id="$3"
+  curl -sf -b "$cookies" "http://localhost:$port/api/instances" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i.get('app_id')=='$app_id'][0])"
+}
+
+# Launch the fake LLM grain. Wire-compatible with the real provider
+# (provides llm.chat.v1) but hardcoded fake-echo responses. No
+# secrets, no admin gate, no network — pure stand-in for tests.
+# Echoes the new instance id.
+launch_fake_llm() {
+  local cookies="$1" port="$2"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" llm-fake)
+  if [ -z "$pkg" ]; then
+    echo "launch_fake_llm: llm-fake package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"llm-fake"}' \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Launch a basic-chat instance bound to the given llm grain. Echoes
+# the new instance id. There's no auto-binding for llm anymore —
+# callers pass an explicit instance id (the provider singleton, or
+# their own enforcer instance, etc.).
+launch_basic_chat() {
+  local cookies="$1" port="$2" llm_instance_id="$3"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" basic-chat)
+  if [ -z "$pkg" ]; then
+    echo "launch_basic_chat: basic-chat package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"name\":\"basic-chat\",\"requiresBindings\":{\"llm\":\"$llm_instance_id\"}}" \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Launch an enforcer instance bound to the given upstream llm grain
+# (typically the provider singleton). Echoes the new instance id.
+launch_enforcer() {
+  local cookies="$1" port="$2" upstream_llm_id="$3"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" llm-enforcer)
+  if [ -z "$pkg" ]; then
+    echo "launch_enforcer: llm-enforcer package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"name\":\"llm-enforcer\",\"requiresBindings\":{\"llm\":\"$upstream_llm_id\"}}" \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
 # Ensure the C++ llm-openai-provider is built. cmake is run on first
 # use; subsequent calls only rebuild if sources changed. Called from
 # every e2e script before starting platformd, because the LLM

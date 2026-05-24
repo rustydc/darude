@@ -30,7 +30,7 @@ pkill -9 -f basic-chat 2>/dev/null || true
 sleep 1
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" DARUDE_FAKE_OPENAI=1 \
+DARUDE_WORKSPACE="$(pwd)" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true; rm -f $ACOOK $BCOOK" EXIT
@@ -50,15 +50,17 @@ curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
 echo "PASS: admin alice created"
 
 # Wait for alice's chat + provider + enforcer = 3 ready.
+LLM_ID=$(launch_fake_llm "$ACOOK" "$PORT")
+[ -n "$LLM_ID" ] || { echo "FAIL: couldn't launch provider"; tail -50 "$LOG"; exit 1; }
+ACHAT_ID=$(launch_basic_chat "$ACOOK" "$PORT" "$LLM_ID")
+[ -n "$ACHAT_ID" ] || { echo "FAIL: couldn't launch alice's chat"; tail -50 "$LOG"; exit 1; }
 for i in $(seq 1 20); do
   sleep 1
   N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0)
-  [ "$N" = "3" ] && break
+  [ "$N" = "2" ] && break
 done
-[ "$N" = "3" ] || { echo "FAIL: only $N/3 ready"; tail -50 "$LOG"; exit 1; }
-echo "PASS: alice's chat grain auto-provisioned and ready"
-
-ACHAT_ID=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i['name']=='basic-chat'][0])")
+[ "$N" = "2" ] || { echo "FAIL: only $N/2 ready"; tail -50 "$LOG"; exit 1; }
+echo "PASS: alice launched provider + chat (2 instances ready)"
 ACHAT_URL=$(api_route_url "$ACOOK" "$PORT" "$ACHAT_ID")
 [ -n "$ACHAT_URL" ] || { echo "FAIL: no route_url for alice's chat"; exit 1; }
 
@@ -80,13 +82,6 @@ curl -sf -b "$ACOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"bob","displayName":"Bob","password":"password456"}' \
   "http://localhost:$PORT/api/users" > /dev/null
 echo "PASS: bob created"
-
-# Wait for bob's chat = 4 ready.
-for i in $(seq 1 20); do
-  sleep 1
-  N=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0)
-  [ "$N" = "4" ] && break
-done
 
 curl -sf -c "$BCOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"bob","password":"password456"}' \
@@ -127,8 +122,8 @@ STATUS=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code}" "$ACHAT
 echo "PASS: sever-the-share blocks bob again"
 
 BOB_INSTANCES=$(curl -s -b "$BCOOK" "http://localhost:$PORT/api/instances" | python3 -c "import sys,json;a=json.load(sys.stdin);print(len(a))")
-[ "$BOB_INSTANCES" = "1" ] || { echo "FAIL: bob should see exactly 1 instance, sees $BOB_INSTANCES"; exit 1; }
-echo "PASS: bob's instance list scoped (1 instance: his own chat)"
+[ "$BOB_INSTANCES" = "0" ] || { echo "FAIL: bob should see 0 instances post-revoke (auto-chat is gone), sees $BOB_INSTANCES"; exit 1; }
+echo "PASS: bob's instance list scoped (0 instances after share revoked)"
 
 kill -TERM $PID
 wait $PID 2>/dev/null || true

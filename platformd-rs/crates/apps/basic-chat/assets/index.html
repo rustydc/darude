@@ -134,6 +134,58 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  function makeMsgEl(role, text) {
+    const div = document.createElement("div");
+    div.className = "msg " + role;
+    const roleEl = document.createElement("div");
+    roleEl.className = "role";
+    roleEl.textContent = role;
+    div.appendChild(roleEl);
+    const textEl = document.createElement("span");
+    textEl.textContent = text;
+    div.appendChild(textEl);
+    div._textEl = textEl;
+    return div;
+  }
+
+  // Read a Response.body ReadableStream of SSE events and route
+  // each `data:` line into the assistant element's text. The
+  // server emits one event per chunk (no event name), plus a
+  // final `event: done` with metadata, or `event: error`.
+  async function consumeSse(stream, assistantEl) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      // SSE events end with a blank line. Split on "\n\n".
+      let sep;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const raw = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        let eventName = "message";
+        const dataLines = [];
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event: ")) eventName = line.slice(7);
+          else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+        }
+        const data = dataLines.join("\n");
+        if (eventName === "done") {
+          // Final metadata event; nothing to render but flush.
+          continue;
+        }
+        if (eventName === "error") {
+          assistantEl._textEl.textContent += `\n[error: ${data}]`;
+        } else {
+          assistantEl._textEl.textContent += data;
+        }
+        log.scrollTop = log.scrollHeight;
+      }
+    }
+  }
+
   async function send() {
     const content = input.value.trim();
     if (!content) return;
@@ -141,16 +193,36 @@
     err.textContent = "";
     sendBtn.disabled = true;
     try {
+      // Append the user message + a placeholder assistant message
+      // up-front; we'll mutate the assistant message's text in
+      // place as SSE chunks arrive.
+      log.appendChild(makeMsgEl("user", content));
+      const assistantEl = makeMsgEl("assistant", "");
+      log.appendChild(assistantEl);
+      log.scrollTop = log.scrollHeight;
       const r = await fetch(`/api/conversations/${conversationId}/send`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "accept": "text/event-stream",
+        },
         body: JSON.stringify({ content }),
       });
       if (!r.ok) {
         const e = await r.json().catch(() => ({}));
         err.textContent = e.error ?? `error ${r.status}`;
+        await refreshLog();
+        return;
       }
-      await refreshLog();
+      const ct = r.headers.get("content-type") || "";
+      if (ct.includes("text/event-stream")) {
+        await consumeSse(r.body, assistantEl);
+      } else {
+        // Server-side SSE may be disabled; fall back to the JSON
+        // one-shot path and refresh from the conversation.
+        await r.json().catch(() => null);
+        await refreshLog();
+      }
     } finally {
       sendBtn.disabled = false;
       input.focus();

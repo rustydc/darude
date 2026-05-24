@@ -17,14 +17,23 @@ pub mod accept_cap_capnp {
 pub mod bootstrap_capnp {
     include!(concat!(env!("OUT_DIR"), "/bootstrap_capnp.rs"));
 }
+pub mod change_listener_capnp {
+    include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
+pub mod rustpad_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
+}
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
+}
+pub mod text_writer_capnp {
+    include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
@@ -45,12 +54,18 @@ pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
 pub const BOOTSTRAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.schema.bin"));
+pub const CHANGE_LISTENER_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
+pub const RUSTPAD_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
+pub const TEXT_WRITER_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 
@@ -69,9 +84,21 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID,
             ACCEPT_CAP_SCHEMA,
         )),
+        "change_listener.v1" => Some((
+            <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID,
+            CHANGE_LISTENER_SCHEMA,
+        )),
         "llm.chat.v1" => Some((
             <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
             LLM_CHAT_V1_SCHEMA,
+        )),
+        "rustpad.v1" => Some((
+            <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
+            RUSTPAD_V1_SCHEMA,
+        )),
+        "text_writer.v1" => Some((
+            <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID,
+            TEXT_WRITER_SCHEMA,
         )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,

@@ -534,6 +534,30 @@ kj::Promise<json> realOpenAiStep(const AgentConfig& cfg,
     body["tool_choice"] = "auto";
   }
   KJ_IF_MAYBE(t, temperature) body["temperature"] = *t;
+  // Streaming path: cfg.sink set means the caller wants per-token
+  // chunks. Add stream:true to the body and route through
+  // openaiPostStream, which fires sink.append on the kj thread for
+  // each content delta and assembles a non-streamed-shape JSON
+  // when curl returns so the parse below is unchanged.
+  KJ_IF_MAYBE(sinkRef, const_cast<kj::Maybe<TextWriter::Client>&>(cfg.sink)) {
+    body["stream"] = true;
+    body["stream_options"] = {{"include_usage", true}};
+    // Copy the Client (cheap; refcounted). capnp's Client copy ctor
+    // is non-const in this version, so the const_cast above is what
+    // lets us get a non-const reference to copy from.
+    TextWriter::Client sink = *sinkRef;
+    return openaiPostStream(
+               "https://api.openai.com/v1/chat/completions",
+               cfg.apiKey, body.dump(),
+               [sink](std::string chunk) mutable -> kj::Promise<void> {
+                 auto req = sink.appendRequest();
+                 req.setText(chunk);
+                 return req.send().ignoreResult();
+               })
+        .then([](std::string respText) -> json {
+          return json::parse(respText, nullptr, false);
+        });
+  }
   return openaiPost("https://api.openai.com/v1/chat/completions",
                     cfg.apiKey, body.dump())
       .then([](std::string respText) -> json {
@@ -642,17 +666,17 @@ kj::Promise<void> runLoop(std::shared_ptr<AgentState> st, uint32_t step) {
 
 }  // namespace
 
-kj::Promise<void> handleAgent(
-    const AgentConfig& cfg,
-    capnp::CallContext<LlmChatV1::AgentParams, LlmChatV1::AgentResults> context) {
+// Core entry: parse the request, run the loop, return the
+// populated AgentState. Both handleAgent and handleAgentStream
+// share this; they differ only in how they (a) populate cfg.sink
+// before calling, and (b) write results into their CallContext's
+// builder after.
+static kj::Promise<std::shared_ptr<AgentState>> runAgentLoop(
+    AgentConfig cfg,
+    LlmChatV1::AgentRequest::Reader req) {
   auto st = std::make_shared<AgentState>();
-  st->cfg = cfg;
-  auto req = context.getParams().getReq();
+  st->cfg = kj::mv(cfg);
   st->maxSteps = req.getMaxSteps() > 0 ? req.getMaxSteps() : kDefaultMaxSteps;
-
-  // 1+2. Build SchemaLoader + tool registry from the OpaqueCaps.
-  // registerCap handles everything: load schema, mint cap-ref,
-  // lower iface, push tool entries + tool JSON.
   for (auto oc : req.getTools()) {
     uint64_t ifaceId = oc.getInterfaceId();
     auto schemaBytes = oc.getSchema();
@@ -665,17 +689,12 @@ kj::Promise<void> handleAgent(
     } catch (kj::Exception& e) {
       st->errorText = std::string("load schema failed: ") +
                       e.getDescription().cStr();
-      auto resp = context.initResults().initResp();
-      resp.setText("");
-      resp.setError(st->errorText);
-      return kj::READY_NOW;
+      return kj::Promise<std::shared_ptr<AgentState>>(kj::mv(st));
     }
     auto capClient = oc.getCap().castAs<DynamicCapability>(iface);
     std::string label(oc.getLabel().cStr(), oc.getLabel().size());
     registerCap(*st, kj::mv(capClient), iface, label);
   }
-
-  // Seed conversation.
   for (auto m : req.getMessages()) {
     const char* role = "user";
     switch (m.getRole()) {
@@ -696,23 +715,47 @@ kj::Promise<void> handleAgent(
     float t = req.getTemperature();
     if (!std::isnan(t)) st->temperature = t;
   }
+  return runLoop(st, 1).then([st]() { return st; });
+}
 
-  return runLoop(st, 1).then([st, context]() mutable {
-    auto resp = context.initResults().initResp();
-    resp.setText(st->finalText);
-    resp.setError(st->errorText);
-    auto stepsB = resp.initSteps(st->steps.size());
-    for (size_t i = 0; i < st->steps.size(); ++i) {
-      auto& s = st->steps[i];
-      auto e = stepsB[i];
-      e.setKind(s.kind);
-      e.setText(s.text);
-      e.setToolName(s.toolName);
-      e.setToolArgs(s.toolArgs);
-      e.setInputTokens(s.inputTokens);
-      e.setOutputTokens(s.outputTokens);
-    }
-  });
+static void writeAgentResponse(const std::shared_ptr<AgentState>& st,
+                               LlmChatV1::AgentResponse::Builder resp) {
+  resp.setText(st->finalText);
+  resp.setError(st->errorText);
+  auto stepsB = resp.initSteps(st->steps.size());
+  for (size_t i = 0; i < st->steps.size(); ++i) {
+    auto& s = st->steps[i];
+    auto e = stepsB[i];
+    e.setKind(s.kind);
+    e.setText(s.text);
+    e.setToolName(s.toolName);
+    e.setToolArgs(s.toolArgs);
+    e.setInputTokens(s.inputTokens);
+    e.setOutputTokens(s.outputTokens);
+  }
+}
+
+kj::Promise<void> handleAgent(
+    AgentConfig cfg,
+    capnp::CallContext<LlmChatV1::AgentParams, LlmChatV1::AgentResults> context) {
+  return runAgentLoop(kj::mv(cfg), context.getParams().getReq())
+      .then([context](std::shared_ptr<AgentState> st) mutable {
+        writeAgentResponse(st, context.initResults().initResp());
+      });
+}
+
+kj::Promise<void> handleAgentStream(
+    AgentConfig cfg,
+    capnp::CallContext<LlmChatV1::AgentStreamParams,
+                       LlmChatV1::AgentStreamResults>
+        context) {
+  // The sink lives in the request payload; pull it out and stash
+  // on cfg so realOpenAiStep can route to the streaming endpoint.
+  cfg.sink = context.getParams().getSink();
+  return runAgentLoop(kj::mv(cfg), context.getParams().getReq())
+      .then([context](std::shared_ptr<AgentState> st) mutable {
+        writeAgentResponse(st, context.initResults().initResp());
+      });
 }
 
 }  // namespace darude
