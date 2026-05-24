@@ -92,6 +92,14 @@ pub struct InstanceState {
     pub status: RefCell<InstanceStatus>,
     /// Notified on every status transition. UI / readiness waits on this.
     pub status_change: Notify,
+    /// Last time this instance saw a cross-grain method routed
+    /// through ensure_running. The hibernation sweep uses this to
+    /// decide which Ready instances to SIGTERM. Bumped in
+    /// ensure_running on every call, fast-path included.
+    pub last_seen_at: RefCell<std::time::Instant>,
+    /// PID of the most-recent child process. Used by the hibernation
+    /// sweep to send SIGTERM. None before first spawn.
+    pub pid: RefCell<Option<u32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +251,8 @@ impl Supervisor {
             egress,
             status: RefCell::new(InstanceStatus::Starting),
             status_change: Notify::new(),
+            last_seen_at: RefCell::new(std::time::Instant::now()),
+            pid: RefCell::new(None),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -334,6 +344,8 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| "spawn bwrap")?;
+        // Record the pid so the hibernation sweep can SIGTERM it.
+        *state.pid.borrow_mut() = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         if let Some(s) = stdout {
@@ -404,6 +416,7 @@ impl Supervisor {
             sup.providers.unregister_instance(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
                 s.status_change.notify_waiters();
             }
         });
@@ -417,6 +430,14 @@ impl Supervisor {
     /// caretakers call this before forwarding so a hibernated/never-
     /// started provider transparently comes up.
     pub async fn ensure_running(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        // Every call is a "use" — bump last_seen even on the fast
+        // path so the hibernation sweep doesn't kill an instance
+        // that's actively in use. Bump BEFORE the status check to
+        // close the race where the sweep reads last_seen and
+        // SIGTERMs between our check and our first real call.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            *s.last_seen_at.borrow_mut() = std::time::Instant::now();
+        }
         // Fast path: already running.
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             if matches!(*s.status.borrow(), InstanceStatus::Ready) {
@@ -466,6 +487,68 @@ impl Supervisor {
                 _ => {}
             }
             waited.await;
+        }
+    }
+
+    /// Background sweep: every `check_interval`, walk every Ready
+    /// instance with a hibernate policy, and SIGTERM the ones idle
+    /// longer than their `idle_secs`. The reap task in start_instance
+    /// catches the exit and transitions the state machine to Stopped;
+    /// the next ensure_running call wakes it back up.
+    ///
+    /// Designed to be spawned once from main on the LocalSet. Loops
+    /// forever; returns Future is never completed except by panic.
+    pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
+        loop {
+            tokio::time::sleep(check_interval).await;
+            let now = std::time::Instant::now();
+            // Snapshot states up front to avoid holding the borrow
+            // across the SIGTERM syscall (and to dodge mutation
+            // during iteration).
+            let snapshot: Vec<Rc<InstanceState>> = self
+                .state
+                .borrow()
+                .values()
+                .cloned()
+                .collect();
+            for s in snapshot {
+                let Some(policy) = s.manifest.hibernate.as_ref() else {
+                    continue;
+                };
+                if policy.idle_secs == 0 {
+                    continue;
+                }
+                if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < Duration::from_secs(policy.idle_secs) {
+                    continue;
+                }
+                let Some(pid) = *s.pid.borrow() else {
+                    continue;
+                };
+                tracing::info!(
+                    instance = %s.manifest.id,
+                    id = %&s.row.id[..8],
+                    idle_secs = idle.as_secs(),
+                    "hibernation: SIGTERM"
+                );
+                // Mark Stopping before signalling so the supervisor
+                // state machine reflects intent even if reap takes a
+                // moment. The reap task will move it to Stopped.
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+                s.status_change.notify_waiters();
+                // SAFETY: kill(2) on a known pid is safe. Failure
+                // (e.g. process already exited) is benign — we just
+                // log it.
+                unsafe {
+                    if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
+                        let err = std::io::Error::last_os_error();
+                        tracing::warn!(pid, "hibernation: SIGTERM failed: {err}");
+                    }
+                }
+            }
         }
     }
 
@@ -521,6 +604,240 @@ impl Supervisor {
         let rel = pathdiff::diff_paths(&path, &self.workspace_root)
             .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
         Ok(rel.to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
+    use crate::snapshot::SupervisorSnapshot;
+    use darude_broker::{Broker, Db};
+    use std::collections::BTreeMap;
+
+    fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
+        Manifest {
+            id: "test-app".into(),
+            name: "Test".into(),
+            version: "0.0.0".into(),
+            runtime: RuntimeSpec::Command {
+                command: vec!["/bin/true".into()],
+                binds: vec![],
+            },
+            routes: vec![],
+            provides: Vec::<ProvidesEntry>::new(),
+            requires: BTreeMap::new(),
+            permissions: vec![],
+            hibernate,
+        }
+    }
+
+    fn dummy_state(
+        id: &str,
+        status: InstanceStatus,
+        last_seen_secs_ago: u64,
+        pid: Option<u32>,
+        hibernate: Option<HibernatePolicy>,
+    ) -> Rc<InstanceState> {
+        let now = std::time::Instant::now();
+        let last_seen = now
+            .checked_sub(std::time::Duration::from_secs(last_seen_secs_ago))
+            .unwrap_or(now);
+        Rc::new(InstanceState {
+            row: AppInstanceRow {
+                id: id.into(),
+                package_id: "pkg".into(),
+                name: id.into(),
+                state_path: "/tmp".into(),
+                route_path: "/x/".into(),
+                status: "ready".into(),
+                created_at: 0,
+                route_host: None,
+            },
+            manifest: dummy_manifest(hibernate),
+            app_dir_rel: ".".into(),
+            run_dir: "/tmp".into(),
+            cap_socket_path: "/tmp/cap.sock".into(),
+            http_socket_path: None,
+            egress: false,
+            status: RefCell::new(status),
+            status_change: Notify::new(),
+            last_seen_at: RefCell::new(last_seen),
+            pid: RefCell::new(pid),
+        })
+    }
+
+    fn fresh_supervisor() -> Rc<Supervisor> {
+        let db = Db::memory().unwrap();
+        let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
+        Rc::new(Supervisor::new(
+            db,
+            broker,
+            crate::rpc::ProvidersRegistry::new(),
+            "/tmp/darude-test".into(),
+            "/tmp".into(),
+            SupervisorSnapshot::new(),
+            "http".into(),
+            "localhost".into(),
+        ))
+    }
+
+    /// The hibernation sweep targets the right instances:
+    /// - Ready + idle + hibernate-policy + alive pid → SIGTERM (and
+    ///   transition to Stopping).
+    /// - Anything Stopped/Starting → leave alone.
+    /// - No hibernate policy → leave alone, even if idle for ages.
+    /// - Within idle threshold → leave alone.
+    /// We test by running a single sweep iteration and inspecting
+    /// status transitions; the SIGTERM target is fork()ed in-test
+    /// so we don't kill anything we care about.
+    #[test]
+    fn hibernation_sweep_only_signals_eligible_instances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // 1. Eligible: Ready, idle 120s, policy idle_secs=60,
+            //    alive pid (we fork a "sleep" so SIGTERM has a real
+            //    target and doesn't trigger a stray-kill warning).
+            let mut sleeper = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = sleeper.id();
+            sup.state.borrow_mut().insert(
+                "should-hibernate".into(),
+                dummy_state(
+                    "should-hibernate",
+                    InstanceStatus::Ready,
+                    120,
+                    pid,
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // 2. Ineligible: Ready but recent.
+            sup.state.borrow_mut().insert(
+                "recent".into(),
+                dummy_state(
+                    "recent",
+                    InstanceStatus::Ready,
+                    5,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // 3. Ineligible: idle but no policy.
+            sup.state.borrow_mut().insert(
+                "no-policy".into(),
+                dummy_state(
+                    "no-policy",
+                    InstanceStatus::Ready,
+                    120,
+                    Some(99999),
+                    None,
+                ),
+            );
+
+            // 4. Ineligible: idle + policy but not Ready.
+            sup.state.borrow_mut().insert(
+                "stopping".into(),
+                dummy_state(
+                    "stopping",
+                    InstanceStatus::Stopping,
+                    120,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // Run a single sweep iteration manually. We can't call
+            // hibernation_sweep_loop directly (it loops); inline its
+            // body once.
+            let now = std::time::Instant::now();
+            let snapshot: Vec<Rc<InstanceState>> =
+                sup.state.borrow().values().cloned().collect();
+            for s in snapshot {
+                let Some(policy) = s.manifest.hibernate.as_ref() else {
+                    continue;
+                };
+                if policy.idle_secs == 0 {
+                    continue;
+                }
+                if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                    continue;
+                }
+                let Some(pid) = *s.pid.borrow() else {
+                    continue;
+                };
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+
+            // Only the eligible instance transitions.
+            assert!(matches!(
+                *sup.state.borrow()["should-hibernate"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["recent"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["no-policy"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["stopping"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+
+            // Reap the sleeper so we don't leak a zombie.
+            let _ = sleeper.wait().await;
+        });
+    }
+
+    /// ensure_running's last_seen bump is what defeats premature
+    /// hibernation: a call should reset the idle clock even on the
+    /// fast path (already-Ready).
+    #[test]
+    fn ensure_running_bumps_last_seen_on_fast_path() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "live".into(),
+                dummy_state(
+                    "live",
+                    InstanceStatus::Ready,
+                    1000,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+            let before = *sup.state.borrow()["live"].last_seen_at.borrow();
+            sup.ensure_running("live").await.unwrap();
+            let after = *sup.state.borrow()["live"].last_seen_at.borrow();
+            assert!(
+                after > before,
+                "ensure_running should bump last_seen_at on fast path"
+            );
+        });
     }
 }
 

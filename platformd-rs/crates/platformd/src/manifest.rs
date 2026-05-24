@@ -27,6 +27,20 @@ pub struct Manifest {
     pub requires: BTreeMap<String, Requirement>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Hibernation policy. When present and `idle_secs > 0`, the
+    /// supervisor SIGTERMs this instance after it's been Ready and
+    /// unused for `idle_secs` seconds. Wake-on-call (phase 1) brings
+    /// it back on the next cross-grain method. Absent/None = never
+    /// hibernate; same behavior as the pre-phase-4 supervisor.
+    #[serde(default)]
+    pub hibernate: Option<HibernatePolicy>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HibernatePolicy {
+    /// Idle threshold in seconds. The supervisor checks every
+    /// ~10s; actual hibernation lags by at most that interval.
+    pub idle_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -79,6 +79,15 @@ async fn run() -> Result<()> {
 
     // Supervisor task: starts everything already installed, then
     // listens on the channel for new-instance starts.
+    // Hibernation sweep: SIGTERMs Ready+idle instances per
+    // manifest.hibernate.idle_secs. Runs forever on the LocalSet.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            sup.hibernation_sweep_loop(std::time::Duration::from_secs(10)).await;
+        });
+    }
+
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
