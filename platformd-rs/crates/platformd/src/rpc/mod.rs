@@ -15,6 +15,7 @@
 
 pub mod bootstrap;
 pub mod caretakers;
+pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
 pub mod providers;

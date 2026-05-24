@@ -128,19 +128,12 @@ pub async fn offer_cap(
         display_tag: Some(format!("powerbox:{source}")),
     })?;
 
-    // 4. Wrap the source cap in a caretaker if one's registered for
-    // this interface. Pre-this-change the receiver got the raw
-    // provider hook, which meant every method call bypassed the
-    // broker — no audit, no sever check, no cap.save(). Routing
-    // through mint_caretaker fixes all three for any interface
-    // that has a caretaker impl.
-    //
-    // Fallback: if no caretaker exists for the interface (e.g.
-    // wave.v1, accept_cap.v1 — anything we haven't ported), deliver
-    // the raw provider hook with a warning. The broker introduction
-    // grant is still recorded (sever-at-grant still works); only
-    // per-call audit and cap.save() are missing. Adding the
-    // caretaker for that interface is the fix.
+    // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
+    // change the receiver got the raw provider hook — no audit, no
+    // sever check, no cap.save(). Now every offered cap goes through
+    // mint_caretaker: a typed override (llm.chat.v1) when one's
+    // registered, otherwise the GenericCaretaker which works for any
+    // interface. The receiver always sees a wrapped cap.
     let cap_row = darude_broker::CapabilityRow {
         id: intro_cap_id.clone(),
         subject_id: target.clone(),
@@ -160,30 +153,14 @@ pub async fn offer_cap(
         providers.clone(),
         starter,
     );
-    let offered_hook = match super::bootstrap::mint_caretaker(
+    let offered_hook = super::bootstrap::mint_caretaker(
         broker,
         &cap_row,
         &target,
         "powerbox", // session_id placeholder for audit attribution
         lp,
-    ) {
-        Some(h) => h,
-        None => {
-            tracing::warn!(
-                iface = %primary_iface,
-                target = %target,
-                source = %source,
-                "powerbox: no caretaker for interface; delivering raw \
-                 hook (no per-call audit, no cap.save). Add a \
-                 caretaker for this interface to close the gap."
-            );
-            providers
-                .get(&source, &primary_iface)
-                .ok_or_else(|| {
-                    anyhow!("source {source} has not registered {primary_iface}")
-                })?
-        }
-    };
+    )
+    .ok_or_else(|| anyhow!("mint_caretaker returned None for {primary_iface}"))?;
 
     // 5. Construct the AcceptCap.accept call. The capnp method is
     // `accept(cap :OpaqueCap)`, so we fill the request's `cap`
@@ -714,6 +691,151 @@ mod tests {
                     "explicit accept_cap.v1 pick should land as that iface"
                 );
             }
+        });
+    }
+
+    /// Generic caretaker proves the membrane is now interface-
+    /// agnostic: offer a wave.v1 cap (NO typed wave caretaker
+    /// registered, NO `extends(Persistent)` on the wave schema)
+    /// and the receiver can still call Persistent.save() via the
+    /// typed cast. The save dispatch is routed by the generic
+    /// caretaker's interface_id check, not by per-interface code.
+    /// This is the "platform can't know about wave" property.
+    #[test]
+    fn offered_wave_cap_supports_save_via_generic_caretaker() {
+        use capnp::capability::FromClientHook;
+        use capnp_rpc::new_client;
+        use darude_wire::persistent_capnp::persistent;
+        use darude_wire::wave_v1_capnp::wave_v1;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use tokio::task::LocalSet;
+
+        struct WaveStub;
+        impl wave_v1::Server for WaveStub {}
+
+        struct Capture(Rc<RefCell<Option<wave_v1::Client>>>);
+        impl darude_wire::accept_cap_capnp::accept_cap::Server for Capture {
+            fn accept(
+                &mut self,
+                params: darude_wire::accept_cap_capnp::accept_cap::AcceptParams,
+                _: darude_wire::accept_cap_capnp::accept_cap::AcceptResults,
+            ) -> capnp::capability::Promise<(), capnp::Error> {
+                let oc = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_cap());
+                let inner: wave_v1::Client =
+                    capnp_rpc::pry!(oc.get_cap().get_as_capability());
+                *self.0.borrow_mut() = Some(inner);
+                capnp::capability::Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let tmp = std::env::temp_dir()
+                .join(format!("darude-offer-generic-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(
+                tmp.join("darude.app.yaml"),
+                "id: src\nname: Source\nversion: 0.0.0\n\
+                 runtime:\n  type: command\n  command: [/bin/true]\n\
+                 provides:\n  - interface: wave.v1\n    rights: []\n",
+            )
+            .unwrap();
+
+            let db = darude_broker::Db::memory().unwrap();
+            db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages (id, source_url, source_ref,
+                       resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg', ?1, 'local', 'local', '{}', 0)",
+                    rusqlite::params![format!("file://{}", tmp.display())],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO app_instances (id, package_id, name,
+                       state_path, route_path, status, created_at)
+                     VALUES ('source', 'pkg', 'src',
+                       '/tmp', '/x/', 'ready', 0)",
+                    [],
+                )
+                .unwrap();
+                for id in ["source", "target"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at)
+                         VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
+
+            let providers = ProvidersRegistry::new();
+            let wave_impl: wave_v1::Client = new_client(WaveStub);
+            providers.register("source", "wave.v1", wave_impl.into_client_hook());
+            let captured: Rc<RefCell<Option<wave_v1::Client>>> =
+                Rc::new(RefCell::new(None));
+            let target_cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+                new_client(Capture(captured.clone()));
+            providers.register(
+                "target",
+                "accept_cap.v1",
+                target_cap.into_client_hook(),
+            );
+
+            offer_cap(
+                OfferParams {
+                    target: "target".into(),
+                    source: "source".into(),
+                    interface: None,
+                    label: None,
+                    parent_id: None,
+                },
+                &db,
+                &broker,
+                &providers,
+                Rc::new(crate::rpc::lazy_provider::NoopStarter)
+                    as Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
+            )
+            .await
+            .expect("offer should succeed");
+
+            // Receiver casts the wave.v1 cap to Persistent and
+            // calls save(). The generic caretaker's ClientHook
+            // routes the call by interface_id, hits the Persistent
+            // branch, mints a SturdyRef. With raw delivery this
+            // would have hit WaveStub's (nonexistent) save and
+            // failed; with no per-interface caretaker it works
+            // anyway because the platform is interface-agnostic.
+            let received = captured.borrow().clone().expect("accept fired");
+            let persistent_view: persistent::Client =
+                FromClientHook::new(received.into_client_hook());
+            let save_resp = persistent_view
+                .save_request()
+                .send()
+                .promise
+                .await
+                .expect("generic caretaker should route save");
+            let token = save_resp.get().unwrap().get_token().unwrap().to_vec();
+            assert!(!token.is_empty(), "token should be non-empty");
+
+            // Sanity: the broker has a sturdy_refs row for our
+            // token, pointing at the wave grain.
+            let count: i64 = db.with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sturdy_refs WHERE provider_id = 'source'
+                     AND interface = 'wave.v1' AND owner_subject = 'target'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(count, 1);
         });
     }
 

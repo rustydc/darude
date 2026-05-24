@@ -23,7 +23,7 @@ publish = false
 # across the whole workspace so the generated code from `wire` is binary-
 # compatible with what `platformd` links against.
 capnp = "0.20"
-capnp-rpc = "0.20"
+capnp-rpc = { version = "0.20", path = "vendor/capnp-rpc" }
 capnpc = "0.20"
 
 # Async runtime. Tokio is the only thing capnp-rpc-rust integrates with

@@ -340,9 +340,15 @@ impl BootstrapApiImpl {
 }
 
 /// Build a server-side caretaker for one (interface, capability_row).
-/// Returns the wrapped client as a ClientHook (untyped). None means
-/// "no Rust caretaker registered for this interface" — currently
-/// only llm.chat.v1 is implemented; the others land as we add them.
+/// Returns the wrapped client as a ClientHook (untyped).
+///
+/// Dispatch:
+///   - Interfaces with a typed caretaker registered (rich audit:
+///     llm.chat.v1 records token counts) get the typed impl.
+///   - Everything else gets the GenericCaretaker — broker-membrane
+///     forwarding via raw ClientHook dispatch, no per-interface
+///     code in platformd. New interfaces in the ecosystem land
+///     with zero changes here.
 pub fn mint_caretaker(
     broker: &Arc<Broker>,
     cap: &CapabilityRow,
@@ -350,24 +356,37 @@ pub fn mint_caretaker(
     session: &str,
     provider: LazyProvider,
 ) -> Option<Box<dyn ClientHook>> {
-    let ctx = CaretakerCtx {
-        broker: broker.clone(),
-        capability_id: cap.id.clone(),
-        subject_id: subject.into(),
-        session_id: Some(session.into()),
-        display_tag: cap.display_tag.clone(),
-        provider,
-    };
     match cap.interface.as_str() {
+        // Typed override: token-count audit on every call. The
+        // generic caretaker would still work for llm.chat.v1, but
+        // would only record method-id-level audit; the typed one
+        // extracts model name + input_tokens + output_tokens.
         "llm.chat.v1" => {
             use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+            let ctx = CaretakerCtx {
+                broker: broker.clone(),
+                capability_id: cap.id.clone(),
+                subject_id: subject.into(),
+                session_id: Some(session.into()),
+                display_tag: cap.display_tag.clone(),
+                provider,
+            };
             let ct = LlmChatV1Caretaker::new(ctx);
             let client: llm_chat_v1::Client = capnp_rpc::new_client(ct);
             Some(client.into_client_hook())
         }
-        other => {
-            tracing::warn!(iface = %other, "bootstrap: no caretaker registered for interface");
-            None
+        // Default path: generic forwarding caretaker. Works for any
+        // interface, any method. Audit is method-id + status only.
+        _ => {
+            let g = super::generic_caretaker::GenericCaretaker {
+                broker: broker.clone(),
+                capability_id: cap.id.clone(),
+                subject_id: subject.into(),
+                session_id: Some(session.into()),
+                interface: cap.interface.clone(),
+                provider,
+            };
+            Some(g.into_client_hook())
         }
     }
 }
