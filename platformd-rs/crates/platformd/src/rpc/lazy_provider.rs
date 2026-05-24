@@ -50,7 +50,25 @@ pub trait InstanceStarter {
         &'a self,
         instance_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+
+    /// Mark an in-flight RPC call against `instance_id`. The returned
+    /// guard's Drop releases the mark. The hibernation sweep skips
+    /// instances with any outstanding marks, so long-running calls
+    /// (e.g. agent_stream) hold their provider alive for as long as
+    /// the caller is awaiting.
+    fn note_call_start(&self, instance_id: &str) -> Box<dyn CallGuard>;
 }
+
+/// RAII marker for "this instance has an in-flight call." Caretakers
+/// keep one alive across `req.send().promise.await` so the
+/// hibernation sweep won't kill the provider mid-call.
+pub trait CallGuard {}
+
+/// Public no-op guard for callers that want to satisfy a CallGuard
+/// return shape without participating in the busy bookkeeping. Tests
+/// use this; production InstanceStarter impls return their own type.
+pub struct NoopGuard;
+impl CallGuard for NoopGuard {}
 
 /// Test/standalone seam: never tries to start anything, just succeeds.
 pub struct NoopStarter;
@@ -61,6 +79,10 @@ impl InstanceStarter for NoopStarter {
         _instance_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn note_call_start(&self, _instance_id: &str) -> Box<dyn CallGuard> {
+        Box::new(NoopGuard)
     }
 }
 
@@ -123,10 +145,13 @@ impl LazyProvider {
     /// For direct refs, look up (provider, interface) in the
     /// providers registry. For sub-object refs, fetch the provider's
     /// restorable.v1 cap and call `restore(objectId)` to get a fresh
-    /// sub-cap. Returns a new ClientHook every call.
-    pub async fn resolve(&self) -> Result<Box<dyn ClientHook>> {
+    /// sub-cap. Returns a fresh ClientHook plus an in-flight guard;
+    /// callers MUST hold the guard until the upstream call settles
+    /// or the provider may hibernate mid-call.
+    pub async fn resolve(&self) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
         self.starter.ensure_running(&self.provider_id).await?;
-        match &self.object_id {
+        let guard = self.starter.note_call_start(&self.provider_id);
+        let hook = match &self.object_id {
             None => self
                 .providers
                 .resolve(&self.provider_id, &self.interface, PROVIDER_RESOLVE_TIMEOUT)
@@ -138,9 +163,10 @@ impl LazyProvider {
                         self.interface,
                         PROVIDER_RESOLVE_TIMEOUT.as_secs(),
                     )
-                }),
-            Some(obj) => self.resolve_sub_object(obj).await,
-        }
+                })?,
+            Some(obj) => self.resolve_sub_object(obj).await?,
+        };
+        Ok((hook, guard))
     }
 
     async fn resolve_sub_object(&self, object_id: &[u8]) -> Result<Box<dyn ClientHook>> {
@@ -194,6 +220,9 @@ mod tests {
             let r = (self.on_call)();
             Box::pin(async move { r })
         }
+        fn note_call_start(&self, _instance_id: &str) -> Box<dyn CallGuard> {
+            Box::new(NoopGuard)
+        }
     }
 
     /// LazyProvider asks the starter first, then resolves through the
@@ -236,7 +265,7 @@ mod tests {
                 providers.clone(),
                 starter as Rc<dyn InstanceStarter>,
             );
-            let hook = lp.resolve().await.expect("resolve");
+            let (hook, _guard) = lp.resolve().await.expect("resolve");
             assert_eq!(*counted.calls.borrow(), 1);
             let _client: llm_chat_v1::Client = FromClientHook::new(hook);
         });

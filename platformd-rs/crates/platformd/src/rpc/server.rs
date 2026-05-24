@@ -355,6 +355,12 @@ mod tests {
                 }
                 Box::pin(async { Ok(()) })
             }
+            fn note_call_start(
+                &self,
+                _instance_id: &str,
+            ) -> Box<dyn crate::rpc::CallGuard> {
+                Box::new(crate::rpc::NoopGuard)
+            }
         }
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -523,6 +529,12 @@ mod tests {
                     );
                 }
                 Box::pin(async { Ok(()) })
+            }
+            fn note_call_start(
+                &self,
+                _instance_id: &str,
+            ) -> Box<dyn crate::rpc::CallGuard> {
+                Box::new(crate::rpc::NoopGuard)
             }
         }
 

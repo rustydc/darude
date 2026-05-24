@@ -100,6 +100,12 @@ pub struct InstanceState {
     /// PID of the most-recent child process. Used by the hibernation
     /// sweep to send SIGTERM. None before first spawn.
     pub pid: RefCell<Option<u32>>,
+    /// Count of in-flight cross-grain calls targeting this instance.
+    /// SupervisorStarter::note_call_start increments; the returned
+    /// CallGuard's Drop decrements. The hibernation sweep skips any
+    /// instance with a nonzero count so long-running streams (e.g.
+    /// agent_stream) don't get their provider killed mid-call.
+    pub active_calls: RefCell<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +259,7 @@ impl Supervisor {
             status_change: Notify::new(),
             last_seen_at: RefCell::new(std::time::Instant::now()),
             pid: RefCell::new(None),
+            active_calls: RefCell::new(0),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -525,6 +532,13 @@ impl Supervisor {
                 if idle < Duration::from_secs(policy.idle_secs) {
                     continue;
                 }
+                // Active calls hold the instance: don't kill a
+                // provider mid-stream. ensure_running's bump catches
+                // call entry; the guard's Drop catches normal exit.
+                // This check catches the long-in-flight middle.
+                if *s.active_calls.borrow() > 0 {
+                    continue;
+                }
                 let Some(pid) = *s.pid.borrow() else {
                     continue;
                 };
@@ -664,6 +678,7 @@ mod tests {
             status_change: Notify::new(),
             last_seen_at: RefCell::new(last_seen),
             pid: RefCell::new(pid),
+            active_calls: RefCell::new(0),
         })
     }
 
@@ -808,6 +823,117 @@ mod tests {
         });
     }
 
+    /// An instance with active in-flight calls must NOT be
+    /// hibernated, even if its last_seen_at predates the idle
+    /// threshold (long-running streams scenario). The sweep checks
+    /// active_calls > 0 and skips.
+    #[test]
+    fn hibernation_sweep_skips_busy_instances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // Both instances are idle-and-overdue. The "busy" one
+            // has active_calls=1; the "free" one has active_calls=0.
+            let busy = dummy_state(
+                "busy",
+                InstanceStatus::Ready,
+                300,
+                Some(99999),
+                Some(HibernatePolicy { idle_secs: 60 }),
+            );
+            *busy.active_calls.borrow_mut() = 1;
+            let free = dummy_state(
+                "free",
+                InstanceStatus::Ready,
+                300,
+                Some(99999),
+                Some(HibernatePolicy { idle_secs: 60 }),
+            );
+            sup.state.borrow_mut().insert("busy".into(), busy);
+            sup.state.borrow_mut().insert("free".into(), free);
+
+            // Inline one sweep iteration (same body as the loop).
+            // We don't actually SIGTERM (pid 99999 is bogus) — we
+            // only want to observe the status transition.
+            let now = std::time::Instant::now();
+            let snapshot: Vec<Rc<InstanceState>> =
+                sup.state.borrow().values().cloned().collect();
+            for s in snapshot {
+                let Some(policy) = s.manifest.hibernate.as_ref() else {
+                    continue;
+                };
+                if policy.idle_secs == 0
+                    || !matches!(*s.status.borrow(), InstanceStatus::Ready)
+                {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                    continue;
+                }
+                if *s.active_calls.borrow() > 0 {
+                    continue;
+                }
+                if s.pid.borrow().is_none() {
+                    continue;
+                }
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+            }
+
+            // Busy instance kept Ready; free one transitioned.
+            assert!(matches!(
+                *sup.state.borrow()["busy"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["free"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+        });
+    }
+
+    /// SupervisorStarter::note_call_start increments active_calls;
+    /// dropping the guard decrements AND bumps last_seen_at. Both
+    /// invariants matter — the count protects mid-call, the bump
+    /// protects right-after-call.
+    #[test]
+    fn call_guard_increments_and_bumps_on_drop() {
+        use crate::rpc::InstanceStarter;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "tracked".into(),
+                dummy_state(
+                    "tracked",
+                    InstanceStatus::Ready,
+                    1000,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+            let starter = SupervisorStarter { sup: sup.clone() };
+            let before = *sup.state.borrow()["tracked"].last_seen_at.borrow();
+
+            let guard = starter.note_call_start("tracked");
+            assert_eq!(*sup.state.borrow()["tracked"].active_calls.borrow(), 1);
+            drop(guard);
+            assert_eq!(*sup.state.borrow()["tracked"].active_calls.borrow(), 0);
+
+            let after = *sup.state.borrow()["tracked"].last_seen_at.borrow();
+            assert!(after > before, "Drop should bump last_seen_at");
+        });
+    }
+
     /// ensure_running's last_seen bump is what defeats premature
     /// hibernation: a call should reset the idle clock even on the
     /// fast path (already-Ready).
@@ -857,6 +983,38 @@ impl InstanceStarter for SupervisorStarter {
         let sup = self.sup.clone();
         let id = instance_id.to_string();
         Box::pin(async move { sup.ensure_running(&id).await })
+    }
+
+    fn note_call_start(&self, instance_id: &str) -> Box<dyn crate::rpc::CallGuard> {
+        let Some(state) = self.sup.state.borrow().get(instance_id).cloned() else {
+            // No state row yet (race between ensure_running setting
+            // it up and us getting here). Falling back to a no-op
+            // guard is harmless: the worst case is the sweep
+            // hibernates an instance that has a brand-new call
+            // queued, and the next ensure_running revives it.
+            return Box::new(crate::rpc::NoopGuard);
+        };
+        *state.active_calls.borrow_mut() += 1;
+        Box::new(SupervisorCallGuard { state })
+    }
+}
+
+struct SupervisorCallGuard {
+    state: Rc<InstanceState>,
+}
+
+impl crate::rpc::CallGuard for SupervisorCallGuard {}
+
+impl Drop for SupervisorCallGuard {
+    fn drop(&mut self) {
+        let mut count = self.state.active_calls.borrow_mut();
+        *count = count.saturating_sub(1);
+        // Bump last_seen on call completion too — this is the
+        // "natural" timeout-resetter for long-running calls. Without
+        // it a 5-minute call could finish, drop the guard, and then
+        // hibernate would fire 10s later because last_seen hadn't
+        // moved since call entry.
+        *self.state.last_seen_at.borrow_mut() = std::time::Instant::now();
     }
 }
 

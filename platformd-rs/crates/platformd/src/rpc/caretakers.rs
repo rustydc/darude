@@ -120,7 +120,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         let provider = self.ctx.provider.clone();
 
         Promise::from_future(async move {
-            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let (hook, _busy) = provider.resolve().await.map_err(lazy_err)?;
             let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
             let mut req = upstream.chat_request();
             let in_req = params.get()?.get_req()?;
@@ -226,7 +226,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         let provider = self.ctx.provider.clone();
 
         Promise::from_future(async move {
-            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let (hook, _busy) = provider.resolve().await.map_err(lazy_err)?;
             let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
             let mut req = upstream.agent_stream_request();
             let p = params.get()?;
@@ -306,7 +306,7 @@ impl llm_chat_v1::Server for LlmChatV1Caretaker {
         let provider = self.ctx.provider.clone();
 
         Promise::from_future(async move {
-            let hook = provider.resolve().await.map_err(lazy_err)?;
+            let (hook, _busy) = provider.resolve().await.map_err(lazy_err)?;
             let upstream: llm_chat_v1::Client = FromClientHook::new(hook);
             let mut req = upstream.agent_request();
             // set_req on the auto-generated wrapper copies the
