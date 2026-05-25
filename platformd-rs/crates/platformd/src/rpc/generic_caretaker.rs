@@ -33,7 +33,7 @@
 //     extracts (token counts, model name) stay with the typed
 //     LlmChatV1Caretaker that overrides for that interface.
 
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::{ClientHook, ParamsHook, ResultsHook};
 use capnp::Error;
 use capnp_rpc::local;
@@ -49,6 +49,17 @@ fn persistent_type_id() -> u64 {
     use capnp::traits::HasTypeId;
     <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
 }
+
+/// llm.chat.v1 type id. Used to intercept its `withTag` method
+/// (method 1), which is a platform delegation-tagging primitive —
+/// see the handle_with_tag comment.
+fn llm_chat_v1_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID
+}
+
+/// Method id of llm.chat.v1's withTag.
+const LLM_WITH_TAG_METHOD: u16 = 1;
 
 pub struct GenericCaretaker {
     pub broker: Arc<Broker>,
@@ -133,6 +144,73 @@ impl GenericCaretakerHook {
         typed.set_token(token.as_bytes());
         Promise::ok(())
     }
+
+    /// llm.chat.v1 `withTag(tag) -> cap` — a platform delegation-
+    /// tagging primitive, NOT a provider call. The providers'
+    /// withTag impls are vestigial stubs ("the platform's caretaker
+    /// wraps this cap with the tag chain"); the real semantics are
+    /// here: mint a broker tagged-child cap (parent = this caretaker)
+    /// and return a child caretaker bound to it, so calls through
+    /// the child audit under the tag (per-user attribution like
+    /// "alice [agent]"). Forwarding withTag would (a) hit a provider
+    /// that may not implement it — e.g. the enforcer — and (b) lose
+    /// the broker attribution + caretaker membrane on the returned
+    /// cap.
+    ///
+    /// This is the one interface-specific intercept the generic
+    /// caretaker carries. withTag really belongs on a generic
+    /// Taggable interface (like Persistent), at which point this
+    /// special-case collapses into the same interface-id dispatch
+    /// as handle_save. Until that refactor, it's keyed on
+    /// llm.chat.v1's method 1.
+    fn handle_with_tag(
+        &self,
+        params: Box<dyn ParamsHook>,
+        results: Box<dyn ResultsHook>,
+    ) -> Promise<(), Error> {
+        use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+        let tag: String = {
+            let read = (|| -> Result<String, Error> {
+                let p = params.get()?;
+                let typed: llm_chat_v1::with_tag_params::Reader = p.get_as()?;
+                Ok(typed.get_tag()?.to_str()?.to_string())
+            })();
+            match read {
+                Ok(t) => t,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        let child_cap_id = match self.inner.broker.find_or_create_tagged_child(
+            &self.inner.capability_id,
+            &tag,
+            &self.inner.subject_id,
+            &self.inner.provider.provider_id,
+            &self.inner.interface,
+        ) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        // Child caretaker: same provider/interface, new capability
+        // id so its calls audit under the tagged-child grant.
+        let child = GenericCaretaker {
+            broker: self.inner.broker.clone(),
+            capability_id: child_cap_id,
+            subject_id: self.inner.subject_id.clone(),
+            session_id: self.inner.session_id.clone(),
+            interface: self.inner.interface.clone(),
+            provider: self.inner.provider.clone(),
+        };
+        let child_client: llm_chat_v1::Client =
+            FromClientHook::new(child.into_client_hook());
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        let mut typed = any.init_as::<llm_chat_v1::with_tag_results::Builder>();
+        typed.set_cap(child_client);
+        Promise::ok(())
+    }
 }
 
 impl ClientHook for GenericCaretakerHook {
@@ -180,6 +258,11 @@ impl ClientHook for GenericCaretakerHook {
         // and handled in-broker. Everything else forwards upstream.
         if interface_id == persistent_type_id() && method_id == 0 {
             return self.handle_save(results);
+        }
+        // llm.chat.v1 withTag — platform delegation tagging, handled
+        // here (not forwarded). See handle_with_tag.
+        if interface_id == llm_chat_v1_type_id() && method_id == LLM_WITH_TAG_METHOD {
+            return self.handle_with_tag(params, results);
         }
 
         let me = self.clone();
