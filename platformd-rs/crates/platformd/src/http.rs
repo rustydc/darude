@@ -298,6 +298,39 @@ async fn route_healthz() -> Response {
     json(StatusCode::OK, serde_json::json!({"ok": true}))
 }
 
+/// Wake-on-call for HTTP grains. Ask the supervisor to ensure the
+/// instance is Ready (start it if hibernated/never-started, await
+/// http.sock), bounded by a timeout. Returns Ok once the grain is
+/// up. Idempotent and cheap when the grain is already running. The
+/// caller invokes this only when the grain's http.sock is missing —
+/// so a warm grain never pays the command round-trip.
+async fn wake_http_grain(state: &AppState, instance_id: &str) -> Result<(), String> {
+    wake_via(state.supervisor_tx.as_ref(), instance_id).await
+}
+
+/// Channel-only core of wake_http_grain, split out so it's testable
+/// without a full AppState. Sends EnsureRunning and awaits the
+/// supervisor's reply, bounded by a timeout.
+async fn wake_via(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>,
+    instance_id: &str,
+) -> Result<(), String> {
+    let Some(tx) = tx else {
+        return Err("no supervisor".into());
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    tx.send(crate::state::SupervisorCmd::EnsureRunning {
+        instance_id: instance_id.to_string(),
+        respond: resp_tx,
+    })
+    .map_err(|_| "supervisor channel closed".to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(30), resp_rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err("supervisor dropped wake response".into()),
+        Err(_) => Err("wake timed out".into()),
+    }
+}
+
 /// /app/<instance_id>/<rest...> — legacy port-based grain reverse
 /// proxy. Mirrors the TS dispatchGrain shape but reached via shell
 /// path rather than subdomain. Subdomain dispatch (grain.rs) is the
@@ -327,8 +360,15 @@ async fn route_app_proxy(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
+    // Wake-on-call: a missing socket means the grain hibernated (or
+    // never started). Bring it up before proxying.
     if !sock.exists() {
-        return err(StatusCode::BAD_GATEWAY, "instance socket missing");
+        if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
+        }
     }
     // Build outbound headers: scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
@@ -1645,8 +1685,16 @@ async fn route_grain_subdomain(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
+    // Wake-on-call: a missing socket means the grain hibernated.
+    // Bring it up before proxying (same machinery as the path-based
+    // proxy above).
     if !sock.exists() {
-        return err(StatusCode::BAD_GATEWAY, "socket missing");
+        if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
+        }
     }
     // Build the outbound headers — scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
@@ -1940,6 +1988,55 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    /// wake_via round-trips an EnsureRunning command and surfaces
+    /// the supervisor's reply. A mock loop stands in for the
+    /// supervisor command handler.
+    #[tokio::test]
+    async fn wake_via_relays_supervisor_result() {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+        // Mock supervisor: reply Ok for "good", Err for anything else.
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let crate::state::SupervisorCmd::EnsureRunning { instance_id, respond } = cmd {
+                    let r = if instance_id == "good" {
+                        Ok(())
+                    } else {
+                        Err("boom".to_string())
+                    };
+                    let _ = respond.send(r);
+                }
+            }
+        });
+        assert!(wake_via(Some(&tx), "good").await.is_ok());
+        let err = wake_via(Some(&tx), "bad").await.unwrap_err();
+        assert_eq!(err, "boom");
+    }
+
+    /// No supervisor channel → immediate, descriptive error rather
+    /// than a hang.
+    #[tokio::test]
+    async fn wake_via_without_supervisor_errs() {
+        let err = wake_via(None, "x").await.unwrap_err();
+        assert!(err.contains("no supervisor"));
+    }
+
+    /// If the supervisor drops the responder without replying, the
+    /// caller gets an error (not a hang).
+    #[tokio::test]
+    async fn wake_via_dropped_responder_errs() {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+        tokio::spawn(async move {
+            // Receive and immediately drop the responder.
+            while let Some(cmd) = rx.recv().await {
+                drop(cmd);
+            }
+        });
+        let err = wake_via(Some(&tx), "x").await.unwrap_err();
+        assert!(err.contains("dropped"), "got: {err}");
+    }
 
     fn test_state() -> AppState {
         let db = Db::memory().unwrap();

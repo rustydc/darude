@@ -19,6 +19,16 @@ pub enum SupervisorCmd {
     /// Boot a freshly-installed instance. The supervisor's
     /// start_instance does manifest load + cap.sock + bwrap spawn.
     StartInstance(String),
+    /// Wake-on-call for HTTP grains: ensure the instance is Ready
+    /// (start it if hibernated/never-started, await readiness),
+    /// then report back. The HTTP proxy fires this when a request
+    /// arrives for a grain whose http.sock is gone, and awaits the
+    /// response before forwarding. Idempotent — a Ready instance
+    /// resolves immediately.
+    EnsureRunning {
+        instance_id: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     /// Powerbox-offer: introduce `source` to `target` by calling
     /// `target.acceptCap.accept(opaqueCap(source))`. Runs on the
     /// supervisor's LocalSet because the providers registry is

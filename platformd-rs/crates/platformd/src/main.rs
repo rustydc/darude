@@ -145,6 +145,24 @@ async fn run() -> Result<()> {
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
                     }
+                    state::SupervisorCmd::EnsureRunning {
+                        instance_id,
+                        respond,
+                    } => {
+                        // Spawn so a slow wake doesn't block the
+                        // command loop — concurrent HTTP requests
+                        // can each trigger a wake. ensure_running is
+                        // idempotent, so racing wakes for the same
+                        // instance coalesce on its readiness Notify.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = sup
+                                .ensure_running(&instance_id)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
                 }
             }
         });
