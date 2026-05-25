@@ -191,14 +191,14 @@ fn chat_to_enforcer_to_provider_fake_mode() {
         let text = r.get_text().unwrap().to_str().unwrap();
         assert_eq!(text, "fake-echo: hello", "two-hop chain delivered reply");
 
-        // Audit: there should be at least one OK 'complete' row.
-        // 'complete' (not 'chat') matches what the caretaker emits —
-        // see rpc/caretakers.rs::audit. The same operation name is
-        // what the e2e scripts query against.
+        // Audit: there should be at least one OK row for the chat
+        // call. The generic caretaker emits operation
+        // "<interface>#<method_id>" (interface-blind — it doesn't
+        // know method names). chat() is method 0 of llm.chat.v1.
         let ok_count: i64 = db.with(|c| {
             c.query_row(
                 "SELECT COUNT(*) FROM audit_events
-                 WHERE operation = 'complete' AND status = 'ok'",
+                 WHERE operation = 'llm.chat.v1#0' AND status = 'ok'",
                 [],
                 |r| r.get(0),
             )
@@ -206,7 +206,7 @@ fn chat_to_enforcer_to_provider_fake_mode() {
         });
         assert!(
             ok_count >= 1,
-            "expected at least one ok 'complete' audit row, got {ok_count}"
+            "expected at least one ok 'llm.chat.v1#0' audit row, got {ok_count}"
         );
 
         kill_child(&mut prov_child);

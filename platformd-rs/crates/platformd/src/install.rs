@@ -31,7 +31,7 @@ use rusqlite::params;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::manifest::{manifest_has_http, parse as parse_manifest, Manifest};
+use crate::manifest::{grain_has_http, parse as parse_manifest, GrainConfig, Manifest};
 
 pub struct InstalledPackage {
     pub package_id: String,
@@ -94,13 +94,23 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
     })
 }
 
+/// Create an instance of a specific grain within a package. The
+/// grain_id picks which template in the (possibly multi-grain)
+/// manifest to instantiate; pass DEFAULT_GRAIN_ID ("main") for
+/// auto-promoted flat manifests. The instance's route_host is
+/// allocated only if that grain has an HTTP route.
 pub fn create_instance(
     db: &Db,
     pkg: &InstalledPackage,
     data_dir: &Path,
     name: Option<&str>,
+    grain_id: &str,
 ) -> Result<InstalledInstance> {
     let now = wall_clock_millis();
+    let grain: &GrainConfig = pkg
+        .manifest
+        .grain(grain_id)
+        .ok_or_else(|| anyhow!("package {} has no grain `{grain_id}`", pkg.package_id))?;
     let instance_id = Uuid::new_v4().to_string();
     let state_dir = data_dir.join("instances").join(&instance_id).join("state");
     let run_dir = data_dir.join("instances").join(&instance_id).join("run");
@@ -109,7 +119,7 @@ pub fn create_instance(
 
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
     let route_path = format!("/app/{instance_id}/");
-    let route_host = if manifest_has_http(&pkg.manifest) {
+    let route_host = if grain_has_http(grain) {
         let mut suffix = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut suffix);
         Some(format!(
@@ -125,8 +135,8 @@ pub fn create_instance(
         let tx = c.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_instances
-              (id, package_id, name, state_path, route_path, status, created_at, route_host)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7)",
+              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8)",
             params![
                 instance_id,
                 pkg.package_id,
@@ -135,6 +145,7 @@ pub fn create_instance(
                 route_path,
                 now,
                 route_host,
+                grain_id,
             ],
         )?;
         tx.execute(
@@ -182,11 +193,15 @@ pub fn grant_bindings(
     binder_user_id: Option<&str>,
 ) -> Result<()> {
     use crate::manifest::Requirement;
+    // Bindings apply to the instance's grain. Callers operate on
+    // single-grain (flat) manifests today, so the primary grain is
+    // the right requires map.
+    let grain_requires = &manifest.primary_grain().requires;
     for (logical, binding_grain) in bindings {
-        let req = manifest.requires.get(logical).ok_or_else(|| {
+        let req = grain_requires.get(logical).ok_or_else(|| {
             anyhow!("manifest has no requires entry `{logical}`")
         })?;
-        let Requirement::Interface { interface, rights } = req else {
+        let Requirement::Interface { interface, rights, .. } = req else {
             return Err(anyhow!(
                 "requires.{logical} is not an interface entry; can't bind"
             ));
@@ -198,6 +213,7 @@ pub fn grant_bindings(
         let bindee_manifest = crate::rpc::offer::read_manifest_for_instance(db, binding_grain)
             .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
         if !bindee_manifest
+            .primary_grain()
             .provides
             .iter()
             .any(|p| &p.interface == interface)
@@ -244,11 +260,11 @@ pub fn grant_bindings(
 pub fn grant_spawn_caps(
     broker: &darude_broker::Broker,
     instance_id: &str,
-    manifest: &Manifest,
+    grain: &GrainConfig,
     own_package_id: &str,
 ) -> Result<()> {
     use crate::manifest::Requirement;
-    for (logical, req) in &manifest.requires {
+    for (logical, req) in &grain.requires {
         let Requirement::Interface { interface, .. } = req else {
             continue;
         };

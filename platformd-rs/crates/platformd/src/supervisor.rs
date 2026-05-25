@@ -26,7 +26,8 @@ use tokio::sync::Notify;
 
 use crate::install::read_instance_secrets;
 use crate::manifest::{
-    manifest_command, manifest_egress, manifest_has_http, manifest_needs_rpc, parse as parse_manifest, Manifest,
+    grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
+    parse as parse_manifest, GrainConfig, Manifest,
 };
 use crate::rpc::{InstanceStarter, ProvidersRegistry};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
@@ -49,6 +50,9 @@ pub struct AppInstanceRow {
     pub status: String,
     pub created_at: i64,
     pub route_host: Option<String>,
+    /// Which grain template within the package this instance runs.
+    /// Legacy rows backfill to "main" (migration 0010).
+    pub grain_id: String,
 }
 
 impl AppInstanceRow {
@@ -62,6 +66,7 @@ impl AppInstanceRow {
             status: r.get("status")?,
             created_at: r.get("created_at")?,
             route_host: r.get("route_host")?,
+            grain_id: r.get("grain_id")?,
         })
     }
 }
@@ -90,6 +95,10 @@ pub struct Supervisor {
 pub struct InstanceState {
     pub row: AppInstanceRow,
     pub manifest: Manifest,
+    /// The specific grain template this instance runs (resolved
+    /// from `manifest` by `row.grain_id` at start). All per-grain
+    /// config — runtime, provides, hibernate — comes from here.
+    pub grain: GrainConfig,
     pub app_dir_rel: String,
     pub run_dir: PathBuf,
     pub cap_socket_path: PathBuf,
@@ -243,11 +252,23 @@ impl Supervisor {
         }
 
         let manifest = self.load_manifest(&row)?;
+        // Resolve which grain template this instance runs.
+        let grain = manifest
+            .grain(&row.grain_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "instance {} references grain `{}` not in package manifest {}",
+                    row.id,
+                    row.grain_id,
+                    manifest.id
+                )
+            })?
+            .clone();
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
         let cap_socket_path = run_dir.join("cap.sock");
-        let http_socket_path = if manifest_has_http(&manifest) {
+        let http_socket_path = if grain_has_http(&grain) {
             Some(run_dir.join("http.sock"))
         } else {
             None
@@ -256,11 +277,12 @@ impl Supervisor {
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
-        let egress = manifest_egress(&manifest);
+        let egress = grain_egress(&grain);
 
         let state = Rc::new(InstanceState {
             row: row.clone(),
             manifest: manifest.clone(),
+            grain: grain.clone(),
             app_dir_rel: app_dir_rel.clone(),
             run_dir: run_dir.clone(),
             cap_socket_path: cap_socket_path.clone(),
@@ -331,7 +353,7 @@ impl Supervisor {
         // absolute host path baked in.
         let workspace_str = self.workspace_root.to_string_lossy().into_owned();
         let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
-        let raw_command = manifest_command(&manifest, &node_path);
+        let raw_command = grain_command(&grain, &node_path);
         let command: Vec<String> = raw_command
             .into_iter()
             .map(|s| s.replace("{{workspace}}", &workspace_str))
@@ -344,7 +366,7 @@ impl Supervisor {
             run_dir: run_dir.clone(),
             egress,
             env,
-            extra_readonly_binds: manifest
+            extra_readonly_binds: grain
                 .runtime
                 .binds()
                 .iter()
@@ -384,8 +406,8 @@ impl Supervisor {
         // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
         // signal ready as soon as their handshake completes, which we
         // also approximate via the providers registry seeing them.
-        let first_iface = manifest_first_provided_interface(&manifest);
-        let needs_rpc = manifest_needs_rpc(&manifest);
+        let first_iface = grain_first_provided_interface(&grain);
+        let needs_rpc = grain_needs_rpc(&grain);
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
@@ -600,7 +622,7 @@ impl Supervisor {
                 continue;
             }
 
-            let Some(policy) = s.manifest.hibernate.as_ref() else {
+            let Some(policy) = s.grain.hibernate.as_ref() else {
                 continue;
             };
             if policy.idle_secs == 0 {
@@ -703,16 +725,15 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
+    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
     use crate::snapshot::SupervisorSnapshot;
     use darude_broker::{Broker, Db};
     use std::collections::BTreeMap;
 
-    fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
-        Manifest {
-            id: "test-app".into(),
-            name: "Test".into(),
-            version: "0.0.0".into(),
+    fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
+        GrainConfig {
+            id: "main".into(),
+            auto_start: true,
             runtime: RuntimeSpec::Command {
                 command: vec!["/bin/true".into()],
                 binds: vec![],
@@ -722,6 +743,15 @@ mod tests {
             requires: BTreeMap::new(),
             permissions: vec![],
             hibernate,
+        }
+    }
+
+    fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
+        Manifest {
+            id: "test-app".into(),
+            name: "Test".into(),
+            version: "0.0.0".into(),
+            grains: vec![dummy_grain(hibernate)],
         }
     }
 
@@ -746,8 +776,10 @@ mod tests {
                 status: "ready".into(),
                 created_at: 0,
                 route_host: None,
+                grain_id: "main".into(),
             },
-            manifest: dummy_manifest(hibernate),
+            manifest: dummy_manifest(hibernate.clone()),
+            grain: dummy_grain(hibernate),
             app_dir_rel: ".".into(),
             run_dir: "/tmp".into(),
             cap_socket_path: "/tmp/cap.sock".into(),
@@ -858,7 +890,7 @@ mod tests {
             let snapshot: Vec<Rc<InstanceState>> =
                 sup.state.borrow().values().cloned().collect();
             for s in snapshot {
-                let Some(policy) = s.manifest.hibernate.as_ref() else {
+                let Some(policy) = s.grain.hibernate.as_ref() else {
                     continue;
                 };
                 if policy.idle_secs == 0 {
@@ -944,7 +976,7 @@ mod tests {
             let snapshot: Vec<Rc<InstanceState>> =
                 sup.state.borrow().values().cloned().collect();
             for s in snapshot {
-                let Some(policy) = s.manifest.hibernate.as_ref() else {
+                let Some(policy) = s.grain.hibernate.as_ref() else {
                     continue;
                 };
                 if policy.idle_secs == 0
@@ -1263,10 +1295,6 @@ impl Drop for SupervisorCallGuard {
         // moved since call entry.
         *self.state.last_seen_at.borrow_mut() = std::time::Instant::now();
     }
-}
-
-fn manifest_first_provided_interface(m: &Manifest) -> Option<String> {
-    m.provides.first().map(|p| p.interface.clone())
 }
 
 /// Topological order so providers come up before consumers. For each

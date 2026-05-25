@@ -579,7 +579,13 @@ async fn route_api_instances(
             let provides: Vec<String> = crate::rpc::offer::read_manifest_for_instance(
                 &state.db, &e.instance_id,
             )
-            .map(|m| m.provides.into_iter().map(|p| p.interface).collect())
+            .map(|m| {
+                m.primary_grain()
+                    .provides
+                    .iter()
+                    .map(|p| p.interface.clone())
+                    .collect()
+            })
             .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
@@ -655,12 +661,13 @@ async fn route_api_apps_list(
         let Ok(manifest) = crate::rpc::offer::read_manifest_for_package(&state.db, &id) else {
             continue;
         };
-        let requires: serde_json::Value = manifest
+        let primary = manifest.primary_grain();
+        let requires: serde_json::Value = primary
             .requires
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights } => {
+                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
                         serde_json::json!({ "interface": interface, "rights": rights })
                     }
                     crate::manifest::Requirement::Egress { enabled } => {
@@ -676,7 +683,7 @@ async fn route_api_apps_list(
             "app_id": manifest.id,
             "name": manifest.name,
             "version": manifest.version,
-            "provides": manifest.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
+            "provides": primary.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
             "requires": requires,
             "created_at": created_at,
         }));
@@ -735,7 +742,7 @@ async fn route_api_apps_launch(
     // Validate: every interface-typed `requires:` entry must have a
     // binding. Egress/etc. aren't logical-name bindings, skip.
     use crate::manifest::Requirement;
-    for (logical, req) in &manifest.requires {
+    for (logical, req) in &manifest.primary_grain().requires {
         if matches!(req, Requirement::Interface { .. }) && !bindings.contains_key(logical) {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -768,6 +775,7 @@ async fn route_api_apps_launch(
         &pkg,
         &state.data_dir,
         Some(&display_name),
+        &manifest.primary_grain().id,
     ) {
         Ok(i) => i,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -838,7 +846,8 @@ async fn route_install_app(
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let inst = match crate::install::create_instance(&state.db, &pkg, &state.data_dir, Some(&pkg.manifest.id)) {
+    let grain_id = pkg.manifest.primary_grain().id.clone();
+    let inst = match crate::install::create_instance(&state.db, &pkg, &state.data_dir, Some(&pkg.manifest.id), &grain_id) {
         Ok(i) => i,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };

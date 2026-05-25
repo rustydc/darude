@@ -79,7 +79,12 @@ impl GenericCaretakerHook {
             subject_id: self.inner.subject_id.clone(),
             session_id: self.inner.session_id.clone(),
             interface: Some(self.inner.interface.clone()),
-            operation: format!("method:{method_id}"),
+            // <interface>#<method_id> — interface-blind (just data
+            // the caretaker already holds) but more legible in the
+            // audit log than a bare method id. We don't resolve the
+            // method NAME because that would require schema
+            // reflection, i.e. interface-specific knowledge.
+            operation: format!("{}#{method_id}", self.inner.interface),
             model: None,
             input_tokens: None,
             output_tokens: None,

@@ -153,21 +153,34 @@ async fn do_spawn(
     init_params: Vec<u8>,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
-    // 1. Look up the package + its manifest. We need both to
-    //    validate the interface request and to feed create_instance.
+    // 1. Look up the package + its manifest, then pick the grain
+    //    template that advertises the requested interface. With
+    //    multi-grain packages a single package can offer several
+    //    interfaces from different grains; interface-based
+    //    selection keeps the Spawn wire small (no grain_id param).
+    //    Ambiguity (two grains providing the same interface) is an
+    //    error — the caller would need grain-level addressing,
+    //    which is a future Spawn schema bump.
     let pkg_manifest = crate::rpc::offer::read_manifest_for_package(&db, &package_id)
         .with_context(|| format!("package {package_id} not registered"))?;
-    if !pkg_manifest
-        .provides
+    let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
+        .grains
         .iter()
-        .any(|p| p.interface == interface)
-    {
-        anyhow::bail!(
-            "package {package_id} does not advertise interface {interface}",
-        );
-    }
+        .filter(|g| g.provides.iter().any(|p| p.interface == interface))
+        .collect();
+    let grain = match matching.as_slice() {
+        [g] => *g,
+        [] => anyhow::bail!(
+            "package {package_id} has no grain advertising interface {interface}"
+        ),
+        _ => anyhow::bail!(
+            "package {package_id} has multiple grains advertising {interface}; \
+             grain-level spawn addressing not yet supported"
+        ),
+    };
+    let grain_id = grain.id.clone();
 
-    // 2. Materialize a fresh app_instance row.
+    // 2. Materialize a fresh app_instance row for that grain.
     let installed_pkg = crate::install::InstalledPackage {
         package_id: package_id.clone(),
         manifest: pkg_manifest.clone(),
@@ -179,6 +192,7 @@ async fn do_spawn(
         &installed_pkg,
         &data_dir,
         Some(&pkg_manifest.id),
+        &grain_id,
     )
     .with_context(|| "create_instance")?;
 

@@ -86,7 +86,12 @@ pub async fn offer_cap(
     // user's behalf), but defaulting to it would surprise.
     let manifest = read_manifest_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
-    let advertised: Vec<&str> = manifest.provides.iter().map(|p| p.interface.as_str()).collect();
+    let advertised: Vec<&str> = manifest
+        .primary_grain()
+        .provides
+        .iter()
+        .map(|p| p.interface.as_str())
+        .collect();
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
             if !advertised.iter().any(|a| *a == iface) {
