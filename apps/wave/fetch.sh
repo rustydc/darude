@@ -80,3 +80,45 @@ EOF
   mv "$f.patched" "$f"
   echo "wave: patched $(basename "$f") with keyIdentifier polyfill"
 done
+
+# Darude branding: a more nostalgic Google Wave look. Two asset swaps in
+# war/ plus two compiled-host-page edits in the server jar. As with the
+# polyfill above, no Wave *source* is touched — we re-skin the fetched
+# artifacts at build time, idempotently.
+#
+#   - favicon.ico  -> war/static/favicon.ico   (browser-tab icon; the
+#                     host pages link /static/favicon.ico)
+#   - logo.gif     -> war/static/logo.gif       (the "Google wave"
+#                     wordmark; TopBar's <img> is repointed here)
+#
+# The browser-tab <title>, the topbar logo path/size, and the topbar
+# text live in GXP templates compiled into the shaded server jar
+# (org/waveprotocol/box/server/gxp/*.class), so branding/patch_class.py
+# rewrites those Utf8 constants in place. All edits are idempotent.
+cp branding/favicon.ico war/static/favicon.ico
+cp branding/logo.gif    war/static/logo.gif
+echo "wave: installed Google Wave favicon + topbar logo"
+
+JAR="dist/wave-in-a-box-server-0.4.0-incubating.jar"
+GXP="org/waveprotocol/box/server/gxp"
+JAR_ABS="$(pwd)/$JAR"
+WORK="$(mktemp -d)"
+unzip -oq "$JAR" "$GXP/WaveClientPage.class" "$GXP/TopBar.class" -d "$WORK"
+
+# Browser-tab title: "Wave in a Box" -> "Google Wave".
+wcp=$(python3 branding/patch_class.py "$WORK/$GXP/WaveClientPage.class" \
+  '<title>Wave in a Box</title>' '<title>Google Wave</title>')
+# Topbar: repoint the logo <img> to the (animated) wordmark and bound its
+# height to the 32px bar; drop the now-redundant "Wave in a box" caption
+# (the wordmark already reads "Google wave").
+tb=$(python3 branding/patch_class.py "$WORK/$GXP/TopBar.class" \
+  'src="/static/logo.png" alt="logo" class="logo"' 'src="/static/logo.gif" alt="logo" class="logo" height="28"' \
+  '<div class="title">Wave in a box</div>' '<div class="title"></div>')
+
+if [ "$wcp" = CHANGED ] || [ "$tb" = CHANGED ]; then
+  ( cd "$WORK" && jar uf "$JAR_ABS" "$GXP/WaveClientPage.class" "$GXP/TopBar.class" )
+  echo "wave: patched host page (Google Wave title + topbar)"
+else
+  echo "wave: host-page branding already applied"
+fi
+rm -rf "$WORK"
