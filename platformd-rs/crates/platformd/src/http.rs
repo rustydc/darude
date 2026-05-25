@@ -707,8 +707,10 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
-                        serde_json::json!({ "interface": interface, "rights": rights })
+                    crate::manifest::Requirement::Interface { interface, rights, from } => {
+                        // `from` present = auto-wired to a sibling at
+                        // launch; the shell skips prompting for these.
+                        serde_json::json!({ "interface": interface, "rights": rights, "from": from })
                     }
                     crate::manifest::Requirement::Egress { enabled } => {
                         serde_json::json!({ "egress": enabled })
@@ -750,9 +752,58 @@ struct LaunchPayload {
     secrets: std::collections::BTreeMap<String, String>,
 }
 
-/// POST /api/apps/:package_id/launch — create + bind + start a new
-/// instance from an installed package. The caller becomes the owner;
-/// any explicit bindings must point at grains the caller can access.
+/// Build the JSON response for a launched package: an `instances[]`
+/// array (one per launched grain) plus top-level fields for the
+/// "primary" grain — the one with an HTTP route (the app's public
+/// face), falling back to the first launched grain. Shared by the
+/// install and launch handlers.
+fn launched_response(
+    launched: &[crate::install::LaunchedGrain],
+    package_id: &str,
+    scheme: &str,
+    host: &str,
+) -> Response {
+    let route_url = |rh: &Option<String>| {
+        rh.as_ref()
+            .map(|h| format!("{}://{}.{}/", scheme, h, host))
+    };
+    let instances: Vec<serde_json::Value> = launched
+        .iter()
+        .map(|lg| {
+            serde_json::json!({
+                "grainId": lg.grain_id,
+                "instanceId": lg.instance.instance_id,
+                "routeHost": lg.instance.route_host,
+                "routeUrl": route_url(&lg.instance.route_host),
+            })
+        })
+        .collect();
+    // Primary = the grain with an HTTP route (the public face);
+    // fall back to the first launched grain.
+    let primary = launched
+        .iter()
+        .find(|l| l.instance.route_host.is_some())
+        .unwrap_or(&launched[0]);
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "instanceId": primary.instance.instance_id,
+            "packageId": package_id,
+            "routeHost": primary.instance.route_host,
+            "routeUrl": route_url(&primary.instance.route_host),
+            "instances": instances,
+        }),
+    )
+}
+
+/// POST /api/apps/:package_id/launch — bring up an installed package.
+/// Launches every auto_start grain and enacts its `from:` sibling
+/// wiring (so a multi-grain package like chat-stack comes up as a
+/// wired cluster in one call). Single-grain packages additionally
+/// accept ad-hoc `requiresBindings` for their unbound (no-`from:`)
+/// interface requires — the basic-chat-picks-its-llm flow. The
+/// caller owns the launched grains.
 async fn route_api_apps_launch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -762,109 +813,116 @@ async fn route_api_apps_launch(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    // Read the package's manifest.
     let manifest = match crate::rpc::offer::read_manifest_for_package(&state.db, &package_id) {
         Ok(m) => m,
         Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
     };
-
-    // Find the InstalledPackage shell we need for create_instance.
-    // create_instance only reads .manifest, so synthesize a thin
-    // value rather than re-querying.
     let pkg = crate::install::InstalledPackage {
         package_id: package_id.clone(),
         manifest: manifest.clone(),
         app_dir: std::path::PathBuf::new(), // unused by create_instance
         app_dir_rel: String::new(),
     };
-
     let bindings = body.requires_bindings;
-    // Validate: every interface-typed `requires:` entry must have a
-    // binding. Egress/etc. aren't logical-name bindings, skip.
-    use crate::manifest::Requirement;
-    for (logical, req) in &manifest.primary_grain().requires {
-        if matches!(req, Requirement::Interface { .. }) && !bindings.contains_key(logical) {
-            return err(
-                StatusCode::BAD_REQUEST,
-                &format!("requires.{logical} unbound; pass it in requiresBindings"),
-            );
-        }
-    }
 
-    // Auth on bindings: caller must have access to every grain
-    // they're binding into. Same access semantics as the powerbox
-    // offer endpoint — owner OR share-grantee.
-    if !user.is_admin {
-        for (logical, grain_id) in &bindings {
-            let has = crate::owners::check_app_access(&state.broker, &state.db, &user.id, grain_id)
-                .ok()
-                .flatten()
-                .is_some();
-            if !has {
-                return err(
-                    StatusCode::FORBIDDEN,
-                    &format!("no access to grain bound at requires.{logical}"),
-                );
-            }
-        }
-    }
-
-    let display_name = body.name.unwrap_or_else(|| manifest.id.clone());
-    let inst = match crate::install::create_instance(
-        &state.db,
-        &pkg,
-        &state.data_dir,
-        Some(&display_name),
-        &manifest.primary_grain().id,
-    ) {
-        Ok(i) => i,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let _ = crate::owners::set_owner(&state.db, &inst.instance_id, &user.id);
-    if let Err(e) = crate::install::grant_bindings(
+    // Launch all auto_start grains + from: wiring + sibling-scoped
+    // spawn caps. Owner = caller.
+    let launched = match crate::install::launch_auto_start_grains(
         &state.db,
         &state.broker,
-        &inst.instance_id,
-        &manifest,
-        &bindings,
-        Some(&user.id),
+        &pkg,
+        &state.data_dir,
+        &user.id,
     ) {
-        return err(StatusCode::BAD_REQUEST, e.to_string());
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if launched.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "package has no auto_start grains to launch (library package)",
+        );
     }
-    // Secrets: admin-only because they can carry API keys + other
-    // credentials. Non-admins setting an env var on their own grain
-    // would still be safe in principle (it's their grain) but we
-    // gate it for now to keep the trust story simple.
-    if !body.secrets.is_empty() {
-        if !user.is_admin {
-            return err(StatusCode::FORBIDDEN, "admin only: secrets");
-        }
-        for (k, v) in &body.secrets {
-            if let Err(e) =
-                crate::install::set_instance_secret(&state.db, &inst.instance_id, k, "env", v.as_bytes())
-            {
-                tracing::warn!("set secret {k} on {}: {e}", inst.instance_id);
+
+    use crate::manifest::Requirement;
+    if launched.len() == 1 {
+        // Single-grain legacy path: ad-hoc requires bindings for the
+        // grain's unbound (no-from:) interface requires.
+        let only = &launched[0];
+        let grain = manifest
+            .grain(&only.grain_id)
+            .expect("launched grain is in manifest");
+        for (logical, req) in &grain.requires {
+            if let Requirement::Interface { from: None, .. } = req {
+                if !bindings.contains_key(logical) {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        &format!("requires.{logical} unbound; pass it in requiresBindings"),
+                    );
+                }
             }
         }
+        // Auth on bindings: caller must have access to every grain
+        // they bind into (owner OR share-grantee).
+        if !user.is_admin {
+            for (logical, grain_id) in &bindings {
+                let has = crate::owners::check_app_access(&state.broker, &state.db, &user.id, grain_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !has {
+                    return err(
+                        StatusCode::FORBIDDEN,
+                        &format!("no access to grain bound at requires.{logical}"),
+                    );
+                }
+            }
+        }
+        if let Err(e) = crate::install::grant_bindings(
+            &state.db,
+            &state.broker,
+            &only.instance.instance_id,
+            &manifest,
+            &bindings,
+            Some(&user.id),
+        ) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        // Secrets (admin-only) on the single grain.
+        if !body.secrets.is_empty() {
+            if !user.is_admin {
+                return err(StatusCode::FORBIDDEN, "admin only: secrets");
+            }
+            for (k, v) in &body.secrets {
+                if let Err(e) = crate::install::set_instance_secret(
+                    &state.db,
+                    &only.instance.instance_id,
+                    k,
+                    "env",
+                    v.as_bytes(),
+                ) {
+                    tracing::warn!("set secret {k} on {}: {e}", only.instance.instance_id);
+                }
+            }
+        }
+    } else if !bindings.is_empty() {
+        // Multi-grain packages wire their grains via `from:`; ad-hoc
+        // bindings would be ambiguous (which grain?).
+        return err(
+            StatusCode::BAD_REQUEST,
+            "this package auto-wires its grains; requiresBindings not accepted",
+        );
     }
+
+    // Start everything (topological order via the from: grants).
     if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
-            inst.instance_id.clone(),
-        ));
+        for lg in &launched {
+            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+                lg.instance.instance_id.clone(),
+            ));
+        }
     }
-    let route_url = inst.route_host.as_ref().map(|h| {
-        format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
-    });
-    json(
-        StatusCode::OK,
-        serde_json::json!({
-            "ok": true,
-            "instanceId": inst.instance_id,
-            "packageId": package_id,
-            "routeHost": inst.route_host,
-            "routeUrl": route_url,
-        }),
-    )
+    launched_response(&launched, &package_id, &state.public_scheme, &state.public_host)
 }
 
 /// POST /api/apps — install + provision an app from a workspace dir.
@@ -925,37 +983,7 @@ async fn route_install_app(
             }
         }
     }
-    // The "primary" launched grain (first auto_start in manifest
-    // order) is the app's public face for the response shape.
-    let primary = &launched[0].instance;
-    let instances: Vec<serde_json::Value> = launched
-        .iter()
-        .map(|lg| {
-            let route_url = lg.instance.route_host.as_ref().map(|h| {
-                format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
-            });
-            serde_json::json!({
-                "grainId": lg.grain_id,
-                "instanceId": lg.instance.instance_id,
-                "routeHost": lg.instance.route_host,
-                "routeUrl": route_url,
-            })
-        })
-        .collect();
-    let route_url = primary.route_host.as_ref().map(|h| {
-        format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
-    });
-    json(
-        StatusCode::OK,
-        serde_json::json!({
-            "ok": true,
-            "instanceId": primary.instance_id,
-            "packageId": pkg.package_id,
-            "routeHost": primary.route_host,
-            "routeUrl": route_url,
-            "instances": instances,
-        }),
-    )
+    launched_response(&launched, &pkg.package_id, &state.public_scheme, &state.public_host)
 }
 
 async fn route_api_users_get(
@@ -2036,6 +2064,46 @@ mod tests {
         });
         let err = wake_via(Some(&tx), "x").await.unwrap_err();
         assert!(err.contains("dropped"), "got: {err}");
+    }
+
+    /// launched_response surfaces the grain with an HTTP route as
+    /// the primary, even when it's not first in manifest order. For
+    /// chat-stack (provider, enforcer, chat) the chat grain — last,
+    /// but the only one routed — must be what the UI gets back, so
+    /// the user lands on the chat UI rather than the routeless
+    /// provider.
+    #[tokio::test]
+    async fn launched_response_surfaces_routed_grain_as_primary() {
+        use crate::install::{InstalledInstance, LaunchedGrain};
+        let m = crate::manifest::parse(
+            "id: x\nname: X\nversion: '0'\nruntime: { type: command, command: [/bin/true] }\n",
+        )
+        .unwrap();
+        let mk = |grain: &str, inst: &str, route: Option<&str>| LaunchedGrain {
+            grain_id: grain.into(),
+            instance: InstalledInstance {
+                instance_id: inst.into(),
+                package_id: "pkg".into(),
+                manifest: m.clone(),
+                app_dir_rel: String::new(),
+                app_dir_abs: PathBuf::from("/tmp"),
+                state_dir: PathBuf::from("/tmp"),
+                run_dir: PathBuf::from("/tmp"),
+                route_host: route.map(|s| s.into()),
+            },
+        };
+        let launched = vec![
+            mk("provider", "i-prov", None),
+            mk("enforcer", "i-enf", None),
+            mk("chat", "i-chat", Some("chat-abc")),
+        ];
+        let resp = launched_response(&launched, "pkg", "http", "localhost:7777");
+        assert_eq!(resp.status(), 200);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["instanceId"], "i-chat", "routed grain is primary");
+        assert_eq!(v["routeUrl"], "http://chat-abc.localhost:7777/");
+        assert_eq!(v["instances"].as_array().unwrap().len(), 3);
     }
 
     fn test_state() -> AppState {
