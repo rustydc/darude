@@ -14,7 +14,8 @@ Just the darude glue:
 | `server.config`   | Wave config, `resource_bases` absolute-ified for our sandbox  |
 | `jaas.config`     | unchanged from upstream                                       |
 | `wiab-logging.conf`| unchanged from upstream                                      |
-| `fetch.sh`        | downloads the upstream binary tarball on first build          |
+| `fetch.sh`        | downloads the upstream binary tarball on first build, then re-skins it (see Branding) |
+| `branding/`       | Google Wave assets (`favicon.ico`, `logo.gif`) + `patch_class.py`, applied by `fetch.sh` |
 
 The upstream bundle (`dist/wave-in-a-box-server-0.4.0-incubating.jar`
 and `war/`) is fetched by `pnpm --filter @darude/wave build` and
@@ -42,6 +43,28 @@ end-to-end. **No Wave source code was changed.**
    `socat UNIX-LISTEN:$DARUDE_HTTP_SOCKET TCP:127.0.0.1:9898` so the
    platform's reverse proxy sees a normal Unix socket. The sandbox
    still has no external network — `egress: false` holds.
+
+## Branding (Google Wave nostalgia)
+
+`fetch.sh` re-skins the fetched bundle for a more nostalgic Google Wave
+look. Like the keyIdentifier polyfill, this touches only the downloaded
+artifacts at build time — **no Wave source is changed** — and is fully
+idempotent.
+
+- **Assets** (`branding/` → `war/static/`): `favicon.ico` becomes the
+  browser-tab icon (the host pages link `/static/favicon.ico`), and
+  `logo.gif` — the animated "Google wave" wordmark — is installed as
+  `logo.gif`, which the topbar `<img>` is repointed to.
+- **Host page** (`branding/patch_class.py`): the browser-tab `<title>`,
+  the topbar logo path/size, and the topbar caption are baked into GXP
+  templates compiled to `.class` files in the shaded server jar
+  (`org/waveprotocol/box/server/gxp/{WaveClientPage,TopBar}.class`), so
+  the script rewrites those `CONSTANT_Utf8` entries in place (fixing the
+  2-byte length field — `.class` references constants by index, not byte
+  offset, so this is safe). It changes the title `Wave in a Box` →
+  `Google Wave`, repoints the topbar logo to `/static/logo.gif` with a
+  height bound to the 32px bar, and drops the now-redundant
+  `Wave in a box` caption (the wordmark already reads "Google wave").
 
 ## Identity bridge (`bridge-java/`)
 
