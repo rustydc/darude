@@ -81,14 +81,8 @@ kj::Promise<void> LlmChatV1Impl::chat(ChatContext context) {
       });
 }
 
-kj::Promise<void> LlmChatV1Impl::withTag(WithTagContext context) {
-  // Without broker integration, return a cap pointing back at
-  // ourselves. The broker (in platformd) is what actually rewrites
-  // parent_id chains for audit when this is called through it.
-  context.initResults().setCap(
-      kj::heap<LlmChatV1Impl>(apiKey_, fake_));
-  return kj::READY_NOW;
-}
+// withTag removed — delegation tagging is the platform's generic
+// Taggable interface now; the provider never receives it.
 
 kj::Promise<void> LlmChatV1Impl::agent(AgentContext context) {
   AgentConfig cfg{fake_, apiKey_, fakeScript_, {}};

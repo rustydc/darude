@@ -23,7 +23,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
-use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1};
+use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1, taggable};
 use darude_wire::text_writer_capnp::text_writer;
 use futures::StreamExt;
 use http_body_util::combinators::BoxBody;
@@ -433,10 +433,15 @@ async fn llm_for(
     if let Some(hook) = ctx.tagged.borrow().get(&tag) {
         return Ok(FromClientHook::new(hook.add_ref()));
     }
-    let mut req = root.with_tag_request();
+    // Delegation tagging moved to the generic Taggable interface.
+    // Cast the llm cap to Taggable (the platform caretaker handles
+    // withTag for any wrapped interface) and call it; the returned
+    // opaque Capability is the same llm cap under a tagged grant.
+    let taggable: taggable::Client = FromClientHook::new(root.clone().into_client_hook());
+    let mut req = taggable.with_tag_request();
     req.get().set_tag(&tag);
     let resp = req.send().promise.await?;
-    let child: llm_chat_v1::Client = resp.get()?.get_cap()?;
+    let child: llm_chat_v1::Client = resp.get()?.get_cap().get_as_capability()?;
     let hook = child.into_client_hook();
     ctx.tagged.borrow_mut().insert(tag, hook.add_ref());
     Ok(FromClientHook::new(hook))

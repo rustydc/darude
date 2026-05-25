@@ -26,6 +26,7 @@ fn main() {
         "rustpad-v1.capnp",
         "shelf.capnp",
         "spawn.capnp",
+        "taggable.capnp",
         "text-writer.capnp",
         "wave-v1.capnp",
         "web-fetch-v1.capnp",

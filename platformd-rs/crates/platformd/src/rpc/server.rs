@@ -436,11 +436,22 @@ mod tests {
                 .get_as_capability()
                 .unwrap();
 
-            // withTag("alice") → child cap (caretaker handles it).
-            let mut wt = llm.with_tag_request();
+            // withTag("alice") via the generic Taggable interface —
+            // cast the llm cap to Taggable; the caretaker handles it.
+            let taggable: darude_wire::taggable_capnp::taggable::Client =
+                capnp::capability::FromClientHook::new(llm.clone().into_client_hook());
+            let mut wt = taggable.with_tag_request();
             wt.get().set_tag("alice");
-            let tagged: llm_chat_v1::Client =
-                wt.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            let tagged: llm_chat_v1::Client = wt
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
 
             // Chat through the tagged child still reaches EchoLlm.
             let mut chat_req = tagged.chat_request();

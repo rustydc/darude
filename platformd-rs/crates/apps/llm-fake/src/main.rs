@@ -44,18 +44,9 @@ impl llm_chat_v1::Server for FakeLlm {
         Promise::ok(())
     }
 
-    fn with_tag(
-        &mut self,
-        _params: llm_chat_v1::WithTagParams,
-        mut results: llm_chat_v1::WithTagResults,
-    ) -> Promise<(), capnp::Error> {
-        // No broker integration here — the platform's caretaker
-        // wraps this cap with the tag chain. We just return another
-        // FakeLlm; calls through the wrapper hit our chat/agent.
-        let client: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
-        results.get().set_cap(client);
-        Promise::ok(())
-    }
+    // withTag is gone from llm.chat.v1 — delegation tagging is now
+    // the generic Taggable interface, handled entirely by the
+    // platform caretaker (taggable.capnp). Providers never see it.
 
     fn agent(
         &mut self,

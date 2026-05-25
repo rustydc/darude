@@ -41,6 +41,9 @@ pub mod restorable_capnp {
 pub mod spawn_capnp {
     include!(concat!(env!("OUT_DIR"), "/spawn_capnp.rs"));
 }
+pub mod taggable_capnp {
+    include!(concat!(env!("OUT_DIR"), "/taggable_capnp.rs"));
+}
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
@@ -85,6 +88,8 @@ pub const RESTORABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/restorable.schema.bin"));
 pub const SPAWN_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
+pub const TAGGABLE_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
