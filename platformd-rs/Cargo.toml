@@ -11,6 +11,7 @@ members = [
     "crates/apps/basic-chat",
     "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",
+    "crates/apps/web-fetch",
     "crates/compose-runner",
 ]
 

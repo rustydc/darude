@@ -28,6 +28,7 @@ fn main() {
         "spawn.capnp",
         "text-writer.capnp",
         "wave-v1.capnp",
+        "web-fetch-v1.capnp",
     ];
 
     // 1. Generate Rust modules via capnpc (as before).

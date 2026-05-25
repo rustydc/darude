@@ -1,0 +1,23 @@
+id: web-fetch
+name: Web Fetch
+version: 0.1.0
+
+# Provides web.fetch.v1 — an HTTP(S) GET tool. Install it, then
+# offer its cap to a chat via the powerbox; the agent gains a
+# `fetch(url)` tool. The grain holds the egress, so the agent
+# reaches the open web only through this mediated, audited cap.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/web-fetch"]
+
+provides:
+  - interface: web.fetch.v1
+    rights: [fetch]
+
+requires:
+  net:
+    egress: true
+
+permissions:
+  - owner
