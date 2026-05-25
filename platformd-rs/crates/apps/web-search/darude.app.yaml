@@ -1,0 +1,29 @@
+id: web-search
+name: Web Search (Brave)
+version: 0.1.0
+
+# Provides web.search.v1, backed by the Brave Search API. Install
+# it, set its BRAVE_SEARCH_API_KEY instance secret, then offer its
+# cap to a chat via the powerbox; the agent gains a search(query)
+# tool. Pairs with web-fetch: search returns urls, the agent
+# fetches the interesting ones.
+#
+# The API key is configured post-install as an instance secret
+# (env name BRAVE_SEARCH_API_KEY), same path the LLM provider's
+# OpenAI key uses — it is NOT baked into the manifest. Without the
+# key, search() returns an in-band error result.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/web-search"]
+
+provides:
+  - interface: web.search.v1
+    rights: [search]
+
+requires:
+  net:
+    egress: true
+
+permissions:
+  - owner

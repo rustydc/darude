@@ -1,0 +1,43 @@
+id: immich
+name: Immich
+version: 0.1.0
+
+# Immich (self-hosted photos) as a single compose grain. The whole
+# four-service project (server + machine-learning + redis +
+# postgres) runs behind one darude grain: darude governs the
+# boundary (HTTP ingress auth/routing, egress, the state-dir volume,
+# lifecycle/hibernation) and delegates intra-project networking to
+# compose.
+#
+# STATUS: this is a target artifact. Running it needs a host with a
+# rootless container engine (podman-compose) + userns prerequisites
+# (subuid/subgid, fuse-overlayfs). The compose-runner shim, the
+# runtime:compose binding, and the http.sock<->ingress bridge are
+# implemented + unit-tested; the live rootless-under-bwrap execution
+# is the remaining integration step (see crates/compose-runner).
+
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: compose
+      file: ./docker-compose.yml
+      # immich-server listens on 2283 inside the project; the
+      # runner discovers its published address via `compose port`
+      # and bridges http.sock to it.
+      ingress:
+        service: immich-server
+        port: 2283
+    routes:
+      - path: /
+        type: http
+    requires:
+      # Needs egress to pull images and ML models on first boot.
+      net:
+        egress: true
+
+    # Hibernation: Immich is heavy (Postgres + Redis + an ML model).
+    # Sleep it after 10 min idle; HTTP wake-on-call brings the whole
+    # project back on the next request (compose up), volumes intact.
+    hibernate:
+      idle_secs: 600

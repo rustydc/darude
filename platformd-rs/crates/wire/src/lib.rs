@@ -32,11 +32,26 @@ pub mod rustpad_v1_capnp {
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
+pub mod persistent_capnp {
+    include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
+}
+pub mod restorable_capnp {
+    include!(concat!(env!("OUT_DIR"), "/restorable_capnp.rs"));
+}
+pub mod spawn_capnp {
+    include!(concat!(env!("OUT_DIR"), "/spawn_capnp.rs"));
+}
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
+}
+pub mod web_fetch_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/web_fetch_v1_capnp.rs"));
+}
+pub mod web_search_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/web_search_v1_capnp.rs"));
 }
 
 /// Raw `CodeGeneratorRequest` bytes for each .capnp file in the
@@ -64,10 +79,20 @@ pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
+pub const PERSISTENT_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
+pub const RESTORABLE_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/restorable.schema.bin"));
+pub const SPAWN_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
+pub const WEB_FETCH_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
+pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
 
 /// Map a platform-known interface name (the same string used in
 /// manifest `requires:` and `provides:`) to its capnp type id and
@@ -104,6 +129,35 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,
             WAVE_V1_SCHEMA,
         )),
+        "web.fetch.v1" => Some((
+            <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID,
+            WEB_FETCH_V1_SCHEMA,
+        )),
+        "web.search.v1" => Some((
+            <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID,
+            WEB_SEARCH_V1_SCHEMA,
+        )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_fetch_interface_is_offerable() {
+        // The powerbox offer path calls schema_for_interface to
+        // package a cap as an OpaqueCap. web.fetch.v1 must resolve
+        // to its type id + non-empty CGR so the agent can lower it.
+        let (type_id, schema) = schema_for_interface("web.fetch.v1").expect("registered");
+        use capnp::traits::HasTypeId;
+        assert_eq!(
+            type_id,
+            <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID
+        );
+        assert!(!schema.is_empty(), "CGR bytes must ship in the OpaqueCap");
+        // Unknown interfaces stay None.
+        assert!(schema_for_interface("nope.v1").is_none());
     }
 }

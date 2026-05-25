@@ -298,6 +298,39 @@ async fn route_healthz() -> Response {
     json(StatusCode::OK, serde_json::json!({"ok": true}))
 }
 
+/// Wake-on-call for HTTP grains. Ask the supervisor to ensure the
+/// instance is Ready (start it if hibernated/never-started, await
+/// http.sock), bounded by a timeout. Returns Ok once the grain is
+/// up. Idempotent and cheap when the grain is already running. The
+/// caller invokes this only when the grain's http.sock is missing —
+/// so a warm grain never pays the command round-trip.
+async fn wake_http_grain(state: &AppState, instance_id: &str) -> Result<(), String> {
+    wake_via(state.supervisor_tx.as_ref(), instance_id).await
+}
+
+/// Channel-only core of wake_http_grain, split out so it's testable
+/// without a full AppState. Sends EnsureRunning and awaits the
+/// supervisor's reply, bounded by a timeout.
+async fn wake_via(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>,
+    instance_id: &str,
+) -> Result<(), String> {
+    let Some(tx) = tx else {
+        return Err("no supervisor".into());
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    tx.send(crate::state::SupervisorCmd::EnsureRunning {
+        instance_id: instance_id.to_string(),
+        respond: resp_tx,
+    })
+    .map_err(|_| "supervisor channel closed".to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(30), resp_rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err("supervisor dropped wake response".into()),
+        Err(_) => Err("wake timed out".into()),
+    }
+}
+
 /// /app/<instance_id>/<rest...> — legacy port-based grain reverse
 /// proxy. Mirrors the TS dispatchGrain shape but reached via shell
 /// path rather than subdomain. Subdomain dispatch (grain.rs) is the
@@ -327,8 +360,15 @@ async fn route_app_proxy(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
+    // Wake-on-call: a missing socket means the grain hibernated (or
+    // never started). Bring it up before proxying.
     if !sock.exists() {
-        return err(StatusCode::BAD_GATEWAY, "instance socket missing");
+        if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
+        }
     }
     // Build outbound headers: scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
@@ -579,7 +619,13 @@ async fn route_api_instances(
             let provides: Vec<String> = crate::rpc::offer::read_manifest_for_instance(
                 &state.db, &e.instance_id,
             )
-            .map(|m| m.provides.into_iter().map(|p| p.interface).collect())
+            .map(|m| {
+                m.primary_grain()
+                    .provides
+                    .iter()
+                    .map(|p| p.interface.clone())
+                    .collect()
+            })
             .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
@@ -655,12 +701,13 @@ async fn route_api_apps_list(
         let Ok(manifest) = crate::rpc::offer::read_manifest_for_package(&state.db, &id) else {
             continue;
         };
-        let requires: serde_json::Value = manifest
+        let primary = manifest.primary_grain();
+        let requires: serde_json::Value = primary
             .requires
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights } => {
+                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
                         serde_json::json!({ "interface": interface, "rights": rights })
                     }
                     crate::manifest::Requirement::Egress { enabled } => {
@@ -676,7 +723,7 @@ async fn route_api_apps_list(
             "app_id": manifest.id,
             "name": manifest.name,
             "version": manifest.version,
-            "provides": manifest.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
+            "provides": primary.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
             "requires": requires,
             "created_at": created_at,
         }));
@@ -735,7 +782,7 @@ async fn route_api_apps_launch(
     // Validate: every interface-typed `requires:` entry must have a
     // binding. Egress/etc. aren't logical-name bindings, skip.
     use crate::manifest::Requirement;
-    for (logical, req) in &manifest.requires {
+    for (logical, req) in &manifest.primary_grain().requires {
         if matches!(req, Requirement::Interface { .. }) && !bindings.contains_key(logical) {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -768,6 +815,7 @@ async fn route_api_apps_launch(
         &pkg,
         &state.data_dir,
         Some(&display_name),
+        &manifest.primary_grain().id,
     ) {
         Ok(i) => i,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -838,29 +886,74 @@ async fn route_install_app(
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let inst = match crate::install::create_instance(&state.db, &pkg, &state.data_dir, Some(&pkg.manifest.id)) {
-        Ok(i) => i,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
     // Ownership: explicit ownerId or the admin who installed it.
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
-    let _ = crate::owners::set_owner(&state.db, &inst.instance_id, &owner_id);
+    // Multi-grain orchestration: create + wire every auto_start
+    // grain. Single-grain (auto-promoted) packages launch exactly
+    // one instance, same as before. Templates (auto_start: false)
+    // are registered but not started — only the Spawn cap brings
+    // them up.
+    let launched = match crate::install::launch_auto_start_grains(
+        &state.db,
+        &state.broker,
+        &pkg,
+        &state.data_dir,
+        &owner_id,
+    ) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if launched.is_empty() {
+        // Pure library package — nothing auto-starts. That's a
+        // valid install; report the package id with no instances.
+        return json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "packageId": pkg.package_id,
+                "instances": [],
+                "library": true,
+            }),
+        );
+    }
     if body.provision.unwrap_or(true) {
         if let Some(tx) = &state.supervisor_tx {
-            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(inst.instance_id.clone()));
+            for lg in &launched {
+                let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+                    lg.instance.instance_id.clone(),
+                ));
+            }
         }
     }
-    let route_url = inst.route_host.as_ref().map(|h| {
+    // The "primary" launched grain (first auto_start in manifest
+    // order) is the app's public face for the response shape.
+    let primary = &launched[0].instance;
+    let instances: Vec<serde_json::Value> = launched
+        .iter()
+        .map(|lg| {
+            let route_url = lg.instance.route_host.as_ref().map(|h| {
+                format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
+            });
+            serde_json::json!({
+                "grainId": lg.grain_id,
+                "instanceId": lg.instance.instance_id,
+                "routeHost": lg.instance.route_host,
+                "routeUrl": route_url,
+            })
+        })
+        .collect();
+    let route_url = primary.route_host.as_ref().map(|h| {
         format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
     });
     json(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
-            "instanceId": inst.instance_id,
+            "instanceId": primary.instance_id,
             "packageId": pkg.package_id,
-            "routeHost": inst.route_host,
+            "routeHost": primary.route_host,
             "routeUrl": route_url,
+            "instances": instances,
         }),
     )
 }
@@ -1592,8 +1685,16 @@ async fn route_grain_subdomain(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
+    // Wake-on-call: a missing socket means the grain hibernated.
+    // Bring it up before proxying (same machinery as the path-based
+    // proxy above).
     if !sock.exists() {
-        return err(StatusCode::BAD_GATEWAY, "socket missing");
+        if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
+        }
     }
     // Build the outbound headers — scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
@@ -1887,6 +1988,55 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    /// wake_via round-trips an EnsureRunning command and surfaces
+    /// the supervisor's reply. A mock loop stands in for the
+    /// supervisor command handler.
+    #[tokio::test]
+    async fn wake_via_relays_supervisor_result() {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+        // Mock supervisor: reply Ok for "good", Err for anything else.
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let crate::state::SupervisorCmd::EnsureRunning { instance_id, respond } = cmd {
+                    let r = if instance_id == "good" {
+                        Ok(())
+                    } else {
+                        Err("boom".to_string())
+                    };
+                    let _ = respond.send(r);
+                }
+            }
+        });
+        assert!(wake_via(Some(&tx), "good").await.is_ok());
+        let err = wake_via(Some(&tx), "bad").await.unwrap_err();
+        assert_eq!(err, "boom");
+    }
+
+    /// No supervisor channel → immediate, descriptive error rather
+    /// than a hang.
+    #[tokio::test]
+    async fn wake_via_without_supervisor_errs() {
+        let err = wake_via(None, "x").await.unwrap_err();
+        assert!(err.contains("no supervisor"));
+    }
+
+    /// If the supervisor drops the responder without replying, the
+    /// caller gets an error (not a hang).
+    #[tokio::test]
+    async fn wake_via_dropped_responder_errs() {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+        tokio::spawn(async move {
+            // Receive and immediately drop the responder.
+            while let Some(cmd) = rx.recv().await {
+                drop(cmd);
+            }
+        });
+        let err = wake_via(Some(&tx), "x").await.unwrap_err();
+        assert!(err.contains("dropped"), "got: {err}");
+    }
 
     fn test_state() -> AppState {
         let db = Db::memory().unwrap();

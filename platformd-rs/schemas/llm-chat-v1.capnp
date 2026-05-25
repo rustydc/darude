@@ -6,8 +6,16 @@
 
 using Intro = import "introspectable.capnp";
 using TextWriter = import "text-writer.capnp".TextWriter;
+using Persistent = import "persistent.capnp".Persistent;
 
-interface LlmChatV1 {
+# extends(Persistent) lets a grain holding an LlmChatV1 cap call
+# `cap.save()` directly to mint a SturdyRef token, without having to
+# go through BootstrapApi.saveBy(logical). The caretaker handles
+# save in-band — see crates/platformd/src/rpc/caretakers.rs. C++
+# providers and other raw implementations get a default save() that
+# returns "unimplemented"; the grain never invokes save against
+# them directly because the caretaker wraps the provider.
+interface LlmChatV1 extends(Persistent) {
   chat @0 (req :Request) -> (resp :Response);
 
   # Attach a delegation tag and return a child caretaker. Calls

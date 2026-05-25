@@ -7,10 +7,15 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, llm_chat_v1};
+use darude_runtime::{connect_to_platform, llm_chat_v1, persistent};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct FakeLlm;
+
+// LlmChatV1 extends(Persistent); the default save() returns
+// "unimplemented" which is what we want — the platform's caretaker
+// (not the raw provider) handles save.
+impl persistent::Server for FakeLlm {}
 
 impl llm_chat_v1::Server for FakeLlm {
     fn chat(

@@ -55,6 +55,7 @@ rand.workspace = true
 sha2.workspace = true
 hex.workspace = true
 bytes.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 # WebSocket implementation for the integration test in tests/ws_proxy.rs.

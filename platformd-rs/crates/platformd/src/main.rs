@@ -79,6 +79,15 @@ async fn run() -> Result<()> {
 
     // Supervisor task: starts everything already installed, then
     // listens on the channel for new-instance starts.
+    // Hibernation sweep: SIGTERMs Ready+idle instances per
+    // manifest.hibernate.idle_secs. Runs forever on the LocalSet.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            sup.hibernation_sweep_loop(std::time::Duration::from_secs(10)).await;
+        });
+    }
+
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
@@ -115,6 +124,10 @@ async fn run() -> Result<()> {
                         let db = sup.db();
                         let broker = sup.broker();
                         let providers = sup.providers();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter {
+                                sup: sup.clone(),
+                            });
                         let result = rpc::offer_cap(
                             rpc::OfferParams {
                                 target,
@@ -126,10 +139,29 @@ async fn run() -> Result<()> {
                             &db,
                             &broker,
                             &providers,
+                            starter,
                         )
                         .await
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
+                    }
+                    state::SupervisorCmd::EnsureRunning {
+                        instance_id,
+                        respond,
+                    } => {
+                        // Spawn so a slow wake doesn't block the
+                        // command loop — concurrent HTTP requests
+                        // can each trigger a wake. ensure_running is
+                        // idempotent, so racing wakes for the same
+                        // instance coalesce on its readiness Notify.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = sup
+                                .ensure_running(&instance_id)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
                     }
                 }
             }

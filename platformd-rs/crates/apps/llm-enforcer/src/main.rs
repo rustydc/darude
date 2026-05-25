@@ -15,7 +15,7 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, llm_chat_v1};
+use darude_runtime::{connect_to_platform, llm_chat_v1, persistent};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,6 +31,12 @@ struct Enforcer {
     ledger: Rc<RefCell<Ledger>>,
     budget_tokens: u64,
 }
+
+// LlmChatV1 extends(Persistent); the default save() returns
+// "unimplemented" — the platform's caretaker handles save, not the
+// enforcer (which is just a flow-control wrapper around the upstream
+// provider's cap and shouldn't be mintable as a SturdyRef target).
+impl persistent::Server for Enforcer {}
 
 impl llm_chat_v1::Server for Enforcer {
     fn chat(

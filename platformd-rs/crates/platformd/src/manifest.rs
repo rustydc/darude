@@ -1,32 +1,78 @@
-// darude.app.yaml schema — direct port of packages/runtime/src/manifest.ts.
-// Heterogeneous `requires` is intentional: interface caps and platform
-// caps (just net.egress for now) ride the same map.
+// darude.app.yaml schema — direct port of packages/runtime/src/manifest.ts,
+// extended for multi-grain packages.
+//
+// A package declares a list of `grains`, each its own sandboxed
+// process with its own runtime/provides/requires/routes/hibernate.
+// `auto_start: true` grains are instantiated at install; the rest are
+// templates, only brought to life via the Spawn cap. Intra-package
+// wiring uses `requires: { x: { interface: ..., from: <sibling-id> } }`.
+//
+// Backward compat: a "flat" manifest (top-level runtime/provides/etc,
+// no `grains:` list) is auto-promoted to a single grain with id
+// "main" and auto_start: true. Every pre-multigrain manifest keeps
+// working unchanged.
 
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use serde_yaml::Value as Yaml;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Deserialize)]
-// Don't `deny_unknown_fields` — the TS manifest has fields we ignore
-// in the Rust port (e.g. `storage` for SQLite-backed apps). Future
-// fields land here as needed.
+/// The synthesized grain id for auto-promoted flat manifests. Also
+/// the default grain_id on legacy app_instances rows (migration
+/// 0010 backfills 'main').
+pub const DEFAULT_GRAIN_ID: &str = "main";
+
+#[derive(Debug, Clone)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub grains: Vec<GrainConfig>,
+}
+
+/// One sandboxed process template within a package.
+#[derive(Debug, Clone)]
+pub struct GrainConfig {
+    pub id: String,
+    /// Instantiated + started at install time. Templates
+    /// (auto_start: false) are only created via the Spawn cap.
+    pub auto_start: bool,
     pub runtime: RuntimeSpec,
-    #[serde(default)]
     pub routes: Vec<HttpRoute>,
-    #[serde(default)]
     pub provides: Vec<ProvidesEntry>,
-    /// Heterogeneous; parsed in a second pass via from_yaml so we can
-    /// dispatch on `egress` vs `interface` without leaning on serde
-    /// untagged (which silently swallows mistypes).
-    #[serde(default, skip)]
     pub requires: BTreeMap<String, Requirement>,
-    #[serde(default)]
     pub permissions: Vec<String>,
+    pub hibernate: Option<HibernatePolicy>,
+}
+
+impl Manifest {
+    /// Resolve a grain by id.
+    pub fn grain(&self, grain_id: &str) -> Option<&GrainConfig> {
+        self.grains.iter().find(|g| g.id == grain_id)
+    }
+
+    /// The "primary" grain: the first auto_start grain, falling back
+    /// to the first grain. Used by call sites that predate multi-
+    /// grain and operate on "the app's grain" (e.g. powerbox offer
+    /// reading the app's provided interfaces).
+    pub fn primary_grain(&self) -> &GrainConfig {
+        self.grains
+            .iter()
+            .find(|g| g.auto_start)
+            .or_else(|| self.grains.first())
+            .expect("manifest always has at least one grain")
+    }
+
+    pub fn auto_start_grains(&self) -> impl Iterator<Item = &GrainConfig> {
+        self.grains.iter().filter(|g| g.auto_start)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HibernatePolicy {
+    /// Idle threshold in seconds. The supervisor checks every
+    /// ~10s; actual hibernation lags by at most that interval.
+    pub idle_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +88,29 @@ pub enum RuntimeSpec {
         #[serde(default)]
         binds: Vec<String>,
     },
+    /// A docker-compose / podman-compose project run as a single
+    /// grain. The platform's `compose-runner` binary is the actual
+    /// process: it brings the project up (rootless), proxies
+    /// http.sock to the `ingress` service, and tears the project
+    /// down on SIGTERM. From darude's side it's one grain — one
+    /// lifecycle, one HTTP face, one egress policy, one state dir
+    /// (the compose volumes bind under it). Intra-project
+    /// networking is compose's job, not the broker's.
+    Compose {
+        /// Compose file path, relative to the app dir.
+        file: String,
+        /// Which compose service + container port to expose as the
+        /// grain's HTTP ingress.
+        ingress: ComposeIngress,
+        #[serde(default)]
+        binds: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ComposeIngress {
+    pub service: String,
+    pub port: u16,
 }
 
 impl RuntimeSpec {
@@ -49,6 +118,7 @@ impl RuntimeSpec {
         match self {
             RuntimeSpec::Node { binds, .. } => binds,
             RuntimeSpec::Command { binds, .. } => binds,
+            RuntimeSpec::Compose { binds, .. } => binds,
         }
     }
 }
@@ -69,86 +139,223 @@ pub struct ProvidesEntry {
 
 #[derive(Debug, Clone)]
 pub enum Requirement {
-    Interface { interface: String, rights: Vec<String> },
-    Egress { enabled: bool },
+    Interface {
+        interface: String,
+        rights: Vec<String>,
+        /// Intra-package wiring: the sibling grain id whose
+        /// matching `provides` satisfies this requirement. Resolved
+        /// at install (auto_start grains) or spawn (templates) time
+        /// by minting a broker grant. None = unbound; the user
+        /// wires it via powerbox / admin.
+        from: Option<String>,
+    },
+    Egress {
+        enabled: bool,
+    },
+}
+
+// Serde shapes for the typed pass. `requires` is decoded separately
+// (manually) because it's heterogeneous, so it's absent here.
+#[derive(Deserialize)]
+struct RawManifest {
+    id: String,
+    name: String,
+    version: String,
+    runtime: Option<RuntimeSpec>,
+    #[serde(default)]
+    routes: Vec<HttpRoute>,
+    #[serde(default)]
+    provides: Vec<ProvidesEntry>,
+    #[serde(default)]
+    permissions: Vec<String>,
+    hibernate: Option<HibernatePolicy>,
+    grains: Option<Vec<RawGrain>>,
+}
+
+#[derive(Deserialize)]
+struct RawGrain {
+    id: String,
+    #[serde(default)]
+    auto_start: bool,
+    runtime: RuntimeSpec,
+    #[serde(default)]
+    routes: Vec<HttpRoute>,
+    #[serde(default)]
+    provides: Vec<ProvidesEntry>,
+    #[serde(default)]
+    permissions: Vec<String>,
+    hibernate: Option<HibernatePolicy>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
     let yaml: Yaml = serde_yaml::from_str(raw)?;
-    // First: pull `requires` out and stash it; we parse the heterogeneous
-    // shape manually after the strict-typed pass.
-    let mut yaml = yaml;
-    let requires_yaml = if let Some(map) = yaml.as_mapping_mut() {
-        map.remove("requires").unwrap_or(Yaml::Null)
-    } else {
-        Yaml::Null
+    let raw_m: RawManifest =
+        serde_yaml::from_value(yaml.clone()).map_err(|e| anyhow!("manifest parse: {e}"))?;
+
+    let grains = match &raw_m.grains {
+        // Multi-grain: decode each grain's requires from the YAML
+        // by id, attach to the typed grain config.
+        Some(raw_grains) => {
+            let grains_yaml = yaml
+                .get("grains")
+                .and_then(|g| g.as_sequence())
+                .ok_or_else(|| anyhow!("manifest: grains not a sequence"))?;
+            let mut out = Vec::with_capacity(raw_grains.len());
+            for (i, rg) in raw_grains.iter().enumerate() {
+                let grain_yaml = grains_yaml
+                    .get(i)
+                    .ok_or_else(|| anyhow!("manifest: grain index {i} missing"))?;
+                let requires = decode_requires(grain_yaml.get("requires"))?;
+                out.push(GrainConfig {
+                    id: rg.id.clone(),
+                    auto_start: rg.auto_start,
+                    runtime: rg.runtime.clone(),
+                    routes: rg.routes.clone(),
+                    provides: rg.provides.clone(),
+                    requires,
+                    permissions: rg.permissions.clone(),
+                    hibernate: rg.hibernate.clone(),
+                });
+            }
+            if out.is_empty() {
+                return Err(anyhow!("manifest: grains list is empty"));
+            }
+            // Enforce unique grain ids — the Spawn allowlist and
+            // wiring key off them.
+            for (i, g) in out.iter().enumerate() {
+                if out[..i].iter().any(|h| h.id == g.id) {
+                    return Err(anyhow!("manifest: duplicate grain id `{}`", g.id));
+                }
+            }
+            out
+        }
+        // Flat: auto-promote to a single auto_start grain.
+        None => {
+            let runtime = raw_m
+                .runtime
+                .clone()
+                .ok_or_else(|| anyhow!("manifest: flat manifest needs a `runtime`"))?;
+            let requires = decode_requires(yaml.get("requires"))?;
+            vec![GrainConfig {
+                id: DEFAULT_GRAIN_ID.to_string(),
+                auto_start: true,
+                runtime,
+                routes: raw_m.routes.clone(),
+                provides: raw_m.provides.clone(),
+                requires,
+                permissions: raw_m.permissions.clone(),
+                hibernate: raw_m.hibernate.clone(),
+            }]
+        }
     };
 
-    let mut m: Manifest = serde_yaml::from_value(yaml)
-        .map_err(|e| anyhow!("manifest parse: {e}"))?;
-
-    // Now decode requires manually.
-    if let Yaml::Mapping(map) = requires_yaml {
-        for (k, v) in map {
-            let logical = k.as_str().ok_or_else(|| anyhow!("manifest: requires key not a string"))?.to_string();
-            let entry = v.as_mapping().ok_or_else(|| anyhow!("manifest: requires.{logical} not a map"))?;
-            // egress-style: { egress: true|false } or logical == "net"
-            if logical == "net" || entry.iter().any(|(k, _)| k.as_str() == Some("egress")) {
-                let enabled = entry
-                    .get(&Yaml::String("egress".into()))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                m.requires.insert(logical, Requirement::Egress { enabled });
-            } else if let Some(Yaml::String(iface)) =
-                entry.get(&Yaml::String("interface".into()))
-            {
-                let rights = entry
-                    .get(&Yaml::String("rights".into()))
-                    .and_then(|v| v.as_sequence())
-                    .map(|s| {
-                        s.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                m.requires
-                    .insert(logical, Requirement::Interface { interface: iface.clone(), rights });
-            } else {
-                return Err(anyhow!("manifest: requires.{logical} unrecognized"));
-            }
-        }
-    }
-    Ok(m)
+    Ok(Manifest {
+        id: raw_m.id,
+        name: raw_m.name,
+        version: raw_m.version,
+        grains,
+    })
 }
 
-pub fn manifest_egress(m: &Manifest) -> bool {
-    match m.requires.get("net") {
+/// Decode the heterogeneous `requires` mapping. Same logic as the
+/// pre-multigrain manual pass, now reusable per-grain.
+fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requirement>> {
+    let mut out = BTreeMap::new();
+    let Some(Yaml::Mapping(map)) = requires_yaml else {
+        return Ok(out);
+    };
+    for (k, v) in map {
+        let logical = k
+            .as_str()
+            .ok_or_else(|| anyhow!("manifest: requires key not a string"))?
+            .to_string();
+        let entry = v
+            .as_mapping()
+            .ok_or_else(|| anyhow!("manifest: requires.{logical} not a map"))?;
+        if logical == "net" || entry.iter().any(|(k, _)| k.as_str() == Some("egress")) {
+            let enabled = entry
+                .get(Yaml::String("egress".into()))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            out.insert(logical, Requirement::Egress { enabled });
+        } else if let Some(Yaml::String(iface)) = entry.get(Yaml::String("interface".into())) {
+            let rights = entry
+                .get(Yaml::String("rights".into()))
+                .and_then(|v| v.as_sequence())
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let from = entry
+                .get(Yaml::String("from".into()))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            out.insert(
+                logical,
+                Requirement::Interface {
+                    interface: iface.clone(),
+                    rights,
+                    from,
+                },
+            );
+        } else {
+            return Err(anyhow!("manifest: requires.{logical} unrecognized"));
+        }
+    }
+    Ok(out)
+}
+
+// ── Per-grain helpers ────────────────────────────────────────────
+// These used to take &Manifest (one grain implicit). Now they take
+// &GrainConfig; callers resolve the grain first (by instance grain_id
+// in the supervisor, or via manifest.primary_grain() elsewhere).
+
+pub fn grain_egress(g: &GrainConfig) -> bool {
+    match g.requires.get("net") {
         Some(Requirement::Egress { enabled }) => *enabled,
         _ => false,
     }
 }
 
-/// True iff the app needs a Cap'n Web/capnp handshake (i.e. it
-/// provides or requires an interface). Pure-HTTP apps (collab-notes,
-/// wave) get readiness from the http.sock appearing instead.
-pub fn manifest_needs_rpc(m: &Manifest) -> bool {
-    if !m.provides.is_empty() {
+/// True iff the grain needs a capnp handshake (provides or requires
+/// an interface). Pure-HTTP grains get readiness from http.sock.
+pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
+    if !g.provides.is_empty() {
         return true;
     }
-    m.requires
+    g.requires
         .values()
         .any(|r| matches!(r, Requirement::Interface { .. }))
 }
 
-pub fn manifest_has_http(m: &Manifest) -> bool {
-    m.routes.iter().any(|r| r.kind == "http")
+pub fn grain_has_http(g: &GrainConfig) -> bool {
+    g.routes.iter().any(|r| r.kind == "http")
 }
 
-pub fn manifest_command(m: &Manifest, node_path: &str) -> Vec<String> {
-    match &m.runtime {
+pub fn grain_command(g: &GrainConfig, node_path: &str) -> Vec<String> {
+    match &g.runtime {
         RuntimeSpec::Node { entrypoint, .. } => vec![node_path.to_string(), entrypoint.clone()],
         RuntimeSpec::Command { command, .. } => command.clone(),
+        // Compose grains run the platform's compose-runner, which
+        // orchestrates the project and bridges http.sock. The
+        // {{workspace}} placeholder is substituted by the supervisor
+        // (same as the Rust apps' command paths).
+        RuntimeSpec::Compose { file, ingress, .. } => vec![
+            "{{workspace}}/platformd-rs/target/release/compose-runner".to_string(),
+            "--file".to_string(),
+            file.clone(),
+            "--ingress-service".to_string(),
+            ingress.service.clone(),
+            "--ingress-port".to_string(),
+            ingress.port.to_string(),
+        ],
     }
+}
+
+pub fn grain_first_provided_interface(g: &GrainConfig) -> Option<String> {
+    g.provides.first().map(|p| p.interface.clone())
 }
 
 #[cfg(test)]
@@ -177,15 +384,23 @@ requires:
 "#;
         let m = parse(yaml).unwrap();
         assert_eq!(m.id, "basic-chat");
-        match &m.runtime {
+        // Auto-promoted to a single grain.
+        assert_eq!(m.grains.len(), 1);
+        let g = m.primary_grain();
+        assert_eq!(g.id, DEFAULT_GRAIN_ID);
+        assert!(g.auto_start);
+        match &g.runtime {
             RuntimeSpec::Node { entrypoint, .. } => assert_eq!(entrypoint, "dist/server.js"),
             _ => panic!("expected node"),
         }
-        assert!(manifest_has_http(&m));
-        assert!(manifest_needs_rpc(&m));
-        assert!(!manifest_egress(&m));
-        match m.requires.get("llm").unwrap() {
-            Requirement::Interface { interface, .. } => assert_eq!(interface, "llm.chat.v1"),
+        assert!(grain_has_http(g));
+        assert!(grain_needs_rpc(g));
+        assert!(!grain_egress(g));
+        match g.requires.get("llm").unwrap() {
+            Requirement::Interface { interface, from, .. } => {
+                assert_eq!(interface, "llm.chat.v1");
+                assert!(from.is_none());
+            }
             _ => panic!("wrong kind"),
         }
     }
@@ -202,7 +417,131 @@ requires:
     egress: true
 "#;
         let m = parse(yaml).unwrap();
-        assert!(manifest_egress(&m));
-        assert!(!manifest_needs_rpc(&m));
+        let g = m.primary_grain();
+        assert!(grain_egress(g));
+        assert!(!grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn parses_multigrain_with_sibling_wiring() {
+        let yaml = r#"
+id: chat-stack
+name: Chat Stack
+version: 1.0.0
+grains:
+  - id: provider
+    auto_start: true
+    runtime: { type: command, command: ["./provider"] }
+    provides:
+      - interface: llm.chat.v1
+  - id: enforcer
+    auto_start: true
+    runtime: { type: command, command: ["./enforcer"] }
+    provides:
+      - interface: llm.chat.v1
+    requires:
+      llm:
+        interface: llm.chat.v1
+        from: provider
+  - id: chat
+    auto_start: true
+    runtime: { type: command, command: ["./chat"] }
+    routes:
+      - { path: /, type: http }
+    requires:
+      llm:
+        interface: llm.chat.v1
+        from: enforcer
+"#;
+        let m = parse(yaml).unwrap();
+        assert_eq!(m.grains.len(), 3);
+        assert_eq!(m.auto_start_grains().count(), 3);
+        let enforcer = m.grain("enforcer").unwrap();
+        match enforcer.requires.get("llm").unwrap() {
+            Requirement::Interface { from, .. } => {
+                assert_eq!(from.as_deref(), Some("provider"));
+            }
+            _ => panic!("wrong kind"),
+        }
+        // The chat grain is the only one with an HTTP route.
+        assert!(grain_has_http(m.grain("chat").unwrap()));
+        assert!(!grain_has_http(m.grain("provider").unwrap()));
+    }
+
+    #[test]
+    fn template_grains_are_not_auto_start() {
+        let yaml = r#"
+id: wave
+name: Wave
+version: 1.0.0
+grains:
+  - id: launcher
+    auto_start: true
+    runtime: { type: command, command: ["./launcher"] }
+    requires:
+      spawner: { interface: spawn.v1 }
+  - id: wave-grain
+    runtime: { type: command, command: ["./wave-grain"] }
+    provides:
+      - interface: wave.v1
+"#;
+        let m = parse(yaml).unwrap();
+        assert_eq!(m.auto_start_grains().count(), 1);
+        assert_eq!(m.primary_grain().id, "launcher");
+        assert!(!m.grain("wave-grain").unwrap().auto_start);
+    }
+
+    #[test]
+    fn parses_compose_runtime() {
+        let yaml = r#"
+id: immich
+name: Immich
+version: 1.0.0
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: compose
+      file: ./docker-compose.yml
+      ingress: { service: immich-server, port: 2283 }
+    routes:
+      - { path: /, type: http }
+    requires:
+      net: { egress: true }
+"#;
+        let m = parse(yaml).unwrap();
+        let g = m.grain("app").unwrap();
+        match &g.runtime {
+            RuntimeSpec::Compose { file, ingress, .. } => {
+                assert_eq!(file, "./docker-compose.yml");
+                assert_eq!(ingress.service, "immich-server");
+                assert_eq!(ingress.port, 2283);
+            }
+            _ => panic!("expected compose runtime"),
+        }
+        assert!(grain_has_http(g));
+        assert!(grain_egress(g));
+        // Compose grains don't speak capnp.
+        assert!(!grain_needs_rpc(g));
+        // The command runs the platform's compose-runner.
+        let cmd = grain_command(g, "/usr/bin/node");
+        assert!(cmd[0].ends_with("compose-runner"));
+        assert!(cmd.contains(&"immich-server".to_string()));
+        assert!(cmd.contains(&"2283".to_string()));
+    }
+
+    #[test]
+    fn rejects_duplicate_grain_ids() {
+        let yaml = r#"
+id: dup
+name: Dup
+version: 1.0.0
+grains:
+  - id: a
+    runtime: { type: command, command: ["./a"] }
+  - id: a
+    runtime: { type: command, command: ["./a2"] }
+"#;
+        assert!(parse(yaml).is_err());
     }
 }

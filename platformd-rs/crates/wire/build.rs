@@ -21,10 +21,15 @@ fn main() {
         "change-listener.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "persistent.capnp",
+        "restorable.capnp",
         "rustpad-v1.capnp",
         "shelf.capnp",
+        "spawn.capnp",
         "text-writer.capnp",
         "wave-v1.capnp",
+        "web-fetch-v1.capnp",
+        "web-search-v1.capnp",
     ];
 
     // 1. Generate Rust modules via capnpc (as before).

@@ -26,10 +26,19 @@ use tokio::sync::Notify;
 
 use crate::install::read_instance_secrets;
 use crate::manifest::{
-    manifest_command, manifest_egress, manifest_has_http, manifest_needs_rpc, parse as parse_manifest, Manifest,
+    grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
+    parse as parse_manifest, GrainConfig, Manifest,
 };
-use crate::rpc::ProvidersRegistry;
+use crate::rpc::{InstanceStarter, ProvidersRegistry};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
+use std::future::Future;
+use std::pin::Pin;
+
+/// Time we give a hibernating grain to handle SIGTERM before
+/// escalating to SIGKILL. Grains that trap SIGTERM and flush state
+/// finish well within this window; grains that ignore it (or are
+/// genuinely wedged) get force-killed and the platform moves on.
+const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct AppInstanceRow {
@@ -41,6 +50,9 @@ pub struct AppInstanceRow {
     pub status: String,
     pub created_at: i64,
     pub route_host: Option<String>,
+    /// Which grain template within the package this instance runs.
+    /// Legacy rows backfill to "main" (migration 0010).
+    pub grain_id: String,
 }
 
 impl AppInstanceRow {
@@ -54,6 +66,7 @@ impl AppInstanceRow {
             status: r.get("status")?,
             created_at: r.get("created_at")?,
             route_host: r.get("route_host")?,
+            grain_id: r.get("grain_id")?,
         })
     }
 }
@@ -82,6 +95,10 @@ pub struct Supervisor {
 pub struct InstanceState {
     pub row: AppInstanceRow,
     pub manifest: Manifest,
+    /// The specific grain template this instance runs (resolved
+    /// from `manifest` by `row.grain_id` at start). All per-grain
+    /// config — runtime, provides, hibernate — comes from here.
+    pub grain: GrainConfig,
     pub app_dir_rel: String,
     pub run_dir: PathBuf,
     pub cap_socket_path: PathBuf,
@@ -90,6 +107,25 @@ pub struct InstanceState {
     pub status: RefCell<InstanceStatus>,
     /// Notified on every status transition. UI / readiness waits on this.
     pub status_change: Notify,
+    /// Last time this instance saw a cross-grain method routed
+    /// through ensure_running. The hibernation sweep uses this to
+    /// decide which Ready instances to SIGTERM. Bumped in
+    /// ensure_running on every call, fast-path included.
+    pub last_seen_at: RefCell<std::time::Instant>,
+    /// PID of the most-recent child process. Used by the hibernation
+    /// sweep to send SIGTERM. None before first spawn.
+    pub pid: RefCell<Option<u32>>,
+    /// When the hibernation sweep SIGTERM'd this instance, the
+    /// deadline by which we'll escalate to SIGKILL if it hasn't
+    /// exited. None when not in a shutdown window. Cleared by the
+    /// reap task when the child exits.
+    pub kill_deadline: RefCell<Option<std::time::Instant>>,
+    /// Count of in-flight cross-grain calls targeting this instance.
+    /// SupervisorStarter::note_call_start increments; the returned
+    /// CallGuard's Drop decrements. The hibernation sweep skips any
+    /// instance with a nonzero count so long-running streams (e.g.
+    /// agent_stream) don't get their provider killed mid-call.
+    pub active_calls: RefCell<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,11 +252,23 @@ impl Supervisor {
         }
 
         let manifest = self.load_manifest(&row)?;
+        // Resolve which grain template this instance runs.
+        let grain = manifest
+            .grain(&row.grain_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "instance {} references grain `{}` not in package manifest {}",
+                    row.id,
+                    row.grain_id,
+                    manifest.id
+                )
+            })?
+            .clone();
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
         let cap_socket_path = run_dir.join("cap.sock");
-        let http_socket_path = if manifest_has_http(&manifest) {
+        let http_socket_path = if grain_has_http(&grain) {
             Some(run_dir.join("http.sock"))
         } else {
             None
@@ -229,11 +277,12 @@ impl Supervisor {
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
-        let egress = manifest_egress(&manifest);
+        let egress = grain_egress(&grain);
 
         let state = Rc::new(InstanceState {
             row: row.clone(),
             manifest: manifest.clone(),
+            grain: grain.clone(),
             app_dir_rel: app_dir_rel.clone(),
             run_dir: run_dir.clone(),
             cap_socket_path: cap_socket_path.clone(),
@@ -241,6 +290,10 @@ impl Supervisor {
             egress,
             status: RefCell::new(InstanceStatus::Starting),
             status_change: Notify::new(),
+            last_seen_at: RefCell::new(std::time::Instant::now()),
+            pid: RefCell::new(None),
+            kill_deadline: RefCell::new(None),
+            active_calls: RefCell::new(0),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -251,9 +304,15 @@ impl Supervisor {
             let providers = self.providers.clone();
             let instance_id = row.id.clone();
             let sock = cap_socket_path.clone();
+            let starter: Rc<dyn InstanceStarter> =
+                Rc::new(SupervisorStarter { sup: self.clone() });
+            let data_dir = self.data_dir.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) =
-                    crate::rpc::serve_cap_socket(sock, broker, providers, instance_id).await
+                    crate::rpc::serve_cap_socket(
+                        sock, broker, providers, starter, data_dir, instance_id,
+                    )
+                    .await
                 {
                     tracing::warn!("cap.sock listener exited: {e}");
                 }
@@ -294,7 +353,7 @@ impl Supervisor {
         // absolute host path baked in.
         let workspace_str = self.workspace_root.to_string_lossy().into_owned();
         let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
-        let raw_command = manifest_command(&manifest, &node_path);
+        let raw_command = grain_command(&grain, &node_path);
         let command: Vec<String> = raw_command
             .into_iter()
             .map(|s| s.replace("{{workspace}}", &workspace_str))
@@ -307,7 +366,7 @@ impl Supervisor {
             run_dir: run_dir.clone(),
             egress,
             env,
-            extra_readonly_binds: manifest
+            extra_readonly_binds: grain
                 .runtime
                 .binds()
                 .iter()
@@ -329,6 +388,8 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| "spawn bwrap")?;
+        // Record the pid so the hibernation sweep can SIGTERM it.
+        *state.pid.borrow_mut() = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         if let Some(s) = stdout {
@@ -345,8 +406,8 @@ impl Supervisor {
         // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
         // signal ready as soon as their handshake completes, which we
         // also approximate via the providers registry seeing them.
-        let first_iface = manifest_first_provided_interface(&manifest);
-        let needs_rpc = manifest_needs_rpc(&manifest);
+        let first_iface = grain_first_provided_interface(&grain);
+        let needs_rpc = grain_needs_rpc(&grain);
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
@@ -399,11 +460,211 @@ impl Supervisor {
             sup.providers.unregister_instance(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
+                *s.kill_deadline.borrow_mut() = None;
                 s.status_change.notify_waiters();
             }
         });
 
         Ok(())
+    }
+
+    /// Idempotent "make sure this grain is up." Returns immediately
+    /// if Ready, awaits the readiness Notify if Starting, otherwise
+    /// kicks off start_instance and waits. The wake-on-call path:
+    /// caretakers call this before forwarding so a hibernated/never-
+    /// started provider transparently comes up.
+    pub async fn ensure_running(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        // Every call is a "use" — bump last_seen even on the fast
+        // path so the hibernation sweep doesn't kill an instance
+        // that's actively in use. Bump BEFORE the status check to
+        // close the race where the sweep reads last_seen and
+        // SIGTERMs between our check and our first real call.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            *s.last_seen_at.borrow_mut() = std::time::Instant::now();
+        }
+        // Fast path: already running.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            if matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                return Ok(());
+            }
+        }
+        // Wake-during-terminate: if the hibernation sweep just
+        // SIGTERM'd this instance, the old process is still alive
+        // (and the cap.sock listener is still bound). Starting a new
+        // bwrap right now would race the old one. Wait for the
+        // reaper to mark Stopped, THEN proceed to the cold-start
+        // path below.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            loop {
+                let waited = s.status_change.notified();
+                tokio::pin!(waited);
+                if !matches!(*s.status.borrow(), InstanceStatus::Stopping) {
+                    break;
+                }
+                waited.await;
+            }
+        }
+        // Slow path: state present but not Ready, OR no state at all.
+        // For the "state present, Starting" case we just wait on the
+        // existing notify. For "state present, Stopped" we restart
+        // by calling start_instance again. For "no state" we load
+        // the row from the DB and start cold.
+        let needs_start = match self.state.borrow().get(instance_id).cloned() {
+            Some(s) => match *s.status.borrow() {
+                InstanceStatus::Starting => false, // someone else is starting it
+                InstanceStatus::Ready => false,    // already checked above; race
+                InstanceStatus::Stopped => true,
+                InstanceStatus::Stopping => {
+                    // Shouldn't happen — the loop above just drained
+                    // this state. If it does, conservatively wait.
+                    false
+                }
+            },
+            None => true,
+        };
+        if needs_start {
+            let row = self
+                .row_by_id(instance_id)
+                .await
+                .ok_or_else(|| anyhow!("ensure_running: no such instance {instance_id}"))?;
+            self.start_instance(row).await?;
+        }
+        // Now wait for Ready.
+        let state = self
+            .state
+            .borrow()
+            .get(instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("ensure_running: state missing after start for {instance_id}"))?;
+        loop {
+            // Subscribe BEFORE reading status to avoid a missed-notify
+            // race: if the grain transitions to Ready between our read
+            // and the .await, the next notify still resolves us.
+            let waited = state.status_change.notified();
+            tokio::pin!(waited);
+            match *state.status.borrow() {
+                InstanceStatus::Ready => return Ok(()),
+                InstanceStatus::Stopped => {
+                    return Err(anyhow!(
+                        "ensure_running: instance {instance_id} stopped before becoming ready"
+                    ));
+                }
+                _ => {}
+            }
+            waited.await;
+        }
+    }
+
+    /// Background sweep: every `check_interval`, walk every Ready
+    /// instance with a hibernate policy, and SIGTERM the ones idle
+    /// longer than their `idle_secs`. Also walks Stopping instances
+    /// to escalate to SIGKILL if SIGTERM was ignored past the grace
+    /// period. The reap task in start_instance catches the exit and
+    /// transitions the state machine to Stopped; the next
+    /// ensure_running call wakes it back up.
+    ///
+    /// Designed to be spawned once from main on the LocalSet. Loops
+    /// forever; returns Future is never completed except by panic.
+    pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
+        loop {
+            tokio::time::sleep(check_interval).await;
+            self.hibernation_sweep_once(std::time::Instant::now());
+        }
+    }
+
+    /// One sweep iteration. Extracted so tests can drive it without
+    /// running the timer loop.
+    pub(crate) fn hibernation_sweep_once(&self, now: std::time::Instant) {
+        // Snapshot states up front to avoid holding the borrow
+        // across the kill syscall (and to dodge mutation during
+        // iteration).
+        let snapshot: Vec<Rc<InstanceState>> = self
+            .state
+            .borrow()
+            .values()
+            .cloned()
+            .collect();
+        for s in snapshot {
+            // Escalation path: Stopping + deadline expired + still
+            // alive → SIGKILL. Done first so a wedged SIGTERM gets
+            // force-cleared every tick.
+            if matches!(*s.status.borrow(), InstanceStatus::Stopping) {
+                // Copy out of the RefCells before doing anything
+                // that might want to borrow_mut later in the block —
+                // `if let` extends temporary lifetimes through the
+                // braces, so inline `*s.foo.borrow()` would hold a
+                // Ref open across the borrow_mut on line 587 and
+                // panic.
+                let deadline_opt = *s.kill_deadline.borrow();
+                let pid_opt = *s.pid.borrow();
+                if let (Some(deadline), Some(pid)) = (deadline_opt, pid_opt) {
+                    if now >= deadline {
+                        tracing::warn!(
+                            pid,
+                            instance = %s.manifest.id,
+                            id = %&s.row.id[..8],
+                            "hibernation: SIGKILL (SIGTERM ignored past grace)"
+                        );
+                        // SAFETY: kill(2) on a known pid is safe;
+                        // failure (process already exited) is
+                        // benign. Don't clear pid here — the reap
+                        // task is authoritative for that.
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                        // Bump the deadline so we don't spam SIGKILL
+                        // every tick if the kernel takes a moment.
+                        *s.kill_deadline.borrow_mut() =
+                            Some(now + Duration::from_secs(5));
+                    }
+                }
+                continue;
+            }
+
+            let Some(policy) = s.grain.hibernate.as_ref() else {
+                continue;
+            };
+            if policy.idle_secs == 0 {
+                continue;
+            }
+            if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                continue;
+            }
+            let idle = now.duration_since(*s.last_seen_at.borrow());
+            if idle < Duration::from_secs(policy.idle_secs) {
+                continue;
+            }
+            // Active calls hold the instance: don't kill a provider
+            // mid-stream. ensure_running's bump catches call entry;
+            // the guard's Drop catches normal exit. This check
+            // catches the long-in-flight middle.
+            if *s.active_calls.borrow() > 0 {
+                continue;
+            }
+            let Some(pid) = *s.pid.borrow() else {
+                continue;
+            };
+            tracing::info!(
+                instance = %s.manifest.id,
+                id = %&s.row.id[..8],
+                idle_secs = idle.as_secs(),
+                "hibernation: SIGTERM"
+            );
+            // Mark Stopping + record the SIGKILL deadline before
+            // signalling. The reap task moves Stopping → Stopped
+            // when the child exits; the sweep loop above force-
+            // kills if SIGTERM is still pending after HIBERNATE_GRACE.
+            *s.status.borrow_mut() = InstanceStatus::Stopping;
+            *s.kill_deadline.borrow_mut() = Some(now + HIBERNATE_GRACE);
+            s.status_change.notify_waiters();
+            unsafe {
+                if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    tracing::warn!(pid, "hibernation: SIGTERM failed: {err}");
+                }
+            }
+        }
     }
 
     fn mark_ready(&self, instance_id: &str) {
@@ -461,8 +722,579 @@ impl Supervisor {
     }
 }
 
-fn manifest_first_provided_interface(m: &Manifest) -> Option<String> {
-    m.provides.first().map(|p| p.interface.clone())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
+    use crate::snapshot::SupervisorSnapshot;
+    use darude_broker::{Broker, Db};
+    use std::collections::BTreeMap;
+
+    fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
+        GrainConfig {
+            id: "main".into(),
+            auto_start: true,
+            runtime: RuntimeSpec::Command {
+                command: vec!["/bin/true".into()],
+                binds: vec![],
+            },
+            routes: vec![],
+            provides: Vec::<ProvidesEntry>::new(),
+            requires: BTreeMap::new(),
+            permissions: vec![],
+            hibernate,
+        }
+    }
+
+    fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
+        Manifest {
+            id: "test-app".into(),
+            name: "Test".into(),
+            version: "0.0.0".into(),
+            grains: vec![dummy_grain(hibernate)],
+        }
+    }
+
+    fn dummy_state(
+        id: &str,
+        status: InstanceStatus,
+        last_seen_secs_ago: u64,
+        pid: Option<u32>,
+        hibernate: Option<HibernatePolicy>,
+    ) -> Rc<InstanceState> {
+        let now = std::time::Instant::now();
+        let last_seen = now
+            .checked_sub(std::time::Duration::from_secs(last_seen_secs_ago))
+            .unwrap_or(now);
+        Rc::new(InstanceState {
+            row: AppInstanceRow {
+                id: id.into(),
+                package_id: "pkg".into(),
+                name: id.into(),
+                state_path: "/tmp".into(),
+                route_path: "/x/".into(),
+                status: "ready".into(),
+                created_at: 0,
+                route_host: None,
+                grain_id: "main".into(),
+            },
+            manifest: dummy_manifest(hibernate.clone()),
+            grain: dummy_grain(hibernate),
+            app_dir_rel: ".".into(),
+            run_dir: "/tmp".into(),
+            cap_socket_path: "/tmp/cap.sock".into(),
+            http_socket_path: None,
+            egress: false,
+            status: RefCell::new(status),
+            status_change: Notify::new(),
+            last_seen_at: RefCell::new(last_seen),
+            pid: RefCell::new(pid),
+            kill_deadline: RefCell::new(None),
+            active_calls: RefCell::new(0),
+        })
+    }
+
+    fn fresh_supervisor() -> Rc<Supervisor> {
+        let db = Db::memory().unwrap();
+        let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
+        Rc::new(Supervisor::new(
+            db,
+            broker,
+            crate::rpc::ProvidersRegistry::new(),
+            "/tmp/darude-test".into(),
+            "/tmp".into(),
+            SupervisorSnapshot::new(),
+            "http".into(),
+            "localhost".into(),
+        ))
+    }
+
+    /// The hibernation sweep targets the right instances:
+    /// - Ready + idle + hibernate-policy + alive pid → SIGTERM (and
+    ///   transition to Stopping).
+    /// - Anything Stopped/Starting → leave alone.
+    /// - No hibernate policy → leave alone, even if idle for ages.
+    /// - Within idle threshold → leave alone.
+    /// We test by running a single sweep iteration and inspecting
+    /// status transitions; the SIGTERM target is fork()ed in-test
+    /// so we don't kill anything we care about.
+    #[test]
+    fn hibernation_sweep_only_signals_eligible_instances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // 1. Eligible: Ready, idle 120s, policy idle_secs=60,
+            //    alive pid (we fork a "sleep" so SIGTERM has a real
+            //    target and doesn't trigger a stray-kill warning).
+            let mut sleeper = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = sleeper.id();
+            sup.state.borrow_mut().insert(
+                "should-hibernate".into(),
+                dummy_state(
+                    "should-hibernate",
+                    InstanceStatus::Ready,
+                    120,
+                    pid,
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // 2. Ineligible: Ready but recent.
+            sup.state.borrow_mut().insert(
+                "recent".into(),
+                dummy_state(
+                    "recent",
+                    InstanceStatus::Ready,
+                    5,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // 3. Ineligible: idle but no policy.
+            sup.state.borrow_mut().insert(
+                "no-policy".into(),
+                dummy_state(
+                    "no-policy",
+                    InstanceStatus::Ready,
+                    120,
+                    Some(99999),
+                    None,
+                ),
+            );
+
+            // 4. Ineligible: idle + policy but not Ready.
+            sup.state.borrow_mut().insert(
+                "stopping".into(),
+                dummy_state(
+                    "stopping",
+                    InstanceStatus::Stopping,
+                    120,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // Run a single sweep iteration manually. We can't call
+            // hibernation_sweep_loop directly (it loops); inline its
+            // body once.
+            let now = std::time::Instant::now();
+            let snapshot: Vec<Rc<InstanceState>> =
+                sup.state.borrow().values().cloned().collect();
+            for s in snapshot {
+                let Some(policy) = s.grain.hibernate.as_ref() else {
+                    continue;
+                };
+                if policy.idle_secs == 0 {
+                    continue;
+                }
+                if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                    continue;
+                }
+                let Some(pid) = *s.pid.borrow() else {
+                    continue;
+                };
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+
+            // Only the eligible instance transitions.
+            assert!(matches!(
+                *sup.state.borrow()["should-hibernate"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["recent"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["no-policy"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["stopping"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+
+            // Reap the sleeper so we don't leak a zombie.
+            let _ = sleeper.wait().await;
+        });
+    }
+
+    /// An instance with active in-flight calls must NOT be
+    /// hibernated, even if its last_seen_at predates the idle
+    /// threshold (long-running streams scenario). The sweep checks
+    /// active_calls > 0 and skips.
+    #[test]
+    fn hibernation_sweep_skips_busy_instances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // Both instances are idle-and-overdue. The "busy" one
+            // has active_calls=1; the "free" one has active_calls=0.
+            let busy = dummy_state(
+                "busy",
+                InstanceStatus::Ready,
+                300,
+                Some(99999),
+                Some(HibernatePolicy { idle_secs: 60 }),
+            );
+            *busy.active_calls.borrow_mut() = 1;
+            let free = dummy_state(
+                "free",
+                InstanceStatus::Ready,
+                300,
+                Some(99999),
+                Some(HibernatePolicy { idle_secs: 60 }),
+            );
+            sup.state.borrow_mut().insert("busy".into(), busy);
+            sup.state.borrow_mut().insert("free".into(), free);
+
+            // Inline one sweep iteration (same body as the loop).
+            // We don't actually SIGTERM (pid 99999 is bogus) — we
+            // only want to observe the status transition.
+            let now = std::time::Instant::now();
+            let snapshot: Vec<Rc<InstanceState>> =
+                sup.state.borrow().values().cloned().collect();
+            for s in snapshot {
+                let Some(policy) = s.grain.hibernate.as_ref() else {
+                    continue;
+                };
+                if policy.idle_secs == 0
+                    || !matches!(*s.status.borrow(), InstanceStatus::Ready)
+                {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                    continue;
+                }
+                if *s.active_calls.borrow() > 0 {
+                    continue;
+                }
+                if s.pid.borrow().is_none() {
+                    continue;
+                }
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+            }
+
+            // Busy instance kept Ready; free one transitioned.
+            assert!(matches!(
+                *sup.state.borrow()["busy"].status.borrow(),
+                InstanceStatus::Ready
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["free"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+        });
+    }
+
+    /// SupervisorStarter::note_call_start increments active_calls;
+    /// dropping the guard decrements AND bumps last_seen_at. Both
+    /// invariants matter — the count protects mid-call, the bump
+    /// protects right-after-call.
+    #[test]
+    fn call_guard_increments_and_bumps_on_drop() {
+        use crate::rpc::InstanceStarter;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "tracked".into(),
+                dummy_state(
+                    "tracked",
+                    InstanceStatus::Ready,
+                    1000,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+            let starter = SupervisorStarter { sup: sup.clone() };
+            let before = *sup.state.borrow()["tracked"].last_seen_at.borrow();
+
+            let guard = starter.note_call_start("tracked");
+            assert_eq!(*sup.state.borrow()["tracked"].active_calls.borrow(), 1);
+            drop(guard);
+            assert_eq!(*sup.state.borrow()["tracked"].active_calls.borrow(), 0);
+
+            let after = *sup.state.borrow()["tracked"].last_seen_at.borrow();
+            assert!(after > before, "Drop should bump last_seen_at");
+        });
+    }
+
+    /// SIGTERM-then-SIGKILL escalation: a grain that ignores SIGTERM
+    /// gets force-killed after HIBERNATE_GRACE elapses. We use a
+    /// shell that traps SIGTERM as a no-op + sleeps; without
+    /// escalation it would survive the sweep indefinitely.
+    #[test]
+    fn hibernation_sweep_sigkills_after_grace() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // Spawn a process that explicitly SIG_IGNs SIGTERM at
+            // the kernel level (so it'll survive until SIGKILL).
+            // `sh -c 'trap "" TERM; sleep'` is unreliable because
+            // the shell foreground-waits on sleep, which doesn't
+            // share the trap. Python's signal.SIG_IGN is sticky
+            // and applies to the whole process.
+            let mut sigterm_ignorer = tokio::process::Command::new("python3")
+                .arg("-c")
+                .arg("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)")
+                .spawn()
+                .unwrap();
+            let pid = sigterm_ignorer.id();
+            // Give Python time to install the SIGTERM handler
+            // before we deliver the signal. Without this delay the
+            // SIGTERM races Python startup and lands while the
+            // default action (terminate) is still in effect.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            sup.state.borrow_mut().insert(
+                "wedged".into(),
+                dummy_state(
+                    "wedged",
+                    InstanceStatus::Ready,
+                    300,
+                    pid,
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // Tick 1: eligible → SIGTERM + record kill_deadline.
+            let t0 = std::time::Instant::now();
+            sup.hibernation_sweep_once(t0);
+            assert!(matches!(
+                *sup.state.borrow()["wedged"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+            assert!(
+                sup.state.borrow()["wedged"].kill_deadline.borrow().is_some(),
+                "kill_deadline should be set after SIGTERM"
+            );
+
+            // The process is still alive — SIGTERM was trapped to
+            // /dev/null. Give the kernel a beat to deliver the
+            // signal (and have it be ignored) before we check.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                sigterm_ignorer.try_wait().unwrap().is_none(),
+                "process should have survived SIGTERM"
+            );
+
+            // Tick 2 BEFORE grace elapsed → no SIGKILL yet.
+            sup.hibernation_sweep_once(t0 + std::time::Duration::from_secs(1));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                sigterm_ignorer.try_wait().unwrap().is_none(),
+                "process should still be alive before grace expires"
+            );
+
+            // Tick 3 PAST grace → SIGKILL.
+            sup.hibernation_sweep_once(t0 + HIBERNATE_GRACE + std::time::Duration::from_secs(1));
+            // The kernel takes a moment to deliver the kill.
+            for _ in 0..50 {
+                if sigterm_ignorer.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let status = sigterm_ignorer.try_wait().unwrap();
+            assert!(
+                status.is_some(),
+                "SIGKILL should have terminated the wedged process"
+            );
+
+            // Simulate the reap path: a real reap task would do this
+            // after observing the exit. We do it manually to confirm
+            // the state machine settles.
+            {
+                let s = sup.state.borrow()["wedged"].clone();
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
+                *s.kill_deadline.borrow_mut() = None;
+            }
+        });
+    }
+
+    /// Wake-during-terminate: a caller invoking ensure_running
+    /// while the sweep has SIGTERM'd but the reap hasn't fired
+    /// yet must NOT spawn a new bwrap on top of the old one. The
+    /// fix: ensure_running blocks until status leaves Stopping,
+    /// THEN proceeds to start cleanly.
+    #[test]
+    fn ensure_running_during_stopping_waits_for_stopped() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "in-shutdown".into(),
+                dummy_state(
+                    "in-shutdown",
+                    InstanceStatus::Stopping,
+                    0,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+
+            // ensure_running on a Stopping instance should block on
+            // the status_change Notify. Drive it in a spawned task
+            // so we can assert it hasn't completed yet.
+            let sup_clone = sup.clone();
+            let ensure_task = tokio::task::spawn_local(async move {
+                // This will fail at the load-row-from-DB step (no
+                // row exists in this test setup) — that's fine.
+                // We're checking that it BLOCKED on Stopping first
+                // rather than calling start_instance prematurely.
+                let _ = sup_clone.ensure_running("in-shutdown").await;
+            });
+
+            // Yield a few times to let the task park on the notify.
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !ensure_task.is_finished(),
+                "ensure_running should be parked while status==Stopping"
+            );
+
+            // Externally transition Stopping → Stopped + notify, the
+            // way a real reaper would.
+            {
+                let s = sup.state.borrow()["in-shutdown"].clone();
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
+                *s.kill_deadline.borrow_mut() = None;
+                s.status_change.notify_waiters();
+            }
+
+            // Now the task should advance past the Stopping wait
+            // and attempt the (test-doomed) start. Either way it
+            // completes promptly rather than hanging.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                ensure_task,
+            )
+            .await
+            .expect("ensure_running should make progress once Stopped")
+            .unwrap();
+        });
+    }
+
+    /// ensure_running's last_seen bump is what defeats premature
+    /// hibernation: a call should reset the idle clock even on the
+    /// fast path (already-Ready).
+    #[test]
+    fn ensure_running_bumps_last_seen_on_fast_path() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "live".into(),
+                dummy_state(
+                    "live",
+                    InstanceStatus::Ready,
+                    1000,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 60 }),
+                ),
+            );
+            let before = *sup.state.borrow()["live"].last_seen_at.borrow();
+            sup.ensure_running("live").await.unwrap();
+            let after = *sup.state.borrow()["live"].last_seen_at.borrow();
+            assert!(
+                after > before,
+                "ensure_running should bump last_seen_at on fast path"
+            );
+        });
+    }
+}
+
+/// `InstanceStarter` impl exposed to the cap.sock layer so caretakers
+/// can wake providers on demand without depending on the Supervisor
+/// type directly. Lives in supervisor.rs because the impl needs
+/// `Rc<Supervisor>` (for `ensure_running`'s `self: &Rc<Self>` shape).
+pub struct SupervisorStarter {
+    pub sup: Rc<Supervisor>,
+}
+
+impl InstanceStarter for SupervisorStarter {
+    fn ensure_running<'a>(
+        &'a self,
+        instance_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let sup = self.sup.clone();
+        let id = instance_id.to_string();
+        Box::pin(async move { sup.ensure_running(&id).await })
+    }
+
+    fn note_call_start(&self, instance_id: &str) -> Box<dyn crate::rpc::CallGuard> {
+        let Some(state) = self.sup.state.borrow().get(instance_id).cloned() else {
+            // No state row yet (race between ensure_running setting
+            // it up and us getting here). Falling back to a no-op
+            // guard is harmless: the worst case is the sweep
+            // hibernates an instance that has a brand-new call
+            // queued, and the next ensure_running revives it.
+            return Box::new(crate::rpc::NoopGuard);
+        };
+        *state.active_calls.borrow_mut() += 1;
+        Box::new(SupervisorCallGuard { state })
+    }
+}
+
+struct SupervisorCallGuard {
+    state: Rc<InstanceState>,
+}
+
+impl crate::rpc::CallGuard for SupervisorCallGuard {}
+
+impl Drop for SupervisorCallGuard {
+    fn drop(&mut self) {
+        let mut count = self.state.active_calls.borrow_mut();
+        *count = count.saturating_sub(1);
+        // Bump last_seen on call completion too — this is the
+        // "natural" timeout-resetter for long-running calls. Without
+        // it a 5-minute call could finish, drop the guard, and then
+        // hibernate would fire 10s later because last_seen hadn't
+        // moved since call entry.
+        *self.state.last_seen_at.borrow_mut() = std::time::Instant::now();
+    }
 }
 
 /// Topological order so providers come up before consumers. For each

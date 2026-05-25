@@ -1,0 +1,55 @@
+id: chat-stack
+name: Chat Stack
+version: 0.1.0
+
+# Multi-grain package: the basic-chat / enforcer / fake-provider
+# trio that the e2e scripts wire up by hand, expressed as one
+# installable unit. Installing this launches all three grains and
+# wires them internally — chat → enforcer → provider — with no
+# powerbox step. Demonstrates the `grains:` + `auto_start` + `from:`
+# composition model.
+#
+# All three are auto_start (the cluster has no on-demand templates).
+# The chat grain is the public face (it owns the HTTP route); the
+# enforcer and provider run headless.
+
+grains:
+  - id: provider
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+
+  - id: enforcer
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-enforcer"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: provider
+
+  - id: chat
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]
+    routes:
+      - path: /
+        type: http
+    provides:
+      - interface: accept_cap.v1
+        rights: []
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: enforcer

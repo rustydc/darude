@@ -31,7 +31,7 @@ use rusqlite::params;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::manifest::{manifest_has_http, parse as parse_manifest, Manifest};
+use crate::manifest::{grain_has_http, parse as parse_manifest, GrainConfig, Manifest};
 
 pub struct InstalledPackage {
     pub package_id: String,
@@ -94,13 +94,23 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
     })
 }
 
+/// Create an instance of a specific grain within a package. The
+/// grain_id picks which template in the (possibly multi-grain)
+/// manifest to instantiate; pass DEFAULT_GRAIN_ID ("main") for
+/// auto-promoted flat manifests. The instance's route_host is
+/// allocated only if that grain has an HTTP route.
 pub fn create_instance(
     db: &Db,
     pkg: &InstalledPackage,
     data_dir: &Path,
     name: Option<&str>,
+    grain_id: &str,
 ) -> Result<InstalledInstance> {
     let now = wall_clock_millis();
+    let grain: &GrainConfig = pkg
+        .manifest
+        .grain(grain_id)
+        .ok_or_else(|| anyhow!("package {} has no grain `{grain_id}`", pkg.package_id))?;
     let instance_id = Uuid::new_v4().to_string();
     let state_dir = data_dir.join("instances").join(&instance_id).join("state");
     let run_dir = data_dir.join("instances").join(&instance_id).join("run");
@@ -109,7 +119,7 @@ pub fn create_instance(
 
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
     let route_path = format!("/app/{instance_id}/");
-    let route_host = if manifest_has_http(&pkg.manifest) {
+    let route_host = if grain_has_http(grain) {
         let mut suffix = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut suffix);
         Some(format!(
@@ -125,8 +135,8 @@ pub fn create_instance(
         let tx = c.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_instances
-              (id, package_id, name, state_path, route_path, status, created_at, route_host)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7)",
+              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8)",
             params![
                 instance_id,
                 pkg.package_id,
@@ -135,6 +145,7 @@ pub fn create_instance(
                 route_path,
                 now,
                 route_host,
+                grain_id,
             ],
         )?;
         tx.execute(
@@ -163,6 +174,102 @@ pub fn create_instance(
     })
 }
 
+/// One auto-started grain from a multi-grain package install.
+pub struct LaunchedGrain {
+    pub grain_id: String,
+    pub instance: InstalledInstance,
+}
+
+/// Orchestrate the auto_start grains of a freshly-installed package:
+///   1. create an instance for every `auto_start: true` grain,
+///   2. enact `from:` sibling wiring (mint broker grants between the
+///      just-created instances),
+///   3. grant sibling-scoped Spawn caps to grains that require
+///      spawn.v1.
+///
+/// Returns the launched instances; the caller starts them (the
+/// supervisor's topological_order uses the grants from step 2 to
+/// bring providers up before consumers). Template grains
+/// (auto_start: false) are NOT touched — they come alive only via
+/// the Spawn cap.
+///
+/// Single-grain (auto-promoted) packages flow through here too:
+/// one auto_start grain, no siblings, no wiring — same result as
+/// the old create_instance + start.
+pub fn launch_auto_start_grains(
+    db: &Db,
+    broker: &darude_broker::Broker,
+    pkg: &InstalledPackage,
+    data_dir: &Path,
+    owner_id: &str,
+) -> Result<Vec<LaunchedGrain>> {
+    use crate::manifest::Requirement;
+    use std::collections::BTreeMap;
+
+    // 1. Instance per auto_start grain. Record grain_id → instance_id
+    //    so step 2 can resolve `from:` references.
+    let mut launched: Vec<LaunchedGrain> = Vec::new();
+    let mut instance_of: BTreeMap<String, String> = BTreeMap::new();
+    for grain in pkg.manifest.auto_start_grains() {
+        let inst = create_instance(db, pkg, data_dir, Some(&pkg.manifest.id), &grain.id)?;
+        let _ = crate::owners::set_owner(db, &inst.instance_id, owner_id);
+        instance_of.insert(grain.id.clone(), inst.instance_id.clone());
+        launched.push(LaunchedGrain {
+            grain_id: grain.id.clone(),
+            instance: inst,
+        });
+    }
+
+    // 2. Sibling wiring + spawn caps.
+    for grain in pkg.manifest.auto_start_grains() {
+        let my_instance = &instance_of[&grain.id];
+        for (logical, req) in &grain.requires {
+            let Requirement::Interface {
+                interface,
+                rights,
+                from: Some(sibling),
+            } = req
+            else {
+                continue;
+            };
+            let sib_instance = instance_of.get(sibling).ok_or_else(|| {
+                anyhow!(
+                    "grain `{}` requires.{logical} from `{sibling}`, which is not an \
+                     auto_start grain in this package (templates can't satisfy \
+                     install-time wiring)",
+                    grain.id
+                )
+            })?;
+            // Validate the sibling actually provides the interface.
+            let sib_grain = pkg
+                .manifest
+                .grain(sibling)
+                .ok_or_else(|| anyhow!("no grain `{sibling}` in manifest"))?;
+            if !sib_grain.provides.iter().any(|p| &p.interface == interface) {
+                return Err(anyhow!(
+                    "grain `{sibling}` does not provide `{interface}` for `{}`.{logical}",
+                    grain.id
+                ));
+            }
+            broker.grant_capability(&darude_broker::GrantParams {
+                subject_id: my_instance.clone(),
+                object_id: sib_instance.clone(),
+                interface: interface.clone(),
+                rights: rights.clone(),
+                // Platform-wired siblings, not a user delegation —
+                // no parent in the sever chain. Revoking is per-edge.
+                parent_id: None,
+                logical: Some(logical.clone()),
+                display_tag: Some("cluster-wire".into()),
+            })?;
+        }
+        // Spawn caps (sibling-scoped to this package).
+        grant_spawn_caps(broker, my_instance, grain, &pkg.package_id)?;
+    }
+
+    Ok(launched)
+}
+
 /// Apply `requires_bindings` to a newly-created instance. For each
 /// pair, look up the manifest's matching requires entry, verify the
 /// binding grain advertises the required interface, then mint a
@@ -182,11 +289,15 @@ pub fn grant_bindings(
     binder_user_id: Option<&str>,
 ) -> Result<()> {
     use crate::manifest::Requirement;
+    // Bindings apply to the instance's grain. Callers operate on
+    // single-grain (flat) manifests today, so the primary grain is
+    // the right requires map.
+    let grain_requires = &manifest.primary_grain().requires;
     for (logical, binding_grain) in bindings {
-        let req = manifest.requires.get(logical).ok_or_else(|| {
+        let req = grain_requires.get(logical).ok_or_else(|| {
             anyhow!("manifest has no requires entry `{logical}`")
         })?;
-        let Requirement::Interface { interface, rights } = req else {
+        let Requirement::Interface { interface, rights, .. } = req else {
             return Err(anyhow!(
                 "requires.{logical} is not an interface entry; can't bind"
             ));
@@ -198,6 +309,7 @@ pub fn grant_bindings(
         let bindee_manifest = crate::rpc::offer::read_manifest_for_instance(db, binding_grain)
             .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
         if !bindee_manifest
+            .primary_grain()
             .provides
             .iter()
             .any(|p| &p.interface == interface)
@@ -223,6 +335,51 @@ pub fn grant_bindings(
             parent_id,
             logical: Some(logical.clone()),
             display_tag: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant Spawn caps for any `requires:` entries in the
+/// manifest whose interface is "spawn.v1". Called at install time
+/// (and on launch) so the grain receives a Spawn cap from its
+/// next handshake. The object_id is the grain's own instance id
+/// (a self-reference, since platform-vended caps have no upstream
+/// grain); the logical name is whatever the manifest used so the
+/// grain's `requires.<name>` lookup works.
+///
+/// Authorization defaults to SIBLING-ONLY: the granted cap is
+/// scoped to instantiate only `own_package_id` (encoded as a
+/// `spawn:<package>` entry in rights). A grain can't spawn outside
+/// its own package without an explicit wider grant (admin / UI).
+/// SpawnImpl is fail-safe — no spawn entries means spawn nothing.
+pub fn grant_spawn_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+    own_package_id: &str,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "spawn.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            // Self-reference: spawn caps don't point at another
+            // grain. The handshake recognizes spawn.v1 and routes
+            // to a SpawnImpl regardless of object_id.
+            object_id: instance_id.into(),
+            interface: interface.clone(),
+            // Sibling-only allowlist. Wider scopes (cross-package)
+            // are minted out-of-band, not from the manifest.
+            rights: vec![format!("spawn:{own_package_id}")],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:spawn".into()),
         })?;
     }
     Ok(())
@@ -307,5 +464,154 @@ mod tests {
         assert_eq!(slugify_app_id("Basic.Chat!"), "basic-chat");
         assert_eq!(slugify_app_id("---"), "app");
         assert_eq!(slugify_app_id(""), "app");
+    }
+
+    /// Installing a multi-grain package creates one instance per
+    /// auto_start grain and enacts `from:` sibling wiring as broker
+    /// grants. Verifies the chat-stack shape: provider/enforcer/chat
+    /// all instantiated, enforcer→provider and chat→enforcer grants
+    /// minted with the right subject/object/interface.
+    #[test]
+    fn launch_auto_start_wires_siblings() {
+        let tmp = std::env::temp_dir().join(format!("darude-cluster-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("darude.app.yaml"),
+            r#"
+id: chat-stack
+name: Chat Stack
+version: 0.0.0
+grains:
+  - id: provider
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    provides:
+      - interface: llm.chat.v1
+  - id: enforcer
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    provides:
+      - interface: llm.chat.v1
+    requires:
+      llm: { interface: llm.chat.v1, from: provider }
+  - id: chat
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    routes: [{ path: /, type: http }]
+    requires:
+      llm: { interface: llm.chat.v1, from: enforcer }
+"#,
+        )
+        .unwrap();
+
+        let db = Db::memory().unwrap();
+        // owners::set_owner needs the users table to be sane; an
+        // unknown owner id is fine — set_owner just records a row.
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // workspace_root = tmp so install_app's under-workspace
+        // check passes (app dir IS the workspace root here).
+        let pkg = install_app(&db, &tmp, &tmp).unwrap();
+        assert_eq!(pkg.manifest.grains.len(), 3);
+
+        let launched =
+            launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user").unwrap();
+        assert_eq!(launched.len(), 3, "all three auto_start grains launched");
+
+        // Map grain_id → instance_id for assertions.
+        let inst_of = |gid: &str| -> String {
+            launched
+                .iter()
+                .find(|l| l.grain_id == gid)
+                .unwrap()
+                .instance
+                .instance_id
+                .clone()
+        };
+        let provider_inst = inst_of("provider");
+        let enforcer_inst = inst_of("enforcer");
+        let chat_inst = inst_of("chat");
+
+        // enforcer→provider grant exists with logical "llm".
+        let enf_to_prov: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM capabilities
+                 WHERE subject_id = ?1 AND object_id = ?2
+                   AND interface = 'llm.chat.v1' AND logical = 'llm'
+                   AND display_tag = 'cluster-wire'",
+                rusqlite::params![enforcer_inst, provider_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(enf_to_prov, 1, "enforcer wired to provider");
+
+        // chat→enforcer grant exists.
+        let chat_to_enf: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM capabilities
+                 WHERE subject_id = ?1 AND object_id = ?2
+                   AND interface = 'llm.chat.v1' AND logical = 'llm'",
+                rusqlite::params![chat_inst, enforcer_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(chat_to_enf, 1, "chat wired to enforcer");
+
+        // No stray grant chat→provider (wiring is one hop each).
+        let chat_to_prov: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM capabilities
+                 WHERE subject_id = ?1 AND object_id = ?2",
+                rusqlite::params![chat_inst, provider_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(chat_to_prov, 0, "no direct chat→provider edge");
+    }
+
+    /// A `from:` reference to a non-auto_start (template) grain is
+    /// rejected — templates have no instance at install time, so
+    /// they can't satisfy install-time wiring.
+    #[test]
+    fn launch_rejects_from_template_sibling() {
+        let tmp = std::env::temp_dir().join(format!("darude-cluster-bad-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("darude.app.yaml"),
+            r#"
+id: bad
+name: Bad
+version: 0.0.0
+grains:
+  - id: consumer
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    requires:
+      llm: { interface: llm.chat.v1, from: template-provider }
+  - id: template-provider
+    runtime: { type: command, command: ["/bin/true"] }
+    provides:
+      - interface: llm.chat.v1
+"#,
+        )
+        .unwrap();
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pkg = install_app(&db, &tmp, &tmp).unwrap();
+        let err = match launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner") {
+            Ok(_) => panic!("from: template sibling should be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("not an auto_start grain"),
+            "expected template-wiring rejection, got: {err}"
+        );
     }
 }
