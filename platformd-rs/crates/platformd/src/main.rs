@@ -245,8 +245,28 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("apps/rustpad"),
     );
+    // chat-stack — the provider+enforcer+chat trio as one multi-grain
+    // package. Launching it brings up the whole wired cluster in one
+    // click (see launch_auto_start_grains); no powerbox step.
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/chat-stack"),
+    );
+    // Agent tools: offer these caps to a chat via the powerbox.
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/web-fetch"),
+    );
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/web-search"),
+    );
     tracing::info!(
-        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + wave + rustpad packages)"
+        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + \
+         chat-stack + web-fetch + web-search + wave + rustpad packages)"
     );
     Ok(())
 }

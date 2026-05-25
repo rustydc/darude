@@ -614,8 +614,11 @@
     bindings.dataset.packageId = packageId;
     fetch("/api/instances").then((r) => r.json()).then((insts) => {
       const reqEntries = Object.entries(pkg.requires || {});
+      // Skip: auto-bound interfaces, AND `from:`-wired requires
+      // (those are satisfied by sibling grains at launch — the
+      // platform wires them, the user doesn't pick).
       const promptable = reqEntries.filter(([_, r]) =>
-        r.interface && !AUTO_BIND_INTERFACES.has(r.interface));
+        r.interface && !AUTO_BIND_INTERFACES.has(r.interface) && !r.from);
       if (promptable.length === 0) {
         const note = document.createElement("p");
         note.className = "status";
