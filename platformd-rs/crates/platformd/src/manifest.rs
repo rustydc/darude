@@ -88,6 +88,29 @@ pub enum RuntimeSpec {
         #[serde(default)]
         binds: Vec<String>,
     },
+    /// A docker-compose / podman-compose project run as a single
+    /// grain. The platform's `compose-runner` binary is the actual
+    /// process: it brings the project up (rootless), proxies
+    /// http.sock to the `ingress` service, and tears the project
+    /// down on SIGTERM. From darude's side it's one grain — one
+    /// lifecycle, one HTTP face, one egress policy, one state dir
+    /// (the compose volumes bind under it). Intra-project
+    /// networking is compose's job, not the broker's.
+    Compose {
+        /// Compose file path, relative to the app dir.
+        file: String,
+        /// Which compose service + container port to expose as the
+        /// grain's HTTP ingress.
+        ingress: ComposeIngress,
+        #[serde(default)]
+        binds: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ComposeIngress {
+    pub service: String,
+    pub port: u16,
 }
 
 impl RuntimeSpec {
@@ -95,6 +118,7 @@ impl RuntimeSpec {
         match self {
             RuntimeSpec::Node { binds, .. } => binds,
             RuntimeSpec::Command { binds, .. } => binds,
+            RuntimeSpec::Compose { binds, .. } => binds,
         }
     }
 }
@@ -314,6 +338,19 @@ pub fn grain_command(g: &GrainConfig, node_path: &str) -> Vec<String> {
     match &g.runtime {
         RuntimeSpec::Node { entrypoint, .. } => vec![node_path.to_string(), entrypoint.clone()],
         RuntimeSpec::Command { command, .. } => command.clone(),
+        // Compose grains run the platform's compose-runner, which
+        // orchestrates the project and bridges http.sock. The
+        // {{workspace}} placeholder is substituted by the supervisor
+        // (same as the Rust apps' command paths).
+        RuntimeSpec::Compose { file, ingress, .. } => vec![
+            "{{workspace}}/platformd-rs/target/release/compose-runner".to_string(),
+            "--file".to_string(),
+            file.clone(),
+            "--ingress-service".to_string(),
+            ingress.service.clone(),
+            "--ingress-port".to_string(),
+            ingress.port.to_string(),
+        ],
     }
 }
 
@@ -452,6 +489,45 @@ grains:
         assert_eq!(m.auto_start_grains().count(), 1);
         assert_eq!(m.primary_grain().id, "launcher");
         assert!(!m.grain("wave-grain").unwrap().auto_start);
+    }
+
+    #[test]
+    fn parses_compose_runtime() {
+        let yaml = r#"
+id: immich
+name: Immich
+version: 1.0.0
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: compose
+      file: ./docker-compose.yml
+      ingress: { service: immich-server, port: 2283 }
+    routes:
+      - { path: /, type: http }
+    requires:
+      net: { egress: true }
+"#;
+        let m = parse(yaml).unwrap();
+        let g = m.grain("app").unwrap();
+        match &g.runtime {
+            RuntimeSpec::Compose { file, ingress, .. } => {
+                assert_eq!(file, "./docker-compose.yml");
+                assert_eq!(ingress.service, "immich-server");
+                assert_eq!(ingress.port, 2283);
+            }
+            _ => panic!("expected compose runtime"),
+        }
+        assert!(grain_has_http(g));
+        assert!(grain_egress(g));
+        // Compose grains don't speak capnp.
+        assert!(!grain_needs_rpc(g));
+        // The command runs the platform's compose-runner.
+        let cmd = grain_command(g, "/usr/bin/node");
+        assert!(cmd[0].ends_with("compose-runner"));
+        assert!(cmd.contains(&"immich-server".to_string()));
+        assert!(cmd.contains(&"2283".to_string()));
     }
 
     #[test]
