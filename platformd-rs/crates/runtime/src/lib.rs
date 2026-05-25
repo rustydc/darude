@@ -27,6 +27,7 @@ pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::persistent_capnp::persistent;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
+pub use darude_wire::web_search_v1_capnp::web_search_v1;
 
 /// What the platform handed back: each entry is the cap the app
 /// `requires:` under that logical name. Apps cast to the typed

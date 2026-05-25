@@ -470,6 +470,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-web-search"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-wire"
 version = "0.0.0"
 dependencies = [

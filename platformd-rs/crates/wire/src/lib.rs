@@ -50,6 +50,9 @@ pub mod wave_v1_capnp {
 pub mod web_fetch_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/web_fetch_v1_capnp.rs"));
 }
+pub mod web_search_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/web_search_v1_capnp.rs"));
+}
 
 /// Raw `CodeGeneratorRequest` bytes for each .capnp file in the
 /// workspace, one constant per file. To send a cap as an OpaqueCap,
@@ -88,6 +91,8 @@ pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
+pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
 
 /// Map a platform-known interface name (the same string used in
 /// manifest `requires:` and `provides:`) to its capnp type id and
@@ -127,6 +132,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "web.fetch.v1" => Some((
             <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID,
             WEB_FETCH_V1_SCHEMA,
+        )),
+        "web.search.v1" => Some((
+            <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID,
+            WEB_SEARCH_V1_SCHEMA,
         )),
         _ => None,
     }
