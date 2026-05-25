@@ -846,30 +846,74 @@ async fn route_install_app(
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let grain_id = pkg.manifest.primary_grain().id.clone();
-    let inst = match crate::install::create_instance(&state.db, &pkg, &state.data_dir, Some(&pkg.manifest.id), &grain_id) {
-        Ok(i) => i,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
     // Ownership: explicit ownerId or the admin who installed it.
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
-    let _ = crate::owners::set_owner(&state.db, &inst.instance_id, &owner_id);
+    // Multi-grain orchestration: create + wire every auto_start
+    // grain. Single-grain (auto-promoted) packages launch exactly
+    // one instance, same as before. Templates (auto_start: false)
+    // are registered but not started — only the Spawn cap brings
+    // them up.
+    let launched = match crate::install::launch_auto_start_grains(
+        &state.db,
+        &state.broker,
+        &pkg,
+        &state.data_dir,
+        &owner_id,
+    ) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if launched.is_empty() {
+        // Pure library package — nothing auto-starts. That's a
+        // valid install; report the package id with no instances.
+        return json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "packageId": pkg.package_id,
+                "instances": [],
+                "library": true,
+            }),
+        );
+    }
     if body.provision.unwrap_or(true) {
         if let Some(tx) = &state.supervisor_tx {
-            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(inst.instance_id.clone()));
+            for lg in &launched {
+                let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+                    lg.instance.instance_id.clone(),
+                ));
+            }
         }
     }
-    let route_url = inst.route_host.as_ref().map(|h| {
+    // The "primary" launched grain (first auto_start in manifest
+    // order) is the app's public face for the response shape.
+    let primary = &launched[0].instance;
+    let instances: Vec<serde_json::Value> = launched
+        .iter()
+        .map(|lg| {
+            let route_url = lg.instance.route_host.as_ref().map(|h| {
+                format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
+            });
+            serde_json::json!({
+                "grainId": lg.grain_id,
+                "instanceId": lg.instance.instance_id,
+                "routeHost": lg.instance.route_host,
+                "routeUrl": route_url,
+            })
+        })
+        .collect();
+    let route_url = primary.route_host.as_ref().map(|h| {
         format!("{}://{}.{}/", state.public_scheme, h, state.public_host)
     });
     json(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
-            "instanceId": inst.instance_id,
+            "instanceId": primary.instance_id,
             "packageId": pkg.package_id,
-            "routeHost": inst.route_host,
+            "routeHost": primary.route_host,
             "routeUrl": route_url,
+            "instances": instances,
         }),
     )
 }
