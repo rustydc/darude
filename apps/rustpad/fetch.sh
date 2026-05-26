@@ -51,7 +51,15 @@ fi
 (
   cd upstream
   # 1. Build the WASM crate that the frontend depends on.
-  wasm-pack build --target web rustpad-wasm
+  #    Use wasm-pack's default (bundler) target, matching upstream's
+  #    Dockerfile. The frontend imports it as `import * as wasm from
+  #    "rustpad-wasm"` with no explicit init() call and relies on
+  #    vite-plugin-wasm + vite-plugin-top-level-await to instantiate
+  #    the module. The `--target web` output instead leaves `wasm`
+  #    undefined until an init() that never runs, so the app renders
+  #    and cursors sync but the first edit throws "Cannot read
+  #    properties of undefined (reading 'opseq_new')".
+  wasm-pack build rustpad-wasm
   # 2. Frontend (Vite + React).
   npm ci
   npm run build
