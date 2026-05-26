@@ -17,7 +17,6 @@ LOG=${LOG:-/tmp/darude-rs-tags.log}
 ACOOK=$(mktemp); BCOOK=$(mktemp)
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
-ensure_cpp_provider_built
 rm -rf "$DATA_DIR"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f llm-openai-provider 2>/dev/null || true

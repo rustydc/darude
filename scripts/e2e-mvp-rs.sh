@@ -29,7 +29,6 @@ if [ ! -x "$BIN" ]; then
   (cd platformd-rs && cargo build --release --bin platformd --bins) || {
     echo "FAIL: cargo build"; exit 1; }
 fi
-ensure_cpp_provider_built
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
@@ -68,8 +67,8 @@ api() { curl -sf -b "$COOKIES" "$@"; }
 #   (chat-caretaker → enforcer-caretaker → fake) is what the audit
 #   assertion below verifies. llm-fake is a tiny Rust grain that
 #   advertises llm.chat.v1 and returns "fake-echo: ..." responses
-#   without any network — replaces the old DARUDE_FAKE_OPENAI flag
-#   on the C++ provider.
+#   without any network — the no-key, no-egress stand-in for the real
+#   llm-openai-provider.
 LLM_ID=$(launch_fake_llm "$COOKIES" "$PORT")
 [ -n "$LLM_ID" ] || { echo "FAIL: couldn't launch llm-fake"; tail -50 "$LOG"; exit 1; }
 ENF_ID=$(launch_enforcer "$COOKIES" "$PORT" "$LLM_ID")

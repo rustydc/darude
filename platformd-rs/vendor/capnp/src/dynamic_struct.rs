@@ -181,6 +181,33 @@ impl<'a> Reader<'a> {
         self.get(self.schema.get_field_by_name(field_name)?)
     }
 
+    /// Reads a capability-typed field as its underlying client hook.
+    ///
+    /// The dynamic-value API can't carry a live capability — `get`
+    /// yields an opaque placeholder for `Capability` fields. Callers
+    /// that need the actual cap (the OpaqueCap agent dispatch reading a
+    /// cap out of a result struct) use this to pull the hook out
+    /// directly. `field` must be a capability-typed slot.
+    #[cfg(feature = "alloc")]
+    pub fn get_capability(
+        &self,
+        field: Field,
+    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
+        assert!(core::ptr::eq(
+            self.schema.raw.generic,
+            field.parent.raw.generic
+        ));
+        match field.get_proto().which()? {
+            field::Slot(slot) => self
+                .reader
+                .get_pointer_field(slot.get_offset() as usize)
+                .get_capability(),
+            field::Group(_) => Err(Error::failed(
+                "capability field cannot be a group".into(),
+            )),
+        }
+    }
+
     /// If this struct has union fields, returns the one that is currently active.
     /// Otherwise, returns None.
     pub fn which(&self) -> Result<Option<Field>> {
@@ -429,6 +456,38 @@ impl<'a> Builder<'a> {
     pub fn get_named(self, field_name: &str) -> Result<dynamic_value::Builder<'a>> {
         let field = self.schema.get_field_by_name(field_name)?;
         self.get(field)
+    }
+
+    /// Sets a capability-typed field from a client hook.
+    ///
+    /// The dynamic-value `set` path rejects capabilities
+    /// (`SettingDynamicCapabilitiesIsUnsupported`) because the
+    /// placeholder it would receive carries no hook. Callers building a
+    /// method's parameter struct dynamically (the OpaqueCap agent
+    /// dispatch binding a cap-ref back to a real cap) use this instead.
+    /// `field` must be a capability-typed slot.
+    #[cfg(feature = "alloc")]
+    pub fn set_capability(
+        &mut self,
+        field: Field,
+        cap: alloc::boxed::Box<dyn crate::private::capability::ClientHook>,
+    ) -> Result<()> {
+        assert!(core::ptr::eq(
+            self.schema.raw.generic,
+            field.parent.raw.generic
+        ));
+        match field.get_proto().which()? {
+            field::Slot(slot) => {
+                self.builder
+                    .reborrow()
+                    .get_pointer_field(slot.get_offset() as usize)
+                    .set_capability(cap);
+                Ok(())
+            }
+            field::Group(_) => Err(Error::failed(
+                "capability field cannot be a group".into(),
+            )),
+        }
     }
 
     pub fn which(&self) -> Result<Option<Field>> {

@@ -65,7 +65,8 @@ pub mod web_search_v1_capnp {
 /// the sender drops the matching constant into `OpaqueCap.schema`
 /// (e.g. WAVE_V1_SCHEMA for any cap implementing `wave.v1.WaveV1`).
 /// The receiver's SchemaLoader parses it once and dispatches calls
-/// dynamically — see platformd-rs/cpp/llm-openai-provider/src/agent.cc.
+/// dynamically — see darude-runtime's `introspect` module and its use
+/// in the llm-openai-provider agent loop.
 ///
 /// Each blob is the file's transitive closure: e.g. wave-v1 imports
 /// introspectable, so WAVE_V1_SCHEMA's CodeGeneratorRequest contains

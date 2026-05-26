@@ -209,7 +209,7 @@ fn maybe_seed_defaults(
     let _ = install::install_app(
         db,
         workspace_root,
-        &workspace_root.join("platformd-rs/cpp/llm-openai-provider"),
+        &workspace_root.join("platformd-rs/crates/apps/llm-openai-provider"),
     );
     let _ = install::install_app(
         db,
