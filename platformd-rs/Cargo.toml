@@ -28,7 +28,10 @@ publish = false
 [workspace.dependencies]
 # Cap'n Proto runtime + RPC. We deliberately pin a single capnp version
 # across the whole workspace so the generated code from `wire` is binary-
-# compatible with what `platformd` links against.
+# compatible with what `platformd` links against. `capnp` itself is
+# vendored (see the [patch] below) so we can carry our runtime
+# SchemaLoader — upstream capnp-rust has no equivalent, and it's what the
+# OpaqueCap introspection protocol needs on the Rust side.
 capnp = "0.20"
 capnp-rpc = { version = "0.20", path = "vendor/capnp-rpc" }
 capnpc = "0.20"
@@ -70,3 +73,10 @@ rand = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 bytes = "1"
+
+# Vendored capnp runtime with the added `schema_loader` module. Patching
+# crates.io redirects every `capnp` edge — ours, capnp-rpc's, and
+# capnp-futures' — onto the one vendored copy, so there's a single capnp
+# in the graph and generated code stays binary-compatible.
+[patch.crates-io]
+capnp = { path = "vendor/capnp" }

@@ -4,37 +4,92 @@
 // A cap is modelled as a Monty `Dataclass` whose `type_id` is a handle
 // into our cap table. When the script calls a method the dataclass
 // doesn't have (`web.fetch(url=...)`), Monty dispatches it to us as a
-// MethodCall (FunctionCall with method_call=true, args[0]=self). We
-// read args[0]'s handle, route to the real capnp cap, do the call
-// (async, on the same LocalSet — Monty's pause/resume hands control
-// back to our async loop between steps), and resume with the result.
-// A method that returns a cap resumes with another Dataclass handle —
-// caps-returning-caps, proven against stock Monty.
+// MethodCall (FunctionCall with method_call=true, args[0]=self). We read
+// args[0]'s handle, route to the real capnp cap, do the call (async, on
+// the same LocalSet — Monty's pause/resume hands control back to our
+// async loop between steps), and resume with the result.
 //
-// MVP scope: the `web` cap (web.fetch.v1) is injected and the `fetch`
-// method is marshalled by hand. The resume loop + cap-table +
-// dataclass encoding are the reusable core; additional interfaces are
-// more marshalling arms, and `darude-wire`'s compile-time schemas are
-// what a generic version would reflect over (capnp-rust has no runtime
-// schema loader, so fully-arbitrary OpaqueCap reflection is a separate
-// effort).
+// Dispatch is fully *introspectable*: rather than hand-marshalling each
+// interface, we load the cap's capnp schema at runtime (darude-wire's
+// CodeGeneratorRequest bytes, the same OpaqueCap payload the agent
+// provider consumes) into the vendored capnp crate's `SchemaLoader`,
+// then dispatch every method dynamically — args marshalled into the
+// method's parameter struct, the result struct read back out — via
+// `darude_runtime::introspect`. Adding a new tool interface is now just
+// wiring its cap in (see `CapSet::add`); no per-method marshalling code.
+//
+// Calling convention: a method declared `foo (req :SomeStruct)` is
+// addressed by its inner fields (`cap.foo(field=...)`), and a result
+// `-> (resp :SomeStruct)` reads back as that inner struct — the common
+// single-struct param/result shape is unwrapped so scripts stay
+// Pythonic. Multi-field params/results map field-for-field.
 
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
+use capnp::introspect::TypeVariant;
+use capnp::private::capability::ClientHook;
+use capnp::schema::StructSchema;
 use capnp_rpc::pry;
+use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::{code_exec_v1, connect_to_platform};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use monty::{DictPairs, MontyObject, MontyRun, NoLimitTracker, PrintWriter, RunProgress};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-/// Cap-table handle for the injected `web` cap. (A real multi-cap
-/// version keys a HashMap<u64, Cap>; the MVP injects one.)
-const WEB_HANDLE: u64 = 0;
+/// A single capability injected into the sandbox: an opaque client hook
+/// plus the introspected interface that says how to call it.
+struct InjectedCap {
+    /// Name the script reaches it by (the Monty global).
+    name: String,
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+    iface: InterfaceInfo,
+}
+
+/// The caps available to a script, plus the schema cache they were
+/// introspected from. A cap's index here is its Monty dataclass
+/// `type_id`, so a MethodCall's self-arg routes back to the right cap.
+struct CapSet {
+    cache: SchemaCache,
+    caps: Vec<InjectedCap>,
+}
+
+impl CapSet {
+    fn new() -> Self {
+        Self { cache: SchemaCache::new(), caps: Vec::new() }
+    }
+
+    /// Registers a cap under the Monty name `monty_name`, loading and
+    /// introspecting `interface`'s schema (e.g. "web.fetch.v1") from the
+    /// darude-wire registry.
+    fn add(&mut self, monty_name: &str, interface: &str, hook: Box<dyn ClientHook>) -> Result<()> {
+        let (interface_id, schema) = darude_wire::schema_for_interface(interface)
+            .ok_or_else(|| anyhow::anyhow!("unknown interface `{interface}`"))?;
+        self.cache.load(schema)?;
+        let iface = self.cache.interface(interface_id)?;
+        self.caps.push(InjectedCap { name: monty_name.to_string(), hook, interface_id, iface });
+        Ok(())
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.caps.iter().map(|c| c.name.clone()).collect()
+    }
+
+    fn dataclasses(&self) -> Vec<MontyObject> {
+        self.caps
+            .iter()
+            .enumerate()
+            .map(|(i, c)| cap_dataclass(&c.name, i as u64))
+            .collect()
+    }
+}
 
 struct CodeExec {
-    /// Lazily filled after handshake (the `web` cap arrives in our
-    /// `requires`, which we only have post-handshake — so the server
-    /// is constructed first and the cell populated once connected).
-    web: std::rc::Rc<std::cell::RefCell<Option<web_fetch_v1::Client>>>,
+    /// Lazily filled after the handshake (the caps arrive in our
+    /// `requires`, which we only have post-handshake — so the server is
+    /// constructed first and the cell populated once connected).
+    caps: Rc<RefCell<Option<Rc<CapSet>>>>,
 }
 
 impl code_exec_v1::Server for CodeExec {
@@ -44,17 +99,17 @@ impl code_exec_v1::Server for CodeExec {
         mut results: code_exec_v1::RunResults,
     ) -> Promise<(), capnp::Error> {
         let script = pry!(pry!(pry!(params.get()).get_script()).to_str()).to_string();
-        let web = match self.web.borrow().as_ref() {
-            Some(w) => w.clone(),
+        let caps = match self.caps.borrow().as_ref() {
+            Some(c) => c.clone(),
             None => {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error("code-exec: `web` cap not wired");
+                resp.set_error("code-exec: no caps wired");
                 return Promise::ok(());
             }
         };
         Promise::from_future(async move {
-            let out = drive(script, web).await;
+            let out = drive(script, caps).await;
             let mut resp = results.get().init_resp();
             resp.set_ok(out.ok);
             resp.set_result(&out.result);
@@ -76,20 +131,16 @@ struct Outcome {
 /// Drive the Monty script to completion, routing cap method calls to
 /// capnp. Single-threaded: Monty's sync pause/resume interleaves with
 /// our `.await`ed capnp calls on the LocalSet.
-async fn drive(script: String, web: web_fetch_v1::Client) -> Outcome {
-    let web_obj = cap_dataclass("WebFetchV1", WEB_HANDLE);
-    let runner = match MontyRun::new(script, "agent.py", vec!["web".to_string()]) {
+async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
+    let objs = caps.dataclasses();
+    let runner = match MontyRun::new(script, "agent.py", caps.names()) {
         Ok(r) => r,
         Err(e) => {
             return Outcome { ok: false, error: format!("compile error: {e}"), ..Default::default() }
         }
     };
     let mut stdout = String::new();
-    let mut progress = match runner.start(
-        vec![web_obj],
-        NoLimitTracker,
-        PrintWriter::CollectString(&mut stdout),
-    ) {
+    let mut progress = match runner.start(objs, NoLimitTracker, PrintWriter::CollectString(&mut stdout)) {
         Ok(p) => p,
         Err(e) => return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() },
     };
@@ -98,27 +149,17 @@ async fn drive(script: String, web: web_fetch_v1::Client) -> Outcome {
             RunProgress::Complete(v) => {
                 return Outcome { ok: true, result: format!("{v}"), stdout, error: String::new() }
             }
-            RunProgress::FunctionCall(call) => {
-                let dispatched = dispatch(&call, &web).await;
-                match dispatched {
-                    Ok(val) => {
-                        progress = match call.resume(val, PrintWriter::CollectString(&mut stdout)) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                return Outcome {
-                                    ok: false,
-                                    error: e.to_string(),
-                                    stdout,
-                                    ..Default::default()
-                                }
-                            }
-                        };
-                    }
-                    Err(e) => {
-                        return Outcome { ok: false, error: e, stdout, ..Default::default() }
-                    }
+            RunProgress::FunctionCall(call) => match dispatch(&call, &caps).await {
+                Ok(val) => {
+                    progress = match call.resume(val, PrintWriter::CollectString(&mut stdout)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                        }
+                    };
                 }
-            }
+                Err(e) => return Outcome { ok: false, error: e, stdout, ..Default::default() },
+            },
             other => {
                 return Outcome {
                     ok: false,
@@ -141,91 +182,154 @@ fn cap_dataclass(iface: &str, handle: u64) -> MontyObject {
     }
 }
 
-/// Route a Monty MethodCall to the capnp cap it targets and marshal
-/// the result back. Generic over the resource tracker T.
+/// Route a Monty MethodCall to the capnp cap it targets, dispatching the
+/// method dynamically against the loaded schema and marshalling the
+/// result back into a Monty object.
 async fn dispatch<T: monty::ResourceTracker>(
     call: &monty::FunctionCall<T>,
-    web: &web_fetch_v1::Client,
+    caps: &CapSet,
 ) -> Result<MontyObject, String> {
     let recv = match call.args.first() {
         Some(MontyObject::Dataclass { type_id, .. }) => *type_id,
         _ => return Err(format!("`{}` is not a cap method call", call.function_name)),
     };
-    if recv != WEB_HANDLE {
-        return Err(format!("unknown cap handle {recv}"));
-    }
-    match call.function_name.as_str() {
-        "fetch" => {
-            let url = arg_str(call, "url", 1)
-                .ok_or_else(|| "web.fetch: `url` (str) required".to_string())?;
-            let max_bytes = arg_int(call, "max_bytes", 2).unwrap_or(0) as u32;
-            let mut req = web.fetch_request();
-            {
-                let mut r = req.get().init_req();
-                r.set_url(&url);
-                r.set_max_bytes(max_bytes);
-            }
-            let resp = req
-                .send()
-                .promise
-                .await
-                .map_err(|e| format!("web.fetch failed: {e}"))?;
-            let r = resp
-                .get()
-                .and_then(|x| x.get_resp())
-                .map_err(|e| e.to_string())?;
-            let getstr = |t: capnp::Result<capnp::text::Reader>| -> String {
-                t.ok().and_then(|s| s.to_str().ok()).unwrap_or("").to_string()
-            };
-            let pairs = vec![
-                (MontyObject::String("status".into()), MontyObject::Int(r.get_status() as i64)),
-                (MontyObject::String("content_type".into()), MontyObject::String(getstr(r.get_content_type()))),
-                (MontyObject::String("body".into()), MontyObject::String(getstr(r.get_body()))),
-                (MontyObject::String("error".into()), MontyObject::String(getstr(r.get_error()))),
-                (MontyObject::String("truncated".into()), MontyObject::Bool(r.get_truncated())),
-            ];
-            Ok(MontyObject::Dict(DictPairs::from(pairs)))
-        }
-        m => Err(format!("web cap has no method `{m}`")),
+    let cap = caps
+        .caps
+        .get(recv as usize)
+        .ok_or_else(|| format!("unknown cap handle {recv}"))?;
+    let method = cap
+        .iface
+        .method(&call.function_name)
+        .ok_or_else(|| format!("`{}` has no method `{}`", cap.name, call.function_name))?;
+    let param_schema = caps
+        .cache
+        .struct_schema(method.param_type_id)
+        .ok_or_else(|| format!("param schema for `{}` not loaded", call.function_name))?;
+    let result_schema = caps
+        .cache
+        .struct_schema(method.result_type_id)
+        .ok_or_else(|| format!("result schema for `{}` not loaded", call.function_name))?;
+
+    let args = build_args(param_schema, call)?;
+    let result = introspect::dynamic_call(
+        &*cap.hook,
+        cap.interface_id,
+        method,
+        param_schema,
+        result_schema,
+        &args,
+    )
+    .await
+    .map_err(|e| format!("{}.{} failed: {e}", cap.name, call.function_name))?;
+
+    Ok(value_to_monty(&unwrap_result(result_schema, result)))
+}
+
+/// Builds the parameter `Value` for a call. If the method's parameter
+/// struct is a single struct field (the `method (req :T)` shape), the
+/// script's args fill that inner struct directly; otherwise they map to
+/// the parameter struct's own fields.
+fn build_args<T: monty::ResourceTracker>(
+    param_schema: StructSchema,
+    call: &monty::FunctionCall<T>,
+) -> Result<Value, String> {
+    if let Some((field, inner)) = single_struct_field(param_schema) {
+        Ok(Value::struct_of([(field, collect_struct(inner, call)?)]))
+    } else {
+        collect_struct(param_schema, call)
     }
 }
 
-/// Pull a string argument by kwarg name, falling back to a positional
-/// index (args[idx], since args[0] is the dataclass `self`).
-fn arg_str<T: monty::ResourceTracker>(
+/// Collects a call's positional args (mapped to fields in declaration
+/// order, skipping the dataclass `self` at index 0) and kwargs (by name,
+/// overriding) into a struct `Value` against `schema`.
+fn collect_struct<T: monty::ResourceTracker>(
+    schema: StructSchema,
     call: &monty::FunctionCall<T>,
-    name: &str,
-    pos: usize,
-) -> Option<String> {
-    for (k, v) in &call.kwargs {
-        if matches!(k, MontyObject::String(s) if s == name) {
-            if let MontyObject::String(s) = v {
-                return Some(s.clone());
-            }
+) -> Result<Value, String> {
+    let fields = schema.get_fields().map_err(|e| e.to_string())?;
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (pos, arg) in call.args.iter().skip(1).enumerate() {
+        if (pos as u16) < fields.len() {
+            let name = field_name(fields.get(pos as u16))?;
+            out.push((name, monty_to_value(arg)?));
         }
     }
-    if let Some(MontyObject::String(s)) = call.args.get(pos) {
-        return Some(s.clone());
+    for (k, v) in &call.kwargs {
+        if let MontyObject::String(name) = k {
+            out.retain(|(n, _)| n != name);
+            out.push((name.clone(), monty_to_value(v)?));
+        }
     }
-    None
+    Ok(Value::Struct(out))
 }
 
-fn arg_int<T: monty::ResourceTracker>(
-    call: &monty::FunctionCall<T>,
-    name: &str,
-    pos: usize,
-) -> Option<i64> {
-    for (k, v) in &call.kwargs {
-        if matches!(k, MontyObject::String(s) if s == name) {
-            if let MontyObject::Int(n) = v {
-                return Some(*n);
-            }
-        }
+/// If `schema` is a struct with exactly one field that is itself a
+/// struct, returns (field name, inner struct schema).
+fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
+    let fields = schema.get_fields().ok()?;
+    if fields.len() != 1 {
+        return None;
     }
-    if let Some(MontyObject::Int(n)) = call.args.get(pos) {
-        return Some(*n);
+    let f = fields.get(0);
+    if let TypeVariant::Struct(inner) = f.get_type().which() {
+        Some((field_name(f).ok()?, inner.into()))
+    } else {
+        None
     }
-    None
+}
+
+/// Unwraps a single-struct-field result (`-> (resp :T)`) to its inner
+/// struct, so scripts read result fields directly.
+fn unwrap_result(result_schema: StructSchema, value: Value) -> Value {
+    match single_struct_field(result_schema) {
+        Some((field, _)) => value.get(&field).cloned().unwrap_or(Value::Null),
+        None => value,
+    }
+}
+
+fn field_name(f: capnp::schema::Field) -> Result<String, String> {
+    Ok(f.get_proto()
+        .get_name()
+        .map_err(|e| e.to_string())?
+        .to_str()
+        .map_err(|e| e.to_string())?
+        .to_string())
+}
+
+fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
+    Ok(match o {
+        MontyObject::None => Value::Null,
+        MontyObject::Bool(b) => Value::Bool(*b),
+        MontyObject::Int(n) => Value::Int(*n),
+        MontyObject::Float(f) => Value::Float(*f),
+        MontyObject::String(s) => Value::Text(s.clone()),
+        MontyObject::Bytes(b) => Value::Data(b.clone()),
+        MontyObject::List(items) | MontyObject::Tuple(items) => Value::List(
+            items.iter().map(monty_to_value).collect::<Result<Vec<_>, _>>()?,
+        ),
+        other => return Err(format!("cannot pass {other:?} to a cap method")),
+    })
+}
+
+fn value_to_monty(v: &Value) -> MontyObject {
+    match v {
+        Value::Null => MontyObject::None,
+        Value::Bool(b) => MontyObject::Bool(*b),
+        Value::Int(n) => MontyObject::Int(*n),
+        Value::UInt(n) => MontyObject::Int(*n as i64),
+        Value::Float(f) => MontyObject::Float(*f),
+        Value::Text(s) => MontyObject::String(s.clone()),
+        Value::Data(d) => MontyObject::Bytes(d.clone()),
+        Value::Enum(s) => MontyObject::String(s.clone()),
+        Value::List(items) => MontyObject::List(items.iter().map(value_to_monty).collect()),
+        Value::Struct(fields) => MontyObject::Dict(DictPairs::from(
+            fields
+                .iter()
+                .map(|(k, v)| (MontyObject::String(k.clone()), value_to_monty(v)))
+                .collect::<Vec<_>>(),
+        )),
+    }
 }
 
 fn main() -> Result<()> {
@@ -241,24 +345,28 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Single handshake: provide code.exec.v1 (server with a
-        // not-yet-filled `web` cell), receive our requires, then fill
-        // the cell with the `web` cap. The cell breaks the cycle —
-        // the server must exist to be provided, but `web` only
-        // arrives in the handshake response.
-        let web_cell: std::rc::Rc<std::cell::RefCell<Option<web_fetch_v1::Client>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
-        let server: code_exec_v1::Client =
-            capnp_rpc::new_client(CodeExec { web: web_cell.clone() });
+        // not-yet-filled caps cell), receive our requires, then build the
+        // introspectable cap set and fill the cell. The cell breaks the
+        // cycle — the server must exist to be provided, but the caps only
+        // arrive in the handshake response.
+        let caps_cell: Rc<RefCell<Option<Rc<CapSet>>>> = Rc::new(RefCell::new(None));
+        let server: code_exec_v1::Client = capnp_rpc::new_client(CodeExec { caps: caps_cell.clone() });
         let (requires, _handle) =
             connect_to_platform(vec![("code.exec.v1".to_string(), server.into_client_hook())])
                 .await
                 .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
+
+        let mut set = CapSet::new();
         match requires.get::<web_fetch_v1::Client>("web") {
-            Some(web) => *web_cell.borrow_mut() = Some(web),
+            Some(web) => set
+                .add("web", "web.fetch.v1", web.into_client_hook())
+                .map_err(|e| anyhow::anyhow!("wire web cap: {e}"))?,
             None => tracing::warn!(
                 "code-exec: no `web` cap wired — run() will error until one is bound"
             ),
         }
+        *caps_cell.borrow_mut() = Some(Rc::new(set));
+
         println!("code-exec: ready");
         std::future::pending::<()>().await;
         Ok::<(), anyhow::Error>(())
@@ -271,8 +379,9 @@ mod tests {
     use super::*;
     use capnp::capability::Promise;
 
-    // Stub web.fetch.v1 that returns a fixed body, so we can drive the
-    // full Monty resume loop without a real web-fetch grain.
+    // Stub web.fetch.v1 that echoes a body, so we can drive the full
+    // Monty resume loop + introspectable dispatch without a real
+    // web-fetch grain.
     struct StubWeb;
     impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
     impl web_fetch_v1::Server for StubWeb {
@@ -303,15 +412,19 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let web: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
-            drive(script.to_string(), web).await
+            let mut set = CapSet::new();
+            set.add("web", "web.fetch.v1", web.into_client_hook()).unwrap();
+            drive(script.to_string(), Rc::new(set)).await
         })
     }
 
     #[test]
     fn script_calls_web_fetch_and_reads_result() {
-        // The script calls the injected `web` cap (synchronous from
-        // the script's view; the host does the async capnp call
-        // behind the pause/resume), then reads a field of the result.
+        // The script calls the injected `web` cap (synchronous from the
+        // script's view; the host does the async capnp call behind the
+        // pause/resume), then reads a field of the result. The whole
+        // marshal/dispatch path is schema-driven — no web.fetch-specific
+        // code in this grain.
         let out = run_script(
             r#"
 r = web.fetch(url="http://example.com")
@@ -335,6 +448,20 @@ bodies = [web.fetch(url=u)["body"] for u in urls]
         );
         assert!(out.ok, "error: {}", out.error);
         assert_eq!(out.result, "fetched http://a,fetched http://b,fetched http://c");
+    }
+
+    #[test]
+    fn script_reads_typed_result_fields() {
+        // status comes back as an int and truncated as a bool — proves
+        // the dynamic result marshalling preserves capnp scalar types.
+        let out = run_script(
+            r#"
+r = web.fetch(url="http://x")
+str(r["status"]) + "/" + str(r["truncated"])
+"#,
+        );
+        assert!(out.ok, "error: {}", out.error);
+        assert_eq!(out.result, "200/False");
     }
 
     #[test]

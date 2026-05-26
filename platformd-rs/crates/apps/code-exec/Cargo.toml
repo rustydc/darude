@@ -19,9 +19,17 @@ path = "src/main.rs"
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
 capnp = "0.20"
-capnp-rpc = "0.20"
+# Same vendored capnp-rpc the core workspace uses, so this separate
+# workspace shares one capnp / capnp-rpc with darude-runtime/-wire
+# rather than pulling a second, incompatible copy from crates.io.
+capnp-rpc = { version = "0.20", path = "../../../vendor/capnp-rpc" }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 monty = { git = "https://github.com/pydantic/monty" }
+
+# Pull in the vendored capnp (with its runtime SchemaLoader) for every
+# capnp edge in this workspace, matching the core workspace's patch.
+[patch.crates-io]
+capnp = { path = "../../../vendor/capnp" }
