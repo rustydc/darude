@@ -18,6 +18,11 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
 use std::collections::HashMap;
 
+/// Introspectable-cap dispatch: load an interface's schema at runtime
+/// and call its methods dynamically. Built on the vendored capnp's
+/// `schema_loader`; this is the receiver side of the OpaqueCap protocol.
+pub mod introspect;
+
 use std::path::Path;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
