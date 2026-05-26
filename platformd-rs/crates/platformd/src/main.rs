@@ -264,6 +264,14 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/web-search"),
     );
+    // code-exec — Monty Python sandbox; offer it to a chat so the
+    // agent can script its tools. Built on its own 1.95 workspace
+    // (cargo +1.95.0 build --release in crates/apps/code-exec).
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/code-exec"),
+    );
     tracing::info!(
         "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + \
          chat-stack + web-fetch + web-search + wave + rustpad packages)"

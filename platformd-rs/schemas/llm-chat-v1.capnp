@@ -18,14 +18,11 @@ using Persistent = import "persistent.capnp".Persistent;
 interface LlmChatV1 extends(Persistent) {
   chat @0 (req :Request) -> (resp :Response);
 
-  # Attach a delegation tag and return a child caretaker. Calls
-  # through the returned cap audit with the tag — useful for
-  # per-user attribution ("alice") and per-share attribution
-  # ("alice [agent]"). The child cap descends from this one via
-  # parent_id, so severing the parent transitively severs the
-  # child. The broker caches by (parent, tag), so per-user
-  # tagging doesn't spam the capability table.
-  withTag @1 (tag :Text) -> (cap :LlmChatV1);
+  # Delegation tagging (formerly llm.chat.v1.withTag) now lives on
+  # the generic `Taggable` interface (taggable.capnp): cast any
+  # caretaker-wrapped cap to Taggable and call withTag(tag). The
+  # platform caretaker handles it for every interface uniformly, so
+  # it no longer needs to be declared per-interface here.
 
   # Agentic call: a prompt + a bag of capabilities the model may
   # use as tools. The provider resolves each OpaqueCap's schema
@@ -43,7 +40,7 @@ interface LlmChatV1 extends(Persistent) {
   # minted as `withTag("alice [agent]")` and given a wave cap
   # tagged `withParticipant("alice@local.net")` produces audit
   # rows attributing the writes to alice [agent].
-  agent @2 (req :AgentRequest) -> (resp :AgentResponse);
+  agent @1 (req :AgentRequest) -> (resp :AgentResponse);
 
   # Streaming variant of agent(). Same semantics — the model loops
   # through tool calls until it produces final text — but final-text
@@ -60,7 +57,7 @@ interface LlmChatV1 extends(Persistent) {
   # sink, but in principle could be a wave's blip writer (LLM
   # output streams straight into a wave blip) or a pad writer
   # (output streams into a pad). No new schema needed for those.
-  agentStream @3 (req :AgentRequest, sink :TextWriter) -> (resp :AgentResponse);
+  agentStream @2 (req :AgentRequest, sink :TextWriter) -> (resp :AgentResponse);
 
   struct Message {
     role    @0 :Role;

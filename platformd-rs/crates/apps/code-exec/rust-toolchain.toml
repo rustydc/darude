@@ -1,0 +1,5 @@
+# Monty 0.0.17 requires rustc 1.95. Pinned here so this grain builds
+# with 1.95 while core darude stays on stable; the bump is isolated to
+# this excluded workspace.
+[toolchain]
+channel = "1.95.0"

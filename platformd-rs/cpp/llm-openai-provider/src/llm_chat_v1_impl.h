@@ -25,7 +25,9 @@ class LlmChatV1Impl final : public LlmChatV1::Server {
   }
 
   kj::Promise<void> chat(ChatContext context) override;
-  kj::Promise<void> withTag(WithTagContext context) override;
+  // withTag removed from llm.chat.v1 — delegation tagging is now the
+  // generic Taggable interface, handled entirely by the platform
+  // caretaker. Providers never see it.
   kj::Promise<void> agent(AgentContext context) override;
   kj::Promise<void> agentStream(AgentStreamContext context) override;
 

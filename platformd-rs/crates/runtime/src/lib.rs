@@ -22,10 +22,12 @@ use std::path::Path;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 pub use darude_wire::accept_cap_capnp::accept_cap;
+pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
 pub use darude_wire::bootstrap_capnp::bootstrap_api;
 pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::persistent_capnp::persistent;
+pub use darude_wire::taggable_capnp::taggable;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;
 

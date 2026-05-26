@@ -325,6 +325,172 @@ mod tests {
         });
     }
 
+    /// withTag is a platform delegation-tagging primitive: the
+    /// generic caretaker intercepts it (the provider's withTag is
+    /// never called), mints a broker tagged-child cap, and returns a
+    /// child caretaker. Calls through the child still reach the
+    /// provider. Regression guard for the "with_tag not implemented"
+    /// breakage after the typed caretaker was removed — the enforcer
+    /// (and EchoLlm here) don't implement withTag, but it works
+    /// anyway because the caretaker handles it.
+    #[test]
+    fn with_tag_mints_child_and_forwards() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempdir();
+            let prov_sock = dir.join("provider.sock");
+            let cons_sock = dir.join("consumer.sock");
+
+            let db = Db::memory().unwrap();
+            db.with(|c| {
+                for id in ["prov", "cons"] {
+                    c.execute(
+                        "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'instance', ?1, 0)",
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
+                }
+            });
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
+            broker
+                .grant_capability(&GrantParams {
+                    subject_id: "cons".into(),
+                    object_id: "prov".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                })
+                .unwrap();
+
+            let providers = ProvidersRegistry::new();
+            let st: std::rc::Rc<dyn InstanceStarter> = std::rc::Rc::new(NoopStarter);
+            for (sock, id) in [(&prov_sock, "prov"), (&cons_sock, "cons")] {
+                let s = sock.clone();
+                let b = broker.clone();
+                let p = providers.clone();
+                let st = st.clone();
+                let id = id.to_string();
+                tokio::task::spawn_local(async move {
+                    let _ = serve_cap_socket(s, b, p, st, std::path::PathBuf::from("/tmp"), id).await;
+                });
+            }
+            for _ in 0..50 {
+                if prov_sock.exists() && cons_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Provider registers EchoLlm (whose own withTag is the
+            // default unimplemented — proving the caretaker, not the
+            // provider, handles withTag).
+            let prov_stream = tokio::net::UnixStream::connect(&prov_sock).await.unwrap();
+            let (r, w) = prov_stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut prov_rpc = RpcSystem::new(Box::new(net), None);
+            let prov_boot: bootstrap_api::Client =
+                prov_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(prov_rpc);
+            let echo: llm_chat_v1::Client = capnp_rpc::new_client(EchoLlm);
+            let mut req = prov_boot.handshake_request();
+            {
+                let mut provides = req.get().init_provides(1);
+                let mut entry = provides.reborrow().get(0);
+                entry.set_name("llm.chat.v1");
+                entry.get_cap().set_as_capability(echo.into_client_hook());
+            }
+            req.send().promise.await.unwrap();
+
+            // Consumer handshakes, gets its llm caretaker.
+            let cons_stream = tokio::net::UnixStream::connect(&cons_sock).await.unwrap();
+            let (r, w) = cons_stream.into_split();
+            let net = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(r.compat()),
+                futures::io::BufWriter::new(w.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut cons_rpc = RpcSystem::new(Box::new(net), None);
+            let cons_boot: bootstrap_api::Client =
+                cons_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(cons_rpc);
+            let resp = cons_boot.handshake_request().send().promise.await.unwrap();
+            let llm: llm_chat_v1::Client = resp
+                .get()
+                .unwrap()
+                .get_requires()
+                .unwrap()
+                .get(0)
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            // withTag("alice") via the generic Taggable interface —
+            // cast the llm cap to Taggable; the caretaker handles it.
+            let taggable: darude_wire::taggable_capnp::taggable::Client =
+                capnp::capability::FromClientHook::new(llm.clone().into_client_hook());
+            let mut wt = taggable.with_tag_request();
+            wt.get().set_tag("alice");
+            let tagged: llm_chat_v1::Client = wt
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability()
+                .unwrap();
+
+            // Chat through the tagged child still reaches EchoLlm.
+            let mut chat_req = tagged.chat_request();
+            {
+                let mut req_b = chat_req.get().init_req();
+                let mut msgs = req_b.reborrow().init_messages(1);
+                let mut m = msgs.reborrow().get(0);
+                m.set_role(llm_chat_v1::Role::User);
+                m.set_content("tagged");
+            }
+            let chat_resp = chat_req.send().promise.await.unwrap();
+            let text = chat_resp
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(text, "echo: tagged");
+
+            // The broker recorded a tagged-child cap under display_tag
+            // "alice", parented to the cons→prov grant.
+            let tagged_rows: i64 = db.with(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM capabilities
+                     WHERE display_tag = 'alice' AND subject_id = 'cons'
+                       AND interface = 'llm.chat.v1' AND parent_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(tagged_rows, 1, "withTag should mint one tagged-child cap");
+        });
+    }
+
     /// Wake-on-call: the consumer's handshake completes BEFORE the
     /// provider has registered. The caretaker's first chat() call is
     /// what triggers the (test-supplied) starter, which then plugs the

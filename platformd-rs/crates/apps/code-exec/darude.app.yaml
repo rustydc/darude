@@ -1,0 +1,31 @@
+id: code-exec
+name: Code Exec (Monty)
+version: 0.1.0
+
+# Provides code.exec.v1 — runs LLM-authored Python in a Monty sandbox
+# with the grain's tool caps injected as callable objects. Offer this
+# cap to a chat and the agent can write programs that orchestrate its
+# tools (loops, comprehensions) instead of one tool-call per turn.
+#
+# The script reaches the web only through the injected `web` cap, so
+# every fetch is a broker-audited caretaker call; revoke it and the
+# script loses web access. The grain holds no egress itself.
+#
+# Built on its own rustc-1.95 workspace (Monty's requirement); the
+# supervisor runs the binary by path like the other grains.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/crates/apps/code-exec/target/release/code-exec"]
+
+provides:
+  - interface: code.exec.v1
+    rights: [run]
+
+requires:
+  web:
+    interface: web.fetch.v1
+    rights: [fetch]
+
+permissions:
+  - owner

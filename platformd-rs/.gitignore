@@ -1,1 +1,4 @@
 /target
+
+# Nested crate target dirs (e.g. the code-exec separate workspace)
+**/target/

@@ -50,6 +50,15 @@ fn persistent_type_id() -> u64 {
     <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
 }
 
+/// Taggable type id. The generic caretaker intercepts
+/// Taggable.withTag (method 0) for any wrapped interface — the
+/// platform delegation-tagging primitive, handled exactly like
+/// Persistent.save. No interface-specific knowledge.
+fn taggable_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <darude_wire::taggable_capnp::taggable::Client as HasTypeId>::TYPE_ID
+}
+
 pub struct GenericCaretaker {
     pub broker: Arc<Broker>,
     pub capability_id: String,
@@ -133,6 +142,68 @@ impl GenericCaretakerHook {
         typed.set_token(token.as_bytes());
         Promise::ok(())
     }
+
+    /// Taggable.withTag(tag) -> Capability — a platform delegation-
+    /// tagging primitive, NOT a provider call. Mints a broker
+    /// tagged-child cap (parent = this caretaker) and returns a
+    /// child caretaker bound to it, so calls through the child audit
+    /// under the tag (per-user attribution like "alice [agent]").
+    /// Works for any wrapped interface — no interface knowledge —
+    /// the same way handle_save handles Persistent.save.
+    ///
+    /// The returned cap is an opaque Capability; the caller casts it
+    /// back to whatever interface it holds. The child wraps the same
+    /// provider, so it speaks the same interface (plus Taggable +
+    /// Persistent) via the same generic caretaker.
+    fn handle_with_tag(
+        &self,
+        params: Box<dyn ParamsHook>,
+        results: Box<dyn ResultsHook>,
+    ) -> Promise<(), Error> {
+        use darude_wire::taggable_capnp::taggable;
+        let tag: String = {
+            let read = (|| -> Result<String, Error> {
+                let p = params.get()?;
+                let typed: taggable::with_tag_params::Reader = p.get_as()?;
+                Ok(typed.get_tag()?.to_str()?.to_string())
+            })();
+            match read {
+                Ok(t) => t,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        let child_cap_id = match self.inner.broker.find_or_create_tagged_child(
+            &self.inner.capability_id,
+            &tag,
+            &self.inner.subject_id,
+            &self.inner.provider.provider_id,
+            &self.inner.interface,
+        ) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        // Child caretaker: same provider/interface, new capability
+        // id so its calls audit under the tagged-child grant.
+        let child = GenericCaretaker {
+            broker: self.inner.broker.clone(),
+            capability_id: child_cap_id,
+            subject_id: self.inner.subject_id.clone(),
+            session_id: self.inner.session_id.clone(),
+            interface: self.inner.interface.clone(),
+            provider: self.inner.provider.clone(),
+        };
+        let child_hook = child.into_client_hook();
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        // taggable::withTag returns `cap :Capability` — set the child
+        // hook into the result's capability slot.
+        let mut typed = any.init_as::<taggable::with_tag_results::Builder>();
+        typed.get_cap().set_as_capability(child_hook);
+        Promise::ok(())
+    }
 }
 
 impl ClientHook for GenericCaretakerHook {
@@ -180,6 +251,12 @@ impl ClientHook for GenericCaretakerHook {
         // and handled in-broker. Everything else forwards upstream.
         if interface_id == persistent_type_id() && method_id == 0 {
             return self.handle_save(results);
+        }
+        // Taggable.withTag — platform delegation tagging, handled
+        // here (not forwarded) for any wrapped interface. See
+        // handle_with_tag.
+        if interface_id == taggable_type_id() && method_id == 0 {
+            return self.handle_with_tag(params, results);
         }
 
         let me = self.clone();
