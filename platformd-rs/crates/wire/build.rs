@@ -19,6 +19,7 @@ fn main() {
         "accept-cap.capnp",
         "bootstrap.capnp",
         "change-listener.capnp",
+        "code-exec-v1.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "persistent.capnp",

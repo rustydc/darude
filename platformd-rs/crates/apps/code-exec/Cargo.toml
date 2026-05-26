@@ -1,0 +1,27 @@
+# code-exec is its own workspace — Monty needs rustc 1.95 and pulls a
+# ruff git-dep, neither of which should touch core darude (which builds
+# on stable). It path-deps darude-wire/runtime (they stay in their own
+# workspace context, so their `.workspace = true` deps still resolve).
+[workspace]
+
+[package]
+name = "darude-code-exec"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "code-exec"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+darude-wire = { path = "../../wire" }
+capnp = "0.20"
+capnp-rpc = "0.20"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+monty = { git = "https://github.com/pydantic/monty" }

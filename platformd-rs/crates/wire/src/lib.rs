@@ -20,6 +20,9 @@ pub mod bootstrap_capnp {
 pub mod change_listener_capnp {
     include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
 }
+pub mod code_exec_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
@@ -74,6 +77,8 @@ pub const BOOTSTRAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
+pub const CODE_EXEC_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
@@ -141,6 +146,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "web.search.v1" => Some((
             <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID,
             WEB_SEARCH_V1_SCHEMA,
+        )),
+        "code.exec.v1" => Some((
+            <code_exec_v1_capnp::code_exec_v1::Client as HasTypeId>::TYPE_ID,
+            CODE_EXEC_V1_SCHEMA,
         )),
         _ => None,
     }
