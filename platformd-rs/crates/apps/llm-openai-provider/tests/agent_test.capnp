@@ -2,7 +2,7 @@
 # Interfaces for the agent-dispatch tests.
 #
 # Hello   — simplest possible round-trip: one primitive in, one
-#           primitive out. Used by test_agent.
+#           primitive out. Used by the basic-dispatch test.
 # Bureau  — exercises cap-ref translation: makeGreeter returns a
 #           cap (so a new tool surfaces mid-conversation),
 #           callGreeter takes a cap (resolved from a cap-ref the

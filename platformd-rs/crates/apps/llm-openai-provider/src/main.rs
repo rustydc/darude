@@ -1,0 +1,483 @@
+// OpenAI provider app — holds the API key + outbound network.
+//
+// Authority: { secret: OPENAI_API_KEY, egress: true, caps: [] }
+//
+// The trust terminus: the API key and outbound network capability live
+// here and nowhere else. Compromise scope is one key and the prompts
+// that transit through. The chat app and enforcer cannot see this
+// process, its env, or anything in /darude/state on this instance.
+//
+// This is the production llm.chat.v1 provider. The agent() loop lowers
+// each injected OpaqueCap to an OpenAI tool definition and dispatches
+// tool calls dynamically against the cap — see agent.rs. (llm-fake is
+// the wire-compatible stand-in used by the e2e scripts so tests don't
+// need a key or egress.)
+
+mod agent;
+mod openai;
+mod tool_schema;
+
+// Generated bindings for the test-only interfaces (Hello/Greeter/
+// Bureau), built by build.rs alongside their CGR bytes. At the crate
+// root because the generated code refers to itself as
+// `crate::agent_test_capnp`.
+#[cfg(test)]
+mod agent_test_capnp {
+    include!(concat!(env!("OUT_DIR"), "/agent_test_capnp.rs"));
+}
+
+use agent::{AgentConfig, AgentOutput, ToolInput};
+use anyhow::Result;
+use capnp::capability::{FromClientHook, Promise};
+use capnp_rpc::pry;
+use darude_runtime::{bootstrap_api, connect_to_platform, llm_chat_v1, persistent};
+use serde_json::{json, Value};
+
+const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+struct OpenAIProvider {
+    api_key: String,
+    fake: bool,
+    /// Test-only scripted fake responses (one per agent step). Empty in
+    /// production; `fake` is false there too.
+    fake_script: Vec<Value>,
+    http: reqwest::Client,
+}
+
+// LlmChatV1 extends(Persistent); the default save() returns
+// "unimplemented" — the platform's caretaker handles save, not the
+// provider (the grain never invokes save against the raw provider; the
+// caretaker wraps it).
+impl persistent::Server for OpenAIProvider {}
+
+impl llm_chat_v1::Server for OpenAIProvider {
+    fn chat(
+        &mut self,
+        params: llm_chat_v1::ChatParams,
+        mut results: llm_chat_v1::ChatResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let mut messages: Vec<(String, String)> = Vec::new();
+        for m in pry!(req.get_messages()).iter() {
+            let role = role_str(pry!(m.get_role()));
+            let content = pry!(pry!(m.get_content()).to_str()).to_string();
+            messages.push((role.to_string(), content));
+        }
+        let model_in = pry!(pry!(req.get_model()).to_str()).to_string();
+        let model = if model_in.is_empty() { DEFAULT_MODEL.to_string() } else { model_in };
+        let temp = req.get_temperature();
+        let temperature = if temp.is_nan() { None } else { Some(temp) };
+        let max_out = req.get_max_output_tokens();
+
+        let api_key = self.api_key.clone();
+        let fake = self.fake;
+        let http = self.http.clone();
+        Promise::from_future(async move {
+            if fake {
+                let last_user = messages
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r == "user")
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                let mut resp = results.get().init_resp();
+                resp.set_text(&format!("fake-echo: {last_user}"));
+                resp.set_model(&format!("{model}-fake"));
+                resp.set_input_tokens(last_user.len() as u32);
+                resp.set_output_tokens(last_user.len() as u32 + 11);
+                resp.set_provider_response_id(&format!("fake-{}", now_millis()));
+                return Ok(());
+            }
+
+            let mut body = json!({
+                "model": model,
+                "messages": messages
+                    .iter()
+                    .map(|(r, c)| json!({ "role": r, "content": c }))
+                    .collect::<Vec<_>>(),
+            });
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            if max_out != 0 {
+                body["max_tokens"] = json!(max_out);
+            }
+            let j = openai::post(&http, &api_key, &body)
+                .await
+                .map_err(|e| capnp::Error::failed(e.to_string()))?;
+            let mut resp = results.get().init_resp();
+            resp.set_text(j.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""));
+            resp.set_model(j.get("model").and_then(Value::as_str).unwrap_or(""));
+            if let Some(u) = j.get("usage") {
+                resp.set_input_tokens(u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32);
+                resp.set_output_tokens(
+                    u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+                );
+            }
+            resp.set_provider_response_id(j.get("id").and_then(Value::as_str).unwrap_or(""));
+            Ok(())
+        })
+    }
+
+    fn agent(
+        &mut self,
+        params: llm_chat_v1::AgentParams,
+        mut results: llm_chat_v1::AgentResults,
+    ) -> Promise<(), capnp::Error> {
+        let (messages, tools, model, temperature, max_steps) =
+            pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
+        let cfg = self.agent_config(None);
+        Promise::from_future(async move {
+            let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
+            write_agent_response(results.get().init_resp(), out);
+            Ok(())
+        })
+    }
+
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let sink = pry!(p.get_sink());
+        let (messages, tools, model, temperature, max_steps) =
+            pry!(read_agent_request(pry!(p.get_req())));
+        let cfg = self.agent_config(Some(sink));
+        Promise::from_future(async move {
+            let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
+            write_agent_response(results.get().init_resp(), out);
+            Ok(())
+        })
+    }
+}
+
+impl OpenAIProvider {
+    fn agent_config(
+        &self,
+        sink: Option<darude_wire::text_writer_capnp::text_writer::Client>,
+    ) -> AgentConfig {
+        AgentConfig {
+            fake: self.fake,
+            api_key: self.api_key.clone(),
+            http: self.http.clone(),
+            fake_script: self.fake_script.clone(),
+            sink,
+        }
+    }
+}
+
+fn role_str(role: llm_chat_v1::Role) -> &'static str {
+    match role {
+        llm_chat_v1::Role::System => "system",
+        llm_chat_v1::Role::User => "user",
+        llm_chat_v1::Role::Assistant => "assistant",
+    }
+}
+
+/// Pull everything the agent loop needs out of the request reader (the
+/// cap hooks included) into owned values, so the loop can run in a
+/// `'static` async block after the reader is gone.
+fn read_agent_request(
+    req: llm_chat_v1::agent_request::Reader,
+) -> Result<(Vec<(String, String)>, Vec<ToolInput>, String, Option<f32>, u32), capnp::Error> {
+    let mut messages = Vec::new();
+    for m in req.get_messages()?.iter() {
+        let role = role_str(m.get_role()?);
+        messages.push((role.to_string(), m.get_content()?.to_str()?.to_string()));
+    }
+
+    let mut tools = Vec::new();
+    for oc in req.get_tools()?.iter() {
+        let cap: bootstrap_api::Client = oc.get_cap().get_as_capability()?;
+        tools.push(ToolInput {
+            interface_id: oc.get_interface_id(),
+            schema: oc.get_schema()?.to_vec(),
+            label: oc.get_label()?.to_str()?.to_string(),
+            hook: cap.into_client_hook(),
+        });
+    }
+
+    let model = req.get_model()?.to_str()?.to_string();
+    let temp = req.get_temperature();
+    let temperature = if temp.is_nan() { None } else { Some(temp) };
+    let max_steps = req.get_max_steps();
+    Ok((messages, tools, model, temperature, max_steps))
+}
+
+fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
+    resp.reborrow().set_text(&out.text);
+    resp.reborrow().set_error(&out.error);
+    let mut steps = resp.init_steps(out.steps.len() as u32);
+    for (i, s) in out.steps.iter().enumerate() {
+        let mut e = steps.reborrow().get(i as u32);
+        e.set_kind(s.kind);
+        e.set_text(&s.text);
+        e.set_tool_name(&s.tool_name);
+        e.set_tool_args(&s.tool_args);
+        e.set_input_tokens(s.input_tokens);
+        e.set_output_tokens(s.output_tokens);
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            eprintln!("openai-provider: OPENAI_API_KEY not set; calls to OpenAI will fail");
+        }
+        let provider = OpenAIProvider {
+            api_key: key,
+            fake: false,
+            fake_script: Vec::new(),
+            http: reqwest::Client::new(),
+        };
+        let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+        let provides = vec![("llm.chat.v1".to_string(), client.into_client_hook())];
+        let (_requires, _handle) = connect_to_platform(provides)
+            .await
+            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
+        println!("openai-provider: ready");
+        std::future::pending::<()>().await;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::capability::{FromClientHook, Promise};
+    use capnp::traits::HasTypeId;
+    use capnp_rpc::pry;
+
+    use crate::agent_test_capnp::{bureau, greeter, hello};
+
+    // The CGR for the test schema — stands in for the OpaqueCap.schema
+    // payload that ships on the wire in production.
+    const AGENT_TEST_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent_test.schema.bin"));
+
+    struct HelloImpl;
+    impl hello::Server for HelloImpl {
+        fn greet(
+            &mut self,
+            params: hello::GreetParams,
+            mut results: hello::GreetResults,
+        ) -> Promise<(), capnp::Error> {
+            let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
+            let msg = if name.is_empty() { "hello there".to_string() } else { format!("hello {name}") };
+            results.get().set_message(&msg);
+            Promise::ok(())
+        }
+    }
+
+    struct GreeterImpl {
+        name: String,
+    }
+    impl greeter::Server for GreeterImpl {
+        fn greet(
+            &mut self,
+            _params: greeter::GreetParams,
+            mut results: greeter::GreetResults,
+        ) -> Promise<(), capnp::Error> {
+            results.get().set_message(&format!("hello {}", self.name));
+            Promise::ok(())
+        }
+    }
+
+    struct BureauImpl;
+    impl bureau::Server for BureauImpl {
+        fn make_greeter(
+            &mut self,
+            params: bureau::MakeGreeterParams,
+            mut results: bureau::MakeGreeterResults,
+        ) -> Promise<(), capnp::Error> {
+            let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
+            let g: greeter::Client = capnp_rpc::new_client(GreeterImpl { name });
+            results.get().set_greeter(g);
+            Promise::ok(())
+        }
+        fn call_greeter(
+            &mut self,
+            params: bureau::CallGreeterParams,
+            mut results: bureau::CallGreeterResults,
+        ) -> Promise<(), capnp::Error> {
+            let g = pry!(pry!(params.get()).get_g());
+            let req = g.greet_request();
+            Promise::from_future(async move {
+                let resp = req.send().promise.await?;
+                let msg = resp.get()?.get_message()?;
+                results.get().set_echoed(msg);
+                Ok(())
+            })
+        }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, fut)
+    }
+
+    fn tool_call_turn(id: &str, fn_name: &str, args: Value) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": fn_name, "arguments": args.to_string() },
+                    }],
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+        })
+    }
+
+    fn text_turn(text: &str) -> Value {
+        json!({
+            "choices": [{ "message": { "role": "assistant", "content": text } }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 },
+        })
+    }
+
+    // Proves the full dynamic-dispatch path: an OpaqueCap carrying CGR
+    // bytes is loaded at runtime, lowered to a tool, fake-mode "calls"
+    // it, and the JSON-args -> param-struct -> cap call -> result-struct
+    // -> JSON-result hop round-trips.
+    #[test]
+    fn basic_dispatch() {
+        block_on(async {
+            let provider =
+                OpenAIProvider { api_key: String::new(), fake: true, fake_script: vec![], http: reqwest::Client::new() };
+            let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+
+            let mut req = client.agent_request();
+            {
+                let mut areq = req.get().init_req();
+                {
+                    let mut msgs = areq.reborrow().init_messages(1);
+                    let mut m = msgs.reborrow().get(0);
+                    m.set_role(llm_chat_v1::Role::User);
+                    m.set_content("please greet someone");
+                }
+                areq.reborrow().set_max_steps(4);
+                areq.reborrow().set_temperature(f32::NAN);
+                let mut tools = areq.reborrow().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(<hello::Client as HasTypeId>::TYPE_ID);
+                oc.set_label("hello");
+                oc.set_schema(AGENT_TEST_SCHEMA);
+                let hello_cap: hello::Client = capnp_rpc::new_client(HelloImpl);
+                oc.reborrow().init_cap().set_as_capability(hello_cap.into_client_hook());
+            }
+
+            let resp = req.send().promise.await.expect("agent call");
+            let ar = resp.get().unwrap().get_resp().unwrap();
+            assert_eq!(ar.get_error().unwrap().to_str().unwrap(), "", "no error");
+            assert_eq!(ar.get_text().unwrap().to_str().unwrap(), "fake-agent: done");
+
+            let steps = ar.get_steps().unwrap();
+            let mut tool_result: Option<(String, String)> = None;
+            for s in steps.iter() {
+                if matches!(s.get_kind().unwrap(), llm_chat_v1::StepKind::ToolResult) {
+                    tool_result = Some((
+                        s.get_tool_name().unwrap().to_str().unwrap().to_string(),
+                        s.get_text().unwrap().to_str().unwrap().to_string(),
+                    ));
+                }
+            }
+            let (name, text) = tool_result.expect("a tool_result step");
+            // Label "hello" becomes the tool prefix.
+            assert_eq!(name, "hello.greet");
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result.get("message").and_then(Value::as_str), Some("hello there"));
+        });
+    }
+
+    // Proves cap-ref translation end-to-end: a typed-cap return mints a
+    // new cap-ref + new tools; calling the new tool dispatches against
+    // it; and passing the cap-ref back as a param resolves to the real
+    // cap at the receiver.
+    #[test]
+    fn cap_ref_translation() {
+        block_on(async {
+            // cap://1 is the Bureau (initial tool). makeGreeter's
+            // returned Greeter becomes cap://2.
+            let script = vec![
+                tool_call_turn("c1", "bureau.makeGreeter", json!({ "name": "world" })),
+                tool_call_turn("c2", "Greeter.greet", json!({})),
+                tool_call_turn("c3", "bureau.callGreeter", json!({ "g": "cap://2" })),
+                text_turn("all done"),
+            ];
+            let provider =
+                OpenAIProvider { api_key: String::new(), fake: true, fake_script: script, http: reqwest::Client::new() };
+            let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+
+            let mut req = client.agent_request();
+            {
+                let mut areq = req.get().init_req();
+                {
+                    let mut msgs = areq.reborrow().init_messages(1);
+                    let mut m = msgs.reborrow().get(0);
+                    m.set_role(llm_chat_v1::Role::User);
+                    m.set_content("greet someone, then echo it");
+                }
+                areq.reborrow().set_max_steps(8);
+                areq.reborrow().set_temperature(f32::NAN);
+                let mut tools = areq.reborrow().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(<bureau::Client as HasTypeId>::TYPE_ID);
+                oc.set_label("bureau");
+                oc.set_schema(AGENT_TEST_SCHEMA);
+                let bureau_cap: bureau::Client = capnp_rpc::new_client(BureauImpl);
+                oc.reborrow().init_cap().set_as_capability(bureau_cap.into_client_hook());
+            }
+
+            let resp = req.send().promise.await.expect("agent call");
+            let ar = resp.get().unwrap().get_resp().unwrap();
+            assert_eq!(ar.get_error().unwrap().to_str().unwrap(), "", "no error");
+            assert_eq!(ar.get_text().unwrap().to_str().unwrap(), "all done");
+
+            let mut by_tool: std::collections::HashMap<String, String> = Default::default();
+            for s in ar.get_steps().unwrap().iter() {
+                if matches!(s.get_kind().unwrap(), llm_chat_v1::StepKind::ToolResult) {
+                    by_tool.insert(
+                        s.get_tool_name().unwrap().to_str().unwrap().to_string(),
+                        s.get_text().unwrap().to_str().unwrap().to_string(),
+                    );
+                }
+            }
+
+            // makeGreeter's typed return became a cap-ref string.
+            let mg: Value = serde_json::from_str(&by_tool["bureau.makeGreeter"]).unwrap();
+            let greeter_ref = mg.get("greeter").and_then(Value::as_str).expect("greeter field");
+            assert!(greeter_ref.starts_with("cap://"), "greeter is a cap-ref: {greeter_ref}");
+
+            // The newly-introduced tool dispatched against the new cap.
+            let gr: Value = serde_json::from_str(&by_tool["Greeter.greet"]).unwrap();
+            assert_eq!(gr.get("message").and_then(Value::as_str), Some("hello world"));
+
+            // The cap-ref param resolved to the real cap at the receiver.
+            let cg: Value = serde_json::from_str(&by_tool["bureau.callGreeter"]).unwrap();
+            assert_eq!(cg.get("echoed").and_then(Value::as_str), Some("hello world"));
+        });
+    }
+}

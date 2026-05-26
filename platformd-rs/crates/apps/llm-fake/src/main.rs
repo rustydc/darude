@@ -1,7 +1,7 @@
 // Fake LLM — wire-compatible stand-in for llm-openai-provider used
 // by the e2e scripts. No network, no API key, no egress requirement.
-// Responses are deterministic in the same shape the C++ provider's
-// fake mode used to produce so MVP-era assertions
+// Responses are deterministic in the same shape llm-openai-provider's
+// fake mode produces so MVP-era assertions
 // (fake-echo: <msg>, model=gpt-4o-mini-fake, etc.) still hold.
 
 use anyhow::Result;

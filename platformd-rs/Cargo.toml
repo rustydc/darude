@@ -8,6 +8,7 @@ members = [
     "crates/runtime",
     "crates/apps/llm-enforcer",
     "crates/apps/llm-fake",
+    "crates/apps/llm-openai-provider",
     "crates/apps/basic-chat",
     "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",

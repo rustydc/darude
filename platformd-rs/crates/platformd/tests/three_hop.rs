@@ -116,11 +116,9 @@ fn chat_to_enforcer_to_provider_fake_mode() {
             ],
             None,
         );
-        // Give the provider + enforcer a moment to handshake. The
-        // provider is C++ — first start dynamically links libcapnp /
-        // libcurl / libstdc++ which takes a beat. We wait for the
-        // providers registry to actually see "llm.chat.v1" from the
-        // prov instance instead of using a fixed sleep.
+        // Give the provider + enforcer a moment to handshake. We wait
+        // for the providers registry to actually see "llm.chat.v1" from
+        // the prov instance instead of using a fixed sleep.
         for _ in 0..200 {
             if providers.get("prov", "llm.chat.v1").is_some() {
                 break;
@@ -267,10 +265,10 @@ fn workspace_target_release() -> PathBuf {
 
 fn spawn_app(name: &str, sock: &std::path::Path, env: &[(&str, &str)], _: Option<()>) -> Child {
     // All apps are Rust binaries in target/release/ — including
-    // llm-fake, the test stand-in for the C++ provider. (The real
-    // provider would also work here if we built the C++ binary
-    // first, but llm-fake is the right choice for an integration
-    // test that just wants a wire-compatible llm.chat.v1 cap.)
+    // llm-fake, the test stand-in for the real provider. (The real
+    // llm-openai-provider would also work here, but llm-fake is the
+    // right choice for an integration test that just wants a
+    // wire-compatible llm.chat.v1 cap with no key or egress.)
     let bin = workspace_target_release().join(name);
     let mut cmd = Command::new(&bin);
     cmd.env_clear()

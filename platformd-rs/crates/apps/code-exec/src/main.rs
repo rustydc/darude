@@ -323,6 +323,10 @@ fn value_to_monty(v: &Value) -> MontyObject {
         Value::Data(d) => MontyObject::Bytes(d.clone()),
         Value::Enum(s) => MontyObject::String(s.clone()),
         Value::List(items) => MontyObject::List(items.iter().map(value_to_monty).collect()),
+        // code-exec's tools don't return caps; surface any cap-typed
+        // result field as None rather than try to model a live cap in
+        // the script. (The agent provider is the cap-aware consumer.)
+        Value::Cap(_) => MontyObject::None,
         Value::Struct(fields) => MontyObject::Dict(DictPairs::from(
             fields
                 .iter()

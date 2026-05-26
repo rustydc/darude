@@ -35,11 +35,12 @@
 #      use.
 #
 #   4. Lowering schema → LLM tool-use JSON Schema is a pure function
-#      in darude-runtime (not an interface method): anyone with the
-#      schema bytes can run it locally. No service round-trip needed
-#      when the agent provider receives an OpaqueCap; it parses
-#      schema, lowers to OpenAI/Anthropic tool-definition JSON,
-#      passes to the model.
+#      (not an interface method): anyone with the schema bytes can run
+#      it locally. No service round-trip needed when the agent provider
+#      receives an OpaqueCap; it introspects the schema via
+#      darude-runtime's `introspect` module, lowers each method to
+#      OpenAI tool-definition JSON (see the llm-openai-provider grain's
+#      tool_schema), and passes the result to the model.
 
 interface Introspectable {
   whatAmI @0 () -> (interfaceId :UInt64);

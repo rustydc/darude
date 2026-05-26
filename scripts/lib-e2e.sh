@@ -66,25 +66,6 @@ launch_enforcer() {
     | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
 }
 
-# Ensure the C++ llm-openai-provider is built. cmake is run on first
-# use; subsequent calls only rebuild if sources changed. Called from
-# every e2e script before starting platformd, because the LLM
-# provider is C++ now (Rust capnp can't load schemas at runtime).
-ensure_cpp_provider_built() {
-  local dir="platformd-rs/cpp/llm-openai-provider"
-  local bin="$dir/build/llm-openai-provider"
-  if [ ! -x "$bin" ] || [ "$dir/src/main.cc" -nt "$bin" ] || \
-     [ "$dir/src/agent.cc" -nt "$bin" ] || \
-     [ "$dir/CMakeLists.txt" -nt "$bin" ]; then
-    echo "rebuilding C++ llm-openai-provider..."
-    mkdir -p "$dir/build"
-    (cd "$dir/build" && \
-      (test -f CMakeCache.txt || cmake -DFOUND_LIBATOMIC=ON ..) && \
-      cmake --build . -j) || {
-        echo "FAIL: C++ provider build"; exit 1; }
-  fi
-}
-
 # Shared helpers for e2e scripts that exercise the subdomain routing.
 #
 # Subdomain story: each grain with HTTP routes has a route_url like

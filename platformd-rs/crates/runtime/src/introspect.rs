@@ -34,6 +34,51 @@ fn ce(e: capnp::Error) -> anyhow::Error {
     anyhow!("capnp: {e}")
 }
 
+/// A live capability surfaced from (or bound into) a dynamically-typed
+/// struct. Carries the underlying client hook plus the interface id the
+/// schema declared for the field it came from (0 when the field is a
+/// bare `Capability`, e.g. `OpaqueCap.cap`). Cloning bumps the hook's
+/// refcount; caps are never equal (RPC identity isn't comparable here).
+pub struct CapRef {
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+}
+
+impl CapRef {
+    pub fn new(hook: Box<dyn ClientHook>, interface_id: u64) -> Self {
+        Self { hook, interface_id }
+    }
+
+    /// The interface id the schema declared for this cap, or 0 if the
+    /// field was a bare `Capability`.
+    pub fn interface_id(&self) -> u64 {
+        self.interface_id
+    }
+
+    /// A fresh owned reference to the underlying hook.
+    pub fn add_ref(&self) -> Box<dyn ClientHook> {
+        self.hook.add_ref()
+    }
+}
+
+impl Clone for CapRef {
+    fn clone(&self) -> Self {
+        Self { hook: self.hook.add_ref(), interface_id: self.interface_id }
+    }
+}
+
+impl std::fmt::Debug for CapRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CapRef(interface_id={:#x})", self.interface_id)
+    }
+}
+
+impl PartialEq for CapRef {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
 /// A neutral, capnp-shaped value. The bridge between a host value system
 /// and the dynamically-typed capnp struct world.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +98,9 @@ pub enum Value {
     List(Vec<Value>),
     /// Struct, as ordered (field-name, value) pairs.
     Struct(Vec<(String, Value)>),
+    /// A live capability (a cap-typed field's value). Surfaced when
+    /// reading a result struct; consumed when building a param struct.
+    Cap(CapRef),
 }
 
 impl Value {
@@ -289,11 +337,17 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
             };
             value_to_list(&mut list, items)
         }
-        TypeVariant::AnyPointer | TypeVariant::Capability => {
-            // Setting cap/anyPointer params dynamically is unsupported by
-            // capnp-rust's dynamic API (and by this MVP); skip rather
-            // than fail, so a method with an optional cap param still
-            // dispatches.
+        TypeVariant::Capability => match v {
+            // A cap-typed param: bind the live cap straight into the
+            // pointer field via the vendored capnp's `set_capability`.
+            Value::Cap(c) => builder.set_capability(field, c.add_ref()).map_err(ce),
+            // No cap to bind (unresolved cap-ref, or a method with an
+            // optional cap arg): leave the field unset.
+            _ => Ok(()),
+        },
+        TypeVariant::AnyPointer => {
+            // No schema to interpret an AnyPointer param; leave unset so
+            // a method with an optional any-pointer arg still dispatches.
             Ok(())
         }
     }
@@ -387,17 +441,44 @@ pub fn struct_to_value(reader: dynamic_struct::Reader) -> Result<Value> {
     for i in 0..non_union.len() {
         let field = non_union.get(i);
         if reader.has(field).map_err(ce)? {
-            let name = field_name(field)?;
-            out.push((name, reader_to_value(reader.get(field).map_err(ce)?)?));
+            out.push((field_name(field)?, field_to_value(reader, field)?));
         }
     }
     if let Some(active) = reader.which().map_err(ce)? {
         if reader.has(active).map_err(ce)? {
-            let name = field_name(active)?;
-            out.push((name, reader_to_value(reader.get(active).map_err(ce)?)?));
+            out.push((field_name(active)?, field_to_value(reader, active)?));
         }
     }
     Ok(Value::Struct(out))
+}
+
+/// Reads one field of a struct into a `Value`. Capability fields can't
+/// go through the dynamic-value path (it yields an opaque placeholder),
+/// so they're pulled out as a live `Value::Cap` carrying the hook and
+/// the field's declared interface id.
+fn field_to_value(reader: dynamic_struct::Reader, field: capnp::schema::Field) -> Result<Value> {
+    if matches!(field.get_type().which(), TypeVariant::Capability) {
+        let hook = reader.get_capability(field).map_err(ce)?;
+        Ok(Value::Cap(CapRef::new(hook, field_interface_id(field).unwrap_or(0))))
+    } else {
+        reader_to_value(reader.get(field).map_err(ce)?)
+    }
+}
+
+/// The interface id a capability field declares in the schema, or `None`
+/// for a bare `Capability` (e.g. `OpaqueCap.cap`).
+fn field_interface_id(field: capnp::schema::Field) -> Option<u64> {
+    use capnp::schema_capnp::{field as f, type_};
+    let f::Slot(slot) = field.get_proto().which().ok()? else {
+        return None;
+    };
+    if let type_::Interface(i) = slot.get_type().ok()?.which().ok()? {
+        let id = i.get_type_id();
+        if id != 0 {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn field_name(field: capnp::schema::Field) -> Result<String> {
