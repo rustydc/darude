@@ -1541,6 +1541,77 @@ async fn route_sever_capability(
 // /_handoff (on the shell host) — with the shell session in hand, mint a
 // signed handoff token and redirect to the grain's /_handoff_redeem.
 // If the user lacks access to the grain, returns 403 directly.
+
+// Verify `user_id` may reach the grain identified by `slug` (its
+// route_host) and mint the redeem URL carrying a single-use handoff
+// token. Shared by the redirect (/_handoff) and JSON (/api/grain-handoff)
+// entry points.
+fn build_handoff_url(
+    state: &AppState,
+    user_id: &str,
+    slug: &str,
+    tag_override: Option<&str>,
+    next: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    let Some(entry) = state.snapshot.lookup_route_host(slug) else {
+        return Err((StatusCode::NOT_FOUND, "no such grain"));
+    };
+    let grant = crate::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        user_id,
+        &entry.instance_id,
+    )
+    .ok()
+    .flatten();
+    let Some(grant) = grant else {
+        return Err((StatusCode::FORBIDDEN, "no access"));
+    };
+    // Explicit override wins; otherwise inherit the grant's tag.
+    let tag = tag_override
+        .map(|s| s.to_string())
+        .or(grant.display_tag.clone());
+    let token = crate::handoff::mint_handoff_token_tagged(
+        &state.server_salt,
+        user_id,
+        &entry.instance_id,
+        tag.as_deref(),
+    );
+    Ok(format!(
+        "{}://{}.{}/_handoff_redeem?token={}&next={}",
+        state.public_scheme,
+        slug,
+        state.public_host,
+        urlencoding::encode(&token),
+        urlencoding::encode(next)
+    ))
+}
+
+// JSON sibling of /_handoff. Called by the shell from its own (shell-host,
+// first-party) origin, where the session cookie is always present, so the
+// minted redeem URL can be handed to a cross-site grain iframe without the
+// session ever needing to cross origins. Returns { url }.
+async fn route_grain_handoff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Some(slug) = q.get("grain") else {
+        return err(StatusCode::BAD_REQUEST, "missing grain");
+    };
+    let next = q
+        .get("next")
+        .and_then(|s| sanitize_next_path(Some(s)))
+        .unwrap_or_else(|| "/".to_string());
+    match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
+        Ok(url) => json(StatusCode::OK, serde_json::json!({ "url": url })),
+        Err((code, msg)) => err(code, msg),
+    }
+}
+
 async fn route_handoff_issue(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1548,52 +1619,19 @@ async fn route_handoff_issue(
 ) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         let target = format!("/login?next={}", urlencoding::encode("/_handoff"));
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header("location", target)
-            .body(Body::empty())
-            .unwrap();
+        return redirect(&target);
     };
     let Some(slug) = q.get("grain") else {
         return err(StatusCode::BAD_REQUEST, "missing grain");
     };
-    let Some(entry) = state.snapshot.lookup_route_host(slug) else {
-        return err(StatusCode::NOT_FOUND, "no such grain");
-    };
-    let grant = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &entry.instance_id)
-        .ok()
-        .flatten();
-    let Some(grant) = grant else {
-        return err(StatusCode::FORBIDDEN, "no access");
-    };
-    // Explicit ?tag= overrides; otherwise inherit from the access grant.
-    let tag_owned = q
-        .get("tag")
-        .cloned()
-        .or(grant.display_tag.clone());
-    let token = crate::handoff::mint_handoff_token_tagged(
-        &state.server_salt,
-        &user.id,
-        &entry.instance_id,
-        tag_owned.as_deref(),
-    );
     let next = q
         .get("next")
         .and_then(|s| sanitize_next_path(Some(s)))
         .unwrap_or_else(|| "/".to_string());
-    let url = format!(
-        "{}://{}.{}/_handoff_redeem?token={}&next={}",
-        state.public_scheme,
-        slug,
-        state.public_host,
-        urlencoding::encode(&token),
-        urlencoding::encode(&next)
-    );
-    Response::builder()
-        .status(StatusCode::FOUND)
-        .header("location", url)
-        .body(Body::empty())
-        .unwrap()
+    match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
+        Ok(url) => redirect(&url),
+        Err((code, msg)) => err(code, msg),
+    }
 }
 
 // /_handoff_redeem — on the grain subdomain. Validates the token,
@@ -2006,6 +2044,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/powerbox/offer", post(route_api_powerbox_offer))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
+        .route("/api/grain-handoff", get(route_grain_handoff))
         .route("/_handoff", get(route_handoff_issue))
         // Grain-side handoff redeemer (consumes token + sets a per-
         // grain cookie). Lives in the same router because it's matched
