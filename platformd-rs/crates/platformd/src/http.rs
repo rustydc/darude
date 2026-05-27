@@ -87,6 +87,33 @@ fn clear_cookie() -> HeaderValue {
     .unwrap()
 }
 
+// SameSite/Secure attributes for the per-grain cookie. The shell frames
+// grains in an iframe under the shell host, which makes the grain a
+// *cross-site* context (a grain lives on a different registrable domain,
+// e.g. chat-abc.localhost vs localhost). A SameSite=Lax cookie is never
+// sent on cross-site iframe requests, so embedded grains would loop
+// forever through /_handoff. `SameSite=None; Secure; Partitioned` sends
+// the cookie in that context and (via CHIPS) survives third-party-cookie
+// blocking, partitioned to the shell's top-level site.
+//
+// `Secure` is honored over http on localhost/loopback (a browser
+// secure-context exception) and required on https. On a plain-http
+// non-loopback host iframing can't work regardless, so we keep Lax there
+// to preserve direct (non-framed) grain access.
+fn grain_cookie_attrs(state: &AppState) -> &'static str {
+    let host = state.public_host.split(':').next().unwrap_or("");
+    let secure_ctx = state.public_scheme.eq_ignore_ascii_case("https")
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host.ends_with(".localhost");
+    if secure_ctx {
+        "SameSite=None; Secure; Partitioned"
+    } else {
+        "SameSite=Lax"
+    }
+}
+
 // --- Session extraction -----------------------------------------------------
 
 fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
@@ -1605,9 +1632,10 @@ async fn route_handoff_redeem(
     );
     let max_age = 7 * 24 * 3600;
     let set_cookie = format!(
-        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}",
+        "{}={}; HttpOnly; {}; Path=/; Max-Age={max_age}",
         crate::handoff::GRAIN_COOKIE_NAME,
         cookie_val,
+        grain_cookie_attrs(&state),
     );
     let next = q
         .get("next")
@@ -1702,8 +1730,9 @@ async fn route_grain_subdomain(
             .header(
                 "set-cookie",
                 format!(
-                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-                    crate::handoff::GRAIN_COOKIE_NAME
+                    "{}=; HttpOnly; {}; Path=/; Max-Age=0",
+                    crate::handoff::GRAIN_COOKIE_NAME,
+                    grain_cookie_attrs(&state),
                 ),
             )
             .header("location", url)
@@ -2121,6 +2150,48 @@ mod tests {
             trust_proxy: false,
             supervisor_tx: None,
         })
+    }
+
+    fn state_for(scheme: &str, host: &str) -> AppState {
+        let db = Db::memory().unwrap();
+        let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
+        AppState::new(crate::state::AppStateInner {
+            db,
+            broker,
+            snapshot: crate::snapshot::SupervisorSnapshot::new(),
+            data_dir: PathBuf::from("/tmp"),
+            workspace_root: PathBuf::from("/tmp"),
+            server_salt: "salt".into(),
+            public_host: host.into(),
+            public_scheme: scheme.into(),
+            trust_proxy: false,
+            supervisor_tx: None,
+        })
+    }
+
+    #[test]
+    fn grain_cookie_attrs_cross_site_when_framable() {
+        // localhost/loopback dev over http is a browser secure context →
+        // emit the cross-site iframe attributes so embedded grains work.
+        assert_eq!(
+            grain_cookie_attrs(&state_for("http", "localhost:7777")),
+            "SameSite=None; Secure; Partitioned"
+        );
+        assert_eq!(
+            grain_cookie_attrs(&state_for("http", "127.0.0.1:7777")),
+            "SameSite=None; Secure; Partitioned"
+        );
+        // https production → cross-site iframe attributes.
+        assert_eq!(
+            grain_cookie_attrs(&state_for("https", "darude.example.com")),
+            "SameSite=None; Secure; Partitioned"
+        );
+        // plain-http non-loopback can't carry a cross-site cookie at all,
+        // so keep Lax to preserve direct (non-framed) grain access.
+        assert_eq!(
+            grain_cookie_attrs(&state_for("http", "darude.example.com")),
+            "SameSite=Lax"
+        );
     }
 
     #[tokio::test]
