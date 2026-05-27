@@ -470,8 +470,9 @@
     const r = await fetch("/api/instances");
     if (!r.ok) return;
     const arr = await r.json();
-    // Only grains with an HTTP endpoint (route_url) can be framed.
-    const grains = arr.filter((i) => i.route_url);
+    // Only live grains with an HTTP endpoint (route_url) can be framed.
+    // Tombstoned grains (deleted) are present only for name resolution.
+    const grains = arr.filter((i) => i.route_url && !i.deleted);
     sidebarGrains = new Map(grains.map((i) => [i.id, i]));
     const list = document.getElementById("grain-list");
     list.innerHTML = "";
@@ -506,10 +507,12 @@
   async function loadInstances() {
     const r = await fetch("/api/instances");
     const arr = await r.json();
+    // Keep tombstoned grains in the name map (audit/caps resolve names
+    // from here) but hide them from the live "my apps" table.
     instanceNames = new Map(arr.map((i) => [i.id, i.name]));
     const tbody = document.querySelector("#instances-table tbody");
     tbody.innerHTML = "";
-    for (const i of arr) {
+    for (const i of arr.filter((x) => !x.deleted)) {
       const role = i.owner_id === me.id ? "owner" : (i.owner_id == null ? (me.is_admin ? "platform" : "shared") : "shared");
       const tr = document.createElement("tr");
       // Subdomain URL per grain; the proxy routes by Host header. Going

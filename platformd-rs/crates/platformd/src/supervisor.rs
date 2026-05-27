@@ -187,7 +187,7 @@ impl Supervisor {
     pub async fn row_by_id(&self, instance_id: &str) -> Option<AppInstanceRow> {
         self.db.with(|c| {
             c.query_row(
-                "SELECT * FROM app_instances WHERE id = ?1",
+                "SELECT * FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
                 params![instance_id],
                 AppInstanceRow::from_row,
             )
@@ -222,7 +222,7 @@ impl Supervisor {
     pub async fn start_all(self: &Rc<Self>) -> Result<()> {
         let rows: Vec<AppInstanceRow> = self.db.with(|c| -> Result<Vec<AppInstanceRow>> {
             let mut stmt = c.prepare(
-                "SELECT * FROM app_instances ORDER BY created_at ASC",
+                "SELECT * FROM app_instances WHERE deleted_at IS NULL ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map([], AppInstanceRow::from_row)?;
             let mut out = Vec::new();
@@ -499,16 +499,21 @@ impl Supervisor {
         self.push_snapshot(instance_id);
     }
 
-    /// Permanently delete a grain. Kills the process, drops it from the
-    /// supervisor + snapshot, severs every capability into or out of it
-    /// (transitive — grantees and share-link redemptions lose access),
-    /// deletes its private control rows, and removes its on-disk state.
-    /// Irreversible.
+    /// Delete a grain: tombstone its identity, purge its data. Kills
+    /// the process, drops it from the supervisor + snapshot, severs
+    /// every capability into or out of it (transitive — grantees and
+    /// share-link redemptions lose access), physically purges its
+    /// secrets and on-disk state, then flips `deleted_at` instead of
+    /// removing the row. The tombstone (plus the kept objects/owner
+    /// rows and severed-not-deleted caps) keeps the append-only audit
+    /// + capability history resolving the grain's name. The data is
+    /// gone, so this is not reversible — a tombstone for history, not
+    /// a restore point.
     pub fn delete_instance(&self, instance_id: &str) -> Result<()> {
-        // 1. Kill now — delete is destructive, no graceful drain. The
-        //    reap task spawned in start_instance still owns the child
-        //    handle and reaps the OS process; it finds no state below
-        //    and skips the status update.
+        // 1. Kill now — the data is about to be purged, no graceful
+        //    drain. The reap task spawned in start_instance still owns
+        //    the child handle and reaps the OS process; it finds no
+        //    state below and skips the status update.
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             if let Some(pid) = *s.pid.borrow() {
                 unsafe {
@@ -523,6 +528,7 @@ impl Supervisor {
         // 2. Sever every cap touching this instance — as object
         //    (grantees' access) and as subject (its own outgoing
         //    grants). Transitive sever takes descendants with it.
+        //    Severed-not-deleted keeps the audit chain legible.
         if let Ok(caps) = self.broker.list_capabilities() {
             for c in caps {
                 if c.revoked_at.is_some() {
@@ -534,26 +540,19 @@ impl Supervisor {
             }
         }
 
-        // 3. Delete the instance's private control rows. FK enforcement
-        //    is on, so children that REFERENCES app_instances
-        //    (instance_owners, user_consents) go before app_instances.
-        //    Capabilities are TEXT-keyed (not FK) and were severed, not
-        //    deleted, so share_tokens/sturdy_refs that reference them
-        //    stay valid rows pointing at dead caps.
+        // 3. Purge the data (secrets carry API keys; the state dir
+        //    holds the grain's persistent bytes) and tombstone the
+        //    identity. The objects row + instance_owners stay so the
+        //    grain's name still resolves in audit/capability history.
         let secret_like = format!("{instance_id}:%");
+        let now = crate::auth::wall_clock_millis();
         self.db.with(|c| -> Result<()> {
             let tx = c.unchecked_transaction()?;
-            tx.execute(
-                "DELETE FROM instance_owners WHERE instance_id = ?1",
-                params![instance_id],
-            )?;
-            tx.execute(
-                "DELETE FROM user_consents WHERE instance_id = ?1",
-                params![instance_id],
-            )?;
             tx.execute("DELETE FROM secrets WHERE name LIKE ?1", params![secret_like])?;
-            tx.execute("DELETE FROM objects WHERE id = ?1", params![instance_id])?;
-            tx.execute("DELETE FROM app_instances WHERE id = ?1", params![instance_id])?;
+            tx.execute(
+                "UPDATE app_instances SET deleted_at = ?1 WHERE id = ?2",
+                params![now, instance_id],
+            )?;
             tx.commit()?;
             Ok(())
         })?;

@@ -58,6 +58,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (8, "0008_route_host.sql", include_str!("../migrations/0008_route_host.sql")),
     (9, "0009_sturdy_refs.sql", include_str!("../migrations/0009_sturdy_refs.sql")),
     (10, "0010_grain_id.sql", include_str!("../migrations/0010_grain_id.sql")),
+    (11, "0011_instance_deleted_at.sql", include_str!("../migrations/0011_instance_deleted_at.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

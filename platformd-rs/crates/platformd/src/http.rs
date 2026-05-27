@@ -629,7 +629,7 @@ async fn route_api_instances(
             Err(_) => Some(std::collections::HashSet::new()),
         }
     };
-    let rows: Vec<serde_json::Value> = snap
+    let mut rows: Vec<serde_json::Value> = snap
         .iter()
         .filter(|e| match &allowed {
             None => true,
@@ -680,6 +680,50 @@ async fn route_api_instances(
             })
         })
         .collect();
+
+    // Tombstoned grains aren't in the snapshot, but the audit and
+    // capability tabs resolve a grain's name from this list. Surface
+    // them (flagged) to owner/admin so a deleted grain's history stays
+    // legible; the frontend hides them from the live list + sidebar.
+    let tombstones: Vec<(String, String, Option<String>)> = state
+        .db
+        .with(|c| -> Result<Vec<(String, String, Option<String>)>> {
+            let mut stmt = c.prepare(
+                "SELECT ai.id, ai.name, io.user_id
+                   FROM app_instances ai
+                   LEFT JOIN instance_owners io ON io.instance_id = ai.id
+                  WHERE ai.deleted_at IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for x in mapped {
+                out.push(x?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    for (id, name, owner) in tombstones {
+        if !user.is_admin && owner.as_deref() != Some(&user.id) {
+            continue;
+        }
+        rows.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "status": "deleted",
+            "owner_id": owner,
+            "route_path": serde_json::Value::Null,
+            "route_host": serde_json::Value::Null,
+            "route_url": serde_json::Value::Null,
+            "provides": [],
+            "deleted": true,
+        }));
+    }
     json(StatusCode::OK, rows)
 }
 
