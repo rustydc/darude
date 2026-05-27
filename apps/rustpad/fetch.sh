@@ -36,9 +36,9 @@ fi
   #   - disable wasm-opt in rustpad-wasm/Cargo.toml; wasm-pack
   #     would otherwise try to download binaryen from github's
   #     release CDN, which fails in restricted environments.
-  #   - pin the pad id to a single stable doc (useHash.ts) so each
-  #     per-user grain reopens the same pad instead of minting a
-  #     random one (e.g. #JQcKcX) on every visit.
+  #   - pin the pad id to a single fixed doc (App.tsx) so each per-user
+  #     grain reopens the same pad. Upstream derived the id from the URL
+  #     hash, minting a random one (e.g. JQcKcX) on every visit.
   # Apply each .patch file with git apply, skipping any already
   # applied (so re-running fetch.sh is idempotent).
   for p in ../patches/*.patch; do

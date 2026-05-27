@@ -1,27 +1,26 @@
-diff --git a/src/useHash.ts b/src/useHash.ts
-index af6c07e..a0a24d1 100644
---- a/src/useHash.ts
-+++ b/src/useHash.ts
-@@ -1,15 +1,14 @@
- import { useEffect, useState } from "react";
-
--const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
--const idLen = 6;
--
- function getHash() {
-+  // darude: each rustpad grain is a single per-user document, so the
-+  // shell links to the grain root with no hash. Upstream minted a random
-+  // pad id here (e.g. #JQcKcX) on every visit, stranding the previous
-+  // pad's in-memory contents. Default to one stable pad id instead, so
-+  // reopening the grain returns to the same document. A non-empty hash
-+  // (a manual deep link) is still respected.
-   if (!window.location.hash) {
--    let id = "";
--    for (let i = 0; i < idLen; i++) {
--      id += chars[Math.floor(Math.random() * chars.length)];
--    }
--    window.history.replaceState(null, "", "#" + id);
-+    window.history.replaceState(null, "", "#default");
-   }
-   return window.location.hash.slice(1);
- }
+diff --git a/src/App.tsx b/src/App.tsx
+index 00b5c85..023d6a8 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -12,7 +12,6 @@ import Sidebar from "./Sidebar";
+ import animals from "./animals.json";
+ import languages from "./languages.json";
+ import Rustpad, { UserInfo } from "./rustpad";
+-import useHash from "./useHash";
+ 
+ function getWsUri(id: string) {
+   let url = new URL(`api/socket/${id}`, window.location.href);
+@@ -59,7 +58,12 @@ function App() {
+     defaultValue: false,
+   });
+   const rustpad = useRef<Rustpad>();
+-  const id = useHash();
++  // darude: each rustpad grain is a single per-user document with no
++  // persistence, so we pin a fixed pad id instead of deriving one from
++  // the URL hash. Upstream minted a random id (e.g. JQcKcX) on every
++  // visit, stranding the previous pad's in-memory contents; a constant
++  // id means reopening the grain returns to the same document.
++  const id = "default";
+ 
+   const [readCodeConfirmOpen, setReadCodeConfirmOpen] = useState(false);
+ 
