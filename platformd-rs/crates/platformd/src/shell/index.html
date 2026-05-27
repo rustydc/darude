@@ -333,25 +333,36 @@
     }
   }
 
-  // Swap the main pane to an iframe of `inst`'s grain URL. The iframe
-  // requests the grain subdomain, which runs the usual /_handoff cookie
-  // dance to authenticate the embedded session.
-  function openGrain(inst) {
+  // Swap the main pane to an iframe of `inst`'s grain. The grain lives on
+  // a different origin (cross-site), so we can't rely on the shell session
+  // cookie reaching the grain's /_handoff inside the iframe. Instead we
+  // mint the handoff token here, from the shell's own first-party origin,
+  // and point the iframe straight at the grain's /_handoff_redeem — the
+  // iframe's first request carries the token in its URL, sets the
+  // grain-scoped cookie, and lands on the grain. No session crosses origins.
+  async function openGrain(inst) {
     if (!inst || !inst.route_url) return;
     openGrainId = inst.id;
     const frame = document.getElementById("grain-frame");
-    // Only (re)point the iframe when actually switching grains, so a
-    // periodic sidebar refresh doesn't reload it under the user.
-    if (frame.dataset.grainId !== inst.id) {
-      frame.src = inst.route_url;
-      frame.dataset.grainId = inst.id;
-    }
     document.getElementById("grain-title").textContent = inst.name;
     document.getElementById("grain-popout").href = inst.route_url;
     document.getElementById("tabviews").hidden = true;
     document.getElementById("tab-grain").hidden = false;
     for (const a of document.querySelectorAll("[data-tab]")) a.classList.remove("active");
     markActiveGrain();
+    // Only (re)point the iframe when actually switching grains, so a
+    // periodic sidebar refresh doesn't reload it under the user.
+    if (frame.dataset.grainId === inst.id) return;
+    frame.dataset.grainId = inst.id;
+    frame.removeAttribute("src");
+    let src = inst.route_url;
+    try {
+      const r = await fetch("/api/grain-handoff?grain=" + encodeURIComponent(inst.route_host));
+      if (r.ok) src = (await r.json()).url;
+    } catch { /* fall back to the grain URL + in-iframe dance */ }
+    // A newer click may have switched grains while we awaited; if so, drop.
+    if (openGrainId !== inst.id) return;
+    frame.src = src;
   }
 
   async function loadSidebar() {
