@@ -27,6 +27,11 @@ pub struct Manifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// Hidden packages are building blocks (the provider/enforcer/
+    /// chat/tool grains bundled into a larger package) — installed and
+    /// launchable via the API for tests, but filtered out of the
+    /// shell's Apps tab so users only see top-level launchable apps.
+    pub hidden: bool,
     pub grains: Vec<GrainConfig>,
 }
 
@@ -34,6 +39,11 @@ pub struct Manifest {
 #[derive(Debug, Clone)]
 pub struct GrainConfig {
     pub id: String,
+    /// Human-facing label for this grain's instance, shown in the
+    /// shell's instances list (e.g. "Agent (search)"). None falls
+    /// back to the package id. Lets a multi-grain package give each
+    /// grain a distinct name instead of all sharing the package id.
+    pub name: Option<String>,
     /// Instantiated + started at install time. Templates
     /// (auto_start: false) are only created via the Spawn cap.
     pub auto_start: bool,
@@ -43,6 +53,13 @@ pub struct GrainConfig {
     pub requires: BTreeMap<String, Requirement>,
     pub permissions: Vec<String>,
     pub hibernate: Option<HibernatePolicy>,
+    /// Launch-time auto-offer: the sibling grain id into whose
+    /// `accept_cap.v1` this grain's primary interface is offered when
+    /// the package launches. Same effect as the user picking this
+    /// grain as a powerbox source and the sibling as target — but
+    /// wired automatically so a bundled agent comes up with its tools
+    /// already in hand. None = not auto-offered.
+    pub offer_to: Option<String>,
 }
 
 impl Manifest {
@@ -161,6 +178,8 @@ struct RawManifest {
     id: String,
     name: String,
     version: String,
+    #[serde(default)]
+    hidden: bool,
     runtime: Option<RuntimeSpec>,
     #[serde(default)]
     routes: Vec<HttpRoute>,
@@ -176,6 +195,8 @@ struct RawManifest {
 struct RawGrain {
     id: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     auto_start: bool,
     runtime: RuntimeSpec,
     #[serde(default)]
@@ -185,6 +206,8 @@ struct RawGrain {
     #[serde(default)]
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
+    #[serde(default)]
+    offer_to: Option<String>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -208,6 +231,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 let requires = decode_requires(grain_yaml.get("requires"))?;
                 out.push(GrainConfig {
                     id: rg.id.clone(),
+                    name: rg.name.clone(),
                     auto_start: rg.auto_start,
                     runtime: rg.runtime.clone(),
                     routes: rg.routes.clone(),
@@ -215,6 +239,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     requires,
                     permissions: rg.permissions.clone(),
                     hibernate: rg.hibernate.clone(),
+                    offer_to: rg.offer_to.clone(),
                 });
             }
             if out.is_empty() {
@@ -238,6 +263,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
             let requires = decode_requires(yaml.get("requires"))?;
             vec![GrainConfig {
                 id: DEFAULT_GRAIN_ID.to_string(),
+                name: None,
                 auto_start: true,
                 runtime,
                 routes: raw_m.routes.clone(),
@@ -245,6 +271,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 requires,
                 permissions: raw_m.permissions.clone(),
                 hibernate: raw_m.hibernate.clone(),
+                offer_to: None,
             }]
         }
     };
@@ -253,6 +280,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         id: raw_m.id,
         name: raw_m.name,
         version: raw_m.version,
+        hidden: raw_m.hidden,
         grains,
     })
 }
@@ -356,6 +384,14 @@ pub fn grain_command(g: &GrainConfig, node_path: &str) -> Vec<String> {
 
 pub fn grain_first_provided_interface(g: &GrainConfig) -> Option<String> {
     g.provides.first().map(|p| p.interface.clone())
+}
+
+/// The human-facing instance name for a grain: the grain's explicit
+/// `name:` if set (e.g. "Agent (search)"), else the package id — which
+/// preserves the pre-multigrain behaviour where every instance was
+/// named after its package.
+pub fn grain_display_name(manifest: &Manifest, g: &GrainConfig) -> String {
+    g.name.clone().unwrap_or_else(|| manifest.id.clone())
 }
 
 #[cfg(test)]

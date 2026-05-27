@@ -2,6 +2,10 @@ id: web-fetch
 name: Web Fetch
 version: 0.1.0
 
+# Hidden building block: bundled into the `agent` package as a tool
+# grain (auto-offered into the chat). Not shown standalone.
+hidden: true
+
 # Provides web.fetch.v1 — an HTTP(S) GET tool. Install it, then
 # offer its cap to a chat via the powerbox; the agent gains a
 # `fetch(url)` tool. The grain holds the egress, so the agent

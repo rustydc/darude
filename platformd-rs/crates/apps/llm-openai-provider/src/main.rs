@@ -14,8 +14,12 @@
 // need a key or egress.)
 
 mod agent;
+mod key_ui;
 mod openai;
 mod tool_schema;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 // Generated bindings for the test-only interfaces (Hello/Greeter/
 // Bureau), built by build.rs alongside their CGR bytes. At the crate
@@ -36,7 +40,9 @@ use serde_json::{json, Value};
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
 struct OpenAIProvider {
-    api_key: String,
+    /// Shared with the key-entry UI: a key entered through the web UI
+    /// takes effect on the next call without a restart.
+    api_key: key_ui::KeyState,
     fake: bool,
     /// Test-only scripted fake responses (one per agent step). Empty in
     /// production; `fake` is false there too.
@@ -69,7 +75,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let temperature = if temp.is_nan() { None } else { Some(temp) };
         let max_out = req.get_max_output_tokens();
 
-        let api_key = self.api_key.clone();
+        let api_key = self.api_key.borrow().clone();
         let fake = self.fake;
         let http = self.http.clone();
         Promise::from_future(async move {
@@ -159,7 +165,7 @@ impl OpenAIProvider {
     ) -> AgentConfig {
         AgentConfig {
             fake: self.fake,
-            api_key: self.api_key.clone(),
+            api_key: self.api_key.borrow().clone(),
             http: self.http.clone(),
             fake_script: self.fake_script.clone(),
             sink,
@@ -237,12 +243,26 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-        if key.is_empty() {
-            eprintln!("openai-provider: OPENAI_API_KEY not set; calls to OpenAI will fail");
+        // Key precedence: a key saved through the web UI (in the
+        // grain's private state dir) wins; otherwise fall back to the
+        // OPENAI_API_KEY env seed. Either way it lives in this grain
+        // only — never handed to the chat or enforcer.
+        let state_dir = std::env::var("DARUDE_STATE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let initial = key_ui::load_persisted(&state_dir)
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .unwrap_or_default();
+        if initial.is_empty() {
+            eprintln!(
+                "openai-provider: no API key yet; set one via the grain's web UI \
+                 (Agent (model)) — calls to OpenAI will fail until then"
+            );
         }
+        let api_key: key_ui::KeyState = Rc::new(RefCell::new(initial));
+
         let provider = OpenAIProvider {
-            api_key: key,
+            api_key: api_key.clone(),
             fake: false,
             fake_script: Vec::new(),
             http: reqwest::Client::new(),
@@ -253,7 +273,16 @@ fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
         println!("openai-provider: ready");
-        std::future::pending::<()>().await;
+
+        // Serve the key-entry UI if this grain has an HTTP route
+        // (the agent package gives the provider one). Bind AFTER the
+        // handshake so http.sock readiness implies llm.chat.v1 is
+        // already registered for downstream grains.
+        if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
+            key_ui::serve(socket, api_key, state_dir).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
@@ -366,7 +395,7 @@ mod tests {
     fn basic_dispatch() {
         block_on(async {
             let provider =
-                OpenAIProvider { api_key: String::new(), fake: true, fake_script: vec![], http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -428,7 +457,7 @@ mod tests {
                 text_turn("all done"),
             ];
             let provider =
-                OpenAIProvider { api_key: String::new(), fake: true, fake_script: script, http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();

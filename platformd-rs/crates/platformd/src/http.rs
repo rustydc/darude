@@ -643,15 +643,20 @@ async fn route_api_instances(
             // (must have at least one non-acceptCap interface).
             // Missing/unreadable manifest → empty list rather than
             // erroring the whole call.
-            let provides: Vec<String> = crate::rpc::offer::read_manifest_for_instance(
+            let provides: Vec<String> = crate::rpc::offer::read_manifest_and_grain_for_instance(
                 &state.db, &e.instance_id,
             )
-            .map(|m| {
-                m.primary_grain()
-                    .provides
-                    .iter()
-                    .map(|p| p.interface.clone())
-                    .collect()
+            .ok()
+            .and_then(|(m, grain_id)| {
+                // Resolve THIS instance's grain — for a multi-grain
+                // package the primary grain (the provider) is not the
+                // grain this instance runs, so reading primary_grain()
+                // here mislabels every grain's provides and the chat
+                // grain never shows its accept_cap.v1 (→ empty
+                // powerbox target dropdown).
+                m.grain(&grain_id).map(|g| {
+                    g.provides.iter().map(|p| p.interface.clone()).collect()
+                })
             })
             .unwrap_or_default();
             serde_json::json!({
@@ -752,6 +757,10 @@ async fn route_api_apps_list(
             "app_id": manifest.id,
             "name": manifest.name,
             "version": manifest.version,
+            // Building-block packages (the bundled provider/enforcer/
+            // chat/tool grains) are hidden from the shell's Apps tab;
+            // still listed here so tests + the API can launch them.
+            "hidden": manifest.hidden,
             "provides": primary.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
             "requires": requires,
             "created_at": created_at,
@@ -805,11 +814,22 @@ fn launched_response(
             })
         })
         .collect();
-    // Primary = the grain with an HTTP route (the public face);
-    // fall back to the first launched grain.
+    // Primary = the public-facing grain. A bundled agent now has two
+    // routed grains (the chat UI and the provider's key-entry UI), so
+    // prefer the routed grain that provides accept_cap.v1 (the chat) —
+    // the user should land on the chat, not the key page. Fall back to
+    // any routed grain, then the first launched grain.
     let primary = launched
         .iter()
-        .find(|l| l.instance.route_host.is_some())
+        .find(|l| {
+            l.instance.route_host.is_some()
+                && l.instance
+                    .manifest
+                    .grain(&l.grain_id)
+                    .map(|g| g.provides.iter().any(|p| p.interface == "accept_cap.v1"))
+                    .unwrap_or(false)
+        })
+        .or_else(|| launched.iter().find(|l| l.instance.route_host.is_some()))
         .unwrap_or(&launched[0]);
     json(
         StatusCode::OK,
@@ -949,6 +969,52 @@ async fn route_api_apps_launch(
             ));
         }
     }
+
+    // Launch-time auto-offers: any grain with `offer_to:` has its
+    // primary interface introduced into the named sibling's
+    // accept_cap.v1, so a bundled agent comes up with its tool caps
+    // already stashed (the chat grain never wires them by hand). Same
+    // machinery as the user-driven powerbox; OfferCap waits for the
+    // target to be Ready before delivering.
+    if let Some(tx) = &state.supervisor_tx {
+        let inst_of = |gid: &str| {
+            launched
+                .iter()
+                .find(|l| l.grain_id == gid)
+                .map(|l| l.instance.instance_id.clone())
+        };
+        for lg in &launched {
+            let Some(grain) = manifest.grain(&lg.grain_id) else { continue };
+            let Some(target_grain) = grain.offer_to.as_deref() else { continue };
+            let Some(target_instance) = inst_of(target_grain) else {
+                tracing::warn!(
+                    grain = %lg.grain_id, target = %target_grain,
+                    "offer_to names a grain that wasn't launched; skipping auto-offer"
+                );
+                continue;
+            };
+            let _ = tx.send(crate::state::SupervisorCmd::OfferCap {
+                target: target_instance,
+                source: lg.instance.instance_id.clone(),
+                // None → offer_cap picks the source grain's first
+                // non-acceptCap interface (the tool's interface).
+                interface: None,
+                // Label with the grain id — the provider lowers the
+                // label to the tool-name prefix, so a clean token
+                // ("search"/"fetch"/"code") beats the display name
+                // ("Agent (search)") which sanitizes to "Agent__search_".
+                label: Some(lg.grain_id.clone()),
+                // Platform-wired, like the from: cluster grants — no
+                // parent in the sever chain.
+                parent_id: None,
+                respond: {
+                    let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
+                    tx_r
+                },
+            });
+        }
+    }
+
     launched_response(&launched, &package_id, &state.public_scheme, &state.public_host)
 }
 

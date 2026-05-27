@@ -2,6 +2,13 @@ id: basic-chat
 name: Basic Chat
 version: 0.1.0
 
+# Hidden building block: a bare chat UI with an unbound `requires: llm`,
+# launchable standalone only by binding an llm grain by hand (the e2e
+# scripts do this). Real users install the `agent` package, which
+# bundles this chat grain pre-wired to a provider. Not shown in the
+# shell's Apps tab.
+hidden: true
+
 runtime:
   type: command
   command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]

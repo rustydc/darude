@@ -2,6 +2,10 @@ id: llm-fake
 name: Fake LLM (test)
 version: 0.1.0
 
+# Hidden test fixture: the e2e scripts launch it via the API; users
+# never see it in the shell.
+hidden: true
+
 # A stand-in for the real llm-openai-provider with the same wire
 # interface (llm.chat.v1) but hardcoded "fake-echo: ..." responses.
 # Provisioned and bound by the e2e scripts so tests don't need

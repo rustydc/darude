@@ -2,6 +2,10 @@ id: code-exec
 name: Code Exec (Monty)
 version: 0.1.0
 
+# Hidden building block: bundled into the `agent` package as a tool
+# grain (auto-offered into the chat). Not shown standalone.
+hidden: true
+
 # Provides code.exec.v1 — runs LLM-authored Python in a Monty sandbox
 # with the grain's tool caps injected as callable objects. Offer this
 # cap to a chat and the agent can write programs that orchestrate its

@@ -1,0 +1,110 @@
+id: agent
+name: Agent
+version: 0.1.0
+
+# The self-contained agent, as one installable multi-grain package:
+# a real OpenAI-backed provider, a budget enforcer, a chat UI, and
+# three tool grains (web search, web fetch, code exec). Launching it
+# brings up the whole cluster and wires it internally — chat →
+# enforcer → provider (llm.chat.v1, via `from:`) — with no powerbox
+# step, then auto-offers each tool grain's cap into the chat
+# (`offer_to: chat`) so the agent has its tools in hand on first turn.
+#
+# The OpenAI API key is entered through the provider grain's own web
+# UI ("Agent (model)") and stored in that grain's private state; the
+# chat grain and the enforcer never see it. Every grain gets a
+# distinct `name:` so the instances list tells them apart.
+
+grains:
+  - id: provider
+    name: "Agent (model)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-openai-provider"]
+    routes:
+      - path: /
+        type: http
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+    requires:
+      net:
+        egress: true
+
+  - id: enforcer
+    name: "Agent (budget)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-enforcer"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: provider
+
+  - id: chat
+    name: "Agent (chat)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]
+    routes:
+      - path: /
+        type: http
+    provides:
+      - interface: accept_cap.v1
+        rights: []
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: enforcer
+
+  - id: search
+    name: "Agent (search)"
+    auto_start: true
+    offer_to: chat
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/web-search"]
+    provides:
+      - interface: web.search.v1
+        rights: [search]
+    requires:
+      net:
+        egress: true
+
+  - id: fetch
+    name: "Agent (fetch)"
+    auto_start: true
+    offer_to: chat
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/web-fetch"]
+    provides:
+      - interface: web.fetch.v1
+        rights: [fetch]
+    requires:
+      net:
+        egress: true
+
+  - id: code
+    name: "Agent (code)"
+    auto_start: true
+    offer_to: chat
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/crates/apps/code-exec/target/release/code-exec"]
+    provides:
+      - interface: code.exec.v1
+        rights: [run]
+    requires:
+      web:
+        interface: web.fetch.v1
+        rights: [fetch]
+        from: fetch
