@@ -174,6 +174,26 @@ pub fn create_instance(
     })
 }
 
+/// Rename an instance's display name. Updates both the
+/// `app_instances` row (source of truth the supervisor reloads on
+/// start) and its `objects` row (the membrane UI resolves object
+/// names from here), kept in sync.
+pub fn rename_instance(db: &Db, instance_id: &str, name: &str) -> Result<()> {
+    db.with(|c| -> Result<()> {
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE app_instances SET name = ?1 WHERE id = ?2",
+            params![name, instance_id],
+        )?;
+        tx.execute(
+            "UPDATE objects SET name = ?1 WHERE id = ?2",
+            params![name, instance_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 /// One auto-started grain from a multi-grain package install.
 pub struct LaunchedGrain {
     pub grain_id: String,

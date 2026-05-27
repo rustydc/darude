@@ -111,6 +111,16 @@ async fn run() -> Result<()> {
                             }
                         }
                     }
+                    state::SupervisorCmd::StopInstance(instance_id) => {
+                        sup.stop_instance(&instance_id);
+                    }
+                    state::SupervisorCmd::DeleteInstance {
+                        instance_id,
+                        respond,
+                    } => {
+                        let r = sup.delete_instance(&instance_id).map_err(|e| e.to_string());
+                        let _ = respond.send(r);
+                    }
                     state::SupervisorCmd::OfferCap {
                         target,
                         source,

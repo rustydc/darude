@@ -19,6 +19,18 @@ pub enum SupervisorCmd {
     /// Boot a freshly-installed instance. The supervisor's
     /// start_instance does manifest load + cap.sock + bwrap spawn.
     StartInstance(String),
+    /// User-initiated stop: SIGTERM the running child (reversible —
+    /// the grain stays installed and can be restarted). Fire-and-
+    /// forget like StartInstance; the UI polls status afterward.
+    StopInstance(String),
+    /// Permanently delete a grain: kill the process, drop it from the
+    /// supervisor + snapshot, sever its capabilities, delete its
+    /// control rows, and remove its on-disk state. Awaits a result so
+    /// the HTTP layer can report success/failure.
+    DeleteInstance {
+        instance_id: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     /// Wake-on-call for HTTP grains: ensure the instance is Ready
     /// (start it if hibernated/never-started, await readiness),
     /// then report back. The HTTP proxy fires this when a request

@@ -44,6 +44,15 @@ impl SupervisorSnapshot {
         self.inner.write().unwrap().remove(instance_id);
     }
 
+    /// Update an entry's display name in place so a rename shows in
+    /// /api/instances before the next supervisor push. The DB is the
+    /// durable record; this just keeps the read mirror fresh.
+    pub fn rename(&self, instance_id: &str, name: &str) {
+        if let Some(e) = self.inner.write().unwrap().get_mut(instance_id) {
+            e.name = name.to_string();
+        }
+    }
+
     pub fn list(&self) -> Vec<SnapshotEntry> {
         self.inner.read().unwrap().values().cloned().collect()
     }

@@ -159,12 +159,18 @@ async fn route_root(State(state): State<AppState>, req: Request<Body>) -> Respon
         }
         return html(INDEX_HTML);
     }
-    // /shell/<asset>
+    // /shell/<asset> — the auth pages are served unauthenticated.
     let name = path.trim_start_matches("/shell/");
-    match shell_asset(name) {
-        Some(body) => html(body),
-        None => err(StatusCode::NOT_FOUND, "not found"),
+    if let Some(body) = shell_asset(name) {
+        return html(body);
     }
+    // Otherwise treat it as a client-side route of the shell SPA
+    // (e.g. /shell/grain/<id> or /shell/<tab>) so a reload or a
+    // shared deep link lands on the same page. Gated like the root.
+    if session_user(&state, req.headers()).is_none() {
+        return redirect("/login");
+    }
+    html(INDEX_HTML)
 }
 
 #[derive(Deserialize)]
@@ -623,7 +629,7 @@ async fn route_api_instances(
             Err(_) => Some(std::collections::HashSet::new()),
         }
     };
-    let rows: Vec<serde_json::Value> = snap
+    let mut rows: Vec<serde_json::Value> = snap
         .iter()
         .filter(|e| match &allowed {
             None => true,
@@ -674,6 +680,50 @@ async fn route_api_instances(
             })
         })
         .collect();
+
+    // Tombstoned grains aren't in the snapshot, but the audit and
+    // capability tabs resolve a grain's name from this list. Surface
+    // them (flagged) to owner/admin so a deleted grain's history stays
+    // legible; the frontend hides them from the live list + sidebar.
+    let tombstones: Vec<(String, String, Option<String>)> = state
+        .db
+        .with(|c| -> Result<Vec<(String, String, Option<String>)>> {
+            let mut stmt = c.prepare(
+                "SELECT ai.id, ai.name, io.user_id
+                   FROM app_instances ai
+                   LEFT JOIN instance_owners io ON io.instance_id = ai.id
+                  WHERE ai.deleted_at IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for x in mapped {
+                out.push(x?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+    for (id, name, owner) in tombstones {
+        if !user.is_admin && owner.as_deref() != Some(&user.id) {
+            continue;
+        }
+        rows.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "status": "deleted",
+            "owner_id": owner,
+            "route_path": serde_json::Value::Null,
+            "route_host": serde_json::Value::Null,
+            "route_url": serde_json::Value::Null,
+            "provides": [],
+            "deleted": true,
+        }));
+    }
     json(StatusCode::OK, rows)
 }
 
@@ -896,6 +946,16 @@ async fn route_api_apps_launch(
         // Single-grain legacy path: ad-hoc requires bindings for the
         // grain's unbound (no-from:) interface requires.
         let only = &launched[0];
+        // Honor the caller-supplied display name (the launch dialog's
+        // "display name" field). Multi-grain packages skip this — a
+        // single name across a cluster would be ambiguous. The DB
+        // write lands before the StartInstance below, so the
+        // supervisor reads the chosen name when it pushes the snapshot.
+        if let Some(name) = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(e) = crate::install::rename_instance(&state.db, &only.instance.instance_id, name) {
+                tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
+            }
+        }
         let grain = manifest
             .grain(&only.grain_id)
             .expect("launched grain is in manifest");
@@ -1166,22 +1226,119 @@ async fn route_api_instance_restart(
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    // Owner-or-admin gating, same as the share endpoint.
-    let owns = crate::owners::get_owner(&state.db, &instance_id)
-        .ok()
-        .flatten()
-        .as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
         let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id.clone()));
         json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
+    }
+}
+
+#[derive(Deserialize)]
+struct RenamePayload {
+    name: String,
+}
+
+/// POST /api/instances/:id/rename — change a grain's display name.
+/// Owner-or-admin gated (same as restart/share). Writes the durable
+/// DB record and refreshes the read snapshot so the new name shows
+/// immediately.
+async fn route_api_instance_rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    Json(body): Json<RenamePayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    let name = body.name.trim();
+    if name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "name required");
+    }
+    if name.chars().count() > 100 {
+        return err(StatusCode::BAD_REQUEST, "name too long (max 100)");
+    }
+    if let Err(e) = crate::install::rename_instance(&state.db, &instance_id, name) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.snapshot.rename(&instance_id, name);
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "id": instance_id, "name": name }),
+    )
+}
+
+/// Owner-or-admin gate shared by the stop/delete/restart/rename
+/// endpoints. Returns the session user on success, or an error
+/// Response to short-circuit with.
+fn require_instance_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    instance_id: &str,
+) -> Result<(), Response> {
+    let Some(user) = session_user(state, headers) else {
+        return Err(err(StatusCode::UNAUTHORIZED, "not logged in"));
+    };
+    let owns = crate::owners::get_owner(&state.db, instance_id)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(&user.id);
+    if !owns && !user.is_admin {
+        return Err(err(StatusCode::FORBIDDEN, "not your instance"));
+    }
+    Ok(())
+}
+
+/// POST /api/instances/:id/stop — terminate the running process
+/// (reversible; the grain stays installed and can be restarted).
+async fn route_api_instance_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(crate::state::SupervisorCmd::StopInstance(instance_id.clone()));
+        json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
+    } else {
+        err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
+    }
+}
+
+/// DELETE /api/instances/:id — permanently delete the grain (process,
+/// capabilities, control rows, on-disk state). Irreversible.
+async fn route_api_instance_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::DeleteInstance {
+            instance_id: instance_id.clone(),
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id })),
+        Ok(Err(msg)) => err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
 }
 
@@ -2101,6 +2258,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id/restart",
             post(route_api_instance_restart),
+        )
+        .route(
+            "/api/instances/:instance_id/rename",
+            post(route_api_instance_rename),
+        )
+        .route(
+            "/api/instances/:instance_id/stop",
+            post(route_api_instance_stop),
+        )
+        .route(
+            "/api/instances/:instance_id",
+            axum::routing::delete(route_api_instance_delete),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))

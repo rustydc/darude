@@ -187,7 +187,7 @@ impl Supervisor {
     pub async fn row_by_id(&self, instance_id: &str) -> Option<AppInstanceRow> {
         self.db.with(|c| {
             c.query_row(
-                "SELECT * FROM app_instances WHERE id = ?1",
+                "SELECT * FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
                 params![instance_id],
                 AppInstanceRow::from_row,
             )
@@ -222,7 +222,7 @@ impl Supervisor {
     pub async fn start_all(self: &Rc<Self>) -> Result<()> {
         let rows: Vec<AppInstanceRow> = self.db.with(|c| -> Result<Vec<AppInstanceRow>> {
             let mut stmt = c.prepare(
-                "SELECT * FROM app_instances ORDER BY created_at ASC",
+                "SELECT * FROM app_instances WHERE deleted_at IS NULL ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map([], AppInstanceRow::from_row)?;
             let mut out = Vec::new();
@@ -463,9 +463,107 @@ impl Supervisor {
                 *s.pid.borrow_mut() = None;
                 *s.kill_deadline.borrow_mut() = None;
                 s.status_change.notify_waiters();
+                // Mirror Stopped into the read snapshot so /api/instances
+                // reflects a hibernated/stopped grain (start_instance and
+                // mark_ready are the only other writers).
+                sup.push_snapshot(&id);
             }
         });
 
+        Ok(())
+    }
+
+    /// User-initiated stop: SIGTERM the running child so the reap task
+    /// transitions it to Stopped, and mark Stopping so the UI reflects
+    /// it immediately. The hibernation sweep's SIGKILL escalation
+    /// covers a child that ignores SIGTERM. Idempotent — a grain with
+    /// no live pid is just marked Stopped. Unlike delete, the instance
+    /// stays installed and can be restarted.
+    pub fn stop_instance(&self, instance_id: &str) {
+        let Some(s) = self.state.borrow().get(instance_id).cloned() else {
+            return;
+        };
+        if let Some(pid) = *s.pid.borrow() {
+            *s.status.borrow_mut() = InstanceStatus::Stopping;
+            *s.kill_deadline.borrow_mut() = Some(std::time::Instant::now() + HIBERNATE_GRACE);
+            s.status_change.notify_waiters();
+            // SAFETY: kill(2) on a known pid; a benign failure (already
+            // exited) is fine — the reap task is authoritative.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        } else {
+            *s.status.borrow_mut() = InstanceStatus::Stopped;
+            s.status_change.notify_waiters();
+        }
+        self.push_snapshot(instance_id);
+    }
+
+    /// Delete a grain: tombstone its identity, purge its data. Kills
+    /// the process, drops it from the supervisor + snapshot, severs
+    /// every capability into or out of it (transitive — grantees and
+    /// share-link redemptions lose access), physically purges its
+    /// secrets and on-disk state, then flips `deleted_at` instead of
+    /// removing the row. The tombstone (plus the kept objects/owner
+    /// rows and severed-not-deleted caps) keeps the append-only audit
+    /// + capability history resolving the grain's name. The data is
+    /// gone, so this is not reversible — a tombstone for history, not
+    /// a restore point.
+    pub fn delete_instance(&self, instance_id: &str) -> Result<()> {
+        // 1. Kill now — the data is about to be purged, no graceful
+        //    drain. The reap task spawned in start_instance still owns
+        //    the child handle and reaps the OS process; it finds no
+        //    state below and skips the status update.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            if let Some(pid) = *s.pid.borrow() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+        self.providers.unregister_instance(instance_id);
+        self.state.borrow_mut().remove(instance_id);
+        self.snapshot.remove(instance_id);
+
+        // 2. Sever every cap touching this instance — as object
+        //    (grantees' access) and as subject (its own outgoing
+        //    grants). Transitive sever takes descendants with it.
+        //    Severed-not-deleted keeps the audit chain legible.
+        if let Ok(caps) = self.broker.list_capabilities() {
+            for c in caps {
+                if c.revoked_at.is_some() {
+                    continue;
+                }
+                if c.object_id == instance_id || c.subject_id == instance_id {
+                    let _ = self.broker.sever(&c.id, "instance deleted");
+                }
+            }
+        }
+
+        // 3. Purge the data (secrets carry API keys; the state dir
+        //    holds the grain's persistent bytes) and tombstone the
+        //    identity. The objects row + instance_owners stay so the
+        //    grain's name still resolves in audit/capability history.
+        let secret_like = format!("{instance_id}:%");
+        let now = crate::auth::wall_clock_millis();
+        self.db.with(|c| -> Result<()> {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("DELETE FROM secrets WHERE name LIKE ?1", params![secret_like])?;
+            tx.execute(
+                "UPDATE app_instances SET deleted_at = ?1 WHERE id = ?2",
+                params![now, instance_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        // 4. On-disk state (instances/<id>/{state,run}).
+        let dir = self.data_dir.join("instances").join(instance_id);
+        if dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!("delete instance {instance_id}: rm state dir: {e}");
+            }
+        }
         Ok(())
     }
 

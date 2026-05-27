@@ -39,8 +39,13 @@ pub fn list_instances_for_user(
     user_id: &str,
 ) -> Result<Vec<String>> {
     db.with(|c| -> Result<Vec<String>> {
+        // Tombstoned grains (app_instances.deleted_at set) are excluded:
+        // the owners arm joins app_instances, and the share-cap arm is
+        // naturally clean because delete_instance severs those caps.
         let mut stmt = c.prepare(
-            "SELECT instance_id FROM instance_owners WHERE user_id = ?1
+            "SELECT io.instance_id FROM instance_owners io
+               JOIN app_instances ai ON ai.id = io.instance_id
+              WHERE io.user_id = ?1 AND ai.deleted_at IS NULL
              UNION
              SELECT object_id FROM capabilities
               WHERE subject_id = ?1 AND interface = 'http.route.v1'
