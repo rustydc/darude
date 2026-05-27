@@ -372,6 +372,7 @@ impl Supervisor {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            compose: matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. }),
         })?;
 
         tracing::info!(

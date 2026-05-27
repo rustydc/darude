@@ -16,6 +16,14 @@ pub struct SandboxSpec {
     pub egress: bool,
     pub env: Vec<(String, String)>,
     pub extra_readonly_binds: Vec<PathBuf>,
+    /// Compose grains run podman-compose inside the sandbox. When set,
+    /// expose the container config (/etc/containers — policy.json +
+    /// registries.conf) and the cgroup hierarchy podman needs to detect
+    /// cgroup mode. Both read-only: the grain never writes host config
+    /// or host cgroups. Storage/runroot are relocated into the writable
+    /// /darude dirs by the compose-runner (see its storage.conf), so no
+    /// host container store is exposed.
+    pub compose: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +154,19 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
         push(&s);
     }
 
+    if spec.compose {
+        // podman (the compose-runner's child) reads its signature policy
+        // + registry config from /etc/containers and queries the cgroup
+        // hierarchy to detect cgroup mode. Read-only — the grain writes
+        // neither. (Container creation later needs a writable, delegated
+        // cgroup subtree; that's a separate step.)
+        for p in ["/etc/containers", "/sys/fs/cgroup"] {
+            push("--ro-bind-try");
+            push(p);
+            push(p);
+        }
+    }
+
     push("--clearenv");
     let mut have_path = false;
     let mut have_home = false;
@@ -219,7 +240,19 @@ mod tests {
             egress: false,
             env: vec![("FOO".into(), "bar".into())],
             extra_readonly_binds: vec![],
+            compose: false,
         }
+    }
+
+    #[test]
+    fn compose_binds_containers_and_cgroup_only_when_set() {
+        let argv = build_bwrap_argv(&base_spec()).unwrap();
+        assert!(!argv.join(" ").contains("/sys/fs/cgroup"));
+        let mut s = base_spec();
+        s.compose = true;
+        let joined = build_bwrap_argv(&s).unwrap().join(" ");
+        assert!(joined.contains("--ro-bind-try /etc/containers /etc/containers"));
+        assert!(joined.contains("--ro-bind-try /sys/fs/cgroup /sys/fs/cgroup"));
     }
 
     #[test]

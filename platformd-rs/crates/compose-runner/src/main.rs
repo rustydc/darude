@@ -78,6 +78,57 @@ impl Engine {
     }
 }
 
+/// Make podman usable inside the grain sandbox before we shell out to
+/// podman-compose. The sandbox mounts only /usr (ro) and the writable
+/// /darude dirs, so podman's defaults — /var/lib/containers storage,
+/// the overlay driver, the crun runtime, the systemd cgroup manager —
+/// aren't available, and `podman ps` dies at store-init with a bare
+/// "no such file or directory". We write:
+///   - storage.conf: vfs driver (overlay needs fuse-overlayfs + a
+///     writable upper the userns can't provide), with graphroot under
+///     the persistent state dir and runroot under the per-boot run dir;
+///   - containers.conf: runc runtime (crun is usually absent) and the
+///     cgroupfs manager (no systemd session in the sandbox).
+/// and export CONTAINERS_STORAGE_CONF / CONTAINERS_CONF so every podman
+/// child (spawned by podman-compose) picks them up.
+fn setup_podman_env() -> Result<()> {
+    let state = std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| "/darude/state".into());
+    // The run dir is the parent of the sockets the sandbox mounts; fall
+    // back to the sandbox's fixed /darude/run.
+    let run = std::env::var("DARUDE_HTTP_SOCKET")
+        .ok()
+        .and_then(|s| {
+            std::path::Path::new(&s)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "/darude/run".into());
+    let graphroot = format!("{state}/containers/storage");
+    let runroot = format!("{run}/containers");
+    let _ = std::fs::create_dir_all(&graphroot);
+    let _ = std::fs::create_dir_all(&runroot);
+
+    let storage_conf = format!("{state}/storage.conf");
+    std::fs::write(
+        &storage_conf,
+        format!("[storage]\ndriver = \"vfs\"\ngraphroot = \"{graphroot}\"\nrunroot = \"{runroot}\"\n"),
+    )
+    .with_context(|| format!("write {storage_conf}"))?;
+
+    let containers_conf = format!("{state}/containers.conf");
+    std::fs::write(
+        &containers_conf,
+        "[engine]\ncgroup_manager = \"cgroupfs\"\nruntime = \"runc\"\n",
+    )
+    .with_context(|| format!("write {containers_conf}"))?;
+
+    // edition 2021: set_var is safe (single-threaded at this point).
+    std::env::set_var("CONTAINERS_STORAGE_CONF", &storage_conf);
+    std::env::set_var("CONTAINERS_CONF", &containers_conf);
+    tracing::info!(%graphroot, %runroot, "compose-runner: podman storage relocated (vfs)");
+    Ok(())
+}
+
 fn which(prog: &str) -> bool {
     std::process::Command::new(prog)
         .arg("--version")
@@ -189,6 +240,11 @@ async fn main() -> Result<()> {
         .init();
     let args = parse_args()?;
     let engine = Engine::detect()?;
+    // Relocate podman's storage/runtime into the sandbox-writable dirs
+    // before any podman invocation (docker has its own daemon/storage).
+    if engine == Engine::PodmanCompose {
+        setup_podman_env()?;
+    }
     // Project name = the instance id, so each grain's compose
     // project is isolated (own network, own volumes namespace).
     let project = std::env::var("DARUDE_INSTANCE_ID").unwrap_or_else(|_| "compose-grain".into());
