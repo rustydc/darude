@@ -1,15 +1,14 @@
-# code-exec is its own workspace — Monty needs rustc 1.95 and pulls a
-# ruff git-dep, neither of which should touch core darude (which builds
-# on stable). It path-deps darude-wire/runtime (they stay in their own
-# workspace context, so their `.workspace = true` deps still resolve).
-[workspace]
-
+# A normal workspace member. Monty needs rustc 1.95, so the whole
+# workspace pins 1.95 (see ../../../rust-toolchain.toml) and code-exec
+# builds with `cargo build --workspace` like everything else — one
+# toolchain, one lockfile, one target dir. The vendored-capnp patch
+# lives at the workspace root and applies here too.
 [package]
 name = "darude-code-exec"
 version = "0.0.0"
-edition = "2021"
-license = "Apache-2.0"
-publish = false
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "code-exec"
@@ -18,18 +17,10 @@ path = "src/main.rs"
 [dependencies]
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
-capnp = "0.20"
-# Same vendored capnp-rpc the core workspace uses, so this separate
-# workspace shares one capnp / capnp-rpc with darude-runtime/-wire
-# rather than pulling a second, incompatible copy from crates.io.
-capnp-rpc = { version = "0.20", path = "../../../vendor/capnp-rpc" }
-tokio = { version = "1", features = ["full"] }
-anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 monty = { git = "https://github.com/pydantic/monty" }
-
-# Pull in the vendored capnp (with its runtime SchemaLoader) for every
-# capnp edge in this workspace, matching the core workspace's patch.
-[patch.crates-io]
-capnp = { path = "../../../vendor/capnp" }

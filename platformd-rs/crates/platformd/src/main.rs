@@ -270,8 +270,9 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/web-search"),
     );
-    // code-exec — Monty Python sandbox. Built on its own 1.95 workspace
-    // (cargo +1.95.0 build --release in crates/apps/code-exec).
+    // code-exec — Monty Python sandbox. A normal workspace member now
+    // (the whole workspace pins rustc 1.95 for Monty), so its binary is
+    // in the shared target dir.
     let _ = install::install_app(
         db,
         workspace_root,

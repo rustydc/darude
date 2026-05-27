@@ -15,12 +15,13 @@ hidden: true
 # every fetch is a broker-audited caretaker call; revoke it and the
 # script loses web access. The grain holds no egress itself.
 #
-# Built on its own rustc-1.95 workspace (Monty's requirement); the
-# supervisor runs the binary by path like the other grains.
+# Builds with the rest of the workspace (`cargo build --workspace`);
+# the whole workspace pins rustc 1.95 for Monty, so the binary lands in
+# the shared target dir like every other grain.
 
 runtime:
   type: command
-  command: ["{{workspace}}/platformd-rs/crates/apps/code-exec/target/release/code-exec"]
+  command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
 
 provides:
   - interface: code.exec.v1

@@ -99,7 +99,7 @@ grains:
     offer_to: chat
     runtime:
       type: command
-      command: ["{{workspace}}/platformd-rs/crates/apps/code-exec/target/release/code-exec"]
+      command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
     provides:
       - interface: code.exec.v1
         rights: [run]
