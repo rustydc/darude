@@ -1,0 +1,6 @@
+# Whole workspace pins rustc 1.95 — the floor Monty (the code-exec
+# grain's Python sandbox) requires. Everything else builds on stable
+# anyway, so one toolchain covers the lot; code-exec is a normal
+# workspace member rather than a separate excluded build.
+[toolchain]
+channel = "1.95.0"

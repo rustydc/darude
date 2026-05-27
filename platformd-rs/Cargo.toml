@@ -14,12 +14,9 @@ members = [
     "crates/apps/wave-bridge",
     "crates/apps/web-fetch",
     "crates/apps/web-search",
+    "crates/apps/code-exec",
     "crates/compose-runner",
 ]
-# code-exec is its own workspace (pinned to rustc 1.95 for Monty, with
-# Monty's ruff git-dep) so the experimental interpreter + toolchain
-# bump don't touch core darude. It path-deps darude-wire/runtime.
-exclude = ["crates/apps/code-exec"]
 
 [workspace.package]
 edition = "2021"
