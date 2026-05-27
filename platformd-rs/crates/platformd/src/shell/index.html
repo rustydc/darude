@@ -17,14 +17,18 @@
   * { box-sizing: border-box; }
   body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
   header { flex: none; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--card); display: flex; align-items: center; gap: 16px; }
-  header h1 { font-size: 14px; margin: 0; }
+  header h1 { font-size: 14px; margin: 0; cursor: pointer; }
   header nav { display: flex; gap: 16px; }
+  header nav[hidden] { display: none; }
   header nav a { color: var(--muted); text-decoration: none; font-size: 13px; cursor: pointer; }
   header nav a.active { color: var(--accent); font-weight: 600; }
   header .right { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted); }
   #layout { display: flex; flex: 1; min-height: 0; }
   #sidebar { flex: none; width: 220px; border-right: 1px solid var(--border); background: var(--card); overflow-y: auto; padding: 12px 0; }
-  #sidebar .sidebar-head { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 4px 16px; }
+  #sidebar .sidebar-head { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 4px 16px; margin-top: 8px; }
+  #home-link { display: flex; align-items: center; gap: 8px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; font-weight: 600; }
+  #home-link:hover { background: var(--bg); }
+  #home-link.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
   #grain-list { list-style: none; margin: 4px 0 0; padding: 0; }
   #grain-list a { display: flex; align-items: center; gap: 8px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
   #grain-list a:hover { background: var(--bg); }
@@ -39,9 +43,11 @@
   #tab-grain { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   #tab-grain[hidden] { display: none; }
   #grain-bar { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--card); font-size: 13px; }
-  #grain-bar #grain-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #grain-bar a { margin-left: auto; flex: none; color: var(--muted); text-decoration: none; font-size: 12px; }
-  #grain-bar a:hover { color: var(--accent); }
+  #grain-bar #grain-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #grain-actions { margin-left: auto; flex: none; display: flex; align-items: center; gap: 8px; }
+  #grain-actions button[hidden] { display: none; }
+  #grain-actions a { color: var(--muted); text-decoration: none; font-size: 12px; }
+  #grain-actions a:hover { color: var(--accent); }
   #grain-frame { flex: 1; width: 100%; border: 0; background: var(--card); }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 24px 0 8px; }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -85,7 +91,7 @@
 </head>
 <body>
 <header>
-  <h1>Darude</h1>
+  <h1 id="title-home" title="Darude home">Darude</h1>
   <nav id="nav"></nav>
   <div class="right">
     <span id="who">…</span>
@@ -94,6 +100,7 @@
 </header>
 <div id="layout">
 <aside id="sidebar">
+  <a id="home-link" title="Darude dashboard">⌂ Darude</a>
   <div class="sidebar-head">grains</div>
   <ul id="grain-list"></ul>
 </aside>
@@ -190,7 +197,12 @@
   <section id="tab-grain" hidden>
     <div id="grain-bar">
       <span id="grain-title"></span>
-      <a id="grain-popout" target="_blank" rel="noopener">open in new tab ↗</a>
+      <div id="grain-actions">
+        <button id="grain-rename">rename</button>
+        <button id="grain-share">share</button>
+        <button id="grain-restart">restart</button>
+        <a id="grain-popout" target="_blank" rel="noopener">open in new tab ↗</a>
+      </div>
     </div>
     <iframe id="grain-frame" title="grain"></iframe>
   </section>
@@ -265,6 +277,11 @@
   let sidebarGrains = new Map();
   /** Currently-framed grain id, or null when a shell tab is showing. */
   let openGrainId = null;
+  /** The full instance object for the framed grain (for the grain-bar
+   *  actions: rename / share / restart). Null on the dashboard. */
+  let currentGrain = null;
+  /** Last dashboard tab shown, so "home" returns where you left off. */
+  let lastShellTab = "instances";
   let instanceNames = new Map();
   /** user_id -> handle (admin-visible; for non-admins it just contains `me`). */
   let userNames = new Map();
@@ -303,13 +320,65 @@
       nav.appendChild(a);
     }
   }
-  function showTab(name) {
+  // --- client-side routing -----------------------------------------
+  // The shell is a single page served at /shell/. We mirror the
+  // current view into the path (/shell/grain/<id> for a framed grain,
+  // /shell/<tab> for a dashboard tab) so reload and deep links land
+  // back on the same view. route_root serves index.html for any
+  // /shell/* path, so the server cooperates.
+  const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"];
+
+  function routeToPath(route) {
+    if (route.type === "grain") return "/shell/grain/" + encodeURIComponent(route.id);
+    if (route.tab && route.tab !== "instances") return "/shell/" + route.tab;
+    return "/shell/";
+  }
+  function parsePath() {
+    const p = location.pathname;
+    if (p === "/" || p === "/shell" || p === "/shell/") return { type: "tab", tab: "instances" };
+    const rest = p.replace(/^\/shell\/?/, "").replace(/\/$/, "");
+    if (rest.startsWith("grain/")) {
+      return { type: "grain", id: decodeURIComponent(rest.slice("grain/".length)) };
+    }
+    if (SHELL_TABS.includes(rest)) return { type: "tab", tab: rest };
+    return { type: "tab", tab: "instances" };
+  }
+  // mode: "push" (default) | "replace" | "none"
+  function setUrl(route, mode) {
+    if (mode === "none") return;
+    const path = routeToPath(route);
+    if (mode === "replace") { history.replaceState({}, "", path); return; }
+    if (path !== location.pathname) history.pushState({}, "", path);
+  }
+  // Render whatever the path says. Used on first load and on browser
+  // back/forward (popstate), where we must NOT push a new entry.
+  async function applyRoute(route, mode) {
+    if (route.type === "grain") {
+      let inst = sidebarGrains.get(route.id);
+      if (!inst) {
+        try {
+          const arr = await (await fetch("/api/instances")).json();
+          inst = arr.find((x) => x.id === route.id && x.route_url);
+        } catch { /* fall through to dashboard */ }
+      }
+      if (inst) { openGrain(inst, mode); return; }
+      showTab("instances", mode); // grain gone / no access
+      return;
+    }
+    showTab(route.tab, mode);
+  }
+  function goHome() { showTab(lastShellTab); }
+
+  function showTab(name, mode = "push") {
     // A shell tab takes over the main pane; drop out of any grain view.
     document.getElementById("tabviews").hidden = false;
     document.getElementById("tab-grain").hidden = true;
+    document.getElementById("nav").hidden = false;
     openGrainId = null;
+    currentGrain = null;
+    lastShellTab = name;
     markActiveGrain();
-    for (const t of ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"]) {
+    for (const t of SHELL_TABS) {
       const s = document.getElementById("tab-" + t);
       if (s) s.hidden = (t !== name);
     }
@@ -323,6 +392,7 @@
     if (name === "share-links") loadShareLinks();
     if (name === "powerbox") loadPowerbox();
     if (name === "users") loadUsers();
+    setUrl({ type: "tab", tab: name }, mode);
   }
 
   // --- sidebar: list framable grains, open one in the main pane -----
@@ -331,6 +401,7 @@
     for (const a of document.querySelectorAll("#grain-list a")) {
       a.classList.toggle("active", a.dataset.grain === openGrainId);
     }
+    document.getElementById("home-link").classList.toggle("active", openGrainId === null);
   }
 
   // Swap the main pane to an iframe of `inst`'s grain. The grain lives on
@@ -340,16 +411,25 @@
   // and point the iframe straight at the grain's /_handoff_redeem — the
   // iframe's first request carries the token in its URL, sets the
   // grain-scoped cookie, and lands on the grain. No session crosses origins.
-  async function openGrain(inst) {
+  async function openGrain(inst, mode = "push") {
     if (!inst || !inst.route_url) return;
     openGrainId = inst.id;
+    currentGrain = inst;
     const frame = document.getElementById("grain-frame");
     document.getElementById("grain-title").textContent = inst.name;
     document.getElementById("grain-popout").href = inst.route_url;
+    // Manage actions (rename / share / restart) only for owner/admin;
+    // a share-grantee just gets the framed grain + popout.
+    const canManage = inst.owner_id === me.id || me.is_admin;
+    for (const id of ["grain-rename", "grain-share", "grain-restart"]) {
+      document.getElementById(id).hidden = !canManage;
+    }
     document.getElementById("tabviews").hidden = true;
     document.getElementById("tab-grain").hidden = false;
+    document.getElementById("nav").hidden = true;
     for (const a of document.querySelectorAll("[data-tab]")) a.classList.remove("active");
     markActiveGrain();
+    setUrl({ type: "grain", id: inst.id }, mode);
     // Only (re)point the iframe when actually switching grains, so a
     // periodic sidebar refresh doesn't reload it under the user.
     if (frame.dataset.grainId === inst.id) return;
@@ -963,6 +1043,45 @@
     location.href = "/login";
   });
 
+  // --- grain-bar actions (owner/admin) -----------------------------
+  document.getElementById("grain-rename").addEventListener("click", async () => {
+    if (!currentGrain) return;
+    const next = prompt("Rename grain", currentGrain.name);
+    if (next == null) return;
+    const name = next.trim();
+    if (!name || name === currentGrain.name) return;
+    const r = await fetch(`/api/instances/${currentGrain.id}/rename`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (!r.ok) { alert((await r.json()).error || "rename failed"); return; }
+    currentGrain.name = name;
+    document.getElementById("grain-title").textContent = name;
+    loadSidebar();
+  });
+  document.getElementById("grain-share").addEventListener("click", () => {
+    if (currentGrain) openShare(currentGrain.id, currentGrain.name);
+  });
+  document.getElementById("grain-restart").addEventListener("click", async () => {
+    if (!currentGrain) return;
+    const btn = document.getElementById("grain-restart");
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "restarting…";
+    try {
+      await fetch(`/api/instances/${currentGrain.id}/restart`, { method: "POST" });
+    } finally {
+      btn.textContent = label;
+      btn.disabled = false;
+    }
+    loadSidebar();
+  });
+
+  // --- home navigation + back/forward ------------------------------
+  document.getElementById("home-link").addEventListener("click", (e) => { e.preventDefault(); goHome(); });
+  document.getElementById("title-home").addEventListener("click", () => goHome());
+  window.addEventListener("popstate", () => applyRoute(parsePath(), "none"));
+
   (async () => {
     me = await fetchMe();
     if (!me) return;
@@ -972,8 +1091,10 @@
     // Admins get a user-id → handle map populated up front so the
     // capabilities and audit tabs can resolve user-subjects (shares).
     if (me.is_admin) { try { await loadUsers(); } catch { /* ignore */ } }
-    loadSidebar();
-    showTab("instances");
+    // Load the sidebar first so a /shell/grain/<id> deep link can
+    // resolve its instance, then render whatever the URL points at.
+    await loadSidebar();
+    await applyRoute(parsePath(), "replace");
     setInterval(() => {
       loadSidebar();
       // Refresh the active tab in place; when a grain is framed no tab is

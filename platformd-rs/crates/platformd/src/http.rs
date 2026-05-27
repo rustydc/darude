@@ -159,12 +159,18 @@ async fn route_root(State(state): State<AppState>, req: Request<Body>) -> Respon
         }
         return html(INDEX_HTML);
     }
-    // /shell/<asset>
+    // /shell/<asset> — the auth pages are served unauthenticated.
     let name = path.trim_start_matches("/shell/");
-    match shell_asset(name) {
-        Some(body) => html(body),
-        None => err(StatusCode::NOT_FOUND, "not found"),
+    if let Some(body) = shell_asset(name) {
+        return html(body);
     }
+    // Otherwise treat it as a client-side route of the shell SPA
+    // (e.g. /shell/grain/<id> or /shell/<tab>) so a reload or a
+    // shared deep link lands on the same page. Gated like the root.
+    if session_user(&state, req.headers()).is_none() {
+        return redirect("/login");
+    }
+    html(INDEX_HTML)
 }
 
 #[derive(Deserialize)]
@@ -896,6 +902,16 @@ async fn route_api_apps_launch(
         // Single-grain legacy path: ad-hoc requires bindings for the
         // grain's unbound (no-from:) interface requires.
         let only = &launched[0];
+        // Honor the caller-supplied display name (the launch dialog's
+        // "display name" field). Multi-grain packages skip this — a
+        // single name across a cluster would be ambiguous. The DB
+        // write lands before the StartInstance below, so the
+        // supervisor reads the chosen name when it pushes the snapshot.
+        if let Some(name) = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(e) = crate::install::rename_instance(&state.db, &only.instance.instance_id, name) {
+                tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
+            }
+        }
         let grain = manifest
             .grain(&only.grain_id)
             .expect("launched grain is in manifest");
@@ -1183,6 +1199,48 @@ async fn route_api_instance_restart(
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
     }
+}
+
+#[derive(Deserialize)]
+struct RenamePayload {
+    name: String,
+}
+
+/// POST /api/instances/:id/rename — change a grain's display name.
+/// Owner-or-admin gated (same as restart/share). Writes the durable
+/// DB record and refreshes the read snapshot so the new name shows
+/// immediately.
+async fn route_api_instance_rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    Json(body): Json<RenamePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let owns = crate::owners::get_owner(&state.db, &instance_id)
+        .ok()
+        .flatten()
+        .as_deref() == Some(&user.id);
+    if !owns && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "not your instance");
+    }
+    let name = body.name.trim();
+    if name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "name required");
+    }
+    if name.chars().count() > 100 {
+        return err(StatusCode::BAD_REQUEST, "name too long (max 100)");
+    }
+    if let Err(e) = crate::install::rename_instance(&state.db, &instance_id, name) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.snapshot.rename(&instance_id, name);
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "id": instance_id, "name": name }),
+    )
 }
 
 async fn route_api_users_post(
@@ -2101,6 +2159,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id/restart",
             post(route_api_instance_restart),
+        )
+        .route(
+            "/api/instances/:instance_id/rename",
+            post(route_api_instance_rename),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
