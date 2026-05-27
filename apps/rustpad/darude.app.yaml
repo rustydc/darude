@@ -4,8 +4,9 @@ version: 0.1.0
 
 # Rustpad — collaborative code editor (real-time, OT-based) ported
 # from https://github.com/ekzhang/rustpad. Same shape as the wave
-# port: vendor upstream + a small start.sh wrapper. No persistence
-# (rustpad keeps state in memory per-pad).
+# port: vendor upstream + a small start.sh wrapper. start.sh sets
+# SQLITE_URI to a file on the per-instance state dir, so pads persist
+# across stop/restart (unset would be in-memory only).
 #
 # Identity: rustpad has no auth model — users type a nickname in the
 # UI. The platform's X-Darude-Display-Name header is available but
