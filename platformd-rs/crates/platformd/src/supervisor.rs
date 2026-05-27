@@ -463,9 +463,108 @@ impl Supervisor {
                 *s.pid.borrow_mut() = None;
                 *s.kill_deadline.borrow_mut() = None;
                 s.status_change.notify_waiters();
+                // Mirror Stopped into the read snapshot so /api/instances
+                // reflects a hibernated/stopped grain (start_instance and
+                // mark_ready are the only other writers).
+                sup.push_snapshot(&id);
             }
         });
 
+        Ok(())
+    }
+
+    /// User-initiated stop: SIGTERM the running child so the reap task
+    /// transitions it to Stopped, and mark Stopping so the UI reflects
+    /// it immediately. The hibernation sweep's SIGKILL escalation
+    /// covers a child that ignores SIGTERM. Idempotent — a grain with
+    /// no live pid is just marked Stopped. Unlike delete, the instance
+    /// stays installed and can be restarted.
+    pub fn stop_instance(&self, instance_id: &str) {
+        let Some(s) = self.state.borrow().get(instance_id).cloned() else {
+            return;
+        };
+        if let Some(pid) = *s.pid.borrow() {
+            *s.status.borrow_mut() = InstanceStatus::Stopping;
+            *s.kill_deadline.borrow_mut() = Some(std::time::Instant::now() + HIBERNATE_GRACE);
+            s.status_change.notify_waiters();
+            // SAFETY: kill(2) on a known pid; a benign failure (already
+            // exited) is fine — the reap task is authoritative.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        } else {
+            *s.status.borrow_mut() = InstanceStatus::Stopped;
+            s.status_change.notify_waiters();
+        }
+        self.push_snapshot(instance_id);
+    }
+
+    /// Permanently delete a grain. Kills the process, drops it from the
+    /// supervisor + snapshot, severs every capability into or out of it
+    /// (transitive — grantees and share-link redemptions lose access),
+    /// deletes its private control rows, and removes its on-disk state.
+    /// Irreversible.
+    pub fn delete_instance(&self, instance_id: &str) -> Result<()> {
+        // 1. Kill now — delete is destructive, no graceful drain. The
+        //    reap task spawned in start_instance still owns the child
+        //    handle and reaps the OS process; it finds no state below
+        //    and skips the status update.
+        if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            if let Some(pid) = *s.pid.borrow() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+        self.providers.unregister_instance(instance_id);
+        self.state.borrow_mut().remove(instance_id);
+        self.snapshot.remove(instance_id);
+
+        // 2. Sever every cap touching this instance — as object
+        //    (grantees' access) and as subject (its own outgoing
+        //    grants). Transitive sever takes descendants with it.
+        if let Ok(caps) = self.broker.list_capabilities() {
+            for c in caps {
+                if c.revoked_at.is_some() {
+                    continue;
+                }
+                if c.object_id == instance_id || c.subject_id == instance_id {
+                    let _ = self.broker.sever(&c.id, "instance deleted");
+                }
+            }
+        }
+
+        // 3. Delete the instance's private control rows. FK enforcement
+        //    is on, so children that REFERENCES app_instances
+        //    (instance_owners, user_consents) go before app_instances.
+        //    Capabilities are TEXT-keyed (not FK) and were severed, not
+        //    deleted, so share_tokens/sturdy_refs that reference them
+        //    stay valid rows pointing at dead caps.
+        let secret_like = format!("{instance_id}:%");
+        self.db.with(|c| -> Result<()> {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM instance_owners WHERE instance_id = ?1",
+                params![instance_id],
+            )?;
+            tx.execute(
+                "DELETE FROM user_consents WHERE instance_id = ?1",
+                params![instance_id],
+            )?;
+            tx.execute("DELETE FROM secrets WHERE name LIKE ?1", params![secret_like])?;
+            tx.execute("DELETE FROM objects WHERE id = ?1", params![instance_id])?;
+            tx.execute("DELETE FROM app_instances WHERE id = ?1", params![instance_id])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        // 4. On-disk state (instances/<id>/{state,run}).
+        let dir = self.data_dir.join("instances").join(instance_id);
+        if dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!("delete instance {instance_id}: rm state dir: {e}");
+            }
+        }
         Ok(())
     }
 

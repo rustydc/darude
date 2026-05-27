@@ -17,18 +17,27 @@
   * { box-sizing: border-box; }
   body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
   header { flex: none; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--card); display: flex; align-items: center; gap: 16px; }
-  header h1 { font-size: 14px; margin: 0; cursor: pointer; }
+  header h1 { font-size: 14px; margin: 0; cursor: pointer; flex: none; }
   header nav { display: flex; gap: 16px; }
   header nav[hidden] { display: none; }
   header nav a { color: var(--muted); text-decoration: none; font-size: 13px; cursor: pointer; }
   header nav a.active { color: var(--accent); font-weight: 600; }
   header .right { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted); }
+  /* grain controls hosted in the top bar (shown while a grain is framed) */
+  #grain-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 38vw; cursor: pointer; }
+  #grain-title-input { font: inherit; font-weight: 600; padding: 2px 6px; max-width: 38vw; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: var(--fg); }
+  #grain-popout { color: var(--muted); text-decoration: none; font-size: 12px; }
+  #grain-popout:hover { color: var(--accent); }
+  #grain-menu-wrap { position: relative; }
+  #grain-menu-btn { font-size: 15px; line-height: 1; padding: 3px 9px; }
+  #grain-menu:not([hidden]) { display: flex; flex-direction: column; }
+  #grain-menu { position: absolute; right: 0; top: calc(100% + 4px); min-width: 130px; padding: 4px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,0.18); z-index: 20; }
+  #grain-menu button { border: none; background: none; text-align: left; padding: 6px 10px; border-radius: 4px; width: 100%; font-size: 13px; }
+  #grain-menu button:hover { background: var(--bg); }
+  #grain-menu button.danger { color: var(--danger); }
   #layout { display: flex; flex: 1; min-height: 0; }
   #sidebar { flex: none; width: 220px; border-right: 1px solid var(--border); background: var(--card); overflow-y: auto; padding: 12px 0; }
-  #sidebar .sidebar-head { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 4px 16px; margin-top: 8px; }
-  #home-link { display: flex; align-items: center; gap: 8px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; font-weight: 600; }
-  #home-link:hover { background: var(--bg); }
-  #home-link.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  #sidebar .sidebar-head { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 4px 16px; }
   #grain-list { list-style: none; margin: 4px 0 0; padding: 0; }
   #grain-list a { display: flex; align-items: center; gap: 8px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
   #grain-list a:hover { background: var(--bg); }
@@ -42,12 +51,6 @@
   #tabviews { max-width: 1100px; width: 100%; margin: 0 auto; padding: 0 20px 24px; overflow-y: auto; flex: 1; }
   #tab-grain { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   #tab-grain[hidden] { display: none; }
-  #grain-bar { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--card); font-size: 13px; }
-  #grain-bar #grain-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  #grain-actions { margin-left: auto; flex: none; display: flex; align-items: center; gap: 8px; }
-  #grain-actions button[hidden] { display: none; }
-  #grain-actions a { color: var(--muted); text-decoration: none; font-size: 12px; }
-  #grain-actions a:hover { color: var(--accent); }
   #grain-frame { flex: 1; width: 100%; border: 0; background: var(--card); }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 24px 0 8px; }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -93,14 +96,25 @@
 <header>
   <h1 id="title-home" title="Darude home">Darude</h1>
   <nav id="nav"></nav>
+  <span id="grain-title" title="Click to rename" hidden></span>
+  <input id="grain-title-input" hidden />
   <div class="right">
+    <a id="grain-popout" target="_blank" rel="noopener" hidden>open in new tab ↗</a>
+    <div id="grain-menu-wrap" hidden>
+      <button id="grain-menu-btn" title="grain actions" aria-haspopup="true">☰</button>
+      <div id="grain-menu" hidden>
+        <button id="grain-share">share</button>
+        <button id="grain-restart">restart</button>
+        <button id="grain-stop">stop</button>
+        <button id="grain-delete" class="danger">delete</button>
+      </div>
+    </div>
     <span id="who">…</span>
     <button id="logout">logout</button>
   </div>
 </header>
 <div id="layout">
 <aside id="sidebar">
-  <a id="home-link" title="Darude dashboard">⌂ Darude</a>
   <div class="sidebar-head">grains</div>
   <ul id="grain-list"></ul>
 </aside>
@@ -195,15 +209,6 @@
   </div>
 
   <section id="tab-grain" hidden>
-    <div id="grain-bar">
-      <span id="grain-title"></span>
-      <div id="grain-actions">
-        <button id="grain-rename">rename</button>
-        <button id="grain-share">share</button>
-        <button id="grain-restart">restart</button>
-        <a id="grain-popout" target="_blank" rel="noopener">open in new tab ↗</a>
-      </div>
-    </div>
     <iframe id="grain-frame" title="grain"></iframe>
   </section>
 </main>
@@ -277,9 +282,11 @@
   let sidebarGrains = new Map();
   /** Currently-framed grain id, or null when a shell tab is showing. */
   let openGrainId = null;
-  /** The full instance object for the framed grain (for the grain-bar
-   *  actions: rename / share / restart). Null on the dashboard. */
+  /** The full instance object for the framed grain (drives the top-bar
+   *  grain title + actions menu). Null on the dashboard. */
   let currentGrain = null;
+  /** True while the grain title is in inline-rename edit mode. */
+  let renaming = false;
   /** Last dashboard tab shown, so "home" returns where you left off. */
   let lastShellTab = "instances";
   let instanceNames = new Map();
@@ -374,6 +381,7 @@
     document.getElementById("tabviews").hidden = false;
     document.getElementById("tab-grain").hidden = true;
     document.getElementById("nav").hidden = false;
+    showGrainControls(false);
     openGrainId = null;
     currentGrain = null;
     lastShellTab = name;
@@ -401,7 +409,20 @@
     for (const a of document.querySelectorAll("#grain-list a")) {
       a.classList.toggle("active", a.dataset.grain === openGrainId);
     }
-    document.getElementById("home-link").classList.toggle("active", openGrainId === null);
+  }
+
+  // Toggle the top-bar grain controls (title, popout, actions menu).
+  // `manage` gates the owner/admin-only bits (rename + menu).
+  function showGrainControls(show, manage) {
+    document.getElementById("grain-title").hidden = !show;
+    document.getElementById("grain-popout").hidden = !show;
+    document.getElementById("grain-menu-wrap").hidden = !(show && manage);
+    if (!show) {
+      // Leaving grain view: drop any half-open edit / menu.
+      renaming = false;
+      document.getElementById("grain-title-input").hidden = true;
+      document.getElementById("grain-menu").hidden = true;
+    }
   }
 
   // Swap the main pane to an iframe of `inst`'s grain. The grain lives on
@@ -418,12 +439,12 @@
     const frame = document.getElementById("grain-frame");
     document.getElementById("grain-title").textContent = inst.name;
     document.getElementById("grain-popout").href = inst.route_url;
-    // Manage actions (rename / share / restart) only for owner/admin;
-    // a share-grantee just gets the framed grain + popout.
+    // Management actions (rename via the title, plus the actions menu)
+    // are owner/admin-only; a share-grantee just gets the frame + popout.
     const canManage = inst.owner_id === me.id || me.is_admin;
-    for (const id of ["grain-rename", "grain-share", "grain-restart"]) {
-      document.getElementById(id).hidden = !canManage;
-    }
+    document.getElementById("grain-title").style.cursor = canManage ? "pointer" : "default";
+    document.getElementById("grain-title").title = canManage ? "Click to rename" : "";
+    showGrainControls(true, canManage);
     document.getElementById("tabviews").hidden = true;
     document.getElementById("tab-grain").hidden = false;
     document.getElementById("nav").hidden = true;
@@ -1043,42 +1064,90 @@
     location.href = "/login";
   });
 
-  // --- grain-bar actions (owner/admin) -----------------------------
-  document.getElementById("grain-rename").addEventListener("click", async () => {
-    if (!currentGrain) return;
-    const next = prompt("Rename grain", currentGrain.name);
-    if (next == null) return;
-    const name = next.trim();
-    if (!name || name === currentGrain.name) return;
+  // --- grain top-bar: inline rename ---------------------------------
+  // Clicking the grain title (owner/admin) swaps it for an input;
+  // Enter / blur commits, Escape cancels.
+  const grainTitleEl = document.getElementById("grain-title");
+  const grainTitleInput = document.getElementById("grain-title-input");
+  function beginRename() {
+    if (!currentGrain || renaming) return;
+    if (!(currentGrain.owner_id === me.id || me.is_admin)) return;
+    renaming = true;
+    grainTitleInput.value = currentGrain.name;
+    grainTitleEl.hidden = true;
+    grainTitleInput.hidden = false;
+    grainTitleInput.focus();
+    grainTitleInput.select();
+  }
+  function endRename() {
+    renaming = false;
+    grainTitleInput.hidden = true;
+    grainTitleEl.hidden = false;
+  }
+  async function commitRename() {
+    if (!renaming || !currentGrain) return;
+    const name = grainTitleInput.value.trim();
+    if (!name || name === currentGrain.name) { endRename(); return; }
     const r = await fetch(`/api/instances/${currentGrain.id}/rename`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ name }),
     });
-    if (!r.ok) { alert((await r.json()).error || "rename failed"); return; }
+    if (!r.ok) { alert((await r.json()).error || "rename failed"); endRename(); return; }
     currentGrain.name = name;
-    document.getElementById("grain-title").textContent = name;
+    grainTitleEl.textContent = name;
+    endRename();
     loadSidebar();
+  }
+  grainTitleEl.addEventListener("click", beginRename);
+  grainTitleInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commitRename(); }
+    else if (e.key === "Escape") { e.preventDefault(); endRename(); }
   });
+  grainTitleInput.addEventListener("blur", commitRename);
+
+  // --- grain top-bar: actions menu (hamburger) ----------------------
+  const grainMenu = document.getElementById("grain-menu");
+  function closeGrainMenu() { grainMenu.hidden = true; }
+  document.getElementById("grain-menu-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    grainMenu.hidden = !grainMenu.hidden;
+  });
+  // Click anywhere else dismisses the menu.
+  document.addEventListener("click", (e) => {
+    if (!grainMenu.hidden && !document.getElementById("grain-menu-wrap").contains(e.target)) {
+      closeGrainMenu();
+    }
+  });
+
   document.getElementById("grain-share").addEventListener("click", () => {
+    closeGrainMenu();
     if (currentGrain) openShare(currentGrain.id, currentGrain.name);
   });
   document.getElementById("grain-restart").addEventListener("click", async () => {
+    closeGrainMenu();
     if (!currentGrain) return;
-    const btn = document.getElementById("grain-restart");
-    const label = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "restarting…";
-    try {
-      await fetch(`/api/instances/${currentGrain.id}/restart`, { method: "POST" });
-    } finally {
-      btn.textContent = label;
-      btn.disabled = false;
-    }
+    await fetch(`/api/instances/${currentGrain.id}/restart`, { method: "POST" });
+    loadSidebar();
+  });
+  document.getElementById("grain-stop").addEventListener("click", async () => {
+    closeGrainMenu();
+    if (!currentGrain) return;
+    await fetch(`/api/instances/${currentGrain.id}/stop`, { method: "POST" });
+    loadSidebar();
+  });
+  document.getElementById("grain-delete").addEventListener("click", async () => {
+    closeGrainMenu();
+    if (!currentGrain) return;
+    if (!confirm(`Permanently delete "${currentGrain.name}"? This stops it and removes the grain, its capabilities, and its data. This cannot be undone.`)) return;
+    const id = currentGrain.id;
+    const r = await fetch(`/api/instances/${id}`, { method: "DELETE" });
+    if (!r.ok) { alert((await r.json()).error || "delete failed"); return; }
+    // The grain is gone — drop back to the dashboard and refresh.
+    goHome();
     loadSidebar();
   });
 
   // --- home navigation + back/forward ------------------------------
-  document.getElementById("home-link").addEventListener("click", (e) => { e.preventDefault(); goHome(); });
   document.getElementById("title-home").addEventListener("click", () => goHome());
   window.addEventListener("popstate", () => applyRoute(parsePath(), "none"));
 

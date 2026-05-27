@@ -1182,16 +1182,8 @@ async fn route_api_instance_restart(
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    // Owner-or-admin gating, same as the share endpoint.
-    let owns = crate::owners::get_owner(&state.db, &instance_id)
-        .ok()
-        .flatten()
-        .as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
         let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id.clone()));
@@ -1216,15 +1208,8 @@ async fn route_api_instance_rename(
     axum::extract::Path(instance_id): axum::extract::Path<String>,
     Json(body): Json<RenamePayload>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    let owns = crate::owners::get_owner(&state.db, &instance_id)
-        .ok()
-        .flatten()
-        .as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
     }
     let name = body.name.trim();
     if name.is_empty() {
@@ -1241,6 +1226,76 @@ async fn route_api_instance_rename(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "id": instance_id, "name": name }),
     )
+}
+
+/// Owner-or-admin gate shared by the stop/delete/restart/rename
+/// endpoints. Returns the session user on success, or an error
+/// Response to short-circuit with.
+fn require_instance_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    instance_id: &str,
+) -> Result<(), Response> {
+    let Some(user) = session_user(state, headers) else {
+        return Err(err(StatusCode::UNAUTHORIZED, "not logged in"));
+    };
+    let owns = crate::owners::get_owner(&state.db, instance_id)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(&user.id);
+    if !owns && !user.is_admin {
+        return Err(err(StatusCode::FORBIDDEN, "not your instance"));
+    }
+    Ok(())
+}
+
+/// POST /api/instances/:id/stop — terminate the running process
+/// (reversible; the grain stays installed and can be restarted).
+async fn route_api_instance_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(crate::state::SupervisorCmd::StopInstance(instance_id.clone()));
+        json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
+    } else {
+        err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
+    }
+}
+
+/// DELETE /api/instances/:id — permanently delete the grain (process,
+/// capabilities, control rows, on-disk state). Irreversible.
+async fn route_api_instance_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::DeleteInstance {
+            instance_id: instance_id.clone(),
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id })),
+        Ok(Err(msg)) => err(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
 }
 
 async fn route_api_users_post(
@@ -2163,6 +2218,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id/rename",
             post(route_api_instance_rename),
+        )
+        .route(
+            "/api/instances/:instance_id/stop",
+            post(route_api_instance_stop),
+        )
+        .route(
+            "/api/instances/:instance_id",
+            axum::routing::delete(route_api_instance_delete),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
