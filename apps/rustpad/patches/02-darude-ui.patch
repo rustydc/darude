@@ -1,0 +1,283 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index d2728a1..268b543 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,14 +1,12 @@
+-import { Box, Flex, HStack, Icon, Text, useToast } from "@chakra-ui/react";
++import { Box, Flex, Text, useToast } from "@chakra-ui/react";
+ import Editor from "@monaco-editor/react";
+ import { editor } from "monaco-editor/esm/vs/editor/editor.api";
+ import { useEffect, useRef, useState } from "react";
+-import { VscChevronRight, VscFolderOpened, VscGist } from "react-icons/vsc";
+ import useLocalStorageState from "use-local-storage-state";
+ 
+ import rustpadRaw from "../rustpad-server/src/rustpad.rs?raw";
+-import Footer from "./Footer";
+ import ReadCodeConfirm from "./ReadCodeConfirm";
+-import Sidebar from "./Sidebar";
++import StatusBar from "./StatusBar";
+ import animals from "./animals.json";
+ import languages from "./languages.json";
+ import Rustpad, { UserInfo } from "./rustpad";
+@@ -133,10 +131,6 @@ function App() {
+     }
+   }
+ 
+-  function handleDarkModeChange() {
+-    setDarkMode(!darkMode);
+-  }
+-
+   return (
+     <Flex
+       direction="column"
+@@ -145,69 +139,35 @@ function App() {
+       bgColor={darkMode ? "#1e1e1e" : "white"}
+       color={darkMode ? "#cbcaca" : "inherit"}
+     >
+-      <Box
+-        flexShrink={0}
+-        bgColor={darkMode ? "#333333" : "#e8e8e8"}
+-        color={darkMode ? "#cccccc" : "#383838"}
+-        textAlign="center"
+-        fontSize="sm"
+-        py={0.5}
+-      >
+-        Rustpad
+-      </Box>
+-      <Flex flex="1 0" minH={0}>
+-        <Sidebar
+-          documentId={id}
+-          connection={connection}
+-          darkMode={darkMode}
++      <ReadCodeConfirm
++        isOpen={readCodeConfirmOpen}
++        onClose={() => setReadCodeConfirmOpen(false)}
++        onConfirm={() => {
++          handleLoadSample(true);
++          setReadCodeConfirmOpen(false);
++        }}
++      />
++      <Box flex={1} minH={0}>
++        <Editor
++          theme={darkMode ? "vs-dark" : "vs"}
+           language={language}
+-          currentUser={{ name, hue }}
+-          users={users}
+-          onDarkModeChange={handleDarkModeChange}
+-          onLanguageChange={handleLanguageChange}
+-          onLoadSample={() => handleLoadSample(false)}
+-          onChangeName={(name) => name.length > 0 && setName(name)}
+-          onChangeColor={() => setHue(generateHue())}
+-        />
+-        <ReadCodeConfirm
+-          isOpen={readCodeConfirmOpen}
+-          onClose={() => setReadCodeConfirmOpen(false)}
+-          onConfirm={() => {
+-            handleLoadSample(true);
+-            setReadCodeConfirmOpen(false);
++          options={{
++            automaticLayout: true,
++            fontSize: 13,
+           }}
++          onMount={(editor) => setEditor(editor)}
+         />
+-
+-        <Flex flex={1} minW={0} h="100%" direction="column" overflow="hidden">
+-          <HStack
+-            h={6}
+-            spacing={1}
+-            color="#888888"
+-            fontWeight="medium"
+-            fontSize="13px"
+-            px={3.5}
+-            flexShrink={0}
+-          >
+-            <Icon as={VscFolderOpened} fontSize="md" color="blue.500" />
+-            <Text>documents</Text>
+-            <Icon as={VscChevronRight} fontSize="md" />
+-            <Icon as={VscGist} fontSize="md" color="purple.500" />
+-            <Text>{id}</Text>
+-          </HStack>
+-          <Box flex={1} minH={0}>
+-            <Editor
+-              theme={darkMode ? "vs-dark" : "vs"}
+-              language={language}
+-              options={{
+-                automaticLayout: true,
+-                fontSize: 13,
+-              }}
+-              onMount={(editor) => setEditor(editor)}
+-            />
+-          </Box>
+-        </Flex>
+-      </Flex>
+-      <Footer />
++      </Box>
++      <StatusBar
++        connection={connection}
++        darkMode={darkMode}
++        language={language}
++        currentUser={{ name, hue }}
++        users={users}
++        onLanguageChange={handleLanguageChange}
++        onChangeName={(name) => name.length > 0 && setName(name)}
++        onChangeColor={() => setHue(generateHue())}
++      />
+     </Flex>
+   );
+ }
+diff --git a/src/StatusBar.tsx b/src/StatusBar.tsx
+new file mode 100644
+index 0000000..fad6b9f
+--- /dev/null
++++ b/src/StatusBar.tsx
+@@ -0,0 +1,149 @@
++import {
++  Button,
++  Flex,
++  HStack,
++  Icon,
++  Input,
++  Popover,
++  PopoverArrow,
++  PopoverBody,
++  PopoverContent,
++  PopoverHeader,
++  PopoverTrigger,
++  Select,
++  Spacer,
++  Text,
++  VStack,
++} from "@chakra-ui/react";
++import { FaPalette } from "react-icons/fa";
++import { VscAccount } from "react-icons/vsc";
++
++import ConnectionStatus from "./ConnectionStatus";
++import languages from "./languages.json";
++import type { UserInfo } from "./rustpad";
++
++export type StatusBarProps = {
++  connection: "connected" | "disconnected" | "desynchronized";
++  darkMode: boolean;
++  language: string;
++  currentUser: UserInfo;
++  users: Record<number, UserInfo>;
++  onLanguageChange: (language: string) => void;
++  onChangeName: (name: string) => void;
++  onChangeColor: () => void;
++};
++
++function nameColor(hue: number, darkMode: boolean) {
++  return `hsl(${hue}, 90%, ${darkMode ? "70%" : "25%"})`;
++}
++
++// Bottom status bar: connection status on the left, and on the right an
++// "Active Users (N)" popover (lists everyone + lets you edit your own
++// name/color — the old sidebar's "Update Info") plus the language
++// picker. Replaces the sidebar, top bar, breadcrumb, and footer.
++function StatusBar({
++  connection,
++  darkMode,
++  language,
++  currentUser,
++  users,
++  onLanguageChange,
++  onChangeName,
++  onChangeColor,
++}: StatusBarProps) {
++  const others = Object.entries(users);
++  const activeCount = others.length + 1;
++  return (
++    <Flex
++      flexShrink={0}
++      align="center"
++      h={7}
++      px={3}
++      fontSize="sm"
++      borderTopWidth="1px"
++      borderColor={darkMode ? "#2d2d2d" : "#e8e8e8"}
++      bgColor={darkMode ? "#1e1e1e" : "white"}
++    >
++      <ConnectionStatus connection={connection} darkMode={darkMode} />
++      <Spacer />
++      <HStack spacing={2}>
++        <Popover placement="top-end" gutter={8}>
++          <PopoverTrigger>
++            <Button
++              size="xs"
++              variant="ghost"
++              leftIcon={<Icon as={VscAccount} />}
++              color={darkMode ? "#cccccc" : "#383838"}
++            >
++              Active Users ({activeCount})
++            </Button>
++          </PopoverTrigger>
++          <PopoverContent
++            width="260px"
++            bgColor={darkMode ? "#333333" : "white"}
++            borderColor={darkMode ? "#464647" : "gray.200"}
++            color={darkMode ? "#cccccc" : "inherit"}
++          >
++            <PopoverArrow bgColor={darkMode ? "#333333" : "white"} />
++            <PopoverHeader
++              fontWeight="semibold"
++              borderColor={darkMode ? "#464647" : "gray.200"}
++            >
++              Active Users ({activeCount})
++            </PopoverHeader>
++            <PopoverBody>
++              <VStack align="stretch" spacing={3}>
++                <HStack>
++                  <Icon as={VscAccount} />
++                  <Input
++                    size="sm"
++                    flex={1}
++                    value={currentUser.name}
++                    maxLength={25}
++                    fontWeight="medium"
++                    color={nameColor(currentUser.hue, darkMode)}
++                    onChange={(event) => onChangeName(event.target.value)}
++                  />
++                  <Button
++                    size="sm"
++                    leftIcon={<FaPalette />}
++                    colorScheme={darkMode ? "whiteAlpha" : "gray"}
++                    onClick={onChangeColor}
++                    title="Change your color"
++                  >
++                    Color
++                  </Button>
++                </HStack>
++                {others.map(([id, info]) => (
++                  <HStack key={id} px={1}>
++                    <Icon as={VscAccount} />
++                    <Text fontWeight="medium" color={nameColor(info.hue, darkMode)}>
++                      {info.name}
++                    </Text>
++                  </HStack>
++                ))}
++              </VStack>
++            </PopoverBody>
++          </PopoverContent>
++        </Popover>
++        <Select
++          size="xs"
++          variant="filled"
++          width="auto"
++          value={language}
++          onChange={(event) => onLanguageChange(event.target.value)}
++          bgColor={darkMode ? "#3c3c3c" : undefined}
++          color={darkMode ? "#cccccc" : undefined}
++        >
++          {languages.map((lang) => (
++            <option key={lang} value={lang} style={{ color: "black" }}>
++              {lang}
++            </option>
++          ))}
++        </Select>
++      </HStack>
++    </Flex>
++  );
++}
++
++export default StatusBar;

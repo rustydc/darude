@@ -38,7 +38,14 @@ fi
 # whole workspace read-only, so cd into the app dir directly.
 cd "$APP"
 
-PORT="$PORT" RUST_LOG=info "$SERVER" &
+# Persist pads to the per-instance state dir so documents survive a
+# stop/restart. DARUDE_STATE_DIR (/darude/state) is a read-write bind
+# mount that only `delete` purges. Upstream rustpad keys persistence
+# off SQLITE_URI; unset means in-memory only (lost when the process
+# exits). rustpad's Database::new sets create_if_missing, so the file
+# is created on first launch.
+STATE_DIR="${DARUDE_STATE_DIR:-/darude/state}"
+PORT="$PORT" RUST_LOG=info SQLITE_URI="sqlite://${STATE_DIR}/rustpad.db" "$SERVER" &
 SERVER_PID=$!
 
 for _ in $(seq 1 60); do
