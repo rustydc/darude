@@ -255,6 +255,14 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("apps/rustpad"),
     );
+    // Immich — self-hosted photos as a single compose grain. Launchable
+    // from the shell; actually running it needs a host with a rootless
+    // container engine (see the manifest + crates/compose-runner).
+    let _ = install::install_app(
+        db,
+        workspace_root,
+        &workspace_root.join("platformd-rs/crates/apps/immich"),
+    );
     // The agent — the provider+enforcer+chat trio plus the three tool
     // grains (web search/fetch, code exec) as one multi-grain package.
     // Launching it brings up the whole wired cluster and auto-offers
@@ -290,7 +298,8 @@ fn maybe_seed_defaults(
     );
     tracing::info!(
         "seed: catalog populated (agent + provider + enforcer + llm-fake + \
-         basic-chat + web-fetch + web-search + code-exec + wave + rustpad packages)"
+         basic-chat + web-fetch + web-search + code-exec + wave + rustpad + \
+         immich packages)"
     );
     Ok(())
 }
