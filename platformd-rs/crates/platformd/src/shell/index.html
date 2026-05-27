@@ -697,7 +697,10 @@
     appsCache = await r.json();
     const tbody = document.querySelector("#apps-table tbody");
     tbody.innerHTML = "";
-    for (const a of appsCache) {
+    // Hide building-block packages (the bundled provider/enforcer/
+    // chat/tool grains). They stay launchable via the API for the
+    // e2e suite; users launch top-level apps like the agent.
+    for (const a of appsCache.filter((a) => !a.hidden)) {
       const provides = (a.provides || []).join(", ") || "—";
       // Requires display: list each logical→interface pair, marking
       // ones that auto-bind so the user knows what's prompted vs.

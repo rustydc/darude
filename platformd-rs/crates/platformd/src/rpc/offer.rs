@@ -84,10 +84,12 @@ pub async fn offer_cap(
     // explicitly pick `accept_cap.v1` to chain receivers (e.g. an
     // automation grain that introduces caps to a chat on the
     // user's behalf), but defaulting to it would surprise.
-    let manifest = read_manifest_for_instance(db, &source)
+    let (manifest, source_grain_id) = read_manifest_and_grain_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
-    let advertised: Vec<&str> = manifest
-        .primary_grain()
+    let source_grain = manifest
+        .grain(&source_grain_id)
+        .unwrap_or_else(|| manifest.primary_grain());
+    let advertised: Vec<&str> = source_grain
         .provides
         .iter()
         .map(|p| p.interface.as_str())
@@ -113,9 +115,26 @@ pub async fn offer_cap(
     // 2. Target's accept_cap (the receiver). The source cap is NOT
     // pulled raw — we wrap it in a caretaker below so all the
     // standard broker plumbing (audit, sever, save) applies.
-    let target_accept_hook = providers
-        .get(&target, "accept_cap.v1")
-        .ok_or_else(|| anyhow!("target {target} does not provide accept_cap.v1"))?;
+    //
+    // Make sure the receiver is up first: auto-offer at launch fires
+    // right after the grains are told to start, possibly before the
+    // chat grain finished its handshake, and the manual powerbox path
+    // may target a hibernated grain. ensure_running waits for Ready;
+    // we then poll the registry briefly because accept_cap.v1
+    // registration can lag the readiness signal by a beat.
+    starter.ensure_running(&target).await.ok();
+    let target_accept_hook = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(hook) = providers.get(&target, "accept_cap.v1") {
+                break hook;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!("target {target} does not provide accept_cap.v1"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
 
     // 3. Record a broker grant so the introduction shows up in the
     // audit trail and the user can revoke it later. Keyed by
@@ -990,6 +1009,34 @@ fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
             .ok();
         Ok(n.filter(|s| !s.is_empty()))
     })
+}
+
+/// The grain id an instance runs. Multi-grain packages instantiate
+/// each grain as its own row; callers that need the instance's actual
+/// `provides`/`requires` must resolve THIS grain, not the manifest's
+/// primary grain. NULL (pre-multigrain rows) → the default "main".
+pub fn read_grain_id_for_instance(db: &Db, instance_id: &str) -> Result<String> {
+    db.with(|c| -> Result<String> {
+        let g: Option<String> = c.query_row(
+            "SELECT grain_id FROM app_instances WHERE id = ?1",
+            rusqlite::params![instance_id],
+            |r| r.get(0),
+        )?;
+        Ok(g.unwrap_or_else(|| crate::manifest::DEFAULT_GRAIN_ID.to_string()))
+    })
+}
+
+/// Resolve the GrainConfig an instance actually runs: its manifest +
+/// the grain matching the instance's stored grain_id. Falls back to
+/// the primary grain if the stored id is missing from the manifest.
+pub fn read_manifest_and_grain_for_instance(
+    db: &Db,
+    instance_id: &str,
+) -> Result<(Manifest, String)> {
+    let manifest = read_manifest_for_instance(db, instance_id)?;
+    let grain_id = read_grain_id_for_instance(db, instance_id)
+        .unwrap_or_else(|_| manifest.primary_grain().id.clone());
+    Ok((manifest, grain_id))
 }
 
 pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {

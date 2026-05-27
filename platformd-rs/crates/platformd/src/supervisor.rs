@@ -733,6 +733,7 @@ mod tests {
     fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         GrainConfig {
             id: "main".into(),
+            name: None,
             auto_start: true,
             runtime: RuntimeSpec::Command {
                 command: vec!["/bin/true".into()],
@@ -743,6 +744,7 @@ mod tests {
             requires: BTreeMap::new(),
             permissions: vec![],
             hibernate,
+            offer_to: None,
         }
     }
 
@@ -751,6 +753,7 @@ mod tests {
             id: "test-app".into(),
             name: "Test".into(),
             version: "0.0.0".into(),
+            hidden: false,
             grains: vec![dummy_grain(hibernate)],
         }
     }

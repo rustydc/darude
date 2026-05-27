@@ -2,6 +2,10 @@ id: llm-openai-provider
 name: OpenAI Provider
 version: 0.3.0
 
+# Hidden building block: bundled into the `agent` package (where it
+# gains a key-entry web UI). Not a standalone user app.
+hidden: true
+
 # The production llm.chat.v1 provider: holds OPENAI_API_KEY + egress.
 # agent() dispatch is wired through darude-runtime's introspect layer
 # (the vendored capnp's runtime SchemaLoader), so injected OpaqueCaps

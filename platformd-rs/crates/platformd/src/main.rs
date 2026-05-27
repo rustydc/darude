@@ -245,15 +245,21 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("apps/rustpad"),
     );
-    // chat-stack — the provider+enforcer+chat trio as one multi-grain
-    // package. Launching it brings up the whole wired cluster in one
-    // click (see launch_auto_start_grains); no powerbox step.
+    // The agent — the provider+enforcer+chat trio plus the three tool
+    // grains (web search/fetch, code exec) as one multi-grain package.
+    // Launching it brings up the whole wired cluster and auto-offers
+    // the tools into the chat (see launch_auto_start_grains + the
+    // launch handler's offer_to pass); no powerbox step. This is the
+    // top-level chat app users launch; the building-block packages
+    // above are hidden from the shell's Apps tab.
     let _ = install::install_app(
         db,
         workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/chat-stack"),
+        &workspace_root.join("platformd-rs/crates/apps/agent"),
     );
-    // Agent tools: offer these caps to a chat via the powerbox.
+    // Agent tool grains, also installed standalone (hidden) so the
+    // agent's command paths resolve and advanced users can offer them
+    // to other grains via the powerbox.
     let _ = install::install_app(
         db,
         workspace_root,
@@ -264,8 +270,7 @@ fn maybe_seed_defaults(
         workspace_root,
         &workspace_root.join("platformd-rs/crates/apps/web-search"),
     );
-    // code-exec — Monty Python sandbox; offer it to a chat so the
-    // agent can script its tools. Built on its own 1.95 workspace
+    // code-exec — Monty Python sandbox. Built on its own 1.95 workspace
     // (cargo +1.95.0 build --release in crates/apps/code-exec).
     let _ = install::install_app(
         db,
@@ -273,8 +278,8 @@ fn maybe_seed_defaults(
         &workspace_root.join("platformd-rs/crates/apps/code-exec"),
     );
     tracing::info!(
-        "seed: catalog populated (provider + enforcer + llm-fake + basic-chat + \
-         chat-stack + web-fetch + web-search + wave + rustpad packages)"
+        "seed: catalog populated (agent + provider + enforcer + llm-fake + \
+         basic-chat + web-fetch + web-search + code-exec + wave + rustpad packages)"
     );
     Ok(())
 }

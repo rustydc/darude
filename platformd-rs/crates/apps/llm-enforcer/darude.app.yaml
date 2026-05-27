@@ -2,6 +2,10 @@ id: llm-enforcer
 name: LLM Enforcer
 version: 0.1.0
 
+# Hidden building block: bundled into the `agent` package; not a
+# standalone user app.
+hidden: true
+
 runtime:
   type: command
   command: ["{{workspace}}/platformd-rs/target/release/llm-enforcer"]

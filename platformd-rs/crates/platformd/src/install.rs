@@ -211,7 +211,8 @@ pub fn launch_auto_start_grains(
     let mut launched: Vec<LaunchedGrain> = Vec::new();
     let mut instance_of: BTreeMap<String, String> = BTreeMap::new();
     for grain in pkg.manifest.auto_start_grains() {
-        let inst = create_instance(db, pkg, data_dir, Some(&pkg.manifest.id), &grain.id)?;
+        let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
+        let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id)?;
         let _ = crate::owners::set_owner(db, &inst.instance_id, owner_id);
         instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
