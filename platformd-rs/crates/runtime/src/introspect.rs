@@ -295,6 +295,7 @@ pub fn value_to_struct(builder: &mut dynamic_struct::Builder, value: &Value) -> 
 fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Result<()> {
     let field = builder.get_schema().get_field_by_name(name).map_err(ce)?;
     let ty = field.get_type();
+    tracing::info!(field = %name, ty = ?ty.which(), "set_field: enter");
     match ty.which() {
         TypeVariant::Void => Ok(()),
         TypeVariant::Bool => set_scalar(builder, field, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true)))),
