@@ -536,7 +536,7 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
         Struct(rbs) => {
             let s: StructSchema = rbs.into();
             let schema_id = s.get_proto().get_id();
-            tracing::debug!(
+            tracing::info!(
                 schema_id = format!("{:#x}", schema_id),
                 expected_opaque_cap = format!("{:#x}", OPAQUE_CAP_TYPE_ID),
                 matches = (schema_id == OPAQUE_CAP_TYPE_ID),
@@ -550,7 +550,7 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
             // against. Drop those rather than send a half-formed cap.
             if schema_id == OPAQUE_CAP_TYPE_ID {
                 let cap_ref = jv.as_str();
-                tracing::debug!(
+                tracing::info!(
                     "json_to_field_value: OpaqueCap field, cap_ref={:?}",
                     cap_ref
                 );
@@ -572,7 +572,7 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
                     );
                     return None;
                 }
-                tracing::debug!(
+                tracing::info!(
                     "json_to_field_value: forwarding cap-ref {} (label={}, iface_id={:#x}, schema_len={})",
                     cap_ref, entry.label, entry.interface_id, entry.schema.len()
                 );
