@@ -373,11 +373,33 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
                 Ok(())
             }
         },
-        TypeVariant::AnyPointer => {
-            // No schema to interpret an AnyPointer param; leave unset so
-            // a method with an optional any-pointer arg still dispatches.
-            Ok(())
-        }
+        TypeVariant::AnyPointer => match v {
+            // capnp Rust's introspect layer reports schema-untyped
+            // `:Capability` slots as AnyPointer (the TypeVariant
+            // ::Capability arm is only used for typed-interface
+            // fields). Bind via the any_pointer Builder's
+            // set_as_capability so a Value::Cap routed into an
+            // untyped cap slot (e.g. OpaqueCap.cap, restorable.cap)
+            // actually lands in the message's cap table.
+            Value::Cap(c) => {
+                tracing::info!(
+                    field = %name,
+                    cap_iface_id = format!("{:#x}", c.interface_id()),
+                    "set_field: writing capability via any_pointer"
+                );
+                let dynamic_value::Builder::AnyPointer(mut ap) =
+                    builder.reborrow().init(field).map_err(ce)?
+                else {
+                    bail!("field `{name}`: init did not return an AnyPointer builder");
+                };
+                ap.set_as_capability(c.add_ref());
+                Ok(())
+            }
+            // No schema to interpret a non-cap AnyPointer param;
+            // leave unset so a method with an optional any-pointer
+            // arg still dispatches.
+            _ => Ok(()),
+        },
     }
 }
 
