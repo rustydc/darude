@@ -344,6 +344,8 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
     // drop every borrow of `st` before the await.
     let args_value = json_to_struct_value(args_json, param_schema, st);
 
+    let started = std::time::Instant::now();
+    tracing::info!(tool = %name, cap = %cap_id, "agent dispatch: start");
     let result = match introspect::dynamic_call(
         &*hook,
         interface_id,
@@ -355,8 +357,20 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
     .await
     {
         Ok(v) => v,
-        Err(e) => return json!({ "error": e.to_string() }),
+        Err(e) => {
+            tracing::warn!(
+                tool = %name, cap = %cap_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "agent dispatch: failed: {e}"
+            );
+            return json!({ "error": e.to_string() });
+        }
     };
+    tracing::info!(
+        tool = %name, cap = %cap_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "agent dispatch: done"
+    );
 
     result_to_json(result, st)
 }

@@ -265,6 +265,11 @@ async fn dispatch<T: monty::ResourceTracker>(
         .ok_or_else(|| format!("result schema for `{}` not loaded", call.function_name))?;
 
     let args = build_args(param_schema, call)?;
+    let started = std::time::Instant::now();
+    tracing::info!(
+        cap = %cap.name, method = %call.function_name,
+        "code-exec dispatch: start"
+    );
     let result = introspect::dynamic_call(
         &*cap.hook,
         cap.interface_id,
@@ -274,7 +279,19 @@ async fn dispatch<T: monty::ResourceTracker>(
         &args,
     )
     .await
-    .map_err(|e| format!("{}.{} failed: {e}", cap.name, call.function_name))?;
+    .map_err(|e| {
+        tracing::warn!(
+            cap = %cap.name, method = %call.function_name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "code-exec dispatch: failed: {e}"
+        );
+        format!("{}.{} failed: {e}", cap.name, call.function_name)
+    })?;
+    tracing::info!(
+        cap = %cap.name, method = %call.function_name,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "code-exec dispatch: done"
+    );
 
     Ok(value_to_monty(&unwrap_result(result_schema, result)))
 }

@@ -86,15 +86,22 @@ impl rustpad_v1::Server for RustpadBridge {
         let http = self.http.clone();
         Promise::from_future(async move {
             let url = format!("http://{RUSTPAD_HOST}/api/text/{PAD_ID}");
-            let resp = http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("rustpad GET: {e}")))?;
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("rustpad GET body: {e}")))?;
+            let started = std::time::Instant::now();
+            tracing::info!(url = %url, "rustpad get_text: start");
+            let resp = http.get(&url).send().await.map_err(|e| {
+                tracing::warn!(url = %url, "rustpad get_text: send failed: {e}");
+                capnp::Error::failed(format!("rustpad GET: {e}"))
+            })?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(|e| {
+                tracing::warn!(url = %url, "rustpad get_text: body read failed: {e}");
+                capnp::Error::failed(format!("rustpad GET body: {e}"))
+            })?;
+            tracing::info!(
+                url = %url, status = %status.as_u16(), len = text.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "rustpad get_text: done"
+            );
             results.get().set_text(&text);
             Ok(())
         })
@@ -107,9 +114,20 @@ impl rustpad_v1::Server for RustpadBridge {
     ) -> Promise<(), capnp::Error> {
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         Promise::from_future(async move {
-            append_text_via_ws(PAD_ID, &text)
-                .await
-                .map_err(|e| capnp::Error::failed(e.to_string()))
+            let started = std::time::Instant::now();
+            tracing::info!(len = text.len(), "rustpad append_text: start");
+            let r = append_text_via_ws(PAD_ID, &text).await;
+            match &r {
+                Ok(()) => tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "rustpad append_text: done"
+                ),
+                Err(e) => tracing::warn!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "rustpad append_text: failed: {e}"
+                ),
+            }
+            r.map_err(|e| capnp::Error::failed(e.to_string()))
         })
     }
 
@@ -119,9 +137,12 @@ impl rustpad_v1::Server for RustpadBridge {
         mut results: rustpad_v1::OpenWriterResults,
     ) -> Promise<(), capnp::Error> {
         Promise::from_future(async move {
-            let writer = WriterImpl::open(PAD_ID)
-                .await
-                .map_err(|e| capnp::Error::failed(format!("open writer: {e}")))?;
+            tracing::info!("rustpad open_writer: start");
+            let writer = WriterImpl::open(PAD_ID).await.map_err(|e| {
+                tracing::warn!("rustpad open_writer: failed: {e}");
+                capnp::Error::failed(format!("open writer: {e}"))
+            })?;
+            tracing::info!("rustpad open_writer: ready");
             let cap: text_writer::Client = capnp_rpc::new_client(writer);
             results.get().set_writer(cap);
             Ok(())
@@ -135,9 +156,12 @@ impl rustpad_v1::Server for RustpadBridge {
     ) -> Promise<(), capnp::Error> {
         let listener = pry!(pry!(params.get()).get_listener());
         Promise::from_future(async move {
-            let sub = ListenSubscription::open(PAD_ID, listener)
-                .await
-                .map_err(|e| capnp::Error::failed(format!("listen: {e}")))?;
+            tracing::info!("rustpad listen: start");
+            let sub = ListenSubscription::open(PAD_ID, listener).await.map_err(|e| {
+                tracing::warn!("rustpad listen: failed: {e}");
+                capnp::Error::failed(format!("listen: {e}"))
+            })?;
+            tracing::info!("rustpad listen: subscribed");
             let cap: subscription::Client = capnp_rpc::new_client(sub);
             results.get().set_subscription(cap);
             Ok(())
@@ -145,50 +169,77 @@ impl rustpad_v1::Server for RustpadBridge {
     }
 }
 
+/// Upper bound on each WS-read phase. rustpad-server's "send History
+/// on connect" depends on it being live and not stuck — without a
+/// timeout a stalled server (or a missing History for an empty pad)
+/// silently hangs the bridge, which silently hangs the agent.
+const WS_PHASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Open a one-shot WS to rustpad-server, walk the initial History,
 /// send a single Edit op (retain(len) + insert(text)), wait for the
 /// broadcast echo, and close.
 async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
     let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
+    tracing::debug!(url = %url, "append_text_via_ws: connecting");
+    let (ws, _) = tokio::time::timeout(WS_PHASE_TIMEOUT, tokio_tungstenite::connect_async(&url))
         .await
+        .map_err(|_| anyhow!("connect ws {url}: timed out after {:?}", WS_PHASE_TIMEOUT))?
         .with_context(|| format!("connect ws {url}"))?;
     let (mut tx, mut rx) = ws.split();
+    tracing::debug!("append_text_via_ws: connected, awaiting History");
 
     // Walk inbound messages until we've seen the initial History.
     // rustpad-server sends Identity first, then (after a moment)
     // a History containing every op so far. After that it'd send
     // Language / UserInfo / etc. We read History to learn the
     // current revision + document length.
-    let mut current_len: u64 = 0;
-    let mut revision: usize = 0;
-    let mut got_history = false;
-    while let Some(msg) = rx.next().await {
-        let msg = msg.with_context(|| "ws read")?;
-        let Message::Text(s) = msg else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
-            // rustpad occasionally sends shapes we don't model
-            // (e.g. user info we don't care about); ignore.
-            continue;
-        };
-        if let ServerMsg::History { start, operations } = parsed {
-            let mut composed = OperationSeq::default();
-            for u in &operations {
-                composed = composed
-                    .compose(&u.operation)
-                    .map_err(|e| anyhow!("compose history op: {e}"))?;
+    let history_phase = async {
+        let mut msgs_seen = 0u32;
+        while let Some(msg) = rx.next().await {
+            msgs_seen += 1;
+            let msg = msg.with_context(|| "ws read")?;
+            let Message::Text(s) = msg else {
+                tracing::trace!("history phase: skipping non-text frame");
+                continue;
+            };
+            let parsed = match serde_json::from_str::<ServerMsg>(&s) {
+                Ok(p) => p,
+                Err(e) => {
+                    // rustpad occasionally sends shapes we don't model
+                    // (e.g. user info we don't care about); log so a
+                    // protocol drift shows up in tracing.
+                    tracing::trace!("history phase: unrecognized frame ({e}): {s}");
+                    continue;
+                }
+            };
+            tracing::trace!("history phase: {:?}", &parsed);
+            if let ServerMsg::History { start, operations } = parsed {
+                let mut composed = OperationSeq::default();
+                for u in &operations {
+                    composed = composed
+                        .compose(&u.operation)
+                        .map_err(|e| anyhow!("compose history op: {e}"))?;
+                }
+                let current_len = composed.target_len() as u64;
+                let revision = start + operations.len();
+                tracing::debug!(
+                    msgs_seen, current_len, revision,
+                    "history phase: got History"
+                );
+                return Ok::<(u64, usize), anyhow::Error>((current_len, revision));
             }
-            current_len = composed.target_len() as u64;
-            revision = start + operations.len();
-            got_history = true;
-            break;
         }
-    }
-    if !got_history {
-        return Err(anyhow!("ws closed before History"));
-    }
+        Err(anyhow!("ws closed after {msgs_seen} frames before sending History"))
+    };
+    let (current_len, revision) = match tokio::time::timeout(WS_PHASE_TIMEOUT, history_phase).await {
+        Ok(r) => r?,
+        Err(_) => {
+            return Err(anyhow!(
+                "append_text: timed out after {:?} waiting for History (rustpad-server didn't send one — empty pad?)",
+                WS_PHASE_TIMEOUT
+            ));
+        }
+    };
 
     // retain(current_len) + insert(text) puts the text at end.
     let mut op = OperationSeq::default();
@@ -199,21 +250,36 @@ async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
         operation: op,
     };
     let payload = serde_json::to_string(&edit)?;
+    tracing::debug!(revision, "append_text_via_ws: sending Edit");
     tx.send(Message::Text(payload.into()))
         .await
         .with_context(|| "ws send edit")?;
 
     // Wait for our op to come back in a History broadcast.
     let target_rev = revision + 1;
-    while let Some(msg) = rx.next().await {
-        let msg = msg.with_context(|| "ws read echo")?;
-        let Message::Text(s) = msg else { continue };
-        let Ok(ServerMsg::History { start, operations }) = serde_json::from_str::<ServerMsg>(&s)
-        else {
-            continue;
-        };
-        if start + operations.len() >= target_rev {
-            break;
+    let echo_phase = async {
+        while let Some(msg) = rx.next().await {
+            let msg = msg.with_context(|| "ws read echo")?;
+            let Message::Text(s) = msg else { continue };
+            let Ok(ServerMsg::History { start, operations }) =
+                serde_json::from_str::<ServerMsg>(&s)
+            else {
+                continue;
+            };
+            if start + operations.len() >= target_rev {
+                tracing::debug!(target_rev, "append_text_via_ws: echo received");
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+        Err(anyhow!("ws closed before echo of revision {target_rev}"))
+    };
+    match tokio::time::timeout(WS_PHASE_TIMEOUT, echo_phase).await {
+        Ok(r) => r?,
+        Err(_) => {
+            return Err(anyhow!(
+                "append_text: timed out after {:?} waiting for echo of rev {target_rev}",
+                WS_PHASE_TIMEOUT
+            ));
         }
     }
     // Drop the tx/rx half; tungstenite sends a close frame.
