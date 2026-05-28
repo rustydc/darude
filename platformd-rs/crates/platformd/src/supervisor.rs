@@ -359,8 +359,12 @@ impl Supervisor {
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
         if is_compose {
-            // Rootless podman has no systemd user session in here; pin a
-            // runtime dir under the writable run mount.
+            // Compose grains bind state at its real host path, so the
+            // /darude/state default bwrap sets for HOME would point at a
+            // dir that doesn't exist inside the sandbox; podman lstats
+            // HOME ("cannot resolve /darude/state: no such file") and
+            // dies. Pin HOME + a runtime dir at the real bind paths.
+            env.push(("HOME".into(), state_base.clone()));
             env.push(("XDG_RUNTIME_DIR".into(), run_base.clone()));
         }
         for (k, v) in read_instance_secrets(&self.db, &row.id)? {
