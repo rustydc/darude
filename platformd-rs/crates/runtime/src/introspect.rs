@@ -295,7 +295,21 @@ pub fn value_to_struct(builder: &mut dynamic_struct::Builder, value: &Value) -> 
 fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Result<()> {
     let field = builder.get_schema().get_field_by_name(name).map_err(ce)?;
     let ty = field.get_type();
-    tracing::info!(field = %name, ty = ?ty.which(), "set_field: enter");
+    let ty_name = match ty.which() {
+        TypeVariant::Void => "Void",
+        TypeVariant::Bool => "Bool",
+        TypeVariant::Int8 | TypeVariant::Int16 | TypeVariant::Int32 | TypeVariant::Int64 => "Int",
+        TypeVariant::UInt8 | TypeVariant::UInt16 | TypeVariant::UInt32 | TypeVariant::UInt64 => "UInt",
+        TypeVariant::Float32 | TypeVariant::Float64 => "Float",
+        TypeVariant::Text => "Text",
+        TypeVariant::Data => "Data",
+        TypeVariant::Enum(_) => "Enum",
+        TypeVariant::Struct(_) => "Struct",
+        TypeVariant::List(_) => "List",
+        TypeVariant::Capability => "Capability",
+        TypeVariant::AnyPointer => "AnyPointer",
+    };
+    tracing::info!(field = %name, ty = %ty_name, "set_field: enter");
     match ty.which() {
         TypeVariant::Void => Ok(()),
         TypeVariant::Bool => set_scalar(builder, field, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true)))),
