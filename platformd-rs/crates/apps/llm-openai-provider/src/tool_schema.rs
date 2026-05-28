@@ -26,7 +26,9 @@ use serde_json::{json, Map, Value};
 /// Schema id of `introspectable.OpaqueCap`. Anywhere this struct
 /// appears in a tool's params, the model passes a cap-ref string and
 /// the dispatcher resolves it from the agent loop's `cap_registry`.
-const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Owned as HasTypeId>::TYPE_ID;
+/// (Structs implement HasTypeId on Reader/Builder, not on Owned, so
+/// we go through Reader with an arbitrary 'static lifetime.)
+const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Reader<'static> as HasTypeId>::TYPE_ID;
 
 /// Build the OpenAI tool definition for one method named
 /// `<prefix>_<method_name>`, or `None` if the method can't be lowered

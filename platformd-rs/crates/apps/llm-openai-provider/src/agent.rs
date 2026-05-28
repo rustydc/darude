@@ -42,7 +42,9 @@ const CAP_REF_PREFIX: &str = "cap://";
 /// Schema id of `introspectable.OpaqueCap`. When the model passes a
 /// cap-ref string into an OpaqueCap-typed field we look the id up in
 /// `cap_registry` and synthesize a Value::Struct from the entry.
-const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Owned as HasTypeId>::TYPE_ID;
+/// (Structs implement HasTypeId on Reader/Builder, not on Owned, so
+/// we go through Reader with an arbitrary 'static lifetime.)
+const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Reader<'static> as HasTypeId>::TYPE_ID;
 
 /// Per-call provider configuration handed to the agent loop.
 pub struct AgentConfig {
