@@ -135,12 +135,21 @@ impl accept_cap::Server for AcceptCapImpl {
         let carrier: darude_runtime::bootstrap_api::Client =
             pry!(oc.get_cap().get_as_capability());
         let cap_hook = carrier.into_client_hook();
-        self.stash.borrow_mut().push(StashedCap {
-            cap: cap_hook,
-            iface_id,
-            label,
-            schema,
-        });
+        // Dedup on (label, interface_id): the platform's
+        // replay-on-Ready re-delivers every auto-offer broker grant on
+        // each Ready transition, which on the very first launch
+        // overlaps the launch-handler's one-shot offer. The label is
+        // the source grain id, stable across redeliveries; replace the
+        // existing entry so the freshest hook wins.
+        let mut stash = self.stash.borrow_mut();
+        let dup = stash
+            .iter()
+            .position(|s| s.iface_id == iface_id && s.label == label);
+        let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
+        match dup {
+            Some(i) => stash[i] = entry,
+            None => stash.push(entry),
+        }
         Promise::ok(())
     }
 }

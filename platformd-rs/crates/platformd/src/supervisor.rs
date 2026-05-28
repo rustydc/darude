@@ -829,13 +829,35 @@ impl Supervisor {
         }
     }
 
-    fn mark_ready(&self, instance_id: &str) {
+    fn mark_ready(self: &Rc<Self>, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
             s.status_change.notify_waiters();
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);
+        // Re-deliver any "powerbox:" auto-offer broker grants targeting
+        // this instance. The launch handler creates the rows once; this
+        // path keeps the receiver's in-memory stash honoured across
+        // restarts/hibernation/platformd reboots. Spawned because
+        // mark_ready is sync but the replay does capnp calls.
+        let sup = self.clone();
+        let id = instance_id.to_string();
+        tokio::task::spawn_local(async move {
+            let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
+                std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
+            if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
+                &id,
+                &sup.db,
+                &sup.broker,
+                &sup.providers,
+                starter,
+            )
+            .await
+            {
+                tracing::warn!(target = %id, "replay auto-offers: {e}");
+            }
+        });
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {

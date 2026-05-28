@@ -216,6 +216,118 @@ pub async fn offer_cap(
     Ok(())
 }
 
+/// Re-deliver every live `display_tag = "powerbox:..."` grant whose
+/// subject is `target` by re-running the caretaker-mint + AcceptCap.accept
+/// half of offer_cap. The broker row is reused as-is — no new grant is
+/// recorded, the existing cap id stays stable, and severs taken in the
+/// audit UI still apply.
+///
+/// Called from the supervisor's `mark_ready` so a chat-style receiver
+/// that hibernated, crashed, restarted, or just came up fresh on a
+/// platformd restart gets its in-memory cap stash repopulated without
+/// the user re-launching the package. The launch handler still fires
+/// offer_cap once at launch time to create the broker rows; this is the
+/// replay path that keeps them honoured for the rest of the cluster's
+/// lifetime.
+///
+/// Receivers should dedup on `(source_instance_id, interface)` so a
+/// replay that overlaps the initial offer doesn't double-stash.
+pub async fn replay_auto_offers_for_target(
+    target: &str,
+    db: &Db,
+    broker: &Arc<Broker>,
+    providers: &ProvidersRegistry,
+    starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
+) -> Result<()> {
+    let rows = broker
+        .list_capabilities_for_subject(target)
+        .with_context(|| format!("list caps for subject {target}"))?;
+    let powerbox_rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| {
+            r.display_tag
+                .as_deref()
+                .map(|t| t.starts_with("powerbox:"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if powerbox_rows.is_empty() {
+        return Ok(());
+    }
+
+    // We're called right after the target hit Ready, but provides
+    // registration can lag readiness by a beat; poll briefly.
+    let target_accept_hook = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(hook) = providers.get(target, "accept_cap.v1") {
+                break Some(hook);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let Some(target_accept_hook) = target_accept_hook else {
+        // The grain doesn't advertise accept_cap.v1 (or hasn't yet).
+        // Nothing to replay into — either it's not a receiver, or the
+        // race lost.
+        return Ok(());
+    };
+    let accept_client: accept_cap::Client = FromClientHook::new(target_accept_hook);
+
+    for row in powerbox_rows {
+        let source = row.object_id.clone();
+        let iface = row.interface.clone();
+        // Bring the source up if hibernated — offered caps route
+        // through it, so the receiver's first call would wake it
+        // anyway. Doing it here gives a clearer error if the source
+        // is gone.
+        if let Err(e) = starter.ensure_running(&source).await {
+            tracing::warn!(target = %target, source = %source, "replay: ensure_running: {e}");
+            continue;
+        }
+        let label = read_grain_id_for_instance(db, &source).unwrap_or_else(|_| source.clone());
+        let (type_id, schema_bytes) = match darude_wire::schema_for_interface(&iface) {
+            Some(p) => p,
+            None => {
+                tracing::warn!(iface = %iface, "replay: no schema for interface");
+                continue;
+            }
+        };
+        let lp = super::lazy_provider::LazyProvider::direct(
+            source.clone(),
+            iface.clone(),
+            providers.clone(),
+            starter.clone(),
+        );
+        let Some(offered_hook) =
+            super::bootstrap::mint_caretaker(broker, &row, target, "auto-offer-replay", lp)
+        else {
+            tracing::warn!(cap = %row.id, "replay: mint_caretaker returned None");
+            continue;
+        };
+        let mut req = accept_client.accept_request();
+        {
+            let mut oc = req.get().init_cap();
+            oc.set_interface_id(type_id);
+            oc.set_label(&label);
+            oc.set_schema(schema_bytes);
+            oc.reborrow().init_cap().set_as_capability(offered_hook);
+        }
+        if let Err(e) = req.send().promise.await {
+            tracing::warn!(cap = %row.id, "replay: accept failed: {e}");
+        } else {
+            tracing::info!(
+                target = %target, source = %source, iface = %iface,
+                "powerbox: replayed cap"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// End-to-end test for offer_cap. Stands up:
 ///   - in-memory DB with a source-grain manifest on disk advertising
 ///     `provides: wave.v1`,
