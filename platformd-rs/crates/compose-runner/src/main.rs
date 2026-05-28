@@ -270,17 +270,42 @@ fn podman_lookup_port(project: &str, service: &str, port: u16) -> Result<String>
             )
         })?;
     let cid = row[0];
+    // Ask for the FULL mapping (no port filter) and pick out the line
+    // for our target ourselves. `podman port <cid> 2283/tcp` returning
+    // empty stdout is the symptom we just hit and gives no signal about
+    // whether the port truly isn't published vs. some podman quirk.
+    // Listing all mappings + including them in the error makes the next
+    // failure self-diagnosing.
     let out = std::process::Command::new("podman")
-        .args(["port", cid, &format!("{port}/tcp")])
+        .args(["port", cid])
         .output()
         .context("podman port")?;
     if !out.status.success() {
         return Err(anyhow!(
-            "podman port {cid} {port}/tcp failed: {}",
+            "podman port {cid} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let needle = format!("{port}/tcp");
+    for line in stdout.lines() {
+        if let Some((lhs, rhs)) = line.split_once("->") {
+            if lhs.trim() == needle {
+                return Ok(rhs.trim().to_string());
+            }
+        }
+    }
+    Err(anyhow!(
+        "port {port}/tcp not published on {} ({}, status={:?}); podman reports: {}",
+        row[1],
+        cid,
+        row[5],
+        if stdout.trim().is_empty() {
+            "(no published ports)".into()
+        } else {
+            stdout.trim().replace('\n', " | ")
+        }
+    ))
 }
 
 /// Bridge: accept connections on the grain's http.sock (UDS) and

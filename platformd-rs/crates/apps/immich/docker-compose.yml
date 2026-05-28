@@ -15,13 +15,14 @@ name: immich
 services:
   immich-server:
     image: ghcr.io/immich-app/immich-server:release
-    # No host `ports:` needed — the compose-runner discovers the
-    # published address via `compose port immich-server 2283` and
-    # bridges http.sock to it. If your engine requires an explicit
-    # publish for `compose port` to resolve, add:
-    #   ports: ["2283"]
+    # Publish 2283 on an auto-allocated host port bound to loopback —
+    # the compose-runner discovers the address via `podman port` and
+    # bridges http.sock to it. The explicit `127.0.0.1::` (host_ip ::
+    # empty host port = auto) is more reliable than bare "2283" with
+    # podman-compose 1.0.6 (which has been observed to skip publishing
+    # for the short form), and keeps the binding loopback-only.
     ports:
-      - "2283"
+      - "127.0.0.1::2283"
     volumes:
       - upload:/usr/src/app/upload
     environment:
