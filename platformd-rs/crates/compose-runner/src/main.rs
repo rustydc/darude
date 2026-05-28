@@ -209,40 +209,69 @@ fn published_target(port_output: &str) -> Result<String> {
 /// Returns `podman port`'s output ("0.0.0.0:49154"), which `published_target`
 /// already knows how to parse.
 fn podman_lookup_port(project: &str, service: &str, port: u16) -> Result<String> {
-    // podman-compose labels containers with both the io.podman.compose.*
-    // namespace and com.docker.compose.* (for docker tooling compat); try
-    // the docker-compat one first, fall back to the podman-native label.
-    let find_cid = |service_label_key: &str| -> Result<String> {
-        let out = std::process::Command::new("podman")
-            .args([
-                "ps",
-                "--filter",
-                &format!("label=io.podman.compose.project={project}"),
-                "--filter",
-                &format!("label={service_label_key}={service}"),
-                "--format",
-                "{{.ID}}",
-            ])
-            .output()
-            .context("podman ps")?;
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string())
-    };
-    let mut cid = find_cid("com.docker.compose.service")?;
-    if cid.is_empty() {
-        cid = find_cid("io.podman.compose.service")?;
-    }
-    if cid.is_empty() {
+    // List every container (running or not) in the project. We pull the
+    // service identity out of THREE places because podman-compose's
+    // labeling has shifted across versions: docker-compose-style label
+    // (com.docker.compose.service), podman-native label
+    // (io.podman.compose.service), and the container-name convention
+    // (`<project>_<service>_N` or `<project>-<service>-N`). Any one
+    // match wins, and the listing is folded into the failure message so
+    // a mismatch tells us what podman *did* label them.
+    let out = std::process::Command::new("podman")
+        .args([
+            "ps",
+            "-a",
+            "--format",
+            r#"{{.ID}}|{{.Names}}|{{ index .Labels "io.podman.compose.project" }}|{{ index .Labels "com.docker.compose.service" }}|{{ index .Labels "io.podman.compose.service" }}|{{.Status}}"#,
+        ])
+        .output()
+        .context("podman ps")?;
+    if !out.status.success() {
         return Err(anyhow!(
-            "no container found for service {service} in compose project {project}"
+            "podman ps failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         ));
     }
+    let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: Vec<Vec<&str>> = listing
+        .lines()
+        .map(|l| l.splitn(6, '|').collect::<Vec<_>>())
+        .filter(|r| r.len() == 6)
+        .collect();
+    let project_rows: Vec<&Vec<&str>> = rows.iter().filter(|r| r[2] == project).collect();
+    if project_rows.is_empty() {
+        let all: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{} [proj={}]", r[1], r[2]))
+            .collect();
+        return Err(anyhow!(
+            "no containers found for compose project {project}; visible containers: {}",
+            if all.is_empty() { "(none)".into() } else { all.join(", ") }
+        ));
+    }
+    let svc_under = format!("_{service}_");
+    let svc_dash = format!("-{service}-");
+    let row = project_rows
+        .iter()
+        .find(|r| {
+            r[3] == service
+                || r[4] == service
+                || r[1].contains(&svc_under)
+                || r[1].contains(&svc_dash)
+        })
+        .ok_or_else(|| {
+            let dump: Vec<String> = project_rows
+                .iter()
+                .map(|r| format!("{}[docker-svc={:?} podman-svc={:?} status={:?}]", r[1], r[3], r[4], r[5]))
+                .collect();
+            anyhow!(
+                "service {service} not found in project {project}; project containers: {}",
+                dump.join("; ")
+            )
+        })?;
+    let cid = row[0];
     let out = std::process::Command::new("podman")
-        .args(["port", &cid, &format!("{port}/tcp")])
+        .args(["port", cid, &format!("{port}/tcp")])
         .output()
         .context("podman port")?;
     if !out.status.success() {
