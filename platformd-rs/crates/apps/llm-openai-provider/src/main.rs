@@ -458,7 +458,7 @@ mod tests {
             }
             let (name, text) = tool_result.expect("a tool_result step");
             // Label "hello" becomes the tool prefix.
-            assert_eq!(name, "hello.greet");
+            assert_eq!(name, "hello_greet");
             let result: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result.get("message").and_then(Value::as_str), Some("hello there"));
         });
@@ -474,9 +474,9 @@ mod tests {
             // cap://1 is the Bureau (initial tool). makeGreeter's
             // returned Greeter becomes cap://2.
             let script = vec![
-                tool_call_turn("c1", "bureau.makeGreeter", json!({ "name": "world" })),
-                tool_call_turn("c2", "Greeter.greet", json!({})),
-                tool_call_turn("c3", "bureau.callGreeter", json!({ "g": "cap://2" })),
+                tool_call_turn("c1", "bureau_makeGreeter", json!({ "name": "world" })),
+                tool_call_turn("c2", "Greeter_greet", json!({})),
+                tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://2" })),
                 text_turn("all done"),
             ];
             let provider =
@@ -519,16 +519,16 @@ mod tests {
             }
 
             // makeGreeter's typed return became a cap-ref string.
-            let mg: Value = serde_json::from_str(&by_tool["bureau.makeGreeter"]).unwrap();
+            let mg: Value = serde_json::from_str(&by_tool["bureau_makeGreeter"]).unwrap();
             let greeter_ref = mg.get("greeter").and_then(Value::as_str).expect("greeter field");
             assert!(greeter_ref.starts_with("cap://"), "greeter is a cap-ref: {greeter_ref}");
 
             // The newly-introduced tool dispatched against the new cap.
-            let gr: Value = serde_json::from_str(&by_tool["Greeter.greet"]).unwrap();
+            let gr: Value = serde_json::from_str(&by_tool["Greeter_greet"]).unwrap();
             assert_eq!(gr.get("message").and_then(Value::as_str), Some("hello world"));
 
             // The cap-ref param resolved to the real cap at the receiver.
-            let cg: Value = serde_json::from_str(&by_tool["bureau.callGreeter"]).unwrap();
+            let cg: Value = serde_json::from_str(&by_tool["bureau_callGreeter"]).unwrap();
             assert_eq!(cg.get("echoed").and_then(Value::as_str), Some("hello world"));
         });
     }

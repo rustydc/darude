@@ -16,8 +16,12 @@ use capnp::schema::{EnumSchema, StructSchema};
 use serde_json::{json, Map, Value};
 
 /// Build the OpenAI tool definition for one method named
-/// `<prefix>.<method_name>`, or `None` if the method can't be lowered
+/// `<prefix>_<method_name>`, or `None` if the method can't be lowered
 /// (an AnyPointer somewhere in its params/results).
+///
+/// The separator is `_`, not `.` — OpenAI's tool-name pattern is
+/// `^[a-zA-Z0-9_-]+$`. Method names are capnp camelCase and prefixes
+/// are sanitized by the agent loop, so both sides are conforming.
 pub fn lower_method(
     prefix: &str,
     method_name: &str,
@@ -32,7 +36,7 @@ pub fn lower_method(
     Ok(Some(json!({
         "type": "function",
         "function": {
-            "name": format!("{prefix}.{method_name}"),
+            "name": format!("{prefix}_{method_name}"),
             "description": "",
             "parameters": lower_struct(param)?,
         },

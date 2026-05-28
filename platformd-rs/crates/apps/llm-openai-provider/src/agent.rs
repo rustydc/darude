@@ -354,7 +354,7 @@ fn register_cap(
                 continue;
             };
             if let Ok(Some(def)) = tool_schema::lower_method(&prefix, &m.name, param, result) {
-                additions.push((format!("{prefix}.{}", m.name), m.clone(), def));
+                additions.push((format!("{prefix}_{}", m.name), m.clone(), def));
             }
         }
         for (tool_name, method, def) in additions {
