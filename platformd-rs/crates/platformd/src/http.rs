@@ -1620,6 +1620,7 @@ async fn route_share_instance(
         parent_id: None,
         logical: None,
         display_tag: body.tag.clone(),
+                    offerer_username: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

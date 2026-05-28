@@ -33,16 +33,23 @@ CREATE TABLE app_instances (
 -- embodiment. parent_id tracks the delegation tree so severing a parent
 -- transitively cuts its descendants (see broker.isSevered).
 CREATE TABLE capabilities (
-  id          TEXT PRIMARY KEY,
-  subject_id  TEXT NOT NULL,        -- instance the caretaker was minted for
-  object_id   TEXT NOT NULL,        -- resource it wraps (provider instance, etc.)
-  interface   TEXT NOT NULL,
-  rights_json TEXT NOT NULL DEFAULT '[]',
-  parent_id   TEXT REFERENCES capabilities(id),
-  logical     TEXT,                 -- subject-local name (the `requires:` key)
-  created_at  INTEGER NOT NULL,
-  expires_at  INTEGER,
-  revoked_at  INTEGER               -- set on sever
+  id               TEXT PRIMARY KEY,
+  subject_id       TEXT NOT NULL,        -- instance the caretaker was minted for
+  object_id        TEXT NOT NULL,        -- resource it wraps (provider instance, etc.)
+  interface        TEXT NOT NULL,
+  rights_json      TEXT NOT NULL DEFAULT '[]',
+  parent_id        TEXT REFERENCES capabilities(id),
+  logical          TEXT,                 -- subject-local name (the `requires:` key)
+  -- Username of the user whose powerbox offer minted this row, if
+  -- any. Read back by the replay-on-Ready path so caps whose
+  -- interface extends Personable get re-bound to the same identity
+  -- after the receiver hibernates and restarts. NULL for grants
+  -- not initiated by a specific user (auto-offers at launch,
+  -- cluster-wire from: bindings, etc.).
+  offerer_username TEXT,
+  created_at       INTEGER NOT NULL,
+  expires_at       INTEGER,
+  revoked_at       INTEGER               -- set on sever
 );
 
 CREATE INDEX capabilities_subject ON capabilities(subject_id);

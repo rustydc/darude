@@ -220,6 +220,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -365,6 +366,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -563,6 +565,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -739,6 +742,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -878,6 +882,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -1132,6 +1137,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("llm".into()),
                     display_tag: None,
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -1289,6 +1295,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("spawner".into()),
                     display_tag: Some("platform:spawn".into()),
+                    offerer_username: None,
                 })
                 .unwrap();
 
@@ -1521,6 +1528,7 @@ mod tests {
                     parent_id: None,
                     logical: Some("spawner".into()),
                     display_tag: Some("platform:spawn".into()),
+                    offerer_username: None,
                 })
                 .unwrap();
 

@@ -32,6 +32,12 @@ pub struct GrantParams {
     /// log shows it inline; the shell renders parent chains as the
     /// attribution path. Severable independently of its parent.
     pub display_tag: Option<String>,
+    /// Username of the user whose powerbox offer minted this grant.
+    /// Persisted so the replay-on-Ready path can re-bind caps to the
+    /// same identity after the receiver hibernates and restarts.
+    /// None for system-driven offers (auto-offer at launch, cluster
+    /// from: wires).
+    pub offerer_username: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,8 +133,9 @@ impl Broker {
             c.execute(
                 "INSERT INTO capabilities (
                     id, subject_id, object_id, interface, rights_json,
-                    parent_id, logical, display_tag, created_at, expires_at, revoked_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL)",
+                    parent_id, logical, display_tag, offerer_username,
+                    created_at, expires_at, revoked_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)",
                 params![
                     id,
                     params.subject_id,
@@ -138,6 +145,7 @@ impl Broker {
                     params.parent_id,
                     params.logical,
                     params.display_tag,
+                    params.offerer_username,
                     created_at,
                 ],
             )?;
@@ -187,6 +195,7 @@ impl Broker {
             parent_id: Some(parent_cap_id.into()),
             logical: None,
             display_tag: Some(tag.into()),
+            offerer_username: None,
         })
     }
 
@@ -461,6 +470,7 @@ mod tests {
             parent_id: parent.map(|s| s.into()),
             logical: None,
             display_tag: None,
+            offerer_username: None,
         })
         .unwrap()
     }
@@ -521,6 +531,7 @@ mod tests {
                 parent_id: None,
                 logical: None,
                 display_tag: None,
+            offerer_username: None,
             })
             .unwrap();
         let child = b1
@@ -532,6 +543,7 @@ mod tests {
                 parent_id: Some(parent.clone()),
                 logical: None,
                 display_tag: None,
+            offerer_username: None,
             })
             .unwrap();
         b1.sever(&parent, "test").unwrap();

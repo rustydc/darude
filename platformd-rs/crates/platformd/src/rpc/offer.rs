@@ -156,6 +156,12 @@ pub async fn offer_cap(
         parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
+        // Persist the offerer's identity so the replay-on-Ready path
+        // can re-bind this cap to the same user after the receiver
+        // hibernates (the cached LazyProvider with bind_as_user is
+        // gone after a restart; the broker row is the durable source
+        // of truth).
+        offerer_username: params.offerer_username.clone(),
     })?;
 
     // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
@@ -173,6 +179,7 @@ pub async fn offer_cap(
         parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
+        offerer_username: params.offerer_username.clone(),
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -312,6 +319,10 @@ pub async fn replay_auto_offers_for_target(
             providers.clone(),
             starter.clone(),
         );
+        let lp = match row.offerer_username.as_deref() {
+            Some(u) if !u.is_empty() => lp.bind_as(u),
+            _ => lp,
+        };
         let Some(offered_hook) =
             super::bootstrap::mint_caretaker(broker, &row, target, "auto-offer-replay", lp)
         else {
@@ -604,6 +615,7 @@ mod tests {
                     parent_id: None,
                     logical: None,
                     display_tag: Some("share-with-alice".into()),
+                    offerer_username: None,
                 })
                 .unwrap();
 

@@ -242,6 +242,7 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             parent_id: row.parent_cap_id.clone(),
             logical: None,
             display_tag: Some(format!("restore:{}", &token[..8.min(token.len())])),
+            offerer_username: None,
         }) {
             Ok(id) => id,
             Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
@@ -255,6 +256,7 @@ impl bootstrap_api::Server for BootstrapApiImpl {
             parent_id: row.parent_cap_id.clone(),
             logical: None,
             display_tag: None,
+            offerer_username: None,
             created_at: 0,
             expires_at: None,
             revoked_at: None,
@@ -320,6 +322,7 @@ impl BootstrapApiImpl {
                 "restore-sub:{}",
                 &object_id_b64[..8.min(object_id_b64.len())]
             )),
+            offerer_username: None,
         }) {
             Ok(id) => id,
             Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
@@ -333,6 +336,7 @@ impl BootstrapApiImpl {
             parent_id: row.parent_cap_id.clone(),
             logical: None,
             display_tag: None,
+            offerer_username: None,
             created_at: 0,
             expires_at: None,
             revoked_at: None,
