@@ -238,13 +238,25 @@ async fn bind_personable(hook: Box<dyn ClientHook>, user: &str) -> Box<dyn Clien
     let mut req = personable.with_identity_request();
     req.get().set_user_id(user);
     match req.send().promise.await {
-        Ok(resp) => match resp.get().and_then(|r| r.get_cap()) {
-            Ok(bound) => bound.into_client_hook(),
-            Err(e) => {
-                tracing::warn!("bind_personable: bad response: {e}");
-                hook
+        Ok(resp) => {
+            // withIdentity returns `cap :Capability` — get_cap() yields
+            // an untyped reader, then get_as_capability casts to a
+            // Client whose hook we can use. We carry it through any
+            // typed Client (bootstrap_api here is convenient — every
+            // grain provides it and the cast is hook-level, so the
+            // static type doesn't matter).
+            let result = resp.get().and_then(|r| {
+                r.get_cap()
+                    .get_as_capability::<darude_wire::bootstrap_capnp::bootstrap_api::Client>()
+            });
+            match result {
+                Ok(bound) => bound.into_client_hook(),
+                Err(e) => {
+                    tracing::warn!("bind_personable: bad response: {e}");
+                    hook
+                }
             }
-        },
+        }
         Err(e) => {
             // Interfaces that don't extend Personable surface here
             // as "method not implemented"; logged at trace because

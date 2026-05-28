@@ -399,6 +399,10 @@ mod tests {
     }
 
     struct StubProvider;
+    // wave_v1 extends Personable; tests don't exercise withIdentity,
+    // so an empty Personable::Server impl is enough to satisfy the
+    // trait bound.
+    impl darude_wire::personable_capnp::personable::Server for StubProvider {}
     impl wave_v1_iface::Server for StubProvider {}
 
     #[test]
@@ -877,6 +881,7 @@ mod tests {
         use tokio::task::LocalSet;
 
         struct WaveStub;
+        impl darude_wire::personable_capnp::personable::Server for WaveStub {}
         impl wave_v1::Server for WaveStub {}
 
         struct Capture(Rc<RefCell<Option<wave_v1::Client>>>);

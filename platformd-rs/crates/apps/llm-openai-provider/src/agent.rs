@@ -186,7 +186,7 @@ pub async fn run_agent(
     if !st.cap_registry.is_empty() {
         let mut lines = vec!["Cap-refs you currently hold:".to_string()];
         let mut entries: Vec<(&String, &CapEntry)> = st.cap_registry.iter().collect();
-        entries.sort_by_key(|(id, _)| id.clone());
+        entries.sort_by_key(|(id, _)| (*id).clone());
         for (id, entry) in entries {
             let iface = interface_short_name(&st.cache, entry.interface_id);
             let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };

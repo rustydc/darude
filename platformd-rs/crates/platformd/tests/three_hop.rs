@@ -235,6 +235,7 @@ fn seed_instances_and_caps(db: &Db, broker: &Broker) -> Result<()> {
         parent_id: None,
         logical: Some("llm".into()),
         display_tag: None,
+            offerer_username: None,
     })?;
     // enforcer → provider (logical "llm")
     broker.grant_capability(&GrantParams {
@@ -245,6 +246,7 @@ fn seed_instances_and_caps(db: &Db, broker: &Broker) -> Result<()> {
         parent_id: None,
         logical: Some("llm".into()),
         display_tag: None,
+            offerer_username: None,
     })?;
     Ok(())
 }
