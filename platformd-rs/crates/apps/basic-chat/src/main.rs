@@ -361,17 +361,13 @@ fn start_streaming_send(
                         }
                     }
                 }
-                // Persist user + assistant messages, then send the
-                // final 'done' SSE event with metadata.
+                // Persist the assistant reply (the user message was
+                // already pushed by the request handler before this
+                // task spawned), then send the final 'done' SSE event
+                // with metadata.
                 {
                     let mut users = users_for_done.borrow_mut();
                     let state = users.get_mut(&user_id_done).unwrap();
-                    state.conversations[idx]
-                        .messages
-                        .push(Message {
-                            role: "user".into(),
-                            content: user_content_done.clone(),
-                        });
                     state.conversations[idx].messages.push(Message {
                         role: "assistant".into(),
                         content: text.clone(),

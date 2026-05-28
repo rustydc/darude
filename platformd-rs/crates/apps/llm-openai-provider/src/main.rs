@@ -43,6 +43,10 @@ struct OpenAIProvider {
     /// Shared with the key-entry UI: a key entered through the web UI
     /// takes effect on the next call without a restart.
     api_key: key_ui::KeyState,
+    /// Default model picked through the web UI. Used when the
+    /// per-request `model` field is empty (the chat grain leaves it
+    /// empty today). Empty here means "fall back to DEFAULT_MODEL".
+    model: key_ui::ModelState,
     fake: bool,
     /// Test-only scripted fake responses (one per agent step). Empty in
     /// production; `fake` is false there too.
@@ -70,7 +74,12 @@ impl llm_chat_v1::Server for OpenAIProvider {
             messages.push((role.to_string(), content));
         }
         let model_in = pry!(pry!(req.get_model()).to_str()).to_string();
-        let model = if model_in.is_empty() { DEFAULT_MODEL.to_string() } else { model_in };
+        let model = if !model_in.is_empty() {
+            model_in
+        } else {
+            let saved = self.model.borrow().clone();
+            if saved.is_empty() { DEFAULT_MODEL.to_string() } else { saved }
+        };
         let temp = req.get_temperature();
         let temperature = if temp.is_nan() { None } else { Some(temp) };
         let max_out = req.get_max_output_tokens();
@@ -132,6 +141,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
     ) -> Promise<(), capnp::Error> {
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
+        let model = self.resolve_model(model);
         let cfg = self.agent_config(None);
         Promise::from_future(async move {
             let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
@@ -149,6 +159,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let sink = pry!(p.get_sink());
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(p.get_req())));
+        let model = self.resolve_model(model);
         let cfg = self.agent_config(Some(sink));
         Promise::from_future(async move {
             let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
@@ -159,6 +170,15 @@ impl llm_chat_v1::Server for OpenAIProvider {
 }
 
 impl OpenAIProvider {
+    /// Apply the UI-picked default when the caller didn't specify one,
+    /// then let agent.rs apply its own fallback if both are empty.
+    fn resolve_model(&self, requested: String) -> String {
+        if !requested.is_empty() {
+            return requested;
+        }
+        self.model.borrow().clone()
+    }
+
     fn agent_config(
         &self,
         sink: Option<darude_wire::text_writer_capnp::text_writer::Client>,
@@ -260,9 +280,12 @@ fn main() -> Result<()> {
             );
         }
         let api_key: key_ui::KeyState = Rc::new(RefCell::new(initial));
+        let initial_model = key_ui::load_persisted_model(&state_dir).unwrap_or_default();
+        let model: key_ui::ModelState = Rc::new(RefCell::new(initial_model));
 
         let provider = OpenAIProvider {
             api_key: api_key.clone(),
+            model: model.clone(),
             fake: false,
             fake_script: Vec::new(),
             http: reqwest::Client::new(),
@@ -279,7 +302,7 @@ fn main() -> Result<()> {
         // handshake so http.sock readiness implies llm.chat.v1 is
         // already registered for downstream grains.
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
-            key_ui::serve(socket, api_key, state_dir).await?;
+            key_ui::serve(socket, api_key, model, state_dir).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -395,7 +418,7 @@ mod tests {
     fn basic_dispatch() {
         block_on(async {
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -457,7 +480,7 @@ mod tests {
                 text_turn("all done"),
             ];
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
