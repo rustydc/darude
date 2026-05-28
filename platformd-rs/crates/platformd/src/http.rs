@@ -1067,6 +1067,10 @@ async fn route_api_apps_launch(
                 // Platform-wired, like the from: cluster grants — no
                 // parent in the sever chain.
                 parent_id: None,
+                // System-driven auto-offer; no per-user identity to
+                // bind. Sentinel-on-the-bridge attribution is fine
+                // for tool grains the agent uses on its own behalf.
+                offerer_username: None,
                 respond: {
                     let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
                     tx_r
@@ -2209,6 +2213,12 @@ async fn route_api_powerbox_offer(
             interface: body.interface,
             label: body.label,
             parent_id,
+            // Bind the offered cap to the offerer if its interface
+            // extends Personable (e.g. wave.v1 → withParticipant).
+            // Keeps the platform interface-blind: the binding lives
+            // in the generic Personable surface, not a per-interface
+            // branch.
+            offerer_username: Some(user.handle.clone()),
             respond: resp_tx,
         })
         .is_err()

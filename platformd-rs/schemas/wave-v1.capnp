@@ -8,15 +8,18 @@
 # attaches it as X-Darude-Username when calling Wave; Wave's
 # DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
 # account and sets the session principal, so the call is attributed
-# to that user in Wave's audit trail. Use withParticipant() to mint
-# a child caretaker that pre-binds the participant — the same shape
-# as llm.chat.v1's withTag().
+# to that user in Wave's audit trail. WaveV1 extends Personable, so
+# the platform's powerbox-offer flow auto-binds an offered wave cap
+# to the offerer's identity (withIdentity == withParticipant).
+# withParticipant remains for in-process callers who want to mint
+# child caps explicitly (the broker caches by (parent, participant)).
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ChangeListener = import "change-listener.capnp".ChangeListener;
 using ChangeSubscription = import "change-listener.capnp".Subscription;
+using Personable = import "personable.capnp".Personable;
 
-interface WaveV1 {
+interface WaveV1 extends(Personable) {
   # Mint a child cap that fixes the participant for every call
   # made through it. Per-user attribution without spamming the
   # capability table — the broker caches by (parent, participant).

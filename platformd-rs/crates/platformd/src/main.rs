@@ -127,6 +127,7 @@ async fn run() -> Result<()> {
                         interface,
                         label,
                         parent_id,
+                        offerer_username,
                         respond,
                     } => {
                         // The offer needs ProvidersRegistry (!Send),
@@ -145,6 +146,7 @@ async fn run() -> Result<()> {
                                 interface,
                                 label,
                                 parent_id,
+                                offerer_username,
                             },
                             &db,
                             &broker,

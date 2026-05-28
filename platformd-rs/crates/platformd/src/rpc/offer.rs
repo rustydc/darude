@@ -51,6 +51,12 @@ pub struct OfferParams {
     /// revoking the source-share also severs anywhere the user
     /// passed it on. None when the user owns the source.
     pub parent_id: Option<String>,
+    /// Offerer's username, used to bind the cap to that identity if
+    /// it extends Personable (e.g. wave.v1 → withParticipant). The
+    /// caretaker re-binds on every call so the binding survives
+    /// source-grain hibernate/restart. None for non-user-initiated
+    /// offers (auto-offer at launch, system-driven shares).
+    pub offerer_username: Option<String>,
 }
 
 /// Execute an offer on the LocalSet. Looks up the source's primary
@@ -177,6 +183,10 @@ pub async fn offer_cap(
         providers.clone(),
         starter,
     );
+    let lp = match &params.offerer_username {
+        Some(u) => lp.bind_as(u.clone()),
+        None => lp,
+    };
     let offered_hook = super::bootstrap::mint_caretaker(
         broker,
         &cap_row,
@@ -460,6 +470,7 @@ mod tests {
                     interface: None,
                     label: Some("lunch plans".into()),
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -508,6 +519,7 @@ mod tests {
                     interface: None,
                     label: None,
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -610,6 +622,7 @@ mod tests {
                     interface: None,
                     label: Some("lunch plans".into()),
                     parent_id: Some(user_grant.clone()),
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -735,6 +748,7 @@ mod tests {
                     interface: Some("llm.chat.v1".into()),
                     label: Some("pinned chat".into()),
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -763,6 +777,7 @@ mod tests {
                     interface: Some("shelf.v1".into()),
                     label: None,
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -809,6 +824,7 @@ mod tests {
                     interface: Some("accept_cap.v1".into()),
                     label: Some("source's acceptCap".into()),
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -931,6 +947,7 @@ mod tests {
                     interface: None,
                     label: None,
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
@@ -1080,6 +1097,7 @@ mod tests {
                     interface: None,
                     label: None,
                     parent_id: None,
+                    offerer_username: None,
                 },
                 &db,
                 &broker,
