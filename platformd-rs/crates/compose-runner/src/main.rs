@@ -204,6 +204,56 @@ fn published_target(port_output: &str) -> Result<String> {
     Ok(format!("127.0.0.1:{published_port}"))
 }
 
+/// Resolve the published host:port for a compose service via podman
+/// directly (avoiding podman-compose 1.0.6's broken `port` subcommand).
+/// Returns `podman port`'s output ("0.0.0.0:49154"), which `published_target`
+/// already knows how to parse.
+fn podman_lookup_port(project: &str, service: &str, port: u16) -> Result<String> {
+    // podman-compose labels containers with both the io.podman.compose.*
+    // namespace and com.docker.compose.* (for docker tooling compat); try
+    // the docker-compat one first, fall back to the podman-native label.
+    let find_cid = |service_label_key: &str| -> Result<String> {
+        let out = std::process::Command::new("podman")
+            .args([
+                "ps",
+                "--filter",
+                &format!("label=io.podman.compose.project={project}"),
+                "--filter",
+                &format!("label={service_label_key}={service}"),
+                "--format",
+                "{{.ID}}",
+            ])
+            .output()
+            .context("podman ps")?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string())
+    };
+    let mut cid = find_cid("com.docker.compose.service")?;
+    if cid.is_empty() {
+        cid = find_cid("io.podman.compose.service")?;
+    }
+    if cid.is_empty() {
+        return Err(anyhow!(
+            "no container found for service {service} in compose project {project}"
+        ));
+    }
+    let out = std::process::Command::new("podman")
+        .args(["port", &cid, &format!("{port}/tcp")])
+        .output()
+        .context("podman port")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "podman port {cid} {port}/tcp failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Bridge: accept connections on the grain's http.sock (UDS) and
 /// splice each to a fresh TCP connection to `target`. This is what
 /// lets darude's reverse proxy (which only knows how to reach a
@@ -255,13 +305,21 @@ async fn main() -> Result<()> {
     tracing::info!(?engine, %project, file = %args.file, "compose-runner: bringing project up");
     run_compose(engine, &args.file, &project, &["up", "-d"])?;
 
-    // Discover the ingress service's published address.
-    let port_out = run_compose(
-        engine,
-        &args.file,
-        &project,
-        &["port", &args.ingress_service, &args.ingress_port.to_string()],
-    )?;
+    // Discover the ingress service's published address. We can't just
+    // call `compose port` for podman: podman-compose 1.0.6's port
+    // subcommand parses the result as if it were a compose-style ports
+    // spec (`split(":")[-2:]`), which crashes on the auto-allocated
+    // single-port form (`"2283"` → "2283/tcp" → ValueError). Ask podman
+    // directly instead — same answer, no buggy parser in the middle.
+    let port_out = match engine {
+        Engine::PodmanCompose => podman_lookup_port(&project, &args.ingress_service, args.ingress_port)?,
+        Engine::DockerCompose => run_compose(
+            engine,
+            &args.file,
+            &project,
+            &["port", &args.ingress_service, &args.ingress_port.to_string()],
+        )?,
+    };
     let target = published_target(&port_out)?;
 
     // Wait until the ingress accepts connections (the container may
