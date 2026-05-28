@@ -43,20 +43,24 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
 
     push("--die-with-parent");
     push("--new-session");
-    push("--unshare-user");
-    // Map the calling user to root *inside* the new user namespace.
-    // Without this, bwrap maps uid 1000 → uid 1000 (or whatever the
-    // caller is), and on Ubuntu 24.04's 6.8 kernel the netlink layer
-    // refuses RTM_NEWLINK even when CAP_NET_ADMIN is explicitly set on
-    // the calling task — the cap-check inside the netns's userns only
-    // permits the operation for the userns's owner-uid (0). Mapping
-    // to 0 inside is the same trick rootless containers (sandstorm,
-    // firejail, podman --userns) all use; on the host the app still
-    // runs as the calling uid, so attack surface is unchanged.
-    push("--uid");
-    push("0");
-    push("--gid");
-    push("0");
+    // Compose grains nest bwrap inside `podman unshare`, which already
+    // owns a range-mapped rootless user namespace (so multi-uid
+    // containers work). bwrap must NOT create its own user namespace —
+    // a nested userns is single-uid and would break podman's rootless
+    // setup — so we skip --unshare-user/--uid/--gid for them and rely
+    // on the outer podman userns. Process grains keep the caller→0 map:
+    // without it, on Ubuntu 24.04's 6.8 kernel the netlink layer refuses
+    // RTM_NEWLINK even with CAP_NET_ADMIN set, because the cap-check
+    // inside the netns's userns only permits the op for the userns
+    // owner-uid (0). Same trick rootless containers all use; on the host
+    // the app still runs as the calling uid, so attack surface is same.
+    if !spec.compose {
+        push("--unshare-user");
+        push("--uid");
+        push("0");
+        push("--gid");
+        push("0");
+    }
     push("--unshare-pid");
     push("--unshare-ipc");
     push("--unshare-uts");
@@ -135,12 +139,26 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     push("--ro-bind");
     push(&spec.workspace_root.to_string_lossy());
     push("/darude/workspace");
+    // Compose grains bind state/run at their REAL host paths (not the
+    // /darude/* convention). podman records absolute storage/runtime
+    // paths, and `podman unshare` (outer) vs the inner podman would see
+    // different paths under a remap → "database configuration mismatch".
+    // Same path in and out keeps podman consistent. The grain only ever
+    // sees its own dir, so the leaked path name is benign.
+    let (state_target, run_target) = if spec.compose {
+        (
+            spec.state_dir.to_string_lossy().into_owned(),
+            spec.run_dir.to_string_lossy().into_owned(),
+        )
+    } else {
+        ("/darude/state".to_string(), "/darude/run".to_string())
+    };
     push("--bind");
     push(&spec.state_dir.to_string_lossy());
-    push("/darude/state");
+    push(&state_target);
     push("--bind");
     push(&spec.run_dir.to_string_lossy());
-    push("/darude/run");
+    push(&run_target);
     push("--chdir");
     push(&format!("/darude/workspace/{}", spec.app_dir));
 
@@ -167,7 +185,14 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
         }
     }
 
-    push("--clearenv");
+    // Compose grains skip --clearenv: `podman unshare` (the outer
+    // wrapper) exports rootless markers (_CONTAINERS_*) that the inner
+    // podman must inherit to reuse the userns instead of nesting. The
+    // supervisor gives that wrapper a clean env, and the --setenv lines
+    // below still pin the grain's own vars, so nothing host-side leaks.
+    if !spec.compose {
+        push("--clearenv");
+    }
     let mut have_path = false;
     let mut have_home = false;
     let mut have_node_path = false;
@@ -242,6 +267,23 @@ mod tests {
             extra_readonly_binds: vec![],
             compose: false,
         }
+    }
+
+    #[test]
+    fn compose_skips_userns_and_clearenv() {
+        // Compose grains nest under `podman unshare`, so bwrap must not
+        // create its own userns or wipe podman's rootless markers.
+        let base = build_bwrap_argv(&base_spec()).unwrap().join(" ");
+        assert!(base.contains("--unshare-user"));
+        assert!(base.contains("--clearenv"));
+        let mut s = base_spec();
+        s.compose = true;
+        let joined = build_bwrap_argv(&s).unwrap().join(" ");
+        assert!(!joined.contains("--unshare-user"));
+        assert!(!joined.contains("--clearenv"));
+        // Mount/pid confinement is still in place.
+        assert!(joined.contains("--unshare-pid"));
+        assert!(joined.contains("--setenv HOME /darude/state"));
     }
 
     #[test]

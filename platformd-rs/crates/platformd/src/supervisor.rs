@@ -320,16 +320,36 @@ impl Supervisor {
         }
 
         // 2. env + argv.
+        // Compose grains run their container engine (rootless podman)
+        // inside the sandbox; that needs a range-mapped userns, which a
+        // nested bwrap userns can't provide. So we spawn them as
+        // `podman unshare -- bwrap …` (podman owns the userns; bwrap
+        // still does mount/pid confinement) — see the spawn below.
+        let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
+        // Compose grains bind state/run at their real host paths (see the
+        // sandbox builder) so podman's recorded paths are consistent
+        // across the podman-unshare/bwrap boundary; their env must use
+        // those same real paths. Process grains use the /darude/* convention.
+        let (state_base, run_base) = if is_compose {
+            (row.state_path.clone(), run_dir.to_string_lossy().into_owned())
+        } else {
+            ("/darude/state".to_string(), "/darude/run".to_string())
+        };
         let mut env: Vec<(String, String)> = vec![
-            ("DARUDE_SOCKET".into(), "/darude/run/cap.sock".into()),
-            ("DARUDE_STATE_DIR".into(), "/darude/state".into()),
+            ("DARUDE_SOCKET".into(), format!("{run_base}/cap.sock")),
+            ("DARUDE_STATE_DIR".into(), state_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
+        if is_compose {
+            // Rootless podman has no systemd user session in here; pin a
+            // runtime dir under the writable run mount.
+            env.push(("XDG_RUNTIME_DIR".into(), run_base.clone()));
+        }
         for (k, v) in read_instance_secrets(&self.db, &row.id)? {
             env.push((k, v));
         }
         if http_socket_path.is_some() {
-            env.push(("DARUDE_HTTP_SOCKET".into(), "/darude/run/http.sock".into()));
+            env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
         }
         // Inject the grain's public-facing host so apps can match
         // their self-referential URLs to what the browser will see.
@@ -372,7 +392,7 @@ impl Supervisor {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
-            compose: matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. }),
+            compose: is_compose,
         })?;
 
         tracing::info!(
@@ -382,13 +402,34 @@ impl Supervisor {
             "supervisor: starting"
         );
 
-        let mut child = tokio::process::Command::new("bwrap")
-            .args(&argv)
+        // Process grains: exec bwrap directly; it --clearenv's, so the
+        // supervisor's host env doesn't reach the grain. Compose grains:
+        // wrap in `podman unshare` so podman owns a range-mapped rootless
+        // userns (bwrap, nested inside without its own userns, still does
+        // mount/pid confinement). bwrap doesn't --clearenv in that mode —
+        // the inner podman must inherit podman-unshare's rootless markers
+        // — so we clear the env here and hand the wrapper only what it
+        // needs (HOME for podman config, PATH to find bwrap/podman, a
+        // runtime dir). The grain's own vars are pinned by bwrap --setenv.
+        let mut cmd = if is_compose {
+            let mut c = tokio::process::Command::new("podman");
+            c.arg("unshare").arg("--").arg("bwrap").args(&argv);
+            c.env_clear()
+                .env("HOME", &row.state_path)
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_RUNTIME_DIR", run_dir.to_string_lossy().into_owned());
+            c
+        } else {
+            let mut c = tokio::process::Command::new("bwrap");
+            c.args(&argv);
+            c
+        };
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| "spawn bwrap")?;
+            .with_context(|| if is_compose { "spawn podman unshare" } else { "spawn bwrap" })?;
         // Record the pid so the hibernation sweep can SIGTERM it.
         *state.pid.borrow_mut() = child.id();
         let stdout = child.stdout.take();
