@@ -33,10 +33,12 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const RUSTPAD_HOST: &str = "127.0.0.1:3030";
-/// The grain holds exactly one pad. rustpad-server still wants a
-/// document key in its URL paths, so the bridge addresses a fixed
-/// one. The key is grain-internal — never crosses the cap boundary.
-const PAD_ID: &str = "main";
+/// The grain holds exactly one pad. The patched rustpad frontend
+/// hardcodes the document id to "default" (see
+/// apps/rustpad/patches/01-darude-single-pad.patch), so the bridge
+/// addresses the same id when talking to rustpad-server. The key
+/// is grain-internal — never crosses the cap boundary.
+const PAD_ID: &str = "default";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UserOperation {
