@@ -169,10 +169,11 @@ impl rustpad_v1::Server for RustpadBridge {
     }
 }
 
-/// Upper bound on each WS-read phase. rustpad-server's "send History
-/// on connect" depends on it being live and not stuck — without a
-/// timeout a stalled server (or a missing History for an empty pad)
-/// silently hangs the bridge, which silently hangs the agent.
+/// Upper bound on each WS-read phase. Without a timeout a stalled
+/// server silently hangs the bridge, which silently hangs the
+/// agent. rustpad-server normally answers within microseconds on
+/// localhost loopback; 10s is well over real latencies and trips
+/// loudly when something is wrong (wrong pad id, server stuck, etc).
 const WS_PHASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Open a one-shot WS to rustpad-server, walk the initial History,
@@ -189,10 +190,11 @@ async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
     tracing::debug!("append_text_via_ws: connected, awaiting History");
 
     // Walk inbound messages until we've seen the initial History.
-    // rustpad-server sends Identity first, then (after a moment)
-    // a History containing every op so far. After that it'd send
-    // Language / UserInfo / etc. We read History to learn the
-    // current revision + document length.
+    // rustpad-server sends Identity first, then History containing
+    // every op the doc has. (For a doc with no ops on disk, the
+    // server does NOT send History, and this phase times out — which
+    // for our "one pad per grain" model probably means the bridge
+    // and the browser are on different pad ids.)
     let history_phase = async {
         let mut msgs_seen = 0u32;
         while let Some(msg) = rx.next().await {
@@ -205,9 +207,6 @@ async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
             let parsed = match serde_json::from_str::<ServerMsg>(&s) {
                 Ok(p) => p,
                 Err(e) => {
-                    // rustpad occasionally sends shapes we don't model
-                    // (e.g. user info we don't care about); log so a
-                    // protocol drift shows up in tracing.
                     tracing::trace!("history phase: unrecognized frame ({e}): {s}");
                     continue;
                 }
@@ -231,11 +230,13 @@ async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
         }
         Err(anyhow!("ws closed after {msgs_seen} frames before sending History"))
     };
-    let (current_len, revision) = match tokio::time::timeout(WS_PHASE_TIMEOUT, history_phase).await {
+    let (current_len, revision) = match tokio::time::timeout(WS_PHASE_TIMEOUT, history_phase).await
+    {
         Ok(r) => r?,
         Err(_) => {
             return Err(anyhow!(
-                "append_text: timed out after {:?} waiting for History (rustpad-server didn't send one — empty pad?)",
+                "append_text: timed out after {:?} waiting for History on pad `{pad_id}` \
+                 (rustpad-server has no ops for that id — wrong pad id?)",
                 WS_PHASE_TIMEOUT
             ));
         }
