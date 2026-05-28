@@ -354,11 +354,18 @@ fn start_streaming_send(
                 let r = resp.get().ok();
                 let inner = r.as_ref().and_then(|r| r.get_resp().ok());
                 let mut text = String::new();
+                let mut err_text = String::new();
                 let mut in_tok = 0u32;
                 let mut out_tok = 0u32;
                 if let Some(inner) = inner {
                     text = inner
                         .get_text()
+                        .ok()
+                        .and_then(|t| t.to_str().ok())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    err_text = inner
+                        .get_error()
                         .ok()
                         .and_then(|t| t.to_str().ok())
                         .map(|s| s.to_string())
@@ -370,28 +377,40 @@ fn start_streaming_send(
                         }
                     }
                 }
-                // Persist the assistant reply (the user message was
-                // already pushed by the request handler before this
-                // task spawned), then send the final 'done' SSE event
-                // with metadata.
-                {
-                    let mut users = users_for_done.borrow_mut();
-                    let state = users.get_mut(&user_id_done).unwrap();
-                    state.conversations[idx].messages.push(Message {
-                        role: "assistant".into(),
-                        content: text.clone(),
-                    });
-                    if state.conversations[idx].title == "new chat" {
-                        state.conversations[idx].title =
-                            user_content_done.chars().take(40).collect();
+                // Empty-text + error means the agent loop returned an
+                // error (OpenAI 4xx, exceeded maxSteps, schema lowering
+                // failed). Surface it as an SSE error so the chat UI
+                // renders "[error: ...]" inline instead of leaving the
+                // assistant placeholder empty. Don't persist a blank
+                // assistant message either — a reload would then show
+                // the empty box forever.
+                if text.is_empty() {
+                    let surfaced = if !err_text.is_empty() {
+                        err_text
+                    } else {
+                        "(empty response from model)".to_string()
+                    };
+                    let _ = agent_done_tx.send(sse_event("error", &surfaced));
+                } else {
+                    {
+                        let mut users = users_for_done.borrow_mut();
+                        let state = users.get_mut(&user_id_done).unwrap();
+                        state.conversations[idx].messages.push(Message {
+                            role: "assistant".into(),
+                            content: text.clone(),
+                        });
+                        if state.conversations[idx].title == "new chat" {
+                            state.conversations[idx].title =
+                                user_content_done.chars().take(40).collect();
+                        }
                     }
+                    let meta = serde_json::json!({
+                        "reply": text,
+                        "inputTokens": in_tok,
+                        "outputTokens": out_tok,
+                    });
+                    let _ = agent_done_tx.send(sse_event("done", &meta.to_string()));
                 }
-                let meta = serde_json::json!({
-                    "reply": text,
-                    "inputTokens": in_tok,
-                    "outputTokens": out_tok,
-                });
-                let _ = agent_done_tx.send(sse_event("done", &meta.to_string()));
             }
             Err(e) => {
                 let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
