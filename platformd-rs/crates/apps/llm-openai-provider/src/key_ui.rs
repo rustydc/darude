@@ -46,6 +46,9 @@ const MODEL_OPTIONS: &[&str] = &[
     "gpt-4o",
     "gpt-4.1-mini",
     "gpt-4.1",
+    "gpt-5.4-mini",
+    "gpt-5.4",
+    "gpt-5.5",
     "o3-mini",
     "o3",
 ];
