@@ -388,6 +388,15 @@ impl Supervisor {
                 format!("{}://{grain_host}", self.public_scheme),
             ));
         }
+        // Owner identity (the username, not the opaque id) so an app
+        // can bind incoming caps to its owner where the cap's
+        // interface has a per-user attribution method (e.g. wave.v1's
+        // withParticipant). Absent for grains with no owner row.
+        if let Ok(Some(owner_id)) = crate::owners::get_owner(&self.db, &row.id) {
+            if let Ok(Some(user)) = crate::users::get_user_by_id(&self.db, &owner_id) {
+                env.push(("DARUDE_GRAIN_OWNER".into(), user.handle));
+            }
+        }
 
         // Substitute {{workspace}} → real workspace path in the
         // manifest's command. The Rust apps' manifests use this

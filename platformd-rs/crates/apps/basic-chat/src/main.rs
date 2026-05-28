@@ -22,9 +22,18 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
+use capnp::traits::HasTypeId;
 use capnp_rpc::pry;
 use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1, taggable};
 use darude_wire::text_writer_capnp::text_writer;
+use darude_wire::wave_v1_capnp::wave_v1;
+
+/// Schema id of wave.v1. When a wave cap is offered into this chat
+/// and we know the grain's owner, we pre-bind it via wave's
+/// withParticipant so calls go through as the owner — otherwise the
+/// bridge's sentinel participant gets the writes and the user can't
+/// see them in their inbox.
+const WAVE_V1_TYPE_ID: u64 = <wave_v1::Client as HasTypeId>::TYPE_ID;
 use futures::StreamExt;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -119,6 +128,10 @@ struct AppCtx {
 /// stash on every turn and forwards it as the agent() tools list.
 struct AcceptCapImpl {
     stash: Rc<RefCell<Vec<StashedCap>>>,
+    /// The grain owner's username (DARUDE_GRAIN_OWNER), used to
+    /// pre-bind cap types that have per-user attribution (currently
+    /// wave.v1). Empty when no owner is known.
+    owner: Rc<String>,
 }
 
 impl accept_cap::Server for AcceptCapImpl {
@@ -135,22 +148,54 @@ impl accept_cap::Server for AcceptCapImpl {
         let carrier: darude_runtime::bootstrap_api::Client =
             pry!(oc.get_cap().get_as_capability());
         let cap_hook = carrier.into_client_hook();
-        // Dedup on (label, interface_id): the platform's
-        // replay-on-Ready re-delivers every auto-offer broker grant on
-        // each Ready transition, which on the very first launch
-        // overlaps the launch-handler's one-shot offer. The label is
-        // the source grain id, stable across redeliveries; replace the
-        // existing entry so the freshest hook wins.
-        let mut stash = self.stash.borrow_mut();
-        let dup = stash
-            .iter()
-            .position(|s| s.iface_id == iface_id && s.label == label);
-        let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
-        match dup {
-            Some(i) => stash[i] = entry,
-            None => stash.push(entry),
-        }
-        Promise::ok(())
+
+        let stash = self.stash.clone();
+        let owner = self.owner.clone();
+        Promise::from_future(async move {
+            // For wave.v1, bind the cap to the grain owner's
+            // participant id so the agent's create/edit calls are
+            // attributed to the user, not the bridge's sentinel
+            // (__darude_bridge__). Without this, the user can't see
+            // what the agent wrote.
+            let final_hook = if iface_id == WAVE_V1_TYPE_ID && !owner.is_empty() {
+                let raw: wave_v1::Client = FromClientHook::new(cap_hook.add_ref());
+                let mut req = raw.with_participant_request();
+                req.get().set_participant_id(&owner);
+                match req.send().promise.await {
+                    Ok(resp) => match resp.get().and_then(|r| r.get_cap()) {
+                        Ok(bound) => bound.into_client_hook(),
+                        Err(e) => {
+                            tracing::warn!("wave withParticipant: bad response: {e}");
+                            cap_hook
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("wave withParticipant call failed: {e}");
+                        cap_hook
+                    }
+                }
+            } else {
+                cap_hook
+            };
+
+            // Dedup on (label, interface_id): the platform's
+            // replay-on-Ready re-delivers every auto-offer broker
+            // grant on each Ready transition, which on the very
+            // first launch overlaps the launch-handler's one-shot
+            // offer. The label is the source grain id, stable across
+            // redeliveries; replace the existing entry so the
+            // freshest hook wins.
+            let mut stash = stash.borrow_mut();
+            let dup = stash
+                .iter()
+                .position(|s| s.iface_id == iface_id && s.label == label);
+            let entry = StashedCap { cap: final_hook, iface_id, label, schema };
+            match dup {
+                Some(i) => stash[i] = entry,
+                None => stash.push(entry),
+            }
+            Ok(())
+        })
     }
 }
 
@@ -746,7 +791,12 @@ fn main() -> Result<()> {
         // provides set. The stash is shared with AppCtx so the
         // send-message handler can read it.
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
-        let accept_impl = AcceptCapImpl { stash: stash.clone() };
+        // Owner username for per-user-binding on cap types that
+        // support it (wave.v1 today). Supervisor injects this when
+        // the grain has an owner row; empty otherwise.
+        let owner: Rc<String> =
+            Rc::new(std::env::var("DARUDE_GRAIN_OWNER").unwrap_or_default());
+        let accept_impl = AcceptCapImpl { stash: stash.clone(), owner: owner.clone() };
         let accept_client: accept_cap::Client = capnp_rpc::new_client(accept_impl);
         let provides = vec![(
             "accept_cap.v1".to_string(),
