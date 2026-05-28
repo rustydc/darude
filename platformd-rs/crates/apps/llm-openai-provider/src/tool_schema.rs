@@ -7,13 +7,26 @@
 // lowering for an untyped pointer). Capabilities are fine — they lower
 // to a cap-ref string the model passes back (the agent loop resolves it
 // to a real cap before dispatch).
+//
+// OpaqueCap (introspectable.capnp) gets the same cap-ref string
+// treatment — by struct type id — so a `List(OpaqueCap) tools` field
+// lowers to a list of cap-ref strings, the array plumbing handles the
+// "list of caps" case naturally, and the model picks the subset of its
+// authority to forward into a downstream sandbox (e.g. code-exec).
 
 use std::collections::HashSet;
 
 use anyhow::Result;
 use capnp::introspect::{Type, TypeVariant};
 use capnp::schema::{EnumSchema, StructSchema};
+use capnp::traits::HasTypeId;
+use darude_runtime::opaque_cap;
 use serde_json::{json, Map, Value};
+
+/// Schema id of `introspectable.OpaqueCap`. Anywhere this struct
+/// appears in a tool's params, the model passes a cap-ref string and
+/// the dispatcher resolves it from the agent loop's `cap_registry`.
+const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Owned as HasTypeId>::TYPE_ID;
 
 /// Build the OpenAI tool definition for one method named
 /// `<prefix>_<method_name>`, or `None` if the method can't be lowered
@@ -45,6 +58,12 @@ pub fn lower_method(
 
 fn struct_has_unsupported(schema: StructSchema, visited: &mut HashSet<u64>) -> Result<bool> {
     let id = schema.get_proto().get_id();
+    // OpaqueCap holds a bare Capability + AnyPointer-free metadata.
+    // It's lowered as a cap-ref string, so the AnyPointer in its `cap`
+    // field is irrelevant from the JSON-schema side.
+    if id == OPAQUE_CAP_TYPE_ID {
+        return Ok(false);
+    }
     if !visited.insert(id) {
         return Ok(false); // cycle: assume safe
     }
@@ -61,7 +80,10 @@ fn type_has_unsupported(ty: Type, visited: &mut HashSet<u64>) -> Result<bool> {
     Ok(match ty.which() {
         TypeVariant::AnyPointer => true,
         TypeVariant::List(el) => type_has_unsupported(el, visited)?,
-        TypeVariant::Struct(rbs) => struct_has_unsupported(rbs.into(), visited)?,
+        TypeVariant::Struct(rbs) => {
+            let s: StructSchema = rbs.into();
+            struct_has_unsupported(s, visited)?
+        }
         _ => false,
     })
 }
@@ -106,7 +128,21 @@ fn lower_type(ty: Type) -> Result<Value> {
             }
             json!({ "type": "string", "enum": Value::Array(names) })
         }
-        Struct(rbs) => lower_struct(rbs.into())?,
+        Struct(rbs) => {
+            let s: StructSchema = rbs.into();
+            // OpaqueCap is lowered as a cap-ref string by struct id.
+            // This means `List(OpaqueCap)` naturally becomes a JSON
+            // array of strings — the model forwards a chosen subset
+            // of cap-refs without seeing OpaqueCap's wire fields.
+            if s.get_proto().get_id() == OPAQUE_CAP_TYPE_ID {
+                json!({
+                    "type": "string",
+                    "description": "Cap-ref id (e.g. 'cap://7') of a cap the agent currently holds",
+                })
+            } else {
+                lower_struct(s)?
+            }
+        }
         Capability => json!({
             "type": "string",
             "description": "Cap-ref id (e.g. 'cap://7') of a capability from a prior tool result",

@@ -62,11 +62,32 @@ impl CapSet {
 
     /// Registers a cap under the Monty name `monty_name`, loading and
     /// introspecting `interface`'s schema (e.g. "web.fetch.v1") from the
-    /// darude-wire registry.
+    /// darude-wire registry. For the static `requires` set whose
+    /// schema names are compile-time known.
     fn add(&mut self, monty_name: &str, interface: &str, hook: Box<dyn ClientHook>) -> Result<()> {
         let (interface_id, schema) = darude_wire::schema_for_interface(interface)
             .ok_or_else(|| anyhow::anyhow!("unknown interface `{interface}`"))?;
         self.cache.load(schema)?;
+        let iface = self.cache.interface(interface_id)?;
+        self.caps.push(InjectedCap { name: monty_name.to_string(), hook, interface_id, iface });
+        Ok(())
+    }
+
+    /// Registers a cap whose schema arrives inline (the OpaqueCap path):
+    /// the agent passes a cap from its current set as one of the tools
+    /// on a `run()` call, and the schema bytes ride along on the wire
+    /// rather than coming from the darude-wire registry. Used for
+    /// per-call additions.
+    fn add_with_schema(
+        &mut self,
+        monty_name: &str,
+        interface_id: u64,
+        hook: Box<dyn ClientHook>,
+        schema_bytes: &[u8],
+    ) -> Result<()> {
+        if !schema_bytes.is_empty() {
+            self.cache.load(schema_bytes)?;
+        }
         let iface = self.cache.interface(interface_id)?;
         self.caps.push(InjectedCap { name: monty_name.to_string(), hook, interface_id, iface });
         Ok(())
@@ -85,11 +106,21 @@ impl CapSet {
     }
 }
 
+/// A statically-required cap held by the grain between calls. We
+/// re-add these into a fresh CapSet on every `run()` so each script
+/// gets its own SchemaCache (no leakage between callers, no
+/// long-running cache growth).
+struct StaticCap {
+    monty_name: String,
+    interface: String,
+    hook: Box<dyn ClientHook>,
+}
+
 struct CodeExec {
-    /// Lazily filled after the handshake (the caps arrive in our
-    /// `requires`, which we only have post-handshake — so the server is
-    /// constructed first and the cell populated once connected).
-    caps: Rc<RefCell<Option<Rc<CapSet>>>>,
+    /// Filled at handshake from the grain's `requires` set. Each
+    /// run() builds a fresh CapSet from these plus the per-call
+    /// OpaqueCaps in the request.
+    static_caps: Rc<RefCell<Vec<StaticCap>>>,
 }
 
 impl code_exec_v1::Server for CodeExec {
@@ -98,16 +129,39 @@ impl code_exec_v1::Server for CodeExec {
         params: code_exec_v1::RunParams,
         mut results: code_exec_v1::RunResults,
     ) -> Promise<(), capnp::Error> {
-        let script = pry!(pry!(pry!(params.get()).get_script()).to_str()).to_string();
-        let caps = match self.caps.borrow().as_ref() {
-            Some(c) => c.clone(),
-            None => {
+        let p = pry!(params.get());
+        let script = pry!(pry!(p.get_script()).to_str()).to_string();
+
+        // Build a per-call CapSet: static `requires` set + the
+        // OpaqueCaps the agent chose to forward in this call.
+        let mut set = CapSet::new();
+        for sc in self.static_caps.borrow().iter() {
+            if let Err(e) = set.add(&sc.monty_name, &sc.interface, sc.hook.add_ref()) {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error("code-exec: no caps wired");
+                resp.set_error(&format!("code-exec: static cap `{}`: {e}", sc.monty_name));
                 return Promise::ok(());
             }
-        };
+        }
+        let tools = pry!(p.get_tools());
+        for i in 0..tools.len() {
+            let oc = tools.get(i);
+            let interface_id = oc.get_interface_id();
+            let label = pry!(pry!(oc.get_label()).to_str()).to_string();
+            let schema_bytes = pry!(oc.get_schema()).to_vec();
+            let carrier: darude_runtime::bootstrap_api::Client =
+                pry!(oc.get_cap().get_as_capability());
+            let hook = carrier.into_client_hook();
+            let name = if label.is_empty() { format!("cap{i}") } else { label };
+            if let Err(e) = set.add_with_schema(&name, interface_id, hook, &schema_bytes) {
+                let mut resp = results.get().init_resp();
+                resp.set_ok(false);
+                resp.set_error(&format!("code-exec: tools[{i}] (`{name}`): {e}"));
+                return Promise::ok(());
+            }
+        }
+
+        let caps = Rc::new(set);
         Promise::from_future(async move {
             let out = drive(script, caps).await;
             let mut resp = results.get().init_resp();
@@ -348,28 +402,28 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Single handshake: provide code.exec.v1 (server with a
-        // not-yet-filled caps cell), receive our requires, then build the
-        // introspectable cap set and fill the cell. The cell breaks the
-        // cycle — the server must exist to be provided, but the caps only
-        // arrive in the handshake response.
-        let caps_cell: Rc<RefCell<Option<Rc<CapSet>>>> = Rc::new(RefCell::new(None));
-        let server: code_exec_v1::Client = capnp_rpc::new_client(CodeExec { caps: caps_cell.clone() });
+        // Single handshake: provide code.exec.v1 (server holds a
+        // not-yet-filled static-caps list), receive our `requires`,
+        // then record what the script always-on caps are. Per-call
+        // additions arrive in `run()`'s `tools` param as OpaqueCaps.
+        let static_caps: Rc<RefCell<Vec<StaticCap>>> = Rc::new(RefCell::new(Vec::new()));
+        let server: code_exec_v1::Client =
+            capnp_rpc::new_client(CodeExec { static_caps: static_caps.clone() });
         let (requires, _handle) =
             connect_to_platform(vec![("code.exec.v1".to_string(), server.into_client_hook())])
                 .await
                 .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
 
-        let mut set = CapSet::new();
         match requires.get::<web_fetch_v1::Client>("web") {
-            Some(web) => set
-                .add("web", "web.fetch.v1", web.into_client_hook())
-                .map_err(|e| anyhow::anyhow!("wire web cap: {e}"))?,
+            Some(web) => static_caps.borrow_mut().push(StaticCap {
+                monty_name: "web".into(),
+                interface: "web.fetch.v1".into(),
+                hook: web.into_client_hook(),
+            }),
             None => tracing::warn!(
-                "code-exec: no `web` cap wired — run() will error until one is bound"
+                "code-exec: no `web` cap wired — scripts that touch `web` will error"
             ),
         }
-        *caps_cell.borrow_mut() = Some(Rc::new(set));
 
         println!("code-exec: ready");
         std::future::pending::<()>().await;

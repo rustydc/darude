@@ -12,14 +12,19 @@
 # model-turn per tool call, the agent writes a program that
 # orchestrates its caps with real control flow.
 
+using Intro = import "introspectable.capnp";
+
 interface CodeExecV1 {
-  # Run `script` to completion. The grain injects its configured
-  # tool caps into the script's namespace (by logical name). Returns
-  # the repr of the script's final expression plus captured stdout;
-  # failures (exceptions, limit exceeded, timeout) come back in-band
-  # as `error`, not a capnp error, so the agent gets a result it can
-  # debug rather than an exception that aborts the loop.
-  run @0 (script :Text) -> (resp :RunResponse);
+  # Run `script` to completion. The per-call CapSet is the grain's
+  # static `requires` set plus any caps the caller forwards in
+  # `tools` (the agent's currently-held caps that it chose to delegate
+  # to this script). Each tool becomes a script global named by its
+  # OpaqueCap.label. Returns the repr of the script's final
+  # expression plus captured stdout; failures (exceptions, limit
+  # exceeded, timeout) come back in-band as `error`, not a capnp
+  # error, so the agent gets a result it can debug rather than an
+  # exception that aborts the loop.
+  run @0 (script :Text, tools :List(Intro.OpaqueCap)) -> (resp :RunResponse);
 
   struct RunResponse {
     ok     @0 :Bool;
