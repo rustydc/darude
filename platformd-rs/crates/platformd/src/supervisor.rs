@@ -328,10 +328,28 @@ impl Supervisor {
         let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
         // Compose grains bind state/run at their real host paths (see the
         // sandbox builder) so podman's recorded paths are consistent
-        // across the podman-unshare/bwrap boundary; their env must use
-        // those same real paths. Process grains use the /darude/* convention.
+        // across the podman-unshare/bwrap boundary, and podman rejects
+        // relative storage/runtime paths — so resolve them to absolute
+        // (DARUDE_DATA_DIR is often relative). Process grains keep the
+        // originals + the /darude/* convention.
+        let absolutize = |p: &std::path::Path| -> PathBuf {
+            std::fs::canonicalize(p).unwrap_or_else(|_| {
+                std::env::current_dir()
+                    .map(|c| c.join(p))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            })
+        };
+        let state_dir_spec = if is_compose {
+            absolutize(std::path::Path::new(&row.state_path))
+        } else {
+            PathBuf::from(&row.state_path)
+        };
+        let run_dir_spec = if is_compose { absolutize(&run_dir) } else { run_dir.clone() };
         let (state_base, run_base) = if is_compose {
-            (row.state_path.clone(), run_dir.to_string_lossy().into_owned())
+            (
+                state_dir_spec.to_string_lossy().into_owned(),
+                run_dir_spec.to_string_lossy().into_owned(),
+            )
         } else {
             ("/darude/state".to_string(), "/darude/run".to_string())
         };
@@ -382,8 +400,8 @@ impl Supervisor {
             command,
             workspace_root: self.workspace_root.clone(),
             app_dir: app_dir_rel.clone(),
-            state_dir: PathBuf::from(&row.state_path),
-            run_dir: run_dir.clone(),
+            state_dir: state_dir_spec.clone(),
+            run_dir: run_dir_spec.clone(),
             egress,
             env,
             extra_readonly_binds: grain
@@ -415,9 +433,9 @@ impl Supervisor {
             let mut c = tokio::process::Command::new("podman");
             c.arg("unshare").arg("--").arg("bwrap").args(&argv);
             c.env_clear()
-                .env("HOME", &row.state_path)
+                .env("HOME", &state_base)
                 .env("PATH", "/usr/bin:/bin")
-                .env("XDG_RUNTIME_DIR", run_dir.to_string_lossy().into_owned());
+                .env("XDG_RUNTIME_DIR", &run_base);
             c
         } else {
             let mut c = tokio::process::Command::new("bwrap");
