@@ -33,6 +33,10 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const RUSTPAD_HOST: &str = "127.0.0.1:3030";
+/// The grain holds exactly one pad. rustpad-server still wants a
+/// document key in its URL paths, so the bridge addresses a fixed
+/// one. The key is grain-internal — never crosses the cap boundary.
+const PAD_ID: &str = "main";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UserOperation {
@@ -76,13 +80,12 @@ struct RustpadBridge {
 impl rustpad_v1::Server for RustpadBridge {
     fn get_text(
         &mut self,
-        params: rustpad_v1::GetTextParams,
+        _params: rustpad_v1::GetTextParams,
         mut results: rustpad_v1::GetTextResults,
     ) -> Promise<(), capnp::Error> {
-        let pad_id = pry!(pry!(pry!(params.get()).get_pad_id()).to_str()).to_string();
         let http = self.http.clone();
         Promise::from_future(async move {
-            let url = format!("http://{RUSTPAD_HOST}/api/text/{pad_id}");
+            let url = format!("http://{RUSTPAD_HOST}/api/text/{PAD_ID}");
             let resp = http
                 .get(&url)
                 .send()
@@ -102,11 +105,9 @@ impl rustpad_v1::Server for RustpadBridge {
         params: rustpad_v1::AppendTextParams,
         _results: rustpad_v1::AppendTextResults,
     ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let pad_id = pry!(pry!(p.get_pad_id()).to_str()).to_string();
-        let text = pry!(pry!(p.get_text()).to_str()).to_string();
+        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         Promise::from_future(async move {
-            append_text_via_ws(&pad_id, &text)
+            append_text_via_ws(PAD_ID, &text)
                 .await
                 .map_err(|e| capnp::Error::failed(e.to_string()))
         })
@@ -114,12 +115,11 @@ impl rustpad_v1::Server for RustpadBridge {
 
     fn open_writer(
         &mut self,
-        params: rustpad_v1::OpenWriterParams,
+        _params: rustpad_v1::OpenWriterParams,
         mut results: rustpad_v1::OpenWriterResults,
     ) -> Promise<(), capnp::Error> {
-        let pad_id = pry!(pry!(pry!(params.get()).get_pad_id()).to_str()).to_string();
         Promise::from_future(async move {
-            let writer = WriterImpl::open(&pad_id)
+            let writer = WriterImpl::open(PAD_ID)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("open writer: {e}")))?;
             let cap: text_writer::Client = capnp_rpc::new_client(writer);
@@ -133,11 +133,9 @@ impl rustpad_v1::Server for RustpadBridge {
         params: rustpad_v1::ListenParams,
         mut results: rustpad_v1::ListenResults,
     ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let pad_id = pry!(pry!(p.get_pad_id()).to_str()).to_string();
-        let listener = pry!(p.get_listener());
+        let listener = pry!(pry!(params.get()).get_listener());
         Promise::from_future(async move {
-            let sub = ListenSubscription::open(&pad_id, listener)
+            let sub = ListenSubscription::open(PAD_ID, listener)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("listen: {e}")))?;
             let cap: subscription::Client = capnp_rpc::new_client(sub);
