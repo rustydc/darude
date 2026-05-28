@@ -340,10 +340,23 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
         TypeVariant::Capability => match v {
             // A cap-typed param: bind the live cap straight into the
             // pointer field via the vendored capnp's `set_capability`.
-            Value::Cap(c) => builder.set_capability(field, c.add_ref()).map_err(ce),
+            Value::Cap(c) => {
+                tracing::debug!(
+                    field = %name,
+                    cap_iface_id = format!("{:#x}", c.interface_id()),
+                    "set_field: writing capability"
+                );
+                builder.set_capability(field, c.add_ref()).map_err(ce)
+            }
             // No cap to bind (unresolved cap-ref, or a method with an
             // optional cap arg): leave the field unset.
-            _ => Ok(()),
+            _ => {
+                tracing::debug!(
+                    field = %name, value = ?v,
+                    "set_field: Capability field but value not a Cap; leaving unset"
+                );
+                Ok(())
+            }
         },
         TypeVariant::AnyPointer => {
             // No schema to interpret an AnyPointer param; leave unset so

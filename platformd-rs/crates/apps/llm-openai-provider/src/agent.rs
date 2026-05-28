@@ -535,13 +535,20 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
         }
         Struct(rbs) => {
             let s: StructSchema = rbs.into();
+            let schema_id = s.get_proto().get_id();
+            tracing::debug!(
+                schema_id = format!("{:#x}", schema_id),
+                expected_opaque_cap = format!("{:#x}", OPAQUE_CAP_TYPE_ID),
+                matches = (schema_id == OPAQUE_CAP_TYPE_ID),
+                "json_to_field_value: Struct field"
+            );
             // OpaqueCap-typed field: the model passes a cap-ref
             // string; we synthesize the OpaqueCap struct from the
             // cap_registry entry. Caps without schema bytes
             // (typed-cap returns) can't be forwarded — the
             // downstream peer's schema cache has nothing to dispatch
             // against. Drop those rather than send a half-formed cap.
-            if s.get_proto().get_id() == OPAQUE_CAP_TYPE_ID {
+            if schema_id == OPAQUE_CAP_TYPE_ID {
                 let cap_ref = jv.as_str();
                 tracing::debug!(
                     "json_to_field_value: OpaqueCap field, cap_ref={:?}",
