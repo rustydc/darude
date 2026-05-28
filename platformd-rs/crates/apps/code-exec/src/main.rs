@@ -144,13 +144,36 @@ impl code_exec_v1::Server for CodeExec {
             }
         }
         let tools = pry!(p.get_tools());
+        tracing::info!(
+            script_len = script.len(),
+            tools_count = tools.len(),
+            "code-exec run: received params"
+        );
         for i in 0..tools.len() {
             let oc = tools.get(i);
             let interface_id = oc.get_interface_id();
             let label = pry!(pry!(oc.get_label()).to_str()).to_string();
             let schema_bytes = pry!(oc.get_schema()).to_vec();
-            let carrier: darude_runtime::bootstrap_api::Client =
-                pry!(oc.get_cap().get_as_capability());
+            tracing::info!(
+                i, label = %label, iface_id = format!("{:#x}", interface_id),
+                schema_len = schema_bytes.len(),
+                "code-exec run: tools[{i}] header"
+            );
+            let carrier: darude_runtime::bootstrap_api::Client = match oc
+                .get_cap()
+                .get_as_capability()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(i, label = %label, "code-exec run: tools[{i}] cap is null/bad: {e}");
+                    let mut resp = results.get().init_resp();
+                    resp.set_ok(false);
+                    resp.set_error(&format!(
+                        "code-exec: tools[{i}] (`{label}`) cap is null/bad: {e}"
+                    ));
+                    return Promise::ok(());
+                }
+            };
             let hook = carrier.into_client_hook();
             let name = if label.is_empty() { format!("cap{i}") } else { label };
             if let Err(e) = set.add_with_schema(&name, interface_id, hook, &schema_bytes) {

@@ -345,7 +345,12 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
     let args_value = json_to_struct_value(args_json, param_schema, st);
 
     let started = std::time::Instant::now();
-    tracing::info!(tool = %name, cap = %cap_id, "agent dispatch: start");
+    tracing::info!(
+        tool = %name, cap = %cap_id,
+        args = %args_json,
+        "agent dispatch: start"
+    );
+    tracing::debug!(tool = %name, "agent dispatch: marshalled args: {:?}", args_value);
     let result = match introspect::dynamic_call(
         &*hook,
         interface_id,
@@ -537,11 +542,33 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
             // downstream peer's schema cache has nothing to dispatch
             // against. Drop those rather than send a half-formed cap.
             if s.get_proto().get_id() == OPAQUE_CAP_TYPE_ID {
-                let cap_ref = jv.as_str()?;
-                let entry = st.cap_registry.get(cap_ref)?;
+                let cap_ref = jv.as_str();
+                tracing::debug!(
+                    "json_to_field_value: OpaqueCap field, cap_ref={:?}",
+                    cap_ref
+                );
+                let cap_ref = cap_ref?;
+                let entry = match st.cap_registry.get(cap_ref) {
+                    Some(e) => e,
+                    None => {
+                        tracing::warn!(
+                            "json_to_field_value: cap-ref {:?} not in cap_registry",
+                            cap_ref
+                        );
+                        return None;
+                    }
+                };
                 if entry.schema.is_empty() {
+                    tracing::warn!(
+                        "json_to_field_value: cap-ref {:?} has empty schema; dropping",
+                        cap_ref
+                    );
                     return None;
                 }
+                tracing::debug!(
+                    "json_to_field_value: forwarding cap-ref {} (label={}, iface_id={:#x}, schema_len={})",
+                    cap_ref, entry.label, entry.interface_id, entry.schema.len()
+                );
                 IValue::Struct(vec![
                     (
                         "cap".to_string(),
