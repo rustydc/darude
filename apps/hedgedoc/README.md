@@ -88,6 +88,15 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   webpack 4, which breaks on OpenSSL 3 (Node 17+). `fetch.sh` sets
   `--openssl-legacy-provider` on newer Node so the build succeeds; set
   `HEDGEDOC_NODE_BIN=/path/to/node16` to build under Node 16 instead.
+- **CSP disabled (`CMD_CSP_ENABLE=false`).** HedgeDoc builds its
+  `style-src`/`script-src` as `config.serverURL + '/build/'`. With no
+  `CMD_DOMAIN`, `serverURL` is empty, so those collapse to the bare path
+  `/build/` — not a valid CSP source — and the browser blocks the
+  grain's own CSS/JS. The grain host is a dynamic per-instance subdomain
+  (and http/https varies local vs deployed), so `CMD_DOMAIN` can't be
+  pinned to repair the directives. darude already supplies the isolation
+  boundary, so HedgeDoc's CSP (aimed at multi-tenant instances) is
+  turned off. Re-enable it if you front the grain with a fixed domain.
 - **Deploy knob.** HedgeDoc derives absolute URLs from the request
   `Host` header by default (no `CMD_DOMAIN` set), which suits darude's
   per-grain subdomain routing. If you front it with a fixed domain, set

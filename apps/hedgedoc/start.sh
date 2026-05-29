@@ -80,6 +80,17 @@ export CMD_ALLOW_EMAIL_REGISTER=false
 export CMD_ALLOW_GRAVATAR=false
 # egress is false (empty netns) — don't reach a CDN for assets.
 export CMD_USECDN=false
+# Disable HedgeDoc's CSP. Its style-src/script-src are built as
+# `config.serverURL + '/build/'`; with no CMD_DOMAIN set, serverURL is
+# empty, so those become the bare path '/build/' — not a valid CSP
+# source — and the browser blocks all of the grain's own CSS/JS. The
+# grain host is a dynamic per-instance subdomain (and http vs https
+# varies local vs deployed), so we can't pin CMD_DOMAIN to fix the CSP.
+# darude already supplies the isolation boundary (sandboxed grain,
+# per-grain subdomain, shell-owned auth); HedgeDoc's CSP is aimed at a
+# multi-tenant public instance and adds nothing here. (If you later
+# front the grain with a fixed CMD_DOMAIN, CSP can be re-enabled.)
+export CMD_CSP_ENABLE=false
 export CMD_IMAGE_UPLOAD_TYPE=filesystem
 export CMD_SESSION_SECRET="$(cat "$SECRET_FILE")"
 
