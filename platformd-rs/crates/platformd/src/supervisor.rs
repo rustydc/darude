@@ -105,7 +105,6 @@ pub struct InstanceState {
     pub grain: GrainConfig,
     pub app_dir_rel: String,
     pub run_dir: PathBuf,
-    pub cap_socket_path: PathBuf,
     pub http_socket_path: Option<PathBuf>,
     pub egress: bool,
     pub status: RefCell<InstanceStatus>,
@@ -312,13 +311,11 @@ impl Supervisor {
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
-        let cap_socket_path = run_dir.join("cap.sock");
         let http_socket_path = if grain_has_http(&grain) {
             Some(run_dir.join("http.sock"))
         } else {
             None
         };
-        let _ = std::fs::remove_file(&cap_socket_path);
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
@@ -330,7 +327,6 @@ impl Supervisor {
             grain: grain.clone(),
             app_dir_rel: app_dir_rel.clone(),
             run_dir: run_dir.clone(),
-            cap_socket_path: cap_socket_path.clone(),
             http_socket_path: http_socket_path.clone(),
             egress,
             status: RefCell::new(InstanceStatus::Starting),
@@ -343,28 +339,7 @@ impl Supervisor {
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
 
-        // 1. cap.sock listener first.
-        {
-            let broker = self.broker.clone();
-            let providers = self.providers.clone();
-            let instance_id = row.id.clone();
-            let sock = cap_socket_path.clone();
-            let starter: Rc<dyn InstanceStarter> =
-                Rc::new(SupervisorStarter { sup: self.clone() });
-            let data_dir = self.data_dir.clone();
-            tokio::task::spawn_local(async move {
-                if let Err(e) =
-                    crate::rpc::serve_cap_socket(
-                        sock, broker, providers, starter, data_dir, instance_id,
-                    )
-                    .await
-                {
-                    tracing::warn!("cap.sock listener exited: {e}");
-                }
-            });
-        }
-
-        // 2. env + argv.
+        // 1. env + argv.
         // Compose grains run their container engine (rootless podman)
         // inside the sandbox; that needs a range-mapped userns, which a
         // nested bwrap userns can't provide. So we spawn them as
@@ -399,9 +374,8 @@ impl Supervisor {
             ("/darude/state".to_string(), "/darude/run".to_string())
         };
         let mut env: Vec<(String, String)> = vec![
-            ("DARUDE_SOCKET".into(), format!("{run_base}/cap.sock")),
-            // Per-session inbound listener. The grain (if it wants
-            // session-based attribution) creates this listener and
+            // Per-session inbound listener. The grain creates this
+            // listener and
             // platformd dials per-session for inbound calls. Set
             // unconditionally so grains can opt in without supervisor
             // knowing whether they will.
@@ -1042,7 +1016,6 @@ mod tests {
             grain: dummy_grain(hibernate),
             app_dir_rel: ".".into(),
             run_dir: "/tmp".into(),
-            cap_socket_path: "/tmp/cap.sock".into(),
             http_socket_path: None,
             egress: false,
             status: RefCell::new(status),
@@ -1603,7 +1576,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     principal.clone(),
                     rights.to_vec(),
                 );
-                if let Some(hook) = crate::rpc::bootstrap::mint_caretaker(
+                if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
                     &self.sup.broker,
                     &cap,
                     grain_id,

@@ -35,7 +35,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{bootstrap_api, llm_chat_v1, persistent};
+use darude_runtime::{accept_cap, llm_chat_v1, persistent};
 use serde_json::{json, Value};
 
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -216,7 +216,7 @@ fn read_agent_request(
 
     let mut tools = Vec::new();
     for oc in req.get_tools()?.iter() {
-        let cap: bootstrap_api::Client = oc.get_cap().get_as_capability()?;
+        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
         tools.push(ToolInput {
             interface_id: oc.get_interface_id(),
             schema: oc.get_schema()?.to_vec(),

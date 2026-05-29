@@ -14,9 +14,6 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
-pub mod bootstrap_capnp {
-    include!(concat!(env!("OUT_DIR"), "/bootstrap_capnp.rs"));
-}
 pub mod change_listener_capnp {
     include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
 }
@@ -80,8 +77,6 @@ pub mod web_search_v1_capnp {
 /// the receiver needs to dispatch.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
-pub const BOOTSTRAP_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =

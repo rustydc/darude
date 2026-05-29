@@ -133,7 +133,7 @@ impl accept_cap::Server for AcceptCapImpl {
         let label = pry!(pry!(oc.get_label()).to_str()).to_string();
         let schema = pry!(oc.get_schema()).to_vec();
         // Extract the cap as a hook via any typed carrier.
-        let carrier: darude_runtime::bootstrap_api::Client =
+        let carrier: darude_runtime::accept_cap::Client =
             pry!(oc.get_cap().get_as_capability());
         let cap_hook = carrier.into_client_hook();
         // Dedup on (label, interface_id): the platform's

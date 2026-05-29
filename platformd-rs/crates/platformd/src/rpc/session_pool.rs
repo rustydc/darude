@@ -34,7 +34,7 @@ use anyhow::{anyhow, Context, Result};
 use capnp::capability::FromClientHook;
 use capnp::private::capability::ClientHook;
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
-use darude_wire::bootstrap_capnp::bootstrap_api;
+use darude_wire::accept_cap_capnp::accept_cap;
 use darude_wire::session_capnp::session_bootstrap;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -276,7 +276,7 @@ async fn open_session(
         let name = p.get_name()?.to_str()?.to_string();
         // Cap field is untyped :Capability; the AnyPointer→Cap fix
         // applies on both sides, so this just works.
-        let client: bootstrap_api::Client = p.get_cap().get_as_capability()?;
+        let client: accept_cap::Client = p.get_cap().get_as_capability()?;
         provides.insert(name, client.into_client_hook());
     }
     tracing::info!(

@@ -255,7 +255,7 @@ impl code_exec_v1::Server for CodeExec {
                 schema_len = schema_bytes.len(),
                 "code-exec run: tools[{i}] header"
             );
-            let carrier: darude_runtime::bootstrap_api::Client = match oc
+            let carrier: darude_runtime::accept_cap::Client = match oc
                 .get_cap()
                 .get_as_capability()
             {

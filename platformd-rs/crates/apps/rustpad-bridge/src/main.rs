@@ -38,7 +38,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::connect_to_platform;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
@@ -1348,24 +1347,9 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Open the root cap's session BEFORE the handshake so the
-        // first method call doesn't pay connect latency. The session
-        // has identity="" — anonymous, no cursor visible to others
-        // until an edit happens. SessionBootstrap dialers get their
-        // own per-principal session below.
-        let root_session = PadSession::open(String::new())
-            .await
-            .map_err(|e| anyhow!("open root session: {e}"))?;
-        let root_cap = RustpadCap::new(root_session);
-        let root_client: rustpad_v1::Client = capnp_rpc::new_client(root_cap);
-        let provides = vec![("rustpad.v1".to_string(), root_client.into_client_hook())];
-        let (_requires, _handle) = connect_to_platform(provides)
-            .await
-            .map_err(|e| anyhow!("bootstrap: {e}"))?;
-
-        // Session path: every session gets its own PadSession opened
-        // against rustpad-server with identity = principal.display().
-        // Each session's RustpadCap is independent — cursor + ClientInfo
+        // Every session opens its own PadSession against
+        // rustpad-server with identity = principal.display(). Each
+        // session's RustpadCap is independent — cursor + ClientInfo
         // attribution belong to the principal, not the cap stack.
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {

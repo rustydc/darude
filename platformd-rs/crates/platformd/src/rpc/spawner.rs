@@ -32,7 +32,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::bootstrap::mint_caretaker;
+use super::generic_caretaker::mint_caretaker;
 use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::providers::ProvidersRegistry;
 

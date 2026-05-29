@@ -17,7 +17,6 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let files = [
         "accept-cap.capnp",
-        "bootstrap.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
         "llm-chat-v1.capnp",

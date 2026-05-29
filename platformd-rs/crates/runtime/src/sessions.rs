@@ -206,7 +206,11 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         for i in 0..requires_reader.len() {
             let r = requires_reader.get(i);
             let name = pry!(pry!(r.get_name()).to_str()).to_string();
-            let cap: darude_wire::bootstrap_capnp::bootstrap_api::Client =
+            // Carrier type only — we immediately strip to the hook.
+            // accept_cap::Client is a convenient choice; the static
+            // type doesn't constrain what the hook actually points
+            // at on the wire.
+            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                 pry!(r.get_cap().get_as_capability());
             requires.inner.insert(name, cap.into_client_hook());
         }

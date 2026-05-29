@@ -207,7 +207,7 @@ pub async fn offer_cap(
         ),
         _ => lp,
     };
-    let offered_hook = super::bootstrap::mint_caretaker(
+    let offered_hook = super::generic_caretaker::mint_caretaker(
         broker,
         &cap_row,
         &target,
@@ -344,7 +344,7 @@ pub async fn replay_auto_offers_for_target(
             _ => lp,
         };
         let Some(offered_hook) =
-            super::bootstrap::mint_caretaker(broker, &row, target, "auto-offer-replay", lp)
+            super::generic_caretaker::mint_caretaker(broker, &row, target, "auto-offer-replay", lp)
         else {
             tracing::warn!(cap = %row.id, "replay: mint_caretaker returned None");
             continue;
