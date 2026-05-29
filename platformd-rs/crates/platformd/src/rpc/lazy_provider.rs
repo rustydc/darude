@@ -196,6 +196,36 @@ impl LazyProvider {
         Ok((hook, guard))
     }
 
+    /// Session-based resolution: opens (or reuses) a SessionPool
+    /// connection scoped to `(grain, principal, rights)`, then
+    /// fishes the desired interface out of the session's provides
+    /// map. Use this for caretakers that were minted with a known
+    /// principal (powerbox offers, user shares). Legacy callers
+    /// keep using `resolve()` which goes through ProvidersRegistry
+    /// directly.
+    pub async fn resolve_session(
+        &self,
+        pool: &super::session_pool::SessionPool,
+        principal: &super::session_pool::PrincipalKey,
+        rights: &[String],
+    ) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
+        self.starter.ensure_running(&self.provider_id).await?;
+        let guard = self.starter.note_call_start(&self.provider_id);
+        let entry = pool
+            .get_or_open(&self.provider_id, principal, rights, &self.starter)
+            .await?;
+        let hook = entry.get(&self.interface).ok_or_else(|| {
+            anyhow!(
+                "session for grain {} as `{}` didn't provide `{}`; available: {:?}",
+                self.provider_id,
+                principal.username,
+                self.interface,
+                entry.interface_names().collect::<Vec<_>>(),
+            )
+        })?;
+        Ok((hook, guard))
+    }
+
     async fn resolve_sub_object(&self, object_id: &[u8]) -> Result<Box<dyn ClientHook>> {
         use darude_wire::restorable_capnp::restorable;
         let restorable_hook = self
