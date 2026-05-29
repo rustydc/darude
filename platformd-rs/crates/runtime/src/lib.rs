@@ -23,6 +23,12 @@ use std::collections::HashMap;
 /// `schema_loader`; this is the receiver side of the OpaqueCap protocol.
 pub mod introspect;
 
+/// Grain-side SessionBootstrap server. Listens on
+/// `DARUDE_SESSION_SOCKET` and runs an RpcSystem per accepted
+/// connection, calling a grain-supplied factory to build the
+/// per-session provides from (Principal, rights).
+pub mod sessions;
+
 use std::path::Path;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
