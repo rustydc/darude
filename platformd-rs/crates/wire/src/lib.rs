@@ -159,6 +159,36 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
     }
 }
 
+/// Reverse of `schema_for_interface`: look up the CGR bytes for a
+/// known interface by its capnp type id. Used by callers that get a
+/// cap back from a method (typed `:Capability` field) and need its
+/// schema bytes to package it as an OpaqueCap for downstream peers.
+/// Returns None if the platform doesn't know this interface.
+pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
+    use capnp::traits::HasTypeId;
+    if id == <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID {
+        Some(ACCEPT_CAP_SCHEMA)
+    } else if id == <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID {
+        Some(CHANGE_LISTENER_SCHEMA)
+    } else if id == <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID {
+        Some(LLM_CHAT_V1_SCHEMA)
+    } else if id == <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID {
+        Some(RUSTPAD_V1_SCHEMA)
+    } else if id == <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID {
+        Some(TEXT_WRITER_SCHEMA)
+    } else if id == <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WAVE_V1_SCHEMA)
+    } else if id == <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WEB_FETCH_V1_SCHEMA)
+    } else if id == <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WEB_SEARCH_V1_SCHEMA)
+    } else if id == <code_exec_v1_capnp::code_exec_v1::Client as HasTypeId>::TYPE_ID {
+        Some(CODE_EXEC_V1_SCHEMA)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

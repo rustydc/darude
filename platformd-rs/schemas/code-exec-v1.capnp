@@ -28,8 +28,18 @@ interface CodeExecV1 {
 
   struct RunResponse {
     ok     @0 :Bool;
-    result @1 :Text;   # repr of the script's final value
+    # Repr of the script's final value. Caps embedded in the value
+    # tree show up as "<cap:N>" placeholders, where N indexes into
+    # `returnCaps` below.
+    result @1 :Text;
     stdout @2 :Text;   # captured print() output
     error  @3 :Text;   # non-empty on exception / limit / timeout
+    # Caps the script returned (or that appeared anywhere in the
+    # return value's structure). The agent receives these the same
+    # way it receives caps from any typed-cap method return: the
+    # provider mints fresh cap-refs and lowers each cap's interface
+    # to new tools, so the model can keep calling them after the
+    # script exits.
+    returnCaps @4 :List(Intro.OpaqueCap);
   }
 }
