@@ -39,7 +39,6 @@ use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
 use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
-use darude_wire::personable_capnp::personable;
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::stream::{SplitSink, SplitStream};
@@ -866,28 +865,6 @@ struct RustpadCap {
 impl RustpadCap {
     fn new(session: Rc<PadSession>) -> Self {
         Self { session }
-    }
-}
-
-// ---- Personable: withIdentity mints a fresh cap with its own session ----
-
-impl personable::Server for RustpadCap {
-    fn with_identity(
-        &mut self,
-        params: personable::WithIdentityParams,
-        mut results: personable::WithIdentityResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::capability::FromClientHook;
-        let id = pry!(pry!(pry!(params.get()).get_user_id()).to_str()).to_string();
-        Promise::from_future(async move {
-            let session = PadSession::open(id.clone())
-                .await
-                .map_err(|e| capnp::Error::failed(format!("withIdentity: open session: {e}")))?;
-            let cap = RustpadCap::new(session);
-            let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
-            results.get().get_cap().set_as_capability(client.into_client_hook());
-            Ok(())
-        })
     }
 }
 

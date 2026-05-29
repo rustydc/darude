@@ -20,7 +20,6 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
 use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
-use darude_wire::personable_capnp::personable;
 use darude_wire::wave_v1_capnp::wave_v1;
 use futures::StreamExt;
 use serde::Deserialize;
@@ -61,31 +60,6 @@ impl Inner {
 struct WaveBridge {
     inner: Rc<Inner>,
     participant: String,
-}
-
-// wave_v1 extends Personable; the Server impl below covers
-// withIdentity by delegating to the same shape as withParticipant.
-// (Implementing the parent's Server trait is required for any
-// extending interface — capnp-rpc dispatches Personable methods
-// against this impl when the cap is called through a personable
-// client view.) Returns the bound child as an untyped Capability
-// since Personable's signature is interface-agnostic; callers cast.
-impl personable::Server for WaveBridge {
-    fn with_identity(
-        &mut self,
-        params: personable::WithIdentityParams,
-        mut results: personable::WithIdentityResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::capability::FromClientHook;
-        let pid = pry!(pry!(pry!(params.get()).get_user_id()).to_str()).to_string();
-        let child = WaveBridge {
-            inner: self.inner.clone(),
-            participant: pid,
-        };
-        let client: wave_v1::Client = capnp_rpc::new_client(child);
-        results.get().get_cap().set_as_capability(client.into_client_hook());
-        Promise::ok(())
-    }
 }
 
 impl wave_v1::Server for WaveBridge {

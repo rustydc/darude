@@ -52,11 +52,12 @@ pub struct OfferParams {
     /// revoking the source-share also severs anywhere the user
     /// passed it on. None when the user owns the source.
     pub parent_id: Option<String>,
-    /// Offerer's username, used to bind the cap to that identity if
-    /// it extends Personable (e.g. wave.v1 → withParticipant). The
-    /// caretaker re-binds on every call so the binding survives
-    /// source-grain hibernate/restart. None for non-user-initiated
-    /// offers (auto-offer at launch, system-driven shares).
+    /// Offerer's username. When set, the caretaker resolves through
+    /// the source grain's SessionBootstrap (per-session connection
+    /// keyed by principal + rights), so calls land already
+    /// attributed to that user without a per-call shim. None for
+    /// non-user-initiated offers (auto-offer at launch, system-
+    /// driven shares).
     pub offerer_username: Option<String>,
 }
 
@@ -159,10 +160,10 @@ pub async fn offer_cap(
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
         // Persist the offerer's identity so the replay-on-Ready path
-        // can re-bind this cap to the same user after the receiver
-        // hibernates (the cached LazyProvider with bind_as_user is
-        // gone after a restart; the broker row is the durable source
-        // of truth).
+        // can re-mint the session-bound caretaker with the same
+        // principal after the receiver hibernates (the cached
+        // LazyProvider is gone after a restart; the broker row is
+        // the durable source of truth).
         offerer_username: params.offerer_username.clone(),
     })?;
 
@@ -425,10 +426,6 @@ mod tests {
     }
 
     struct StubProvider;
-    // wave_v1 extends Personable; tests don't exercise withIdentity,
-    // so an empty Personable::Server impl is enough to satisfy the
-    // trait bound.
-    impl darude_wire::personable_capnp::personable::Server for StubProvider {}
     impl wave_v1_iface::Server for StubProvider {}
 
     #[test]
@@ -913,7 +910,6 @@ mod tests {
         use tokio::task::LocalSet;
 
         struct WaveStub;
-        impl darude_wire::personable_capnp::personable::Server for WaveStub {}
         impl wave_v1::Server for WaveStub {}
 
         struct Capture(Rc<RefCell<Option<wave_v1::Client>>>);

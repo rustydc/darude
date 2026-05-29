@@ -2214,11 +2214,11 @@ async fn route_api_powerbox_offer(
             interface: body.interface,
             label: body.label,
             parent_id,
-            // Bind the offered cap to the offerer if its interface
-            // extends Personable (e.g. wave.v1 → withParticipant).
-            // Keeps the platform interface-blind: the binding lives
-            // in the generic Personable surface, not a per-interface
-            // branch.
+            // Threaded into the caretaker so its first resolve dials
+            // the source grain's session.sock as this principal — the
+            // grain returns a cap already scoped to the offerer
+            // (e.g. wave's X-Darude-Username) without a per-interface
+            // shim on the platform side.
             offerer_username: Some(user.handle.clone()),
             respond: resp_tx,
         })

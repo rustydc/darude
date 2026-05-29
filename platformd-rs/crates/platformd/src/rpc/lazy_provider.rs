@@ -97,25 +97,12 @@ pub struct LazyProvider {
     /// Some(bytes) = Phase-3 sub-object — `resolve` reconstitutes via
     /// the provider's restorable.v1 cap on every call.
     pub object_id: Option<Vec<u8>>,
-    /// Optional per-user identity binding. When set, `resolve` casts
-    /// the post-lookup hook to Personable.withIdentity(user) and uses
-    /// the returned child cap instead of the raw one. Costs one
-    /// extra round-trip per call (no caching today — keeps the bind
-    /// restart-safe when the source grain hibernates and comes back
-    /// with a fresh provider hook). For caps whose interface doesn't
-    /// extend Personable the call returns "unimplemented" and we
-    /// silently fall back to the raw hook.
-    ///
-    /// Superseded by `session` once a grain is migrated to serve
-    /// SessionBootstrap — `session.is_some()` short-circuits the
-    /// Personable path entirely.
-    pub bind_as_user: Option<String>,
     /// Per-session resolution. When set, every call routes through
     /// `SessionPool::get_or_open(provider_id, principal, rights)`
     /// and the interface is fished out of the session's provides
-    /// map. Replaces both `bind_as_user` and the raw providers
-    /// registry lookup for grains that have been migrated to
-    /// SessionBootstrap.
+    /// map. When None, `resolve` falls back to the legacy providers
+    /// registry lookup — used for grain-internal handshake-time
+    /// caps where there's no principal in play.
     pub session: Option<SessionBinding>,
 }
 
@@ -141,7 +128,6 @@ impl LazyProvider {
             providers,
             starter,
             object_id: None,
-            bind_as_user: None,
             session: None,
         }
     }
@@ -159,14 +145,13 @@ impl LazyProvider {
             providers,
             starter,
             object_id: Some(object_id),
-            bind_as_user: None,
             session: None,
         }
     }
 
     /// Builder: route every resolve through SessionPool keyed by
     /// `(provider_id, principal, rights)`. Takes precedence over
-    /// `bind_as_user` and the legacy ProvidersRegistry lookup.
+    /// the legacy ProvidersRegistry lookup.
     pub fn with_session(
         mut self,
         pool: Rc<SessionPool>,
@@ -188,30 +173,19 @@ impl LazyProvider {
         Self::direct(provider_id, interface, providers, starter)
     }
 
-    /// Builder: bind every call routed through this LazyProvider to
-    /// `user` via Personable.withIdentity. The offer flow sets this
-    /// from the offerer's username so a powerbox-offered cap acts
-    /// as the offerer on the backend.
-    pub fn bind_as(mut self, user: impl Into<String>) -> Self {
-        self.bind_as_user = Some(user.into());
-        self
-    }
-
     /// Ensure the provider grain is running, then resolve the cap.
-    /// For direct refs, look up (provider, interface) in the
-    /// providers registry. For sub-object refs, fetch the provider's
-    /// restorable.v1 cap and call `restore(objectId)` to get a fresh
-    /// sub-cap. If `bind_as_user` is set, the resolved hook is then
-    /// passed through Personable.withIdentity(user) so the call is
-    /// attributed to that user on the backend. Returns a fresh
-    /// ClientHook plus an in-flight guard; callers MUST hold the
-    /// guard until the upstream call settles or the provider may
-    /// hibernate mid-call.
+    /// For session-bound caps the SessionPool handles dial +
+    /// handshake; for direct refs we look up (provider, interface)
+    /// in the providers registry; for sub-object refs we fetch the
+    /// provider's restorable.v1 cap and call `restore(objectId)`
+    /// to get a fresh sub-cap. Returns a fresh ClientHook plus an
+    /// in-flight guard; callers MUST hold the guard until the
+    /// upstream call settles or the provider may hibernate
+    /// mid-call.
     pub async fn resolve(&self) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
         // Session-bound caretakers take a fast path: no providers
-        // registry lookup, no Personable shim — the grain returns
-        // the right cap already scoped to (principal, rights) on
-        // the session handshake.
+        // registry lookup — the grain returns the right cap already
+        // scoped to (principal, rights) on the session handshake.
         if let Some(binding) = &self.session {
             return self
                 .resolve_session(&binding.pool, &binding.principal, &binding.rights)
@@ -233,10 +207,6 @@ impl LazyProvider {
                     )
                 })?,
             Some(obj) => self.resolve_sub_object(obj).await?,
-        };
-        let hook = match &self.bind_as_user {
-            Some(user) => bind_personable(hook, user).await,
-            None => hook,
         };
         Ok((hook, guard))
     }
@@ -298,47 +268,6 @@ impl LazyProvider {
         // whatever typed Client they expect.
         let cap: restorable::Client = resp.get()?.get_cap().get_as_capability()?;
         Ok(cap.into_client_hook())
-    }
-}
-
-/// Optionally bind `hook` to a user via Personable.withIdentity.
-/// Caps whose interface doesn't extend Personable return
-/// "unimplemented" — we treat that as "not personable" and return
-/// the original hook. Network / target failures also fall back to
-/// the raw hook with a warning, so a flaky bind doesn't translate
-/// into a hard call failure for the caller.
-async fn bind_personable(hook: Box<dyn ClientHook>, user: &str) -> Box<dyn ClientHook> {
-    use darude_wire::personable_capnp::personable;
-    let personable: personable::Client = FromClientHook::new(hook.add_ref());
-    let mut req = personable.with_identity_request();
-    req.get().set_user_id(user);
-    match req.send().promise.await {
-        Ok(resp) => {
-            // withIdentity returns `cap :Capability` — get_cap() yields
-            // an untyped reader, then get_as_capability casts to a
-            // Client whose hook we can use. We carry it through any
-            // typed Client (bootstrap_api here is convenient — every
-            // grain provides it and the cast is hook-level, so the
-            // static type doesn't matter).
-            let result = resp.get().and_then(|r| {
-                r.get_cap()
-                    .get_as_capability::<darude_wire::bootstrap_capnp::bootstrap_api::Client>()
-            });
-            match result {
-                Ok(bound) => bound.into_client_hook(),
-                Err(e) => {
-                    tracing::warn!("bind_personable: bad response: {e}");
-                    hook
-                }
-            }
-        }
-        Err(e) => {
-            // Interfaces that don't extend Personable surface here
-            // as "method not implemented"; logged at trace because
-            // it's the expected non-personable case.
-            tracing::trace!("bind_personable: skipping (not personable / failed): {e}");
-            hook
-        }
     }
 }
 

@@ -63,12 +63,12 @@ pub enum SupervisorCmd {
         /// parent_id so revoking the user's source-access also
         /// severs the introduced cap. None for owners.
         parent_id: Option<String>,
-        /// Offerer's username for Personable.withIdentity binding.
-        /// Set by the user-initiated powerbox path so an offered
-        /// wave cap (or any Personable-extending interface) acts
-        /// as the offerer on the backend. None for system-driven
-        /// offers (auto-offer at launch, etc.) where there's no
-        /// per-user identity to bind to.
+        /// Offerer's username for SessionBootstrap principal
+        /// binding. Set by the user-initiated powerbox path so an
+        /// offered cap routes through the source grain's per-session
+        /// dispatch and acts as the offerer on the backend. None for
+        /// system-driven offers (auto-offer at launch, etc.) where
+        /// there's no per-user identity to bind to.
         offerer_username: Option<String>,
         respond: oneshot::Sender<Result<(), String>>,
     },

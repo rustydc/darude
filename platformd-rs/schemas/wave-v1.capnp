@@ -4,22 +4,22 @@
 # capnp-rpc on /darude/run/cap.sock and HTTP on 127.0.0.1:9898 over
 # the grain's loopback.
 #
-# Identity model: every call carries a participant id. The bridge
-# attaches it as X-Darude-Username when calling Wave; Wave's
-# DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
+# Identity model: every call carries a participant id, but the cap
+# itself has it pre-bound at session-handshake time. The bridge
+# attaches the participant as X-Darude-Username when calling Wave;
+# Wave's DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
 # account and sets the session principal, so the call is attributed
-# to that user in Wave's audit trail. WaveV1 extends Personable, so
-# the platform's powerbox-offer flow auto-binds an offered wave cap
-# to the offerer's identity (withIdentity == withParticipant).
-# withParticipant remains for in-process callers who want to mint
-# child caps explicitly (the broker caches by (parent, participant)).
+# to that user in Wave's audit trail. The platform's powerbox-offer
+# flow dials the bridge's session.sock with (Principal, rights); the
+# bridge returns a wave.v1 cap whose participant is the principal's
+# username. withParticipant remains for in-process callers who want
+# to mint child caps explicitly.
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ChangeListener = import "change-listener.capnp".ChangeListener;
 using ChangeSubscription = import "change-listener.capnp".Subscription;
-using Personable = import "personable.capnp".Personable;
 
-interface WaveV1 extends(Personable) {
+interface WaveV1 {
   # Mint a child cap that fixes the participant for every call
   # made through it. Per-user attribution without spamming the
   # capability table — the broker caches by (parent, participant).

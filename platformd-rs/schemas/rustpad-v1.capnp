@@ -7,11 +7,12 @@
 # cap's lifetime; each cap holds its own persistent WebSocket to
 # rustpad-server.
 #
-# RustpadV1 extends Personable. Calling withIdentity("alice") mints
-# a fresh child cap with its own cursor + selection + persistent WS,
-# advertising "alice" in rustpad-server's user list. The root cap is
-# anonymous until a child is minted; powerbox-offered caps end up
-# bound via the platform's offer flow.
+# Identity is set at session-handshake time: platformd dials the
+# bridge's session.sock with (Principal, rights) and gets a
+# rustpad.v1 cap whose persistent WS already advertises the
+# principal's display name in rustpad-server's user list. The
+# legacy provides path (cap.sock dial-out) returns an anonymous root
+# cap for in-process callers that haven't been migrated.
 #
 # Cursor model
 # ============
@@ -35,9 +36,8 @@
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ChangeListener = import "change-listener.capnp".ChangeListener;
 using ChangeSubscription = import "change-listener.capnp".Subscription;
-using Personable = import "personable.capnp".Personable;
 
-interface RustpadV1 extends(Personable) {
+interface RustpadV1 {
 
   # === Reads ===
   getText   @0 () -> (text :Text);

@@ -29,9 +29,6 @@ pub mod llm_chat_v1_capnp {
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
-pub mod personable_capnp {
-    include!(concat!(env!("OUT_DIR"), "/personable_capnp.rs"));
-}
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
 }
