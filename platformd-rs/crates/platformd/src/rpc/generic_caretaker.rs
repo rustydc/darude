@@ -177,7 +177,6 @@ impl GenericCaretakerHook {
             &tag,
             &self.inner.subject_id,
             &self.inner.provider.provider_id,
-            &self.inner.interface,
         ) {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
@@ -312,6 +311,7 @@ impl ClientHook for GenericCaretakerHook {
 pub fn mint_caretaker(
     broker: &Arc<Broker>,
     cap: &darude_broker::CapabilityRow,
+    interface: &str,
     subject: &str,
     session: &str,
     provider: LazyProvider,
@@ -321,7 +321,7 @@ pub fn mint_caretaker(
         capability_id: cap.id.clone(),
         subject_id: subject.into(),
         session_id: Some(session.into()),
-        interface: cap.interface.clone(),
+        interface: interface.into(),
         provider,
     };
     Some(g.into_client_hook())

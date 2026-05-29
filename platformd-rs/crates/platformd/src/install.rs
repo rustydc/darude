@@ -275,7 +275,6 @@ pub fn launch_auto_start_grains(
             broker.grant_capability(&darude_broker::GrantParams {
                 subject_id: my_instance.clone(),
                 object_id: sib_instance.clone(),
-                interface: interface.clone(),
                 rights: rights.clone(),
                 // Platform-wired siblings, not a user delegation —
                 // no parent in the sever chain. Revoking is per-edge.
@@ -352,7 +351,6 @@ pub fn grant_bindings(
         broker.grant_capability(&darude_broker::GrantParams {
             subject_id: instance_id.to_string(),
             object_id: binding_grain.clone(),
-            interface: interface.clone(),
             rights: rights.clone(),
             parent_id,
             logical: Some(logical.clone()),
@@ -396,7 +394,6 @@ pub fn grant_spawn_caps(
             // grain. The handshake recognizes spawn.v1 and routes
             // to a SpawnImpl regardless of object_id.
             object_id: instance_id.into(),
-            interface: interface.clone(),
             // Sibling-only allowlist. Wider scopes (cross-package)
             // are minted out-of-band, not from the manifest.
             rights: vec![format!("spawn:{own_package_id}")],
@@ -563,7 +560,7 @@ grains:
             c.query_row(
                 "SELECT COUNT(*) FROM capabilities
                  WHERE subject_id = ?1 AND object_id = ?2
-                   AND interface = 'llm.chat.v1' AND logical = 'llm'
+                   AND logical = 'llm'
                    AND display_tag = 'cluster-wire'",
                 rusqlite::params![enforcer_inst, provider_inst],
                 |r| r.get(0),
@@ -577,7 +574,7 @@ grains:
             c.query_row(
                 "SELECT COUNT(*) FROM capabilities
                  WHERE subject_id = ?1 AND object_id = ?2
-                   AND interface = 'llm.chat.v1' AND logical = 'llm'",
+                   AND logical = 'llm'",
                 rusqlite::params![chat_inst, enforcer_inst],
                 |r| r.get(0),
             )

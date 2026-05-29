@@ -148,7 +148,6 @@ pub async fn offer_cap(
     let intro_cap_id = broker.grant_capability(&GrantParams {
         subject_id: target.clone(),
         object_id: source.clone(),
-        interface: primary_iface.clone(),
         rights: vec![],
         parent_id: params.parent_id.clone(),
         logical: None,
@@ -171,7 +170,6 @@ pub async fn offer_cap(
         id: intro_cap_id.clone(),
         subject_id: target.clone(),
         object_id: source.clone(),
-        interface: primary_iface.clone(),
         rights_json: "[]".into(),
         parent_id: params.parent_id.clone(),
         logical: None,
@@ -210,6 +208,7 @@ pub async fn offer_cap(
     let offered_hook = super::generic_caretaker::mint_caretaker(
         broker,
         &cap_row,
+        &primary_iface,
         &target,
         "powerbox", // session_id placeholder for audit attribution
         lp,
@@ -309,7 +308,31 @@ pub async fn replay_auto_offers_for_target(
 
     for row in powerbox_rows {
         let source = row.object_id.clone();
-        let iface = row.interface.clone();
+        // The capabilities row no longer carries an interface, so
+        // pull the primary non-acceptCap interface out of the
+        // source grain's manifest — the same default the original
+        // offer flow used.
+        let iface = match read_manifest_and_grain_for_instance(db, &source) {
+            Ok((m, gid)) => {
+                let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                let pick = g
+                    .provides
+                    .iter()
+                    .find(|p| p.interface != "accept_cap.v1")
+                    .map(|p| p.interface.clone());
+                match pick {
+                    Some(i) => i,
+                    None => {
+                        tracing::warn!(source = %source, "replay: source has no non-acceptCap interface");
+                        continue;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(source = %source, "replay: manifest: {e}");
+                continue;
+            }
+        };
         // Bring the source up if hibernated — offered caps route
         // through it, so the receiver's first call would wake it
         // anyway. Doing it here gives a clearer error if the source
@@ -343,9 +366,14 @@ pub async fn replay_auto_offers_for_target(
             ),
             _ => lp,
         };
-        let Some(offered_hook) =
-            super::generic_caretaker::mint_caretaker(broker, &row, target, "auto-offer-replay", lp)
-        else {
+        let Some(offered_hook) = super::generic_caretaker::mint_caretaker(
+            broker,
+            &row,
+            &iface,
+            target,
+            "auto-offer-replay",
+            lp,
+        ) else {
             tracing::warn!(cap = %row.id, "replay: mint_caretaker returned None");
             continue;
         };

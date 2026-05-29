@@ -232,7 +232,6 @@ async fn do_spawn(
     let new_cap_id = broker.grant_capability(&GrantParams {
         subject_id: spawner_id.clone(),
         object_id: inst.instance_id.clone(),
-        interface: interface.clone(),
         rights: vec![],
         parent_id: Some(authority_cap_id),
         logical: None,
@@ -248,7 +247,6 @@ async fn do_spawn(
         id: new_cap_id,
         subject_id: spawner_id.clone(),
         object_id: inst.instance_id.clone(),
-        interface: interface.clone(),
         rights_json: "[]".into(),
         parent_id: None,
         logical: None,
@@ -264,7 +262,7 @@ async fn do_spawn(
         providers.clone(),
         starter.clone(),
     );
-    let hook = mint_caretaker(&broker, &cap_row, &spawner_id, &session_id, lp)
+    let hook = mint_caretaker(&broker, &cap_row, &interface, &spawner_id, &session_id, lp)
         .ok_or_else(|| anyhow::anyhow!("mint_caretaker returned None"))?;
 
     let mut r = results.get();

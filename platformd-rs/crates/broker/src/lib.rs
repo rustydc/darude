@@ -24,7 +24,6 @@ pub use row::{AuditStatus, CapabilityRow};
 pub struct GrantParams {
     pub subject_id: String,
     pub object_id: String,
-    pub interface: String,
     pub rights: Vec<String>,
     pub parent_id: Option<String>,
     pub logical: Option<String>,
@@ -68,7 +67,7 @@ pub struct AuditInput {
 
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
-    Mint { capability_id: String, subject_id: String, interface: String },
+    Mint { capability_id: String, subject_id: String },
     Sever { capability_id: String, reason: String },
     Audit { caretaker_id: String, operation: String, status: AuditStatus },
 }
@@ -132,15 +131,14 @@ impl Broker {
         self.db.with(|c| -> Result<()> {
             c.execute(
                 "INSERT INTO capabilities (
-                    id, subject_id, object_id, interface, rights_json,
+                    id, subject_id, object_id, rights_json,
                     parent_id, logical, display_tag, offerer_username,
                     created_at, expires_at, revoked_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL)",
                 params![
                     id,
                     params.subject_id,
                     params.object_id,
-                    params.interface,
                     rights_json,
                     params.parent_id,
                     params.logical,
@@ -157,7 +155,6 @@ impl Broker {
         self.emit(BrokerEvent::Mint {
             capability_id: id.clone(),
             subject_id: params.subject_id.clone(),
-            interface: params.interface.clone(),
         });
         Ok(id)
     }
@@ -172,7 +169,6 @@ impl Broker {
         tag: &str,
         subject_id: &str,
         object_id: &str,
-        interface: &str,
     ) -> Result<String> {
         let existing: Option<(String, Option<i64>)> = self.db.with(|c| {
             c.query_row(
@@ -190,7 +186,6 @@ impl Broker {
         self.grant_capability(&GrantParams {
             subject_id: subject_id.into(),
             object_id: object_id.into(),
-            interface: interface.into(),
             rights: vec![],
             parent_id: Some(parent_cap_id.into()),
             logical: None,
@@ -465,7 +460,6 @@ mod tests {
         b.grant_capability(&GrantParams {
             subject_id: "subj".into(),
             object_id: "obj".into(),
-            interface: "test.v1".into(),
             rights: vec![],
             parent_id: parent.map(|s| s.into()),
             logical: None,
@@ -481,7 +475,6 @@ mod tests {
         let id = grant(&b, None);
         let row = b.get_capability(&id).unwrap().unwrap();
         assert_eq!(row.subject_id, "subj");
-        assert_eq!(row.interface, "test.v1");
         assert!(row.revoked_at.is_none());
     }
 
@@ -526,7 +519,6 @@ mod tests {
             .grant_capability(&GrantParams {
                 subject_id: "s".into(),
                 object_id: "o".into(),
-                interface: "i".into(),
                 rights: vec![],
                 parent_id: None,
                 logical: None,
@@ -538,7 +530,6 @@ mod tests {
             .grant_capability(&GrantParams {
                 subject_id: "s".into(),
                 object_id: "o".into(),
-                interface: "i".into(),
                 rights: vec![],
                 parent_id: Some(parent.clone()),
                 logical: None,
@@ -560,10 +551,10 @@ mod tests {
         let b = fresh();
         let parent = grant(&b, None);
         let c1 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
         let c2 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
         assert_eq!(c1, c2);
     }
@@ -573,11 +564,11 @@ mod tests {
         let b = fresh();
         let parent = grant(&b, None);
         let c1 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
         b.sever(&c1, "test").unwrap();
         let c2 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o", "i")
+            .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
         assert_ne!(c1, c2);
     }
@@ -595,7 +586,6 @@ mod tests {
             .unwrap()
             .expect("restore should succeed for owner");
         assert_eq!(row.provider_id, "prov");
-        assert_eq!(row.interface, "llm.chat.v1");
         assert_eq!(row.parent_cap_id.as_deref(), Some(parent.as_str()));
         // Last-used got bumped.
         assert!(row.last_used_at.is_some());

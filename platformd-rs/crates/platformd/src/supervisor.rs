@@ -1530,6 +1530,22 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn capnp::private::capability::ClientHook>)>>> + 'a>>
     {
         Box::pin(async move {
+            // Read the consumer's manifest so we know each logical's
+            // interface (capabilities table no longer carries that).
+            let (manifest, grain_template_id) =
+                match crate::rpc::offer::read_manifest_and_grain_for_instance(
+                    &self.sup.db,
+                    grain_id,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // No manifest = no requires we can resolve.
+                        return Ok(Vec::new());
+                    }
+                };
+            let grain = manifest
+                .grain(&grain_template_id)
+                .unwrap_or_else(|| manifest.primary_grain());
             let caps = self
                 .sup
                 .broker
@@ -1542,10 +1558,18 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 let Some(logical) = cap.logical.clone() else {
                     continue;
                 };
-                if cap.interface == "egress" {
+                let Some(req) = grain.requires.get(&logical) else {
+                    // Grant for a logical the manifest no longer
+                    // declares — orphan, skip.
                     continue;
-                }
-                if cap.interface == "spawn.v1" {
+                };
+                let (interface, _req_rights) = match req {
+                    crate::manifest::Requirement::Egress { .. } => continue,
+                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
+                        (interface.clone(), rights.clone())
+                    }
+                };
+                if interface == "spawn.v1" {
                     use darude_wire::spawn_capnp::spawn;
                     use capnp::capability::FromClientHook;
                     let allow_packages =
@@ -1567,7 +1591,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 }
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
-                    cap.interface.clone(),
+                    interface.clone(),
                     self.sup.providers.clone(),
                     starter.clone(),
                 )
@@ -1579,6 +1603,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
                     &self.sup.broker,
                     &cap,
+                    &interface,
                     grain_id,
                     "owner-session",
                     provider,

@@ -1615,7 +1615,6 @@ async fn route_share_instance(
     let cap_id = match state.broker.grant_capability(&GrantParams {
         subject_id: target.id.clone(),
         object_id: instance_id.clone(),
-        interface: "http.route.v1".into(),
         rights: body.permissions.clone(),
         parent_id: None,
         logical: None,
@@ -1678,7 +1677,6 @@ async fn route_api_capabilities(
                 "id": c.id,
                 "subject_id": c.subject_id,
                 "object_id": c.object_id,
-                "interface": c.interface,
                 "rights_json": c.rights_json,
                 "parent_id": c.parent_id,
                 "logical": c.logical,

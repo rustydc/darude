@@ -89,7 +89,6 @@ pub fn create_share_link(
     let capability_id = broker.grant_capability(&GrantParams {
         subject_id: opts.creator_user_id.clone(),
         object_id: opts.instance_id.clone(),
-        interface: "http.route.v1".into(),
         rights: opts.permissions.clone(),
         parent_id: None,
         logical: None,
@@ -197,7 +196,6 @@ pub fn redeem_share_token(broker: &Broker, token: &str, user_id: &str) -> Result
         let id = broker.grant_capability(&GrantParams {
             subject_id: user_id.into(),
             object_id: parent_cap.object_id.clone(),
-            interface: parent_cap.interface.clone(),
             rights,
             parent_id: Some(parent_cap.id.clone()),
             logical: None,
