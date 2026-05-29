@@ -4,8 +4,9 @@
 // ============
 //
 // Each capnp cap minted by this grain (the handshake-time root cap,
-// and every child cap returned from withIdentity) is backed by its
-// own dedicated rustpad-server WebSocket. The cap's per-call state
+// and every per-session cap built by the SessionBootstrap factory)
+// is backed by its own dedicated rustpad-server WebSocket. The
+// cap's per-call state
 // — cursor, selection, identity, document mirror — lives in that
 // session and persists for the cap's lifetime. Dropping the cap
 // (cap-ref count → 0) aborts the session's read task; tungstenite
@@ -24,10 +25,11 @@
 //     to other clients until the first cursor-or-edit call; after
 //     CURSOR_IDLE_TIMEOUT of no activity the bridge sends an empty
 //     CursorData to hide it; the next activity restores it.
-//   * withIdentity mints a child cap with its own PadSession (own
-//     WS). The child sends ClientInfo with the named identity, so
-//     it appears in rustpad-server's user list under that name —
-//     humans see the agent as a labeled collaborator.
+//   * Each session.sock handshake opens a fresh PadSession with
+//     identity = principal.display(). The session's ClientInfo
+//     announces that name so the principal appears in rustpad-
+//     server's user list — humans see the agent as a labeled
+//     collaborator.
 //
 // The rustpad-server protocol is JSON-encoded over WS, using the
 // ClientMsg / ServerMsg enums below. Lengths and positions are in
@@ -217,9 +219,9 @@ struct SessionState {
     /// Our cap's selection. `selection.0 == selection.1` means
     /// cursor-only.
     selection: (u32, u32),
-    /// The identity name we advertise via ClientInfo. Empty until
-    /// withIdentity is called (root cap) or set on session creation
-    /// (child cap from withIdentity).
+    /// The identity name we advertise via ClientInfo. Empty for the
+    /// legacy anonymous root cap; set to principal.display() for
+    /// every cap built by the SessionBootstrap factory.
     identity: String,
     /// Timestamp of the last user-driven cursor/edit call. Drives
     /// the cursor-visibility timeout.
@@ -1349,7 +1351,8 @@ fn main() -> Result<()> {
         // Open the root cap's session BEFORE the handshake so the
         // first method call doesn't pay connect latency. The session
         // has identity="" — anonymous, no cursor visible to others
-        // until withIdentity is called or an edit happens.
+        // until an edit happens. SessionBootstrap dialers get their
+        // own per-principal session below.
         let root_session = PadSession::open(String::new())
             .await
             .map_err(|e| anyhow!("open root session: {e}"))?;
