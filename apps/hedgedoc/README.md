@@ -1,0 +1,105 @@
+# HedgeDoc on Darude
+
+Real HedgeDoc 1.9.9 (the actively maintained successor to CodiMD)
+packaged as a darude grain. Same approach as `apps/rustpad` and
+`apps/wave`: vendor an unmodified upstream release and wrap it in a small
+`start.sh`. The only source changes are two small patches.
+
+## What's vendored
+
+Just the darude glue — upstream is fetched, not committed (`.gitignore`
+lists `upstream/`):
+
+| file                              | purpose                                                                 |
+| --------------------------------- | ----------------------------------------------------------------------- |
+| `darude.app.yaml`                 | manifest — `runtime: command`, HTTP route, share permissions            |
+| `fetch.sh`                        | host-side: clone HedgeDoc @ pinned 1.9.9, patch, `npm install && build` |
+| `start.sh`                        | sandbox launcher: lo-up, generate config, run, socat bridge             |
+| `patches/00-darude-display-name.patch`   | use the proxy's `X-Darude-Display-Name` as the anonymous editor name |
+| `patches/01-darude-single-document.patch` | redirect the grain root to one fixed note (no welcome page)        |
+
+Build it with `apps/hedgedoc/fetch.sh` on the host before launching the
+grain.
+
+## Why HedgeDoc (not CodiMD)
+
+HedgeDoc is the maintained community continuation of CodiMD (HackMD CE →
+CodiMD → renamed HedgeDoc in 2020). The `hackmdio/codimd` 2.x line is
+comparatively inactive. HedgeDoc 1.x shares CodiMD's architecture (Node +
+Sequelize + socket.io + EJS), so this port is the same shape — but on the
+maintained branch, and a little simpler: the `sqlite3` driver is a
+bundled dependency and schema migrations run automatically at boot
+(umzug), so neither needs wiring here.
+
+## Design: anonymous single-user grain
+
+HedgeDoc ships its own account system (email, OAuth, LDAP, SAML…).
+Darude's rule is the opposite — **the shell owns all auth; apps see no
+passwords** — so we run HedgeDoc the Sandstorm way:
+
+- HedgeDoc's own login surface is **off** (`CMD_EMAIL=false`,
+  `CMD_ALLOW_EMAIL_REGISTER=false`); anonymous editing is **on**
+  (`CMD_ALLOW_ANONYMOUS`, `CMD_ALLOW_ANONYMOUS_EDITS`,
+  `CMD_DEFAULT_PERMISSION=freely`). HedgeDoc 1.x still honours the
+  `CMD_*` env prefix.
+- Each per-user grain is one user's private space. Isolation comes from
+  the **grain boundary**, not HedgeDoc logins — same as the rustpad port.
+- **Single document, no welcome page.** `patches/01-darude-single-document.patch`
+  redirects the grain root to one fixed note (`/note`), so every visit
+  reopens the same document instead of HedgeDoc's landing/history page —
+  the rustpad model. `allowFreeURL` auto-creates the note on first visit
+  and reopens it after.
+- For attribution, `patches/00-darude-display-name.patch` reads the
+  `X-Darude-Display-Name` header the reverse proxy injects on the
+  socket.io handshake and uses it as the editor's name, instead of
+  HedgeDoc's random "Guest \<name\>". No other upstream code changes.
+
+A 401 on `GET /me` is **expected, not an error**: it's HedgeDoc's
+anonymous response (`{status:'forbidden'}`), and the client handles it by
+falling back to guest mode (`checkIfAuth`'s `noCallback`). Anonymous
+editing is unaffected.
+
+Sharing/permissions ride darude's `http.route.v1` capability (the
+`owner`/`edit`/`view` strings in the manifest), not HedgeDoc's ACLs.
+
+## Persistence & networking
+
+- **SQLite, single process.** `start.sh` generates a `config.json`
+  pointing HedgeDoc's Sequelize store at `DARUDE_STATE_DIR/hedgedoc.sqlite`,
+  so the whole grain is one process — no separate database service. The
+  `sqlite3` driver is bundled upstream; migrations run at boot. Notes
+  survive stop/restart; only `delete` purges the state dir.
+- **All writes go to the state dir.** The workspace bind is read-only,
+  so the SQLite db, `uploads/` (filesystem image backend), `tmp/`
+  (`TMPDIR`), and the persisted session secret all live under
+  `DARUDE_STATE_DIR`.
+- **WebSocket bridge.** HedgeDoc binds TCP `127.0.0.1:3000` and uses
+  socket.io. `start.sh` brings loopback up in the per-instance netns and
+  runs `socat -T 86400` as a UDS↔TCP bridge — the long idle timeout
+  keeps editing sessions alive (same fix as rustpad/wave).
+- **No egress.** Anonymous auth + filesystem uploads + `CMD_USECDN=false`
+  need no outbound network, so the grain runs in an empty netns
+  (`egress: false`). `npm install` happens host-side in `fetch.sh`.
+
+## Integration notes
+
+- **webpack 4 + OpenSSL 3.** HedgeDoc 1.9.9 declares `engines.node >=16`
+  and runs fine on current Node, but its frontend still builds with
+  webpack 4, which breaks on OpenSSL 3 (Node 17+). `fetch.sh` sets
+  `--openssl-legacy-provider` on newer Node so the build succeeds; set
+  `HEDGEDOC_NODE_BIN=/path/to/node16` to build under Node 16 instead.
+- **Deploy knob.** HedgeDoc derives absolute URLs from the request
+  `Host` header by default (no `CMD_DOMAIN` set), which suits darude's
+  per-grain subdomain routing. If you front it with a fixed domain, set
+  `CMD_DOMAIN`/`CMD_PROTOCOL_USESSL` in `start.sh` to match. (The
+  "Neither 'domain' nor 'CMD_DOMAIN' is configured" startup line is a
+  benign warning under subdomain routing.)
+
+## Deferred
+
+A `hedgedoc.v1` capability bridge — a Rust sidecar like
+`crates/apps/rustpad-bridge` / `wave-bridge` that registers on
+`cap.sock` so agent grains can read/append note content through the
+broker — is not included. Add it (plus a `provides:` block in the
+manifest) when agents need to operate on notes; the editor grain works
+without it.

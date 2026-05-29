@@ -325,9 +325,10 @@ fn maybe_seed_defaults(
         "apps/wave",
         // Rustpad — real-time collaborative code editor.
         "apps/rustpad",
-        // CodiMD — real-time collaborative markdown editor.
-        // apps/codimd/fetch.sh builds the upstream tree on the host.
-        "apps/codimd",
+        // HedgeDoc — real-time collaborative markdown editor (the
+        // maintained CodiMD successor). apps/hedgedoc/fetch.sh builds
+        // the upstream tree on the host.
+        "apps/hedgedoc",
         // Immich — photos via the compose runner.
         "platformd-rs/crates/apps/immich",
         // Memos — markdown notes / micro-blog (apps/memos/fetch.sh

@@ -1,34 +1,34 @@
 #!/bin/bash
-# CodiMD launcher inside the darude sandbox.
+# HedgeDoc launcher inside the darude sandbox.
 #
 #   1. bring up loopback in the per-instance netns (/sbin/ip via the
 #      read-only /usr bind; CAP_NET_ADMIN holds in our user namespace).
 #   2. root all writable state (SQLite db, uploads, tmp, session
 #      secret) under DARUDE_STATE_DIR — the workspace bind is read-only.
-#   3. generate a CodiMD config.json keyed on `production` and point
-#      CMD_CONFIG_FILE at it, so both `sequelize db:migrate` and the
-#      app read the same SQLite + uploads settings.
-#   4. run pending migrations, then launch CodiMD on TCP 127.0.0.1:3000.
+#   3. generate a HedgeDoc config.json keyed on `production` and point
+#      CMD_CONFIG_FILE at it (SQLite store + uploads dir).
+#   4. launch HedgeDoc on TCP 127.0.0.1:3000 — it runs pending umzug
+#      migrations against the SQLite store itself at boot.
 #   5. wait for the port, then socat-bridge UDS <-> TCP for the proxy.
 #
-# `-T 86400` on socat: CodiMD's socket.io (WebSocket) connections idle
+# `-T 86400` on socat: HedgeDoc's socket.io (WebSocket) connections idle
 # for the duration of an editing session; the default 0.5s half-close
 # timeout would kill them prematurely (same fix as rustpad/wave).
 
 set -e
 
-APP=/darude/workspace/apps/codimd
+APP=/darude/workspace/apps/hedgedoc
 UPSTREAM="$APP/upstream"
 PORT=3000
 
-NODE_BIN="${CODIMD_NODE_BIN:-node}"
+NODE_BIN="${HEDGEDOC_NODE_BIN:-${CODIMD_NODE_BIN:-node}}"
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
-  echo "codimd: DARUDE_HTTP_SOCKET not set" >&2
+  echo "hedgedoc: DARUDE_HTTP_SOCKET not set" >&2
   exit 1
 fi
 if [ ! -d "$UPSTREAM/node_modules" ] || [ ! -d "$UPSTREAM/public/build" ]; then
-  echo "codimd: upstream not built at $UPSTREAM. Run apps/codimd/fetch.sh on the host." >&2
+  echo "hedgedoc: upstream not built at $UPSTREAM. Run apps/hedgedoc/fetch.sh on the host." >&2
   exit 1
 fi
 
@@ -39,16 +39,17 @@ fi
 # read-only, so nothing here may write into $UPSTREAM.
 STATE_DIR="${DARUDE_STATE_DIR:-/darude/state}"
 mkdir -p "$STATE_DIR/uploads" "$STATE_DIR/tmp"
-export TMPDIR="$STATE_DIR/tmp"   # CodiMD's tmpPath defaults to os.tmpdir()
+export TMPDIR="$STATE_DIR/tmp"   # HedgeDoc's tmpPath defaults to os.tmpdir()
 
 # Session secret: generate once and persist, so cookies survive a
-# restart (an unset secret defaults to the literal "secret").
+# restart (an unset secret defaults to a random one each boot, logging
+# everyone out).
 SECRET_FILE="$STATE_DIR/session.secret"
 if [ ! -s "$SECRET_FILE" ]; then
   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
 fi
 
-# CodiMD config (merged after defaults, before env vars). We set the
+# HedgeDoc config (merged after defaults, before env vars). We set the
 # two knobs with no CMD_* env equivalent — the SQLite store and the
 # uploads dir — here; everything else is set via CMD_* below. Storage
 # paths must be absolute (cwd is $UPSTREAM at runtime).
@@ -56,7 +57,7 @@ CONFIG_FILE="$STATE_DIR/config.json"
 cat > "$CONFIG_FILE" <<JSON
 {
   "production": {
-    "db": { "dialect": "sqlite", "storage": "$STATE_DIR/codimd.sqlite" },
+    "db": { "dialect": "sqlite", "storage": "$STATE_DIR/hedgedoc.sqlite" },
     "uploadsPath": "$STATE_DIR/uploads"
   }
 }
@@ -69,7 +70,7 @@ export CMD_CONFIG_FILE="$CONFIG_FILE"
 export CMD_HOST=127.0.0.1
 export CMD_PORT="$PORT"
 # Sandstorm-style anonymous single-user grain: the shell owns auth, so
-# CodiMD's own login surface stays off and anonymous editing stays on.
+# HedgeDoc's own login surface stays off and anonymous editing stays on.
 export CMD_ALLOW_ANONYMOUS=true
 export CMD_ALLOW_ANONYMOUS_EDITS=true
 export CMD_ALLOW_FREEURL=true
@@ -82,10 +83,9 @@ export CMD_USECDN=false
 export CMD_IMAGE_UPLOAD_TYPE=filesystem
 export CMD_SESSION_SECRET="$(cat "$SECRET_FILE")"
 
-# Apply pending schema migrations against the SQLite store. Uses the
-# .sequelizerc activated by fetch.sh; honours the env above.
-"$NODE_BIN" ./node_modules/.bin/sequelize db:migrate
-
+# HedgeDoc runs pending umzug migrations against the SQLite store itself
+# during boot (app.js -> models.runMigrations), so there's no separate
+# migrate command.
 "$NODE_BIN" app.js &
 SERVER_PID=$!
 
@@ -94,7 +94,7 @@ for _ in $(seq 1 120); do
     break
   fi
   if ! kill -0 $SERVER_PID 2>/dev/null; then
-    echo "codimd: server exited before binding :$PORT" >&2
+    echo "hedgedoc: server exited before binding :$PORT" >&2
     exit 1
   fi
   sleep 0.5

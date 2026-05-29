@@ -1,0 +1,44 @@
+diff --git a/lib/response.js b/lib/response.js
+index 853f80a..e21cea4 100644
+--- a/lib/response.js
++++ b/lib/response.js
+@@ -19,33 +19,12 @@ const response = {
+ }
+ 
+ function showIndex (req, res, next) {
+-  const authStatus = req.isAuthenticated()
+-  const deleteToken = ''
+-
+-  const data = {
+-    signin: authStatus,
+-    infoMessage: req.flash('info'),
+-    errorMessage: req.flash('error'),
+-    imprint: fs.existsSync(path.join(config.docsPath, 'imprint.md')),
+-    privacyStatement: fs.existsSync(path.join(config.docsPath, 'privacy.md')),
+-    termsOfUse: fs.existsSync(path.join(config.docsPath, 'terms-of-use.md')),
+-    deleteToken
+-  }
+-
+-  if (authStatus) {
+-    models.User.findOne({
+-      where: {
+-        id: req.user.id
+-      }
+-    }).then(function (user) {
+-      if (user) {
+-        data.deleteToken = user.deleteToken
+-        res.render('index.ejs', data)
+-      }
+-    })
+-  } else {
+-    res.render('index.ejs', data)
+-  }
++  // darude: this is a single-document grain (like the rustpad port).
++  // There is no landing / welcome page — the grain root always opens
++  // the same note. allowFreeURL + allowAnonymous (set in start.sh) make
++  // the note controller auto-create it on first visit and reopen the
++  // same document on every subsequent visit.
++  return res.redirect(config.serverURL + '/note')
+ }
+ 
+ function githubActions (req, res, next) {

@@ -1,0 +1,52 @@
+id: hedgedoc
+name: HedgeDoc
+version: 1.9.9
+
+# HedgeDoc — real-time collaborative markdown editor (the actively
+# maintained successor to CodiMD, https://github.com/hedgedoc/hedgedoc).
+# Same packaging shape as the rustpad and wave ports: vendor an
+# unmodified upstream release + a small start.sh wrapper. The only
+# source changes are two small patches (see patches/).
+#
+# Persistence: HedgeDoc stores notes via Sequelize. start.sh points it
+# at a SQLite file on the per-instance state dir (DARUDE_STATE_DIR), so
+# a single process serves the whole grain — no separate database
+# service — and documents survive stop/restart. The sqlite3 driver is
+# bundled upstream; schema migrations run automatically at boot (umzug).
+# Image uploads use the filesystem backend, also rooted in the state dir.
+#
+# Identity (Sandstorm-style, "anonymous single-user grain"): the shell
+# owns auth; HedgeDoc runs with its own accounts/email/OAuth disabled and
+# anonymous editing on. Each per-user grain is one user's private space;
+# isolation comes from the grain boundary, not HedgeDoc logins. One patch
+# reads the proxy-injected X-Darude-Display-Name header off the socket.io
+# handshake and uses it as the editor name; a second redirects the grain
+# root to a single fixed note (no welcome/landing page), the rustpad
+# single-document model.
+#
+# Networking: HedgeDoc binds TCP 127.0.0.1:3000 and uses socket.io
+# (WebSocket) for live collaboration. start.sh brings the loopback up in
+# the per-instance netns and socat-bridges UDS <-> TCP with a long idle
+# timeout, the same trick rustpad and wave use. egress stays false —
+# anonymous + filesystem uploads + useCDN:false need no outbound network.
+# (npm install runs host-side in fetch.sh.)
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+
+routes:
+  - path: /
+    type: http
+
+# permission strings the share dialog can attach to share-link rights
+permissions:
+  - owner
+  - edit
+  - view
+
+# NOTE: a hedgedoc.v1 capability bridge (a Rust sidecar like
+# rustpad-bridge / wave-bridge, letting agent grains read/append note
+# content through the broker) is deferred — not required for a working
+# editor grain. Add a `provides: [{ interface: hedgedoc.v1, ... }]` block
+# and a crates/apps/hedgedoc-bridge alongside it when that lands.
