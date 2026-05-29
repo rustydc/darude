@@ -23,7 +23,9 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
 use capnp_rpc::pry;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -70,16 +72,28 @@ impl PrincipalInfo {
 }
 
 /// Factory closure: takes a session's Principal + rights, returns
-/// the provides that session should see. The grain typically
-/// constructs fresh Server impls here (one per provided interface),
-/// each holding the principal + rights as their own state so method
-/// dispatch sees them as ambient data.
+/// a future that yields the provides that session should see. The
+/// grain typically constructs fresh Server impls here (one per
+/// provided interface), each holding the principal + rights as
+/// their own state so method dispatch sees them as ambient data.
+///
+/// Async so grains that need to do setup work per session (open a
+/// backend WebSocket, hit a sub-service, etc) can do it before the
+/// handshake reply lands. The factory runs inside the
+/// SessionBootstrap.handshake Promise so blocking it just delays
+/// that one session's first method call — other sessions stay
+/// independent.
 ///
 /// Rights filtering is the factory's job — the grain knows which
 /// interfaces honor which rights. The platform passes the grant's
 /// rights verbatim; the factory decides what to include.
-pub type SessionFactory =
-    Rc<dyn Fn(PrincipalInfo, Vec<String>) -> SessionProvides + 'static>;
+pub type SessionFactory = Rc<
+    dyn Fn(
+            PrincipalInfo,
+            Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<SessionProvides>>>>
+        + 'static,
+>;
 
 /// Listen on `DARUDE_SESSION_SOCKET` for SessionBootstrap dials
 /// from platformd, run an RpcSystem per accepted connection. Each
@@ -160,14 +174,24 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
             user = %principal.username, rights = ?rights,
             "SessionBootstrap.handshake"
         );
-        // Build the session's provides.
-        let provides = (self.factory)(principal, rights);
-        let mut provides_builder = results.get().init_provides(provides.entries.len() as u32);
-        for (i, (name, hook)) in provides.entries.into_iter().enumerate() {
-            let mut entry = provides_builder.reborrow().get(i as u32);
-            entry.set_name(&name);
-            entry.get_cap().set_as_capability(hook);
-        }
-        Promise::ok(())
+        // Kick the factory's future, then write its provides into
+        // the response. Factory failures propagate as
+        // capnp::Error::failed so the dialer's handshake call
+        // surfaces them (and SessionPool::open_session falls into
+        // its `handshake` error context).
+        let fut = (self.factory)(principal, rights);
+        Promise::from_future(async move {
+            let provides = fut
+                .await
+                .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
+            let mut provides_builder =
+                results.get().init_provides(provides.entries.len() as u32);
+            for (i, (name, hook)) in provides.entries.into_iter().enumerate() {
+                let mut entry = provides_builder.reborrow().get(i as u32);
+                entry.set_name(&name);
+                entry.get_cap().set_as_capability(hook);
+            }
+            Ok(())
+        })
     }
 }

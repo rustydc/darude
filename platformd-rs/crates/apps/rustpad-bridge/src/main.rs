@@ -37,6 +37,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
+use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
 use darude_wire::personable_capnp::personable;
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
@@ -1381,7 +1382,31 @@ fn main() -> Result<()> {
         let (_requires, _handle) = connect_to_platform(provides)
             .await
             .map_err(|e| anyhow!("bootstrap: {e}"))?;
-        tracing::info!("rustpad-bridge: ready");
+
+        // Session path: every session gets its own PadSession opened
+        // against rustpad-server with identity = principal.display().
+        // Each session's RustpadCap is independent — cursor + ClientInfo
+        // attribution belong to the principal, not the cap stack.
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |principal: PrincipalInfo, _rights: Vec<String>| {
+                Box::pin(async move {
+                    let identity = principal.display().to_string();
+                    let session = PadSession::open(identity)
+                        .await
+                        .map_err(|e| anyhow!("open session: {e}"))?;
+                    let cap = RustpadCap::new(session);
+                    let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
+                    Ok(SessionProvides::new()
+                        .add("rustpad.v1", client.into_client_hook()))
+                })
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("rustpad-bridge: serve_sessions ended: {e}");
+            }
+        });
+
+        tracing::info!("rustpad-bridge: ready (sessions enabled)");
         std::future::pending::<()>().await;
         Ok::<(), anyhow::Error>(())
     })?;

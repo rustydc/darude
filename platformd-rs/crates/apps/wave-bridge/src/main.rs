@@ -780,23 +780,26 @@ fn main() -> Result<()> {
         let factory_inner = inner.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |principal: PrincipalInfo, _rights: Vec<String>| {
-                // Wave's auth filter is keyed by username string; fall
-                // back to display_name when username is blank
-                // (anonymous sessions still need *some* participant id,
-                // and Wave will auto-create the account).
-                let participant = if !principal.username.is_empty() {
-                    principal.username.clone()
-                } else if !principal.display_name.is_empty() {
-                    principal.display_name.clone()
-                } else {
-                    DEFAULT_PARTICIPANT.to_string()
-                };
-                let bridge = WaveBridge {
-                    inner: factory_inner.clone(),
-                    participant,
-                };
-                let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
-                SessionProvides::new().add("wave.v1", cap.into_client_hook())
+                let factory_inner = factory_inner.clone();
+                Box::pin(async move {
+                    // Wave's auth filter is keyed by username string;
+                    // fall back to display_name when username is blank
+                    // (anonymous sessions still need *some* participant
+                    // id, and Wave will auto-create the account).
+                    let participant = if !principal.username.is_empty() {
+                        principal.username.clone()
+                    } else if !principal.display_name.is_empty() {
+                        principal.display_name.clone()
+                    } else {
+                        DEFAULT_PARTICIPANT.to_string()
+                    };
+                    let bridge = WaveBridge {
+                        inner: factory_inner,
+                        participant,
+                    };
+                    let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
+                    Ok(SessionProvides::new().add("wave.v1", cap.into_client_hook()))
+                })
             });
         tokio::task::spawn_local(async move {
             if let Err(e) = serve_sessions(factory).await {
