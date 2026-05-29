@@ -16,9 +16,10 @@
 // each request is properly attributed in Wave's audit trail.
 
 use anyhow::Result;
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
+use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
 use darude_wire::personable_capnp::personable;
 use darude_wire::wave_v1_capnp::wave_v1;
 use futures::StreamExt;
@@ -760,17 +761,50 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
+        // Legacy provides path (cap.sock dial-out). Kept until
+        // platformd's resolver fully switches to sessions.
         let bridge = WaveBridge {
             inner: inner.clone(),
             participant: DEFAULT_PARTICIPANT.into(),
         };
         let bridge_client: wave_v1::Client = capnp_rpc::new_client(bridge);
-        use capnp::capability::FromClientHook;
         let provides = vec![("wave.v1".to_string(), bridge_client.into_client_hook())];
         let (_requires, _handle) = connect_to_platform(provides)
             .await
             .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        tracing::info!("wave-bridge: ready (wave.v1 provided)");
+
+        // New session path: platformd dials our session.sock per
+        // (principal, rights). The factory builds a fresh WaveBridge
+        // bound to the principal's username so every call attributes
+        // to the right user without a withParticipant indirection.
+        let factory_inner = inner.clone();
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |principal: PrincipalInfo, _rights: Vec<String>| {
+                // Wave's auth filter is keyed by username string; fall
+                // back to display_name when username is blank
+                // (anonymous sessions still need *some* participant id,
+                // and Wave will auto-create the account).
+                let participant = if !principal.username.is_empty() {
+                    principal.username.clone()
+                } else if !principal.display_name.is_empty() {
+                    principal.display_name.clone()
+                } else {
+                    DEFAULT_PARTICIPANT.to_string()
+                };
+                let bridge = WaveBridge {
+                    inner: factory_inner.clone(),
+                    participant,
+                };
+                let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
+                SessionProvides::new().add("wave.v1", cap.into_client_hook())
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("wave-bridge: serve_sessions ended: {e}");
+            }
+        });
+
+        tracing::info!("wave-bridge: ready (wave.v1 provided; sessions enabled)");
         std::future::pending::<()>().await;
         Ok::<(), anyhow::Error>(())
     })?;
