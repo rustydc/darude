@@ -13,7 +13,6 @@
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
-pub mod providers;
 pub mod session_pool;
 pub mod spawner;
 
@@ -25,7 +24,5 @@ pub use lazy_provider::{
 };
 #[allow(unused_imports)]
 pub use session_pool::{PrincipalKey, SessionPool};
-#[allow(unused_imports)]
-pub use providers::ProvidersRegistry;
 #[allow(unused_imports)]
 pub use generic_caretaker::mint_caretaker;

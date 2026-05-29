@@ -29,7 +29,7 @@ use crate::manifest::{
     grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
 };
-use crate::rpc::{InstanceStarter, ProvidersRegistry, SessionPool};
+use crate::rpc::{InstanceStarter, SessionPool};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
 use std::future::Future;
 use std::pin::Pin;
@@ -74,9 +74,8 @@ impl AppInstanceRow {
 pub struct Supervisor {
     db: Db,
     broker: Arc<Broker>,
-    providers: ProvidersRegistry,
-    /// Per-(grain, principal, rights) connection cache for the new
-    /// SessionBootstrap path. Held by Rc so caretakers minted by
+    /// Per-(grain, principal, rights) connection cache for the
+    /// SessionBootstrap link. Held by Rc so caretakers minted by
     /// offer_cap can stash a reference for restart-safe resolution.
     sessions: Rc<SessionPool>,
     data_dir: PathBuf,
@@ -143,7 +142,6 @@ impl Supervisor {
     pub fn new(
         db: Db,
         broker: Arc<Broker>,
-        providers: ProvidersRegistry,
         data_dir: PathBuf,
         workspace_root: PathBuf,
         snapshot: crate::snapshot::SupervisorSnapshot,
@@ -154,7 +152,6 @@ impl Supervisor {
         Self {
             db,
             broker,
-            providers,
             sessions,
             data_dir,
             workspace_root,
@@ -170,9 +167,6 @@ impl Supervisor {
     }
     pub fn broker(&self) -> Arc<Broker> {
         self.broker.clone()
-    }
-    pub fn providers(&self) -> ProvidersRegistry {
-        self.providers.clone()
     }
     pub fn sessions(&self) -> Rc<SessionPool> {
         self.sessions.clone()
@@ -498,18 +492,18 @@ impl Supervisor {
         }
 
         // 3. readiness. Two signals (whichever fires first):
-        //    - first provided interface appears in the providers
-        //      registry (RPC apps that export at least one interface)
+        //    - session.sock appears (grain's serve_sessions
+        //      listener is bound; the grain can accept incoming
+        //      dials)
         //    - http.sock appears (any app with an HTTP route)
-        // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
-        // signal ready as soon as their handshake completes, which we
-        // also approximate via the providers registry seeing them.
-        let first_iface = grain_first_provided_interface(&grain);
-        let needs_rpc = grain_needs_rpc(&grain);
+        // Pure consumers without either are rare now that every
+        // grain serves sessions; they still fire on session.sock.
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
         let http_sock = http_socket_path.clone();
+        let session_sock = run_dir.join("session.sock");
+        let needs_rpc = grain_needs_rpc(&grain);
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
@@ -520,18 +514,14 @@ impl Supervisor {
                         return;
                     }
                 }
-                // providers signal — only meaningful if the app
-                // actually exports something
-                if let Some(iface) = &first_iface {
-                    if sup.providers.get(&id, iface).is_some() {
-                        sup.mark_ready(&id);
-                        return;
-                    }
+                // session.sock signal — the grain bound its
+                // SessionBootstrap listener.
+                if needs_rpc && session_sock.exists() {
+                    sup.mark_ready(&id);
+                    return;
                 }
-                // No-provide, no-http apps (e.g. a leaf RPC client):
-                // mark ready as soon as we see this instance hold ANY
-                // entry in providers (handshake completed; even an
-                // empty provides set notifies).
+                // No-rpc, no-http apps (rare) — mark ready
+                // optimistically once the child has been spawned.
                 if !needs_rpc && http_sock.is_none() {
                     sup.mark_ready(&id);
                     return;
@@ -555,7 +545,6 @@ impl Supervisor {
                 }
                 Err(e) => tracing::warn!("supervisor: wait failed: {e}"),
             }
-            sup.providers.unregister_instance(&id);
             // Evict any cached SessionPool entries — the hooks they
             // hold reference the now-dead RpcSystem driver task, and
             // the next caretaker resolve must open a fresh session.
@@ -623,7 +612,6 @@ impl Supervisor {
                 }
             }
         }
-        self.providers.unregister_instance(instance_id);
         self.sessions.evict_grain(instance_id);
         self.state.borrow_mut().remove(instance_id);
         self.snapshot.remove(instance_id);
@@ -896,7 +884,6 @@ impl Supervisor {
                 &id,
                 &sup.db,
                 &sup.broker,
-                &sup.providers,
                 sup.sessions.clone(),
                 starter,
             )
@@ -1033,7 +1020,6 @@ mod tests {
         Rc::new(Supervisor::new(
             db,
             broker,
-            crate::rpc::ProvidersRegistry::new(),
             "/tmp/darude-test".into(),
             "/tmp".into(),
             SupervisorSnapshot::new(),
@@ -1577,7 +1563,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     let spawn_impl = crate::rpc::spawner::SpawnImpl {
                         db: self.sup.broker.db(),
                         broker: self.sup.broker.clone(),
-                        providers: self.sup.providers.clone(),
+                        sessions: self.sup.sessions.clone(),
                         starter: starter.clone(),
                         data_dir: self.sup.data_dir.clone(),
                         spawner_instance_id: grain_id.to_string(),
@@ -1592,10 +1578,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
                     interface.clone(),
-                    self.sup.providers.clone(),
                     starter.clone(),
-                )
-                .with_session(
                     self.sup.sessions.clone(),
                     principal.clone(),
                     rights.to_vec(),

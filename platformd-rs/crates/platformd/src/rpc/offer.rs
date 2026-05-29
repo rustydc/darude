@@ -25,7 +25,6 @@ use darude_broker::{Broker, Db, GrantParams};
 use darude_wire::accept_cap_capnp::accept_cap;
 use std::sync::Arc;
 
-use super::providers::ProvidersRegistry;
 use super::session_pool::{PrincipalKey, SessionPool};
 use crate::manifest::{parse as parse_manifest, Manifest};
 
@@ -70,7 +69,6 @@ pub async fn offer_cap(
     params: OfferParams,
     db: &Db,
     broker: &Arc<Broker>,
-    providers: &ProvidersRegistry,
     sessions: std::rc::Rc<SessionPool>,
     starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
 ) -> Result<()> {
@@ -179,32 +177,27 @@ pub async fn offer_cap(
         expires_at: None,
         revoked_at: None,
     };
+    // The source-side dial uses the offerer's principal when known
+    // (so calls land already attributed to that user); anonymous
+    // otherwise (auto-offer, system-driven shares).
+    // TODO: thread share-grant rights through OfferParams. Empty
+    // rights matches today's "offer the whole grain" semantics; the
+    // grain factory ignores rights for now.
+    let source_principal = match params.offerer_username.as_deref() {
+        Some(u) if !u.is_empty() => PrincipalKey {
+            username: u.to_string(),
+            display_name: lookup_display_name(db, u).unwrap_or_default(),
+        },
+        _ => PrincipalKey::anonymous(),
+    };
     let lp = super::lazy_provider::LazyProvider::direct(
         source.clone(),
         primary_iface.clone(),
-        providers.clone(),
         starter,
+        sessions.clone(),
+        source_principal,
+        Vec::new(),
     );
-    // When the offerer is known, prefer the session-handshake path:
-    // the source grain receives (principal, rights) once at
-    // connect-time and returns a cap already scoped to that
-    // identity. No per-call Personable shim, no provider-registry
-    // dance — and a grain that's been migrated to SessionBootstrap
-    // doesn't need a Personable impl at all.
-    let lp = match &params.offerer_username {
-        Some(u) if !u.is_empty() => lp.with_session(
-            sessions.clone(),
-            PrincipalKey {
-                username: u.clone(),
-                display_name: lookup_display_name(db, u).unwrap_or_default(),
-            },
-            // TODO: thread share-grant rights through OfferParams.
-            // Empty rights matches today's "offer the whole grain"
-            // semantics; the grain factory ignores rights for now.
-            Vec::new(),
-        ),
-        _ => lp,
-    };
     let offered_hook = super::generic_caretaker::mint_caretaker(
         broker,
         &cap_row,
@@ -265,7 +258,6 @@ pub async fn replay_auto_offers_for_target(
     target: &str,
     db: &Db,
     broker: &Arc<Broker>,
-    providers: &ProvidersRegistry,
     sessions: std::rc::Rc<SessionPool>,
     starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
 ) -> Result<()> {
@@ -349,23 +341,21 @@ pub async fn replay_auto_offers_for_target(
                 continue;
             }
         };
+        let source_principal = match row.offerer_username.as_deref() {
+            Some(u) if !u.is_empty() => PrincipalKey {
+                username: u.to_string(),
+                display_name: lookup_display_name(db, u).unwrap_or_default(),
+            },
+            _ => PrincipalKey::anonymous(),
+        };
         let lp = super::lazy_provider::LazyProvider::direct(
             source.clone(),
             iface.clone(),
-            providers.clone(),
             starter.clone(),
+            sessions.clone(),
+            source_principal,
+            Vec::new(),
         );
-        let lp = match row.offerer_username.as_deref() {
-            Some(u) if !u.is_empty() => lp.with_session(
-                sessions.clone(),
-                PrincipalKey {
-                    username: u.to_string(),
-                    display_name: lookup_display_name(db, u).unwrap_or_default(),
-                },
-                Vec::new(),
-            ),
-            _ => lp,
-        };
         let Some(offered_hook) = super::generic_caretaker::mint_caretaker(
             broker,
             &row,

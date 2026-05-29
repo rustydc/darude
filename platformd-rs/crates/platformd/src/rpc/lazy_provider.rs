@@ -1,27 +1,22 @@
 // LazyProvider — lazy resolution of a cross-grain capability.
 //
-// Caretakers used to bake in the provider's ClientHook at handshake
-// time. That doesn't survive provider hibernation/restart: if the
-// provider grain shuts down and comes back, every existing caretaker
-// holds a dead hook.
-//
-// A LazyProvider doesn't hold the hook at all. It holds the identity
-// (provider_id, interface) plus the registry to look it up and a
-// starter to wake the provider if it's not running. Every caretaker
-// call goes through .resolve(), so a hibernated provider transparently
-// comes back up.
+// Caretakers don't bake in the provider's ClientHook at handshake
+// time; that doesn't survive provider hibernation/restart. Instead a
+// LazyProvider holds just the identity (provider_id, interface)
+// plus a SessionBinding (pool + principal + rights). Every call
+// goes through .resolve(), which dials a fresh session against the
+// (possibly restarted) grain on the next use and pulls the right
+// cap out of its provides.
 //
 // Two flavors:
-//   - Direct: a handshake-time cap. `resolve` does ensure_running on
-//     the provider grain and looks up (provider_id, interface) in
-//     the providers registry.
-//   - SubObject: a Phase-3 sub-object cap reconstituted via the
-//     owning grain's restorable.v1 callback. `resolve` does the same
-//     ensure_running, fetches the grain's restorable cap, and calls
-//     `restore(objectId)` to get a fresh sub-object cap. This means
-//     every caretaker call costs one extra round-trip to the grain
-//     — acceptable for now; future work can cache the
-//     reconstituted cap until the grain restarts.
+//   - Direct: a provided interface on the grain's session
+//     handshake. `resolve` opens (or reuses) the session and reads
+//     `interface` from its provides map.
+//   - SubObject: a sub-object reconstituted via the grain's
+//     restorable.v1 cap. `resolve` opens the session, pulls
+//     restorable.v1 from provides, and calls `restore(objectId)`
+//     to mint a fresh sub-cap. One extra round-trip per call until
+//     we add a cache layer keyed by (provider_id, object_id).
 //
 // !Send by design — lives on the same LocalSet as everything else
 // capnp-rpc.
@@ -29,19 +24,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use capnp::private::capability::ClientHook;
 
-use super::providers::ProvidersRegistry;
 use super::session_pool::{PrincipalKey, SessionPool};
-
-/// How long to wait for a freshly-woken provider to register its
-/// interface in the providers registry before we give up and surface
-/// a call error.
-const PROVIDER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Abstracts "wake a grain if it's not running". The Supervisor
 /// implements this in production; tests use a no-op impl that just
@@ -91,19 +79,14 @@ impl InstanceStarter for NoopStarter {
 pub struct LazyProvider {
     pub provider_id: String,
     pub interface: String,
-    pub providers: ProvidersRegistry,
     pub starter: Rc<dyn InstanceStarter>,
-    /// Sub-object marker. None = direct handshake cap (Phase 1/2).
-    /// Some(bytes) = Phase-3 sub-object — `resolve` reconstitutes via
-    /// the provider's restorable.v1 cap on every call.
+    /// Sub-object marker. None = direct cap on the session's
+    /// provides. Some(bytes) = sub-object — `resolve` pulls
+    /// restorable.v1 from provides and calls restore(objectId).
     pub object_id: Option<Vec<u8>>,
-    /// Per-session resolution. When set, every call routes through
-    /// `SessionPool::get_or_open(provider_id, principal, rights)`
-    /// and the interface is fished out of the session's provides
-    /// map. When None, `resolve` falls back to the legacy providers
-    /// registry lookup — used for grain-internal handshake-time
-    /// caps where there's no principal in play.
-    pub session: Option<SessionBinding>,
+    /// SessionPool binding. Every LazyProvider routes through a
+    /// session: there is no longer a fallback path.
+    pub session: SessionBinding,
 }
 
 /// What `resolve` needs to talk to the session pool: the pool
@@ -116,144 +99,99 @@ pub struct SessionBinding {
 }
 
 impl LazyProvider {
+    /// Direct provided-cap LazyProvider. `resolve` opens a session
+    /// to `provider_id` scoped to `(principal, rights)` and pulls
+    /// `interface` out of its provides map.
     pub fn direct(
         provider_id: impl Into<String>,
         interface: impl Into<String>,
-        providers: ProvidersRegistry,
         starter: Rc<dyn InstanceStarter>,
-    ) -> Self {
-        Self {
-            provider_id: provider_id.into(),
-            interface: interface.into(),
-            providers,
-            starter,
-            object_id: None,
-            session: None,
-        }
-    }
-
-    pub fn sub_object(
-        provider_id: impl Into<String>,
-        interface: impl Into<String>,
-        object_id: Vec<u8>,
-        providers: ProvidersRegistry,
-        starter: Rc<dyn InstanceStarter>,
-    ) -> Self {
-        Self {
-            provider_id: provider_id.into(),
-            interface: interface.into(),
-            providers,
-            starter,
-            object_id: Some(object_id),
-            session: None,
-        }
-    }
-
-    /// Builder: route every resolve through SessionPool keyed by
-    /// `(provider_id, principal, rights)`. Takes precedence over
-    /// the legacy ProvidersRegistry lookup.
-    pub fn with_session(
-        mut self,
         pool: Rc<SessionPool>,
         principal: PrincipalKey,
         rights: Vec<String>,
     ) -> Self {
-        self.session = Some(SessionBinding { pool, principal, rights });
-        self
+        Self {
+            provider_id: provider_id.into(),
+            interface: interface.into(),
+            starter,
+            object_id: None,
+            session: SessionBinding { pool, principal, rights },
+        }
     }
 
-    /// Backwards-compat constructor used by call sites that haven't
-    /// been updated to pick a flavor explicitly. Defaults to direct.
-    pub fn new(
+    /// Sub-object LazyProvider. `resolve` opens a session, pulls
+    /// restorable.v1 from provides, and calls
+    /// `restore(object_id)` to mint a fresh sub-cap on every call.
+    pub fn sub_object(
         provider_id: impl Into<String>,
         interface: impl Into<String>,
-        providers: ProvidersRegistry,
+        object_id: Vec<u8>,
         starter: Rc<dyn InstanceStarter>,
+        pool: Rc<SessionPool>,
+        principal: PrincipalKey,
+        rights: Vec<String>,
     ) -> Self {
-        Self::direct(provider_id, interface, providers, starter)
+        Self {
+            provider_id: provider_id.into(),
+            interface: interface.into(),
+            starter,
+            object_id: Some(object_id),
+            session: SessionBinding { pool, principal, rights },
+        }
     }
 
     /// Ensure the provider grain is running, then resolve the cap.
-    /// For session-bound caps the SessionPool handles dial +
-    /// handshake; for direct refs we look up (provider, interface)
-    /// in the providers registry; for sub-object refs we fetch the
-    /// provider's restorable.v1 cap and call `restore(objectId)`
-    /// to get a fresh sub-cap. Returns a fresh ClientHook plus an
-    /// in-flight guard; callers MUST hold the guard until the
-    /// upstream call settles or the provider may hibernate
-    /// mid-call.
+    /// Direct refs pull the interface straight out of the session's
+    /// provides. Sub-object refs grab restorable.v1 from the
+    /// session and call `restore(objectId)` to mint a fresh
+    /// sub-cap. Returns a fresh ClientHook plus an in-flight guard;
+    /// callers MUST hold the guard until the upstream call settles
+    /// or the provider may hibernate mid-call.
     pub async fn resolve(&self) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
-        // Session-bound caretakers take a fast path: no providers
-        // registry lookup — the grain returns the right cap already
-        // scoped to (principal, rights) on the session handshake.
-        if let Some(binding) = &self.session {
-            return self
-                .resolve_session(&binding.pool, &binding.principal, &binding.rights)
-                .await;
-        }
-        self.starter.ensure_running(&self.provider_id).await?;
+        // get_or_open already runs ensure_running internally on a
+        // cache miss; piggyback on that rather than wake the grain
+        // twice. The call guard goes up *after* the session is
+        // open, so it stays held across the upstream method call.
+        let entry = self
+            .session
+            .pool
+            .get_or_open(
+                &self.provider_id,
+                &self.session.principal,
+                &self.session.rights,
+                &self.starter,
+            )
+            .await?;
         let guard = self.starter.note_call_start(&self.provider_id);
         let hook = match &self.object_id {
-            None => self
-                .providers
-                .resolve(&self.provider_id, &self.interface, PROVIDER_RESOLVE_TIMEOUT)
-                .await
-                .ok_or_else(|| {
-                    anyhow!(
-                        "provider {} did not register {} within {}s after wake",
-                        self.provider_id,
-                        self.interface,
-                        PROVIDER_RESOLVE_TIMEOUT.as_secs(),
-                    )
-                })?,
-            Some(obj) => self.resolve_sub_object(obj).await?,
+            None => entry.get(&self.interface).ok_or_else(|| {
+                anyhow!(
+                    "session for grain {} as `{}` didn't provide `{}`; available: {:?}",
+                    self.provider_id,
+                    self.session.principal.username,
+                    self.interface,
+                    entry.interface_names().collect::<Vec<_>>(),
+                )
+            })?,
+            Some(obj) => self.resolve_sub_object(&entry, obj).await?,
         };
         Ok((hook, guard))
     }
 
-    /// Session-based resolution: opens (or reuses) a SessionPool
-    /// connection scoped to `(grain, principal, rights)`, then
-    /// fishes the desired interface out of the session's provides
-    /// map. Use this for caretakers that were minted with a known
-    /// principal (powerbox offers, user shares). Legacy callers
-    /// keep using `resolve()` which goes through ProvidersRegistry
-    /// directly.
-    pub async fn resolve_session(
+    async fn resolve_sub_object(
         &self,
-        pool: &super::session_pool::SessionPool,
-        principal: &super::session_pool::PrincipalKey,
-        rights: &[String],
-    ) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
-        self.starter.ensure_running(&self.provider_id).await?;
-        let guard = self.starter.note_call_start(&self.provider_id);
-        let entry = pool
-            .get_or_open(&self.provider_id, principal, rights, &self.starter)
-            .await?;
-        let hook = entry.get(&self.interface).ok_or_else(|| {
+        entry: &super::session_pool::SessionEntry,
+        object_id: &[u8],
+    ) -> Result<Box<dyn ClientHook>> {
+        use darude_wire::restorable_capnp::restorable;
+        let restorable_hook = entry.get("restorable.v1").ok_or_else(|| {
             anyhow!(
-                "session for grain {} as `{}` didn't provide `{}`; available: {:?}",
+                "session for grain {} as `{}` didn't provide restorable.v1 — \
+                 sub-object SturdyRef can't be restored",
                 self.provider_id,
-                principal.username,
-                self.interface,
-                entry.interface_names().collect::<Vec<_>>(),
+                self.session.principal.username,
             )
         })?;
-        Ok((hook, guard))
-    }
-
-    async fn resolve_sub_object(&self, object_id: &[u8]) -> Result<Box<dyn ClientHook>> {
-        use darude_wire::restorable_capnp::restorable;
-        let restorable_hook = self
-            .providers
-            .resolve(&self.provider_id, "restorable.v1", PROVIDER_RESOLVE_TIMEOUT)
-            .await
-            .ok_or_else(|| {
-                anyhow!(
-                    "provider {} did not register restorable.v1 after wake — \
-                     sub-object SturdyRef can't be restored",
-                    self.provider_id,
-                )
-            })?;
         let restorable: restorable::Client = FromClientHook::new(restorable_hook);
         let mut req = restorable.restore_request();
         req.get().set_object_id(object_id);
@@ -262,10 +200,7 @@ impl LazyProvider {
             .promise
             .await
             .map_err(|e| anyhow!("grain restorable.restore failed: {e}"))?;
-        // Use a typed Client (any will do — the hook carries the
-        // dispatch) to extract the cap from the AnyPointer. We hand
-        // the underlying ClientHook back; the caller wraps it in
-        // whatever typed Client they expect.
+        // Carrier type only — we immediately strip to the hook.
         let cap: restorable::Client = resp.get()?.get_cap().get_as_capability()?;
         Ok(cap.into_client_hook())
     }
@@ -275,12 +210,12 @@ impl LazyProvider {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::path::PathBuf;
 
-    /// Counts ensure_running calls + lets the test drive when the
-    /// "provider registers" so we can assert ordering.
+    /// Counts ensure_running calls to confirm `resolve` wakes the
+    /// provider even on its session-bound path.
     struct CountingStarter {
         calls: RefCell<usize>,
-        on_call: Box<dyn Fn() -> Result<()>>,
     }
 
     impl InstanceStarter for CountingStarter {
@@ -289,82 +224,46 @@ mod tests {
             _instance_id: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
             *self.calls.borrow_mut() += 1;
-            let r = (self.on_call)();
-            Box::pin(async move { r })
+            Box::pin(async { Ok(()) })
         }
         fn note_call_start(&self, _instance_id: &str) -> Box<dyn CallGuard> {
             Box::new(NoopGuard)
         }
     }
 
-    /// LazyProvider asks the starter first, then resolves through the
-    /// providers registry. If the starter only registers the cap
-    /// AFTER ensure_running, resolve still succeeds — proving the
-    /// "lazy start + wait for handshake" sequence works.
+    /// Direct LazyProvider with no session.sock bound surfaces a
+    /// clean error instead of hanging. Proves the resolve flow
+    /// reaches the SessionPool dial and bubbles its failure.
     #[test]
-    fn resolve_calls_starter_then_waits_for_registry() {
-        use capnp_rpc::new_client;
-        use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
-
+    fn resolve_errors_when_session_sock_missing() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            let providers = ProvidersRegistry::new();
-            let providers_for_starter = providers.clone();
-
-            struct Stub;
-            impl llm_chat_v1::Server for Stub {}
-            impl darude_wire::persistent_capnp::persistent::Server for Stub {}
-            let starter = Rc::new(CountingStarter {
-                calls: RefCell::new(0),
-                on_call: Box::new(move || {
-                    let stub: llm_chat_v1::Client = new_client(Stub);
-                    providers_for_starter.register(
-                        "prov",
-                        "llm.chat.v1",
-                        stub.into_client_hook(),
-                    );
-                    Ok(())
-                }),
-            });
+            let starter = Rc::new(CountingStarter { calls: RefCell::new(0) });
             let counted = starter.clone();
-
+            // SessionPool over a temp dir with no instances/.../session.sock
+            // present, so get_or_open's poll loop will time out.
+            let pool = Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir())));
             let lp = LazyProvider::direct(
-                "prov",
+                "missing-grain",
                 "llm.chat.v1",
-                providers.clone(),
                 starter as Rc<dyn InstanceStarter>,
+                pool,
+                PrincipalKey::anonymous(),
+                Vec::new(),
             );
-            let (hook, _guard) = lp.resolve().await.expect("resolve");
-            assert_eq!(*counted.calls.borrow(), 1);
-            let _client: llm_chat_v1::Client = FromClientHook::new(hook);
-        });
-    }
-
-    /// Skipped by default to keep `cargo test` fast.
-    #[test]
-    #[ignore = "intentionally waits for PROVIDER_RESOLVE_TIMEOUT"]
-    fn resolve_times_out_when_provider_never_registers() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            let providers = ProvidersRegistry::new();
-            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            let lp = LazyProvider::direct("prov", "llm.chat.v1", providers, starter);
             let err = match lp.resolve().await {
-                Ok(_) => panic!("expected timeout, got Ok"),
+                Ok(_) => panic!("expected session.sock-missing error, got Ok"),
                 Err(e) => e,
             };
             assert!(
-                err.to_string().contains("did not register"),
-                "expected timeout error, got: {err}"
+                err.to_string().contains("session.sock"),
+                "unexpected error: {err}"
             );
+            assert_eq!(*counted.calls.borrow(), 1, "ensure_running fired");
         });
     }
 }
