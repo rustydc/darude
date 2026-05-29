@@ -32,10 +32,20 @@ passwords** — so we run CodiMD the Sandstorm way:
   `CMD_DEFAULT_PERMISSION=freely`).
 - Each per-user grain is one user's private space. Isolation comes from
   the **grain boundary**, not CodiMD logins — same as the rustpad port.
+- **Single document, no welcome page.** `patches/01-darude-single-document.patch`
+  redirects the grain root to one fixed note (`/note`), so every visit
+  reopens the same document instead of CodiMD's landing/history page —
+  the rustpad model. `allowFreeURL` auto-creates the note on first
+  visit and reopens it after.
 - For attribution, `patches/00-darude-display-name.patch` reads the
   `X-Darude-Display-Name` header the reverse proxy injects on the
   socket.io handshake and uses it as the editor's name, instead of
   CodiMD's random "Guest \<animal\>". No other upstream code changes.
+
+A 401 on `GET /me` is **expected, not an error**: it's CodiMD's
+anonymous response (`{status:'forbidden'}`), and the client handles it
+by falling back to guest mode (`checkIfAuth`'s `noCallback`). Anonymous
+editing is unaffected.
 
 Sharing/permissions ride darude's `http.route.v1` capability (the
 `owner`/`edit`/`view` strings in the manifest), not CodiMD's ACLs.
