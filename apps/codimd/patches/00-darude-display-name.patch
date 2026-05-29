@@ -1,0 +1,21 @@
+diff --git a/lib/realtime/realtime.js b/lib/realtime/realtime.js
+index 0000000..0000000 100644
+--- a/lib/realtime/realtime.js
++++ b/lib/realtime/realtime.js
+@@ -585,7 +585,15 @@ function updateUserData (socket, user) {
+     user.login = true
+   } else {
+     user.userid = null
+-    user.name = 'Guest ' + chance.animal()
++    // darude: the platform's reverse proxy injects the signed-in
++    // user's display name as an HTTP header on the socket.io
++    // handshake request (X-Darude-Display-Name). Each codimd grain is
++    // a single per-user space running with anonymous auth, so use that
++    // name for the guest identity when present, falling back to
++    // codimd's random "Guest <animal>" generator otherwise.
++    var darudeName = socket.request.headers &&
++      socket.request.headers['x-darude-display-name']
++    user.name = darudeName ? String(darudeName) : 'Guest ' + chance.animal()
+     user.login = false
+   }
+ }
