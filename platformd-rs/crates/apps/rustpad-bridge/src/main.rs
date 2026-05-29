@@ -1,17 +1,39 @@
-// Rustpad bridge — capnp <-> rustpad-server HTTP/WebSocket.
+// Rustpad bridge — capnp `rustpad.v1` ↔ rustpad-server JSON/WebSocket.
 //
-// Runs as a sidecar inside the rustpad grain's sandbox (the
-// rustpad grain's start.sh launches rustpad-server + this binary
-// + socat). Connects to platformd's cap.sock and registers
-// rustpad.v1 in the bootstrap handshake. Translates each capnp
-// method into a call against rustpad-server on localhost:3030.
+// Architecture
+// ============
 //
-// getText is one HTTP GET. appendText opens a short-lived
-// WebSocket, walks the initial History broadcast to compute the
-// document's current length + revision, sends an Edit op
-// (retain + insert), waits for the server's echo, and closes.
+// Each capnp cap minted by this grain (the handshake-time root cap,
+// and every child cap returned from withIdentity) is backed by its
+// own dedicated rustpad-server WebSocket. The cap's per-call state
+// — cursor, selection, identity, document mirror — lives in that
+// session and persists for the cap's lifetime. Dropping the cap
+// (cap-ref count → 0) aborts the session's read task; tungstenite
+// closes the WS on its way out; rustpad-server's user goes away.
+//
+//   * One persistent WS per cap → no per-call handshake cost; most
+//     edit methods are ~1ms send-and-await-echo.
+//   * In-memory document mirror, kept in lockstep with the server via
+//     broadcasts. Reads (getText, getRange, getLength, search, line
+//     ops) are answered from the mirror with no network.
+//   * Cursor + selection are per-cap state. Remote ops arriving on
+//     the WS adjust them via OT-cursor-transform so a setCursor(100)
+//     followed (after concurrent edits) by insertAtCursor("x") lands
+//     at the right *logical* position.
+//   * Cursor visibility policy B: the cap doesn't announce a cursor
+//     to other clients until the first cursor-or-edit call; after
+//     CURSOR_IDLE_TIMEOUT of no activity the bridge sends an empty
+//     CursorData to hide it; the next activity restores it.
+//   * withIdentity mints a child cap with its own PadSession (own
+//     WS). The child sends ClientInfo with the named identity, so
+//     it appears in rustpad-server's user list under that name —
+//     humans see the agent as a labeled collaborator.
+//
+// The rustpad-server protocol is JSON-encoded over WS, using the
+// ClientMsg / ServerMsg enums below. Lengths and positions are in
+// unicode scalars to match the operational-transform crate.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
@@ -21,10 +43,12 @@ use darude_wire::rustpad_v1_capnp::rustpad_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use operational_transform::OperationSeq;
+use operational_transform::{Operation, OperationSeq};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message;
@@ -34,20 +58,59 @@ type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 const RUSTPAD_HOST: &str = "127.0.0.1:3030";
-/// The grain holds exactly one pad. The patched rustpad frontend
-/// hardcodes the document id to "default" (see
-/// apps/rustpad/patches/01-darude-single-pad.patch), so the bridge
-/// addresses the same id when talking to rustpad-server. The key
-/// is grain-internal — never crosses the cap boundary.
+/// The patched rustpad frontend hardcodes the document id to "default"
+/// (apps/rustpad/patches/01-darude-single-pad.patch); we address the
+/// same one. Grain-internal; never crosses the cap boundary.
 const PAD_ID: &str = "default";
+/// How long to wait for Identity / History during connect.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// After Identity, how long to wait for History before concluding the
+/// pad is empty (rustpad-server doesn't send History for a doc with
+/// no on-disk row).
+const HISTORY_AFTER_IDENTITY: Duration = Duration::from_millis(500);
+/// After this much idle time with no cursor-or-edit calls, hide the
+/// cap's cursor from other clients (policy B). Activity restores it.
+const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the cursor-visibility sweep runs.
+const CURSOR_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Hue (HSL color) we publish for our user info.
+const DEFAULT_HUE: u32 = 200;
 
-#[derive(Debug, Serialize, Deserialize)]
+// =============================================================
+// rustpad-server wire protocol (subset we use, mirroring the
+// upstream enums in rustpad-server/src/rustpad.rs).
+// =============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserOperation {
     id: u64,
     operation: OperationSeq,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserInfo {
+    name: String,
+    hue: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CursorData {
+    cursors: Vec<u32>,
+    selections: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ClientMsg {
+    Edit {
+        revision: usize,
+        operation: OperationSeq,
+    },
+    SetLanguage(String),
+    ClientInfo(UserInfo),
+    CursorData(CursorData),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum ServerMsg {
     Identity(u64),
     History {
@@ -57,60 +120,977 @@ enum ServerMsg {
     Language(String),
     UserInfo {
         id: u64,
-        info: Option<serde_json::Value>,
+        info: Option<UserInfo>,
     },
     UserCursor {
         id: u64,
-        data: serde_json::Value,
+        data: CursorData,
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-enum ClientMsg {
-    Edit {
-        revision: usize,
-        operation: OperationSeq,
-    },
-    SetLanguage(String),
-    ClientInfo(serde_json::Value),
-    CursorData(serde_json::Value),
+// =============================================================
+// PadSession — per-cap connection + document mirror + per-cap state.
+// =============================================================
+
+struct DocState {
+    text: String,
+    revision: usize,
+    /// Char offsets where each line starts. line_starts[0] = 0;
+    /// line_starts[N] = total char count + 1 (sentinel for end).
+    line_starts: Vec<u32>,
 }
 
-struct RustpadBridge {
-    http: reqwest::Client,
+impl DocState {
+    fn new() -> Self {
+        Self { text: String::new(), revision: 0, line_starts: vec![0] }
+    }
+    fn char_len(&self) -> u32 {
+        self.text.chars().count() as u32
+    }
+    fn recompute_line_starts(&mut self) {
+        self.line_starts.clear();
+        self.line_starts.push(0);
+        let mut pos: u32 = 0;
+        for c in self.text.chars() {
+            pos += 1;
+            if c == '\n' {
+                self.line_starts.push(pos);
+            }
+        }
+    }
+    #[allow(dead_code)]
+    fn line_count(&self) -> u32 {
+        // Number of lines: count of \n + 1 (last line may be empty).
+        self.line_starts.len() as u32
+    }
+    /// 1-indexed line → start char offset. Clamps to bounds.
+    fn line_start_offset(&self, line: u32) -> u32 {
+        if line == 0 {
+            return 0;
+        }
+        let idx = (line - 1) as usize;
+        if idx >= self.line_starts.len() {
+            self.char_len()
+        } else {
+            self.line_starts[idx]
+        }
+    }
+    /// 1-indexed line → range covering the line (with its trailing newline if any).
+    fn line_range(&self, line: u32) -> (u32, u32) {
+        let start = self.line_start_offset(line);
+        let next = self.line_start_offset(line + 1);
+        let end = if next > start && next <= self.char_len() { next } else { self.char_len() };
+        (start, end.max(start))
+    }
 }
 
-// RustpadV1 extends Personable; empty default impl is enough until
-// withIdentity gets wired to per-cap identity attribution in
-// rustpad-server's UserInfo.
-impl personable::Server for RustpadBridge {}
+/// Per-cap session: one WS, one document mirror, one set of cursor /
+/// selection / identity / activity bookkeeping. Cloned-by-Rc into
+/// every cap method body that needs it; the read task holds a
+/// dedicated Rc<RefCell<Inner>> too.
+struct PadSession {
+    inner: Rc<SessionInner>,
+}
 
-impl rustpad_v1::Server for RustpadBridge {
+struct SessionInner {
+    /// Outbound WS sink. Serialized: at most one Edit / SetInfo /
+    /// CursorData / SetLanguage in flight on the wire at a time.
+    tx: Mutex<WsSink>,
+    /// Document mirror + per-cap editor state.
+    state: RefCell<SessionState>,
+    /// Notified after any state-changing event (incoming op, our
+    /// echo, identity assignment). Methods that need to await a
+    /// specific revision park on this.
+    notify: Notify,
+    /// Handles to background tasks. Aborted on Drop so a released
+    /// cap tears down promptly.
+    tasks: RefCell<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+struct SessionState {
+    doc: DocState,
+    /// Our user id assigned by rustpad-server (Identity message).
+    /// `None` until we receive it.
+    my_user_id: Option<u64>,
+    /// Our cap's editor cursor (char offset).
+    cursor: u32,
+    /// Our cap's selection. `selection.0 == selection.1` means
+    /// cursor-only.
+    selection: (u32, u32),
+    /// The identity name we advertise via ClientInfo. Empty until
+    /// withIdentity is called (root cap) or set on session creation
+    /// (child cap from withIdentity).
+    identity: String,
+    /// Timestamp of the last user-driven cursor/edit call. Drives
+    /// the cursor-visibility timeout.
+    last_activity: Instant,
+    /// Whether our cursor is currently announced to other clients
+    /// (a non-empty CursorData was sent and hasn't been retracted).
+    cursor_visible: bool,
+    /// Document language hint reported by rustpad-server.
+    language: String,
+}
+
+impl PadSession {
+    /// Open a WS, await Identity, optionally await History, send
+    /// ClientInfo if we have an identity, spawn read + cursor-timeout
+    /// tasks. Returns once the session is ready to serve method calls.
+    async fn open(identity: String) -> Result<Rc<Self>> {
+        let url = format!("ws://{RUSTPAD_HOST}/api/socket/{PAD_ID}");
+        tracing::debug!(%url, %identity, "PadSession::open: connecting");
+        let (ws, _) =
+            tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url))
+                .await
+                .map_err(|_| anyhow!("rustpad-server connect timeout after {WS_CONNECT_TIMEOUT:?}"))?
+                .with_context(|| format!("connect ws {url}"))?;
+        let (tx, rx) = ws.split();
+
+        let inner = Rc::new(SessionInner {
+            tx: Mutex::new(tx),
+            state: RefCell::new(SessionState {
+                doc: DocState::new(),
+                my_user_id: None,
+                cursor: 0,
+                selection: (0, 0),
+                identity: identity.clone(),
+                last_activity: Instant::now(),
+                cursor_visible: false,
+                language: String::new(),
+            }),
+            notify: Notify::new(),
+            tasks: RefCell::new(Vec::new()),
+        });
+
+        // Drain the initial Identity + History frames before returning
+        // so the first method call sees a populated mirror.
+        let mut rx_stream = rx;
+        Self::bootstrap_phase(&inner, &mut rx_stream).await?;
+
+        // After bootstrap, spawn the long-running read loop on the
+        // tail of the same stream and the cursor-visibility sweep.
+        let inner_for_read = inner.clone();
+        let read_task = tokio::task::spawn_local(async move {
+            if let Err(e) = read_loop(&inner_for_read, rx_stream).await {
+                tracing::warn!("PadSession read_loop: {e}");
+            }
+        });
+        let inner_for_sweep = inner.clone();
+        let sweep_task = tokio::task::spawn_local(async move {
+            cursor_visibility_sweep(&inner_for_sweep).await;
+        });
+        inner.tasks.borrow_mut().push(read_task);
+        inner.tasks.borrow_mut().push(sweep_task);
+
+        let session = Rc::new(Self { inner });
+
+        // Announce our identity if we have one. Don't await — the
+        // ClientInfo frame goes out and rustpad-server picks it up;
+        // failure logs but doesn't block bootstrap.
+        if !identity.is_empty() {
+            if let Err(e) = session.send_client_info().await {
+                tracing::warn!("PadSession::open: ClientInfo send: {e}");
+            }
+        }
+        Ok(session)
+    }
+
+    /// Read Identity (required) + History (optional within a short
+    /// post-Identity window — rustpad-server doesn't send History for
+    /// a brand-new pad with no on-disk row).
+    async fn bootstrap_phase(inner: &Rc<SessionInner>, rx: &mut WsStream) -> Result<()> {
+        // Identity: wait up to WS_CONNECT_TIMEOUT.
+        let mut got_identity = false;
+        let deadline = Instant::now() + WS_CONNECT_TIMEOUT;
+        while !got_identity {
+            let remaining = deadline.checked_duration_since(Instant::now());
+            let Some(remaining) = remaining else {
+                bail!("rustpad-server did not send Identity within {WS_CONNECT_TIMEOUT:?}");
+            };
+            let next = tokio::time::timeout(remaining, rx.next()).await;
+            let frame = match next {
+                Ok(Some(Ok(Message::Text(s)))) => s,
+                Ok(Some(Ok(_))) => continue, // ping/pong/etc
+                Ok(Some(Err(e))) => return Err(anyhow!("ws read: {e}")),
+                Ok(None) => bail!("ws closed before Identity"),
+                Err(_) => bail!("rustpad-server did not send Identity within {WS_CONNECT_TIMEOUT:?}"),
+            };
+            let Ok(msg) = serde_json::from_str::<ServerMsg>(text_as_str(&frame)) else { continue };
+            match msg {
+                ServerMsg::Identity(id) => {
+                    inner.state.borrow_mut().my_user_id = Some(id);
+                    tracing::debug!(id, "bootstrap: Identity");
+                    got_identity = true;
+                }
+                ServerMsg::History { start, operations } => {
+                    apply_history(inner, start, &operations)?;
+                }
+                ServerMsg::Language(lang) => {
+                    inner.state.borrow_mut().language = lang;
+                }
+                _ => continue,
+            }
+        }
+
+        // History: optional, brief wait. If nothing arrives, the pad
+        // is empty (or rustpad-server is slow); proceed with an empty
+        // mirror in either case.
+        let history_deadline = Instant::now() + HISTORY_AFTER_IDENTITY;
+        loop {
+            let remaining = history_deadline.checked_duration_since(Instant::now());
+            let Some(remaining) = remaining else { break };
+            let next = tokio::time::timeout(remaining, rx.next()).await;
+            let frame = match next {
+                Ok(Some(Ok(Message::Text(s)))) => s,
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(e))) => return Err(anyhow!("ws read: {e}")),
+                Ok(None) => break,
+                Err(_) => break, // timeout — empty pad
+            };
+            let Ok(msg) = serde_json::from_str::<ServerMsg>(text_as_str(&frame)) else { continue };
+            match msg {
+                ServerMsg::History { start, operations } => {
+                    apply_history(inner, start, &operations)?;
+                    break;
+                }
+                ServerMsg::Language(lang) => {
+                    inner.state.borrow_mut().language = lang;
+                }
+                _ => continue,
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Outbound message senders ----------
+
+    async fn send_client_info(&self) -> Result<()> {
+        let info = {
+            let s = self.inner.state.borrow();
+            UserInfo { name: s.identity.clone(), hue: DEFAULT_HUE }
+        };
+        let msg = ClientMsg::ClientInfo(info);
+        let payload = serde_json::to_string(&msg)?;
+        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        Ok(())
+    }
+
+    async fn send_cursor(&self, visible: bool) -> Result<()> {
+        let data = if visible {
+            let s = self.inner.state.borrow();
+            CursorData {
+                cursors: vec![s.cursor],
+                selections: if s.selection.0 == s.selection.1 {
+                    Vec::new()
+                } else {
+                    vec![s.selection]
+                },
+            }
+        } else {
+            CursorData::default()
+        };
+        let msg = ClientMsg::CursorData(data);
+        let payload = serde_json::to_string(&msg)?;
+        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        self.inner.state.borrow_mut().cursor_visible = visible;
+        Ok(())
+    }
+
+    /// Submit an OT op against the current revision, await our own
+    /// echo so the local mirror catches up before we return the new
+    /// revision. Adjusts our cursor + selection across the op (we
+    /// know our own intent, so the transform is trivial).
+    async fn submit_op(self: &Rc<Self>, op: OperationSeq) -> Result<usize> {
+        // Snapshot the current revision; the read loop applies
+        // incoming ops continuously, so by the time we lock the WS
+        // mutex the revision may have advanced.
+        let revision = self.inner.state.borrow().doc.revision;
+        let msg = ClientMsg::Edit { revision, operation: op.clone() };
+        let payload = serde_json::to_string(&msg)?;
+        // Sequence number to identify our own echo amid the broadcast
+        // stream: rustpad-server tags every applied op with its
+        // user_id, so we just await any History broadcast that
+        // advances past our submitted revision and was authored by us.
+        let target_rev = revision + 1;
+        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        // Wait for our op to be acknowledged (i.e., the mirror's
+        // revision is at least target_rev). The read loop notifies
+        // on every state change.
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.inner.state.borrow().doc.revision >= target_rev {
+                break;
+            }
+            let remaining = wait_deadline.checked_duration_since(Instant::now());
+            let Some(remaining) = remaining else {
+                bail!("rustpad-server didn't ack our Edit within 10s");
+            };
+            let _ = tokio::time::timeout(remaining, self.inner.notify.notified()).await;
+        }
+        Ok(self.inner.state.borrow().doc.revision)
+    }
+
+    // ---------- Cursor / selection helpers (caller-driven) ----------
+
+    fn touch_activity(&self) {
+        self.inner.state.borrow_mut().last_activity = Instant::now();
+    }
+
+    /// Mark cursor as needing to be visible (next visibility check
+    /// will send the current cursor). Also touches activity.
+    async fn make_cursor_visible(&self) {
+        self.touch_activity();
+        let visible_now = self.inner.state.borrow().cursor_visible;
+        if !visible_now {
+            if let Err(e) = self.send_cursor(true).await {
+                tracing::debug!("send_cursor visible: {e}");
+            }
+        } else {
+            // already visible but we still want to refresh the
+            // position
+            if let Err(e) = self.send_cursor(true).await {
+                tracing::debug!("send_cursor refresh: {e}");
+            }
+        }
+    }
+
+    fn get_cursor(&self) -> u64 {
+        self.inner.state.borrow().cursor as u64
+    }
+    fn get_selection(&self) -> (u64, u64) {
+        let s = self.inner.state.borrow().selection;
+        (s.0 as u64, s.1 as u64)
+    }
+    fn clamp_offset(&self, offset: u64) -> u32 {
+        let len = self.inner.state.borrow().doc.char_len();
+        (offset.min(len as u64)) as u32
+    }
+    async fn set_cursor(self: &Rc<Self>, offset: u64) -> u32 {
+        let off = self.clamp_offset(offset);
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.cursor = off;
+            // Collapse selection to cursor.
+            s.selection = (off, off);
+        }
+        self.make_cursor_visible().await;
+        off
+    }
+    async fn move_cursor(self: &Rc<Self>, delta: i64) -> u32 {
+        let cur = self.inner.state.borrow().cursor as i64;
+        let new = (cur + delta).max(0) as u64;
+        self.set_cursor(new).await
+    }
+    async fn set_selection(self: &Rc<Self>, start: u64, end: u64) -> (u32, u32) {
+        let len = self.inner.state.borrow().doc.char_len() as u64;
+        let start = start.min(len) as u32;
+        let end = end.min(len) as u32;
+        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.selection = (lo, hi);
+            s.cursor = hi;
+        }
+        self.make_cursor_visible().await;
+        (lo, hi)
+    }
+
+    /// Insert text at the cursor; cursor advances past inserted text.
+    async fn insert_at_cursor(self: &Rc<Self>, text: &str) -> Result<u32> {
+        let (op, advance, new_cursor) = {
+            let s = self.inner.state.borrow();
+            let doc_len = s.doc.char_len() as u64;
+            let cursor = s.cursor as u64;
+            let after = doc_len - cursor;
+            let mut op = OperationSeq::default();
+            if cursor > 0 {
+                op.retain(cursor);
+            }
+            op.insert(text);
+            if after > 0 {
+                op.retain(after);
+            }
+            let inserted = text.chars().count() as u32;
+            (op, inserted, s.cursor + inserted)
+        };
+        self.submit_op(op).await?;
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.cursor = new_cursor.min(s.doc.char_len());
+            s.selection = (s.cursor, s.cursor);
+        }
+        self.make_cursor_visible().await;
+        let _ = advance;
+        Ok(self.inner.state.borrow().cursor)
+    }
+
+    /// Replace the selection with text. If selection empty, insert at cursor.
+    async fn replace_selection(self: &Rc<Self>, text: &str) -> Result<u32> {
+        let (op, new_cursor) = {
+            let s = self.inner.state.borrow();
+            let (a, b) = s.selection;
+            let doc_len = s.doc.char_len();
+            let a = a.min(doc_len);
+            let b = b.min(doc_len);
+            let mut op = OperationSeq::default();
+            if a > 0 {
+                op.retain(a as u64);
+            }
+            if b > a {
+                op.delete((b - a) as u64);
+            }
+            op.insert(text);
+            if doc_len > b {
+                op.retain((doc_len - b) as u64);
+            }
+            let inserted = text.chars().count() as u32;
+            (op, a + inserted)
+        };
+        self.submit_op(op).await?;
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.cursor = new_cursor.min(s.doc.char_len());
+            s.selection = (s.cursor, s.cursor);
+        }
+        self.make_cursor_visible().await;
+        Ok(self.inner.state.borrow().cursor)
+    }
+
+    /// Delete the selection. No-op when cursor-only.
+    async fn delete_selection(self: &Rc<Self>) -> Result<u32> {
+        let (op_opt, new_cursor) = {
+            let s = self.inner.state.borrow();
+            let (a, b) = s.selection;
+            let doc_len = s.doc.char_len();
+            let a = a.min(doc_len);
+            let b = b.min(doc_len);
+            if a == b {
+                (None, s.cursor)
+            } else {
+                let mut op = OperationSeq::default();
+                if a > 0 {
+                    op.retain(a as u64);
+                }
+                op.delete((b - a) as u64);
+                if doc_len > b {
+                    op.retain((doc_len - b) as u64);
+                }
+                (Some(op), a)
+            }
+        };
+        if let Some(op) = op_opt {
+            self.submit_op(op).await?;
+        }
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.cursor = new_cursor.min(s.doc.char_len());
+            s.selection = (s.cursor, s.cursor);
+        }
+        self.make_cursor_visible().await;
+        Ok(self.inner.state.borrow().cursor)
+    }
+
+    /// Append at EOF, cursor untouched.
+    async fn append_text(self: &Rc<Self>, text: &str) -> Result<usize> {
+        let op = {
+            let s = self.inner.state.borrow();
+            let len = s.doc.char_len() as u64;
+            let mut op = OperationSeq::default();
+            if len > 0 {
+                op.retain(len);
+            }
+            op.insert(text);
+            op
+        };
+        self.submit_op(op).await
+    }
+}
+
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        for t in self.tasks.borrow_mut().drain(..) {
+            t.abort();
+        }
+    }
+}
+
+// =============================================================
+// Read loop + state mutators (called from the background task).
+// =============================================================
+
+/// tungstenite 0.24's Message::Text carries a Utf8Bytes; older
+/// versions hand back a plain String. Either way we just want the
+/// borrowed &str for serde_json.
+fn text_as_str<T: AsRef<str>>(s: &T) -> &str {
+    s.as_ref()
+}
+
+fn apply_history(
+    inner: &Rc<SessionInner>,
+    start: usize,
+    operations: &[UserOperation],
+) -> Result<()> {
+    let mut state = inner.state.borrow_mut();
+    let my_id = state.my_user_id;
+    // If start > our revision, we missed some ops — shouldn't
+    // happen in practice (server replays from current), but bail
+    // gracefully.
+    if start > state.doc.revision {
+        bail!(
+            "history gap: start={start} but our revision={}",
+            state.doc.revision
+        );
+    }
+    // ops at index >= state.doc.revision are new to us.
+    let skip = state.doc.revision.saturating_sub(start);
+    for entry in operations.iter().skip(skip) {
+        let op = &entry.operation;
+        let new_text = op
+            .apply(&state.text_snapshot())
+            .map_err(|e| anyhow!("apply op to mirror: {e}"))?;
+        // Transform our cursor + selection if this is someone else's op.
+        let is_ours = my_id.map(|m| m == entry.id).unwrap_or(false);
+        if !is_ours {
+            let cur = state.cursor;
+            state.cursor = transform_position(op, cur, true);
+            let (a, b) = state.selection;
+            state.selection = (
+                transform_position(op, a, false),
+                transform_position(op, b, true),
+            );
+        }
+        state.doc.text = new_text;
+        state.doc.revision += 1;
+        state.doc.recompute_line_starts();
+    }
+    inner.notify.notify_waiters();
+    Ok(())
+}
+
+impl SessionState {
+    fn text_snapshot(&self) -> &str {
+        &self.doc.text
+    }
+}
+
+async fn read_loop(inner: &Rc<SessionInner>, mut rx: WsStream) -> Result<()> {
+    while let Some(msg) = rx.next().await {
+        let msg = msg.with_context(|| "ws read")?;
+        let Message::Text(s) = msg else { continue };
+        let Ok(parsed) = serde_json::from_str::<ServerMsg>(text_as_str(&s)) else {
+            tracing::trace!("read_loop: unrecognized frame: {s}");
+            continue;
+        };
+        match parsed {
+            ServerMsg::Identity(id) => {
+                inner.state.borrow_mut().my_user_id = Some(id);
+            }
+            ServerMsg::History { start, operations } => {
+                if let Err(e) = apply_history(inner, start, &operations) {
+                    tracing::warn!("apply_history: {e}");
+                }
+            }
+            ServerMsg::Language(lang) => {
+                inner.state.borrow_mut().language = lang;
+            }
+            // We don't model other users — collaborator presence is
+            // out of scope for this iteration of the surface.
+            ServerMsg::UserInfo { .. } | ServerMsg::UserCursor { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+async fn cursor_visibility_sweep(inner: &Rc<SessionInner>) {
+    loop {
+        tokio::time::sleep(CURSOR_SWEEP_INTERVAL).await;
+        let (should_hide, mut tx_guard);
+        {
+            let s = inner.state.borrow();
+            let idle = s.last_activity.elapsed();
+            should_hide = s.cursor_visible && idle >= CURSOR_IDLE_TIMEOUT;
+        }
+        if !should_hide {
+            continue;
+        }
+        // Send hide-cursor message.
+        tx_guard = inner.tx.lock().await;
+        let msg = ClientMsg::CursorData(CursorData::default());
+        if let Ok(payload) = serde_json::to_string(&msg) {
+            let _ = tx_guard.send(Message::Text(payload.into())).await;
+        }
+        drop(tx_guard);
+        inner.state.borrow_mut().cursor_visible = false;
+        tracing::debug!("cursor_visibility_sweep: hid idle cursor");
+    }
+}
+
+/// Transform a position against `op`. `bias_after=true` means an
+/// insert exactly at `pos` pushes pos forward (cursor convention);
+/// `bias_after=false` leaves pos before the inserted text (selection
+/// start convention).
+fn transform_position(op: &OperationSeq, pos: u32, bias_after: bool) -> u32 {
+    let mut sp: u32 = 0;
+    let mut tp: u32 = 0;
+    for c in op.ops() {
+        if sp > pos {
+            break;
+        }
+        match c {
+            Operation::Retain(n) => {
+                let take = (*n as u32).min(pos - sp);
+                sp += take;
+                tp += take;
+                if sp >= pos {
+                    break;
+                }
+            }
+            Operation::Insert(s) => {
+                let chars = s.chars().count() as u32;
+                if sp == pos && !bias_after {
+                    break;
+                }
+                tp += chars;
+            }
+            Operation::Delete(n) => {
+                let span_end = sp + *n as u32;
+                if span_end <= pos {
+                    sp += *n as u32;
+                } else {
+                    // Deletion straddles pos; cursor lands at sp (in target frame).
+                    return tp;
+                }
+            }
+        }
+    }
+    tp
+}
+
+// =============================================================
+// Helpers: line/column conversion, search.
+// =============================================================
+
+fn position_to_line_col(line_starts: &[u32], offset: u32) -> (u32, u32) {
+    // line_starts is sorted; binary search.
+    let mut lo = 0usize;
+    let mut hi = line_starts.len();
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if line_starts[mid] <= offset {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let line = (lo + 1) as u32; // 1-indexed
+    let col = offset - line_starts[lo] + 1;
+    (line, col)
+}
+
+fn build_regex(pattern: &str, regex: bool, case_sensitive: bool) -> Result<Regex> {
+    let pat = if regex { pattern.to_string() } else { regex::escape(pattern) };
+    RegexBuilder::new(&pat)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .with_context(|| format!("invalid pattern `{pattern}`"))
+}
+
+/// All matches in `text` (byte-indexed in haystack → converted to
+/// char-indexed for the wire). `from_byte` lets searchNext start
+/// after a given byte position.
+fn find_all(
+    text: &str,
+    line_starts: &[u32],
+    re: &Regex,
+    from_byte: usize,
+    limit: usize,
+) -> Vec<MatchInfo> {
+    let mut out = Vec::new();
+    let mut byte_cursor = from_byte;
+    let mut char_cursor = byte_to_char(text, from_byte);
+    while byte_cursor <= text.len() {
+        let Some(m) = re.find(&text[byte_cursor..]) else { break };
+        let match_byte_start = byte_cursor + m.start();
+        let match_byte_end = byte_cursor + m.end();
+        // Advance char counter for chars between byte_cursor and match_byte_start.
+        char_cursor += text[byte_cursor..match_byte_start].chars().count() as u32;
+        let match_chars = text[match_byte_start..match_byte_end].chars().count() as u32;
+        let (line, column) = position_to_line_col(line_starts, char_cursor);
+        out.push(MatchInfo {
+            offset: char_cursor,
+            length: match_chars,
+            line,
+            column,
+            text: m.as_str().to_string(),
+        });
+        char_cursor += match_chars;
+        // Advance past the match; if it was a zero-width match, step
+        // by one byte to avoid an infinite loop.
+        let advance = (match_byte_end - match_byte_start).max(1);
+        byte_cursor = match_byte_start + advance;
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn byte_to_char(text: &str, byte_offset: usize) -> u32 {
+    text[..byte_offset.min(text.len())].chars().count() as u32
+}
+
+fn char_to_byte(text: &str, char_offset: u32) -> usize {
+    text.char_indices()
+        .nth(char_offset as usize)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+#[derive(Debug, Clone)]
+struct MatchInfo {
+    offset: u32,
+    length: u32,
+    line: u32,
+    column: u32,
+    text: String,
+}
+
+// =============================================================
+// RustpadCap — the per-cap capnp Server impl.
+// =============================================================
+
+struct RustpadCap {
+    session: Rc<PadSession>,
+}
+
+impl RustpadCap {
+    fn new(session: Rc<PadSession>) -> Self {
+        Self { session }
+    }
+}
+
+// ---- Personable: withIdentity mints a fresh cap with its own session ----
+
+impl personable::Server for RustpadCap {
+    fn with_identity(
+        &mut self,
+        params: personable::WithIdentityParams,
+        mut results: personable::WithIdentityResults,
+    ) -> Promise<(), capnp::Error> {
+        use capnp::capability::FromClientHook;
+        let id = pry!(pry!(pry!(params.get()).get_user_id()).to_str()).to_string();
+        Promise::from_future(async move {
+            let session = PadSession::open(id.clone())
+                .await
+                .map_err(|e| capnp::Error::failed(format!("withIdentity: open session: {e}")))?;
+            let cap = RustpadCap::new(session);
+            let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
+            results.get().get_cap().set_as_capability(client.into_client_hook());
+            Ok(())
+        })
+    }
+}
+
+// Convenience: turn anyhow::Error into capnp::Error.
+fn fail<E: std::fmt::Display>(e: E) -> capnp::Error {
+    capnp::Error::failed(e.to_string())
+}
+
+impl rustpad_v1::Server for RustpadCap {
+    // ---------- Reads ----------
+
     fn get_text(
         &mut self,
         _params: rustpad_v1::GetTextParams,
         mut results: rustpad_v1::GetTextResults,
     ) -> Promise<(), capnp::Error> {
-        let http = self.http.clone();
+        let s = self.session.inner.state.borrow();
+        results.get().set_text(&s.doc.text);
+        Promise::ok(())
+    }
+
+    fn get_range(
+        &mut self,
+        params: rustpad_v1::GetRangeParams,
+        mut results: rustpad_v1::GetRangeResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let offset = p.get_offset();
+        let length = p.get_length();
+        let s = self.session.inner.state.borrow();
+        let chars: Vec<char> = s.doc.text.chars().collect();
+        let start = (offset as usize).min(chars.len());
+        let end = ((offset + length) as usize).min(chars.len());
+        let out: String = chars[start..end].iter().collect();
+        results.get().set_text(&out);
+        Promise::ok(())
+    }
+
+    fn get_length(
+        &mut self,
+        _params: rustpad_v1::GetLengthParams,
+        mut results: rustpad_v1::GetLengthResults,
+    ) -> Promise<(), capnp::Error> {
+        let len = self.session.inner.state.borrow().doc.char_len() as u64;
+        results.get().set_length(len);
+        Promise::ok(())
+    }
+
+    // ---------- Cursor + selection ----------
+
+    fn get_cursor(
+        &mut self,
+        _params: rustpad_v1::GetCursorParams,
+        mut results: rustpad_v1::GetCursorResults,
+    ) -> Promise<(), capnp::Error> {
+        results.get().set_offset(self.session.get_cursor());
+        Promise::ok(())
+    }
+
+    fn set_cursor(
+        &mut self,
+        params: rustpad_v1::SetCursorParams,
+        mut results: rustpad_v1::SetCursorResults,
+    ) -> Promise<(), capnp::Error> {
+        let off = pry!(params.get()).get_offset();
+        let session = self.session.clone();
         Promise::from_future(async move {
-            let url = format!("http://{RUSTPAD_HOST}/api/text/{PAD_ID}");
-            let started = std::time::Instant::now();
-            tracing::info!(url = %url, "rustpad get_text: start");
-            let resp = http.get(&url).send().await.map_err(|e| {
-                tracing::warn!(url = %url, "rustpad get_text: send failed: {e}");
-                capnp::Error::failed(format!("rustpad GET: {e}"))
-            })?;
-            let status = resp.status();
-            let text = resp.text().await.map_err(|e| {
-                tracing::warn!(url = %url, "rustpad get_text: body read failed: {e}");
-                capnp::Error::failed(format!("rustpad GET body: {e}"))
-            })?;
-            tracing::info!(
-                url = %url, status = %status.as_u16(), len = text.len(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "rustpad get_text: done"
-            );
-            results.get().set_text(&text);
+            let out = session.set_cursor(off).await;
+            results.get().set_offset(out as u64);
+            Ok(())
+        })
+    }
+
+    fn move_cursor(
+        &mut self,
+        params: rustpad_v1::MoveCursorParams,
+        mut results: rustpad_v1::MoveCursorResults,
+    ) -> Promise<(), capnp::Error> {
+        let delta = pry!(params.get()).get_delta();
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let out = session.move_cursor(delta).await;
+            results.get().set_offset(out as u64);
+            Ok(())
+        })
+    }
+
+    fn jump_to_line(
+        &mut self,
+        params: rustpad_v1::JumpToLineParams,
+        mut results: rustpad_v1::JumpToLineResults,
+    ) -> Promise<(), capnp::Error> {
+        let line = pry!(params.get()).get_line();
+        let off = self.session.inner.state.borrow().doc.line_start_offset(line);
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let out = session.set_cursor(off as u64).await;
+            results.get().set_offset(out as u64);
+            Ok(())
+        })
+    }
+
+    fn get_selection(
+        &mut self,
+        _params: rustpad_v1::GetSelectionParams,
+        mut results: rustpad_v1::GetSelectionResults,
+    ) -> Promise<(), capnp::Error> {
+        let (a, b) = self.session.get_selection();
+        let mut r = results.get();
+        r.set_start(a);
+        r.set_end(b);
+        Promise::ok(())
+    }
+
+    fn set_selection(
+        &mut self,
+        params: rustpad_v1::SetSelectionParams,
+        mut results: rustpad_v1::SetSelectionResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let start = p.get_start();
+        let end = p.get_end();
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let (a, b) = session.set_selection(start, end).await;
+            let mut r = results.get();
+            r.set_start(a as u64);
+            r.set_end(b as u64);
+            Ok(())
+        })
+    }
+
+    fn select_line(
+        &mut self,
+        params: rustpad_v1::SelectLineParams,
+        mut results: rustpad_v1::SelectLineResults,
+    ) -> Promise<(), capnp::Error> {
+        let line = pry!(params.get()).get_line();
+        let (a, b) = self.session.inner.state.borrow().doc.line_range(line);
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let (lo, hi) = session.set_selection(a as u64, b as u64).await;
+            let mut r = results.get();
+            r.set_start(lo as u64);
+            r.set_end(hi as u64);
+            Ok(())
+        })
+    }
+
+    fn select_all(
+        &mut self,
+        _params: rustpad_v1::SelectAllParams,
+        mut results: rustpad_v1::SelectAllResults,
+    ) -> Promise<(), capnp::Error> {
+        let len = self.session.inner.state.borrow().doc.char_len();
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let (lo, hi) = session.set_selection(0, len as u64).await;
+            let mut r = results.get();
+            r.set_start(lo as u64);
+            r.set_end(hi as u64);
+            Ok(())
+        })
+    }
+
+    // ---------- Edits ----------
+
+    fn insert_at_cursor(
+        &mut self,
+        params: rustpad_v1::InsertAtCursorParams,
+        mut results: rustpad_v1::InsertAtCursorResults,
+    ) -> Promise<(), capnp::Error> {
+        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let cursor = session.insert_at_cursor(&text).await.map_err(fail)?;
+            results.get().set_cursor(cursor as u64);
+            Ok(())
+        })
+    }
+
+    fn replace_selection(
+        &mut self,
+        params: rustpad_v1::ReplaceSelectionParams,
+        mut results: rustpad_v1::ReplaceSelectionResults,
+    ) -> Promise<(), capnp::Error> {
+        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let cursor = session.replace_selection(&text).await.map_err(fail)?;
+            results.get().set_cursor(cursor as u64);
+            Ok(())
+        })
+    }
+
+    fn delete_selection(
+        &mut self,
+        _params: rustpad_v1::DeleteSelectionParams,
+        mut results: rustpad_v1::DeleteSelectionResults,
+    ) -> Promise<(), capnp::Error> {
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            let cursor = session.delete_selection().await.map_err(fail)?;
+            results.get().set_cursor(cursor as u64);
             Ok(())
         })
     }
@@ -121,41 +1101,158 @@ impl rustpad_v1::Server for RustpadBridge {
         _results: rustpad_v1::AppendTextResults,
     ) -> Promise<(), capnp::Error> {
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        let session = self.session.clone();
         Promise::from_future(async move {
-            let started = std::time::Instant::now();
-            tracing::info!(len = text.len(), "rustpad append_text: start");
-            let r = append_text_via_ws(PAD_ID, &text).await;
-            match &r {
-                Ok(()) => tracing::info!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "rustpad append_text: done"
-                ),
-                Err(e) => tracing::warn!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "rustpad append_text: failed: {e}"
-                ),
-            }
-            r.map_err(|e| capnp::Error::failed(e.to_string()))
+            session.append_text(&text).await.map_err(fail)?;
+            Ok(())
         })
     }
+
+    // ---------- Search ----------
+
+    fn search(
+        &mut self,
+        params: rustpad_v1::SearchParams,
+        mut results: rustpad_v1::SearchResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        let regex = p.get_regex();
+        let case_sensitive = p.get_case_sensitive();
+        let limit = p.get_limit() as usize;
+
+        let re = match build_regex(&pattern, regex, case_sensitive) {
+            Ok(r) => r,
+            Err(e) => return Promise::err(fail(e)),
+        };
+        let s = self.session.inner.state.borrow();
+        let matches = find_all(&s.doc.text, &s.doc.line_starts, &re, 0, limit);
+        write_matches(results.get(), &matches);
+        Promise::ok(())
+    }
+
+    fn find_next(
+        &mut self,
+        params: rustpad_v1::FindNextParams,
+        mut results: rustpad_v1::FindNextResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        let regex = p.get_regex();
+        let case_sensitive = p.get_case_sensitive();
+        let re = match build_regex(&pattern, regex, case_sensitive) {
+            Ok(r) => r,
+            Err(e) => return Promise::err(fail(e)),
+        };
+
+        let (cursor, from_byte) = {
+            let s = self.session.inner.state.borrow();
+            let cur = s.cursor;
+            let from_byte = char_to_byte(&s.doc.text, cur);
+            (cur, from_byte)
+        };
+        let found = {
+            let s = self.session.inner.state.borrow();
+            find_all(&s.doc.text, &s.doc.line_starts, &re, from_byte, 1)
+                .into_iter()
+                .next()
+        };
+        let session = self.session.clone();
+        let _ = cursor;
+        Promise::from_future(async move {
+            match found {
+                Some(m) => {
+                    // Select the match: cursor at match end, selection over match.
+                    let _ = session.set_selection(m.offset as u64, (m.offset + m.length) as u64).await;
+                    let mut r = results.get();
+                    r.set_found(true);
+                    let mut mb = r.init_match();
+                    mb.set_offset(m.offset as u64);
+                    mb.set_length(m.length as u64);
+                    mb.set_line(m.line);
+                    mb.set_column(m.column);
+                    mb.set_text(&m.text);
+                }
+                None => {
+                    results.get().set_found(false);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn search_replace(
+        &mut self,
+        params: rustpad_v1::SearchReplaceParams,
+        mut results: rustpad_v1::SearchReplaceResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        let replacement = pry!(pry!(p.get_replacement()).to_str()).to_string();
+        let regex = p.get_regex();
+        let case_sensitive = p.get_case_sensitive();
+        let all = p.get_all();
+        let re = match build_regex(&pattern, regex, case_sensitive) {
+            Ok(r) => r,
+            Err(e) => return Promise::err(fail(e)),
+        };
+
+        // Build a single OT op covering all replacements, in order.
+        let (op, count) = {
+            let s = self.session.inner.state.borrow();
+            let text = &s.doc.text;
+            let limit = if all { 0 } else { 1 };
+            let matches = find_all(text, &s.doc.line_starts, &re, 0, limit);
+            if matches.is_empty() {
+                (None, 0u32)
+            } else {
+                let mut op = OperationSeq::default();
+                let mut last_end: u32 = 0;
+                let doc_len = s.doc.char_len();
+                for m in &matches {
+                    if m.offset > last_end {
+                        op.retain((m.offset - last_end) as u64);
+                    }
+                    op.delete(m.length as u64);
+                    // Regex replacement with capture refs ($1, $2, ...).
+                    let rep = if regex {
+                        re.replace(&m.text, replacement.as_str()).to_string()
+                    } else {
+                        replacement.clone()
+                    };
+                    op.insert(&rep);
+                    last_end = m.offset + m.length;
+                }
+                if doc_len > last_end {
+                    op.retain((doc_len - last_end) as u64);
+                }
+                (Some(op), matches.len() as u32)
+            }
+        };
+        let session = self.session.clone();
+        Promise::from_future(async move {
+            if let Some(op) = op {
+                session.submit_op(op).await.map_err(fail)?;
+            }
+            results.get().set_count(count);
+            Ok(())
+        })
+    }
+
+    // ---------- Streaming writer ----------
 
     fn open_writer(
         &mut self,
         _params: rustpad_v1::OpenWriterParams,
         mut results: rustpad_v1::OpenWriterResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::from_future(async move {
-            tracing::info!("rustpad open_writer: start");
-            let writer = WriterImpl::open(PAD_ID).await.map_err(|e| {
-                tracing::warn!("rustpad open_writer: failed: {e}");
-                capnp::Error::failed(format!("open writer: {e}"))
-            })?;
-            tracing::info!("rustpad open_writer: ready");
-            let cap: text_writer::Client = capnp_rpc::new_client(writer);
-            results.get().set_writer(cap);
-            Ok(())
-        })
+        let writer = WriterImpl { session: self.session.clone() };
+        let cap: text_writer::Client = capnp_rpc::new_client(writer);
+        results.get().set_writer(cap);
+        Promise::ok(())
     }
+
+    // ---------- listen ----------
 
     fn listen(
         &mut self,
@@ -163,262 +1260,31 @@ impl rustpad_v1::Server for RustpadBridge {
         mut results: rustpad_v1::ListenResults,
     ) -> Promise<(), capnp::Error> {
         let listener = pry!(pry!(params.get()).get_listener());
-        Promise::from_future(async move {
-            tracing::info!("rustpad listen: start");
-            let sub = ListenSubscription::open(PAD_ID, listener).await.map_err(|e| {
-                tracing::warn!("rustpad listen: failed: {e}");
-                capnp::Error::failed(format!("listen: {e}"))
-            })?;
-            tracing::info!("rustpad listen: subscribed");
-            let cap: subscription::Client = capnp_rpc::new_client(sub);
-            results.get().set_subscription(cap);
-            Ok(())
-        })
+        let sub = ListenSubscription::start(self.session.clone(), listener);
+        let cap: subscription::Client = capnp_rpc::new_client(sub);
+        results.get().set_subscription(cap);
+        Promise::ok(())
     }
 }
 
-/// Upper bound on each WS-read phase. Without a timeout a stalled
-/// server silently hangs the bridge, which silently hangs the
-/// agent. rustpad-server normally answers within microseconds on
-/// localhost loopback; 10s is well over real latencies and trips
-/// loudly when something is wrong (wrong pad id, server stuck, etc).
-const WS_PHASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Open a one-shot WS to rustpad-server, walk the initial History,
-/// send a single Edit op (retain(len) + insert(text)), wait for the
-/// broadcast echo, and close.
-async fn append_text_via_ws(pad_id: &str, text: &str) -> Result<()> {
-    let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
-    tracing::debug!(url = %url, "append_text_via_ws: connecting");
-    let (ws, _) = tokio::time::timeout(WS_PHASE_TIMEOUT, tokio_tungstenite::connect_async(&url))
-        .await
-        .map_err(|_| anyhow!("connect ws {url}: timed out after {:?}", WS_PHASE_TIMEOUT))?
-        .with_context(|| format!("connect ws {url}"))?;
-    let (mut tx, mut rx) = ws.split();
-    tracing::debug!("append_text_via_ws: connected, awaiting History");
-
-    // Walk inbound messages until we've seen the initial History.
-    // rustpad-server sends Identity first, then History containing
-    // every op the doc has. (For a doc with no ops on disk, the
-    // server does NOT send History, and this phase times out — which
-    // for our "one pad per grain" model probably means the bridge
-    // and the browser are on different pad ids.)
-    let history_phase = async {
-        let mut msgs_seen = 0u32;
-        while let Some(msg) = rx.next().await {
-            msgs_seen += 1;
-            let msg = msg.with_context(|| "ws read")?;
-            let Message::Text(s) = msg else {
-                tracing::trace!("history phase: skipping non-text frame");
-                continue;
-            };
-            let parsed = match serde_json::from_str::<ServerMsg>(&s) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::trace!("history phase: unrecognized frame ({e}): {s}");
-                    continue;
-                }
-            };
-            tracing::trace!("history phase: {:?}", &parsed);
-            if let ServerMsg::History { start, operations } = parsed {
-                let mut composed = OperationSeq::default();
-                for u in &operations {
-                    composed = composed
-                        .compose(&u.operation)
-                        .map_err(|e| anyhow!("compose history op: {e}"))?;
-                }
-                let current_len = composed.target_len() as u64;
-                let revision = start + operations.len();
-                tracing::debug!(
-                    msgs_seen, current_len, revision,
-                    "history phase: got History"
-                );
-                return Ok::<(u64, usize), anyhow::Error>((current_len, revision));
-            }
-        }
-        Err(anyhow!("ws closed after {msgs_seen} frames before sending History"))
-    };
-    let (current_len, revision) = match tokio::time::timeout(WS_PHASE_TIMEOUT, history_phase).await
-    {
-        Ok(r) => r?,
-        Err(_) => {
-            return Err(anyhow!(
-                "append_text: timed out after {:?} waiting for History on pad `{pad_id}` \
-                 (rustpad-server has no ops for that id — wrong pad id?)",
-                WS_PHASE_TIMEOUT
-            ));
-        }
-    };
-
-    // retain(current_len) + insert(text) puts the text at end.
-    let mut op = OperationSeq::default();
-    op.retain(current_len);
-    op.insert(text);
-    let edit = ClientMsg::Edit {
-        revision,
-        operation: op,
-    };
-    let payload = serde_json::to_string(&edit)?;
-    tracing::debug!(revision, "append_text_via_ws: sending Edit");
-    tx.send(Message::Text(payload.into()))
-        .await
-        .with_context(|| "ws send edit")?;
-
-    // Wait for our op to come back in a History broadcast.
-    let target_rev = revision + 1;
-    let echo_phase = async {
-        while let Some(msg) = rx.next().await {
-            let msg = msg.with_context(|| "ws read echo")?;
-            let Message::Text(s) = msg else { continue };
-            let Ok(ServerMsg::History { start, operations }) =
-                serde_json::from_str::<ServerMsg>(&s)
-            else {
-                continue;
-            };
-            if start + operations.len() >= target_rev {
-                tracing::debug!(target_rev, "append_text_via_ws: echo received");
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-        Err(anyhow!("ws closed before echo of revision {target_rev}"))
-    };
-    match tokio::time::timeout(WS_PHASE_TIMEOUT, echo_phase).await {
-        Ok(r) => r?,
-        Err(_) => {
-            return Err(anyhow!(
-                "append_text: timed out after {:?} waiting for echo of rev {target_rev}",
-                WS_PHASE_TIMEOUT
-            ));
-        }
+fn write_matches(builder: rustpad_v1::search_results::Builder, matches: &[MatchInfo]) {
+    let mut list = builder.init_matches(matches.len() as u32);
+    for (i, m) in matches.iter().enumerate() {
+        let mut e = list.reborrow().get(i as u32);
+        e.set_offset(m.offset as u64);
+        e.set_length(m.length as u64);
+        e.set_line(m.line);
+        e.set_column(m.column);
+        e.set_text(&m.text);
     }
-    // Drop the tx/rx half; tungstenite sends a close frame.
-    Ok(())
 }
 
-// ---------------------------------------------------------------
-// Streaming writer: one cap = one persistent WS to rustpad-server.
-// Drop the cap (cap-table reference count → 0) and Drop on
-// WriterImpl runs, aborting the read task; tungstenite then closes
-// the WS on its way out.
-
-struct WriterState {
-    /// Current revision applied to our local view (always matches the
-    /// server up to the latest broadcast we've received).
-    revision: usize,
-    /// Current document length in unicode-scalar units, also from
-    /// composing the broadcasts we've seen.
-    doc_len: u64,
-}
+// =============================================================
+// Streaming writer: TextWriter backed by appendText.
+// =============================================================
 
 struct WriterImpl {
-    state: Rc<RefCell<WriterState>>,
-    /// Notified every time the read task applies a History broadcast.
-    notify: Rc<Notify>,
-    /// Sink half of the WS, serialised so concurrent .append() calls
-    /// can't interleave Edit messages on the wire.
-    tx: Rc<Mutex<WsSink>>,
-    /// Handle to the read-loop task; aborted in Drop so a released
-    /// writer cap tears down its WS promptly.
-    read_task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for WriterImpl {
-    fn drop(&mut self) {
-        self.read_task.abort();
-    }
-}
-
-impl WriterImpl {
-    /// Connect to rustpad-server's /api/socket/<padId>, walk the
-    /// initial Identity + History messages to learn (revision,
-    /// doc_len), spawn the read loop that keeps applying incoming
-    /// History broadcasts, and return the wrapped cap.
-    async fn open(pad_id: &str) -> Result<Self> {
-        let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
-        let (ws, _) = tokio_tungstenite::connect_async(&url)
-            .await
-            .with_context(|| format!("connect ws {url}"))?;
-        let (tx, mut rx) = ws.split();
-
-        // Drain inbound until we've seen the initial History
-        // (rustpad-server sends Identity first, then History
-        // immediately after). Compose the ops to learn doc_len.
-        let mut revision = 0usize;
-        let mut doc_len = 0u64;
-        let mut composed = OperationSeq::default();
-        let mut got_history = false;
-        while !got_history {
-            let Some(msg) = rx.next().await else {
-                return Err(anyhow!("ws closed before History"));
-            };
-            let msg = msg.with_context(|| "ws initial read")?;
-            let Message::Text(s) = msg else { continue };
-            let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
-                continue;
-            };
-            if let ServerMsg::History { start, operations } = parsed {
-                for u in &operations {
-                    composed = composed
-                        .compose(&u.operation)
-                        .map_err(|e| anyhow!("compose initial history: {e}"))?;
-                }
-                revision = start + operations.len();
-                doc_len = composed.target_len() as u64;
-                got_history = true;
-            }
-        }
-
-        let state = Rc::new(RefCell::new(WriterState { revision, doc_len }));
-        let notify = Rc::new(Notify::new());
-
-        // Spawn the read loop on the LocalSet. Each History
-        // broadcast updates `state` and notifies waiters.
-        let read_state = state.clone();
-        let read_notify = notify.clone();
-        let read_task = tokio::task::spawn_local(async move {
-            read_loop(rx, read_state, read_notify, composed).await;
-        });
-
-        Ok(Self {
-            state,
-            notify,
-            tx: Rc::new(Mutex::new(tx)),
-            read_task,
-        })
-    }
-}
-
-async fn read_loop(
-    mut rx: WsStream,
-    state: Rc<RefCell<WriterState>>,
-    notify: Rc<Notify>,
-    mut composed: OperationSeq,
-) {
-    while let Some(msg) = rx.next().await {
-        let Ok(msg) = msg else { break };
-        let Message::Text(s) = msg else { continue };
-        let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
-            continue;
-        };
-        let ServerMsg::History { start, operations } = parsed else {
-            continue;
-        };
-        let mut st = state.borrow_mut();
-        // rustpad-server broadcasts incrementally: `start` matches
-        // its current revision before applying these ops. We may
-        // see ops we've already applied if we issued a write that
-        // gets echoed; skip those.
-        let skip = st.revision.saturating_sub(start);
-        for u in operations.iter().skip(skip) {
-            if let Ok(c) = composed.compose(&u.operation) {
-                composed = c;
-            }
-        }
-        st.revision = (start + operations.len()).max(st.revision);
-        st.doc_len = composed.target_len() as u64;
-        drop(st);
-        notify.notify_waiters();
-    }
+    session: Rc<PadSession>,
 }
 
 impl text_writer::Server for WriterImpl {
@@ -428,152 +1294,69 @@ impl text_writer::Server for WriterImpl {
         _results: text_writer::AppendResults,
     ) -> Promise<(), capnp::Error> {
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
-        let state = self.state.clone();
-        let notify = self.notify.clone();
-        let tx = self.tx.clone();
+        let session = self.session.clone();
         Promise::from_future(async move {
-            append_via_writer(state, notify, tx, &text)
-                .await
-                .map_err(|e| capnp::Error::failed(e.to_string()))
+            session.append_text(&text).await.map_err(fail)?;
+            Ok(())
         })
     }
 }
 
-async fn append_via_writer(
-    state: Rc<RefCell<WriterState>>,
-    notify: Rc<Notify>,
-    tx: Rc<Mutex<WsSink>>,
-    text: &str,
-) -> Result<()> {
-    // Snapshot the revision we're sending against; the server will
-    // OT-transform our op forward if anyone else has written since.
-    let (revision, doc_len) = {
-        let st = state.borrow();
-        (st.revision, st.doc_len)
-    };
-    let mut op = OperationSeq::default();
-    op.retain(doc_len);
-    op.insert(text);
-    let payload = serde_json::to_string(&ClientMsg::Edit {
-        revision,
-        operation: op,
-    })?;
-    // Hold the sink lock across send; ensures concurrent .append()
-    // calls don't interleave Edit JSON on the wire.
-    {
-        let mut sink = tx.lock().await;
-        sink.send(Message::Text(payload.into()))
-            .await
-            .with_context(|| "ws send edit")?;
-    }
-    // Wait until the read loop has advanced past our pre-send
-    // revision. The server might bump revision once for our own
-    // op or multiple times if others raced; either way, when
-    // `state.revision > revision` our op has been applied.
-    loop {
-        let cur = state.borrow().revision;
-        if cur > revision {
-            return Ok(());
-        }
-        notify.notified().await;
-    }
-}
-
-// ---------------------------------------------------------------
-// listen(): hold a long-lived WS, format each History broadcast as
-// a text description and deliver via ChangeListener.changed.
+// =============================================================
+// Listen subscription: forwards every accepted op summary to a
+// ChangeListener.
+// =============================================================
 
 struct ListenSubscription {
-    /// Aborted on Drop; tungstenite closes the WS on its way out.
-    read_task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ListenSubscription {
-    fn drop(&mut self) {
-        self.read_task.abort();
-    }
+    /// Dropping this sender closes the receiver in run_listen, which
+    /// exits the select! and lets the task return.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+    /// Held so the JoinHandle isn't detached; we don't need to abort
+    /// it explicitly because the cancel channel closure is the
+    /// shutdown signal.
+    _task: tokio::task::JoinHandle<()>,
 }
 
 impl ListenSubscription {
-    async fn open(pad_id: &str, listener: change_listener::Client) -> Result<Self> {
-        let url = format!("ws://{RUSTPAD_HOST}/api/socket/{pad_id}");
-        let (ws, _) = tokio_tungstenite::connect_async(&url)
-            .await
-            .with_context(|| format!("connect ws {url}"))?;
-        let (_tx, mut rx) = ws.split();
-        // Skip the initial History — listen() is for *changes*; the
-        // pad's current state is something callers fetch separately
-        // via getText. Walk inbound until we've seen any one History
-        // (signals the WS has primed), then start dispatching new
-        // broadcasts as descriptions.
-        let pad_id = pad_id.to_string();
-        let read_task = tokio::task::spawn_local(async move {
-            let mut seen_initial = false;
-            let mut revision: usize = 0;
-            while let Some(msg) = rx.next().await {
-                let Ok(msg) = msg else { break };
-                let Message::Text(s) = msg else { continue };
-                let Ok(parsed) = serde_json::from_str::<ServerMsg>(&s) else {
-                    continue;
-                };
-                let ServerMsg::History { start, operations } = parsed else {
-                    continue;
-                };
-                let new_rev = start + operations.len();
-                if !seen_initial {
-                    seen_initial = true;
-                    revision = new_rev;
-                    continue;
-                }
-                if new_rev <= revision {
-                    continue;
-                }
-                // Summarise: how many new ops, what their net text
-                // effect was. Don't try to reconstruct the doc —
-                // that's getText's job; listen is for "something
-                // changed, go look."
-                let n = operations.len();
-                let mut desc = format!(
-                    "pad {pad}: {n} op{plural} (rev {revision} → {new_rev})",
-                    pad = pad_id,
-                    n = n,
-                    plural = if n == 1 { "" } else { "s" },
-                );
-                // Surface the first inserted text if any, capped, so
-                // an LLM agent gets a concrete excerpt of what was
-                // added without a separate getText round-trip.
-                if let Some(snippet) = first_insert_snippet(&operations, 80) {
-                    desc.push_str(&format!(": \"{snippet}\""));
-                }
-                let mut req = listener.changed_request();
-                req.get().set_description(&desc);
-                if req.send().promise.await.is_err() {
-                    // Listener unreachable; stop.
-                    break;
-                }
-                revision = new_rev;
-            }
+    fn start(session: Rc<PadSession>, listener: change_listener::Client) -> Self {
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::task::spawn_local(async move {
+            run_listen(session, listener, cancel_rx).await;
         });
-        Ok(Self { read_task })
+        Self { _cancel: cancel_tx, _task: task }
     }
 }
 
 impl subscription::Server for ListenSubscription {}
 
-/// Look at the first inserted text across all ops in the broadcast.
-/// Returns None if the broadcast only contains retains/deletes.
-fn first_insert_snippet(ops: &[UserOperation], max_chars: usize) -> Option<String> {
-    use operational_transform::Operation;
-    for u in ops {
-        for op in u.operation.ops() {
-            if let Operation::Insert(s) = op {
-                let take: String = s.chars().take(max_chars).collect();
-                return Some(take);
+async fn run_listen(
+    session: Rc<PadSession>,
+    listener: change_listener::Client,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut last_revision = session.inner.state.borrow().doc.revision;
+    loop {
+        tokio::select! {
+            _ = &mut cancel => break,
+            _ = session.inner.notify.notified() => {}
+        }
+        let cur = session.inner.state.borrow().doc.revision;
+        if cur > last_revision {
+            let description = format!("revision {} → {} ({} chars)", last_revision, cur, session.inner.state.borrow().doc.char_len());
+            last_revision = cur;
+            let mut req = listener.changed_request();
+            req.get().set_description(&description);
+            if let Err(e) = req.send().promise.await {
+                tracing::debug!("listener.changed failed (assuming cap dropped): {e}");
+                break;
             }
         }
     }
-    None
 }
+
+// =============================================================
+// main: connect to platformd, register the root cap.
+// =============================================================
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -582,26 +1365,26 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
-        let impl_obj = RustpadBridge { http };
-        let impl_client: rustpad_v1::Client = capnp_rpc::new_client(impl_obj);
-        let provides = vec![(
-            "rustpad.v1".to_string(),
-            impl_client.into_client_hook(),
-        )];
+        // Open the root cap's session BEFORE the handshake so the
+        // first method call doesn't pay connect latency. The session
+        // has identity="" — anonymous, no cursor visible to others
+        // until withIdentity is called or an edit happens.
+        let root_session = PadSession::open(String::new())
+            .await
+            .map_err(|e| anyhow!("open root session: {e}"))?;
+        let root_cap = RustpadCap::new(root_session);
+        let root_client: rustpad_v1::Client = capnp_rpc::new_client(root_cap);
+        let provides = vec![("rustpad.v1".to_string(), root_client.into_client_hook())];
         let (_requires, _handle) = connect_to_platform(provides)
             .await
             .map_err(|e| anyhow!("bootstrap: {e}"))?;
-        println!("rustpad-bridge: ready (rustpad.v1 provided)");
+        tracing::info!("rustpad-bridge: ready");
         std::future::pending::<()>().await;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
 }
+
