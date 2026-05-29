@@ -19,6 +19,7 @@ pub mod lazy_provider;
 pub mod offer;
 pub mod providers;
 pub mod server;
+pub mod session_pool;
 pub mod spawner;
 
 #[allow(unused_imports)] // Will be used as the supervisor lands in slice 6.

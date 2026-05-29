@@ -355,6 +355,12 @@ impl Supervisor {
         };
         let mut env: Vec<(String, String)> = vec![
             ("DARUDE_SOCKET".into(), format!("{run_base}/cap.sock")),
+            // Per-session inbound listener. The grain (if it wants
+            // session-based attribution) creates this listener and
+            // platformd dials per-session for inbound calls. Set
+            // unconditionally so grains can opt in without supervisor
+            // knowing whether they will.
+            ("DARUDE_SESSION_SOCKET".into(), format!("{run_base}/session.sock")),
             ("DARUDE_STATE_DIR".into(), state_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
