@@ -41,8 +41,14 @@ pub mod shelf_capnp {
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
+pub mod principal_capnp {
+    include!(concat!(env!("OUT_DIR"), "/principal_capnp.rs"));
+}
 pub mod restorable_capnp {
     include!(concat!(env!("OUT_DIR"), "/restorable_capnp.rs"));
+}
+pub mod session_capnp {
+    include!(concat!(env!("OUT_DIR"), "/session_capnp.rs"));
 }
 pub mod spawn_capnp {
     include!(concat!(env!("OUT_DIR"), "/spawn_capnp.rs"));
