@@ -60,7 +60,14 @@ fi
   # building. The sqlite3 driver is already a bundled dependency, and
   # schema migrations run automatically at boot (umzug) — so there's no
   # extra driver install or migrate step here (cf. the codimd port).
-  "$NPM_BIN" install
+  #
+  # --legacy-peer-deps: HedgeDoc 1.9.9 pins sequelize@5, but its
+  # connect-session-sequelize@7 declares a peer of sequelize@>=6.1.0.
+  # Upstream builds with yarn (which doesn't enforce peer ranges); npm 7+
+  # aborts with ERESOLVE. The peer mismatch is benign here —
+  # connect-session-sequelize 7 works against sequelize 5 in HedgeDoc's
+  # tested tree — so we tell npm to install anyway.
+  "$NPM_BIN" install --legacy-peer-deps
   "$NPM_BIN" run build
 )
 
