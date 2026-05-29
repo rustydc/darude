@@ -46,6 +46,9 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   pointing CodiMD's Sequelize store at `DARUDE_STATE_DIR/codimd.sqlite`,
   so the whole grain is one process — no separate database service.
   Notes survive stop/restart; only `delete` purges the state dir.
+  Upstream ships only the pg/mysql drivers, so `fetch.sh` additionally
+  installs `sqlite3` (Sequelize errors "Please install sqlite3 package
+  manually" without it).
 - **All writes go to the state dir.** The workspace bind is read-only,
   so the SQLite db, `uploads/` (filesystem image backend), `tmp/`
   (`TMPDIR`), and the persisted session secret all live under

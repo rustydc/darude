@@ -67,6 +67,15 @@ fi
   # no separate server build step — `node app.js` runs the sources
   # directly; only the webpack client bundle needs building.
   "$NPM_BIN" install
+
+  # The SQLite driver is not in CodiMD's dependencies (upstream ships
+  # pg/mysql/mariadb; sqlite3 is an opt-in extra — Sequelize errors
+  # with "Please install sqlite3 package manually" without it). Our
+  # grain stores notes in SQLite (see start.sh), so add the driver.
+  # sqlite3 5.1.x ships prebuilt binaries for current Node and works
+  # with CodiMD's Sequelize 5.21.
+  "$NPM_BIN" install sqlite3@^5.1.6
+
   "$NPM_BIN" run build
 )
 
