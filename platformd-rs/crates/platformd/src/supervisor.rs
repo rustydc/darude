@@ -29,7 +29,7 @@ use crate::manifest::{
     grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
 };
-use crate::rpc::{InstanceStarter, ProvidersRegistry};
+use crate::rpc::{InstanceStarter, ProvidersRegistry, SessionPool};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
 use std::future::Future;
 use std::pin::Pin;
@@ -75,6 +75,10 @@ pub struct Supervisor {
     db: Db,
     broker: Arc<Broker>,
     providers: ProvidersRegistry,
+    /// Per-(grain, principal, rights) connection cache for the new
+    /// SessionBootstrap path. Held by Rc so caretakers minted by
+    /// offer_cap can stash a reference for restart-safe resolution.
+    sessions: Rc<SessionPool>,
     data_dir: PathBuf,
     workspace_root: PathBuf,
     /// Public-facing host:port the shell answers on, e.g.
@@ -147,10 +151,12 @@ impl Supervisor {
         public_scheme: String,
         public_host: String,
     ) -> Self {
+        let sessions = Rc::new(SessionPool::new(data_dir.clone()));
         Self {
             db,
             broker,
             providers,
+            sessions,
             data_dir,
             workspace_root,
             public_scheme,
@@ -168,6 +174,9 @@ impl Supervisor {
     }
     pub fn providers(&self) -> ProvidersRegistry {
         self.providers.clone()
+    }
+    pub fn sessions(&self) -> Rc<SessionPool> {
+        self.sessions.clone()
     }
 
     fn push_snapshot(&self, instance_id: &str) {
@@ -537,6 +546,10 @@ impl Supervisor {
                 Err(e) => tracing::warn!("supervisor: wait failed: {e}"),
             }
             sup.providers.unregister_instance(&id);
+            // Evict any cached SessionPool entries — the hooks they
+            // hold reference the now-dead RpcSystem driver task, and
+            // the next caretaker resolve must open a fresh session.
+            sup.sessions.evict_grain(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
@@ -601,6 +614,7 @@ impl Supervisor {
             }
         }
         self.providers.unregister_instance(instance_id);
+        self.sessions.evict_grain(instance_id);
         self.state.borrow_mut().remove(instance_id);
         self.snapshot.remove(instance_id);
 
@@ -866,6 +880,7 @@ impl Supervisor {
                 &sup.db,
                 &sup.broker,
                 &sup.providers,
+                sup.sessions.clone(),
                 starter,
             )
             .await

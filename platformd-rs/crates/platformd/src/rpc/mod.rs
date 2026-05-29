@@ -25,7 +25,11 @@ pub mod spawner;
 #[allow(unused_imports)] // Will be used as the supervisor lands in slice 6.
 pub use offer::{offer_cap, OfferParams};
 #[allow(unused_imports)]
-pub use lazy_provider::{CallGuard, InstanceStarter, LazyProvider, NoopGuard, NoopStarter};
+pub use lazy_provider::{
+    CallGuard, InstanceStarter, LazyProvider, NoopGuard, NoopStarter, SessionBinding,
+};
+#[allow(unused_imports)]
+pub use session_pool::{PrincipalKey, SessionPool};
 #[allow(unused_imports)]
 pub use providers::ProvidersRegistry;
 #[allow(unused_imports)]

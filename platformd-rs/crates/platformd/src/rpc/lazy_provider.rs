@@ -36,6 +36,7 @@ use capnp::capability::FromClientHook;
 use capnp::private::capability::ClientHook;
 
 use super::providers::ProvidersRegistry;
+use super::session_pool::{PrincipalKey, SessionPool};
 
 /// How long to wait for a freshly-woken provider to register its
 /// interface in the providers registry before we give up and surface
@@ -104,7 +105,27 @@ pub struct LazyProvider {
     /// with a fresh provider hook). For caps whose interface doesn't
     /// extend Personable the call returns "unimplemented" and we
     /// silently fall back to the raw hook.
+    ///
+    /// Superseded by `session` once a grain is migrated to serve
+    /// SessionBootstrap — `session.is_some()` short-circuits the
+    /// Personable path entirely.
     pub bind_as_user: Option<String>,
+    /// Per-session resolution. When set, every call routes through
+    /// `SessionPool::get_or_open(provider_id, principal, rights)`
+    /// and the interface is fished out of the session's provides
+    /// map. Replaces both `bind_as_user` and the raw providers
+    /// registry lookup for grains that have been migrated to
+    /// SessionBootstrap.
+    pub session: Option<SessionBinding>,
+}
+
+/// What `resolve` needs to talk to the session pool: the pool
+/// itself plus the (principal, rights) tuple to scope the session.
+#[derive(Clone)]
+pub struct SessionBinding {
+    pub pool: Rc<SessionPool>,
+    pub principal: PrincipalKey,
+    pub rights: Vec<String>,
 }
 
 impl LazyProvider {
@@ -121,6 +142,7 @@ impl LazyProvider {
             starter,
             object_id: None,
             bind_as_user: None,
+            session: None,
         }
     }
 
@@ -138,7 +160,21 @@ impl LazyProvider {
             starter,
             object_id: Some(object_id),
             bind_as_user: None,
+            session: None,
         }
+    }
+
+    /// Builder: route every resolve through SessionPool keyed by
+    /// `(provider_id, principal, rights)`. Takes precedence over
+    /// `bind_as_user` and the legacy ProvidersRegistry lookup.
+    pub fn with_session(
+        mut self,
+        pool: Rc<SessionPool>,
+        principal: PrincipalKey,
+        rights: Vec<String>,
+    ) -> Self {
+        self.session = Some(SessionBinding { pool, principal, rights });
+        self
     }
 
     /// Backwards-compat constructor used by call sites that haven't
@@ -172,6 +208,15 @@ impl LazyProvider {
     /// guard until the upstream call settles or the provider may
     /// hibernate mid-call.
     pub async fn resolve(&self) -> Result<(Box<dyn ClientHook>, Box<dyn CallGuard>)> {
+        // Session-bound caretakers take a fast path: no providers
+        // registry lookup, no Personable shim — the grain returns
+        // the right cap already scoped to (principal, rights) on
+        // the session handshake.
+        if let Some(binding) = &self.session {
+            return self
+                .resolve_session(&binding.pool, &binding.principal, &binding.rights)
+                .await;
+        }
         self.starter.ensure_running(&self.provider_id).await?;
         let guard = self.starter.note_call_start(&self.provider_id);
         let hook = match &self.object_id {

@@ -135,6 +135,7 @@ async fn run() -> Result<()> {
                         let db = sup.db();
                         let broker = sup.broker();
                         let providers = sup.providers();
+                        let sessions = sup.sessions();
                         let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
                             std::rc::Rc::new(supervisor::SupervisorStarter {
                                 sup: sup.clone(),
@@ -151,6 +152,7 @@ async fn run() -> Result<()> {
                             &db,
                             &broker,
                             &providers,
+                            sessions,
                             starter,
                         )
                         .await

@@ -26,6 +26,7 @@ use darude_wire::accept_cap_capnp::accept_cap;
 use std::sync::Arc;
 
 use super::providers::ProvidersRegistry;
+use super::session_pool::{PrincipalKey, SessionPool};
 use crate::manifest::{parse as parse_manifest, Manifest};
 
 /// One offer. Pulled out as a struct so the supervisor command
@@ -69,6 +70,7 @@ pub async fn offer_cap(
     db: &Db,
     broker: &Arc<Broker>,
     providers: &ProvidersRegistry,
+    sessions: std::rc::Rc<SessionPool>,
     starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
 ) -> Result<()> {
     let target = params.target;
@@ -190,9 +192,25 @@ pub async fn offer_cap(
         providers.clone(),
         starter,
     );
+    // When the offerer is known, prefer the session-handshake path:
+    // the source grain receives (principal, rights) once at
+    // connect-time and returns a cap already scoped to that
+    // identity. No per-call Personable shim, no provider-registry
+    // dance — and a grain that's been migrated to SessionBootstrap
+    // doesn't need a Personable impl at all.
     let lp = match &params.offerer_username {
-        Some(u) => lp.bind_as(u.clone()),
-        None => lp,
+        Some(u) if !u.is_empty() => lp.with_session(
+            sessions.clone(),
+            PrincipalKey {
+                username: u.clone(),
+                display_name: lookup_display_name(db, u).unwrap_or_default(),
+            },
+            // TODO: thread share-grant rights through OfferParams.
+            // Empty rights matches today's "offer the whole grain"
+            // semantics; the grain factory ignores rights for now.
+            Vec::new(),
+        ),
+        _ => lp,
     };
     let offered_hook = super::bootstrap::mint_caretaker(
         broker,
@@ -254,6 +272,7 @@ pub async fn replay_auto_offers_for_target(
     db: &Db,
     broker: &Arc<Broker>,
     providers: &ProvidersRegistry,
+    sessions: std::rc::Rc<SessionPool>,
     starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
 ) -> Result<()> {
     let rows = broker
@@ -320,7 +339,14 @@ pub async fn replay_auto_offers_for_target(
             starter.clone(),
         );
         let lp = match row.offerer_username.as_deref() {
-            Some(u) if !u.is_empty() => lp.bind_as(u),
+            Some(u) if !u.is_empty() => lp.with_session(
+                sessions.clone(),
+                PrincipalKey {
+                    username: u.to_string(),
+                    display_name: lookup_display_name(db, u).unwrap_or_default(),
+                },
+                Vec::new(),
+            ),
             _ => lp,
         };
         let Some(offered_hook) =
@@ -490,6 +516,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -539,6 +566,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -643,6 +671,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -769,6 +798,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -798,6 +828,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -845,6 +876,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                std::rc::Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 std::rc::Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -969,6 +1001,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -1119,6 +1152,7 @@ mod tests {
                 &db,
                 &broker,
                 &providers,
+                Rc::new(crate::rpc::session_pool::SessionPool::new(std::env::temp_dir())),
                 Rc::new(crate::rpc::lazy_provider::NoopStarter)
                     as Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
             )
@@ -1143,6 +1177,28 @@ mod tests {
             assert!(!token.is_empty());
         });
     }
+}
+
+/// Pull the human display name for a username out of the users
+/// table. Threaded into the SessionBootstrap handshake so the grain
+/// can render a sensible label without a second roundtrip. Returns
+/// None on any error or missing row — the principal still works,
+/// it just falls back to the username for display.
+fn lookup_display_name(db: &Db, username: &str) -> Option<String> {
+    db.with(|c| -> rusqlite::Result<Option<String>> {
+        c.query_row(
+            "SELECT display_name FROM users WHERE username = ?1",
+            rusqlite::params![username],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+    })
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
 }
 
 fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
