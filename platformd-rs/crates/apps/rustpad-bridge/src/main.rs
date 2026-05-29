@@ -16,6 +16,7 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
 use darude_wire::change_listener_capnp::{change_listener, subscription};
+use darude_wire::personable_capnp::personable;
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::stream::{SplitSink, SplitStream};
@@ -78,6 +79,11 @@ enum ClientMsg {
 struct RustpadBridge {
     http: reqwest::Client,
 }
+
+// RustpadV1 extends Personable; empty default impl is enough until
+// withIdentity gets wired to per-cap identity attribution in
+// rustpad-server's UserInfo.
+impl personable::Server for RustpadBridge {}
 
 impl rustpad_v1::Server for RustpadBridge {
     fn get_text(
