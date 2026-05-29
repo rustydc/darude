@@ -64,6 +64,7 @@ async fn run() -> Result<()> {
         public_scheme.clone(),
         public_host.clone(),
     ));
+    supervisor.install_requires_resolver();
 
     // First-run seed: install the provider singleton + register the
     // enforcer and basic-chat as available packages. Users launch

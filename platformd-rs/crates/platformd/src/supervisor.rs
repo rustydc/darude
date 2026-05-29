@@ -179,6 +179,42 @@ impl Supervisor {
         self.sessions.clone()
     }
 
+    /// Install the SupervisorRequiresResolver on the SessionPool.
+    /// Called once at startup, after the supervisor is wrapped in
+    /// `Rc` (the resolver needs `Rc<Self>`).
+    pub fn install_requires_resolver(self: &Rc<Self>) {
+        self.sessions
+            .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
+                sup: self.clone(),
+            }));
+    }
+
+    /// Open the grain's "owner session" — a session keyed by
+    /// `(grain, DARUDE_GRAIN_OWNER, [])` that the supervisor warms
+    /// at mark_ready so the grain's requires (HTTP-side LLM cap,
+    /// etc) are populated before any HTTP request lands. No-op for
+    /// grains with no recorded owner.
+    pub async fn open_owner_session(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        let Some(owner_id) = crate::owners::get_owner(&self.db, instance_id).ok().flatten()
+        else {
+            return Ok(());
+        };
+        let Some(user) = crate::users::get_user_by_id(&self.db, &owner_id).ok().flatten()
+        else {
+            return Ok(());
+        };
+        let principal = crate::rpc::PrincipalKey {
+            username: user.handle.clone(),
+            display_name: user.display_name.clone(),
+        };
+        let starter: Rc<dyn InstanceStarter> =
+            Rc::new(SupervisorStarter { sup: self.clone() });
+        self.sessions
+            .get_or_open(instance_id, &principal, &[], &starter)
+            .await?;
+        Ok(())
+    }
+
     fn push_snapshot(&self, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {
@@ -873,6 +909,13 @@ impl Supervisor {
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
+            // Warm the owner session first so the grain's requires
+            // (HTTP-side LLM cap, etc) are populated before any
+            // HTTP request can land. Best-effort: a grain with no
+            // recorded owner skips this silently.
+            if let Err(e) = sup.open_owner_session(&id).await {
+                tracing::warn!(target = %id, "open owner session: {e}");
+            }
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
             if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
@@ -1492,6 +1535,86 @@ impl InstanceStarter for SupervisorStarter {
         };
         *state.active_calls.borrow_mut() += 1;
         Box::new(SupervisorCallGuard { state })
+    }
+}
+
+/// Per-session requires resolver. Walks the broker's capability
+/// rows for `grain_id`, builds a session-bound caretaker for each
+/// non-`egress` row, and returns them keyed by logical name. The
+/// caretakers route through SessionPool — every call from the
+/// grain through one of these caps lands on the right source-grain
+/// session for `principal`.
+pub struct SupervisorRequiresResolver {
+    pub sup: Rc<Supervisor>,
+}
+
+impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        principal: &'a crate::rpc::session_pool::PrincipalKey,
+        rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn capnp::private::capability::ClientHook>)>>> + 'a>>
+    {
+        Box::pin(async move {
+            let caps = self
+                .sup
+                .broker
+                .list_capabilities_for_subject(grain_id)?;
+            let starter: Rc<dyn InstanceStarter> =
+                Rc::new(SupervisorStarter { sup: self.sup.clone() });
+            let mut out: Vec<(String, Box<dyn capnp::private::capability::ClientHook>)> =
+                Vec::new();
+            for cap in caps {
+                let Some(logical) = cap.logical.clone() else {
+                    continue;
+                };
+                if cap.interface == "egress" {
+                    continue;
+                }
+                if cap.interface == "spawn.v1" {
+                    use darude_wire::spawn_capnp::spawn;
+                    use capnp::capability::FromClientHook;
+                    let allow_packages =
+                        crate::rpc::spawner::parse_spawn_allowlist(&cap.rights_json);
+                    let spawn_impl = crate::rpc::spawner::SpawnImpl {
+                        db: self.sup.broker.db(),
+                        broker: self.sup.broker.clone(),
+                        providers: self.sup.providers.clone(),
+                        starter: starter.clone(),
+                        data_dir: self.sup.data_dir.clone(),
+                        spawner_instance_id: grain_id.to_string(),
+                        authority_cap_id: cap.id.clone(),
+                        allow_packages,
+                        session_id: format!("owner-session:{}", principal.username),
+                    };
+                    let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
+                    out.push((logical, client.into_client_hook()));
+                    continue;
+                }
+                let provider = crate::rpc::LazyProvider::direct(
+                    cap.object_id.clone(),
+                    cap.interface.clone(),
+                    self.sup.providers.clone(),
+                    starter.clone(),
+                )
+                .with_session(
+                    self.sup.sessions.clone(),
+                    principal.clone(),
+                    rights.to_vec(),
+                );
+                if let Some(hook) = crate::rpc::bootstrap::mint_caretaker(
+                    &self.sup.broker,
+                    &cap,
+                    grain_id,
+                    "owner-session",
+                    provider,
+                ) {
+                    out.push((logical, hook));
+                }
+            }
+            Ok(out)
+        })
     }
 }
 
