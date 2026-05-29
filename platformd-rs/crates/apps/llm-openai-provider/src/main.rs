@@ -34,7 +34,8 @@ use agent::{AgentConfig, AgentOutput, ToolInput};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{bootstrap_api, connect_to_platform, llm_chat_v1, persistent};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{bootstrap_api, llm_chat_v1, persistent};
 use serde_json::{json, Value};
 
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -283,24 +284,34 @@ fn main() -> Result<()> {
         let initial_model = key_ui::load_persisted_model(&state_dir).unwrap_or_default();
         let model: key_ui::ModelState = Rc::new(RefCell::new(initial_model));
 
-        let provider = OpenAIProvider {
-            api_key: api_key.clone(),
-            model: model.clone(),
-            fake: false,
-            fake_script: Vec::new(),
-            http: reqwest::Client::new(),
-        };
-        let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
-        let provides = vec![("llm.chat.v1".to_string(), client.into_client_hook())];
-        let (_requires, _handle) = connect_to_platform(provides)
-            .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        println!("openai-provider: ready");
+        let http = reqwest::Client::new();
+        let factory_state = (api_key.clone(), model.clone(), http);
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let (api_key, model, http) = factory_state.clone();
+                Box::pin(async move {
+                    let provider = OpenAIProvider {
+                        api_key,
+                        model,
+                        fake: false,
+                        fake_script: Vec::new(),
+                        http,
+                    };
+                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("openai-provider: serve_sessions ended: {e}");
+            }
+        });
+        tracing::info!("openai-provider: ready");
 
         // Serve the key-entry UI if this grain has an HTTP route
-        // (the agent package gives the provider one). Bind AFTER the
-        // handshake so http.sock readiness implies llm.chat.v1 is
-        // already registered for downstream grains.
+        // (the agent package gives the provider one). Bind after
+        // serve_sessions starts so http.sock readiness implies the
+        // session listener is up for downstream grains.
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
             key_ui::serve(socket, api_key, model, state_dir).await?;
         } else {

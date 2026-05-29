@@ -15,7 +15,8 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, llm_chat_v1, persistent};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{llm_chat_v1, persistent};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -27,7 +28,11 @@ struct Ledger {
 }
 
 struct Enforcer {
-    upstream: Rc<RefCell<Option<llm_chat_v1::Client>>>,
+    /// Upstream llm.chat.v1 cap for THIS session — pre-bound to the
+    /// session's principal so calls auto-attribute.
+    upstream: llm_chat_v1::Client,
+    /// Cross-session ledger + budget. Ledger entries accumulate
+    /// across users; budget is the grain-wide cap.
     ledger: Rc<RefCell<Ledger>>,
     budget_tokens: u64,
 }
@@ -54,10 +59,7 @@ impl llm_chat_v1::Server for Enforcer {
                 budget = self.budget_tokens
             )));
         }
-        let upstream_ref = self.upstream.clone();
-        let Some(upstream) = upstream_ref.borrow().clone() else {
-            return Promise::err(capnp::Error::failed("enforcer: upstream not bound yet".into()));
-        };
+        let upstream = self.upstream.clone();
         // Forward: copy the request and call upstream.chat().
         let mut req = upstream.chat_request();
         let in_req = pry!(pry!(params.get()).get_req());
@@ -91,9 +93,7 @@ impl llm_chat_v1::Server for Enforcer {
                 budget = self.budget_tokens
             )));
         }
-        let Some(upstream) = self.upstream.borrow().clone() else {
-            return Promise::err(capnp::Error::failed("enforcer: upstream not bound yet".into()));
-        };
+        let upstream = self.upstream.clone();
         let mut req = upstream.agent_stream_request();
         let p = pry!(params.get());
         let in_req = pry!(p.get_req());
@@ -138,9 +138,7 @@ impl llm_chat_v1::Server for Enforcer {
                 budget = self.budget_tokens
             )));
         }
-        let Some(upstream) = self.upstream.borrow().clone() else {
-            return Promise::err(capnp::Error::failed("enforcer: upstream not bound yet".into()));
-        };
+        let upstream = self.upstream.clone();
         let mut req = upstream.agent_request();
         let in_req = pry!(pry!(params.get()).get_req());
         pry!(req.get().set_req(in_req));
@@ -182,32 +180,9 @@ fn main() -> Result<()> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(50_000);
 
-        // We need the upstream cap to construct the impl, BUT we hand the
-        // impl to platformd as part of the same handshake that returns the
-        // upstream. Solution mirrors the TS: a holder we fill in after the
-        // handshake completes.
-        let upstream_holder: Rc<RefCell<Option<llm_chat_v1::Client>>> = Rc::new(RefCell::new(None));
+        // Shared ledger so usage stats reflect the grain as a whole;
+        // budget too — the cap is grain-wide, not per-user.
         let ledger: Rc<RefCell<Ledger>> = Rc::new(RefCell::new(Ledger::default()));
-
-        let impl_obj = Enforcer {
-            upstream: upstream_holder.clone(),
-            ledger: ledger.clone(),
-            budget_tokens,
-        };
-        let impl_client: llm_chat_v1::Client = capnp_rpc::new_client(impl_obj);
-        let provides = vec![(
-            "llm.chat.v1".to_string(),
-            impl_client.into_client_hook(),
-        )];
-
-        let (requires, _handle) = connect_to_platform(provides)
-            .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        let upstream: llm_chat_v1::Client = requires
-            .get("llm")
-            .ok_or_else(|| anyhow::anyhow!("enforcer: bootstrap missing 'llm' requires"))?;
-        *upstream_holder.borrow_mut() = Some(upstream);
-        println!("enforcer: ready (budget={budget_tokens} tokens)");
 
         // Periodic ledger summary, like the TS.
         let l2 = ledger.clone();
@@ -223,7 +198,30 @@ fn main() -> Result<()> {
                 }
             }
         });
-        std::future::pending::<()>().await;
+
+        let factory_ledger = ledger.clone();
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |ctx: SessionContext| {
+                let ledger = factory_ledger.clone();
+                Box::pin(async move {
+                    let mut requires = ctx.requires;
+                    let upstream: llm_chat_v1::Client = requires
+                        .take("llm")
+                        .ok_or_else(|| anyhow::anyhow!(
+                            "enforcer: session missing 'llm' requires"
+                        ))?;
+                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(Enforcer {
+                        upstream,
+                        ledger,
+                        budget_tokens,
+                    });
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("enforcer: ready (budget={budget_tokens} tokens)");
+        serve_sessions(factory)
+            .await
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

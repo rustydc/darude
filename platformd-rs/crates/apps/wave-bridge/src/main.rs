@@ -19,7 +19,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
-use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::wave_v1_capnp::wave_v1;
 use futures::StreamExt;
 use serde::Deserialize;
@@ -753,17 +753,17 @@ fn main() -> Result<()> {
         // to the right user without a withParticipant indirection.
         let factory_inner = inner.clone();
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |principal: PrincipalInfo, _rights: Vec<String>| {
+            Rc::new(move |ctx: SessionContext| {
                 let factory_inner = factory_inner.clone();
                 Box::pin(async move {
                     // Wave's auth filter is keyed by username string;
                     // fall back to display_name when username is blank
                     // (anonymous sessions still need *some* participant
                     // id, and Wave will auto-create the account).
-                    let participant = if !principal.username.is_empty() {
-                        principal.username.clone()
-                    } else if !principal.display_name.is_empty() {
-                        principal.display_name.clone()
+                    let participant = if !ctx.principal.username.is_empty() {
+                        ctx.principal.username.clone()
+                    } else if !ctx.principal.display_name.is_empty() {
+                        ctx.principal.display_name.clone()
                     } else {
                         DEFAULT_PARTICIPANT.to_string()
                     };

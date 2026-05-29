@@ -39,7 +39,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::connect_to_platform;
-use darude_runtime::sessions::{serve_sessions, PrincipalInfo, SessionProvides};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
 use darude_wire::rustpad_v1_capnp::rustpad_v1;
 use darude_wire::text_writer_capnp::text_writer;
@@ -1368,9 +1368,9 @@ fn main() -> Result<()> {
         // Each session's RustpadCap is independent — cursor + ClientInfo
         // attribution belong to the principal, not the cap stack.
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |principal: PrincipalInfo, _rights: Vec<String>| {
+            Rc::new(move |ctx: SessionContext| {
                 Box::pin(async move {
-                    let identity = principal.display().to_string();
+                    let identity = ctx.principal.display().to_string();
                     let session = PadSession::open(identity)
                         .await
                         .map_err(|e| anyhow!("open session: {e}"))?;

@@ -8,6 +8,13 @@
 // re-dial, no re-handshake, hooks stay live until the session is
 // evicted or the grain restarts.
 //
+// Requires resolution: a RequiresResolver trait turns the grain's
+// manifest into the requires caps to offer on the handshake, each
+// session-bound to the same principal so the grain's outgoing
+// calls auto-attribute. The supervisor implements this in
+// production; tests use an empty default that gives the grain no
+// requires.
+//
 // Eviction: not done yet (the pool grows unboundedly with new
 // sessions). Future work: drop entries idle for >N seconds, evict
 // on grain restart by listening for supervisor mark_ready events.
@@ -17,7 +24,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -30,6 +39,34 @@ use darude_wire::session_capnp::session_bootstrap;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::lazy_provider::InstanceStarter;
+
+/// Resolves the per-session `requires` list a given grain needs:
+/// for each entry in the grain's manifest `requires:` map, return
+/// `(logical_name, cap)` where the cap is pre-bound to `principal`
+/// so the grain's outgoing calls auto-attribute. The supervisor
+/// implements this in production; an `EmptyRequiresResolver` is
+/// used for tests and grains that genuinely have no requires.
+pub trait RequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        principal: &'a PrincipalKey,
+        rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>>;
+}
+
+/// Default resolver for grains with no requires (and for tests).
+pub struct EmptyRequiresResolver;
+impl RequiresResolver for EmptyRequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        _grain_id: &'a str,
+        _principal: &'a PrincipalKey,
+        _rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
 
 /// How long to wait for the grain to bring its session.sock up
 /// after `ensure_running` reports Ready. Some grains spawn the
@@ -90,11 +127,23 @@ impl SessionEntry {
 pub struct SessionPool {
     data_dir: PathBuf,
     entries: RefCell<HashMap<SessionKey, Rc<SessionEntry>>>,
+    requires_resolver: RefCell<Rc<dyn RequiresResolver>>,
 }
 
 impl SessionPool {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir, entries: RefCell::new(HashMap::new()) }
+        Self {
+            data_dir,
+            entries: RefCell::new(HashMap::new()),
+            requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+        }
+    }
+
+    /// Install the resolver. The supervisor calls this once it has
+    /// the data it needs to walk grains' `requires:` maps — until
+    /// then every handshake sends an empty requires list.
+    pub fn set_requires_resolver(&self, r: Rc<dyn RequiresResolver>) {
+        *self.requires_resolver.borrow_mut() = r;
     }
 
     /// Get an existing session or open a new one. Ensures the grain
@@ -139,12 +188,21 @@ impl SessionPool {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let entry = open_session(&sock_path, principal, rights).await.with_context(|| {
-            format!(
-                "open session for grain {grain_id} as `{}`",
-                principal.username
-            )
-        })?;
+        let requires = self
+            .requires_resolver
+            .borrow()
+            .clone()
+            .resolve_for(grain_id, principal, rights)
+            .await
+            .with_context(|| format!("resolve requires for {grain_id}"))?;
+        let entry = open_session(&sock_path, principal, rights, requires)
+            .await
+            .with_context(|| {
+                format!(
+                    "open session for grain {grain_id} as `{}`",
+                    principal.username
+                )
+            })?;
         let entry = Rc::new(entry);
         self.entries.borrow_mut().insert(key, entry.clone());
         Ok(entry)
@@ -170,6 +228,7 @@ async fn open_session(
     sock_path: &Path,
     principal: &PrincipalKey,
     rights: &[String],
+    requires: Vec<(String, Box<dyn ClientHook>)>,
 ) -> Result<SessionEntry> {
     let stream = tokio::net::UnixStream::connect(sock_path)
         .await
@@ -198,6 +257,14 @@ async fn open_session(
             let mut r = p.reborrow().init_rights(rights.len() as u32);
             for (i, right) in rights.iter().enumerate() {
                 r.set(i as u32, right.as_str());
+            }
+        }
+        {
+            let mut rs = p.reborrow().init_requires(requires.len() as u32);
+            for (i, (name, hook)) in requires.into_iter().enumerate() {
+                let mut entry = rs.reborrow().get(i as u32);
+                entry.set_name(&name);
+                entry.get_cap().set_as_capability(hook);
             }
         }
     }

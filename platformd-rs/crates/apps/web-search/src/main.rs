@@ -20,7 +20,9 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, web_search_v1};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::web_search_v1;
+use std::rc::Rc;
 
 const DEFAULT_COUNT: u32 = 10;
 const MAX_COUNT: u32 = 20;
@@ -177,17 +179,23 @@ fn main() -> Result<()> {
             .user_agent("darude-web-search/0.1")
             .build()
             .map_err(|e| anyhow::anyhow!("build http client: {e}"))?;
-        let impl_client: web_search_v1::Client = capnp_rpc::new_client(WebSearch {
-            client,
-            api_key,
-            endpoint,
-        });
-        let provides = vec![("web.search.v1".to_string(), impl_client.into_client_hook())];
-        let (_requires, _handle) = connect_to_platform(provides)
+        let shared = Rc::new((client, api_key, endpoint));
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let shared = shared.clone();
+                Box::pin(async move {
+                    let cap: web_search_v1::Client = capnp_rpc::new_client(WebSearch {
+                        client: shared.0.clone(),
+                        api_key: shared.1.clone(),
+                        endpoint: shared.2.clone(),
+                    });
+                    Ok(SessionProvides::new().add("web.search.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("web-search: ready");
+        serve_sessions(factory)
             .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        println!("web-search: ready");
-        std::future::pending::<()>().await;
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

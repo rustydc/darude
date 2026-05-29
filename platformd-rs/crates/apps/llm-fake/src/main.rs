@@ -7,7 +7,9 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, llm_chat_v1, persistent};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{llm_chat_v1, persistent};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct FakeLlm;
@@ -141,16 +143,17 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let impl_client: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
-        let provides = vec![(
-            "llm.chat.v1".to_string(),
-            impl_client.into_client_hook(),
-        )];
-        let (_requires, _handle) = connect_to_platform(provides)
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(|_ctx: SessionContext| {
+                Box::pin(async {
+                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("llm-fake: ready");
+        serve_sessions(factory)
             .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        println!("llm-fake: ready");
-        std::future::pending::<()>().await;
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

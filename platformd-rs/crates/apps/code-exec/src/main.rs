@@ -31,7 +31,8 @@ use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
-use darude_runtime::{code_exec_v1, connect_to_platform};
+use darude_runtime::code_exec_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use monty::{DictPairs, MontyObject, MontyRun, NoLimitTracker, PrintWriter, RunProgress};
 use std::cell::RefCell;
@@ -667,31 +668,37 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Single handshake: provide code.exec.v1 (server holds a
-        // not-yet-filled static-caps list), receive our `requires`,
-        // then record what the script always-on caps are. Per-call
-        // additions arrive in `run()`'s `tools` param as OpaqueCaps.
-        let static_caps: Rc<RefCell<Vec<StaticCap>>> = Rc::new(RefCell::new(Vec::new()));
-        let server: code_exec_v1::Client =
-            capnp_rpc::new_client(CodeExec { static_caps: static_caps.clone() });
-        let (requires, _handle) =
-            connect_to_platform(vec![("code.exec.v1".to_string(), server.into_client_hook())])
-                .await
-                .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-
-        match requires.get::<web_fetch_v1::Client>("web") {
-            Some(web) => static_caps.borrow_mut().push(StaticCap {
-                monty_name: "web".into(),
-                interface: "web.fetch.v1".into(),
-                hook: web.into_client_hook(),
-            }),
-            None => tracing::warn!(
-                "code-exec: no `web` cap wired — scripts that touch `web` will error"
-            ),
-        }
-
-        println!("code-exec: ready");
-        std::future::pending::<()>().await;
+        // Each session gets its own CodeExec impl with a freshly
+        // populated static-caps list. The `web` cap comes off the
+        // session's requires already principal-bound, so scripts
+        // that touch `web` attribute back to the calling user.
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |ctx: SessionContext| {
+                Box::pin(async move {
+                    let static_caps: Rc<RefCell<Vec<StaticCap>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
+                        static_caps.borrow_mut().push(StaticCap {
+                            monty_name: "web".into(),
+                            interface: "web.fetch.v1".into(),
+                            hook: web.into_client_hook(),
+                        });
+                    } else {
+                        tracing::warn!(
+                            "code-exec: session for `{}` has no `web` cap — scripts that touch `web` will error",
+                            ctx.principal.username
+                        );
+                    }
+                    let cap: code_exec_v1::Client =
+                        capnp_rpc::new_client(CodeExec { static_caps });
+                    Ok(SessionProvides::new()
+                        .add("code.exec.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("code-exec: ready");
+        serve_sessions(factory)
+            .await
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

@@ -15,7 +15,9 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{connect_to_platform, web_fetch_v1};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::web_fetch_v1;
+use std::rc::Rc;
 
 /// Default + hard cap on returned body bytes. Keeps one big page
 /// from blowing the model's context window. A request's maxBytes
@@ -121,16 +123,26 @@ fn main() -> Result<()> {
             .user_agent("darude-web-fetch/0.1")
             .build()
             .map_err(|e| anyhow::anyhow!("build http client: {e}"))?;
-        let impl_client: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch { client });
-        let provides = vec![(
-            "web.fetch.v1".to_string(),
-            impl_client.into_client_hook(),
-        )];
-        let (_requires, _handle) = connect_to_platform(provides)
+        let client = Rc::new(client);
+        // web.fetch.v1 has no per-principal behavior — every session
+        // gets the same WebFetch impl regardless of the caller. The
+        // factory still runs per session so reqwest's connection
+        // pool isn't shared across sessions (cleaner shutdown).
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let client = client.clone();
+                Box::pin(async move {
+                    let cap: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch {
+                        client: (*client).clone(),
+                    });
+                    Ok(SessionProvides::new()
+                        .add("web.fetch.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("web-fetch: ready");
+        serve_sessions(factory)
             .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        println!("web-fetch: ready");
-        std::future::pending::<()>().await;
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
