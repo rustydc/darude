@@ -8,9 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="${MEMOS_VERSION:-v0.24.0}"
-ARCH="${MEMOS_ARCH:-linux-amd64}"
-URL="https://github.com/usememos/memos/releases/download/${VERSION}/memos-${VERSION}-${ARCH}.tar.gz"
+VERSION="${MEMOS_VERSION:-v0.29.0}"
+ARCH="${MEMOS_ARCH:-linux_amd64}"
+# Filename uses the version without the leading `v` (matches the
+# upstream release tarball naming: memos_0.29.0_linux_amd64.tar.gz).
+VERSION_PLAIN="${VERSION#v}"
+URL="https://github.com/usememos/memos/releases/download/${VERSION}/memos_${VERSION_PLAIN}_${ARCH}.tar.gz"
 
 if [ -x dist/memos ]; then
   echo "memos: dist/memos already present; skipping fetch."
