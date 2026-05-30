@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 const MEMOS_BASE: &str = "http://127.0.0.1:5230";
 const AUTH_HEADER: &str = "X-Darude-Username";
+const PERMS_HEADER: &str = "X-Darude-Permissions";
 const ANON_USER: &str = "anonymous";
 const DEFAULT_PAGE_SIZE: u32 = 20;
 const HARD_PAGE_CAP: u32 = 100;
@@ -40,11 +41,14 @@ impl Inner {
 }
 
 /// One memos.v1 capability. `principal` is the value we set on
-/// the X-Darude-Username header for every call this cap makes,
-/// frozen at session-handshake time.
+/// the X-Darude-Username header for every call this cap makes;
+/// `permissions` is the comma-joined X-Darude-Permissions value
+/// (the session's rights — "owner", "admin", "read,write", etc).
+/// Both are frozen at session-handshake time.
 struct MemosBridge {
     inner: Rc<Inner>,
     principal: String,
+    permissions: String,
 }
 
 impl memos_v1::Server for MemosBridge {
@@ -63,6 +67,7 @@ impl memos_v1::Server for MemosBridge {
         let _include_others = req.get_include_others();
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             let mut url = format!("{MEMOS_BASE}/api/v1/memos?pageSize={page_size}");
             if !page_token.is_empty() {
@@ -75,6 +80,7 @@ impl memos_v1::Server for MemosBridge {
                 .http
                 .get(&url)
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -100,11 +106,13 @@ impl memos_v1::Server for MemosBridge {
         let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             let memo: WireMemo = inner
                 .http
                 .get(format!("{MEMOS_BASE}/api/v1/memos/{id}"))
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -124,12 +132,14 @@ impl memos_v1::Server for MemosBridge {
     ) -> Promise<(), capnp::Error> {
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             // No dedicated tag-list endpoint; sweep a first page.
             let resp: WireListResponse = inner
                 .http
                 .get(format!("{MEMOS_BASE}/api/v1/memos?pageSize=100"))
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -162,6 +172,7 @@ impl memos_v1::Server for MemosBridge {
         let pinned = req.get_pinned();
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             let body = serde_json::json!({
                 "content": content,
@@ -172,6 +183,7 @@ impl memos_v1::Server for MemosBridge {
                 .http
                 .post(format!("{MEMOS_BASE}/api/v1/memos"))
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .json(&body)
                 .send()
                 .await
@@ -202,6 +214,7 @@ impl memos_v1::Server for MemosBridge {
         }
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             let mut m = serde_json::Map::new();
             if mask.iter().any(|s| s == "content") {
@@ -222,6 +235,7 @@ impl memos_v1::Server for MemosBridge {
                 .http
                 .patch(&url)
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .json(&body)
                 .send()
                 .await
@@ -243,11 +257,13 @@ impl memos_v1::Server for MemosBridge {
         let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
         let inner = self.inner.clone();
         let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
         Promise::from_future(async move {
             inner
                 .http
                 .delete(format!("{MEMOS_BASE}/api/v1/memos/{id}"))
                 .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -393,9 +409,17 @@ fn main() -> Result<()> {
                     } else {
                         ANON_USER.to_string()
                     };
+                    // The session's rights become the
+                    // X-Darude-Permissions header value the
+                    // patched memos reads to decide ADMIN vs
+                    // USER. supervisor's open_owner_session
+                    // stamps ["owner"]; powerbox grants pass
+                    // through whatever the broker recorded.
+                    let permissions = ctx.rights.join(",");
                     let bridge = MemosBridge {
                         inner: inner.clone(),
                         principal,
+                        permissions,
                     };
                     let cap: memos_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new()

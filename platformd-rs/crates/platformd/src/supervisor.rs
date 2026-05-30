@@ -202,8 +202,12 @@ impl Supervisor {
         };
         let starter: Rc<dyn InstanceStarter> =
             Rc::new(SupervisorStarter { sup: self.clone() });
+        // The owner session carries the "owner" right so grains
+        // that key admin-style permissions off rights (e.g. the
+        // memos darude-trust patch, which maps "owner" to memos
+        // ADMIN) see the right role for owner-initiated traffic.
         self.sessions
-            .get_or_open(instance_id, &principal, &[], &starter)
+            .get_or_open(instance_id, &principal, &["owner".to_string()], &starter)
             .await?;
         Ok(())
     }
