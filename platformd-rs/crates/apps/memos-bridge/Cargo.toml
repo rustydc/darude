@@ -22,8 +22,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
-hyper.workspace = true
-hyper-util.workspace = true
-http-body-util = "0.1"
-bytes.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }

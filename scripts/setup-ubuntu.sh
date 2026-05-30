@@ -54,7 +54,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo node npm corepack yarn pnpm capnp bwrap socat java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap socat java python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -101,14 +101,45 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   python3-pip \
   python3-venv
 
-# Node 20.x from NodeSource (Ubuntu's default is too old for grist).
-# Skip if a recent enough node is already on PATH.
-if have node && node -e 'process.exit(parseInt(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' 2>/dev/null; then
+# Node 24.x from NodeSource (memos web build requires >= 24,
+# grist works fine on 24 too). Skip if a recent enough node is
+# already on PATH.
+if have node && node -e 'process.exit(parseInt(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then
   note "node $(node --version) already installed; skipping NodeSource."
 else
-  step "Node.js 20.x (via NodeSource)"
-  curl -fsSL https://deb.nodesource.com/setup_20.x | need_sudo bash -
+  step "Node.js 24.x (via NodeSource)"
+  curl -fsSL https://deb.nodesource.com/setup_24.x | need_sudo bash -
   need_sudo apt-get install -y nodejs
+fi
+
+# Go (for the memos darude-trust-header patch build). The Go
+# version comes from the running memos tag's go.mod; current
+# pin in apps/memos/fetch.sh is v0.29.0 which wants go 1.26.
+# We install via go.dev's official archive — Ubuntu's apt
+# packages lag too far for this.
+GO_NEEDED_MAJOR=1.26
+if have go && go version 2>&1 | awk '{print $3}' | grep -qE '^go1\.(2[6-9]|3[0-9])'; then
+  note "$(go version) already installed; skipping Go."
+else
+  step "Go ${GO_NEEDED_MAJOR}.x (via go.dev archive)"
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64) GO_ARCH=amd64 ;;
+    aarch64) GO_ARCH=arm64 ;;
+    *) warn "unknown arch $ARCH; falling back to amd64"; GO_ARCH=amd64 ;;
+  esac
+  # Pin a known-good 1.26.x. Bump as upstream releases.
+  GO_VERSION="${GO_VERSION:-1.26.0}"
+  GO_TARBALL="go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+  TMP_GO=$(mktemp -d)
+  trap "rm -rf $TMP_GO" EXIT
+  curl -fsSL -o "$TMP_GO/$GO_TARBALL" "https://go.dev/dl/$GO_TARBALL"
+  need_sudo rm -rf /usr/local/go
+  need_sudo tar -C /usr/local -xzf "$TMP_GO/$GO_TARBALL"
+  # Add /usr/local/go/bin to system PATH so future shells find it.
+  echo 'export PATH=$PATH:/usr/local/go/bin' | need_sudo tee /etc/profile.d/go.sh >/dev/null
+  export PATH=$PATH:/usr/local/go/bin
+  note "$(go version)"
 fi
 
 # --- rustup + toolchain -----------------------------------------
