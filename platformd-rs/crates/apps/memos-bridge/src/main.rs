@@ -1,170 +1,133 @@
-// Memos bridge — capnp-rpc <-> Memos REST API.
+// Memos bridge — capnp-rpc <-> Memos REST + HTTP UI proxy.
 //
-// Runs as a sibling process inside the memos grain (start.sh
-// launches us alongside the memos binary). We serve session.sock
-// for capnp-rpc and translate every memos.v1 method into an HTTP
-// call against memos at 127.0.0.1:5230 over the grain's loopback.
+// Trust posture (single-admin per grain): the bridge holds the
+// admin credentials and acts as a hard authentication layer. The
+// supervisor enforces darude-level access via caps; the bridge
+// translates that into "memos always sees this one admin." No
+// per-principal users inside memos, no token cache, no sign-in
+// page in the browser.
 //
-// Multi-user model: the same memos database hosts every principal.
-// Per-session we look up (or auto-provision) a memos user matching
-// the SessionContext principal's username, mint an access token for
-// them, and stash it on the per-session bridge struct. Every
-// outbound HTTP call attaches the principal's token, so memos sees
-// the right `creator` on writes and the right visibility scope on
-// reads.
+// Two listeners on this process:
 //
-// Bootstrapping: the bridge needs an admin token to create users +
-// mint per-user tokens. That comes from DARUDE_MEMOS_ADMIN_TOKEN —
-// set in start.sh by reading a sealed secret out of the grain's
-// state dir on first launch (memos prints the seed admin's password
-// on first boot; start.sh logs in once + persists the token).
+//   1. `session.sock` — capnp `memos.v1` server. Sessions get an
+//      identical MemosBridge regardless of principal (the principal
+//      still lands in our audit_log via the broker membrane; memos
+//      itself sees only the admin). All REST calls authenticate via
+//      Bearer with the stored admin accessToken.
+//
+//   2. `http.sock` — HTTP reverse proxy in front of memos:5230. We
+//      strip any browser-supplied Cookie / Authorization, stamp
+//      `Cookie: memos.access.token=<admin>` on every forwarded
+//      request, and pass the response through. The browser never
+//      sees the login page; memos sees an authenticated admin for
+//      every UI request.
+//
+// On a 401 from upstream we re-sign-in once (the short-lived JWT
+// can expire mid-grain-life) and retry. start.sh provisions the
+// admin once on first launch via POST /api/v1/users and persists
+// ADMIN_USER/ADMIN_PASS — we read both from env on every restart
+// and rebuild the session token from there.
 
 use anyhow::{anyhow, Context as _, Result};
+use bytes::Bytes;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::memos_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::Path;
 use std::rc::Rc;
 
 const MEMOS_BASE: &str = "http://127.0.0.1:5230";
 const DEFAULT_PAGE_SIZE: u32 = 20;
 const HARD_PAGE_CAP: u32 = 100;
+/// Name memos uses for its session cookie. The value is the same
+/// short-lived JWT the SignIn response returns as `accessToken`.
+const AUTH_COOKIE: &str = "memos.access.token";
 
-/// Process-wide state shared across every session: the HTTP client
-/// (one connection pool, not per-session — calls fan out by token),
-/// the admin token (used only for user provisioning + token mint),
-/// and the per-principal token cache so a returning principal
-/// doesn't re-mint on every session open.
+type ProxyBody = BoxBody<Bytes, Infallible>;
+
+fn body_from(b: impl Into<Bytes>) -> ProxyBody {
+    Full::new(b.into()).boxed()
+}
+
+/// Process-wide state: shared HTTP client, admin credentials, and
+/// the current (refreshable) session token. The bridge holds the
+/// only copy; both the capnp side and the HTTP proxy read it.
 struct Inner {
     http: reqwest::Client,
-    admin_token: String,
-    /// `username -> memos personal access token`. memos issues
-    /// tokens at user create time and we never refresh them; if
-    /// memos restarts and the token is now invalid the next call
-    /// surfaces a 401 and we re-mint inside the same session.
-    tokens: RefCell<HashMap<String, String>>,
+    admin_user: String,
+    admin_pass: String,
+    /// Short-lived bearer / cookie value. Refreshed via sign_in on
+    /// startup and on any 401 from upstream.
+    token: RefCell<String>,
 }
 
 impl Inner {
-    fn new(admin_token: String) -> Result<Self> {
-        // No proxies — we're in an empty netns, only `lo` is up.
-        // Match wave-bridge's posture exactly.
+    fn new(admin_user: String, admin_pass: String) -> Result<Self> {
+        // No proxies — only `lo` is up in the netns.
         let http = reqwest::Client::builder().no_proxy().build()?;
         Ok(Self {
             http,
-            admin_token,
-            tokens: RefCell::new(HashMap::new()),
+            admin_user,
+            admin_pass,
+            token: RefCell::new(String::new()),
         })
     }
 
-    /// Return a memos access token for `username`, creating the
-    /// user + minting a token on the admin endpoint if we haven't
-    /// seen them before. Cached for the process lifetime.
-    async fn token_for(&self, username: &str) -> Result<String> {
-        if let Some(t) = self.tokens.borrow().get(username).cloned() {
-            return Ok(t);
-        }
-        // Look up or create the user. memos' user-by-name endpoint
-        // 404s on missing, which we translate into a create call.
-        let url = format!("{MEMOS_BASE}/api/v1/users:by-name/{username}");
-        let resp = self
+    /// Sign in as the admin and stash the resulting accessToken.
+    /// Idempotent — calling it again refreshes the token.
+    async fn sign_in(&self) -> Result<()> {
+        let body = serde_json::json!({
+            "passwordCredentials": {
+                "username": self.admin_user,
+                "password": self.admin_pass,
+            }
+        });
+        let resp: SignInResponse = self
             .http
-            .get(&url)
-            .bearer_auth(&self.admin_token)
-            .send()
-            .await
-            .with_context(|| format!("lookup user {username}"))?;
-        let user_name: String = if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            // Create with a random password — the user will never
-            // actually log in via the UI as themselves; their
-            // session is mediated by the bridge.
-            //
-            // Body shape: the proto's `body: "user"` annotation
-            // means the HTTP body IS the User message — NOT
-            // wrapped in { "user": {...} }. Role enum is
-            // { ROLE_UNSPECIFIED, ADMIN, USER }; State enum is
-            // { STATE_UNSPECIFIED, NORMAL, ARCHIVED } and is
-            // REQUIRED on create.
-            let body = serde_json::json!({
-                "username": username,
-                "password": uuid_v4_like(),
-                "role": "USER",
-                "state": "NORMAL",
-            });
-            let created: WireUser = self
-                .http
-                .post(format!("{MEMOS_BASE}/api/v1/users"))
-                .bearer_auth(&self.admin_token)
-                .json(&body)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .with_context(|| format!("create user {username}"))?
-                .json()
-                .await
-                .with_context(|| format!("parse create-user response"))?;
-            created.name
-        } else {
-            let u: WireUser = resp
-                .error_for_status()
-                .with_context(|| format!("lookup user {username}"))?
-                .json()
-                .await
-                .with_context(|| format!("parse user {username}"))?;
-            u.name
-        };
-        // Mint a personal access token. memos v0.29 shape:
-        //   POST /api/v1/{parent=users/*}/personalAccessTokens
-        //   { "description": "..." }
-        // (older versions used /accessTokens — the proto renamed
-        // them to personalAccessTokens to distinguish from the
-        // short-lived JWT access tokens that SignIn returns.)
-        let mint_url =
-            format!("{MEMOS_BASE}/api/v1/{user_name}/personalAccessTokens");
-        let token_resp: WireAccessToken = self
-            .http
-            .post(&mint_url)
-            .bearer_auth(&self.admin_token)
-            .json(&serde_json::json!({
-                "description": "darude session",
-            }))
+            .post(format!("{MEMOS_BASE}/api/v1/auth/signin"))
+            .json(&body)
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .with_context(|| format!("mint token for {username}"))?
+            .context("admin sign-in")?
             .json()
             .await
-            .with_context(|| format!("parse token for {username}"))?;
-        self.tokens
-            .borrow_mut()
-            .insert(username.into(), token_resp.token.clone());
-        Ok(token_resp.token)
+            .context("parse sign-in response")?;
+        if resp.access_token.is_empty() {
+            return Err(anyhow!("sign-in response had empty accessToken"));
+        }
+        *self.token.borrow_mut() = resp.access_token;
+        tracing::debug!("memos-bridge: admin sign-in refreshed");
+        Ok(())
+    }
+
+    fn current_token(&self) -> String {
+        self.token.borrow().clone()
     }
 }
 
-/// A 36-char id good enough for memos' password field. We don't
-/// want a real crypto rng dependency for what's effectively a
-/// throwaway value — the user never authenticates with this.
-fn uuid_v4_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("darude-mediated-{n:x}")
+#[derive(Deserialize, Default)]
+#[allow(non_snake_case)]
+struct SignInResponse {
+    #[serde(rename = "accessToken")]
+    access_token: String,
 }
 
-/// One memos.v1 capability. `username` is the principal we
-/// auto-provisioned for this session; `token` is their memos
-/// access token. The bridge is constructed per session by the
-/// SessionBootstrap factory in `main`.
+/// Per-session capability. Single-admin model: every session
+/// holds the same Rc<Inner> and authenticates as the admin.
 struct MemosBridge {
     inner: Rc<Inner>,
-    username: String,
-    token: String,
 }
 
 impl memos_v1::Server for MemosBridge {
@@ -180,47 +143,19 @@ impl memos_v1::Server for MemosBridge {
         };
         let page_token = pry!(pry!(req.get_page_token()).to_str()).to_string();
         let filter = pry!(pry!(req.get_filter()).to_str()).to_string();
-        let include_others = req.get_include_others();
+        let _include_others = req.get_include_others();
         let inner = self.inner.clone();
-        let username = self.username.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
-            // Compose the CEL filter: scope to creator unless
-            // includeOthers is set, then AND in whatever the caller
-            // passed. memos accepts arbitrary CEL; we don't try to
-            // parse it, just concatenate.
-            let scope = if include_others {
-                // Visible-to-me: my memos + others' protected/public.
-                // memos enforces visibility server-side from the
-                // bearer token, so an empty scope suffices.
-                String::new()
-            } else {
-                format!("creator == 'users/{}'", username)
-            };
-            let combined = match (scope.is_empty(), filter.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => filter,
-                (false, true) => scope,
-                (false, false) => format!("({scope}) && ({filter})"),
-            };
-            let mut url = format!("{MEMOS_BASE}/api/v1/memos?page_size={page_size}");
+            let mut url = format!("{MEMOS_BASE}/api/v1/memos?pageSize={page_size}");
             if !page_token.is_empty() {
-                url.push_str(&format!("&page_token={}", urlencoding::encode(&page_token)));
+                url.push_str(&format!("&pageToken={}", urlencode(&page_token)));
             }
-            if !combined.is_empty() {
-                url.push_str(&format!("&filter={}", urlencoding::encode(&combined)));
+            if !filter.is_empty() {
+                url.push_str(&format!("&filter={}", urlencode(&filter)));
             }
-            let resp: WireListResponse = inner
-                .http
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
+            let resp: WireListResponse = bearer_json_get(&inner, &url)
                 .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("memos list: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("memos list parse: {e}")))?;
+                .map_err(|e| capnp::Error::failed(format!("memos list: {e}")))?;
             let mut out = results.get().init_resp();
             let mut memos_out = out.reborrow().init_memos(resp.memos.len() as u32);
             for (i, m) in resp.memos.iter().enumerate() {
@@ -238,20 +173,11 @@ impl memos_v1::Server for MemosBridge {
     ) -> Promise<(), capnp::Error> {
         let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
         let inner = self.inner.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
             let url = format!("{MEMOS_BASE}/api/v1/memos/{id}");
-            let memo: WireMemo = inner
-                .http
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
+            let memo: WireMemo = bearer_json_get(&inner, &url)
                 .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("memos get: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("memos get parse: {e}")))?;
+                .map_err(|e| capnp::Error::failed(format!("memos get: {e}")))?;
             write_memo(&memo, results.get().init_memo());
             Ok(())
         })
@@ -263,25 +189,13 @@ impl memos_v1::Server for MemosBridge {
         mut results: memos_v1::TagListResults,
     ) -> Promise<(), capnp::Error> {
         let inner = self.inner.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
-            // No dedicated tag-list endpoint in memos v1; walk a
-            // capped first page and collect distinct tags. Fine for
-            // sane datasets; falls behind for users with >100
-            // memos but covers the agent's "what tags do I use"
-            // question for the common case.
-            let url = format!("{MEMOS_BASE}/api/v1/memos?page_size=100");
-            let resp: WireListResponse = inner
-                .http
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
+            // No dedicated tag-list endpoint in memos v1; sweep a
+            // first page and collect distinct tags.
+            let url = format!("{MEMOS_BASE}/api/v1/memos?pageSize=100");
+            let resp: WireListResponse = bearer_json_get(&inner, &url)
                 .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("memos tagList: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("memos tagList parse: {e}")))?;
+                .map_err(|e| capnp::Error::failed(format!("memos tagList: {e}")))?;
             let mut seen = std::collections::BTreeSet::new();
             for m in &resp.memos {
                 for t in &m.tags {
@@ -306,27 +220,16 @@ impl memos_v1::Server for MemosBridge {
         let visibility = visibility_to_wire(pry!(req.get_visibility()));
         let pinned = req.get_pinned();
         let inner = self.inner.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
             let body = serde_json::json!({
-                "memo": {
-                    "content": content,
-                    "visibility": visibility,
-                    "pinned": pinned,
-                }
+                "content": content,
+                "visibility": visibility,
+                "pinned": pinned,
             });
-            let memo: WireMemo = inner
-                .http
-                .post(format!("{MEMOS_BASE}/api/v1/memos"))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
+            let memo: WireMemo = bearer_json_post(&inner,
+                &format!("{MEMOS_BASE}/api/v1/memos"), body)
                 .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("memos create: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("memos create parse: {e}")))?;
+                .map_err(|e| capnp::Error::failed(format!("memos create: {e}")))?;
             write_memo(&memo, results.get().init_memo());
             Ok(())
         })
@@ -348,41 +251,25 @@ impl memos_v1::Server for MemosBridge {
             mask.push(pry!(pry!(mask_reader.get(i)).to_str()).to_string());
         }
         let inner = self.inner.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
-            // memos uses google.protobuf.FieldMask under the hood;
-            // grpc-gateway lets us set the mask via the
-            // `update_mask` query param as comma-separated paths.
-            let memo_obj = {
-                let mut m = serde_json::Map::new();
-                if mask.iter().any(|s| s == "content") {
-                    m.insert("content".into(), content.into());
-                }
-                if mask.iter().any(|s| s == "visibility") {
-                    m.insert("visibility".into(), visibility.into());
-                }
-                if mask.iter().any(|s| s == "pinned") {
-                    m.insert("pinned".into(), pinned.into());
-                }
-                m
-            };
-            let body = serde_json::json!({ "memo": memo_obj });
+            let mut m = serde_json::Map::new();
+            if mask.iter().any(|s| s == "content") {
+                m.insert("content".into(), content.into());
+            }
+            if mask.iter().any(|s| s == "visibility") {
+                m.insert("visibility".into(), visibility.into());
+            }
+            if mask.iter().any(|s| s == "pinned") {
+                m.insert("pinned".into(), pinned.into());
+            }
+            let body = serde_json::Value::Object(m);
             let mut url = format!("{MEMOS_BASE}/api/v1/memos/{id}");
             if !mask.is_empty() {
-                url.push_str(&format!("?update_mask={}", mask.join(",")));
+                url.push_str(&format!("?updateMask={}", mask.join(",")));
             }
-            let memo: WireMemo = inner
-                .http
-                .patch(&url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
+            let memo: WireMemo = bearer_json_patch(&inner, &url, body)
                 .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("memos update: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("memos update parse: {e}")))?;
+                .map_err(|e| capnp::Error::failed(format!("memos update: {e}")))?;
             write_memo(&memo, results.get().init_memo());
             Ok(())
         })
@@ -395,15 +282,9 @@ impl memos_v1::Server for MemosBridge {
     ) -> Promise<(), capnp::Error> {
         let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
         let inner = self.inner.clone();
-        let token = self.token.clone();
         Promise::from_future(async move {
-            inner
-                .http
-                .delete(format!("{MEMOS_BASE}/api/v1/memos/{id}"))
-                .bearer_auth(&token)
-                .send()
+            bearer_delete(&inner, &format!("{MEMOS_BASE}/api/v1/memos/{id}"))
                 .await
-                .and_then(|r| r.error_for_status())
                 .map_err(|e| capnp::Error::failed(format!("memos delete: {e}")))?;
             Ok(())
         })
@@ -414,11 +295,6 @@ impl memos_v1::Server for MemosBridge {
         _params: memos_v1::SubscribeParams,
         _results: memos_v1::SubscribeResults,
     ) -> Promise<(), capnp::Error> {
-        // memos has no native push surface; a polling implementation
-        // belongs here but the agent's existing on-demand list +
-        // tag tools cover the common case. Surface as unimplemented
-        // so callers that ask for it get a clear error rather than
-        // a silent no-op.
         Promise::err(capnp::Error::unimplemented(
             "memos.v1 subscribe: not implemented yet (memos v1 has no push; polling TBD)"
                 .into(),
@@ -426,28 +302,251 @@ impl memos_v1::Server for MemosBridge {
     }
 }
 
-// --- wire types (memos REST JSON) -------------------------------
+// --- bearer helpers (with one auto-retry on 401) ----------------
 
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct WireUser {
-    /// `users/{id}` — the resource path memos uses on writes.
-    name: String,
-    #[serde(default)]
-    username: String,
+async fn bearer_json_get<T: for<'a> Deserialize<'a>>(
+    inner: &Rc<Inner>,
+    url: &str,
+) -> Result<T> {
+    bearer_call(inner, |t| inner.http.get(url).bearer_auth(t)).await
 }
 
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct WireAccessToken {
-    /// memos v0.29 returns the durable PAT here under
-    /// CreatePersonalAccessTokenResponse.token. Older versions
-    /// called it `access_token`; the rename mirrors the proto's
-    /// "personal access token" vs short-lived JWT distinction.
-    token: String,
-    #[serde(default)]
-    description: String,
+async fn bearer_json_post<T: for<'a> Deserialize<'a>>(
+    inner: &Rc<Inner>,
+    url: &str,
+    body: serde_json::Value,
+) -> Result<T> {
+    bearer_call(inner, |t| {
+        inner.http.post(url).bearer_auth(t).json(&body)
+    })
+    .await
 }
+
+async fn bearer_json_patch<T: for<'a> Deserialize<'a>>(
+    inner: &Rc<Inner>,
+    url: &str,
+    body: serde_json::Value,
+) -> Result<T> {
+    bearer_call(inner, |t| {
+        inner.http.patch(url).bearer_auth(t).json(&body)
+    })
+    .await
+}
+
+async fn bearer_delete(inner: &Rc<Inner>, url: &str) -> Result<()> {
+    let token = inner.current_token();
+    let resp = inner.http.delete(url).bearer_auth(&token).send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        // Refresh and retry once.
+        inner.sign_in().await?;
+        let token = inner.current_token();
+        inner
+            .http
+            .delete(url)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?;
+        return Ok(());
+    }
+    resp.error_for_status()?;
+    Ok(())
+}
+
+async fn bearer_call<T, F>(inner: &Rc<Inner>, mkreq: F) -> Result<T>
+where
+    T: for<'a> Deserialize<'a>,
+    F: Fn(&str) -> reqwest::RequestBuilder,
+{
+    let token = inner.current_token();
+    let resp = mkreq(&token).send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        inner.sign_in().await?;
+        let token = inner.current_token();
+        return Ok(mkreq(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?);
+    }
+    Ok(resp.error_for_status()?.json().await?)
+}
+
+// --- HTTP proxy with cookie injection ---------------------------
+
+async fn run_http_proxy(socket_path: &Path, inner: Rc<Inner>) -> Result<()> {
+    let _ = std::fs::remove_file(socket_path);
+    let listener = tokio::net::UnixListener::bind(socket_path)
+        .with_context(|| format!("bind {}", socket_path.display()))?;
+    tracing::info!(socket = %socket_path.display(), "memos-bridge: http proxy listening");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let io = TokioIo::new(stream);
+        let inner_for_conn = inner.clone();
+        tokio::task::spawn_local(async move {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let inner = inner_for_conn.clone();
+                async move { Ok::<_, Infallible>(proxy_request(req, inner).await) }
+            });
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(io, svc)
+                .with_upgrades()
+                .await
+            {
+                tracing::debug!("memos-bridge: proxy conn ended: {e}");
+            }
+        });
+    }
+}
+
+async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<ProxyBody> {
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let url = format!("{MEMOS_BASE}{path_and_query}");
+    let method = req.method().clone();
+    let req_headers = req.headers().clone();
+    let body_bytes = match req.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(body_from(format!("bad request body: {e}")))
+                .unwrap();
+        }
+    };
+
+    // Build the outbound request.
+    let token = inner.current_token();
+    let method_rq = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(body_from(format!("bad method: {e}")))
+                .unwrap();
+        }
+    };
+    let mut rb = inner.http.request(method_rq.clone(), &url);
+    // Forward headers but scrub credentials + hop-by-hop.
+    for (name, value) in &req_headers {
+        let n = name.as_str().to_ascii_lowercase();
+        if matches!(
+            n.as_str(),
+            "cookie"
+                | "authorization"
+                | "host"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "proxy-connection"
+        ) {
+            continue;
+        }
+        if let Ok(s) = value.to_str() {
+            rb = rb.header(name.as_str(), s);
+        }
+    }
+    rb = rb.header("Cookie", format!("{AUTH_COOKIE}={token}"));
+    rb = rb.body(body_bytes.clone());
+
+    let resp = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(body_from(format!("upstream error: {e}")))
+                .unwrap();
+        }
+    };
+
+    // 401? Refresh the token and retry once.
+    let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Err(e) = inner.sign_in().await {
+            tracing::warn!("memos-bridge: token refresh failed during proxy: {e}");
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(body_from(format!("auth refresh failed: {e}")))
+                .unwrap();
+        }
+        let token = inner.current_token();
+        let mut rb = inner.http.request(method_rq, &url);
+        for (name, value) in &req_headers {
+            let n = name.as_str().to_ascii_lowercase();
+            if matches!(
+                n.as_str(),
+                "cookie"
+                    | "authorization"
+                    | "host"
+                    | "content-length"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "proxy-connection"
+            ) {
+                continue;
+            }
+            if let Ok(s) = value.to_str() {
+                rb = rb.header(name.as_str(), s);
+            }
+        }
+        rb = rb.header("Cookie", format!("{AUTH_COOKIE}={token}"));
+        rb = rb.body(body_bytes);
+        match rb.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(body_from(format!("upstream error: {e}")))
+                    .unwrap();
+            }
+        }
+    } else {
+        resp
+    };
+
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp.bytes().await.unwrap_or_default();
+
+    let mut builder = Response::builder().status(status.as_u16());
+    for (name, value) in &resp_headers {
+        let n = name.as_str().to_ascii_lowercase();
+        // Strip hop-by-hop + the upstream's auth cookie (we replace
+        // it with our own admin cookie on every request, so let the
+        // browser not cache theirs).
+        if matches!(
+            n.as_str(),
+            "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailers"
+                | "upgrade"
+                | "set-cookie"
+                | "content-length"
+        ) {
+            continue;
+        }
+        builder = builder.header(name.as_str(), value);
+    }
+    builder
+        .body(body_from(resp_body))
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body_from("response build failed"))
+                .unwrap()
+        })
+}
+
+// --- wire types -------------------------------------------------
 
 #[derive(Deserialize, Default)]
 struct WireListResponse {
@@ -460,11 +559,10 @@ struct WireListResponse {
 #[derive(Deserialize, Default)]
 #[allow(dead_code)]
 struct WireMemo {
-    /// `memos/{id}` — slash the prefix to get the bare id.
     #[serde(default)]
     name: String,
     #[serde(default)]
-    creator: String, // `users/{username}`
+    creator: String,
     #[serde(default, rename = "createTime")]
     create_time: String,
     #[serde(default, rename = "updateTime")]
@@ -483,10 +581,7 @@ struct WireMemo {
 
 fn write_memo(src: &WireMemo, mut dest: memos_v1::memo::Builder) {
     let id = src.name.strip_prefix("memos/").unwrap_or(&src.name);
-    let creator = src
-        .creator
-        .strip_prefix("users/")
-        .unwrap_or(&src.creator);
+    let creator = src.creator.strip_prefix("users/").unwrap_or(&src.creator);
     dest.set_id(id);
     dest.set_creator(creator);
     dest.set_created_at(parse_rfc3339_millis(&src.create_time));
@@ -502,11 +597,6 @@ fn write_memo(src: &WireMemo, mut dest: memos_v1::memo::Builder) {
 }
 
 fn parse_rfc3339_millis(s: &str) -> i64 {
-    // Quick-and-dirty: memos serializes timestamps as
-    // `2024-05-30T12:34:56Z`. We don't want a chrono dep just for
-    // this; the agent surfaces the timestamp as an opaque int
-    // anyway. Best-effort manual parse — falls back to 0 on
-    // anything weird, which is fine for a snippet of metadata.
     let bytes = s.as_bytes();
     if bytes.len() < 19 {
         return 0;
@@ -520,7 +610,6 @@ fn parse_rfc3339_millis(s: &str) -> i64 {
     let hour = parse(11, 13).unwrap_or(0);
     let min = parse(14, 16).unwrap_or(0);
     let sec = parse(17, 19).unwrap_or(0);
-    // Days-since-epoch via Howard Hinnant's algorithm.
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
     let yoe = y - era * 400;
@@ -545,27 +634,21 @@ fn visibility_to_wire(v: memos_v1::Visibility) -> &'static str {
         memos_v1::Visibility::Private => "PRIVATE",
         memos_v1::Visibility::Protected => "PROTECTED",
         memos_v1::Visibility::Public => "PUBLIC",
-        // memos requires SOME visibility on create; default to
-        // private — the safer choice for an unset wire value.
         memos_v1::Visibility::Unset => "PRIVATE",
     }
 }
 
-mod urlencoding {
-    /// Same minimal encoder wave-bridge uses — no urlencoding
-    /// crate dep, just the unreserved set per RFC 3986.
-    pub fn encode(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(b as char)
-                }
-                _ => out.push_str(&format!("%{b:02X}")),
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
             }
+            _ => out.push_str(&format!("%{b:02X}")),
         }
-        out
     }
+    out
 }
 
 fn main() -> Result<()> {
@@ -580,41 +663,68 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let admin_token = std::env::var("DARUDE_MEMOS_ADMIN_TOKEN")
-            .map_err(|_| anyhow!("DARUDE_MEMOS_ADMIN_TOKEN not set (start.sh stages it)"))?;
-        let inner = Rc::new(Inner::new(admin_token)?);
+        let admin_user = std::env::var("DARUDE_MEMOS_ADMIN_USER")
+            .map_err(|_| anyhow!("DARUDE_MEMOS_ADMIN_USER not set (start.sh stages it)"))?;
+        let admin_pass = std::env::var("DARUDE_MEMOS_ADMIN_PASS")
+            .map_err(|_| anyhow!("DARUDE_MEMOS_ADMIN_PASS not set (start.sh stages it)"))?;
+        let inner = Rc::new(Inner::new(admin_user, admin_pass)?);
 
+        // Sign in once at startup. The token is short-lived; we
+        // refresh on 401. If memos isn't fully up yet (race with
+        // start.sh's port check) retry briefly.
+        let mut last_err: Option<anyhow::Error> = None;
+        for _ in 0..30 {
+            match inner.sign_in().await {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(anyhow!("memos-bridge: initial sign-in failed: {e}"));
+        }
+
+        // capnp side: every session uses the admin token.
+        let inner_for_factory = inner.clone();
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
-                let inner = inner.clone();
+            Rc::new(move |_ctx: SessionContext| {
+                let inner = inner_for_factory.clone();
                 Box::pin(async move {
-                    let username = if !ctx.principal.username.is_empty() {
-                        ctx.principal.username.clone()
-                    } else {
-                        // Anonymous handle for unauthenticated
-                        // sessions. memos will create a real user
-                        // row but it never logs in.
-                        "anonymous".into()
-                    };
-                    let token = inner
-                        .token_for(&username)
-                        .await
-                        .map_err(|e| anyhow!("provision memos user `{username}`: {e}"))?;
-                    let bridge = MemosBridge {
-                        inner: inner.clone(),
-                        username,
-                        token,
-                    };
+                    let bridge = MemosBridge { inner };
                     let cap: memos_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new()
                         .add("memos.v1", cap.into_client_hook()))
                 })
             });
+        let session_task = tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("memos-bridge: serve_sessions ended: {e}");
+            }
+        });
 
-        tracing::info!("memos-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        // HTTP proxy side: bind DARUDE_HTTP_SOCKET, forward to
+        // memos:5230 with the admin cookie stamped on every request.
+        let http_sock = std::env::var("DARUDE_HTTP_SOCKET")
+            .map_err(|_| anyhow!("DARUDE_HTTP_SOCKET not set"))?;
+        let inner_for_proxy = inner.clone();
+        let proxy_task = tokio::task::spawn_local(async move {
+            if let Err(e) = run_http_proxy(Path::new(&http_sock), inner_for_proxy).await {
+                tracing::error!("memos-bridge: http proxy ended: {e}");
+            }
+        });
+
+        tracing::info!("memos-bridge: ready (session.sock + http.sock)");
+        // Whichever side dies first takes the process down so the
+        // supervisor sees the grain failure.
+        tokio::select! {
+            _ = session_task => {}
+            _ = proxy_task => {}
+        }
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

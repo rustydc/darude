@@ -563,11 +563,15 @@ name = "darude-memos-bridge"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "capnp",
  "capnp-rpc",
  "darude-runtime",
  "darude-wire",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",
