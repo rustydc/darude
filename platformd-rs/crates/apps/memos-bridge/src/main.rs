@@ -81,12 +81,18 @@ impl Inner {
             // Create with a random password — the user will never
             // actually log in via the UI as themselves; their
             // session is mediated by the bridge.
+            //
+            // Body shape: the proto's `body: "user"` annotation
+            // means the HTTP body IS the User message — NOT
+            // wrapped in { "user": {...} }. Role enum is
+            // { ROLE_UNSPECIFIED, ADMIN, USER }; State enum is
+            // { STATE_UNSPECIFIED, NORMAL, ARCHIVED } and is
+            // REQUIRED on create.
             let body = serde_json::json!({
-                "user": {
-                    "username": username,
-                    "password": uuid_v4_like(),
-                    "role": "USER",
-                }
+                "username": username,
+                "password": uuid_v4_like(),
+                "role": "USER",
+                "state": "NORMAL",
             });
             let created: WireUser = self
                 .http

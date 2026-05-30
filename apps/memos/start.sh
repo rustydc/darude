@@ -137,14 +137,38 @@ if [ ! -f "$ADMIN_TOKEN_FILE" ]; then
   #                 → returns { token: "..." } — that's the durable
   #                   bearer the bridge wires onto every REST call.
 
-  # 1. Create the HOST user. Public while zero users exist, HOST-
-  #    auth after. We ignore errors so a re-run against a
-  #    populated db (e.g. after deleting just the token file)
-  #    falls through to the sign-in path.
-  curl -sS -o /dev/null -X POST "http://127.0.0.1:$PORT/api/v1/users" \
+  # 1. Create the admin user. Public while zero users exist;
+  #    ADMIN-auth after.
+  #
+  # Body shape: the proto's `body: "user"` annotation means the
+  # HTTP body IS the User message — NOT wrapped in
+  # { "user": {...} }. The Role enum is
+  # { ROLE_UNSPECIFIED, ADMIN, USER } — there is no "HOST" in
+  # v0.29. The State enum is { STATE_UNSPECIFIED, NORMAL,
+  # ARCHIVED } and is REQUIRED; we send NORMAL so the user is
+  # active out of the gate.
+  CREATE_RESP=$(curl -sS -w '\n%{http_code}' -X POST \
+    "http://127.0.0.1:$PORT/api/v1/users" \
     -H "Content-Type: application/json" \
-    -d "{\"user\":{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\",\"role\":\"HOST\"}}" \
-    || true
+    -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\",\"role\":\"ADMIN\",\"state\":\"NORMAL\"}")
+  CREATE_CODE=$(echo "$CREATE_RESP" | tail -1)
+  CREATE_BODY=$(echo "$CREATE_RESP" | head -n -1)
+  case "$CREATE_CODE" in
+    2*)
+      # Fresh install — user created.
+      ;;
+    409|400)
+      # Already exists (memos returns 409 for duplicates, some
+      # builds 400 with the error text). Fine, we just sign in
+      # below with the existing password from ADMIN_PASS_FILE.
+      :
+      ;;
+    *)
+      echo "memos: failed to create admin user (HTTP $CREATE_CODE): $CREATE_BODY" >&2
+      echo "memos: set MEMOS_NUKE=1 in the grain env to wipe state and retry." >&2
+      exit 1
+      ;;
+  esac
 
   # 2. Sign in. Response carries the user resource AND a
   #    short-lived bearer — no cookies needed.
