@@ -527,6 +527,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
 
     // Build the outbound request.
     let admin_cookies = inner.current_cookie_header();
+    let admin_bearer = inner.current_token();
     let method_rq = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
         Err(e) => {
@@ -557,7 +558,14 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
             rb = rb.header(name.as_str(), s);
         }
     }
+    // Inject both forms of auth. memos uses different middleware
+    // for different endpoints — most data routes accept either
+    // the cookie or the Bearer, but /api/v1/auth/me is Bearer-only
+    // (verified — it 401s with cookie alone and 200s with
+    // Bearer). Sending both covers every endpoint without us
+    // having to track which is which.
     rb = rb.header("Cookie", &admin_cookies);
+    rb = rb.header("Authorization", format!("Bearer {admin_bearer}"));
     rb = rb.body(body_bytes.clone());
 
     let resp = match rb.send().await {
@@ -580,6 +588,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
                 .unwrap();
         }
         let admin_cookies = inner.current_cookie_header();
+        let admin_bearer = inner.current_token();
         let mut rb = inner.http.request(method_rq, &url);
         for (name, value) in &req_headers {
             let n = name.as_str().to_ascii_lowercase();
@@ -601,6 +610,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
             }
         }
         rb = rb.header("Cookie", &admin_cookies);
+        rb = rb.header("Authorization", format!("Bearer {admin_bearer}"));
         rb = rb.body(body_bytes);
         match rb.send().await {
             Ok(r) => r,
