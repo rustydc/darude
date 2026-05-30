@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="${GRIST_VERSION:-v1.6.2}"
+VERSION="${GRIST_VERSION:-v1.7.14}"
 REPO="https://github.com/gristlabs/grist-core.git"
 TARGET="dist/grist-core"
 
