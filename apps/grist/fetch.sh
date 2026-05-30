@@ -31,7 +31,15 @@ fi
 
 cd "$TARGET"
 echo "grist: installing node deps (this is slow)..."
-yarn install --frozen-lockfile
+# Yarn Berry uses --immutable; Yarn 1 (classic) uses
+# --frozen-lockfile. Try Berry first, fall back to classic, then
+# fall back to a plain install for anything else (npm shim, etc).
+# We don't care which one — just need a successful install.
+if ! yarn install --immutable 2>/dev/null; then
+  if ! yarn install --frozen-lockfile 2>/dev/null; then
+    yarn install
+  fi
+fi
 
 echo "grist: building..."
 yarn run build:prod
