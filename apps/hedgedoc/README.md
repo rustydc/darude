@@ -13,7 +13,7 @@ lists `upstream/`):
 | file                              | purpose                                                                 |
 | --------------------------------- | ----------------------------------------------------------------------- |
 | `darude.app.yaml`                 | manifest — `runtime: command`, HTTP route, share permissions            |
-| `fetch.sh`                        | host-side: clone HedgeDoc @ pinned 1.9.9, patch, `npm install && build` |
+| `fetch.sh`                        | host-side: clone HedgeDoc @ pinned 1.10.8, patch, `yarn install && build`|
 | `start.sh`                        | sandbox launcher: lo-up, generate config, run, socat bridge             |
 | `patches/00-darude-display-name.patch`   | use the proxy's `X-Darude-Display-Name` as the anonymous editor name |
 | `patches/01-darude-single-document.patch` | redirect the grain root to one fixed note (no welcome page)        |
@@ -79,15 +79,24 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   keeps editing sessions alive (same fix as rustpad/wave).
 - **No egress.** Anonymous auth + filesystem uploads + `CMD_USECDN=false`
   need no outbound network, so the grain runs in an empty netns
-  (`egress: false`). `npm install` happens host-side in `fetch.sh`.
+  (`egress: false`). `yarn install` happens host-side in `fetch.sh`.
 
 ## Integration notes
 
-- **webpack 4 + OpenSSL 3.** HedgeDoc 1.9.9 declares `engines.node >=16`
-  and runs fine on current Node, but its frontend still builds with
-  webpack 4, which breaks on OpenSSL 3 (Node 17+). `fetch.sh` sets
-  `--openssl-legacy-provider` on newer Node so the build succeeds; set
-  `HEDGEDOC_NODE_BIN=/path/to/node16` to build under Node 16 instead.
+- **Yarn 4, not npm.** HedgeDoc 1.10.8 ships as a Yarn 4 project
+  (`package.json` `packageManager: yarn@4.x`) and pulls `patch:`-protocol
+  dependencies that npm cannot install (`EUNSUPPORTEDPROTOCOL`). `fetch.sh`
+  therefore drives the repo's own vendored yarn release
+  (`.yarn/releases/yarn-*.cjs`, run via `node`), so no global yarn or
+  corepack is needed on the host. `.yarnrc.yml` sets
+  `nodeLinker: node-modules`, so the result is an ordinary `node_modules`
+  tree that `node app.js` requires at runtime.
+- **webpack 4 + OpenSSL 3.** The frontend still builds with webpack 4,
+  which breaks on OpenSSL 3 (Node 17+). `fetch.sh` sets
+  `--openssl-legacy-provider` on newer Node so the build succeeds. Upstream
+  declares `engines.node >=18`; set `HEDGEDOC_NODE_BIN` to choose the
+  interpreter. Verified end-to-end (`yarn install` + `sqlite3` load +
+  `yarn build`, 130 bundle artifacts) on Node 22.
 - **CSP disabled (`CMD_CSP_ENABLE=false`).** HedgeDoc builds its
   `style-src`/`script-src` as `config.serverURL + '/build/'`. With no
   `CMD_DOMAIN`, `serverURL` is empty, so those collapse to the bare path

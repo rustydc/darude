@@ -3,7 +3,7 @@
 # patches, install deps, and build the webpack frontend bundle under
 # upstream/ for start.sh. Run on the host before launching the grain
 # (same shape as apps/rustpad/fetch.sh and apps/wave/fetch.sh).
-# Re-running is cheap-ish — npm's cache does most of the work, and the
+# Re-running is cheap-ish — yarn's cache does most of the work, and the
 # patch step is idempotent.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -11,14 +11,20 @@ cd "$(dirname "$0")"
 UPSTREAM_URL="https://github.com/hedgedoc/hedgedoc.git"
 UPSTREAM_REV="8f3ac40dee0fab1fad9a09a89db2bcf75b8f7e08"  # tag 1.10.8
 
-# HedgeDoc 1.10.8 declares `engines.node >=18`. Its only stack change
-# from the 1.9.x line is socket.io (v2 -> v4); it still builds with
-# webpack 4 (trips over OpenSSL 3 on Node 17+) and still pins
-# sequelize 5 against connect-session-sequelize 8 (npm 7+ ERESOLVE), so
-# the --openssl-legacy-provider and --legacy-peer-deps workarounds below
-# are still needed. Override the interpreter with HEDGEDOC_NODE_BIN.
+# HedgeDoc 1.10.8 declares `engines.node >=18`. Unlike the 1.9.x line it
+# ships as a Yarn 4 project (package.json `packageManager: yarn@4.x`)
+# and uses `patch:`-protocol dependencies, which npm cannot install
+# (`EUNSUPPORTEDPROTOCOL`) — so we must use yarn. The repo vendors its
+# own yarn release under .yarn/releases, so we invoke that exact binary
+# via node (no global yarn/corepack needed). `nodeLinker: node-modules`
+# in .yarnrc.yml means yarn produces an ordinary node_modules tree that
+# `node app.js` can require at runtime.
+#
+# The frontend still builds with webpack 4, which trips over OpenSSL 3
+# on Node 17+, so we set --openssl-legacy-provider when the interpreter
+# is new enough to need it. Override the interpreter with
+# HEDGEDOC_NODE_BIN.
 NODE_BIN="${HEDGEDOC_NODE_BIN:-${CODIMD_NODE_BIN:-node}}"
-NPM_BIN="${HEDGEDOC_NPM_BIN:-${CODIMD_NPM_BIN:-npm}}"
 node_major="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
 if [ "$node_major" -ge 17 ] 2>/dev/null; then
   echo "hedgedoc: $NODE_BIN is Node $node_major; webpack 4 needs OpenSSL legacy mode." >&2
@@ -55,21 +61,24 @@ fi
     fi
   done
 
+  # Resolve the vendored yarn release the repo pins (yarnPath in
+  # .yarnrc.yml). Running it through $NODE_BIN avoids needing a global
+  # yarn or corepack on the host.
+  YARN_RELEASE="$(ls .yarn/releases/yarn-*.cjs 2>/dev/null | head -n1)"
+  if [ -z "$YARN_RELEASE" ]; then
+    echo "hedgedoc: no vendored yarn under .yarn/releases — upstream layout changed." >&2
+    exit 1
+  fi
+  YARN=("$NODE_BIN" "$YARN_RELEASE")
+
   # Install deps and build the production frontend bundle. HedgeDoc has
   # no separate server build step — `node app.js` runs the sources
   # directly; only the webpack client bundle (public/build) needs
-  # building. The sqlite3 driver is already a bundled dependency, and
-  # schema migrations run automatically at boot (umzug) — so there's no
-  # extra driver install or migrate step here (cf. the codimd port).
-  #
-  # --legacy-peer-deps: HedgeDoc 1.9.9 pins sequelize@5, but its
-  # connect-session-sequelize@7 declares a peer of sequelize@>=6.1.0.
-  # Upstream builds with yarn (which doesn't enforce peer ranges); npm 7+
-  # aborts with ERESOLVE. The peer mismatch is benign here —
-  # connect-session-sequelize 7 works against sequelize 5 in HedgeDoc's
-  # tested tree — so we tell npm to install anyway.
-  "$NPM_BIN" install --legacy-peer-deps
-  "$NPM_BIN" run build
+  # building. The sqlite3 driver is a bundled dependency, and schema
+  # migrations run automatically at boot (umzug) — so there's no extra
+  # driver install or migrate step here.
+  "${YARN[@]}" install --immutable
+  "${YARN[@]}" build
 )
 
 echo "hedgedoc: built upstream/ (deps + webpack bundle)"
