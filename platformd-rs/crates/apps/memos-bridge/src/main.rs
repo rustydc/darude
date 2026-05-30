@@ -50,9 +50,6 @@ use std::rc::Rc;
 const MEMOS_BASE: &str = "http://127.0.0.1:5230";
 const DEFAULT_PAGE_SIZE: u32 = 20;
 const HARD_PAGE_CAP: u32 = 100;
-/// Name memos uses for its session cookie. The value is the same
-/// short-lived JWT the SignIn response returns as `accessToken`.
-const AUTH_COOKIE: &str = "memos.access.token";
 
 type ProxyBody = BoxBody<Bytes, Infallible>;
 
@@ -61,15 +58,23 @@ fn body_from(b: impl Into<Bytes>) -> ProxyBody {
 }
 
 /// Process-wide state: shared HTTP client, admin credentials, and
-/// the current (refreshable) session token. The bridge holds the
+/// the current (refreshable) session state. The bridge holds the
 /// only copy; both the capnp side and the HTTP proxy read it.
 struct Inner {
     http: reqwest::Client,
     admin_user: String,
     admin_pass: String,
-    /// Short-lived bearer / cookie value. Refreshed via sign_in on
-    /// startup and on any 401 from upstream.
+    /// Short-lived bearer for REST calls on the capnp side.
+    /// Refreshed via sign_in on startup and on any 401.
     token: RefCell<String>,
+    /// Full `name=value; name=value` cookie string captured from
+    /// the sign-in response's Set-Cookie headers. memos sets two
+    /// cookies (access + refresh, both HttpOnly); we need both
+    /// pinned on every browser-side proxy hop or the frontend's
+    /// RefreshToken poll fails with "refresh token not found" and
+    /// the UI flips back to the login page even though the API
+    /// calls themselves still succeed against the access cookie.
+    cookie_header: RefCell<String>,
 }
 
 impl Inner {
@@ -81,11 +86,13 @@ impl Inner {
             admin_user,
             admin_pass,
             token: RefCell::new(String::new()),
+            cookie_header: RefCell::new(String::new()),
         })
     }
 
-    /// Sign in as the admin and stash the resulting accessToken.
-    /// Idempotent — calling it again refreshes the token.
+    /// Sign in as the admin and stash both the bearer (for REST)
+    /// and the full Set-Cookie set (for the HTTP proxy).
+    /// Idempotent — calling it again refreshes both.
     async fn sign_in(&self) -> Result<()> {
         let body = serde_json::json!({
             "passwordCredentials": {
@@ -93,27 +100,65 @@ impl Inner {
                 "password": self.admin_pass,
             }
         });
-        let resp: SignInResponse = self
+        let resp = self
             .http
             .post(format!("{MEMOS_BASE}/api/v1/auth/signin"))
             .json(&body)
             .send()
             .await
-            .and_then(|r| r.error_for_status())
-            .context("admin sign-in")?
-            .json()
-            .await
-            .context("parse sign-in response")?;
-        if resp.access_token.is_empty() {
+            .context("admin sign-in send")?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body_bytes = resp.bytes().await.context("read sign-in response")?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "sign-in failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body_bytes)
+            ));
+        }
+        let signin: SignInResponse =
+            serde_json::from_slice(&body_bytes).context("parse sign-in response")?;
+        if signin.access_token.is_empty() {
             return Err(anyhow!("sign-in response had empty accessToken"));
         }
-        *self.token.borrow_mut() = resp.access_token;
-        tracing::debug!("memos-bridge: admin sign-in refreshed");
+
+        // Collect every Set-Cookie response — memos sets at least
+        // memos.access.token + memos.refresh.token, both HttpOnly,
+        // and we need both pinned on the proxy path. Take only the
+        // name=value pair before the first ';' so the proxy can
+        // join them with `; ` for the outgoing Cookie header.
+        let mut cookies: Vec<String> = Vec::new();
+        for h in headers.get_all("set-cookie") {
+            if let Ok(s) = h.to_str() {
+                let nv = s.split(';').next().unwrap_or("").trim();
+                if !nv.is_empty() {
+                    cookies.push(nv.to_string());
+                }
+            }
+        }
+        if cookies.is_empty() {
+            tracing::warn!(
+                "memos-bridge: sign-in returned no Set-Cookie headers; \
+                 the HTTP proxy will not be able to authenticate browser traffic"
+            );
+        }
+        let cookie_header = cookies.join("; ");
+
+        *self.token.borrow_mut() = signin.access_token;
+        *self.cookie_header.borrow_mut() = cookie_header;
+        tracing::debug!(
+            cookies = cookies.len(),
+            "memos-bridge: admin sign-in refreshed"
+        );
         Ok(())
     }
 
     fn current_token(&self) -> String {
         self.token.borrow().clone()
+    }
+
+    fn current_cookie_header(&self) -> String {
+        self.cookie_header.borrow().clone()
     }
 }
 
@@ -420,7 +465,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
     };
 
     // Build the outbound request.
-    let token = inner.current_token();
+    let admin_cookies = inner.current_cookie_header();
     let method_rq = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
         Err(e) => {
@@ -451,7 +496,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
             rb = rb.header(name.as_str(), s);
         }
     }
-    rb = rb.header("Cookie", format!("{AUTH_COOKIE}={token}"));
+    rb = rb.header("Cookie", &admin_cookies);
     rb = rb.body(body_bytes.clone());
 
     let resp = match rb.send().await {
@@ -473,7 +518,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
                 .body(body_from(format!("auth refresh failed: {e}")))
                 .unwrap();
         }
-        let token = inner.current_token();
+        let admin_cookies = inner.current_cookie_header();
         let mut rb = inner.http.request(method_rq, &url);
         for (name, value) in &req_headers {
             let n = name.as_str().to_ascii_lowercase();
@@ -494,7 +539,7 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
                 rb = rb.header(name.as_str(), s);
             }
         }
-        rb = rb.header("Cookie", format!("{AUTH_COOKIE}={token}"));
+        rb = rb.header("Cookie", &admin_cookies);
         rb = rb.body(body_bytes);
         match rb.send().await {
             Ok(r) => r,
