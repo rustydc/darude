@@ -91,6 +91,40 @@ done
 # JSON parsing via jq (installed by scripts/setup-ubuntu.sh) —
 # the response shapes are nested enough that grep is fragile.
 if [ ! -f "$ADMIN_TOKEN_FILE" ]; then
+  # MEMOS_NUKE=1 → wipe the memos sqlite + the prior admin
+  # creds before bootstrap. Use to recover when a previous
+  # bootstrap created a user but didn't finish persisting the
+  # token — the sqlite then holds a user whose password we
+  # have, but the password may not match (different randomness
+  # on each run unless .admin-pass also persists). Safe on
+  # first-run; destroys all memos data otherwise.
+  if [ -n "${MEMOS_NUKE:-}" ]; then
+    echo "memos: MEMOS_NUKE=1 — wiping memos state in $MEMOS_DATA"
+    rm -f "$MEMOS_DATA/memos_prod.db" \
+          "$MEMOS_DATA/memos_prod.db-shm" \
+          "$MEMOS_DATA/memos_prod.db-wal" \
+          "$ADMIN_PASS_FILE"
+    # Re-seed the admin password so create + sign-in use the
+    # same value against the now-empty db.
+    head -c 16 /dev/urandom | xxd -p > "$ADMIN_PASS_FILE"
+    chmod 600 "$ADMIN_PASS_FILE"
+    ADMIN_PASS="$(cat "$ADMIN_PASS_FILE")"
+    # Memos already booted against the now-deleted db; restart
+    # it so it picks up the empty file.
+    kill "$MEMOS_PID" 2>/dev/null || true
+    wait "$MEMOS_PID" 2>/dev/null || true
+    "$MEMOS_BIN" --addr 127.0.0.1 --port "$PORT" --data "$MEMOS_DATA" &
+    MEMOS_PID=$!
+    for i in $(seq 1 60); do
+      if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then break; fi
+      if ! kill -0 $MEMOS_PID 2>/dev/null; then
+        echo "memos: server died after nuke before binding :$PORT" >&2
+        exit 1
+      fi
+      sleep 0.5
+    done
+  fi
+
   # v0.29 auth surface (verified against the proto):
   #   - Sign-up:    POST /api/v1/users  body: { user: {...} }
   #   - Sign-in:    POST /api/v1/auth/signin
@@ -122,6 +156,12 @@ if [ ! -f "$ADMIN_TOKEN_FILE" ]; then
   SHORT_BEARER=$(echo "$SIGNIN" | jq -r '.accessToken // empty')
   if [ -z "$USER_RESOURCE" ] || [ -z "$SHORT_BEARER" ]; then
     echo "memos: sign-in failed: $SIGNIN" >&2
+    echo "memos: This usually means memos' sqlite has a user with a" >&2
+    echo "       password that doesn't match $ADMIN_PASS_FILE." >&2
+    echo "       Either delete the file and the memos db inside" >&2
+    echo "       \$MEMOS_DATA and let bootstrap recreate them, or" >&2
+    echo "       re-launch the grain with the MEMOS_NUKE=1 env var" >&2
+    echo "       set in the manifest to do the same automatically." >&2
     exit 1
   fi
 
