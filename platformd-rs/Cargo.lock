@@ -489,6 +489,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-grist-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-llm-enforcer"
 version = "0.0.0"
 dependencies = [
@@ -530,6 +549,25 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "darude-memos-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
  "reqwest",
  "serde",
  "serde_json",
@@ -608,6 +646,7 @@ dependencies = [
  "darude-wire",
  "futures",
  "operational-transform",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -2082,6 +2121,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "regex"
+version = "1.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e10754a14b9137dd7b1e3e5b0493cc9171fdd105e0ab477f51b72e7f3ac0e276"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

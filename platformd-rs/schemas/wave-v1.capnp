@@ -4,13 +4,16 @@
 # capnp-rpc on /darude/run/cap.sock and HTTP on 127.0.0.1:9898 over
 # the grain's loopback.
 #
-# Identity model: every call carries a participant id. The bridge
-# attaches it as X-Darude-Username when calling Wave; Wave's
-# DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
+# Identity model: every call carries a participant id, but the cap
+# itself has it pre-bound at session-handshake time. The bridge
+# attaches the participant as X-Darude-Username when calling Wave;
+# Wave's DarudeAuthFilter (in apps/wave/bridge-java) auto-creates the
 # account and sets the session principal, so the call is attributed
-# to that user in Wave's audit trail. Use withParticipant() to mint
-# a child caretaker that pre-binds the participant — the same shape
-# as llm.chat.v1's withTag().
+# to that user in Wave's audit trail. The platform's powerbox-offer
+# flow dials the bridge's session.sock with (Principal, rights); the
+# bridge returns a wave.v1 cap whose participant is the principal's
+# username. withParticipant remains for in-process callers who want
+# to mint child caps explicitly.
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ChangeListener = import "change-listener.capnp".ChangeListener;

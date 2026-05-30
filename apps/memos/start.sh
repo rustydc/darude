@@ -1,0 +1,136 @@
+#!/bin/bash
+# Memos launcher inside the darude sandbox.
+#
+#   1. bring up loopback in the per-instance netns.
+#   2. ensure the seed admin + access token are stashed (first-run
+#      bootstrap: register the host user via the public signup
+#      endpoint, then call /api/v1/auth/sign-in to get a bearer).
+#   3. launch memos pointed at /darude/state for storage.
+#   4. wait for memos to bind :5230, then spawn memos-bridge so it
+#      can dial outbound REST safely.
+#   5. expose memos via socat UDS↔TCP on $DARUDE_HTTP_SOCKET.
+#
+# Authority: { secret: admin-token, egress: false }. Loopback only
+# inside the grain's netns; no external network.
+
+set -e
+
+APP=/darude/workspace/apps/memos
+MEMOS_BIN="$APP/dist/memos"
+MEMOS_BRIDGE=/darude/workspace/platformd-rs/target/release/memos-bridge
+PORT=5230
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "memos: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -x "$MEMOS_BIN" ]; then
+  echo "memos: binary missing at $MEMOS_BIN. Run 'pnpm --filter @darude/memos fetch'." >&2
+  exit 1
+fi
+
+# --- 1. lo up ---
+/sbin/ip link set lo up
+
+# --- 2. seed admin + token ---
+# Memos stores its sqlite db under MEMOS_MODE/data. We pin it to
+# /darude/state so the grain's state survives hibernation/restart.
+export MEMOS_MODE=prod
+export MEMOS_DATA=/darude/state
+
+ADMIN_TOKEN_FILE="$MEMOS_DATA/.admin-token"
+ADMIN_USER=darude-admin
+# Generated once at install; persists across grain restarts. We
+# trust the filesystem secrecy of /darude/state, which the sandbox
+# scopes to this instance.
+ADMIN_PASS_FILE="$MEMOS_DATA/.admin-pass"
+
+mkdir -p "$MEMOS_DATA"
+if [ ! -f "$ADMIN_PASS_FILE" ]; then
+  # First-run: generate the admin password. Memos requires >= 3
+  # chars; 32 hex chars from /dev/urandom is plenty.
+  head -c 16 /dev/urandom | xxd -p > "$ADMIN_PASS_FILE"
+  chmod 600 "$ADMIN_PASS_FILE"
+fi
+ADMIN_PASS="$(cat "$ADMIN_PASS_FILE")"
+
+# --- 3. launch memos ---
+"$MEMOS_BIN" --mode prod --addr 127.0.0.1:$PORT --port $PORT \
+  --data "$MEMOS_DATA" &
+MEMOS_PID=$!
+
+# Wait for memos to bind :5230.
+for i in $(seq 1 60); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $MEMOS_PID 2>/dev/null; then
+    echo "memos: process exited before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# Bootstrap admin on first run. Memos exposes signup as POST
+# /api/v1/auth/sign-up while there are zero users; once any user
+# exists, it requires HOST auth. So this either succeeds (first
+# launch) or returns "already registered" (subsequent), both fine.
+if [ ! -f "$ADMIN_TOKEN_FILE" ]; then
+  curl -sS -o /dev/null -X POST "http://127.0.0.1:$PORT/api/v1/auth/sign-up" \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}" || true
+  # Sign in to get a session cookie, then call accessTokens to
+  # mint a long-lived bearer. We capture the bearer to a file the
+  # bridge reads via env.
+  SIGNIN=$(curl -sS -c /tmp/memos-cookies -X POST \
+    "http://127.0.0.1:$PORT/api/v1/auth/sign-in" \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}")
+  USER_RESOURCE=$(echo "$SIGNIN" | grep -o '"name":"users/[0-9]*"' | head -1 \
+    | sed 's/"name":"//; s/"//')
+  if [ -z "$USER_RESOURCE" ]; then
+    echo "memos: failed to extract user resource from sign-in response: $SIGNIN" >&2
+    exit 1
+  fi
+  TOKEN_JSON=$(curl -sS -b /tmp/memos-cookies -X POST \
+    "http://127.0.0.1:$PORT/api/v1/$USER_RESOURCE/accessTokens" \
+    -H "Content-Type: application/json" \
+    -d '{"description":"darude-bridge","expiresAt":null}')
+  ACCESS_TOKEN=$(echo "$TOKEN_JSON" | grep -o '"accessToken":"[^"]*"' \
+    | head -1 | sed 's/"accessToken":"//; s/"//')
+  if [ -z "$ACCESS_TOKEN" ]; then
+    echo "memos: failed to mint access token: $TOKEN_JSON" >&2
+    exit 1
+  fi
+  echo -n "$ACCESS_TOKEN" > "$ADMIN_TOKEN_FILE"
+  chmod 600 "$ADMIN_TOKEN_FILE"
+  rm -f /tmp/memos-cookies
+fi
+
+# --- 4. launch memos-bridge ---
+if [ -x "$MEMOS_BRIDGE" ]; then
+  DARUDE_MEMOS_ADMIN_TOKEN="$(cat "$ADMIN_TOKEN_FILE")" \
+    "$MEMOS_BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "memos: bridge binary missing at $MEMOS_BRIDGE; memos.v1 will not be served." >&2
+  echo "memos: (run 'cd platformd-rs && cargo build --release -p darude-memos-bridge')" >&2
+  BRIDGE_PID=
+fi
+
+# --- 5. socat UDS↔TCP for the HTTP UI ---
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+# If any child dies, take the others down so the supervisor sees
+# the whole grain go down (same pattern wave uses).
+if [ -n "$BRIDGE_PID" ]; then
+  wait -n $MEMOS_PID $SOCAT_PID $BRIDGE_PID
+  kill $MEMOS_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+else
+  wait -n $MEMOS_PID $SOCAT_PID
+  kill $MEMOS_PID $SOCAT_PID 2>/dev/null || true
+fi

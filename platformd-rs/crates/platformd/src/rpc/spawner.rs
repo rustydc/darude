@@ -32,9 +32,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::bootstrap::mint_caretaker;
+use super::generic_caretaker::mint_caretaker;
 use super::lazy_provider::{InstanceStarter, LazyProvider};
-use super::providers::ProvidersRegistry;
+use super::session_pool::{PrincipalKey, SessionPool};
 
 /// How long to wait for a freshly-spawned grain to register its
 /// provided interface in the providers registry. Spawn waits
@@ -46,7 +46,7 @@ const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct SpawnImpl {
     pub db: Db,
     pub broker: Arc<Broker>,
-    pub providers: ProvidersRegistry,
+    pub sessions: Rc<SessionPool>,
     pub starter: Rc<dyn InstanceStarter>,
     pub data_dir: PathBuf,
     /// The grain that holds this Spawn cap. New instances are
@@ -110,7 +110,7 @@ impl spawn::Server for SpawnImpl {
 
         let db = self.db.clone();
         let broker = self.broker.clone();
-        let providers = self.providers.clone();
+        let sessions = self.sessions.clone();
         let starter = self.starter.clone();
         let data_dir = self.data_dir.clone();
         let spawner_id = self.spawner_instance_id.clone();
@@ -121,7 +121,7 @@ impl spawn::Server for SpawnImpl {
             do_spawn(
                 db,
                 broker,
-                providers,
+                sessions,
                 starter,
                 data_dir,
                 spawner_id,
@@ -142,7 +142,7 @@ impl spawn::Server for SpawnImpl {
 async fn do_spawn(
     db: Db,
     broker: Arc<Broker>,
-    providers: ProvidersRegistry,
+    sessions: Rc<SessionPool>,
     starter: Rc<dyn InstanceStarter>,
     data_dir: PathBuf,
     spawner_id: String,
@@ -210,20 +210,32 @@ async fn do_spawn(
         .await
         .with_context(|| format!("start_instance {}", inst.instance_id))?;
 
-    // 5. Wait for the provider to register `interface`. Spawn's
-    //    contract is "the returned cap is usable now," so we
-    //    block here rather than rely on lazy-resolve.
-    let _ready = providers
-        .resolve(&inst.instance_id, &interface, SPAWN_READY_TIMEOUT)
+    // 5. Open the new grain's owner session so its `interface`
+    //    provide is reachable (and warm) by the time spawn returns.
+    //    Spawn's contract is "the returned cap is usable now"; we
+    //    block on session bring-up rather than rely on lazy-resolve
+    //    so the first method through the cap doesn't pay the
+    //    handshake cost.
+    let spawner_principal = PrincipalKey {
+        username: spawner_id.clone(),
+        display_name: String::new(),
+    };
+    let entry = sessions
+        .get_or_open(&inst.instance_id, &spawner_principal, &[], &starter)
         .await
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "spawned instance {} did not register {} within {}s",
-                inst.instance_id,
-                interface,
-                SPAWN_READY_TIMEOUT.as_secs(),
+        .with_context(|| {
+            format!(
+                "spawned instance {} did not bring up its session listener",
+                inst.instance_id
             )
         })?;
+    if entry.get(&interface).is_none() {
+        return Err(anyhow::anyhow!(
+            "spawned instance {} did not provide {} on its owner session",
+            inst.instance_id,
+            interface
+        ));
+    }
 
     // 6. Record the ownership grant. parent_id = spawner's Spawn
     //    authority cap so transitive sever works: revoke the
@@ -232,11 +244,11 @@ async fn do_spawn(
     let new_cap_id = broker.grant_capability(&GrantParams {
         subject_id: spawner_id.clone(),
         object_id: inst.instance_id.clone(),
-        interface: interface.clone(),
         rights: vec![],
         parent_id: Some(authority_cap_id),
         logical: None,
         display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),
+        offerer_username: None,
     })?;
 
     // 7. Build a caretaker pointing at the new instance's
@@ -247,11 +259,11 @@ async fn do_spawn(
         id: new_cap_id,
         subject_id: spawner_id.clone(),
         object_id: inst.instance_id.clone(),
-        interface: interface.clone(),
         rights_json: "[]".into(),
         parent_id: None,
         logical: None,
         display_tag: None,
+        offerer_username: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -259,10 +271,15 @@ async fn do_spawn(
     let lp = LazyProvider::direct(
         inst.instance_id.clone(),
         interface.clone(),
-        providers.clone(),
         starter.clone(),
+        sessions.clone(),
+        PrincipalKey {
+            username: spawner_id.clone(),
+            display_name: String::new(),
+        },
+        Vec::new(),
     );
-    let hook = mint_caretaker(&broker, &cap_row, &spawner_id, &session_id, lp)
+    let hook = mint_caretaker(&broker, &cap_row, &interface, &spawner_id, &session_id, lp)
         .ok_or_else(|| anyhow::anyhow!("mint_caretaker returned None"))?;
 
     let mut r = results.get();

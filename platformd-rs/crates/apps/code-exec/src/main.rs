@@ -31,53 +31,146 @@ use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
-use darude_runtime::{code_exec_v1, connect_to_platform};
+use darude_runtime::code_exec_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use monty::{DictPairs, MontyObject, MontyRun, NoLimitTracker, PrintWriter, RunProgress};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-/// A single capability injected into the sandbox: an opaque client hook
-/// plus the introspected interface that says how to call it.
+/// A single capability accessible inside the sandbox: an opaque
+/// client hook plus the introspected interface that says how to call
+/// it. Initial caps come from the static `requires` set + the tools
+/// the agent forwarded on the `run()` call. Caps returned from
+/// dispatched method calls are also added here on the fly — they get
+/// a fresh handle, become a script-side dataclass, and can be either
+/// used within the script or returned to the host as part of the
+/// final value.
 struct InjectedCap {
-    /// Name the script reaches it by (the Monty global).
+    /// Name the script reaches it by (the Monty global / dataclass
+    /// type name).
     name: String,
     hook: Box<dyn ClientHook>,
     interface_id: u64,
     iface: InterfaceInfo,
+    /// CGR bytes for this cap's interface, needed to package the cap
+    /// as an OpaqueCap when returning it to the host. Empty when we
+    /// couldn't find them (the cap is still callable from this
+    /// script, but won't survive being forwarded across the boundary).
+    schema_bytes: Vec<u8>,
 }
 
 /// The caps available to a script, plus the schema cache they were
-/// introspected from. A cap's index here is its Monty dataclass
+/// introspected from. A cap's index in `caps` is its Monty dataclass
 /// `type_id`, so a MethodCall's self-arg routes back to the right cap.
+///
+/// Caps appended mid-script (from method returns) get handles past
+/// the initial set; `caps` is wrapped in a RefCell because dispatch
+/// borrows the set immutably while async-awaiting the upstream
+/// call, then needs to mutate it when the result contains caps.
 struct CapSet {
     cache: SchemaCache,
-    caps: Vec<InjectedCap>,
+    caps: RefCell<Vec<InjectedCap>>,
+    /// Interface id → CGR bytes for every interface we've loaded.
+    /// Lets `try_register_returned_cap` look up bytes for a cap
+    /// returned by a method call (we know its interface_id; we need
+    /// the bytes to package it as an OpaqueCap).
+    schemas_by_id: RefCell<HashMap<u64, Vec<u8>>>,
 }
 
 impl CapSet {
     fn new() -> Self {
-        Self { cache: SchemaCache::new(), caps: Vec::new() }
+        Self {
+            cache: SchemaCache::new(),
+            caps: RefCell::new(Vec::new()),
+            schemas_by_id: RefCell::new(HashMap::new()),
+        }
     }
 
     /// Registers a cap under the Monty name `monty_name`, loading and
     /// introspecting `interface`'s schema (e.g. "web.fetch.v1") from the
-    /// darude-wire registry.
-    fn add(&mut self, monty_name: &str, interface: &str, hook: Box<dyn ClientHook>) -> Result<()> {
+    /// darude-wire registry. For the static `requires` set whose
+    /// schema names are compile-time known.
+    fn add(&self, monty_name: &str, interface: &str, hook: Box<dyn ClientHook>) -> Result<()> {
         let (interface_id, schema) = darude_wire::schema_for_interface(interface)
             .ok_or_else(|| anyhow::anyhow!("unknown interface `{interface}`"))?;
         self.cache.load(schema)?;
         let iface = self.cache.interface(interface_id)?;
-        self.caps.push(InjectedCap { name: monty_name.to_string(), hook, interface_id, iface });
+        self.schemas_by_id.borrow_mut().insert(interface_id, schema.to_vec());
+        self.caps.borrow_mut().push(InjectedCap {
+            name: monty_name.to_string(),
+            hook,
+            interface_id,
+            iface,
+            schema_bytes: schema.to_vec(),
+        });
         Ok(())
     }
 
-    fn names(&self) -> Vec<String> {
-        self.caps.iter().map(|c| c.name.clone()).collect()
+    /// Registers a cap whose schema arrives inline (the OpaqueCap path):
+    /// the agent passes a cap from its current set as one of the tools
+    /// on a `run()` call, and the schema bytes ride along on the wire
+    /// rather than coming from the darude-wire registry. Used for
+    /// per-call additions.
+    fn add_with_schema(
+        &self,
+        monty_name: &str,
+        interface_id: u64,
+        hook: Box<dyn ClientHook>,
+        schema_bytes: &[u8],
+    ) -> Result<()> {
+        if !schema_bytes.is_empty() {
+            self.cache.load(schema_bytes)?;
+            self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.to_vec());
+        }
+        let iface = self.cache.interface(interface_id)?;
+        self.caps.borrow_mut().push(InjectedCap {
+            name: monty_name.to_string(),
+            hook,
+            interface_id,
+            iface,
+            schema_bytes: schema_bytes.to_vec(),
+        });
+        Ok(())
     }
 
-    fn dataclasses(&self) -> Vec<MontyObject> {
+    /// Try to register a cap returned by a method dispatch. Looks up
+    /// its schema bytes (from `schemas_by_id` if a sibling cap of the
+    /// same interface was already loaded, otherwise from the
+    /// darude_wire static registry). Returns the new handle on
+    /// success or None when we don't know how to introspect the
+    /// interface — in that case the script gets None for that field
+    /// (current pre-fix behavior).
+    fn try_register_returned_cap(&self, hook: Box<dyn ClientHook>, interface_id: u64) -> Option<u64> {
+        // Resolve schema bytes.
+        let schema_bytes = {
+            let by_id = self.schemas_by_id.borrow();
+            by_id.get(&interface_id).cloned()
+        }
+        .or_else(|| darude_wire::schema_for_interface_id(interface_id).map(|b| b.to_vec()))?;
+        // Load (idempotent if already in cache).
+        self.cache.load(&schema_bytes).ok()?;
+        let iface = self.cache.interface(interface_id).ok()?;
+        let name = interface_short_name(&self.cache, interface_id);
+        let mut caps = self.caps.borrow_mut();
+        let handle = caps.len() as u64;
+        self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.clone());
+        caps.push(InjectedCap { name, hook, interface_id, iface, schema_bytes });
+        Some(handle)
+    }
+
+    /// Initial set of dataclass names that show up as globals in
+    /// the script. Mid-script-registered caps don't get a global —
+    /// they're accessed through whatever variable the script bound
+    /// the dispatch result to.
+    fn initial_names(&self) -> Vec<String> {
+        self.caps.borrow().iter().map(|c| c.name.clone()).collect()
+    }
+
+    fn initial_dataclasses(&self) -> Vec<MontyObject> {
         self.caps
+            .borrow()
             .iter()
             .enumerate()
             .map(|(i, c)| cap_dataclass(&c.name, i as u64))
@@ -85,11 +178,45 @@ impl CapSet {
     }
 }
 
+/// Best-effort short name for the interface: the segment after the
+/// last `:` in the schema's display name (e.g.
+/// "text-writer.capnp:TextWriter" → "TextWriter"). Used as the
+/// Monty dataclass type name for caps registered mid-script.
+fn interface_short_name(cache: &SchemaCache, interface_id: u64) -> String {
+    let Some(node) = cache.loader().get_node(interface_id) else {
+        return "cap".to_string();
+    };
+    let Ok(name) = node.get_display_name() else {
+        return "cap".to_string();
+    };
+    let Ok(s) = name.to_str() else {
+        return "cap".to_string();
+    };
+    let prefix = node.get_display_name_prefix_length() as usize;
+    if prefix > 0 && prefix <= s.len() {
+        return s[prefix..].to_string();
+    }
+    if let Some(pos) = s.rfind(':') {
+        return s[pos + 1..].to_string();
+    }
+    s.to_string()
+}
+
+/// A statically-required cap held by the grain between calls. We
+/// re-add these into a fresh CapSet on every `run()` so each script
+/// gets its own SchemaCache (no leakage between callers, no
+/// long-running cache growth).
+struct StaticCap {
+    monty_name: String,
+    interface: String,
+    hook: Box<dyn ClientHook>,
+}
+
 struct CodeExec {
-    /// Lazily filled after the handshake (the caps arrive in our
-    /// `requires`, which we only have post-handshake — so the server is
-    /// constructed first and the cell populated once connected).
-    caps: Rc<RefCell<Option<Rc<CapSet>>>>,
+    /// Filled at handshake from the grain's `requires` set. Each
+    /// run() builds a fresh CapSet from these plus the per-call
+    /// OpaqueCaps in the request.
+    static_caps: Rc<RefCell<Vec<StaticCap>>>,
 }
 
 impl code_exec_v1::Server for CodeExec {
@@ -98,16 +225,63 @@ impl code_exec_v1::Server for CodeExec {
         params: code_exec_v1::RunParams,
         mut results: code_exec_v1::RunResults,
     ) -> Promise<(), capnp::Error> {
-        let script = pry!(pry!(pry!(params.get()).get_script()).to_str()).to_string();
-        let caps = match self.caps.borrow().as_ref() {
-            Some(c) => c.clone(),
-            None => {
+        let p = pry!(params.get());
+        let script = pry!(pry!(p.get_script()).to_str()).to_string();
+
+        // Build a per-call CapSet: static `requires` set + the
+        // OpaqueCaps the agent chose to forward in this call.
+        let set = CapSet::new();
+        for sc in self.static_caps.borrow().iter() {
+            if let Err(e) = set.add(&sc.monty_name, &sc.interface, sc.hook.add_ref()) {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error("code-exec: no caps wired");
+                resp.set_error(&format!("code-exec: static cap `{}`: {e}", sc.monty_name));
                 return Promise::ok(());
             }
-        };
+        }
+        let tools = pry!(p.get_tools());
+        tracing::info!(
+            script_len = script.len(),
+            tools_count = tools.len(),
+            "code-exec run: received params"
+        );
+        for i in 0..tools.len() {
+            let oc = tools.get(i);
+            let interface_id = oc.get_interface_id();
+            let label = pry!(pry!(oc.get_label()).to_str()).to_string();
+            let schema_bytes = pry!(oc.get_schema()).to_vec();
+            tracing::info!(
+                i, label = %label, iface_id = format!("{:#x}", interface_id),
+                schema_len = schema_bytes.len(),
+                "code-exec run: tools[{i}] header"
+            );
+            let carrier: darude_runtime::accept_cap::Client = match oc
+                .get_cap()
+                .get_as_capability()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(i, label = %label, "code-exec run: tools[{i}] cap is null/bad: {e}");
+                    let mut resp = results.get().init_resp();
+                    resp.set_ok(false);
+                    resp.set_error(&format!(
+                        "code-exec: tools[{i}] (`{label}`) cap is null/bad: {e}"
+                    ));
+                    return Promise::ok(());
+                }
+            };
+            let hook = carrier.into_client_hook();
+            let name = if label.is_empty() { format!("cap{i}") } else { label };
+            if let Err(e) = set.add_with_schema(&name, interface_id, hook, &schema_bytes) {
+                let mut resp = results.get().init_resp();
+                resp.set_ok(false);
+                resp.set_error(&format!("code-exec: tools[{i}] (`{name}`): {e}"));
+                return Promise::ok(());
+            }
+        }
+
+        let caps = Rc::new(set);
+        let caps_for_resp = caps.clone();
         Promise::from_future(async move {
             let out = drive(script, caps).await;
             let mut resp = results.get().init_resp();
@@ -115,6 +289,33 @@ impl code_exec_v1::Server for CodeExec {
             resp.set_result(&out.result);
             resp.set_stdout(&out.stdout);
             resp.set_error(&out.error);
+            // Write the cap returns. Each entry is an OpaqueCap with
+            // (interface_id, label, schema, cap). The provider
+            // receives these via its usual is_opaque_cap detection in
+            // result_to_json, registers each as a new cap-ref, and
+            // surfaces them to the model alongside the result text.
+            let mut rc_b = resp.init_return_caps(out.return_caps.len() as u32);
+            let caps_vec = caps_for_resp.caps.borrow();
+            for (i, handle) in out.return_caps.iter().enumerate() {
+                let injected = match caps_vec.get(*handle as usize) {
+                    Some(c) => c,
+                    None => {
+                        tracing::warn!("return_cap handle {handle} out of range");
+                        continue;
+                    }
+                };
+                if injected.schema_bytes.is_empty() {
+                    tracing::warn!(
+                        cap = %injected.name,
+                        "return_cap has no schema bytes; receiver won't be able to dispatch"
+                    );
+                }
+                let mut oc = rc_b.reborrow().get(i as u32);
+                oc.set_interface_id(injected.interface_id);
+                oc.set_label(&injected.name);
+                oc.set_schema(&injected.schema_bytes);
+                oc.reborrow().init_cap().set_as_capability(injected.hook.add_ref());
+            }
             Ok(())
         })
     }
@@ -123,17 +324,24 @@ impl code_exec_v1::Server for CodeExec {
 #[derive(Default)]
 struct Outcome {
     ok: bool,
+    /// Script's return value formatted as text. Caps embedded in the
+    /// return value show up as "<cap:N>" placeholders, with N
+    /// indexing into `return_caps`.
     result: String,
     stdout: String,
     error: String,
+    /// Handles into `CapSet::caps` for caps the script returned.
+    /// These get packaged as OpaqueCaps in the run handler — the
+    /// agent receives them as freshly-mintable cap-refs.
+    return_caps: Vec<u64>,
 }
 
 /// Drive the Monty script to completion, routing cap method calls to
 /// capnp. Single-threaded: Monty's sync pause/resume interleaves with
 /// our `.await`ed capnp calls on the LocalSet.
 async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
-    let objs = caps.dataclasses();
-    let runner = match MontyRun::new(script, "agent.py", caps.names()) {
+    let objs = caps.initial_dataclasses();
+    let runner = match MontyRun::new(script, "agent.py", caps.initial_names()) {
         Ok(r) => r,
         Err(e) => {
             return Outcome { ok: false, error: format!("compile error: {e}"), ..Default::default() }
@@ -147,7 +355,18 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
     loop {
         match progress {
             RunProgress::Complete(v) => {
-                return Outcome { ok: true, result: format!("{v}"), stdout, error: String::new() }
+                // Walk the script's return value: build the text
+                // representation and collect any cap dataclasses
+                // along the way as cap returns.
+                let mut return_caps = Vec::new();
+                let result = format_with_caps(&v, &caps, &mut return_caps);
+                return Outcome {
+                    ok: true,
+                    result,
+                    stdout,
+                    error: String::new(),
+                    return_caps,
+                };
             }
             RunProgress::FunctionCall(call) => match dispatch(&call, &caps).await {
                 Ok(val) => {
@@ -172,6 +391,47 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
     }
 }
 
+/// Walks a Monty value tree, formatting it as a text repr while
+/// collecting any cap dataclasses along the way. Each cap encountered
+/// becomes a "<cap:N>" placeholder in the text and gets its handle
+/// appended to `found` (the handle is its index in `caps.caps`).
+fn format_with_caps(v: &MontyObject, caps: &CapSet, found: &mut Vec<u64>) -> String {
+    match v {
+        MontyObject::Dataclass { type_id, name, .. } => {
+            // Is this handle in the CapSet? If so, it's a cap.
+            let is_cap = caps.caps.borrow().get(*type_id as usize).is_some();
+            if is_cap {
+                let idx = found.len();
+                found.push(*type_id);
+                return format!("<cap:{idx}:{name}>");
+            }
+            format!("{v}")
+        }
+        MontyObject::List(items) => {
+            let parts: Vec<String> = items.iter().map(|x| format_with_caps(x, caps, found)).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        MontyObject::Tuple(items) => {
+            let parts: Vec<String> = items.iter().map(|x| format_with_caps(x, caps, found)).collect();
+            if parts.len() == 1 {
+                format!("({},)", parts[0])
+            } else {
+                format!("({})", parts.join(", "))
+            }
+        }
+        MontyObject::Dict(pairs) => {
+            let parts: Vec<String> = (pairs)
+                .into_iter()
+                .map(|(k, val)| {
+                    format!("{}: {}", format_with_caps(k, caps, found), format_with_caps(val, caps, found))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        _ => format!("{v}"),
+    }
+}
+
 fn cap_dataclass(iface: &str, handle: u64) -> MontyObject {
     MontyObject::Dataclass {
         name: iface.to_string(),
@@ -184,7 +444,10 @@ fn cap_dataclass(iface: &str, handle: u64) -> MontyObject {
 
 /// Route a Monty MethodCall to the capnp cap it targets, dispatching the
 /// method dynamically against the loaded schema and marshalling the
-/// result back into a Monty object.
+/// result back into a Monty object. Caps in the result get registered
+/// in the CapSet (with fresh handles) and surface as Monty dataclasses
+/// so the script can both call methods on them and return them to the
+/// host.
 async fn dispatch<T: monty::ResourceTracker>(
     call: &monty::FunctionCall<T>,
     caps: &CapSet,
@@ -193,36 +456,67 @@ async fn dispatch<T: monty::ResourceTracker>(
         Some(MontyObject::Dataclass { type_id, .. }) => *type_id,
         _ => return Err(format!("`{}` is not a cap method call", call.function_name)),
     };
-    let cap = caps
-        .caps
-        .get(recv as usize)
-        .ok_or_else(|| format!("unknown cap handle {recv}"))?;
-    let method = cap
-        .iface
-        .method(&call.function_name)
-        .ok_or_else(|| format!("`{}` has no method `{}`", cap.name, call.function_name))?;
-    let param_schema = caps
-        .cache
-        .struct_schema(method.param_type_id)
-        .ok_or_else(|| format!("param schema for `{}` not loaded", call.function_name))?;
-    let result_schema = caps
-        .cache
-        .struct_schema(method.result_type_id)
-        .ok_or_else(|| format!("result schema for `{}` not loaded", call.function_name))?;
+    // Snapshot the cap's static info while we hold the borrow, then
+    // drop it so dispatch's await + any cap-returning result can
+    // remutate the CapSet.
+    let (cap_name, hook, interface_id, method, param_schema, result_schema) = {
+        let caps_vec = caps.caps.borrow();
+        let cap = caps_vec
+            .get(recv as usize)
+            .ok_or_else(|| format!("unknown cap handle {recv}"))?;
+        let method = cap
+            .iface
+            .method(&call.function_name)
+            .ok_or_else(|| format!("`{}` has no method `{}`", cap.name, call.function_name))?
+            .clone();
+        let param_schema = caps
+            .cache
+            .struct_schema(method.param_type_id)
+            .ok_or_else(|| format!("param schema for `{}` not loaded", call.function_name))?;
+        let result_schema = caps
+            .cache
+            .struct_schema(method.result_type_id)
+            .ok_or_else(|| format!("result schema for `{}` not loaded", call.function_name))?;
+        (
+            cap.name.clone(),
+            cap.hook.add_ref(),
+            cap.interface_id,
+            method,
+            param_schema,
+            result_schema,
+        )
+    };
 
     let args = build_args(param_schema, call)?;
+    let started = std::time::Instant::now();
+    tracing::info!(
+        cap = %cap_name, method = %call.function_name,
+        "code-exec dispatch: start"
+    );
     let result = introspect::dynamic_call(
-        &*cap.hook,
-        cap.interface_id,
-        method,
+        &*hook,
+        interface_id,
+        &method,
         param_schema,
         result_schema,
         &args,
     )
     .await
-    .map_err(|e| format!("{}.{} failed: {e}", cap.name, call.function_name))?;
+    .map_err(|e| {
+        tracing::warn!(
+            cap = %cap_name, method = %call.function_name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "code-exec dispatch: failed: {e}"
+        );
+        format!("{cap_name}.{} failed: {e}", call.function_name)
+    })?;
+    tracing::info!(
+        cap = %cap_name, method = %call.function_name,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "code-exec dispatch: done"
+    );
 
-    Ok(value_to_monty(&unwrap_result(result_schema, result)))
+    Ok(value_to_monty(&unwrap_result(result_schema, result), caps))
 }
 
 /// Builds the parameter `Value` for a call. If the method's parameter
@@ -312,7 +606,7 @@ fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
     })
 }
 
-fn value_to_monty(v: &Value) -> MontyObject {
+fn value_to_monty(v: &Value, caps: &CapSet) -> MontyObject {
     match v {
         Value::Null => MontyObject::None,
         Value::Bool(b) => MontyObject::Bool(*b),
@@ -322,15 +616,41 @@ fn value_to_monty(v: &Value) -> MontyObject {
         Value::Text(s) => MontyObject::String(s.clone()),
         Value::Data(d) => MontyObject::Bytes(d.clone()),
         Value::Enum(s) => MontyObject::String(s.clone()),
-        Value::List(items) => MontyObject::List(items.iter().map(value_to_monty).collect()),
-        // code-exec's tools don't return caps; surface any cap-typed
-        // result field as None rather than try to model a live cap in
-        // the script. (The agent provider is the cap-aware consumer.)
-        Value::Cap(_) => MontyObject::None,
+        Value::List(items) => {
+            MontyObject::List(items.iter().map(|x| value_to_monty(x, caps)).collect())
+        }
+        // A cap returned from a method: register it as a fresh entry
+        // in the CapSet (so the script can dispatch methods on it and
+        // can return it to the host) and surface as a dataclass with
+        // the new handle. If we don't know how to introspect the
+        // interface (no schema bytes recorded for it), we still drop
+        // to None — the script gets a "this cap isn't usable" signal
+        // rather than a broken object.
+        Value::Cap(c) => {
+            let interface_id = c.interface_id();
+            match caps.try_register_returned_cap(c.add_ref(), interface_id) {
+                Some(handle) => {
+                    let name = caps
+                        .caps
+                        .borrow()
+                        .get(handle as usize)
+                        .map(|inj| inj.name.clone())
+                        .unwrap_or_else(|| "cap".into());
+                    cap_dataclass(&name, handle)
+                }
+                None => {
+                    tracing::warn!(
+                        iface_id = format!("{interface_id:#x}"),
+                        "value_to_monty: returned cap's interface unknown; dropping to None"
+                    );
+                    MontyObject::None
+                }
+            }
+        }
         Value::Struct(fields) => MontyObject::Dict(DictPairs::from(
             fields
                 .iter()
-                .map(|(k, v)| (MontyObject::String(k.clone()), value_to_monty(v)))
+                .map(|(k, v)| (MontyObject::String(k.clone()), value_to_monty(v, caps)))
                 .collect::<Vec<_>>(),
         )),
     }
@@ -348,31 +668,53 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Single handshake: provide code.exec.v1 (server with a
-        // not-yet-filled caps cell), receive our requires, then build the
-        // introspectable cap set and fill the cell. The cell breaks the
-        // cycle — the server must exist to be provided, but the caps only
-        // arrive in the handshake response.
-        let caps_cell: Rc<RefCell<Option<Rc<CapSet>>>> = Rc::new(RefCell::new(None));
-        let server: code_exec_v1::Client = capnp_rpc::new_client(CodeExec { caps: caps_cell.clone() });
-        let (requires, _handle) =
-            connect_to_platform(vec![("code.exec.v1".to_string(), server.into_client_hook())])
-                .await
-                .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-
-        let mut set = CapSet::new();
-        match requires.get::<web_fetch_v1::Client>("web") {
-            Some(web) => set
-                .add("web", "web.fetch.v1", web.into_client_hook())
-                .map_err(|e| anyhow::anyhow!("wire web cap: {e}"))?,
-            None => tracing::warn!(
-                "code-exec: no `web` cap wired — run() will error until one is bound"
-            ),
-        }
-        *caps_cell.borrow_mut() = Some(Rc::new(set));
-
-        println!("code-exec: ready");
-        std::future::pending::<()>().await;
+        // Each session gets its own CodeExec impl with a freshly
+        // populated static-caps list. The `web` cap comes off the
+        // session's requires already principal-bound, so scripts
+        // that touch `web` attribute back to the calling user.
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |ctx: SessionContext| {
+                Box::pin(async move {
+                    let static_caps: Rc<RefCell<Vec<StaticCap>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
+                        static_caps.borrow_mut().push(StaticCap {
+                            monty_name: "web".into(),
+                            interface: "web.fetch.v1".into(),
+                            hook: web.into_client_hook(),
+                        });
+                    } else {
+                        tracing::warn!(
+                            "code-exec: session for `{}` has no `web` cap — scripts that touch `web` will error",
+                            ctx.principal.username
+                        );
+                    }
+                    // Optional `grist` static cap — populated when
+                    // this code-exec is bundled into the grist-pad
+                    // composite package (or any other manifest that
+                    // wires `requires: grist`). Standalone code-exec
+                    // instances skip this silently; their scripts
+                    // can still get grist via per-call `tools` if
+                    // the caller passes it.
+                    if let Some(grist) =
+                        ctx.requires.get::<darude_runtime::grist_v1::Client>("grist")
+                    {
+                        static_caps.borrow_mut().push(StaticCap {
+                            monty_name: "grist".into(),
+                            interface: "grist.v1".into(),
+                            hook: grist.into_client_hook(),
+                        });
+                    }
+                    let cap: code_exec_v1::Client =
+                        capnp_rpc::new_client(CodeExec { static_caps });
+                    Ok(SessionProvides::new()
+                        .add("code.exec.v1", cap.into_client_hook()))
+                })
+            });
+        tracing::info!("code-exec: ready");
+        serve_sessions(factory)
+            .await
+            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
@@ -416,7 +758,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let web: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
-            let mut set = CapSet::new();
+            let set = CapSet::new();
             set.add("web", "web.fetch.v1", web.into_client_hook()).unwrap();
             drive(script.to_string(), Rc::new(set)).await
         })

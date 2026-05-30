@@ -124,7 +124,7 @@ interface LlmChatV1 extends(Persistent) {
     # the JSON-serialized return value the tool produced (or the
     # error message).
     text         @1 :Text;
-    # For kind=toolResult, the tool name (e.g. "WaveV1.search").
+    # For kind=toolResult, the tool name (e.g. "wave_search").
     # Empty otherwise.
     toolName     @2 :Text;
     # For kind=toolResult, the JSON-serialized arguments the model

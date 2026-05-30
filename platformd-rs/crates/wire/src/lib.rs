@@ -14,20 +14,23 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
-pub mod bootstrap_capnp {
-    include!(concat!(env!("OUT_DIR"), "/bootstrap_capnp.rs"));
-}
 pub mod change_listener_capnp {
     include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
 }
 pub mod code_exec_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
 }
+pub mod grist_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
+}
+pub mod memos_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/memos_v1_capnp.rs"));
 }
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
@@ -38,8 +41,14 @@ pub mod shelf_capnp {
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
+pub mod principal_capnp {
+    include!(concat!(env!("OUT_DIR"), "/principal_capnp.rs"));
+}
 pub mod restorable_capnp {
     include!(concat!(env!("OUT_DIR"), "/restorable_capnp.rs"));
+}
+pub mod session_capnp {
+    include!(concat!(env!("OUT_DIR"), "/session_capnp.rs"));
 }
 pub mod spawn_capnp {
     include!(concat!(env!("OUT_DIR"), "/spawn_capnp.rs"));
@@ -74,16 +83,18 @@ pub mod web_search_v1_capnp {
 /// the receiver needs to dispatch.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
-pub const BOOTSTRAP_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
+pub const GRIST_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
+pub const MEMOS_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
 pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
@@ -124,9 +135,17 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID,
             CHANGE_LISTENER_SCHEMA,
         )),
+        "grist.v1" => Some((
+            <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID,
+            GRIST_V1_SCHEMA,
+        )),
         "llm.chat.v1" => Some((
             <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
             LLM_CHAT_V1_SCHEMA,
+        )),
+        "memos.v1" => Some((
+            <memos_v1_capnp::memos_v1::Client as HasTypeId>::TYPE_ID,
+            MEMOS_V1_SCHEMA,
         )),
         "rustpad.v1" => Some((
             <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
@@ -153,6 +172,40 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             CODE_EXEC_V1_SCHEMA,
         )),
         _ => None,
+    }
+}
+
+/// Reverse of `schema_for_interface`: look up the CGR bytes for a
+/// known interface by its capnp type id. Used by callers that get a
+/// cap back from a method (typed `:Capability` field) and need its
+/// schema bytes to package it as an OpaqueCap for downstream peers.
+/// Returns None if the platform doesn't know this interface.
+pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
+    use capnp::traits::HasTypeId;
+    if id == <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID {
+        Some(ACCEPT_CAP_SCHEMA)
+    } else if id == <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID {
+        Some(CHANGE_LISTENER_SCHEMA)
+    } else if id == <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID {
+        Some(GRIST_V1_SCHEMA)
+    } else if id == <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID {
+        Some(LLM_CHAT_V1_SCHEMA)
+    } else if id == <memos_v1_capnp::memos_v1::Client as HasTypeId>::TYPE_ID {
+        Some(MEMOS_V1_SCHEMA)
+    } else if id == <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID {
+        Some(RUSTPAD_V1_SCHEMA)
+    } else if id == <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID {
+        Some(TEXT_WRITER_SCHEMA)
+    } else if id == <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WAVE_V1_SCHEMA)
+    } else if id == <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WEB_FETCH_V1_SCHEMA)
+    } else if id == <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID {
+        Some(WEB_SEARCH_V1_SCHEMA)
+    } else if id == <code_exec_v1_capnp::code_exec_v1::Client as HasTypeId>::TYPE_ID {
+        Some(CODE_EXEC_V1_SCHEMA)
+    } else {
+        None
     }
 }
 

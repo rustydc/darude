@@ -17,14 +17,17 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let files = [
         "accept-cap.capnp",
-        "bootstrap.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
+        "grist-v1.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "memos-v1.capnp",
         "persistent.capnp",
+        "principal.capnp",
         "restorable.capnp",
         "rustpad-v1.capnp",
+        "session.capnp",
         "shelf.capnp",
         "spawn.capnp",
         "taggable.capnp",

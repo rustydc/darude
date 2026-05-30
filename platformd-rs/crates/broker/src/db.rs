@@ -59,6 +59,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (9, "0009_sturdy_refs.sql", include_str!("../migrations/0009_sturdy_refs.sql")),
     (10, "0010_grain_id.sql", include_str!("../migrations/0010_grain_id.sql")),
     (11, "0011_instance_deleted_at.sql", include_str!("../migrations/0011_instance_deleted_at.sql")),
+    (12, "0012_drop_capabilities_interface.sql", include_str!("../migrations/0012_drop_capabilities_interface.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

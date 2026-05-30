@@ -34,7 +34,8 @@ use agent::{AgentConfig, AgentOutput, ToolInput};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::{bootstrap_api, connect_to_platform, llm_chat_v1, persistent};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{accept_cap, llm_chat_v1, persistent};
 use serde_json::{json, Value};
 
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -43,6 +44,10 @@ struct OpenAIProvider {
     /// Shared with the key-entry UI: a key entered through the web UI
     /// takes effect on the next call without a restart.
     api_key: key_ui::KeyState,
+    /// Default model picked through the web UI. Used when the
+    /// per-request `model` field is empty (the chat grain leaves it
+    /// empty today). Empty here means "fall back to DEFAULT_MODEL".
+    model: key_ui::ModelState,
     fake: bool,
     /// Test-only scripted fake responses (one per agent step). Empty in
     /// production; `fake` is false there too.
@@ -70,7 +75,12 @@ impl llm_chat_v1::Server for OpenAIProvider {
             messages.push((role.to_string(), content));
         }
         let model_in = pry!(pry!(req.get_model()).to_str()).to_string();
-        let model = if model_in.is_empty() { DEFAULT_MODEL.to_string() } else { model_in };
+        let model = if !model_in.is_empty() {
+            model_in
+        } else {
+            let saved = self.model.borrow().clone();
+            if saved.is_empty() { DEFAULT_MODEL.to_string() } else { saved }
+        };
         let temp = req.get_temperature();
         let temperature = if temp.is_nan() { None } else { Some(temp) };
         let max_out = req.get_max_output_tokens();
@@ -132,6 +142,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
     ) -> Promise<(), capnp::Error> {
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
+        let model = self.resolve_model(model);
         let cfg = self.agent_config(None);
         Promise::from_future(async move {
             let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
@@ -149,6 +160,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let sink = pry!(p.get_sink());
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(p.get_req())));
+        let model = self.resolve_model(model);
         let cfg = self.agent_config(Some(sink));
         Promise::from_future(async move {
             let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
@@ -159,6 +171,15 @@ impl llm_chat_v1::Server for OpenAIProvider {
 }
 
 impl OpenAIProvider {
+    /// Apply the UI-picked default when the caller didn't specify one,
+    /// then let agent.rs apply its own fallback if both are empty.
+    fn resolve_model(&self, requested: String) -> String {
+        if !requested.is_empty() {
+            return requested;
+        }
+        self.model.borrow().clone()
+    }
+
     fn agent_config(
         &self,
         sink: Option<darude_wire::text_writer_capnp::text_writer::Client>,
@@ -195,7 +216,7 @@ fn read_agent_request(
 
     let mut tools = Vec::new();
     for oc in req.get_tools()?.iter() {
-        let cap: bootstrap_api::Client = oc.get_cap().get_as_capability()?;
+        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
         tools.push(ToolInput {
             interface_id: oc.get_interface_id(),
             schema: oc.get_schema()?.to_vec(),
@@ -260,26 +281,39 @@ fn main() -> Result<()> {
             );
         }
         let api_key: key_ui::KeyState = Rc::new(RefCell::new(initial));
+        let initial_model = key_ui::load_persisted_model(&state_dir).unwrap_or_default();
+        let model: key_ui::ModelState = Rc::new(RefCell::new(initial_model));
 
-        let provider = OpenAIProvider {
-            api_key: api_key.clone(),
-            fake: false,
-            fake_script: Vec::new(),
-            http: reqwest::Client::new(),
-        };
-        let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
-        let provides = vec![("llm.chat.v1".to_string(), client.into_client_hook())];
-        let (_requires, _handle) = connect_to_platform(provides)
-            .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        println!("openai-provider: ready");
+        let http = reqwest::Client::new();
+        let factory_state = (api_key.clone(), model.clone(), http);
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let (api_key, model, http) = factory_state.clone();
+                Box::pin(async move {
+                    let provider = OpenAIProvider {
+                        api_key,
+                        model,
+                        fake: false,
+                        fake_script: Vec::new(),
+                        http,
+                    };
+                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("openai-provider: serve_sessions ended: {e}");
+            }
+        });
+        tracing::info!("openai-provider: ready");
 
         // Serve the key-entry UI if this grain has an HTTP route
-        // (the agent package gives the provider one). Bind AFTER the
-        // handshake so http.sock readiness implies llm.chat.v1 is
-        // already registered for downstream grains.
+        // (the agent package gives the provider one). Bind after
+        // serve_sessions starts so http.sock readiness implies the
+        // session listener is up for downstream grains.
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
-            key_ui::serve(socket, api_key, state_dir).await?;
+            key_ui::serve(socket, api_key, model, state_dir).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -395,7 +429,7 @@ mod tests {
     fn basic_dispatch() {
         block_on(async {
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -435,7 +469,7 @@ mod tests {
             }
             let (name, text) = tool_result.expect("a tool_result step");
             // Label "hello" becomes the tool prefix.
-            assert_eq!(name, "hello.greet");
+            assert_eq!(name, "hello_greet");
             let result: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result.get("message").and_then(Value::as_str), Some("hello there"));
         });
@@ -451,13 +485,13 @@ mod tests {
             // cap://1 is the Bureau (initial tool). makeGreeter's
             // returned Greeter becomes cap://2.
             let script = vec![
-                tool_call_turn("c1", "bureau.makeGreeter", json!({ "name": "world" })),
-                tool_call_turn("c2", "Greeter.greet", json!({})),
-                tool_call_turn("c3", "bureau.callGreeter", json!({ "g": "cap://2" })),
+                tool_call_turn("c1", "bureau_makeGreeter", json!({ "name": "world" })),
+                tool_call_turn("c2", "Greeter_greet", json!({})),
+                tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://2" })),
                 text_turn("all done"),
             ];
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -496,16 +530,16 @@ mod tests {
             }
 
             // makeGreeter's typed return became a cap-ref string.
-            let mg: Value = serde_json::from_str(&by_tool["bureau.makeGreeter"]).unwrap();
+            let mg: Value = serde_json::from_str(&by_tool["bureau_makeGreeter"]).unwrap();
             let greeter_ref = mg.get("greeter").and_then(Value::as_str).expect("greeter field");
             assert!(greeter_ref.starts_with("cap://"), "greeter is a cap-ref: {greeter_ref}");
 
             // The newly-introduced tool dispatched against the new cap.
-            let gr: Value = serde_json::from_str(&by_tool["Greeter.greet"]).unwrap();
+            let gr: Value = serde_json::from_str(&by_tool["Greeter_greet"]).unwrap();
             assert_eq!(gr.get("message").and_then(Value::as_str), Some("hello world"));
 
             // The cap-ref param resolved to the real cap at the receiver.
-            let cg: Value = serde_json::from_str(&by_tool["bureau.callGreeter"]).unwrap();
+            let cg: Value = serde_json::from_str(&by_tool["bureau_callGreeter"]).unwrap();
             assert_eq!(cg.get("echoed").and_then(Value::as_str), Some("hello world"));
         });
     }

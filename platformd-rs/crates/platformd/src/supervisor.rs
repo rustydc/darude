@@ -29,7 +29,7 @@ use crate::manifest::{
     grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
 };
-use crate::rpc::{InstanceStarter, ProvidersRegistry};
+use crate::rpc::{InstanceStarter, SessionPool};
 use darude_sandbox::{build_bwrap_argv, SandboxSpec};
 use std::future::Future;
 use std::pin::Pin;
@@ -74,7 +74,10 @@ impl AppInstanceRow {
 pub struct Supervisor {
     db: Db,
     broker: Arc<Broker>,
-    providers: ProvidersRegistry,
+    /// Per-(grain, principal, rights) connection cache for the
+    /// SessionBootstrap link. Held by Rc so caretakers minted by
+    /// offer_cap can stash a reference for restart-safe resolution.
+    sessions: Rc<SessionPool>,
     data_dir: PathBuf,
     workspace_root: PathBuf,
     /// Public-facing host:port the shell answers on, e.g.
@@ -101,7 +104,6 @@ pub struct InstanceState {
     pub grain: GrainConfig,
     pub app_dir_rel: String,
     pub run_dir: PathBuf,
-    pub cap_socket_path: PathBuf,
     pub http_socket_path: Option<PathBuf>,
     pub egress: bool,
     pub status: RefCell<InstanceStatus>,
@@ -140,17 +142,17 @@ impl Supervisor {
     pub fn new(
         db: Db,
         broker: Arc<Broker>,
-        providers: ProvidersRegistry,
         data_dir: PathBuf,
         workspace_root: PathBuf,
         snapshot: crate::snapshot::SupervisorSnapshot,
         public_scheme: String,
         public_host: String,
     ) -> Self {
+        let sessions = Rc::new(SessionPool::new(data_dir.clone()));
         Self {
             db,
             broker,
-            providers,
+            sessions,
             data_dir,
             workspace_root,
             public_scheme,
@@ -166,8 +168,44 @@ impl Supervisor {
     pub fn broker(&self) -> Arc<Broker> {
         self.broker.clone()
     }
-    pub fn providers(&self) -> ProvidersRegistry {
-        self.providers.clone()
+    pub fn sessions(&self) -> Rc<SessionPool> {
+        self.sessions.clone()
+    }
+
+    /// Install the SupervisorRequiresResolver on the SessionPool.
+    /// Called once at startup, after the supervisor is wrapped in
+    /// `Rc` (the resolver needs `Rc<Self>`).
+    pub fn install_requires_resolver(self: &Rc<Self>) {
+        self.sessions
+            .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
+                sup: self.clone(),
+            }));
+    }
+
+    /// Open the grain's "owner session" — a session keyed by
+    /// `(grain, DARUDE_GRAIN_OWNER, [])` that the supervisor warms
+    /// at mark_ready so the grain's requires (HTTP-side LLM cap,
+    /// etc) are populated before any HTTP request lands. No-op for
+    /// grains with no recorded owner.
+    pub async fn open_owner_session(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        let Some(owner_id) = crate::owners::get_owner(&self.db, instance_id).ok().flatten()
+        else {
+            return Ok(());
+        };
+        let Some(user) = crate::users::get_user_by_id(&self.db, &owner_id).ok().flatten()
+        else {
+            return Ok(());
+        };
+        let principal = crate::rpc::PrincipalKey {
+            username: user.handle.clone(),
+            display_name: user.display_name.clone(),
+        };
+        let starter: Rc<dyn InstanceStarter> =
+            Rc::new(SupervisorStarter { sup: self.clone() });
+        self.sessions
+            .get_or_open(instance_id, &principal, &[], &starter)
+            .await?;
+        Ok(())
     }
 
     fn push_snapshot(&self, instance_id: &str) {
@@ -267,13 +305,11 @@ impl Supervisor {
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
-        let cap_socket_path = run_dir.join("cap.sock");
         let http_socket_path = if grain_has_http(&grain) {
             Some(run_dir.join("http.sock"))
         } else {
             None
         };
-        let _ = std::fs::remove_file(&cap_socket_path);
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
@@ -285,7 +321,6 @@ impl Supervisor {
             grain: grain.clone(),
             app_dir_rel: app_dir_rel.clone(),
             run_dir: run_dir.clone(),
-            cap_socket_path: cap_socket_path.clone(),
             http_socket_path: http_socket_path.clone(),
             egress,
             status: RefCell::new(InstanceStatus::Starting),
@@ -298,28 +333,7 @@ impl Supervisor {
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
 
-        // 1. cap.sock listener first.
-        {
-            let broker = self.broker.clone();
-            let providers = self.providers.clone();
-            let instance_id = row.id.clone();
-            let sock = cap_socket_path.clone();
-            let starter: Rc<dyn InstanceStarter> =
-                Rc::new(SupervisorStarter { sup: self.clone() });
-            let data_dir = self.data_dir.clone();
-            tokio::task::spawn_local(async move {
-                if let Err(e) =
-                    crate::rpc::serve_cap_socket(
-                        sock, broker, providers, starter, data_dir, instance_id,
-                    )
-                    .await
-                {
-                    tracing::warn!("cap.sock listener exited: {e}");
-                }
-            });
-        }
-
-        // 2. env + argv.
+        // 1. env + argv.
         // Compose grains run their container engine (rootless podman)
         // inside the sandbox; that needs a range-mapped userns, which a
         // nested bwrap userns can't provide. So we spawn them as
@@ -354,7 +368,12 @@ impl Supervisor {
             ("/darude/state".to_string(), "/darude/run".to_string())
         };
         let mut env: Vec<(String, String)> = vec![
-            ("DARUDE_SOCKET".into(), format!("{run_base}/cap.sock")),
+            // Per-session inbound listener. The grain creates this
+            // listener and
+            // platformd dials per-session for inbound calls. Set
+            // unconditionally so grains can opt in without supervisor
+            // knowing whether they will.
+            ("DARUDE_SESSION_SOCKET".into(), format!("{run_base}/session.sock")),
             ("DARUDE_STATE_DIR".into(), state_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
@@ -387,6 +406,15 @@ impl Supervisor {
                 "DARUDE_GRAIN_URL".into(),
                 format!("{}://{grain_host}", self.public_scheme),
             ));
+        }
+        // Owner identity (the username, not the opaque id) so an app
+        // can bind incoming caps to its owner where the cap's
+        // interface has a per-user attribution method (e.g. wave.v1's
+        // withParticipant). Absent for grains with no owner row.
+        if let Ok(Some(owner_id)) = crate::owners::get_owner(&self.db, &row.id) {
+            if let Ok(Some(user)) = crate::users::get_user_by_id(&self.db, &owner_id) {
+                env.push(("DARUDE_GRAIN_OWNER".into(), user.handle));
+            }
         }
 
         // Substitute {{workspace}} → real workspace path in the
@@ -464,18 +492,18 @@ impl Supervisor {
         }
 
         // 3. readiness. Two signals (whichever fires first):
-        //    - first provided interface appears in the providers
-        //      registry (RPC apps that export at least one interface)
+        //    - session.sock appears (grain's serve_sessions
+        //      listener is bound; the grain can accept incoming
+        //      dials)
         //    - http.sock appears (any app with an HTTP route)
-        // Apps with neither (e.g. enforcer or pure-consumer RPC apps)
-        // signal ready as soon as their handshake completes, which we
-        // also approximate via the providers registry seeing them.
-        let first_iface = grain_first_provided_interface(&grain);
-        let needs_rpc = grain_needs_rpc(&grain);
+        // Pure consumers without either are rare now that every
+        // grain serves sessions; they still fire on session.sock.
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
         let http_sock = http_socket_path.clone();
+        let session_sock = run_dir.join("session.sock");
+        let needs_rpc = grain_needs_rpc(&grain);
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
@@ -486,18 +514,14 @@ impl Supervisor {
                         return;
                     }
                 }
-                // providers signal — only meaningful if the app
-                // actually exports something
-                if let Some(iface) = &first_iface {
-                    if sup.providers.get(&id, iface).is_some() {
-                        sup.mark_ready(&id);
-                        return;
-                    }
+                // session.sock signal — the grain bound its
+                // SessionBootstrap listener.
+                if needs_rpc && session_sock.exists() {
+                    sup.mark_ready(&id);
+                    return;
                 }
-                // No-provide, no-http apps (e.g. a leaf RPC client):
-                // mark ready as soon as we see this instance hold ANY
-                // entry in providers (handshake completed; even an
-                // empty provides set notifies).
+                // No-rpc, no-http apps (rare) — mark ready
+                // optimistically once the child has been spawned.
                 if !needs_rpc && http_sock.is_none() {
                     sup.mark_ready(&id);
                     return;
@@ -521,7 +545,10 @@ impl Supervisor {
                 }
                 Err(e) => tracing::warn!("supervisor: wait failed: {e}"),
             }
-            sup.providers.unregister_instance(&id);
+            // Evict any cached SessionPool entries — the hooks they
+            // hold reference the now-dead RpcSystem driver task, and
+            // the next caretaker resolve must open a fresh session.
+            sup.sessions.evict_grain(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
@@ -585,7 +612,7 @@ impl Supervisor {
                 }
             }
         }
-        self.providers.unregister_instance(instance_id);
+        self.sessions.evict_grain(instance_id);
         self.state.borrow_mut().remove(instance_id);
         self.snapshot.remove(instance_id);
 
@@ -829,13 +856,42 @@ impl Supervisor {
         }
     }
 
-    fn mark_ready(&self, instance_id: &str) {
+    fn mark_ready(self: &Rc<Self>, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
             s.status_change.notify_waiters();
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);
+        // Re-deliver any "powerbox:" auto-offer broker grants targeting
+        // this instance. The launch handler creates the rows once; this
+        // path keeps the receiver's in-memory stash honoured across
+        // restarts/hibernation/platformd reboots. Spawned because
+        // mark_ready is sync but the replay does capnp calls.
+        let sup = self.clone();
+        let id = instance_id.to_string();
+        tokio::task::spawn_local(async move {
+            // Warm the owner session first so the grain's requires
+            // (HTTP-side LLM cap, etc) are populated before any
+            // HTTP request can land. Best-effort: a grain with no
+            // recorded owner skips this silently.
+            if let Err(e) = sup.open_owner_session(&id).await {
+                tracing::warn!(target = %id, "open owner session: {e}");
+            }
+            let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
+                std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
+            if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
+                &id,
+                &sup.db,
+                &sup.broker,
+                sup.sessions.clone(),
+                starter,
+            )
+            .await
+            {
+                tracing::warn!(target = %id, "replay auto-offers: {e}");
+            }
+        });
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
@@ -947,7 +1003,6 @@ mod tests {
             grain: dummy_grain(hibernate),
             app_dir_rel: ".".into(),
             run_dir: "/tmp".into(),
-            cap_socket_path: "/tmp/cap.sock".into(),
             http_socket_path: None,
             egress: false,
             status: RefCell::new(status),
@@ -965,7 +1020,6 @@ mod tests {
         Rc::new(Supervisor::new(
             db,
             broker,
-            crate::rpc::ProvidersRegistry::new(),
             "/tmp/darude-test".into(),
             "/tmp".into(),
             SupervisorSnapshot::new(),
@@ -1440,6 +1494,108 @@ impl InstanceStarter for SupervisorStarter {
         };
         *state.active_calls.borrow_mut() += 1;
         Box::new(SupervisorCallGuard { state })
+    }
+}
+
+/// Per-session requires resolver. Walks the broker's capability
+/// rows for `grain_id`, builds a session-bound caretaker for each
+/// non-`egress` row, and returns them keyed by logical name. The
+/// caretakers route through SessionPool — every call from the
+/// grain through one of these caps lands on the right source-grain
+/// session for `principal`.
+pub struct SupervisorRequiresResolver {
+    pub sup: Rc<Supervisor>,
+}
+
+impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        principal: &'a crate::rpc::session_pool::PrincipalKey,
+        rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn capnp::private::capability::ClientHook>)>>> + 'a>>
+    {
+        Box::pin(async move {
+            // Read the consumer's manifest so we know each logical's
+            // interface (capabilities table no longer carries that).
+            let (manifest, grain_template_id) =
+                match crate::rpc::offer::read_manifest_and_grain_for_instance(
+                    &self.sup.db,
+                    grain_id,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // No manifest = no requires we can resolve.
+                        return Ok(Vec::new());
+                    }
+                };
+            let grain = manifest
+                .grain(&grain_template_id)
+                .unwrap_or_else(|| manifest.primary_grain());
+            let caps = self
+                .sup
+                .broker
+                .list_capabilities_for_subject(grain_id)?;
+            let starter: Rc<dyn InstanceStarter> =
+                Rc::new(SupervisorStarter { sup: self.sup.clone() });
+            let mut out: Vec<(String, Box<dyn capnp::private::capability::ClientHook>)> =
+                Vec::new();
+            for cap in caps {
+                let Some(logical) = cap.logical.clone() else {
+                    continue;
+                };
+                let Some(req) = grain.requires.get(&logical) else {
+                    // Grant for a logical the manifest no longer
+                    // declares — orphan, skip.
+                    continue;
+                };
+                let (interface, _req_rights) = match req {
+                    crate::manifest::Requirement::Egress { .. } => continue,
+                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
+                        (interface.clone(), rights.clone())
+                    }
+                };
+                if interface == "spawn.v1" {
+                    use darude_wire::spawn_capnp::spawn;
+                    use capnp::capability::FromClientHook;
+                    let allow_packages =
+                        crate::rpc::spawner::parse_spawn_allowlist(&cap.rights_json);
+                    let spawn_impl = crate::rpc::spawner::SpawnImpl {
+                        db: self.sup.broker.db(),
+                        broker: self.sup.broker.clone(),
+                        sessions: self.sup.sessions.clone(),
+                        starter: starter.clone(),
+                        data_dir: self.sup.data_dir.clone(),
+                        spawner_instance_id: grain_id.to_string(),
+                        authority_cap_id: cap.id.clone(),
+                        allow_packages,
+                        session_id: format!("owner-session:{}", principal.username),
+                    };
+                    let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
+                    out.push((logical, client.into_client_hook()));
+                    continue;
+                }
+                let provider = crate::rpc::LazyProvider::direct(
+                    cap.object_id.clone(),
+                    interface.clone(),
+                    starter.clone(),
+                    self.sup.sessions.clone(),
+                    principal.clone(),
+                    rights.to_vec(),
+                );
+                if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
+                    &self.sup.broker,
+                    &cap,
+                    &interface,
+                    grain_id,
+                    "owner-session",
+                    provider,
+                ) {
+                    out.push((logical, hook));
+                }
+            }
+            Ok(out)
+        })
     }
 }
 

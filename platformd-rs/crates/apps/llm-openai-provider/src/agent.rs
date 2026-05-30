@@ -28,8 +28,9 @@ use anyhow::Result;
 use capnp::introspect::{Type, TypeVariant};
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
+use capnp::traits::HasTypeId;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
-use darude_runtime::llm_chat_v1;
+use darude_runtime::{llm_chat_v1, opaque_cap};
 use darude_wire::text_writer_capnp::text_writer;
 use serde_json::{json, Value};
 
@@ -38,6 +39,12 @@ use crate::{openai, tool_schema};
 const DEFAULT_MAX_STEPS: u32 = 8;
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 const CAP_REF_PREFIX: &str = "cap://";
+/// Schema id of `introspectable.OpaqueCap`. When the model passes a
+/// cap-ref string into an OpaqueCap-typed field we look the id up in
+/// `cap_registry` and synthesize a Value::Struct from the entry.
+/// (Structs implement HasTypeId on Reader/Builder, not on Owned, so
+/// we go through Reader with an arbitrary 'static lifetime.)
+const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Reader<'static> as HasTypeId>::TYPE_ID;
 
 /// Per-call provider configuration handed to the agent loop.
 pub struct AgentConfig {
@@ -82,6 +89,17 @@ pub struct AgentOutput {
 struct CapEntry {
     hook: Box<dyn ClientHook>,
     interface_id: u64,
+    /// Label the cap was offered with (the source grain id for auto-
+    /// offers, the user-chosen name for powerbox shares). Used when
+    /// forwarding the cap as an OpaqueCap into a downstream sandbox
+    /// (e.g. code-exec), so the script global keeps a stable name.
+    label: String,
+    /// CGR bytes for the cap's interface. Required when re-packaging
+    /// the cap as an OpaqueCap; empty for typed-cap return values
+    /// whose schema bytes weren't threaded through (those can be
+    /// called from this agent loop, but forwarded into a fresh peer
+    /// they'd lack the per-connection schema cache entry).
+    schema: Vec<u8>,
 }
 
 impl CapEntry {
@@ -156,7 +174,28 @@ pub async fn run_agent(
             st.error_text = format!("load schema failed: {e}");
             return st.into_output();
         }
-        register_cap(&mut st, t.hook, t.interface_id, &t.label);
+        register_cap(&mut st, t.hook, t.interface_id, &t.label, t.schema);
+    }
+
+    // Surface the initial cap-ref → label/interface map so the model
+    // knows which cap-refs exist when calling a tool that takes a
+    // `List(OpaqueCap)` (e.g. forwarding a subset of caps into
+    // code-exec). Caps that surface later via tool results carry
+    // their cap-ref id inline in the result text, so the model picks
+    // them up without an explicit announcement.
+    if !st.cap_registry.is_empty() {
+        let mut lines = vec!["Cap-refs you currently hold:".to_string()];
+        let mut entries: Vec<(&String, &CapEntry)> = st.cap_registry.iter().collect();
+        entries.sort_by_key(|(id, _)| (*id).clone());
+        for (id, entry) in entries {
+            let iface = interface_short_name(&st.cache, entry.interface_id);
+            let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };
+            lines.push(format!("  {id} — {lbl} ({iface})"));
+        }
+        lines.push(
+            "Use these ids when a tool's parameter description asks for a cap-ref.".to_string(),
+        );
+        st.conversation.push(json!({ "role": "system", "content": lines.join("\n") }));
     }
 
     for (role, content) in messages {
@@ -305,6 +344,13 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
     // drop every borrow of `st` before the await.
     let args_value = json_to_struct_value(args_json, param_schema, st);
 
+    let started = std::time::Instant::now();
+    tracing::info!(
+        tool = %name, cap = %cap_id,
+        args = %args_json,
+        "agent dispatch: start"
+    );
+    tracing::debug!(tool = %name, "agent dispatch: marshalled args: {:?}", args_value);
     let result = match introspect::dynamic_call(
         &*hook,
         interface_id,
@@ -316,8 +362,20 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
     .await
     {
         Ok(v) => v,
-        Err(e) => return json!({ "error": e.to_string() }),
+        Err(e) => {
+            tracing::warn!(
+                tool = %name, cap = %cap_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "agent dispatch: failed: {e}"
+            );
+            return json!({ "error": e.to_string() });
+        }
     };
+    tracing::info!(
+        tool = %name, cap = %cap_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "agent dispatch: done"
+    );
 
     result_to_json(result, st)
 }
@@ -327,21 +385,30 @@ async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Val
 /// Register a cap: mint a cap-ref id, lower its interface's methods to
 /// tools (so the model can call them), and record dispatch entries.
 /// Returns the cap-ref id the model uses to refer to this cap later.
+///
+/// `label` is the OpaqueCap label the cap was offered under (becomes
+/// the tool prefix the model sees, and the script global name when
+/// the cap is forwarded into code-exec). `schema_bytes` is the CGR
+/// for the cap's interface; empty for typed-cap returns whose CGR
+/// wasn't threaded through. Empty schema = the cap is callable from
+/// this loop but can't be forwarded into a downstream sandbox until
+/// the schema's been seen on that connection.
 fn register_cap(
     st: &mut AgentState,
     hook: Box<dyn ClientHook>,
     interface_id: u64,
-    preferred_label: &str,
+    label: &str,
+    schema_bytes: Vec<u8>,
 ) -> String {
     let cap_id = format!("{CAP_REF_PREFIX}{}", st.next_cap_id);
     st.next_cap_id += 1;
 
     // Introspect into owned data first; only then mutate `st`.
     if let Ok(info) = st.cache.interface(interface_id) {
-        let base = if preferred_label.is_empty() {
+        let base = if label.is_empty() {
             interface_short_name(&st.cache, interface_id)
         } else {
-            preferred_label.to_string()
+            label.to_string()
         };
         let prefix = mint_tool_prefix(st, &base);
 
@@ -354,7 +421,7 @@ fn register_cap(
                 continue;
             };
             if let Ok(Some(def)) = tool_schema::lower_method(&prefix, &m.name, param, result) {
-                additions.push((format!("{prefix}.{}", m.name), m.clone(), def));
+                additions.push((format!("{prefix}_{}", m.name), m.clone(), def));
             }
         }
         for (tool_name, method, def) in additions {
@@ -363,7 +430,10 @@ fn register_cap(
         }
     }
 
-    st.cap_registry.insert(cap_id.clone(), CapEntry { hook, interface_id });
+    st.cap_registry.insert(
+        cap_id.clone(),
+        CapEntry { hook, interface_id, label: label.to_string(), schema: schema_bytes },
+    );
     cap_id
 }
 
@@ -463,7 +533,62 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
                 IValue::UInt(jv.as_u64()?)
             }
         }
-        Struct(rbs) => json_to_struct_value(jv, rbs.into(), st),
+        Struct(rbs) => {
+            let s: StructSchema = rbs.into();
+            let schema_id = s.get_proto().get_id();
+            tracing::info!(
+                schema_id = format!("{:#x}", schema_id),
+                expected_opaque_cap = format!("{:#x}", OPAQUE_CAP_TYPE_ID),
+                matches = (schema_id == OPAQUE_CAP_TYPE_ID),
+                "json_to_field_value: Struct field"
+            );
+            // OpaqueCap-typed field: the model passes a cap-ref
+            // string; we synthesize the OpaqueCap struct from the
+            // cap_registry entry. Caps without schema bytes
+            // (typed-cap returns) can't be forwarded — the
+            // downstream peer's schema cache has nothing to dispatch
+            // against. Drop those rather than send a half-formed cap.
+            if schema_id == OPAQUE_CAP_TYPE_ID {
+                let cap_ref = jv.as_str();
+                tracing::info!(
+                    "json_to_field_value: OpaqueCap field, cap_ref={:?}",
+                    cap_ref
+                );
+                let cap_ref = cap_ref?;
+                let entry = match st.cap_registry.get(cap_ref) {
+                    Some(e) => e,
+                    None => {
+                        tracing::warn!(
+                            "json_to_field_value: cap-ref {:?} not in cap_registry",
+                            cap_ref
+                        );
+                        return None;
+                    }
+                };
+                if entry.schema.is_empty() {
+                    tracing::warn!(
+                        "json_to_field_value: cap-ref {:?} has empty schema; dropping",
+                        cap_ref
+                    );
+                    return None;
+                }
+                tracing::info!(
+                    "json_to_field_value: forwarding cap-ref {} (label={}, iface_id={:#x}, schema_len={})",
+                    cap_ref, entry.label, entry.interface_id, entry.schema.len()
+                );
+                IValue::Struct(vec![
+                    (
+                        "cap".to_string(),
+                        IValue::Cap(CapRef::new(entry.add_ref(), entry.interface_id)),
+                    ),
+                    ("interfaceId".to_string(), IValue::UInt(entry.interface_id)),
+                    ("label".to_string(), IValue::Text(entry.label.clone())),
+                    ("schema".to_string(), IValue::Data(entry.schema.clone())),
+                ])
+            } else {
+                json_to_struct_value(jv, s, st)
+            }
+        }
         List(el) => {
             let arr = jv.as_array()?;
             IValue::List(arr.iter().filter_map(|x| json_to_field_value(x, el, st)).collect())
@@ -494,7 +619,11 @@ fn result_to_json(v: IValue, st: &mut AgentState) -> Value {
         IValue::List(items) => {
             Value::Array(items.into_iter().map(|x| result_to_json(x, st)).collect())
         }
-        IValue::Cap(c) => json!(register_cap(st, c.add_ref(), c.interface_id(), "")),
+        // Typed-cap return: schema bytes aren't in scope here. The
+        // cap is callable from this loop (the receiver's schema cache
+        // was populated by the calling method's result type), but it
+        // can't be forwarded as an OpaqueCap into a downstream peer.
+        IValue::Cap(c) => json!(register_cap(st, c.add_ref(), c.interface_id(), "", Vec::new())),
         IValue::Struct(fields) => {
             if is_opaque_cap(&fields) {
                 return json!(register_opaque_cap(fields, st));
@@ -547,7 +676,7 @@ fn register_opaque_cap(fields: Vec<(String, IValue)>, st: &mut AgentState) -> St
     if !schema.is_empty() {
         let _ = st.cache.load(&schema);
     }
-    register_cap(st, hook, interface_id, &label)
+    register_cap(st, hook, interface_id, &label, schema)
 }
 
 fn field_name(field: capnp::schema::Field) -> Option<String> {

@@ -1,0 +1,168 @@
+#!/bin/bash
+# Grist launcher inside the darude sandbox.
+#
+#   1. bring up loopback in the per-instance netns.
+#   2. wire forward-auth so grist trusts X-Darude-User on every
+#      request (bridge sets it on REST; platformd's proxy sets it
+#      on UI traffic — see the manifest).
+#   3. on first launch, create the one doc this grain owns and
+#      stash its id; subsequent launches read it back.
+#   4. spawn grist-bridge with DARUDE_GRIST_DOC_ID.
+#   5. socat UDS↔TCP for the HTTP UI.
+#
+# Authority: no secrets, no egress. The grain's netns has only
+# `lo` up; grist + bridge + socat all live on 127.0.0.1.
+
+set -e
+
+APP=/darude/workspace/apps/grist
+GRIST_DIR="$APP/dist/grist-core"
+GRIST_BRIDGE=/darude/workspace/platformd-rs/target/release/grist-bridge
+PORT=8484
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "grist: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -d "$GRIST_DIR" ]; then
+  echo "grist: grist-core checkout missing at $GRIST_DIR." >&2
+  echo "grist: run apps/grist/fetch.sh on the host first." >&2
+  exit 1
+fi
+
+# --- 1. lo up ---
+/sbin/ip link set lo up
+
+# --- 2. environment ---
+#
+# Grist reads a bunch of GRIST_* env vars to wire up auth, paths,
+# and sandboxing. The set below pins this instance to a single
+# user / single org / single doc, with the trust boundary at the
+# bridge rather than at Grist's session machinery.
+export GRIST_DATA_DIR=/darude/state
+export GRIST_INST_DIR=/darude/state
+export GRIST_DOCS_PATH=/darude/state/docs
+mkdir -p "$GRIST_DOCS_PATH"
+
+# Forward-auth: trust the X-Darude-Username header platformd's
+# proxy already stamps on every UI request, and grist-bridge sets
+# the same one on every REST call. Grist resolves unknown values
+# to fresh user rows automatically — the canonical proxy-auth
+# pattern, just with the existing darude header rather than a
+# parallel one.
+export GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
+export GRIST_FORWARD_AUTH_LOGIN_PATH=/auth/login
+export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
+
+# Single-org mode: all docs in this grain live in one org named
+# after the grain owner. The owner handle comes from
+# DARUDE_GRAIN_OWNER (set by the supervisor); falls back to a
+# sentinel.
+OWNER_HANDLE="${DARUDE_GRAIN_OWNER:-darude-owner}"
+export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
+export GRIST_SINGLE_ORG="$OWNER_HANDLE"
+export GRIST_ORG_IN_PATH=false
+
+# Formula sandbox: the grain's bwrap is the isolation. Setting
+# `unsandboxed` here tells Grist's python invoker to spawn the
+# formula process directly, no nested gvisor/pynbox required.
+export GRIST_SANDBOX_FLAVOR=unsandboxed
+
+# UI-side niceties: don't show telemetry prompts; pin the host
+# matched by the platform's reverse proxy so generated links
+# don't leak the internal :8484.
+export GRIST_TELEMETRY_LEVEL=off
+if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
+  PROTO="${DARUDE_PUBLIC_SCHEME:-http}"
+  export APP_HOME_URL="${PROTO}://${DARUDE_GRAIN_HOST}"
+fi
+
+export PORT
+export GRIST_HOST=127.0.0.1
+export GRIST_PORT=$PORT
+export NODE_ENV=production
+
+# --- 3. launch grist ---
+cd "$GRIST_DIR"
+node ./sandbox/supervisor.js >/dev/null 2>&1 || true   # warm any caches
+node ./_build/stubs/app/server/server.js &
+GRIST_PID=$!
+
+# Wait for grist to bind :$PORT.
+for i in $(seq 1 120); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $GRIST_PID 2>/dev/null; then
+    echo "grist: server died before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# --- 4. ensure the doc exists, resolve its id ---
+DOC_ID_FILE="/darude/state/.doc-id"
+DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
+
+if [ ! -s "$DOC_ID_FILE" ]; then
+  # First-run: hit the docs endpoint to create the grain's doc.
+  # Forward-auth resolves the call to OWNER_HANDLE (set on the
+  # X-Darude-Username header), so the doc is owned by them.
+  RESP=$(curl -sS -X POST \
+    "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
+    -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -d "{\"name\":\"main\"}" || true)
+  WORKSPACE_ID=$(echo "$RESP" | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
+  if [ -z "$WORKSPACE_ID" ]; then
+    # Workspace may already exist (idempotent restart paths). Look it up.
+    WORKSPACE_ID=$(curl -sS -H "X-Darude-Username: $OWNER_HANDLE" \
+      "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
+      | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
+  fi
+  if [ -z "$WORKSPACE_ID" ]; then
+    echo "grist: failed to resolve workspace id" >&2
+    exit 1
+  fi
+  DOC_RESP=$(curl -sS -X POST \
+    "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/docs" \
+    -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -d "{\"name\":\"$DOC_NAME\"}")
+  # The docs endpoint returns the doc id as a bare quoted string.
+  DOC_ID=$(echo "$DOC_RESP" | tr -d '"' | tr -d '[:space:]')
+  if [ -z "$DOC_ID" ]; then
+    echo "grist: doc create failed: $DOC_RESP" >&2
+    exit 1
+  fi
+  echo -n "$DOC_ID" > "$DOC_ID_FILE"
+  chmod 600 "$DOC_ID_FILE"
+fi
+DOC_ID="$(cat "$DOC_ID_FILE")"
+
+# --- 5. launch grist-bridge ---
+if [ -x "$GRIST_BRIDGE" ]; then
+  DARUDE_GRIST_DOC_ID="$DOC_ID" \
+    "$GRIST_BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "grist: bridge binary missing at $GRIST_BRIDGE; grist.v1 will not be served." >&2
+  echo "grist: (run 'cd platformd-rs && cargo build --release -p darude-grist-bridge')" >&2
+  BRIDGE_PID=
+fi
+
+# --- 6. socat UDS↔TCP ---
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+# Take everyone down together if any child dies.
+if [ -n "$BRIDGE_PID" ]; then
+  wait -n $GRIST_PID $SOCAT_PID $BRIDGE_PID
+  kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+else
+  wait -n $GRIST_PID $SOCAT_PID
+  kill $GRIST_PID $SOCAT_PID 2>/dev/null || true
+fi

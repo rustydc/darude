@@ -177,7 +177,6 @@ impl GenericCaretakerHook {
             &tag,
             &self.inner.subject_id,
             &self.inner.provider.provider_id,
-            &self.inner.interface,
         ) {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
@@ -302,4 +301,28 @@ impl ClientHook for GenericCaretakerHook {
     fn when_resolved(&self) -> Promise<(), Error> {
         Promise::ok(())
     }
+}
+
+/// Build a caretaker-wrapped ClientHook for a broker capability row.
+/// `provider` knows how to (re-)resolve the upstream cap (typically
+/// session-bound to a principal); the caretaker layered on top
+/// handles audit, sever check, save, and taggable. Returns the
+/// boxed ClientHook ready to ship to a caller.
+pub fn mint_caretaker(
+    broker: &Arc<Broker>,
+    cap: &darude_broker::CapabilityRow,
+    interface: &str,
+    subject: &str,
+    session: &str,
+    provider: LazyProvider,
+) -> Option<Box<dyn ClientHook>> {
+    let g = GenericCaretaker {
+        broker: broker.clone(),
+        capability_id: cap.id.clone(),
+        subject_id: subject.into(),
+        session_id: Some(session.into()),
+        interface: interface.into(),
+        provider,
+    };
+    Some(g.into_client_hook())
 }

@@ -52,18 +52,17 @@ async fn run() -> Result<()> {
     let broker = Arc::new(Broker::new(db.clone())?);
     let server_salt = state::load_or_create_salt(&data_dir)?;
     let snapshot = snapshot::SupervisorSnapshot::new();
-    let providers = rpc::ProvidersRegistry::new();
 
     let supervisor = Rc::new(supervisor::Supervisor::new(
         db.clone(),
         broker.clone(),
-        providers.clone(),
         data_dir.clone(),
         workspace_root.clone(),
         snapshot.clone(),
         public_scheme.clone(),
         public_host.clone(),
     ));
+    supervisor.install_requires_resolver();
 
     // First-run seed: install the provider singleton + register the
     // enforcer and basic-chat as available packages. Users launch
@@ -127,13 +126,14 @@ async fn run() -> Result<()> {
                         interface,
                         label,
                         parent_id,
+                        offerer_username,
                         respond,
                     } => {
-                        // The offer needs ProvidersRegistry (!Send),
-                        // so we must run it here on the LocalSet.
+                        // SessionPool is !Send so the offer has to
+                        // run on the LocalSet alongside it.
                         let db = sup.db();
                         let broker = sup.broker();
-                        let providers = sup.providers();
+                        let sessions = sup.sessions();
                         let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
                             std::rc::Rc::new(supervisor::SupervisorStarter {
                                 sup: sup.clone(),
@@ -145,10 +145,11 @@ async fn run() -> Result<()> {
                                 interface,
                                 label,
                                 parent_id,
+                                offerer_username,
                             },
                             &db,
                             &broker,
-                            &providers,
+                            sessions,
                             starter,
                         )
                         .await

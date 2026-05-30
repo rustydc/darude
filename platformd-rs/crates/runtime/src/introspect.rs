@@ -295,6 +295,21 @@ pub fn value_to_struct(builder: &mut dynamic_struct::Builder, value: &Value) -> 
 fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Result<()> {
     let field = builder.get_schema().get_field_by_name(name).map_err(ce)?;
     let ty = field.get_type();
+    let ty_name = match ty.which() {
+        TypeVariant::Void => "Void",
+        TypeVariant::Bool => "Bool",
+        TypeVariant::Int8 | TypeVariant::Int16 | TypeVariant::Int32 | TypeVariant::Int64 => "Int",
+        TypeVariant::UInt8 | TypeVariant::UInt16 | TypeVariant::UInt32 | TypeVariant::UInt64 => "UInt",
+        TypeVariant::Float32 | TypeVariant::Float64 => "Float",
+        TypeVariant::Text => "Text",
+        TypeVariant::Data => "Data",
+        TypeVariant::Enum(_) => "Enum",
+        TypeVariant::Struct(_) => "Struct",
+        TypeVariant::List(_) => "List",
+        TypeVariant::Capability => "Capability",
+        TypeVariant::AnyPointer => "AnyPointer",
+    };
+    tracing::info!(field = %name, ty = %ty_name, "set_field: enter");
     match ty.which() {
         TypeVariant::Void => Ok(()),
         TypeVariant::Bool => set_scalar(builder, field, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true)))),
@@ -340,16 +355,51 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
         TypeVariant::Capability => match v {
             // A cap-typed param: bind the live cap straight into the
             // pointer field via the vendored capnp's `set_capability`.
-            Value::Cap(c) => builder.set_capability(field, c.add_ref()).map_err(ce),
+            Value::Cap(c) => {
+                tracing::info!(
+                    field = %name,
+                    cap_iface_id = format!("{:#x}", c.interface_id()),
+                    "set_field: writing capability"
+                );
+                builder.set_capability(field, c.add_ref()).map_err(ce)
+            }
             // No cap to bind (unresolved cap-ref, or a method with an
             // optional cap arg): leave the field unset.
+            _ => {
+                tracing::warn!(
+                    field = %name, value = ?v,
+                    "set_field: Capability field but value not a Cap; leaving unset"
+                );
+                Ok(())
+            }
+        },
+        TypeVariant::AnyPointer => match v {
+            // capnp Rust's introspect layer reports schema-untyped
+            // `:Capability` slots as AnyPointer (the TypeVariant
+            // ::Capability arm is only used for typed-interface
+            // fields). Bind via the any_pointer Builder's
+            // set_as_capability so a Value::Cap routed into an
+            // untyped cap slot (e.g. OpaqueCap.cap, restorable.cap)
+            // actually lands in the message's cap table.
+            Value::Cap(c) => {
+                tracing::info!(
+                    field = %name,
+                    cap_iface_id = format!("{:#x}", c.interface_id()),
+                    "set_field: writing capability via any_pointer"
+                );
+                let dynamic_value::Builder::AnyPointer(mut ap) =
+                    builder.reborrow().init(field).map_err(ce)?
+                else {
+                    bail!("field `{name}`: init did not return an AnyPointer builder");
+                };
+                ap.set_as_capability(c.add_ref());
+                Ok(())
+            }
+            // No schema to interpret a non-cap AnyPointer param;
+            // leave unset so a method with an optional any-pointer
+            // arg still dispatches.
             _ => Ok(()),
         },
-        TypeVariant::AnyPointer => {
-            // No schema to interpret an AnyPointer param; leave unset so
-            // a method with an optional any-pointer arg still dispatches.
-            Ok(())
-        }
     }
 }
 
@@ -456,12 +506,27 @@ pub fn struct_to_value(reader: dynamic_struct::Reader) -> Result<Value> {
 /// go through the dynamic-value path (it yields an opaque placeholder),
 /// so they're pulled out as a live `Value::Cap` carrying the hook and
 /// the field's declared interface id.
+///
+/// Untyped `:Capability` slots (notably `OpaqueCap.cap`) come through
+/// the introspect layer as `TypeVariant::AnyPointer`, so we also try
+/// reading those as caps — on success this is the symmetric read-side
+/// counterpart to `set_field`'s AnyPointer→Capability write path.
 fn field_to_value(reader: dynamic_struct::Reader, field: capnp::schema::Field) -> Result<Value> {
-    if matches!(field.get_type().which(), TypeVariant::Capability) {
-        let hook = reader.get_capability(field).map_err(ce)?;
-        Ok(Value::Cap(CapRef::new(hook, field_interface_id(field).unwrap_or(0))))
-    } else {
-        reader_to_value(reader.get(field).map_err(ce)?)
+    match field.get_type().which() {
+        TypeVariant::Capability => {
+            let hook = reader.get_capability(field).map_err(ce)?;
+            Ok(Value::Cap(CapRef::new(hook, field_interface_id(field).unwrap_or(0))))
+        }
+        TypeVariant::AnyPointer => {
+            // The field MIGHT be a `:Capability` slot (untyped cap) or
+            // a true `:AnyPointer`. Try the cap read; if the pointer
+            // doesn't hold a capability we surface Null.
+            match reader.get_capability(field) {
+                Ok(hook) => Ok(Value::Cap(CapRef::new(hook, 0))),
+                Err(_) => Ok(Value::Null),
+            }
+        }
+        _ => reader_to_value(reader.get(field).map_err(ce)?),
     }
 }
 

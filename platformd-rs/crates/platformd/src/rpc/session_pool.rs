@@ -1,0 +1,289 @@
+// SessionPool — per-(grain, Principal, rights) connection cache.
+//
+// platformd dials a fresh capnp-rpc connection on the grain's
+// session.sock for every distinct session. The grain's
+// SessionBootstrap.handshake returns the provides scoped to that
+// session, which we cache in a SessionEntry. Subsequent caretaker
+// resolutions for the same session reuse the cached entry — no
+// re-dial, no re-handshake, hooks stay live until the session is
+// evicted or the grain restarts.
+//
+// Requires resolution: a RequiresResolver trait turns the grain's
+// manifest into the requires caps to offer on the handshake, each
+// session-bound to the same principal so the grain's outgoing
+// calls auto-attribute. The supervisor implements this in
+// production; tests use an empty default that gives the grain no
+// requires.
+//
+// Eviction: not done yet (the pool grows unboundedly with new
+// sessions). Future work: drop entries idle for >N seconds, evict
+// on grain restart by listening for supervisor mark_ready events.
+//
+// !Send by design — lives on the LocalSet alongside the rest of
+// capnp-rpc.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use capnp::capability::FromClientHook;
+use capnp::private::capability::ClientHook;
+use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
+use darude_wire::accept_cap_capnp::accept_cap;
+use darude_wire::session_capnp::session_bootstrap;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+use super::lazy_provider::InstanceStarter;
+
+/// Resolves the per-session `requires` list a given grain needs:
+/// for each entry in the grain's manifest `requires:` map, return
+/// `(logical_name, cap)` where the cap is pre-bound to `principal`
+/// so the grain's outgoing calls auto-attribute. The supervisor
+/// implements this in production; an `EmptyRequiresResolver` is
+/// used for tests and grains that genuinely have no requires.
+pub trait RequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        principal: &'a PrincipalKey,
+        rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>>;
+}
+
+/// Default resolver for grains with no requires (and for tests).
+pub struct EmptyRequiresResolver;
+impl RequiresResolver for EmptyRequiresResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        _grain_id: &'a str,
+        _principal: &'a PrincipalKey,
+        _rights: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// How long to wait for the grain to bring its session.sock up
+/// after `ensure_running` reports Ready. Some grains spawn the
+/// session listener slightly after the cap.sock connect; this
+/// buys a small window without hard-failing the first call.
+const SESSION_SOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Identity of a Principal as far as the pool is concerned: the
+/// stable username (the broker grant's offerer_username, typically)
+/// plus the human display name (looked up from the users table).
+#[derive(Debug, Clone, Default, Hash, Eq, PartialEq)]
+pub struct PrincipalKey {
+    pub username: String,
+    pub display_name: String,
+}
+
+impl PrincipalKey {
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+    pub fn is_anonymous(&self) -> bool {
+        self.username.is_empty()
+    }
+}
+
+/// Pool key: which grain, acting as which principal, with which rights.
+/// Two grants for the same (grain, principal) but different rights are
+/// distinct sessions; the grain may filter its provides differently.
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+struct SessionKey {
+    grain_id: String,
+    principal: PrincipalKey,
+    rights: Vec<String>,
+}
+
+/// One open session: the provides the grain returned for it, keyed by
+/// interface name, plus the RpcSystem driver task that keeps the
+/// connection alive (and the hooks valid).
+pub struct SessionEntry {
+    provides: HashMap<String, Box<dyn ClientHook>>,
+    _driver: tokio::task::JoinHandle<Result<(), capnp::Error>>,
+}
+
+impl SessionEntry {
+    /// Look up a provided cap by interface name. Caller add_refs the
+    /// hook to keep it alive past the session entry's lifetime.
+    pub fn get(&self, interface: &str) -> Option<Box<dyn ClientHook>> {
+        self.provides.get(interface).map(|h| h.add_ref())
+    }
+
+    /// Interface names this session exposes (after the grain's
+    /// rights-based filtering applied).
+    pub fn interface_names(&self) -> impl Iterator<Item = &str> {
+        self.provides.keys().map(|s| s.as_str())
+    }
+}
+
+pub struct SessionPool {
+    data_dir: PathBuf,
+    entries: RefCell<HashMap<SessionKey, Rc<SessionEntry>>>,
+    requires_resolver: RefCell<Rc<dyn RequiresResolver>>,
+}
+
+impl SessionPool {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            entries: RefCell::new(HashMap::new()),
+            requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+        }
+    }
+
+    /// Install the resolver. The supervisor calls this once it has
+    /// the data it needs to walk grains' `requires:` maps — until
+    /// then every handshake sends an empty requires list.
+    pub fn set_requires_resolver(&self, r: Rc<dyn RequiresResolver>) {
+        *self.requires_resolver.borrow_mut() = r;
+    }
+
+    /// Get an existing session or open a new one. Ensures the grain
+    /// is running first (via `starter`), then dials its session.sock
+    /// and performs the SessionBootstrap.handshake.
+    ///
+    /// The returned Rc<SessionEntry> is shared with the pool — drop
+    /// it when done, the pool keeps its own reference. Hooks
+    /// extracted from the entry stay live until the entry is
+    /// evicted or the session driver task ends.
+    pub async fn get_or_open(
+        &self,
+        grain_id: &str,
+        principal: &PrincipalKey,
+        rights: &[String],
+        starter: &Rc<dyn InstanceStarter>,
+    ) -> Result<Rc<SessionEntry>> {
+        let key = SessionKey {
+            grain_id: grain_id.to_string(),
+            principal: principal.clone(),
+            rights: rights.to_vec(),
+        };
+        if let Some(e) = self.entries.borrow().get(&key).cloned() {
+            return Ok(e);
+        }
+        // Wake the grain if hibernated/not-yet-started.
+        starter.ensure_running(grain_id).await?;
+        let sock_path = self.session_sock_for(grain_id);
+        // Poll briefly for the grain to bring the listener up. The
+        // grain's serve_sessions task may start a beat after
+        // mark_ready fires.
+        let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
+        loop {
+            if sock_path.exists() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "session.sock for {grain_id} not bound within {:?} after ensure_running",
+                    SESSION_SOCK_WAIT
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let requires = self
+            .requires_resolver
+            .borrow()
+            .clone()
+            .resolve_for(grain_id, principal, rights)
+            .await
+            .with_context(|| format!("resolve requires for {grain_id}"))?;
+        let entry = open_session(&sock_path, principal, rights, requires)
+            .await
+            .with_context(|| {
+                format!(
+                    "open session for grain {grain_id} as `{}`",
+                    principal.username
+                )
+            })?;
+        let entry = Rc::new(entry);
+        self.entries.borrow_mut().insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    fn session_sock_for(&self, grain_id: &str) -> PathBuf {
+        self.data_dir
+            .join("instances")
+            .join(grain_id)
+            .join("run")
+            .join("session.sock")
+    }
+
+    /// Evict every session entry for `grain_id`. Called when a grain
+    /// restarts — its old session hooks point at a dead RpcSystem.
+    /// Next caretaker resolution opens fresh sessions.
+    pub fn evict_grain(&self, grain_id: &str) {
+        self.entries.borrow_mut().retain(|k, _| k.grain_id != grain_id);
+    }
+}
+
+async fn open_session(
+    sock_path: &Path,
+    principal: &PrincipalKey,
+    rights: &[String],
+    requires: Vec<(String, Box<dyn ClientHook>)>,
+) -> Result<SessionEntry> {
+    let stream = tokio::net::UnixStream::connect(sock_path)
+        .await
+        .with_context(|| format!("connect {}", sock_path.display()))?;
+    let (read, write) = stream.into_split();
+    let network = twoparty::VatNetwork::new(
+        futures::io::BufReader::new(read.compat()),
+        futures::io::BufWriter::new(write.compat_write()),
+        rpc_twoparty_capnp::Side::Client,
+        Default::default(),
+    );
+    let mut rpc_system = RpcSystem::new(Box::new(network), None);
+    let bootstrap: session_bootstrap::Client =
+        rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+    let driver = tokio::task::spawn_local(rpc_system);
+
+    let mut req = bootstrap.handshake_request();
+    {
+        let mut p = req.get();
+        {
+            let mut pr = p.reborrow().init_principal();
+            pr.set_username(&principal.username);
+            pr.set_display_name(&principal.display_name);
+        }
+        {
+            let mut r = p.reborrow().init_rights(rights.len() as u32);
+            for (i, right) in rights.iter().enumerate() {
+                r.set(i as u32, right.as_str());
+            }
+        }
+        {
+            let mut rs = p.reborrow().init_requires(requires.len() as u32);
+            for (i, (name, hook)) in requires.into_iter().enumerate() {
+                let mut entry = rs.reborrow().get(i as u32);
+                entry.set_name(&name);
+                entry.get_cap().set_as_capability(hook);
+            }
+        }
+    }
+    let resp = req.send().promise.await.map_err(|e| anyhow!("handshake: {e}"))?;
+    let provides_reader = resp.get()?.get_provides()?;
+    let mut provides: HashMap<String, Box<dyn ClientHook>> = HashMap::new();
+    for i in 0..provides_reader.len() {
+        let p = provides_reader.get(i);
+        let name = p.get_name()?.to_str()?.to_string();
+        // Cap field is untyped :Capability; the AnyPointer→Cap fix
+        // applies on both sides, so this just works.
+        let client: accept_cap::Client = p.get_cap().get_as_capability()?;
+        provides.insert(name, client.into_client_hook());
+    }
+    tracing::info!(
+        principal = %principal.username,
+        n = provides.len(),
+        provides = ?provides.keys().collect::<Vec<_>>(),
+        "session opened"
+    );
+    Ok(SessionEntry { provides, _driver: driver })
+}

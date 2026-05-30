@@ -23,7 +23,8 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
-use darude_runtime::{accept_cap, connect_to_platform, llm_chat_v1, taggable};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{accept_cap, llm_chat_v1, taggable};
 use darude_wire::text_writer_capnp::text_writer;
 use futures::StreamExt;
 use http_body_util::combinators::BoxBody;
@@ -132,15 +133,24 @@ impl accept_cap::Server for AcceptCapImpl {
         let label = pry!(pry!(oc.get_label()).to_str()).to_string();
         let schema = pry!(oc.get_schema()).to_vec();
         // Extract the cap as a hook via any typed carrier.
-        let carrier: darude_runtime::bootstrap_api::Client =
+        let carrier: darude_runtime::accept_cap::Client =
             pry!(oc.get_cap().get_as_capability());
         let cap_hook = carrier.into_client_hook();
-        self.stash.borrow_mut().push(StashedCap {
-            cap: cap_hook,
-            iface_id,
-            label,
-            schema,
-        });
+        // Dedup on (label, interface_id): the platform's
+        // replay-on-Ready re-delivers every auto-offer broker grant on
+        // each Ready transition, which on the very first launch
+        // overlaps the launch-handler's one-shot offer. The label is
+        // the source grain id, stable across redeliveries; replace the
+        // existing entry so the freshest hook wins.
+        let mut stash = self.stash.borrow_mut();
+        let dup = stash
+            .iter()
+            .position(|s| s.iface_id == iface_id && s.label == label);
+        let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
+        match dup {
+            Some(i) => stash[i] = entry,
+            None => stash.push(entry),
+        }
         Promise::ok(())
     }
 }
@@ -345,11 +355,18 @@ fn start_streaming_send(
                 let r = resp.get().ok();
                 let inner = r.as_ref().and_then(|r| r.get_resp().ok());
                 let mut text = String::new();
+                let mut err_text = String::new();
                 let mut in_tok = 0u32;
                 let mut out_tok = 0u32;
                 if let Some(inner) = inner {
                     text = inner
                         .get_text()
+                        .ok()
+                        .and_then(|t| t.to_str().ok())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    err_text = inner
+                        .get_error()
                         .ok()
                         .and_then(|t| t.to_str().ok())
                         .map(|s| s.to_string())
@@ -361,32 +378,40 @@ fn start_streaming_send(
                         }
                     }
                 }
-                // Persist user + assistant messages, then send the
-                // final 'done' SSE event with metadata.
-                {
-                    let mut users = users_for_done.borrow_mut();
-                    let state = users.get_mut(&user_id_done).unwrap();
-                    state.conversations[idx]
-                        .messages
-                        .push(Message {
-                            role: "user".into(),
-                            content: user_content_done.clone(),
+                // Empty-text + error means the agent loop returned an
+                // error (OpenAI 4xx, exceeded maxSteps, schema lowering
+                // failed). Surface it as an SSE error so the chat UI
+                // renders "[error: ...]" inline instead of leaving the
+                // assistant placeholder empty. Don't persist a blank
+                // assistant message either — a reload would then show
+                // the empty box forever.
+                if text.is_empty() {
+                    let surfaced = if !err_text.is_empty() {
+                        err_text
+                    } else {
+                        "(empty response from model)".to_string()
+                    };
+                    let _ = agent_done_tx.send(sse_event("error", &surfaced));
+                } else {
+                    {
+                        let mut users = users_for_done.borrow_mut();
+                        let state = users.get_mut(&user_id_done).unwrap();
+                        state.conversations[idx].messages.push(Message {
+                            role: "assistant".into(),
+                            content: text.clone(),
                         });
-                    state.conversations[idx].messages.push(Message {
-                        role: "assistant".into(),
-                        content: text.clone(),
-                    });
-                    if state.conversations[idx].title == "new chat" {
-                        state.conversations[idx].title =
-                            user_content_done.chars().take(40).collect();
+                        if state.conversations[idx].title == "new chat" {
+                            state.conversations[idx].title =
+                                user_content_done.chars().take(40).collect();
+                        }
                     }
+                    let meta = serde_json::json!({
+                        "reply": text,
+                        "inputTokens": in_tok,
+                        "outputTokens": out_tok,
+                    });
+                    let _ = agent_done_tx.send(sse_event("done", &meta.to_string()));
                 }
-                let meta = serde_json::json!({
-                    "reply": text,
-                    "inputTokens": in_tok,
-                    "outputTokens": out_tok,
-                });
-                let _ = agent_done_tx.send(sse_event("done", &meta.to_string()));
             }
             Err(e) => {
                 let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
@@ -717,30 +742,51 @@ fn main() -> Result<()> {
         let socket_path = std::env::var("DARUDE_HTTP_SOCKET")
             .map_err(|_| anyhow::anyhow!("DARUDE_HTTP_SOCKET not set"))?;
 
-        // Build the AcceptCap impl + shared stash up-front so we
-        // can hand the platform a real cap to register in our
-        // provides set. The stash is shared with AppCtx so the
-        // send-message handler can read it.
+        // Shared AppCtx: HTTP handlers, the AcceptCap, and the
+        // session factory all read from / write to the same Rcs.
+        // `llm` starts None and is filled in by the first session
+        // that carries an `llm` cap (typically the owner session
+        // the supervisor opens at mark_ready); HTTP requests that
+        // arrive in the window before that error out cleanly.
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
-        let accept_impl = AcceptCapImpl { stash: stash.clone() };
-        let accept_client: accept_cap::Client = capnp_rpc::new_client(accept_impl);
-        let provides = vec![(
-            "accept_cap.v1".to_string(),
-            accept_client.into_client_hook(),
-        )];
-
-        let (requires, _handle) = connect_to_platform(provides)
-            .await
-            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))?;
-        let llm: llm_chat_v1::Client = requires
-            .get("llm")
-            .ok_or_else(|| anyhow::anyhow!("basic-chat: bootstrap missing 'llm' requires"))?;
         let ctx = AppCtx {
             users: Rc::new(RefCell::new(HashMap::new())),
-            llm: Rc::new(RefCell::new(Some(llm))),
+            llm: Rc::new(RefCell::new(None)),
             tagged: Rc::new(RefCell::new(HashMap::new())),
-            stash,
+            stash: stash.clone(),
         };
+
+        // SessionBootstrap server: every session gets a fresh
+        // AcceptCapImpl bound to the shared stash, and any
+        // requires.llm offered on the session lands in ctx.llm so
+        // HTTP handlers can use it.
+        let ctx_for_factory = ctx.clone();
+        let stash_for_factory = stash.clone();
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |sctx: SessionContext| {
+                let ctx_for_factory = ctx_for_factory.clone();
+                let stash_for_factory = stash_for_factory.clone();
+                Box::pin(async move {
+                    let mut requires = sctx.requires;
+                    if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
+                        // Last writer wins — fine while there's only
+                        // one owner session today. When per-user
+                        // sessions arrive the HTTP layer will pick
+                        // the right one rather than reading from
+                        // this single holder.
+                        *ctx_for_factory.llm.borrow_mut() = Some(llm);
+                    }
+                    let accept = AcceptCapImpl { stash: stash_for_factory };
+                    let cap: accept_cap::Client = capnp_rpc::new_client(accept);
+                    Ok(SessionProvides::new()
+                        .add("accept_cap.v1", cap.into_client_hook()))
+                })
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("basic-chat: serve_sessions ended: {e}");
+            }
+        });
 
         let _ = std::fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(Path::new(&socket_path))?;

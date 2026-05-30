@@ -1067,6 +1067,10 @@ async fn route_api_apps_launch(
                 // Platform-wired, like the from: cluster grants — no
                 // parent in the sever chain.
                 parent_id: None,
+                // System-driven auto-offer; no per-user identity to
+                // bind. Sentinel-on-the-bridge attribution is fine
+                // for tool grains the agent uses on its own behalf.
+                offerer_username: None,
                 respond: {
                     let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
                     tx_r
@@ -1611,11 +1615,11 @@ async fn route_share_instance(
     let cap_id = match state.broker.grant_capability(&GrantParams {
         subject_id: target.id.clone(),
         object_id: instance_id.clone(),
-        interface: "http.route.v1".into(),
         rights: body.permissions.clone(),
         parent_id: None,
         logical: None,
         display_tag: body.tag.clone(),
+                    offerer_username: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1673,7 +1677,6 @@ async fn route_api_capabilities(
                 "id": c.id,
                 "subject_id": c.subject_id,
                 "object_id": c.object_id,
-                "interface": c.interface,
                 "rights_json": c.rights_json,
                 "parent_id": c.parent_id,
                 "logical": c.logical,
@@ -2209,6 +2212,12 @@ async fn route_api_powerbox_offer(
             interface: body.interface,
             label: body.label,
             parent_id,
+            // Threaded into the caretaker so its first resolve dials
+            // the source grain's session.sock as this principal — the
+            // grain returns a cap already scoped to the offerer
+            // (e.g. wave's X-Darude-Username) without a per-interface
+            // shim on the platform side.
+            offerer_username: Some(user.handle.clone()),
             respond: resp_tx,
         })
         .is_err()
