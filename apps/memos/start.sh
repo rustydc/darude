@@ -58,10 +58,12 @@ fi
 ADMIN_PASS="$(cat "$ADMIN_PASS_FILE")"
 
 # --- 3. launch memos ---
-# v0.29 flags: `--addr host:port` (no separate --port needed when
-# the addr carries it), `--data` for the storage dir. No --mode
-# anymore; prod is the default.
-"$MEMOS_BIN" --addr "127.0.0.1:$PORT" --data "$MEMOS_DATA" &
+# v0.29 flag shape: `--addr <host>` and `--port <int>` are
+# separate (the help text is misleading — passing host:port to
+# --addr makes memos splice --port's default 8081 onto the end
+# and crash with "too many colons in address"). `--data` is the
+# storage dir. No --mode anymore; prod is the default.
+"$MEMOS_BIN" --addr 127.0.0.1 --port "$PORT" --data "$MEMOS_DATA" &
 MEMOS_PID=$!
 
 # Wait for memos to bind :5230.

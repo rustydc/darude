@@ -18,8 +18,9 @@ VERSION="${GRIST_VERSION:-v1.7.14}"
 REPO="https://github.com/gristlabs/grist-core.git"
 TARGET="dist/grist-core"
 
-if [ -d "$TARGET/_build" ]; then
+if [ -d "$TARGET/_build" ] && [ -z "${GRIST_CLEAN:-}" ]; then
   echo "grist: $TARGET/_build already present; skipping fetch."
+  echo "grist: re-run with GRIST_CLEAN=1 to wipe node_modules + _build and rebuild."
   exit 0
 fi
 
@@ -30,16 +31,40 @@ if [ ! -d "$TARGET/.git" ]; then
 fi
 
 cd "$TARGET"
-echo "grist: installing node deps (this is slow)..."
-# Yarn Berry uses --immutable; Yarn 1 (classic) uses
-# --frozen-lockfile. Try Berry first, fall back to classic, then
-# fall back to a plain install for anything else (npm shim, etc).
-# We don't care which one — just need a successful install.
-if ! yarn install --immutable 2>/dev/null; then
-  if ! yarn install --frozen-lockfile 2>/dev/null; then
-    yarn install
-  fi
+
+# Clean-rebuild path: nuke any cached node_modules / build output
+# so a fresh install honors the lockfile from scratch. Use this
+# to recover from a prior partial install that drifted (e.g. an
+# earlier fetch.sh that silently fell through to a lockfile-
+# ignoring `yarn install` and pulled in newer ESM-only majors).
+if [ -n "${GRIST_CLEAN:-}" ]; then
+  echo "grist: GRIST_CLEAN=1 — wiping node_modules + _build + .venv..."
+  rm -rf node_modules _build .venv
 fi
+
+echo "grist: installing node deps (this is slow)..."
+# Pick the right lockfile-honoring install flag by yarn major.
+# Yarn 1 (classic): --frozen-lockfile. Yarn 2+ (Berry):
+# --immutable. corepack picks the right yarn version from
+# grist-core's package.json `packageManager` field
+# automatically — we just need to know which flag to pass to
+# whichever yarn we're handed.
+#
+# No silent fall-through: if the install fails, surface the
+# error and stop. Falling through to a plain `yarn install`
+# would let yarn resolve new versions per the package.json
+# semver ranges, drift the lockfile, and bring in
+# incompatible newer majors (e.g. file-type@17+ which is
+# ESM-only and breaks grist's CJS requires).
+YARN_VER=$(yarn --version)
+case "$YARN_VER" in
+  1.*)
+    yarn install --frozen-lockfile
+    ;;
+  *)
+    yarn install --immutable
+    ;;
+esac
 
 echo "grist: building..."
 yarn run build:prod
