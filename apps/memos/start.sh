@@ -78,33 +78,46 @@ for i in $(seq 1 60); do
   sleep 0.5
 done
 
-# Bootstrap admin on first run. Memos exposes signup as POST
-# /api/v1/auth/sign-up while there are zero users; once any user
-# exists, it requires HOST auth. So this either succeeds (first
-# launch) or returns "already registered" (subsequent), both fine.
+# Bootstrap admin on first run. v0.29 reshuffled the auth
+# surface:
+#   - Sign-up:  POST /api/v1/users    (UserService.CreateUser).
+#               Public while zero users exist; HOST-only after.
+#   - Sign-in:  POST /api/v1/auth/sessions  (AuthService.CreateSession).
+#               Returns a session cookie + the signed-in user.
+#   - Mint:     POST /api/v1/{user}/accessTokens
+#               (under the session).
+# The old /api/v1/auth/{sign-up,sign-in} 404 now.
+#
+# JSON parsing via jq (installed by scripts/setup-ubuntu.sh) —
+# the response shapes are nested enough that grep is fragile.
 if [ ! -f "$ADMIN_TOKEN_FILE" ]; then
-  curl -sS -o /dev/null -X POST "http://127.0.0.1:$PORT/api/v1/auth/sign-up" \
+  # 1. Create the HOST user. Ignore errors (re-runs on a
+  #    populated db hit a different code path — sign-in handles
+  #    the "user already exists" case).
+  curl -sS -o /dev/null -X POST "http://127.0.0.1:$PORT/api/v1/users" \
     -H "Content-Type: application/json" \
-    -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}" || true
-  # Sign in to get a session cookie, then call accessTokens to
-  # mint a long-lived bearer. We capture the bearer to a file the
-  # bridge reads via env.
-  SIGNIN=$(curl -sS -c /tmp/memos-cookies -X POST \
-    "http://127.0.0.1:$PORT/api/v1/auth/sign-in" \
+    -d "{\"user\":{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\",\"role\":\"HOST\"}}" \
+    || true
+
+  # 2. Sign in. The session cookie lives in /tmp/memos-cookies
+  #    for the next call; the user resource name comes from the
+  #    response body.
+  SIGNIN=$(curl -sS -c /tmp/memos-cookies \
+    -X POST "http://127.0.0.1:$PORT/api/v1/auth/sessions" \
     -H "Content-Type: application/json" \
-    -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}")
-  USER_RESOURCE=$(echo "$SIGNIN" | grep -o '"name":"users/[0-9]*"' | head -1 \
-    | sed 's/"name":"//; s/"//')
+    -d "{\"passwordCredentials\":{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}}")
+  USER_RESOURCE=$(echo "$SIGNIN" | jq -r '.user.name // empty')
   if [ -z "$USER_RESOURCE" ]; then
     echo "memos: failed to extract user resource from sign-in response: $SIGNIN" >&2
     exit 1
   fi
-  TOKEN_JSON=$(curl -sS -b /tmp/memos-cookies -X POST \
-    "http://127.0.0.1:$PORT/api/v1/$USER_RESOURCE/accessTokens" \
+
+  # 3. Mint a long-lived access token under that user.
+  TOKEN_JSON=$(curl -sS -b /tmp/memos-cookies \
+    -X POST "http://127.0.0.1:$PORT/api/v1/$USER_RESOURCE/accessTokens" \
     -H "Content-Type: application/json" \
-    -d '{"description":"darude-bridge","expiresAt":null}')
-  ACCESS_TOKEN=$(echo "$TOKEN_JSON" | grep -o '"accessToken":"[^"]*"' \
-    | head -1 | sed 's/"accessToken":"//; s/"//')
+    -d '{"description":"darude-bridge"}')
+  ACCESS_TOKEN=$(echo "$TOKEN_JSON" | jq -r '.accessToken // empty')
   if [ -z "$ACCESS_TOKEN" ]; then
     echo "memos: failed to mint access token: $TOKEN_JSON" >&2
     exit 1

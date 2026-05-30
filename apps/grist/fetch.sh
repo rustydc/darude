@@ -43,12 +43,18 @@ if [ -n "${GRIST_CLEAN:-}" ]; then
 fi
 
 echo "grist: installing node deps (this is slow)..."
+# Bypass corepack's project-pin check. corepack walks up from
+# cwd looking for the nearest package.json with a
+# `packageManager` field; if the outer darude/package.json
+# pins pnpm (which it does if anyone ran `corepack use pnpm`
+# at the repo root), corepack refuses to run yarn here. We
+# want the globally-activated yarn from setup-ubuntu.sh
+# regardless, so disable the project-spec check for this
+# invocation only.
+export COREPACK_ENABLE_PROJECT_SPEC=0
 # Pick the right lockfile-honoring install flag by yarn major.
 # Yarn 1 (classic): --frozen-lockfile. Yarn 2+ (Berry):
-# --immutable. corepack picks the right yarn version from
-# grist-core's package.json `packageManager` field
-# automatically — we just need to know which flag to pass to
-# whichever yarn we're handed.
+# --immutable.
 #
 # No silent fall-through: if the install fails, surface the
 # error and stop. Falling through to a plain `yarn install`
