@@ -122,24 +122,35 @@ impl Inner {
             return Err(anyhow!("sign-in response had empty accessToken"));
         }
 
-        // Collect every Set-Cookie response — memos sets at least
-        // memos.access.token + memos.refresh.token, both HttpOnly,
-        // and we need both pinned on the proxy path. Take only the
-        // name=value pair before the first ';' so the proxy can
-        // join them with `; ` for the outgoing Cookie header.
+        // Collect every cookie the SignIn response set. Verified
+        // against memos v0.29 (./memos --addr 127.0.0.1 + curl -i):
+        //   - The header name is Grpc-Metadata-Set-Cookie (NOT
+        //     Set-Cookie) — grpc-gateway prefixes server-set
+        //     metadata that way. We look at both just to be safe
+        //     against version drift.
+        //   - Only one cookie is set: `memos_refresh=<jwt>`,
+        //     HttpOnly, ~30-day expiry. The accessToken is body-
+        //     only and stored in the browser's localStorage by
+        //     the SPA.
+        // We take only the name=value pair before the first ';'
+        // so the proxy can join them with `; ` on the outgoing
+        // Cookie header.
         let mut cookies: Vec<String> = Vec::new();
-        for h in headers.get_all("set-cookie") {
-            if let Ok(s) = h.to_str() {
-                let nv = s.split(';').next().unwrap_or("").trim();
-                if !nv.is_empty() {
-                    cookies.push(nv.to_string());
+        for header_name in &["set-cookie", "grpc-metadata-set-cookie"] {
+            for h in headers.get_all(*header_name) {
+                if let Ok(s) = h.to_str() {
+                    let nv = s.split(';').next().unwrap_or("").trim();
+                    if !nv.is_empty() {
+                        cookies.push(nv.to_string());
+                    }
                 }
             }
         }
         if cookies.is_empty() {
             tracing::warn!(
-                "memos-bridge: sign-in returned no Set-Cookie headers; \
-                 the HTTP proxy will not be able to authenticate browser traffic"
+                "memos-bridge: sign-in returned no Set-Cookie / \
+                 Grpc-Metadata-Set-Cookie headers; the HTTP proxy will \
+                 not be able to authenticate browser RefreshToken calls"
             );
         }
         let cookie_header = cookies.join("; ");
@@ -451,6 +462,56 @@ async fn proxy_request(req: Request<Incoming>, inner: Rc<Inner>) -> Response<Pro
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
+
+    // Intercept /api/v1/auth/refresh. memos v0.29 has a bug here:
+    // the refresh cookie is emitted as `Grpc-Metadata-Set-Cookie`
+    // instead of `Set-Cookie`, so no browser ever stores it, and
+    // memos's own RefreshToken handler then rejects every request
+    // with "refresh token not found" (verified by hitting the
+    // endpoint directly with the freshly-minted cookie in every
+    // plausible header position). The frontend treats that 401 as
+    // "logged out" and renders the login page.
+    //
+    // Sidestep the whole thing: synthesize a successful refresh
+    // response from our admin sign-in. The frontend trusts the
+    // returned accessToken and stays in the signed-in state.
+    if path_and_query.starts_with("/api/v1/auth/refresh") {
+        // Refresh the admin token so the value we hand back is
+        // fresh (~15min JWT lifetime); ignore the request body
+        // entirely.
+        if let Err(e) = inner.sign_in().await {
+            tracing::warn!("memos-bridge: refresh-intercept sign-in failed: {e}");
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(body_from(format!("refresh proxy failed: {e}")))
+                .unwrap();
+        }
+        let token = inner.current_token();
+        // memos's RefreshTokenResponse shape: { accessToken,
+        // expiresAt }. Compute expiresAt 15 minutes out — close
+        // enough to memos's real value; the frontend uses it
+        // only to decide when to refresh again, which we'll
+        // happily handle the same way.
+        let exp = std::time::SystemTime::now()
+            + std::time::Duration::from_secs(15 * 60);
+        let exp_secs = exp
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // RFC3339 expiry. Cheap-but-correct local formatter to
+        // avoid pulling chrono just for this one field.
+        let expires_at = format_unix_rfc3339(exp_secs as i64);
+        let body = serde_json::json!({
+            "accessToken": token,
+            "expiresAt": expires_at,
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(body_from(body.to_string()))
+            .unwrap();
+    }
+
     let url = format!("{MEMOS_BASE}{path_and_query}");
     let method = req.method().clone();
     let req_headers = req.headers().clone();
@@ -663,6 +724,32 @@ fn parse_rfc3339_millis(s: &str) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     (days * 86400 + hour * 3600 + min * 60 + sec) * 1000
+}
+
+/// Format a unix-seconds timestamp as a UTC RFC 3339 string like
+/// `2026-05-30T19:43:18Z`. Cheap inverse of parse_rfc3339_millis,
+/// used by the /auth/refresh intercept to fill the expiresAt
+/// field without dragging in chrono.
+fn format_unix_rfc3339(secs: i64) -> String {
+    // Howard Hinnant's days-from-civil, inverted.
+    let mut days = secs.div_euclid(86400);
+    let time_of_day = secs.rem_euclid(86400);
+    let hour = time_of_day / 3600;
+    let min = (time_of_day / 60) % 60;
+    let sec = time_of_day % 60;
+    days += 719468;
+    let era = if days >= 0 { days / 146097 } else { (days - 146096) / 146097 };
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"
+    )
 }
 
 fn visibility_from_wire(s: &str) -> memos_v1::Visibility {
