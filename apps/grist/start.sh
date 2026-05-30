@@ -84,6 +84,13 @@ export NODE_ENV=production
 
 # --- 3. launch grist ---
 cd "$GRIST_DIR"
+# fetch.sh stages a python venv under .venv/ with grist's
+# sandbox/requirements.txt installed. PATH-prepend its bin so
+# Grist's formula sandbox resolves `python3` to the interpreter
+# that has those deps available, no GRIST_-specific env needed.
+if [ -d "$GRIST_DIR/.venv/bin" ]; then
+  export PATH="$GRIST_DIR/.venv/bin:$PATH"
+fi
 node ./sandbox/supervisor.js >/dev/null 2>&1 || true   # warm any caches
 node ./_build/stubs/app/server/server.js &
 GRIST_PID=$!

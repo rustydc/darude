@@ -44,10 +44,19 @@ fi
 echo "grist: building..."
 yarn run build:prod
 
-# Grist's python formula engine deps. Use the host's pip.
+# Grist's python formula engine deps. Modern Debian/Ubuntu
+# block system-wide pip installs (PEP 668 / externally-managed
+# environment), so we drop a venv inside the grist checkout and
+# install there. start.sh PATH-prepends this venv's bin dir so
+# Grist's formula sandbox picks up the right interpreter +
+# deps without us having to know its internal env-var name.
 if [ -f sandbox/requirements.txt ]; then
-  echo "grist: installing python sandbox deps..."
-  python3 -m pip install --user -r sandbox/requirements.txt
+  echo "grist: installing python sandbox deps into local venv..."
+  if [ ! -d .venv ]; then
+    python3 -m venv .venv
+  fi
+  ./.venv/bin/pip install --quiet --upgrade pip
+  ./.venv/bin/pip install --quiet -r sandbox/requirements.txt
 fi
 
 echo "grist: ready at $(pwd)"
