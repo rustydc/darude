@@ -110,10 +110,14 @@ impl Inner {
                 .with_context(|| format!("parse user {username}"))?;
             u.name
         };
-        // Mint an access token. memos' shape:
-        //   POST /api/v1/{name=users/*}/accessTokens
-        //   { "description": "...", "expires_at": null }
-        let mint_url = format!("{MEMOS_BASE}/api/v1/{user_name}/accessTokens");
+        // Mint a personal access token. memos v0.29 shape:
+        //   POST /api/v1/{parent=users/*}/personalAccessTokens
+        //   { "description": "..." }
+        // (older versions used /accessTokens — the proto renamed
+        // them to personalAccessTokens to distinguish from the
+        // short-lived JWT access tokens that SignIn returns.)
+        let mint_url =
+            format!("{MEMOS_BASE}/api/v1/{user_name}/personalAccessTokens");
         let token_resp: WireAccessToken = self
             .http
             .post(&mint_url)
@@ -130,8 +134,8 @@ impl Inner {
             .with_context(|| format!("parse token for {username}"))?;
         self.tokens
             .borrow_mut()
-            .insert(username.into(), token_resp.access_token.clone());
-        Ok(token_resp.access_token)
+            .insert(username.into(), token_resp.token.clone());
+        Ok(token_resp.token)
     }
 }
 
@@ -430,8 +434,11 @@ struct WireUser {
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct WireAccessToken {
-    /// memos returns the bearer string here.
-    access_token: String,
+    /// memos v0.29 returns the durable PAT here under
+    /// CreatePersonalAccessTokenResponse.token. Older versions
+    /// called it `access_token`; the rename mirrors the proto's
+    /// "personal access token" vs short-lived JWT distinction.
+    token: String,
     #[serde(default)]
     description: String,
 }

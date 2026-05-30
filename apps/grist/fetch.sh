@@ -20,27 +20,30 @@ TARGET="dist/grist-core"
 
 if [ -d "$TARGET/_build" ] && [ -z "${GRIST_CLEAN:-}" ]; then
   echo "grist: $TARGET/_build already present; skipping fetch."
-  echo "grist: re-run with GRIST_CLEAN=1 to wipe node_modules + _build and rebuild."
+  echo "grist: re-run with GRIST_CLEAN=1 to wipe the checkout and rebuild from scratch."
   exit 0
 fi
 
 mkdir -p dist
+
+# Clean-rebuild path: blow the whole checkout away (including
+# yarn.lock + .yarn) so a re-clone restores it to the exact
+# state of the git tag. Half-measures don't work here — an
+# earlier fetch.sh fell through silently to a lockfile-
+# ignoring `yarn install`, which can persistently corrupt
+# yarn.lock so even later --immutable installs resolve the
+# wrong versions. The only safe recovery is re-clone.
+if [ -n "${GRIST_CLEAN:-}" ] && [ -d "$TARGET" ]; then
+  echo "grist: GRIST_CLEAN=1 — removing $TARGET to re-fetch from scratch."
+  rm -rf "$TARGET"
+fi
+
 if [ ! -d "$TARGET/.git" ]; then
   echo "grist: cloning $REPO @ $VERSION..."
   git clone --depth 1 --branch "$VERSION" "$REPO" "$TARGET"
 fi
 
 cd "$TARGET"
-
-# Clean-rebuild path: nuke any cached node_modules / build output
-# so a fresh install honors the lockfile from scratch. Use this
-# to recover from a prior partial install that drifted (e.g. an
-# earlier fetch.sh that silently fell through to a lockfile-
-# ignoring `yarn install` and pulled in newer ESM-only majors).
-if [ -n "${GRIST_CLEAN:-}" ]; then
-  echo "grist: GRIST_CLEAN=1 — wiping node_modules + _build + .venv..."
-  rm -rf node_modules _build .venv
-fi
 
 echo "grist: installing node deps (this is slow)..."
 # Bypass corepack's project-pin check. corepack walks up from
