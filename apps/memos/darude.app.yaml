@@ -1,0 +1,45 @@
+id: memos
+name: Memos
+version: 0.24.0
+
+# Memos — open-source, self-hosted markdown notes / micro-blog
+# (https://github.com/usememos/memos). Multi-user grain: every
+# darude principal that touches it is auto-provisioned as a memos
+# user, and the memos-bridge sibling translates `memos.v1` capnp
+# calls into REST against memos at 127.0.0.1:5230.
+#
+# Memos serves TCP-only (Go net/http), so start.sh runs socat as
+# a UDS↔TCP forwarder the same way wave does. memos-bridge owns
+# session.sock; the HTTP UI is exposed via http.sock.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+
+routes:
+  - path: /
+    type: http
+
+# Note for users: memos.v1 is principal-attributed at the bridge
+# level — every call lands as the session's principal, who is
+# auto-provisioned as a memos user on first touch.
+provides:
+  - interface: memos.v1
+    rights: [read, write]
+
+# Memos stores all state under /darude/state; no external service.
+# The admin token (bootstrap secret) is stashed by start.sh under
+# /darude/state/.admin-token after first launch.
+secrets:
+  - id: admin-token
+    description: |
+      Memos host-user access token. Created on first launch (start.sh
+      registers the seed admin via memos' /api/v1/users endpoint and
+      mints a long-lived token). The memos-bridge reads it from
+      DARUDE_MEMOS_ADMIN_TOKEN to auto-provision per-session users
+      and mint their per-user tokens.
+
+permissions:
+  - owner
+  - edit
+  - view

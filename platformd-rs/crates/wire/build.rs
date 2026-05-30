@@ -21,6 +21,7 @@ fn main() {
         "code-exec-v1.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
+        "memos-v1.capnp",
         "persistent.capnp",
         "principal.capnp",
         "restorable.capnp",
