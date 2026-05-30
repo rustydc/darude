@@ -1631,15 +1631,21 @@ pub fn topological_order(db: &Db, instances: &[AppInstanceRow]) -> Result<Vec<Ap
     for i in instances {
         deps.insert(i.id.clone(), HashSet::new());
     }
-    let edges: Vec<(String, String, String)> = db.with(|c| -> Result<Vec<_>> {
+    let edges: Vec<(String, String)> = db.with(|c| -> Result<Vec<_>> {
+        // Walk every bootstrap (parent_id IS NULL) capability row
+        // to seed the deps graph. Egress used to live in this
+        // table under interface = "egress" and got filtered out
+        // here; the migration to drop the interface column also
+        // removed that row entirely (egress is sandbox config now,
+        // not a broker grant), so a plain subject→object scan is
+        // all the topo sort needs.
         let mut stmt = c.prepare(
-            "SELECT subject_id, object_id, interface FROM capabilities WHERE parent_id IS NULL",
+            "SELECT subject_id, object_id FROM capabilities WHERE parent_id IS NULL",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -1648,10 +1654,7 @@ pub fn topological_order(db: &Db, instances: &[AppInstanceRow]) -> Result<Vec<Ap
         }
         Ok(out)
     })?;
-    for (subj, obj, iface) in edges {
-        if iface == "egress" {
-            continue;
-        }
+    for (subj, obj) in edges {
         if by_id.contains_key(&obj) && by_id.contains_key(&subj) {
             deps.get_mut(&subj).unwrap().insert(obj);
         }
