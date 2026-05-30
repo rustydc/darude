@@ -91,7 +91,12 @@ cd "$GRIST_DIR"
 if [ -d "$GRIST_DIR/.venv/bin" ]; then
   export PATH="$GRIST_DIR/.venv/bin:$PATH"
 fi
-node ./sandbox/supervisor.js >/dev/null 2>&1 || true   # warm any caches
+# Grist's tsc output lives under _build/{core,ext,stubs}/...
+# and internal imports use namespace paths like `app/common/...`
+# without a `./` prefix. Those resolve via NODE_PATH; without it
+# the entry point dies on the first require. Match the path list
+# their own package.json start script uses.
+export NODE_PATH="_build:_build/stubs:_build/ext:_build/core"
 node ./_build/stubs/app/server/server.js &
 GRIST_PID=$!
 

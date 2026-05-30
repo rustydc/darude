@@ -33,10 +33,13 @@ fi
 /sbin/ip link set lo up
 
 # --- 2. seed admin + token ---
-# Memos stores its sqlite db under MEMOS_MODE/data. We pin it to
-# /darude/state so the grain's state survives hibernation/restart.
-export MEMOS_MODE=prod
-export MEMOS_DATA=/darude/state
+# Storage dir for the sqlite db + uploads. The `--data` flag below
+# tells memos where to put it; we pin to /darude/state so the
+# grain's data survives hibernation/restart. (Older memos used
+# MEMOS_MODE + MEMOS_DATA env vars; v0.29 dropped MEMOS_MODE
+# entirely — prod is the default — and the data dir is set via
+# the flag, so we no longer export either.)
+MEMOS_DATA=/darude/state
 
 ADMIN_TOKEN_FILE="$MEMOS_DATA/.admin-token"
 ADMIN_USER=darude-admin
@@ -55,8 +58,10 @@ fi
 ADMIN_PASS="$(cat "$ADMIN_PASS_FILE")"
 
 # --- 3. launch memos ---
-"$MEMOS_BIN" --mode prod --addr 127.0.0.1:$PORT --port $PORT \
-  --data "$MEMOS_DATA" &
+# v0.29 flags: `--addr host:port` (no separate --port needed when
+# the addr carries it), `--data` for the storage dir. No --mode
+# anymore; prod is the default.
+"$MEMOS_BIN" --addr "127.0.0.1:$PORT" --data "$MEMOS_DATA" &
 MEMOS_PID=$!
 
 # Wait for memos to bind :5230.
