@@ -20,6 +20,9 @@ pub mod change_listener_capnp {
 pub mod code_exec_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
 }
+pub mod grist_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
@@ -84,6 +87,8 @@ pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
+pub const GRIST_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
@@ -129,6 +134,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "change_listener.v1" => Some((
             <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID,
             CHANGE_LISTENER_SCHEMA,
+        )),
+        "grist.v1" => Some((
+            <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID,
+            GRIST_V1_SCHEMA,
         )),
         "llm.chat.v1" => Some((
             <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
@@ -177,6 +186,8 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
         Some(ACCEPT_CAP_SCHEMA)
     } else if id == <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID {
         Some(CHANGE_LISTENER_SCHEMA)
+    } else if id == <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID {
+        Some(GRIST_V1_SCHEMA)
     } else if id == <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID {
         Some(LLM_CHAT_V1_SCHEMA)
     } else if id == <memos_v1_capnp::memos_v1::Client as HasTypeId>::TYPE_ID {

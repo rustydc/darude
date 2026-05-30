@@ -1,0 +1,113 @@
+# Grist grain
+
+[Grist](https://github.com/gristlabs/grist-core) packaged as a
+**grain-per-doc**: each grain hosts one Grist server pinned to
+one document. The cap is the access; sharing happens at the
+darude layer and lowers into Grist's own user-action log via
+forward-auth.
+
+## Architecture
+
+```
+   browser ──http──> http.sock ──socat──> grist:8484
+                                              ▲
+                                              │ X-Darude-User: <principal>@grain.local
+                                              │ (platformd's proxy injects on UI traffic)
+                                              │
+   agent / other grain ──capnp──> session.sock <──── grist-bridge
+                                                      │  X-Darude-User: <principal>@grain.local
+                                                      └──http──> grist:8484
+```
+
+* **grist** — upstream `grist-core` server, listens on
+  `127.0.0.1:8484`. Single-org, single-doc per grain.
+* **grist-bridge** — capnp ↔ REST. Serves `grist.v1` on
+  `session.sock`. Per session it freezes the principal email and
+  sets `X-Darude-User` on every outbound REST call.
+* **socat** — UDS↔TCP bridge for the HTTP UI route.
+
+## Auth model (the whole point)
+
+Grist runs with `GRIST_FORWARD_AUTH_HEADER=X-Darude-User` and
+trusts that header on every request. No API keys, no cookies, no
+sign-in flow. The two trust entry points are:
+
+* The **bridge** (capnp side) — sets the header from the session
+  principal. Same trust boundary as every other darude grain
+  bridge.
+* The **platformd proxy** (HTTP UI side) — when a darude user
+  hits the grain's UI route, platformd already knows who they
+  are; it injects the header on the way through.
+
+Grist auto-provisions users on first sight (it's what
+forward-auth proxies like Authelia / oauth2-proxy expect), stamps
+the user-action log with the real principal, and applies
+access-rule formulas like `user.Email == "alice@grain.local"`
+natively. No side log, no token cache, no double bookkeeping.
+
+The formula sandbox runs with `GRIST_SANDBOX_FLAVOR=unsandboxed`
+— bwrap + the empty netns are the isolation layer. The grain has
+no egress; formulas can't reach the network even if they tried.
+
+## Grain-per-doc model
+
+Each grain is one Grist doc. Why:
+
+* Doc state lives in one `.grist` sqlite file inside the grain's
+  state dir. Hibernation evicts the whole thing cleanly.
+* Sharing maps onto darude caps: a `read` cap → "viewer" role
+  inside Grist; `write` → "editor"; `schema` → "owner" (column
+  add/modify/remove). No multi-tenancy bug surface in Grist.
+* Access rules in the doc UI still work — they just refine
+  within-grain visibility on top of the cap (e.g. row-level
+  filters by `user.Email`).
+
+The doc id is created on first launch by start.sh, stashed
+under `/darude/state/.doc-id`, and threaded into the bridge via
+`DARUDE_GRIST_DOC_ID`.
+
+## Setup
+
+```sh
+# fetch + build grist-core (needs node 18+, yarn, python 3.11+ on the host)
+./fetch.sh
+
+# build the bridge
+cd ../../platformd-rs && cargo build --release -p darude-grist-bridge
+
+# install in your darude
+darude install ./apps/grist
+```
+
+## `grist.v1` surface
+
+See `platformd-rs/schemas/grist-v1.capnp`. Methods:
+
+* `listTables()` — visible (non-`_grist_*`) tables.
+* `getTable(name)` — column schema + row count.
+* `listRecords(req)` — paged record list with Grist filter / sort.
+* `addRecords / updateRecords / removeRecords` — record CRUD.
+* `sql(req)` — read-only SQL passthrough.
+* `addColumn / modifyColumn / removeColumn` — schema mutation,
+  including formula columns (the agent writes Python formulas
+  like `$Foo + 1` or `Tasks.lookupOne(Owner=user)`).
+* `applyActions(actions)` — escape hatch for raw Grist user
+  actions (AddTable, RenameTable, ApplyUndoActions, attachments,
+  access-rule mutations). The typed methods all lower to this
+  under the hood.
+
+Cell values cross the wire as JSON text — Grist's REST already
+speaks JSON for fields and the agent on the other end parses it
+without a type table on this side.
+
+## What's not in v1
+
+* **No `subscribe`.** Grist has a real WebSocket protocol for
+  live updates, but it's not a thin SSE — fielding it is its
+  own project. Agents that need diffs can poll for now.
+* **No attachments.** They work fine via `applyActions` but the
+  typed surface for upload/download is deferred.
+* **No access-rule helpers.** Same — `applyActions` lets you
+  push them; typed wrappers are TODO.
+* **No multi-doc per grain.** Architectural — if you want
+  another doc, spawn another grain.

@@ -1,0 +1,42 @@
+id: grist
+name: Grist
+version: 1.6.2
+
+# Grist (gristlabs/grist-core) packaged as a grain-per-doc.
+# Each grain hosts ONE Grist instance pinned to ONE doc, owned by
+# the grain's owner. Sharing happens at the darude cap layer, not
+# Grist's internal ACLs — though the doc's row/access rules still
+# refine within-grain visibility (e.g. a `viewer` cap holder can
+# still be denied a specific row via formula access).
+#
+# Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-User
+# and trusts the header set by the bridge (capnp side) and by
+# platformd's proxy (HTTP UI side). No API keys, no cookies.
+#
+# Sandbox: the bridge runs the Python formula evaluator with
+# GRIST_SANDBOX_FLAVOR=unsandboxed and trusts bwrap as the
+# isolation layer. The grain's netns has only `lo`, so formulas
+# can't reach the network; bwrap mount-confines them; SECCOMP via
+# the sandbox spec covers syscall surface.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+  # /usr/bin/node, /usr/bin/python3, and Grist's runtime deps are
+  # picked up from the host via the default /usr bind. The bridge
+  # binary is staged from the workspace's target/release dir.
+  binds:
+    - /etc/ssl/certs
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: grist.v1
+    rights: [read, write, schema]
+
+permissions:
+  - owner
+  - edit
+  - view

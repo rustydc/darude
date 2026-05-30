@@ -10,6 +10,7 @@ members = [
     "crates/apps/llm-fake",
     "crates/apps/llm-openai-provider",
     "crates/apps/basic-chat",
+    "crates/apps/grist-bridge",
     "crates/apps/memos-bridge",
     "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",

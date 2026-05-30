@@ -19,6 +19,7 @@ fn main() {
         "accept-cap.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
+        "grist-v1.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "memos-v1.capnp",
