@@ -1,6 +1,6 @@
 # HedgeDoc on Darude
 
-Real HedgeDoc 1.9.9 (the actively maintained successor to CodiMD)
+Real HedgeDoc 1.10.8 (the actively maintained successor to CodiMD)
 packaged as a darude grain. Same approach as `apps/rustpad` and
 `apps/wave`: vendor an unmodified upstream release and wrap it in a small
 `start.sh`. The only source changes are two small patches.

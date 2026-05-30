@@ -1,8 +1,8 @@
 diff --git a/lib/realtime.js b/lib/realtime.js
-index 66d606f..5aa7a24 100644
+index 35b8626..e8ce704 100644
 --- a/lib/realtime.js
 +++ b/lib/realtime.js
-@@ -612,7 +612,15 @@ function updateUserData (socket, user) {
+@@ -614,7 +614,15 @@ function updateUserData (socket, user) {
      user.login = true
    } else {
      user.userid = null

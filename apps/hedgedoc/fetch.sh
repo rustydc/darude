@@ -9,13 +9,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 UPSTREAM_URL="https://github.com/hedgedoc/hedgedoc.git"
-UPSTREAM_REV="f52475dc4f3e3e27927a073754ff86fe6ff1e01a"  # tag 1.9.9
+UPSTREAM_REV="8f3ac40dee0fab1fad9a09a89db2bcf75b8f7e08"  # tag 1.10.8
 
-# HedgeDoc 1.9.9 declares `engines.node >=16` and runs cleanly on
-# current Node, but its frontend still builds with webpack 4, which
-# trips over OpenSSL 3 on Node 17+. If the default node is newer we set
-# --openssl-legacy-provider so the build succeeds; override with
-# CODIMD_NODE_BIN=/path/to/node16 (or HEDGEDOC_NODE_BIN) for a Node 16.
+# HedgeDoc 1.10.8 declares `engines.node >=18`. Its only stack change
+# from the 1.9.x line is socket.io (v2 -> v4); it still builds with
+# webpack 4 (trips over OpenSSL 3 on Node 17+) and still pins
+# sequelize 5 against connect-session-sequelize 8 (npm 7+ ERESOLVE), so
+# the --openssl-legacy-provider and --legacy-peer-deps workarounds below
+# are still needed. Override the interpreter with HEDGEDOC_NODE_BIN.
 NODE_BIN="${HEDGEDOC_NODE_BIN:-${CODIMD_NODE_BIN:-node}}"
 NPM_BIN="${HEDGEDOC_NPM_BIN:-${CODIMD_NPM_BIN:-npm}}"
 node_major="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
