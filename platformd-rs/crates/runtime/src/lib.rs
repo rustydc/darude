@@ -12,6 +12,12 @@
 /// `schema_loader`; this is the receiver side of the OpaqueCap protocol.
 pub mod introspect;
 
+/// trigger.v1 payload conversion: `TriggerValue` <-> the neutral
+/// `introspect::Value` tree, so a fire-and-forget `trigger()` payload
+/// lowers to JSON (with cap-refs for any embedded caps) through the
+/// same machinery as OpaqueCap tool arguments.
+pub mod trigger;
+
 /// Grain-side SessionBootstrap server. Listens on
 /// `DARUDE_SESSION_SOCKET` and runs an RpcSystem per accepted
 /// connection, calling a grain-supplied factory to build the
@@ -26,5 +32,6 @@ pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::memos_v1_capnp::memos_v1;
 pub use darude_wire::persistent_capnp::persistent;
 pub use darude_wire::taggable_capnp::taggable;
+pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;

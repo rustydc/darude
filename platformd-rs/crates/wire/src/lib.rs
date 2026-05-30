@@ -59,6 +59,9 @@ pub mod taggable_capnp {
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
+pub mod trigger_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/trigger_v1_capnp.rs"));
+}
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
 }
@@ -109,6 +112,8 @@ pub const TAGGABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
+pub const TRIGGER_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
@@ -155,6 +160,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID,
             TEXT_WRITER_SCHEMA,
         )),
+        "trigger.v1" => Some((
+            <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID,
+            TRIGGER_V1_SCHEMA,
+        )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,
             WAVE_V1_SCHEMA,
@@ -196,6 +205,8 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
         Some(RUSTPAD_V1_SCHEMA)
     } else if id == <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID {
         Some(TEXT_WRITER_SCHEMA)
+    } else if id == <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID {
+        Some(TRIGGER_V1_SCHEMA)
     } else if id == <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID {
         Some(WAVE_V1_SCHEMA)
     } else if id == <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID {
