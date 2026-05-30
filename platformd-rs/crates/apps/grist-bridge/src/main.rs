@@ -5,13 +5,14 @@
 // start.sh (created on first launch, persisted to a state file)
 // and threaded in via DARUDE_GRIST_DOC_ID.
 //
-// Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-User
-// and treats the header as gospel — no API key, no cookie. The
-// bridge sets the header from the session principal on every
-// outbound call. Grist auto-provisions the user on first sight
-// (forward-auth mode is built for proxies like Authelia /
-// oauth2-proxy that do exactly this) and stamps every
-// user-action with that identity. Trust boundary: the bridge.
+// Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
+// — the same header platformd's HTTP proxy already stamps on every
+// UI request. The bridge sets it from the session principal on
+// every outbound REST call. Grist auto-provisions the user on
+// first sight (forward-auth mode is built for proxies like
+// Authelia / oauth2-proxy that do exactly this) and stamps every
+// user-action with that identity. Trust boundary: the bridge for
+// REST, the platform proxy for UI traffic.
 //
 // Value encoding: cells go on the wire as JSON text per the
 // schema's Field.valueJson. We don't try to type them on this
@@ -27,8 +28,8 @@ use serde::Deserialize;
 use std::rc::Rc;
 
 const GRIST_BASE: &str = "http://127.0.0.1:8484";
-const AUTH_HEADER: &str = "X-Darude-User";
-const ANON_USER: &str = "anonymous@grain.local";
+const AUTH_HEADER: &str = "X-Darude-Username";
+const ANON_USER: &str = "anonymous";
 
 /// Process-wide state: shared HTTP client and the doc id all
 /// calls target. There's exactly one doc per grain, so it lives
@@ -45,13 +46,13 @@ impl Inner {
     }
 }
 
-/// Per-session capability. `principal_email` is the value we set
-/// on the X-Darude-User header for every call this cap makes —
+/// Per-session capability. `principal` is the value we set on
+/// the X-Darude-Username header for every call this cap makes —
 /// derived once from the SessionContext and frozen for the
 /// session's lifetime.
 struct GristBridge {
     inner: Rc<Inner>,
-    principal_email: String,
+    principal: String,
 }
 
 impl grist_v1::Server for GristBridge {
@@ -61,7 +62,7 @@ impl grist_v1::Server for GristBridge {
         mut results: grist_v1::ListTablesResults,
     ) -> Promise<(), capnp::Error> {
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!("{GRIST_BASE}/api/docs/{}/tables", inner.doc_id);
             let resp: WireTables = inner
@@ -97,7 +98,7 @@ impl grist_v1::Server for GristBridge {
     ) -> Promise<(), capnp::Error> {
         let table = pry!(pry!(pry!(params.get()).get_table()).to_str()).to_string();
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             // Columns + a head row to extract the row count.
             // Grist's REST doesn't expose a dedicated rowCount;
@@ -171,7 +172,7 @@ impl grist_v1::Server for GristBridge {
         let limit = req.get_limit();
         let offset = req.get_offset();
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let mut url = format!(
                 "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
@@ -261,7 +262,7 @@ impl grist_v1::Server for GristBridge {
             new_records.push(serde_json::json!({ "fields": fields }));
         }
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!(
                 "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
@@ -321,7 +322,7 @@ impl grist_v1::Server for GristBridge {
             }));
         }
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!(
                 "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
@@ -354,7 +355,7 @@ impl grist_v1::Server for GristBridge {
             ids.push(ids_reader.get(i));
         }
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             // BulkRemoveRecord action through /apply.
             let url = format!("{GRIST_BASE}/api/docs/{}/apply", inner.doc_id);
@@ -386,7 +387,7 @@ impl grist_v1::Server for GristBridge {
             args.push(pry!(pry!(args_reader.get(i)).to_str()).to_string());
         }
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!("{GRIST_BASE}/api/docs/{}/sql", inner.doc_id);
             let body = serde_json::json!({ "sql": query, "args": args });
@@ -443,7 +444,7 @@ impl grist_v1::Server for GristBridge {
         let typ = pry!(pry!(req.get_type()).to_str()).to_string();
         let formula = pry!(pry!(req.get_formula()).to_str()).to_string();
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             // Grist's "add column" action is AddVisibleColumn —
             // it both adds the column and registers it on the
@@ -494,7 +495,7 @@ impl grist_v1::Server for GristBridge {
         let new_formula = pry!(pry!(req.get_new_formula()).to_str()).to_string();
         let set_formula = req.get_set_formula();
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!("{GRIST_BASE}/api/docs/{}/apply", inner.doc_id);
             let mut actions: Vec<serde_json::Value> = Vec::new();
@@ -550,7 +551,7 @@ impl grist_v1::Server for GristBridge {
         let table = pry!(pry!(p.get_table()).to_str()).to_string();
         let column = pry!(pry!(p.get_column()).to_str()).to_string();
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!("{GRIST_BASE}/api/docs/{}/apply", inner.doc_id);
             let action = serde_json::json!(["RemoveColumn", table, column]);
@@ -599,7 +600,7 @@ impl grist_v1::Server for GristBridge {
             actions.push(serde_json::Value::Array(action));
         }
         let inner = self.inner.clone();
-        let email = self.principal_email.clone();
+        let email = self.principal.clone();
         Promise::from_future(async move {
             let url = format!("{GRIST_BASE}/api/docs/{}/apply", inner.doc_id);
             inner
@@ -711,19 +712,19 @@ fn main() -> Result<()> {
             Rc::new(move |ctx: SessionContext| {
                 let inner = inner.clone();
                 Box::pin(async move {
-                    let principal_email = if !ctx.principal.username.is_empty() {
-                        // Synthesized email scoped to the grain.
-                        // grist's forward-auth treats this as the
-                        // canonical user identity; the local-part
-                        // matches the principal handle, so the UI
-                        // shows recognizable names.
-                        format!("{}@grain.local", ctx.principal.username)
+                    // Same shape platformd's proxy uses on UI
+                    // traffic: bare handle on X-Darude-Username.
+                    // grist's forward-auth treats it as the user
+                    // identity and auto-creates the row on first
+                    // sight.
+                    let principal = if !ctx.principal.username.is_empty() {
+                        ctx.principal.username.clone()
                     } else {
                         ANON_USER.to_string()
                     };
                     let bridge = GristBridge {
                         inner: inner.clone(),
-                        principal_email,
+                        principal,
                     };
                     let cap: grist_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new()

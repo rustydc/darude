@@ -11,39 +11,41 @@ forward-auth.
 ```
    browser ──http──> http.sock ──socat──> grist:8484
                                               ▲
-                                              │ X-Darude-User: <principal>@grain.local
-                                              │ (platformd's proxy injects on UI traffic)
+                                              │ X-Darude-Username: <handle>
+                                              │ (platformd's proxy injects on every UI request)
                                               │
    agent / other grain ──capnp──> session.sock <──── grist-bridge
-                                                      │  X-Darude-User: <principal>@grain.local
+                                                      │  X-Darude-Username: <handle>
                                                       └──http──> grist:8484
 ```
 
 * **grist** — upstream `grist-core` server, listens on
   `127.0.0.1:8484`. Single-org, single-doc per grain.
 * **grist-bridge** — capnp ↔ REST. Serves `grist.v1` on
-  `session.sock`. Per session it freezes the principal email and
-  sets `X-Darude-User` on every outbound REST call.
+  `session.sock`. Per session it freezes the principal handle
+  and sets `X-Darude-Username` on every outbound REST call.
 * **socat** — UDS↔TCP bridge for the HTTP UI route.
 
 ## Auth model (the whole point)
 
-Grist runs with `GRIST_FORWARD_AUTH_HEADER=X-Darude-User` and
-trusts that header on every request. No API keys, no cookies, no
-sign-in flow. The two trust entry points are:
+Grist runs with `GRIST_FORWARD_AUTH_HEADER=X-Darude-Username` —
+the same header platformd's reverse proxy already stamps on every
+UI request (alongside `X-Darude-User-Id`, `X-Darude-Display-Name`,
+`X-Darude-Permissions`). No API keys, no cookies, no sign-in
+flow. The two trust entry points are:
 
 * The **bridge** (capnp side) — sets the header from the session
   principal. Same trust boundary as every other darude grain
   bridge.
-* The **platformd proxy** (HTTP UI side) — when a darude user
-  hits the grain's UI route, platformd already knows who they
-  are; it injects the header on the way through.
+* The **platformd proxy** (HTTP UI side) — already injects the
+  header on every request, scrubbing any client-supplied
+  `X-Darude-*` headers first. Nothing new to wire.
 
 Grist auto-provisions users on first sight (it's what
 forward-auth proxies like Authelia / oauth2-proxy expect), stamps
 the user-action log with the real principal, and applies
-access-rule formulas like `user.Email == "alice@grain.local"`
-natively. No side log, no token cache, no double bookkeeping.
+access-rule formulas like `user.Email == "alice"` natively. No
+side log, no token cache, no double bookkeeping.
 
 The formula sandbox runs with `GRIST_SANDBOX_FLAVOR=unsandboxed`
 — bwrap + the empty netns are the isolation layer. The grain has

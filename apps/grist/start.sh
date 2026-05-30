@@ -44,20 +44,22 @@ export GRIST_INST_DIR=/darude/state
 export GRIST_DOCS_PATH=/darude/state/docs
 mkdir -p "$GRIST_DOCS_PATH"
 
-# Forward-auth: trust the X-Darude-User header. Grist resolves
-# unknown emails to fresh user rows automatically — the canonical
-# proxy-auth pattern.
-export GRIST_FORWARD_AUTH_HEADER=X-Darude-User
+# Forward-auth: trust the X-Darude-Username header platformd's
+# proxy already stamps on every UI request, and grist-bridge sets
+# the same one on every REST call. Grist resolves unknown values
+# to fresh user rows automatically — the canonical proxy-auth
+# pattern, just with the existing darude header rather than a
+# parallel one.
+export GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
 export GRIST_FORWARD_AUTH_LOGIN_PATH=/auth/login
 export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
 
 # Single-org mode: all docs in this grain live in one org named
-# after the grain owner. The owner email is synthesized from
+# after the grain owner. The owner handle comes from
 # DARUDE_GRAIN_OWNER (set by the supervisor); falls back to a
-# sentinel that's still routable through forward-auth.
+# sentinel.
 OWNER_HANDLE="${DARUDE_GRAIN_OWNER:-darude-owner}"
-OWNER_EMAIL="${OWNER_HANDLE}@grain.local"
-export GRIST_DEFAULT_EMAIL="$OWNER_EMAIL"
+export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
 export GRIST_SINGLE_ORG="$OWNER_HANDLE"
 export GRIST_ORG_IN_PATH=false
 
@@ -104,17 +106,17 @@ DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
 
 if [ ! -s "$DOC_ID_FILE" ]; then
   # First-run: hit the docs endpoint to create the grain's doc.
-  # Forward-auth resolves the bearer-less call to GRIST_DEFAULT_EMAIL
-  # (the owner), so the doc is owned by them in Grist's view.
+  # Forward-auth resolves the call to OWNER_HANDLE (set on the
+  # X-Darude-Username header), so the doc is owned by them.
   RESP=$(curl -sS -X POST \
     "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
     -H "Content-Type: application/json" \
-    -H "X-Darude-User: $OWNER_EMAIL" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
     -d "{\"name\":\"main\"}" || true)
   WORKSPACE_ID=$(echo "$RESP" | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
   if [ -z "$WORKSPACE_ID" ]; then
     # Workspace may already exist (idempotent restart paths). Look it up.
-    WORKSPACE_ID=$(curl -sS -H "X-Darude-User: $OWNER_EMAIL" \
+    WORKSPACE_ID=$(curl -sS -H "X-Darude-Username: $OWNER_HANDLE" \
       "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
       | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
   fi
@@ -125,7 +127,7 @@ if [ ! -s "$DOC_ID_FILE" ]; then
   DOC_RESP=$(curl -sS -X POST \
     "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/docs" \
     -H "Content-Type: application/json" \
-    -H "X-Darude-User: $OWNER_EMAIL" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
     -d "{\"name\":\"$DOC_NAME\"}")
   # The docs endpoint returns the doc id as a bare quoted string.
   DOC_ID=$(echo "$DOC_RESP" | tr -d '"' | tr -d '[:space:]')
