@@ -689,6 +689,22 @@ fn main() -> Result<()> {
                             ctx.principal.username
                         );
                     }
+                    // Optional `grist` static cap — populated when
+                    // this code-exec is bundled into the grist-pad
+                    // composite package (or any other manifest that
+                    // wires `requires: grist`). Standalone code-exec
+                    // instances skip this silently; their scripts
+                    // can still get grist via per-call `tools` if
+                    // the caller passes it.
+                    if let Some(grist) =
+                        ctx.requires.get::<darude_runtime::grist_v1::Client>("grist")
+                    {
+                        static_caps.borrow_mut().push(StaticCap {
+                            monty_name: "grist".into(),
+                            interface: "grist.v1".into(),
+                            hook: grist.into_client_hook(),
+                        });
+                    }
                     let cap: code_exec_v1::Client =
                         capnp_rpc::new_client(CodeExec { static_caps });
                     Ok(SessionProvides::new()
