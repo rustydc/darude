@@ -1738,6 +1738,44 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     out.push((logical, client.into_client_hook()));
                     continue;
                 }
+                if interface == "schedule.v1" {
+                    use darude_wire::schedule_v1_capnp::schedule;
+                    use capnp::capability::FromClientHook;
+                    let client: schedule::Client =
+                        capnp_rpc::new_client(crate::rpc::schedule::ScheduleImpl {
+                            broker: self.sup.broker.clone(),
+                            holder_instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                        });
+                    out.push((logical, client.into_client_hook()));
+                    continue;
+                }
+                if interface == "saver.v1" {
+                    use darude_wire::saver_capnp::saver;
+                    use capnp::capability::FromClientHook;
+                    let client: saver::Client =
+                        capnp_rpc::new_client(crate::rpc::schedule::SaverImpl {
+                            broker: self.sup.broker.clone(),
+                            holder_instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                        });
+                    out.push((logical, client.into_client_hook()));
+                    continue;
+                }
+                if interface == "deliver.v1" {
+                    use darude_wire::schedule_v1_capnp::deliver;
+                    use capnp::capability::FromClientHook;
+                    let client: deliver::Client =
+                        capnp_rpc::new_client(crate::rpc::triggers::DeliverImpl {
+                            db: self.sup.broker.db(),
+                            broker: self.sup.broker.clone(),
+                            sessions: self.sup.sessions.clone(),
+                            starter: starter.clone(),
+                            authority_cap_id: cap.id.clone(),
+                        });
+                    out.push((logical, client.into_client_hook()));
+                    continue;
+                }
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
                     interface.clone(),

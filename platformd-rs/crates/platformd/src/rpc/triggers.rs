@@ -20,9 +20,11 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
-use capnp::capability::FromClientHook;
+use capnp::capability::{FromClientHook, Promise};
+use capnp_rpc::pry;
 use darude_broker::{Broker, CapabilityRow, Db};
 use darude_runtime::introspect::Value;
+use darude_wire::schedule_v1_capnp::deliver;
 use darude_wire::trigger_v1_capnp::trigger;
 
 use super::lazy_provider::{InstanceStarter, LazyProvider};
@@ -122,6 +124,63 @@ pub async fn deliver(
             tracing::warn!(token = %&token[..token.len().min(8)], "deliver: trigger() failed: {e}");
             Ok(false)
         }
+    }
+}
+
+/// Platform-side server for the deliver.v1 cap. A source grain holds
+/// this and calls `deliver(token, payload)` when its object changes, to
+/// fire each subscriber's saved Trigger. Thin wrapper over `deliver` —
+/// the grain owns its subscriber-token list; the platform just fires.
+pub struct DeliverImpl {
+    pub db: Db,
+    pub broker: Arc<Broker>,
+    pub sessions: Rc<SessionPool>,
+    pub starter: Rc<dyn InstanceStarter>,
+    /// Broker grant that authorized this Deliver cap. Severing it
+    /// disables firing through this cap.
+    pub authority_cap_id: String,
+}
+
+impl deliver::Server for DeliverImpl {
+    fn deliver(
+        &mut self,
+        params: deliver::DeliverParams,
+        mut results: deliver::DeliverResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.broker.is_severed(&self.authority_cap_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "deliver: capability {} has been revoked",
+                self.authority_cap_id
+            )));
+        }
+        let p = pry!(params.get());
+        let token = match std::str::from_utf8(pry!(p.get_token())) {
+            Ok(t) => t.to_string(),
+            Err(e) => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "deliver: token not utf8: {e}"
+                )))
+            }
+        };
+        let payload = match darude_runtime::trigger::read_trigger_value(pry!(p.get_payload())) {
+            Ok(v) => v,
+            Err(e) => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "deliver: read payload: {e}"
+                )))
+            }
+        };
+        let db = self.db.clone();
+        let broker = self.broker.clone();
+        let sessions = self.sessions.clone();
+        let starter = self.starter.clone();
+        Promise::from_future(async move {
+            let delivered = deliver(&token, &payload, &db, &broker, sessions, starter)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("deliver: {e}")))?;
+            results.get().set_delivered(delivered);
+            Ok(())
+        })
     }
 }
 
