@@ -70,6 +70,12 @@ pub enum BrokerEvent {
     Mint { capability_id: String, subject_id: String },
     Sever { capability_id: String, reason: String },
     Audit { caretaker_id: String, operation: String, status: AuditStatus },
+    /// A scheduled trigger row was just inserted. The schedule sweep
+    /// listens for this to wake immediately instead of polling, so a
+    /// freshly-scheduled trigger fires on time rather than at the next
+    /// poll tick. Carries the new row's `fire_at` so a listener could
+    /// prioritize, though the sweep just re-reads the table.
+    ScheduledTriggerAdded { id: String, fire_at: i64 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -427,10 +433,12 @@ impl Broker {
     /// every `repeat_ms` if set. `owner_subject` is the scheduling
     /// instance (gates `cancel`); `parent_cap_id` anchors the sever
     /// walk. Returns the row id, which doubles as the cancel handle.
+    #[allow(clippy::too_many_arguments)]
     pub fn schedule_trigger(
         &self,
         token: &str,
         payload: Option<&[u8]>,
+        method: Option<&str>,
         fire_at: i64,
         repeat_ms: Option<i64>,
         owner_subject: &str,
@@ -441,13 +449,14 @@ impl Broker {
         self.db.with(|c| -> Result<()> {
             c.execute(
                 "INSERT INTO scheduled_triggers (
-                    id, token, payload, fire_at, repeat_ms,
+                    id, token, payload, method, fire_at, repeat_ms,
                     owner_subject, parent_cap_id, created_at, last_fired_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
                 params![
                     id,
                     token,
                     payload,
+                    method,
                     fire_at,
                     repeat_ms,
                     owner_subject,
@@ -457,7 +466,30 @@ impl Broker {
             )?;
             Ok(())
         })?;
+        self.emit(BrokerEvent::ScheduledTriggerAdded { id: id.clone(), fire_at });
         Ok(id)
+    }
+
+    /// All scheduled triggers owned by `owner_subject` (the scheduling
+    /// instance), soonest fire first. Backs the console's "scheduled"
+    /// list + cancel view.
+    pub fn list_scheduled_triggers_for_owner(
+        &self,
+        owner_subject: &str,
+    ) -> Result<Vec<ScheduledTriggerRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT * FROM scheduled_triggers
+                 WHERE owner_subject = ?1 ORDER BY fire_at ASC",
+            )?;
+            let rows =
+                stmt.query_map(params![owner_subject], |r| ScheduledTriggerRow::from_row(r))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
     }
 
     /// All scheduled triggers due at or before `now_ms`, soonest first.
@@ -783,9 +815,9 @@ mod tests {
     fn scheduled_trigger_due_and_next() {
         let b = fresh();
         let early = b
-            .schedule_trigger("tok-a", Some(b"p"), 100, None, "alice", None)
+            .schedule_trigger("tok-a", Some(b"p"), None, 100, None, "alice", None)
             .unwrap();
-        b.schedule_trigger("tok-b", None, 300, Some(60), "alice", None)
+        b.schedule_trigger("tok-b", None, Some("chat"), 300, Some(60), "alice", None)
             .unwrap();
         // next is the earliest fire_at.
         assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(100));
@@ -802,7 +834,7 @@ mod tests {
     fn scheduled_trigger_rearm_and_delete() {
         let b = fresh();
         let id = b
-            .schedule_trigger("tok", None, 100, Some(50), "alice", None)
+            .schedule_trigger("tok", None, None, 100, Some(50), "alice", None)
             .unwrap();
         b.rearm_scheduled_trigger(&id, 150).unwrap();
         assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(150));
@@ -814,6 +846,22 @@ mod tests {
         // ...the real owner can delete.
         b.delete_scheduled_trigger(&id, Some("alice")).unwrap();
         assert!(b.next_scheduled_trigger_at().unwrap().is_none());
+    }
+
+    #[test]
+    fn scheduled_trigger_carries_method_and_lists_by_owner() {
+        let b = fresh();
+        b.schedule_trigger("tok", Some(b"p"), Some("appendBlip"), 100, None, "alice", None)
+            .unwrap();
+        b.schedule_trigger("tok2", None, None, 200, None, "bob", None)
+            .unwrap();
+        let mine = b.list_scheduled_triggers_for_owner("alice").unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].method.as_deref(), Some("appendBlip"));
+        // A legacy-shaped (NULL method) row round-trips as None.
+        let bobs = b.list_scheduled_triggers_for_owner("bob").unwrap();
+        assert_eq!(bobs.len(), 1);
+        assert_eq!(bobs[0].method, None);
     }
 
     #[test]

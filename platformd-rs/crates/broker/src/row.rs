@@ -49,6 +49,9 @@ pub struct ScheduledTriggerRow {
     pub parent_cap_id: Option<String>,
     pub created_at: i64,
     pub last_fired_at: Option<i64>,
+    /// Method to invoke on the token's interface. None = legacy
+    /// trigger.v1 `trigger(payload)` fire-and-forget behavior.
+    pub method: Option<String>,
 }
 
 impl ScheduledTriggerRow {
@@ -63,6 +66,7 @@ impl ScheduledTriggerRow {
             parent_cap_id: r.get("parent_cap_id")?,
             created_at: r.get("created_at")?,
             last_fired_at: r.get("last_fired_at")?,
+            method: r.get("method")?,
         })
     }
 }

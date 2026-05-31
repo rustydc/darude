@@ -209,8 +209,22 @@
       <label>method</label>
       <select id="con-method"></select>
       <div id="con-form"></div>
-      <button id="con-send">send now</button>
+      <div class="row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button id="con-send">send now</button>
+        <span class="status">or schedule:</span>
+        <select id="con-when">
+          <option value="after">in N seconds</option>
+          <option value="every">every N seconds</option>
+          <option value="at">at epoch ms</option>
+        </select>
+        <input id="con-when-val" type="number" step="1" placeholder="N" style="width:140px;" />
+        <button id="con-schedule">schedule</button>
+      </div>
       <div id="con-result" class="status"></div>
+      <h3 style="margin:16px 0 4px;font-size:13px;">scheduled</h3>
+      <table id="con-sched-table"><thead><tr>
+        <th>method</th><th>fire at</th><th>repeat</th><th>last fired</th><th></th>
+      </tr></thead><tbody></tbody></table>
     </div>
   </section>
 
@@ -1093,6 +1107,7 @@
       return;
     }
     await loadConsoleMethods();
+    loadConsoleSchedules();
   }
 
   async function loadConsoleMethods() {
@@ -1257,7 +1272,10 @@
     return input.value; // string / enum
   }
 
-  document.getElementById("con-grain").addEventListener("change", loadConsoleMethods);
+  document.getElementById("con-grain").addEventListener("change", () => {
+    loadConsoleMethods();
+    loadConsoleSchedules();
+  });
   document.getElementById("con-method").addEventListener("change", renderConsoleForm);
   document.getElementById("con-send").addEventListener("click", async () => {
     const grainId = document.getElementById("con-grain").value;
@@ -1281,6 +1299,66 @@
       result.textContent = `failed: ${body.error || r.statusText}`;
     }
   });
+
+  document.getElementById("con-schedule").addEventListener("click", async () => {
+    const grainId = document.getElementById("con-grain").value;
+    const idx = parseInt(document.getElementById("con-method").value, 10);
+    const m = consoleMethods[idx];
+    const result = document.getElementById("con-result");
+    if (!m) { result.textContent = "pick a method first"; return; }
+    const top = document.querySelector("#con-form > .con-field");
+    const params = top ? collectField(top) : {};
+    const when = document.getElementById("con-when").value;
+    const n = parseFloat(document.getElementById("con-when-val").value);
+    if (!(n > 0)) { result.textContent = "enter a positive number"; return; }
+    const reqBody = { interface: m.interface, method: m.name, params };
+    // The form takes seconds (epoch arm takes raw millis); the API is ms.
+    if (when === "after") reqBody.after_ms = Math.round(n * 1000);
+    else if (when === "every") reqBody.every_ms = Math.round(n * 1000);
+    else reqBody.at_epoch_ms = Math.round(n);
+    result.textContent = "...";
+    const r = await fetch(`/api/grain/${encodeURIComponent(grainId)}/schedule`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(reqBody),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      result.textContent = `scheduled (${body.id.slice(0, 8)})`;
+      loadConsoleSchedules();
+    } else {
+      result.textContent = `failed: ${body.error || r.statusText}`;
+    }
+  });
+
+  async function loadConsoleSchedules() {
+    const grainId = document.getElementById("con-grain").value;
+    const tbody = document.querySelector("#con-sched-table tbody");
+    tbody.innerHTML = "";
+    if (!grainId) return;
+    const r = await fetch(`/api/grain/${encodeURIComponent(grainId)}/schedules`);
+    if (!r.ok) return;
+    const rows = await r.json();
+    for (const row of rows) {
+      const tr = document.createElement("tr");
+      const fireAt = new Date(row.fire_at).toLocaleString();
+      const repeat = row.repeat_ms ? `${Math.round(row.repeat_ms / 1000)}s` : "—";
+      const last = row.last_fired_at ? new Date(row.last_fired_at).toLocaleString() : "—";
+      tr.innerHTML = `
+        <td>${escapeHtml(row.method || "trigger")}</td>
+        <td>${escapeHtml(fireAt)}</td>
+        <td>${escapeHtml(repeat)}</td>
+        <td>${escapeHtml(last)}</td>
+        <td><button class="danger" data-cancel="${row.id}">cancel</button></td>`;
+      tbody.appendChild(tr);
+    }
+    for (const b of tbody.querySelectorAll("[data-cancel]")) {
+      b.addEventListener("click", async () => {
+        await fetch(`/api/grain/${encodeURIComponent(grainId)}/schedule/${b.dataset.cancel}/cancel`, { method: "POST" });
+        loadConsoleSchedules();
+      });
+    }
+  }
 
   async function loadShareLinks() {
     if (capsById.size === 0) await fetchCaps();

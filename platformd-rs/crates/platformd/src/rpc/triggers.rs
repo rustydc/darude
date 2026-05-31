@@ -23,7 +23,7 @@ use base64::Engine;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_broker::{Broker, CapabilityRow, Db};
-use darude_runtime::introspect::Value;
+use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
 use darude_wire::schedule_v1_capnp::deliver;
 use darude_wire::trigger_v1_capnp::trigger;
 
@@ -122,6 +122,64 @@ pub async fn deliver(
         Ok(_) => Ok(true),
         Err(e) => {
             tracing::warn!(token = %&token[..token.len().min(8)], "deliver: trigger() failed: {e}");
+            Ok(false)
+        }
+    }
+}
+
+/// Fire a saved cap by invoking an arbitrary `method` on it with
+/// `params`, via dynamic dispatch. The generalized form of `deliver`:
+/// the scheduler uses this so a scheduled row can target any method of
+/// the token's interface, not just `trigger.v1`'s `trigger()`. Returns
+/// false (caller should drop the row) if the token is dead or the call
+/// fails. The result is discarded — a scheduled call is fire-and-forget.
+///
+/// `method == None` falls back to `deliver` (legacy trigger.v1 rows).
+pub async fn invoke_saved(
+    token: &str,
+    method: Option<&str>,
+    params: &Value,
+    db: &Db,
+    broker: &Arc<Broker>,
+    sessions: Rc<SessionPool>,
+    starter: Rc<dyn InstanceStarter>,
+) -> Result<bool> {
+    let Some(method) = method else {
+        return deliver(token, params, db, broker, sessions, starter).await;
+    };
+    // The sturdy_ref names the interface; load its schema to resolve the
+    // method + marshal params. (Privileged lookup — same sever-checked
+    // read restore_for_fire does; the small double-read is fine.)
+    let Some(row) = broker.restore_sturdy_ref_privileged(token)? else {
+        return Ok(false);
+    };
+    let Some((iface_id, schema_bytes)) = darude_wire::schema_for_interface(&row.interface) else {
+        tracing::warn!(interface = %row.interface, "invoke_saved: interface not introspectable");
+        return Ok(false);
+    };
+    let cache = SchemaCache::new();
+    cache.load(schema_bytes)?;
+    let info = cache.interface(iface_id)?;
+    let Some(minfo) = info.method(method) else {
+        tracing::warn!(interface = %row.interface, method, "invoke_saved: no such method");
+        return Ok(false);
+    };
+    let (Some(param_schema), Some(result_schema)) = (
+        cache.struct_schema(minfo.param_type_id),
+        cache.struct_schema(minfo.result_type_id),
+    ) else {
+        return Ok(false);
+    };
+    let Some(hook) = restore_for_fire(token, db, broker, sessions, starter).await? else {
+        return Ok(false);
+    };
+    match dynamic_call(&*hook, iface_id, minfo, param_schema, result_schema, params).await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            tracing::warn!(
+                token = %&token[..token.len().min(8)], method,
+                "invoke_saved: dynamic_call failed: {e}"
+            );
             Ok(false)
         }
     }

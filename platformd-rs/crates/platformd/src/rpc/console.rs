@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use darude_broker::{Broker, CapabilityRow};
-use darude_runtime::introspect::{dynamic_call, SchemaCache};
+use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::tool_schema;
 use serde_json::{json, Value as Json};
@@ -158,6 +158,109 @@ pub fn validate_method(interface: &str, method_name: &str) -> Result<u64> {
         bail!("interface `{interface}` has no method `{method_name}`");
     }
     Ok(iface_id)
+}
+
+/// When a scheduled invocation fires. Mirrors schedule.v1's three arms.
+pub enum When {
+    /// Absolute wall-clock time, epoch millis.
+    At(i64),
+    /// Relative delay from now, millis.
+    After(u64),
+    /// Repeat every N millis (first fire one period out).
+    Every(u64),
+}
+
+/// Record a scheduled invocation of `grain_id`'s `interface.method` with
+/// `params_json`, owned by the caller. Validates the method exists and
+/// the params are data-only (no live cap — a scheduled row is stored and
+/// replayed long after the call, so a cap can't be marshalled), mints a
+/// saved-cap token for the grain's main provided interface, serializes
+/// the params, and records a `scheduled_triggers` row.
+///
+/// `parent_cap_id` anchors both the token and the row to the caller's
+/// access grant (None for owners), so revoking access prunes the
+/// schedule. Returns the row id (the cancel handle).
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_invoke(
+    grain_id: &str,
+    interface: &str,
+    method_name: &str,
+    params_json: &Json,
+    when: When,
+    owner_subject: &str,
+    parent_cap_id: Option<&str>,
+    broker: &Broker,
+    now_ms: i64,
+) -> Result<String> {
+    // 1. Validate the method + marshal params against its schema. This
+    // both rejects a bogus (interface, method) up front and gives us the
+    // param schema to coerce JSON scalars into the right capnp widths.
+    let iface_id = validate_method(interface, method_name)?;
+    let schema_bytes = darude_wire::schema_for_interface(interface)
+        .map(|(_, s)| s)
+        .ok_or_else(|| anyhow!("interface `{interface}` is not introspectable"))?;
+    let cache = SchemaCache::new();
+    cache.load(schema_bytes)?;
+    let info = cache.interface(iface_id)?;
+    let method = info.method(method_name).expect("validated above");
+    let param_schema = cache
+        .struct_schema(method.param_type_id)
+        .ok_or_else(|| anyhow!("param schema for `{method_name}` not loaded"))?;
+    let args = json_to_value(params_json, param_schema)?;
+    if value_contains_cap(&args) {
+        bail!(
+            "scheduled params must be data-only; a live capability can't be \
+             durably stored and replayed"
+        );
+    }
+    let payload_bytes = serialize_value(&args)?;
+
+    // 2. Mint a saved-cap token for the grain's MAIN provided interface
+    // (object_id None → restore_for_fire resolves it via the session,
+    // no restorable.v1 needed). Owner_subject is the target grain.
+    let token = broker.mint_sturdy_ref(
+        grain_id,
+        interface,
+        None,
+        grain_id,
+        parent_cap_id,
+    )?;
+
+    // 3. Record the row.
+    let (fire_at, repeat_ms) = match when {
+        When::At(ms) => (ms, None),
+        When::After(ms) => (now_ms.saturating_add(ms as i64), None),
+        When::Every(ms) => (now_ms.saturating_add(ms as i64), Some(ms as i64)),
+    };
+    broker.schedule_trigger(
+        &token,
+        Some(&payload_bytes),
+        Some(method_name),
+        fire_at,
+        repeat_ms,
+        owner_subject,
+        parent_cap_id,
+    )
+}
+
+/// True if a Value tree carries a live capability anywhere — scheduled
+/// payloads must be data-only.
+fn value_contains_cap(v: &Value) -> bool {
+    match v {
+        Value::Cap(_) => true,
+        Value::List(items) => items.iter().any(value_contains_cap),
+        Value::Struct(fields) => fields.iter().any(|(_, v)| value_contains_cap(v)),
+        _ => false,
+    }
+}
+
+/// Serialize a (cap-free) Value into a standalone TriggerValue message
+/// for durable storage in scheduled_triggers.payload.
+fn serialize_value(v: &Value) -> Result<Vec<u8>> {
+    use darude_wire::trigger_v1_capnp::trigger_value;
+    let mut msg = capnp::message::Builder::new_default();
+    darude_runtime::trigger::build_trigger_value(msg.init_root::<trigger_value::Builder>(), v)?;
+    Ok(capnp::serialize::write_message_to_words(&msg))
 }
 
 #[cfg(test)]

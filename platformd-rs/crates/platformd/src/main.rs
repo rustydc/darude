@@ -88,11 +88,23 @@ async fn run() -> Result<()> {
     }
 
     // Schedule sweep: fire scheduled triggers as they come due. Sleeps
-    // until the next fire_at; the clock half of the trigger system.
+    // until the next fire_at; the clock half of the trigger system. A
+    // Notify lets schedule_trigger inserts (which happen on other
+    // threads, via the HTTP handler or the grain-facing Schedule cap)
+    // wake the sweep immediately instead of waiting for the next poll.
     {
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        // Bridge the broker's ScheduledTriggerAdded event to the Notify.
+        // on_event listeners are Send + Sync; Notify is too.
+        let wake_for_listener = wake.clone();
+        broker.on_event(move |ev| {
+            if matches!(ev, darude_broker::BrokerEvent::ScheduledTriggerAdded { .. }) {
+                wake_for_listener.notify_one();
+            }
+        });
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
-            sup.schedule_sweep_loop().await;
+            sup.schedule_sweep_loop(wake).await;
         });
     }
 

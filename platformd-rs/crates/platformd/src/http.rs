@@ -72,6 +72,15 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     json(status, serde_json::json!({ "error": msg.into() }))
 }
 
+/// Wall-clock millis since the epoch (matches the platformd convention).
+fn now_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn session_cookie(token: &str) -> HeaderValue {
     let max_age = 7 * 24 * 3600;
     HeaderValue::from_str(&format!(
@@ -2356,6 +2365,159 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ScheduleReq {
+    interface: String,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+    /// Exactly one of these should be set (millis): an absolute epoch
+    /// time, a relative delay, or a repeat period.
+    #[serde(default)]
+    at_epoch_ms: Option<i64>,
+    #[serde(default)]
+    after_ms: Option<u64>,
+    #[serde(default)]
+    every_ms: Option<u64>,
+}
+
+/// POST /api/grain/{id}/schedule — record a clock-driven invocation of a
+/// grain method. The shell mints the saved-cap token + schedule row
+/// directly on the broker (it's trusted, in-process); the row is
+/// anchored to the caller's access grant so revoking access prunes it.
+async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let Some(user) = session_user(&state, req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let grain_id = match req
+        .uri()
+        .path()
+        .strip_prefix("/api/grain/")
+        .and_then(|s| s.strip_suffix("/schedule"))
+    {
+        Some(id) => id.to_string(),
+        None => return err(StatusCode::BAD_REQUEST, "bad path"),
+    };
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to grain");
+    }
+    let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
+    let bytes = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "body too large"),
+    };
+    let body: ScheduleReq = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+    };
+    let when = match (body.at_epoch_ms, body.after_ms, body.every_ms) {
+        (Some(ms), None, None) => crate::rpc::console::When::At(ms),
+        (None, Some(ms), None) => crate::rpc::console::When::After(ms),
+        (None, None, Some(ms)) if ms > 0 => crate::rpc::console::When::Every(ms),
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "set exactly one of at_epoch_ms / after_ms / every_ms (every must be > 0)",
+            )
+        }
+    };
+    let now = now_millis();
+    match crate::rpc::console::schedule_invoke(
+        &grain_id,
+        &body.interface,
+        &body.method,
+        &body.params,
+        when,
+        &grain_id,
+        authority_cap_id.as_deref(),
+        &state.broker,
+        now,
+    ) {
+        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// GET /api/grain/{id}/schedules — list the caller's scheduled
+/// invocations targeting this grain.
+async fn route_api_grain_schedules(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let Some(user) = session_user(&state, req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let grain_id = match req
+        .uri()
+        .path()
+        .strip_prefix("/api/grain/")
+        .and_then(|s| s.strip_suffix("/schedules"))
+    {
+        Some(id) => id.to_string(),
+        None => return err(StatusCode::BAD_REQUEST, "bad path"),
+    };
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to grain");
+    }
+    // Rows are owned by the target grain id (owner_subject == grain_id).
+    let rows = match state.broker.list_scheduled_triggers_for_owner(&grain_id) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let out: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "method": r.method,
+                "fire_at": r.fire_at,
+                "repeat_ms": r.repeat_ms,
+                "last_fired_at": r.last_fired_at,
+            })
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+/// POST /api/grain/{id}/schedule/{sched_id}/cancel — cancel a scheduled
+/// invocation. Scoped to rows owned by this grain.
+async fn route_api_grain_schedule_cancel(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    // Path: /api/grain/{id}/schedule/{sched_id}/cancel
+    let rest = match req.uri().path().strip_prefix("/api/grain/") {
+        Some(r) => r,
+        None => return err(StatusCode::BAD_REQUEST, "bad path"),
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    // [id, "schedule", sched_id, "cancel"]
+    if parts.len() != 4 || parts[1] != "schedule" || parts[3] != "cancel" {
+        return err(StatusCode::BAD_REQUEST, "bad path");
+    }
+    let grain_id = parts[0].to_string();
+    let sched_id = parts[2].to_string();
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to grain");
+    }
+    match state
+        .broker
+        .delete_scheduled_trigger(&sched_id, Some(&grain_id))
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // The shell — index + login flow.
@@ -2414,6 +2576,12 @@ pub fn build_router(state: AppState) -> Router {
         // Console: introspect a grain's methods + invoke one live.
         .route("/api/grain/:id/methods", get(route_api_grain_methods))
         .route("/api/grain/:id/invoke", post(route_api_grain_invoke))
+        .route("/api/grain/:id/schedule", post(route_api_grain_schedule))
+        .route("/api/grain/:id/schedules", get(route_api_grain_schedules))
+        .route(
+            "/api/grain/:id/schedule/:sched_id/cancel",
+            post(route_api_grain_schedule_cancel),
+        )
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/api/grain-handoff", get(route_grain_handoff))

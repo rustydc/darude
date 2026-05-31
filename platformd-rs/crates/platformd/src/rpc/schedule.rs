@@ -134,6 +134,9 @@ impl ScheduleImpl {
             .schedule_trigger(
                 token,
                 Some(&payload_bytes),
+                // Grain-held Schedule caps target trigger.v1's
+                // fire-and-forget trigger(); None keeps that behavior.
+                None,
                 fire_at,
                 repeat_ms,
                 &self.holder_instance_id,
