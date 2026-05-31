@@ -856,6 +856,91 @@ impl Supervisor {
         }
     }
 
+    /// Background sweep: fire scheduled triggers as they come due. The
+    /// clock twin of `hibernation_sweep_loop`, but it sleeps until the
+    /// next `fire_at` (not a fixed interval) so alarms land on time
+    /// without a tight poll. A short floor keeps a tipple of new
+    /// schedules from busy-looping, and the cap bounds how long we sleep
+    /// when the table is empty (so freshly-inserted rows are noticed).
+    ///
+    /// Designed to be spawned once from main on the LocalSet.
+    pub async fn schedule_sweep_loop(self: Rc<Self>) {
+        const FLOOR: Duration = Duration::from_millis(250);
+        const EMPTY_CAP: Duration = Duration::from_secs(60);
+        loop {
+            let now = now_millis();
+            let sleep = match self.broker.next_scheduled_trigger_at() {
+                Ok(Some(next)) => {
+                    let delta = (next - now).max(0) as u64;
+                    Duration::from_millis(delta).clamp(FLOOR, EMPTY_CAP)
+                }
+                Ok(None) => EMPTY_CAP,
+                Err(e) => {
+                    tracing::warn!("schedule sweep: next_scheduled_trigger_at: {e}");
+                    EMPTY_CAP
+                }
+            };
+            tokio::time::sleep(sleep).await;
+            self.schedule_sweep_once().await;
+        }
+    }
+
+    /// Fire every scheduled trigger due as of now. One-shots and dead
+    /// rows are deleted; repeating rows re-arm. Extracted so tests can
+    /// drive it without the timer loop.
+    pub(crate) async fn schedule_sweep_once(self: &Rc<Self>) {
+        let now = now_millis();
+        let due = match self.broker.due_scheduled_triggers(now) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("schedule sweep: due query: {e}");
+                return;
+            }
+        };
+        if due.is_empty() {
+            return;
+        }
+        let starter: Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
+            Rc::new(SupervisorStarter { sup: self.clone() });
+        for row in due {
+            let payload = decode_trigger_payload(row.payload.as_deref());
+            let fired = crate::rpc::triggers::deliver(
+                &row.token,
+                &payload,
+                &self.db,
+                &self.broker,
+                self.sessions.clone(),
+                starter.clone(),
+            )
+            .await;
+            let alive = matches!(fired, Ok(true));
+            if !alive {
+                // Dead token (unknown / severed / target gone) — drop
+                // the row so we don't retry a doomed delivery forever.
+                if let Err(e) = self.broker.delete_scheduled_trigger(&row.id, None) {
+                    tracing::warn!(id = %row.id, "schedule sweep: prune dead row: {e}");
+                }
+                continue;
+            }
+            match row.repeat_ms {
+                // Repeating: advance fire_at by one period from the
+                // scheduled time (not `now`) so drift doesn't accumulate.
+                Some(period) if period > 0 => {
+                    let next = row.fire_at + period;
+                    if let Err(e) = self.broker.rearm_scheduled_trigger(&row.id, next) {
+                        tracing::warn!(id = %row.id, "schedule sweep: rearm: {e}");
+                    }
+                }
+                // One-shot: done, remove it.
+                _ => {
+                    if let Err(e) = self.broker.delete_scheduled_trigger(&row.id, None) {
+                        tracing::warn!(id = %row.id, "schedule sweep: delete one-shot: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     fn mark_ready(self: &Rc<Self>, instance_id: &str) {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
@@ -938,6 +1023,46 @@ impl Supervisor {
             .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
         Ok(rel.to_string_lossy().into_owned())
     }
+}
+
+/// Wall-clock millis since the epoch. Matches the convention used
+/// elsewhere in platformd (auth, install, main) — no chrono dep.
+fn now_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Decode a scheduled trigger's stored payload (a serialized
+/// TriggerValue message) into the neutral `Value` the deliver path
+/// builds from. A missing or unreadable payload fires as `Null` rather
+/// than skipping the trigger — the schedule is the contract, the
+/// payload is best-effort.
+fn decode_trigger_payload(bytes: Option<&[u8]>) -> darude_runtime::introspect::Value {
+    let Some(bytes) = bytes else {
+        return darude_runtime::introspect::Value::Null;
+    };
+    let reader = match capnp::serialize::read_message(
+        bytes,
+        capnp::message::ReaderOptions::new(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("schedule: payload decode (read_message): {e}");
+            return darude_runtime::introspect::Value::Null;
+        }
+    };
+    let root = match reader.get_root::<darude_wire::trigger_v1_capnp::trigger_value::Reader>() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("schedule: payload decode (get_root): {e}");
+            return darude_runtime::introspect::Value::Null;
+        }
+    };
+    darude_runtime::trigger::read_trigger_value(root)
+        .unwrap_or(darude_runtime::introspect::Value::Null)
 }
 
 #[cfg(test)]
@@ -1461,6 +1586,44 @@ mod tests {
                 after > before,
                 "ensure_running should bump last_seen_at on fast path"
             );
+        });
+    }
+
+    /// The schedule sweep prunes dead rows and leaves not-yet-due rows
+    /// alone. A scheduled token with no resolvable grain delivers as
+    /// "dead" (deliver -> Ok(false)), so a due row is dropped; a future
+    /// row stays. We don't stand up a real trigger.v1 grain here — the
+    /// happy-path fire is covered by the deliver/restore_for_fire layer.
+    #[test]
+    fn schedule_sweep_prunes_dead_and_keeps_future() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+
+            // Empty table: sweep is a clean no-op.
+            sup.schedule_sweep_once().await;
+            assert!(sup.broker.next_scheduled_trigger_at().unwrap().is_none());
+
+            // A due one-shot whose token resolves to no grain → pruned.
+            sup.broker
+                .schedule_trigger("dead-token", None, 1, None, "owner", None)
+                .unwrap();
+            // A far-future row → untouched by this sweep.
+            let future = now_millis() + 60_000;
+            sup.broker
+                .schedule_trigger("later-token", None, future, None, "owner", None)
+                .unwrap();
+
+            sup.schedule_sweep_once().await;
+
+            // Only the future row remains.
+            let remaining = sup.broker.due_scheduled_triggers(future).unwrap();
+            assert_eq!(remaining.len(), 1, "dead due row should be pruned");
+            assert_eq!(remaining[0].token, "later-token");
         });
     }
 }

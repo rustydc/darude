@@ -19,6 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
+darude-runtime = { path = "../runtime" }
 darude-sandbox = { path = "../sandbox" }
 
 # Password hashing — scrypt with N=32768, r=8, p=1 to match the existing

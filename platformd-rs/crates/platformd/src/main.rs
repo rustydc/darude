@@ -87,6 +87,15 @@ async fn run() -> Result<()> {
         });
     }
 
+    // Schedule sweep: fire scheduled triggers as they come due. Sleeps
+    // until the next fire_at; the clock half of the trigger system.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            sup.schedule_sweep_loop().await;
+        });
+    }
+
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {

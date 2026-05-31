@@ -36,6 +36,37 @@ impl CapabilityRow {
     }
 }
 
+/// One row of `scheduled_triggers` — a clock-driven trigger fire. See
+/// migration 0013 and `Broker`'s schedule methods.
+#[derive(Debug, Clone)]
+pub struct ScheduledTriggerRow {
+    pub id: String,
+    pub token: String,
+    pub payload: Option<Vec<u8>>,
+    pub fire_at: i64,
+    pub repeat_ms: Option<i64>,
+    pub owner_subject: String,
+    pub parent_cap_id: Option<String>,
+    pub created_at: i64,
+    pub last_fired_at: Option<i64>,
+}
+
+impl ScheduledTriggerRow {
+    pub fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get("id")?,
+            token: r.get("token")?,
+            payload: r.get("payload")?,
+            fire_at: r.get("fire_at")?,
+            repeat_ms: r.get("repeat_ms")?,
+            owner_subject: r.get("owner_subject")?,
+            parent_cap_id: r.get("parent_cap_id")?,
+            created_at: r.get("created_at")?,
+            last_fired_at: r.get("last_fired_at")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditStatus {
     Ok,

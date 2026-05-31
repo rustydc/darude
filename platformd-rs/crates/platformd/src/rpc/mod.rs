@@ -15,6 +15,7 @@ pub mod lazy_provider;
 pub mod offer;
 pub mod session_pool;
 pub mod spawner;
+pub mod triggers;
 
 #[allow(unused_imports)]
 pub use offer::{offer_cap, OfferParams};
