@@ -589,6 +589,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "darude-broker",
+ "darude-runtime",
  "darude-sandbox",
  "darude-wire",
  "futures",

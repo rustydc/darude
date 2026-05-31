@@ -35,6 +35,12 @@ pub mod memos_v1_capnp {
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
 }
+pub mod saver_capnp {
+    include!(concat!(env!("OUT_DIR"), "/saver_capnp.rs"));
+}
+pub mod schedule_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/schedule_v1_capnp.rs"));
+}
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
@@ -58,6 +64,9 @@ pub mod taggable_capnp {
 }
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
+}
+pub mod trigger_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/trigger_v1_capnp.rs"));
 }
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
@@ -97,6 +106,10 @@ pub const MEMOS_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
 pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
+pub const SAVER_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/saver.schema.bin"));
+pub const SCHEDULE_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/schedule-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const PERSISTENT_SCHEMA: &[u8] =
@@ -109,6 +122,8 @@ pub const TAGGABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
+pub const TRIGGER_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
@@ -151,9 +166,25 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
             <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
             RUSTPAD_V1_SCHEMA,
         )),
+        "saver.v1" => Some((
+            <saver_capnp::saver::Client as HasTypeId>::TYPE_ID,
+            SAVER_SCHEMA,
+        )),
+        "deliver.v1" => Some((
+            <schedule_v1_capnp::deliver::Client as HasTypeId>::TYPE_ID,
+            SCHEDULE_V1_SCHEMA,
+        )),
+        "schedule.v1" => Some((
+            <schedule_v1_capnp::schedule::Client as HasTypeId>::TYPE_ID,
+            SCHEDULE_V1_SCHEMA,
+        )),
         "text_writer.v1" => Some((
             <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID,
             TEXT_WRITER_SCHEMA,
+        )),
+        "trigger.v1" => Some((
+            <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID,
+            TRIGGER_V1_SCHEMA,
         )),
         "wave.v1" => Some((
             <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,
@@ -194,8 +225,16 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
         Some(MEMOS_V1_SCHEMA)
     } else if id == <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID {
         Some(RUSTPAD_V1_SCHEMA)
+    } else if id == <saver_capnp::saver::Client as HasTypeId>::TYPE_ID {
+        Some(SAVER_SCHEMA)
+    } else if id == <schedule_v1_capnp::deliver::Client as HasTypeId>::TYPE_ID {
+        Some(SCHEDULE_V1_SCHEMA)
+    } else if id == <schedule_v1_capnp::schedule::Client as HasTypeId>::TYPE_ID {
+        Some(SCHEDULE_V1_SCHEMA)
     } else if id == <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID {
         Some(TEXT_WRITER_SCHEMA)
+    } else if id == <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID {
+        Some(TRIGGER_V1_SCHEMA)
     } else if id == <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID {
         Some(WAVE_V1_SCHEMA)
     } else if id == <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID {

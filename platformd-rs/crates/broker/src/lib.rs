@@ -18,7 +18,7 @@ use std::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
-pub use row::{AuditStatus, CapabilityRow};
+pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
 #[derive(Debug, Clone)]
 pub struct GrantParams {
@@ -355,28 +355,7 @@ impl Broker {
         token: &str,
         requesting_subject: &str,
     ) -> Result<Option<SturdyRefRow>> {
-        let row = self.db.with(|c| -> Result<Option<SturdyRefRow>> {
-            let mut stmt = c.prepare(
-                "SELECT token, provider_id, interface, object_id,
-                        owner_subject, parent_cap_id, created_at, last_used_at
-                 FROM sturdy_refs WHERE token = ?1",
-            )?;
-            let mut q = stmt.query(params![token])?;
-            match q.next()? {
-                Some(r) => Ok(Some(SturdyRefRow {
-                    token: r.get(0)?,
-                    provider_id: r.get(1)?,
-                    interface: r.get(2)?,
-                    object_id: r.get(3)?,
-                    owner_subject: r.get(4)?,
-                    parent_cap_id: r.get(5)?,
-                    created_at: r.get(6)?,
-                    last_used_at: r.get(7)?,
-                })),
-                None => Ok(None),
-            }
-        })?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(None) };
         if row.owner_subject != requesting_subject {
             return Ok(None);
         }
@@ -397,6 +376,159 @@ impl Broker {
         let mut row = row;
         row.last_used_at = Some(now);
         Ok(Some(row))
+    }
+
+    /// Look up a SturdyRef row by token, with no ownership or sever
+    /// checks and without touching `last_used_at`. Shared by
+    /// `restore_sturdy_ref` and `restore_sturdy_ref_privileged`.
+    fn lookup_sturdy_ref(&self, token: &str) -> Result<Option<SturdyRefRow>> {
+        self.db.with(|c| -> Result<Option<SturdyRefRow>> {
+            let mut stmt = c.prepare(
+                "SELECT token, provider_id, interface, object_id,
+                        owner_subject, parent_cap_id, created_at, last_used_at
+                 FROM sturdy_refs WHERE token = ?1",
+            )?;
+            let mut q = stmt.query(params![token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(SturdyRefRow {
+                    token: r.get(0)?,
+                    provider_id: r.get(1)?,
+                    interface: r.get(2)?,
+                    object_id: r.get(3)?,
+                    owner_subject: r.get(4)?,
+                    parent_cap_id: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_used_at: r.get(7)?,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Privileged restore for the platform's trigger-fire paths
+    /// (`Deliver.deliver` and the scheduler sweep). Unlike
+    /// `restore_sturdy_ref`, it does NOT check the requesting subject —
+    /// the caller is the trusted platform core acting on the token
+    /// holder's behalf. Authorization is the `parent_cap_id` sever walk
+    /// only: revoke any ancestor grant and the token stops resolving.
+    /// Does not update `last_used_at`.
+    pub fn restore_sturdy_ref_privileged(&self, token: &str) -> Result<Option<SturdyRefRow>> {
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(None) };
+        if let Some(p) = &row.parent_cap_id {
+            if self.is_severed(p) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(row))
+    }
+
+    /// Record a scheduled trigger: fire `token` (a saved-Trigger
+    /// SturdyRef) with `payload` at `fire_at` epoch millis, repeating
+    /// every `repeat_ms` if set. `owner_subject` is the scheduling
+    /// instance (gates `cancel`); `parent_cap_id` anchors the sever
+    /// walk. Returns the row id, which doubles as the cancel handle.
+    pub fn schedule_trigger(
+        &self,
+        token: &str,
+        payload: Option<&[u8]>,
+        fire_at: i64,
+        repeat_ms: Option<i64>,
+        owner_subject: &str,
+        parent_cap_id: Option<&str>,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let created_at = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO scheduled_triggers (
+                    id, token, payload, fire_at, repeat_ms,
+                    owner_subject, parent_cap_id, created_at, last_fired_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![
+                    id,
+                    token,
+                    payload,
+                    fire_at,
+                    repeat_ms,
+                    owner_subject,
+                    parent_cap_id,
+                    created_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    /// All scheduled triggers due at or before `now_ms`, soonest first.
+    /// The sweep fires these; rows whose parent grant is severed are
+    /// still returned (the sweep prunes them — it's the single place
+    /// that decides fire-vs-drop).
+    pub fn due_scheduled_triggers(&self, now_ms: i64) -> Result<Vec<ScheduledTriggerRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT * FROM scheduled_triggers
+                 WHERE fire_at <= ?1 ORDER BY fire_at ASC",
+            )?;
+            let rows = stmt.query_map(params![now_ms], |r| ScheduledTriggerRow::from_row(r))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The earliest `fire_at` across all scheduled triggers, or None if
+    /// the table is empty. The sweep sleeps until this instant.
+    pub fn next_scheduled_trigger_at(&self) -> Result<Option<i64>> {
+        self.db.with(|c| {
+            let v: Option<i64> = c
+                .query_row("SELECT MIN(fire_at) FROM scheduled_triggers", [], |r| r.get(0))
+                .ok()
+                .flatten();
+            Ok(v)
+        })
+    }
+
+    /// Re-arm a repeating trigger: bump `fire_at` by `repeat_ms` and
+    /// stamp `last_fired_at`. Used by the sweep after a repeating row
+    /// fires.
+    pub fn rearm_scheduled_trigger(&self, id: &str, next_fire_at: i64) -> Result<()> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE scheduled_triggers
+                 SET fire_at = ?1, last_fired_at = ?2 WHERE id = ?3",
+                params![next_fire_at, now, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Delete a scheduled trigger by id. Used for one-shots after they
+    /// fire, for severed/dead rows the sweep prunes, and for `cancel`.
+    /// When `owner_subject` is Some, the delete is scoped to that owner
+    /// (the `cancel` path); None deletes unconditionally (sweep prune).
+    pub fn delete_scheduled_trigger(
+        &self,
+        id: &str,
+        owner_subject: Option<&str>,
+    ) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            match owner_subject {
+                Some(owner) => {
+                    c.execute(
+                        "DELETE FROM scheduled_triggers WHERE id = ?1 AND owner_subject = ?2",
+                        params![id, owner],
+                    )?;
+                }
+                None => {
+                    c.execute("DELETE FROM scheduled_triggers WHERE id = ?1", params![id])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
@@ -618,6 +750,70 @@ mod tests {
         let b = fresh();
         let r = b.restore_sturdy_ref("nope", "owner").unwrap();
         assert!(r.is_none());
+    }
+
+    #[test]
+    fn privileged_restore_skips_owner_check_but_honors_sever() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "alice", Some(&parent))
+            .unwrap();
+        // The platform fire path restores without being the owner.
+        let row = b
+            .restore_sturdy_ref_privileged(&token)
+            .unwrap()
+            .expect("privileged restore ignores requesting subject");
+        assert_eq!(row.provider_id, "prov");
+        assert_eq!(row.object_id.as_deref(), Some("blob"));
+        // The grain-facing restore still rejects the same non-owner.
+        assert!(b.restore_sturdy_ref(&token, "platform").unwrap().is_none());
+        // ...but severing the parent stops even the privileged path.
+        b.sever(&parent, "test").unwrap();
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+    }
+
+    #[test]
+    fn privileged_restore_unknown_token_returns_none() {
+        let b = fresh();
+        assert!(b.restore_sturdy_ref_privileged("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn scheduled_trigger_due_and_next() {
+        let b = fresh();
+        let early = b
+            .schedule_trigger("tok-a", Some(b"p"), 100, None, "alice", None)
+            .unwrap();
+        b.schedule_trigger("tok-b", None, 300, Some(60), "alice", None)
+            .unwrap();
+        // next is the earliest fire_at.
+        assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(100));
+        // Only the early one is due at t=200.
+        let due = b.due_scheduled_triggers(200).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, early);
+        assert_eq!(due[0].payload.as_deref(), Some(b"p".as_slice()));
+        // Both due at t=300.
+        assert_eq!(b.due_scheduled_triggers(300).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn scheduled_trigger_rearm_and_delete() {
+        let b = fresh();
+        let id = b
+            .schedule_trigger("tok", None, 100, Some(50), "alice", None)
+            .unwrap();
+        b.rearm_scheduled_trigger(&id, 150).unwrap();
+        assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(150));
+        let row = &b.due_scheduled_triggers(200).unwrap()[0];
+        assert!(row.last_fired_at.is_some());
+        // cancel scoped to a different owner is a no-op...
+        b.delete_scheduled_trigger(&id, Some("mallory")).unwrap();
+        assert_eq!(b.due_scheduled_triggers(200).unwrap().len(), 1);
+        // ...the real owner can delete.
+        b.delete_scheduled_trigger(&id, Some("alice")).unwrap();
+        assert!(b.next_scheduled_trigger_at().unwrap().is_none());
     }
 
     #[test]
