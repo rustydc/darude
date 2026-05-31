@@ -152,7 +152,7 @@ fn ue(e: std::str::Utf8Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::introspect::{value_to_struct, struct_to_value, SchemaCache};
+    use crate::introspect::{value_to_struct, SchemaCache};
     use serde_json::json;
 
     // web.fetch.v1's FetchRequest { url :Text, maxBytes :UInt32 } is a
