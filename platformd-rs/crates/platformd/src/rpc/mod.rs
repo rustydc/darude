@@ -10,6 +10,7 @@
 // are !Send. HTTP (axum) is fine alongside — its handlers are Send,
 // so they run on the same current-thread tokio runtime.
 
+pub mod console;
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;

@@ -2231,6 +2231,125 @@ async fn route_api_powerbox_offer(
     }
 }
 
+/// GET /api/grain/{id}/methods — the introspectable interfaces+methods
+/// of a grain the user can access, each method carrying its param JSON
+/// Schema (the console's form descriptor). Read-only; gated on access.
+async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let Some(user) = session_user(&state, req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let grain_id = match req
+        .uri()
+        .path()
+        .strip_prefix("/api/grain/")
+        .and_then(|s| s.strip_suffix("/methods"))
+    {
+        Some(id) => id.to_string(),
+        None => return err(StatusCode::BAD_REQUEST, "bad path"),
+    };
+    // Drop `req` before any await so the handler future stays Send
+    // (Request<Body> is held across the supervisor round-trip otherwise).
+    drop(req);
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to grain");
+    }
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::ListMethods {
+            grain_id,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct InvokeReq {
+    interface: String,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// POST /api/grain/{id}/invoke — invoke one method on a grain's provided
+/// cap with JSON params, returning the result as JSON. The call resolves
+/// under the user's principal (audited as them) and wakes the grain.
+async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let Some(user) = session_user(&state, req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let grain_id = match req
+        .uri()
+        .path()
+        .strip_prefix("/api/grain/")
+        .and_then(|s| s.strip_suffix("/invoke"))
+    {
+        Some(id) => id.to_string(),
+        None => return err(StatusCode::BAD_REQUEST, "bad path"),
+    };
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to grain");
+    }
+    // The access grant's rights scope which interfaces the session
+    // returns; empty for owners (they get the full provides).
+    let rights = access.map(|a| a.rights).unwrap_or_default();
+
+    // Read the body into owned bytes and drop the request before the
+    // supervisor round-trip, so the handler future stays Send (a live
+    // Request/Parts held across the await would make it non-Send).
+    let bytes = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "body too large"),
+    };
+    let body: InvokeReq = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+    };
+
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::InvokeMethod {
+            grain_id,
+            interface: body.interface,
+            method: body.method,
+            params: body.params,
+            principal: crate::rpc::session_pool::PrincipalKey {
+                username: user.handle.clone(),
+                display_name: user.display_name.clone(),
+            },
+            rights,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(v)) => Json(serde_json::json!({ "ok": true, "result": v })).into_response(),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         // The shell — index + login flow.

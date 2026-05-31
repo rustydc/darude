@@ -183,6 +183,59 @@ async fn run() -> Result<()> {
                             let _ = respond.send(r);
                         });
                     }
+                    state::SupervisorCmd::ListMethods { grain_id, respond } => {
+                        // Pure schema work; spawn so a slow disk read of
+                        // the manifest doesn't stall the command loop.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = (|| {
+                                let (m, gid) =
+                                    rpc::offer::read_manifest_and_grain_for_instance(
+                                        &sup.db(),
+                                        &grain_id,
+                                    )?;
+                                let grain = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                                let provides: Vec<String> = grain
+                                    .provides
+                                    .iter()
+                                    .map(|p| p.interface.clone())
+                                    .collect();
+                                rpc::console::list_methods(&provides)
+                            })()
+                            .map_err(|e: anyhow::Error| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
+                    state::SupervisorCmd::InvokeMethod {
+                        grain_id,
+                        interface,
+                        method,
+                        params,
+                        principal,
+                        rights,
+                        respond,
+                    } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                                std::rc::Rc::new(supervisor::SupervisorStarter {
+                                    sup: sup.clone(),
+                                });
+                            let r = rpc::console::invoke_method(
+                                &grain_id,
+                                &interface,
+                                &method,
+                                &params,
+                                principal,
+                                rights,
+                                sup.sessions(),
+                                starter,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
                 }
             }
         });
