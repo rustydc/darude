@@ -70,8 +70,17 @@ pub fn list_methods(provided_interfaces: &[String]) -> Result<Json> {
 
 /// Resolve `grain_id`'s cap for `interface`, marshal `params_json` into
 /// the method's param struct, dispatch, and return the result as JSON.
-/// Wakes the grain via the session pool; the call audits under
-/// `principal` through the normal caretaker path.
+/// Wakes the grain via the session pool; the call runs under
+/// `principal` (the grain attributes its own work to that session).
+///
+/// NOTE: this pulls the grain's provided hook straight from the session
+/// and calls it directly — it does NOT route through a GenericCaretaker,
+/// so the call is NOT audited or sever-checked by the broker. That's
+/// acceptable for the console today because access is already gated at
+/// the HTTP layer (own/shared grains only), but if console calls should
+/// appear in the audit log / honour mid-session severance, wrap the hook
+/// in mint_caretaker against the user's access-grant cap before
+/// dispatch. Tracked as a follow-up.
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_method(
     grain_id: &str,
