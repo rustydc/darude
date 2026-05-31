@@ -194,6 +194,26 @@
     </div>
   </section>
 
+  <section id="tab-console" hidden>
+    <h2>console — invoke a grain method</h2>
+    <p class="status">
+      Pick one of your grains, an interface it provides, and a method;
+      the platform builds a form from the capnp schema and dispatches the
+      call under your identity (audited like any caretaker call). Only
+      interfaces the platform has a schema for appear. Capability-typed
+      parameters aren't fillable from the form yet.
+    </p>
+    <div class="powerbox-form">
+      <label>grain</label>
+      <select id="con-grain"></select>
+      <label>method</label>
+      <select id="con-method"></select>
+      <div id="con-form"></div>
+      <button id="con-send">send now</button>
+      <div id="con-result" class="status"></div>
+    </div>
+  </section>
+
   <section id="tab-share-links" hidden>
     <h2>share links</h2>
     <p class="status">Links you've created. Revoking a link severs the parent capability — every redemption descended from it dies transitively, audited as such.</p>
@@ -320,8 +340,8 @@
   }
   function buildNav() {
     const tabs = me.is_admin
-      ? ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"]
-      : ["instances", "apps", "capabilities", "audit", "share-links", "powerbox"];
+      ? ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users"]
+      : ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console"];
     const nav = document.getElementById("nav");
     nav.innerHTML = "";
     for (const t of tabs) {
@@ -338,7 +358,7 @@
   // /shell/<tab> for a dashboard tab) so reload and deep links land
   // back on the same view. route_root serves index.html for any
   // /shell/* path, so the server cooperates.
-  const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "users"];
+  const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users"];
 
   function routeToPath(route) {
     if (route.type === "grain") return "/shell/grain/" + encodeURIComponent(route.id);
@@ -409,6 +429,7 @@
     if (name === "audit") loadAudit();
     if (name === "share-links") loadShareLinks();
     if (name === "powerbox") loadPowerbox();
+    if (name === "console") loadConsole();
     if (name === "users") loadUsers();
     setUrl({ type: "tab", tab: name }, mode);
   }
@@ -1036,6 +1057,228 @@
     } else {
       const t = await r.text();
       result.textContent = `failed: ${t}`;
+    }
+  });
+
+  // --- console: dynamic OpaqueCap invoke ---------------------------
+  // The method picker's options carry the chosen interface + the
+  // method's param JSON-Schema in a parallel map, keyed by an index, so
+  // we can rebuild the form on selection without another round-trip.
+  let consoleMethods = []; // [{ interface, name, params }]
+
+  async function loadConsole() {
+    const grainSel = document.getElementById("con-grain");
+    const methodSel = document.getElementById("con-method");
+    const form = document.getElementById("con-form");
+    const result = document.getElementById("con-result");
+    form.innerHTML = "";
+    methodSel.innerHTML = "";
+    result.textContent = "";
+    // Own/shared grains; the methods endpoint gates access server-side
+    // too. We can't tell which provide introspectable interfaces until
+    // we ask, so list them all and let the method load report "none".
+    const r = await fetch("/api/instances");
+    if (!r.ok) return;
+    const arr = await r.json();
+    const grains = arr.filter((i) => !i.deleted && (i.provides || []).length > 0);
+    grainSel.innerHTML = "";
+    for (const i of grains) {
+      const opt = document.createElement("option");
+      opt.value = i.id;
+      opt.textContent = `${i.name} (${i.id.slice(0, 8)})`;
+      grainSel.appendChild(opt);
+    }
+    if (grains.length === 0) {
+      result.textContent = "no grains with provided interfaces";
+      return;
+    }
+    await loadConsoleMethods();
+  }
+
+  async function loadConsoleMethods() {
+    const grainId = document.getElementById("con-grain").value;
+    const methodSel = document.getElementById("con-method");
+    const form = document.getElementById("con-form");
+    const result = document.getElementById("con-result");
+    methodSel.innerHTML = "";
+    form.innerHTML = "";
+    result.textContent = "";
+    consoleMethods = [];
+    if (!grainId) return;
+    const r = await fetch(`/api/grain/${encodeURIComponent(grainId)}/methods`);
+    if (!r.ok) { result.textContent = `failed: ${await r.text()}`; return; }
+    const data = await r.json();
+    for (const iface of data.interfaces || []) {
+      for (const m of iface.methods || []) {
+        consoleMethods.push({ interface: iface.interface, name: m.name, params: m.params });
+        const opt = document.createElement("option");
+        opt.value = String(consoleMethods.length - 1);
+        opt.textContent = `${iface.interface} · ${m.name}`;
+        methodSel.appendChild(opt);
+      }
+    }
+    if (consoleMethods.length === 0) {
+      result.textContent = "this grain provides no introspectable methods";
+      return;
+    }
+    renderConsoleForm();
+  }
+
+  function renderConsoleForm() {
+    const form = document.getElementById("con-form");
+    form.innerHTML = "";
+    const idx = parseInt(document.getElementById("con-method").value, 10);
+    const m = consoleMethods[idx];
+    if (!m) return;
+    // The param schema is a JSON-Schema object; render its properties.
+    form.appendChild(schemaField("", m.params, "params"));
+  }
+
+  // Recursive JSON-Schema → form widget. `path` is a dotted key used to
+  // collect values back out of the DOM. Returns a DOM node.
+  function schemaField(label, schema, path) {
+    schema = schema || {};
+    const wrap = document.createElement("div");
+    wrap.className = "con-field";
+    wrap.dataset.path = path;
+    const type = schema.type;
+    if (schema["x-cap-ref"]) {
+      // Capability param — not fillable from the form in v1.
+      if (label) wrap.appendChild(labelEl(label));
+      const note = document.createElement("div");
+      note.className = "status";
+      note.textContent = "(capability param — not supported in the console yet)";
+      wrap.dataset.skip = "1";
+      wrap.appendChild(note);
+      return wrap;
+    }
+    if (type === "object") {
+      const fs = document.createElement("fieldset");
+      fs.style.cssText = "border:1px solid var(--border);border-radius:6px;padding:8px;margin:6px 0;";
+      if (label) { const lg = document.createElement("legend"); lg.textContent = label; lg.style.fontSize = "12px"; fs.appendChild(lg); }
+      const props = schema.properties || {};
+      fs.dataset.kind = "object";
+      for (const key of Object.keys(props)) {
+        fs.appendChild(schemaField(key, props[key], path + "." + key));
+      }
+      wrap.appendChild(fs);
+      wrap.dataset.kind = "object";
+      return wrap;
+    }
+    if (type === "array") {
+      wrap.dataset.kind = "array";
+      if (label) wrap.appendChild(labelEl(label));
+      const items = document.createElement("div");
+      items.className = "con-array-items";
+      wrap.appendChild(items);
+      const add = document.createElement("button");
+      add.type = "button";
+      add.textContent = "+ add item";
+      add.style.cssText = "font-size:12px;padding:2px 8px;";
+      const itemSchema = schema.items || {};
+      add.addEventListener("click", () => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin:2px 0;";
+        const f = schemaField("", itemSchema, path + "[]");
+        f.style.flex = "1";
+        const del = document.createElement("button");
+        del.type = "button"; del.textContent = "×"; del.style.cssText = "padding:2px 8px;";
+        del.addEventListener("click", () => row.remove());
+        row.appendChild(f); row.appendChild(del);
+        items.appendChild(row);
+      });
+      wrap.appendChild(add);
+      return wrap;
+    }
+    // Scalar / enum.
+    if (label) wrap.appendChild(labelEl(label));
+    let input;
+    if (Array.isArray(schema.enum)) {
+      input = document.createElement("select");
+      for (const v of schema.enum) {
+        const o = document.createElement("option"); o.value = v; o.textContent = v; input.appendChild(o);
+      }
+      wrap.dataset.kind = "enum";
+    } else if (type === "boolean") {
+      input = document.createElement("input"); input.type = "checkbox";
+      wrap.dataset.kind = "bool";
+    } else if (type === "integer" || type === "number") {
+      input = document.createElement("input"); input.type = "number";
+      if (type === "integer") input.step = "1";
+      wrap.dataset.kind = type;
+    } else {
+      input = document.createElement("input"); input.type = "text";
+      if (schema.contentEncoding === "base64") input.placeholder = "base64";
+      wrap.dataset.kind = "string";
+    }
+    input.className = "con-input";
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  function labelEl(text) {
+    const l = document.createElement("label");
+    l.textContent = text;
+    return l;
+  }
+
+  // Walk a rendered field node back into a JSON value matching its kind.
+  function collectField(node) {
+    if (node.dataset.skip) return undefined;
+    const kind = node.dataset.kind;
+    if (kind === "object") {
+      const fs = node.querySelector(":scope > fieldset[data-kind='object']") || node;
+      const out = {};
+      for (const child of fs.children) {
+        if (child.tagName === "LEGEND") continue;
+        if (!child.dataset || !child.dataset.path) continue;
+        const key = child.dataset.path.split(".").pop();
+        const v = collectField(child);
+        if (v !== undefined) out[key] = v;
+      }
+      return out;
+    }
+    if (kind === "array") {
+      const items = node.querySelector(".con-array-items");
+      const out = [];
+      if (items) {
+        for (const row of items.children) {
+          const f = row.querySelector(":scope > .con-field");
+          if (f) { const v = collectField(f); if (v !== undefined) out.push(v); }
+        }
+      }
+      return out;
+    }
+    const input = node.querySelector(":scope > .con-input");
+    if (!input) return undefined;
+    if (kind === "bool") return input.checked;
+    if (kind === "integer") return input.value === "" ? 0 : parseInt(input.value, 10);
+    if (kind === "number") return input.value === "" ? 0 : parseFloat(input.value);
+    return input.value; // string / enum
+  }
+
+  document.getElementById("con-grain").addEventListener("change", loadConsoleMethods);
+  document.getElementById("con-method").addEventListener("change", renderConsoleForm);
+  document.getElementById("con-send").addEventListener("click", async () => {
+    const grainId = document.getElementById("con-grain").value;
+    const idx = parseInt(document.getElementById("con-method").value, 10);
+    const m = consoleMethods[idx];
+    const result = document.getElementById("con-result");
+    if (!m) { result.textContent = "pick a method first"; return; }
+    // The form's top node is the params object itself.
+    const top = document.querySelector("#con-form > .con-field");
+    const params = top ? collectField(top) : {};
+    result.textContent = "...";
+    const r = await fetch(`/api/grain/${encodeURIComponent(grainId)}/invoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ interface: m.interface, method: m.name, params }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      result.innerHTML = `<pre class="mono" style="white-space:pre-wrap;font-size:12px;">${escapeHtml(JSON.stringify(body.result, null, 2))}</pre>`;
+    } else {
+      result.textContent = `failed: ${body.error || r.statusText}`;
     }
   });
 
