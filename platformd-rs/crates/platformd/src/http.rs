@@ -2307,8 +2307,11 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         return err(StatusCode::FORBIDDEN, "no access to grain");
     }
     // The access grant's rights scope which interfaces the session
-    // returns; empty for owners (they get the full provides).
-    let rights = access.map(|a| a.rights).unwrap_or_default();
+    // returns. rights_json is a JSON array of opaque strings; owners
+    // get ["owner"]. A malformed/absent grant yields no rights.
+    let rights: Vec<String> = access
+        .and_then(|a| serde_json::from_str(&a.rights_json).ok())
+        .unwrap_or_default();
 
     // Read the body into owned bytes and drop the request before the
     // supervisor round-trip, so the handler future stays Send (a live
@@ -2405,6 +2408,9 @@ pub fn build_router(state: AppState) -> Router {
         // Powerbox-offer: the receiver-grain's frontend POSTs here
         // when the user picks a source grain to introduce.
         .route("/api/powerbox/offer", post(route_api_powerbox_offer))
+        // Console: introspect a grain's methods + invoke one live.
+        .route("/api/grain/:id/methods", get(route_api_grain_methods))
+        .route("/api/grain/:id/invoke", post(route_api_grain_invoke))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/api/grain-handoff", get(route_grain_handoff))
