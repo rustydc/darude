@@ -21,7 +21,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use darude_broker::{Broker, CapabilityRow};
+use darude_broker::{Broker, CapabilityRow, Db};
 use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::tool_schema;
@@ -92,6 +92,8 @@ pub async fn invoke_method(
     principal: PrincipalKey,
     rights: Vec<String>,
     authority_cap_id: Option<String>,
+    user_id: &str,
+    db: Db,
     broker: Arc<Broker>,
     sessions: Rc<SessionPool>,
     starter: Rc<dyn InstanceStarter>,
@@ -110,7 +112,84 @@ pub async fn invoke_method(
     let result_schema = cache
         .struct_schema(method.result_type_id)
         .ok_or_else(|| anyhow!("result schema for `{method_name}` not loaded"))?;
-    let args = json_to_value(params_json, param_schema)?;
+
+    // Resolve any cap-typed params. A reference is "grain://<id>/<iface>"
+    // naming a cap the USER must hold — filling a cap param is delegation
+    // (handing this grain a live cap to another), so it's gated exactly
+    // like the powerbox: the user needs access to the target grain, and
+    // the bound cap is a caretaker (audited + severable), never a raw
+    // hook. Resolution is synchronous: mint_caretaker over a
+    // LazyProvider::direct binds lazily, no RPC here.
+    let res_db = db.clone();
+    let res_broker = broker.clone();
+    let res_sessions = sessions.clone();
+    let res_starter = starter.clone();
+    let res_principal = principal.clone();
+    let mut resolver = move |refstr: &str, want_iface_id: u64| -> Result<darude_runtime::introspect::CapRef> {
+        let (tgt_grain, tgt_iface) = parse_cap_ref(refstr)?;
+        // The field declares which interface it wants; reject a mismatch
+        // up front so a wave cap can't be dropped into an llm slot.
+        if want_iface_id != 0 {
+            let want_name = darude_wire::interface_name_for_id(want_iface_id);
+            if want_name != Some(tgt_iface.as_str()) {
+                bail!(
+                    "cap param wants interface {:?} but reference names `{tgt_iface}`",
+                    want_name.unwrap_or("<unknown>")
+                );
+            }
+        }
+        // Authorization: the user must have access to the target grain.
+        let access =
+            crate::owners::check_app_access_full(&res_broker, &res_db, user_id, &tgt_grain)
+                .ok()
+                .flatten();
+        let Some(access) = access else {
+            bail!("no access to cap target grain `{tgt_grain}`");
+        };
+        // Bind a caretaker over the target's provided interface, anchored
+        // to the user's access grant (None for owners → a synthetic
+        // never-severed id used for attribution).
+        let cap_row = CapabilityRow {
+            id: access
+                .cap_id
+                .clone()
+                .unwrap_or_else(|| format!("console-cap:{tgt_grain}")),
+            subject_id: grain_id.to_string(),
+            object_id: tgt_grain.clone(),
+            rights_json: "[]".into(),
+            parent_id: access.cap_id.clone(),
+            logical: None,
+            display_tag: Some("console-cap".into()),
+            offerer_username: None,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let tgt_rights: Vec<String> =
+            serde_json::from_str(&access.rights_json).unwrap_or_default();
+        let lp = LazyProvider::direct(
+            tgt_grain.clone(),
+            tgt_iface.clone(),
+            res_starter.clone(),
+            res_sessions.clone(),
+            res_principal.clone(),
+            tgt_rights,
+        );
+        let hook = mint_caretaker(&res_broker, &cap_row, &tgt_iface, grain_id, "console-cap", lp)
+            .ok_or_else(|| anyhow!("mint_caretaker returned None for `{tgt_iface}`"))?;
+        let id = want_iface_id.max(
+            darude_wire::schema_for_interface(&tgt_iface)
+                .map(|(tid, _)| tid)
+                .unwrap_or(0),
+        );
+        Ok(darude_runtime::introspect::CapRef::new(hook, id))
+    };
+    let mut resolver_opt: Option<darude_runtime::json_value::CapResolver> = Some(&mut resolver);
+    let args = darude_runtime::json_value::json_to_value_with(
+        params_json,
+        param_schema,
+        &mut resolver_opt,
+    )?;
 
     // Wrap the grain's provided cap in a caretaker so the call audits +
     // sever-checks. The LazyProvider re-resolves through the session pool
@@ -243,6 +322,21 @@ pub fn schedule_invoke(
     )
 }
 
+/// Parse a console cap reference "grain://<instance_id>/<interface>"
+/// into its parts. The form emits these for cap-typed params.
+fn parse_cap_ref(refstr: &str) -> Result<(String, String)> {
+    let rest = refstr
+        .strip_prefix("grain://")
+        .ok_or_else(|| anyhow!("cap reference must be grain://<id>/<interface>, got `{refstr}`"))?;
+    let (grain, iface) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("cap reference missing interface: `{refstr}`"))?;
+    if grain.is_empty() || iface.is_empty() {
+        bail!("cap reference has empty grain or interface: `{refstr}`");
+    }
+    Ok((grain.to_string(), iface.to_string()))
+}
+
 /// True if a Value tree carries a live capability anywhere — scheduled
 /// payloads must be data-only.
 fn value_contains_cap(v: &Value) -> bool {
@@ -286,5 +380,32 @@ mod tests {
         assert!(validate_method("web.fetch.v1", "fetch").is_ok());
         assert!(validate_method("web.fetch.v1", "nope").is_err());
         assert!(validate_method("nope.v1", "fetch").is_err());
+    }
+
+    #[test]
+    fn list_methods_annotates_typed_cap_param_with_interface() {
+        // wave.v1.listen(listener :ChangeListener) is a real method with
+        // a typed-cap param; the lowering should mark it x-cap-ref and
+        // name the wanted interface so the form can offer matching grains.
+        let out = list_methods(&["wave.v1".into()]).unwrap();
+        let methods = out["interfaces"][0]["methods"].as_array().unwrap();
+        let listen = methods
+            .iter()
+            .find(|m| m["name"] == "listen")
+            .expect("listen method");
+        let listener = &listen["params"]["properties"]["listener"];
+        assert_eq!(listener["x-cap-ref"], true);
+        assert_eq!(listener["x-cap-interface"], "change_listener.v1");
+    }
+
+    #[test]
+    fn parse_cap_ref_parses_and_rejects() {
+        assert_eq!(
+            parse_cap_ref("grain://abc-123/wave.v1").unwrap(),
+            ("abc-123".to_string(), "wave.v1".to_string())
+        );
+        assert!(parse_cap_ref("abc-123/wave.v1").is_err()); // no scheme
+        assert!(parse_cap_ref("grain://abc-123").is_err()); // no interface
+        assert!(parse_cap_ref("grain:///wave.v1").is_err()); // empty grain
     }
 }

@@ -2352,6 +2352,7 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
             },
             rights,
             authority_cap_id,
+            user_id: user.id.clone(),
             respond: resp_tx,
         })
         .is_err()

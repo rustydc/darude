@@ -94,6 +94,9 @@ pub enum SupervisorCmd {
         /// The caller's access-grant cap id (anchors the audit/sever
         /// caretaker), or None for an owner.
         authority_cap_id: Option<String>,
+        /// The calling user's id — used to authorize cap-typed params
+        /// (the user must have access to any grain a cap reference names).
+        user_id: String,
         respond: oneshot::Sender<Result<serde_json::Value, String>>,
     },
 }

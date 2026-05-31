@@ -1079,6 +1079,7 @@
   // method's param JSON-Schema in a parallel map, keyed by an index, so
   // we can rebuild the form on selection without another round-trip.
   let consoleMethods = []; // [{ interface, name, params }]
+  let consoleGrains = []; // the user's grains (from /api/instances), for cap pickers
 
   async function loadConsole() {
     const grainSel = document.getElementById("con-grain");
@@ -1095,6 +1096,7 @@
     if (!r.ok) return;
     const arr = await r.json();
     const grains = arr.filter((i) => !i.deleted && (i.provides || []).length > 0);
+    consoleGrains = grains; // cache for cap-param pickers
     grainSel.innerHTML = "";
     for (const i of grains) {
       const opt = document.createElement("option");
@@ -1158,13 +1160,40 @@
     wrap.dataset.path = path;
     const type = schema.type;
     if (schema["x-cap-ref"]) {
-      // Capability param — not fillable from the form in v1.
+      // Capability param. If the field declares a wanted interface
+      // (x-cap-interface), offer the user's grains that provide it — the
+      // value submitted is grain://<id>/<interface>, resolved + access-
+      // checked server-side. A bare cap (no declared interface) can't be
+      // picked from the form, so it's left unset.
       if (label) wrap.appendChild(labelEl(label));
-      const note = document.createElement("div");
-      note.className = "status";
-      note.textContent = "(capability param — not supported in the console yet)";
-      wrap.dataset.skip = "1";
-      wrap.appendChild(note);
+      const want = schema["x-cap-interface"];
+      if (want) {
+        const sel = document.createElement("select");
+        sel.className = "con-input";
+        const none = document.createElement("option");
+        none.value = ""; none.textContent = "(none)";
+        sel.appendChild(none);
+        for (const g of consoleGrains) {
+          if (!(g.provides || []).includes(want)) continue;
+          const o = document.createElement("option");
+          o.value = `grain://${g.id}/${want}`;
+          o.textContent = `${g.name} (${g.id.slice(0, 8)})`;
+          sel.appendChild(o);
+        }
+        wrap.dataset.kind = "capref";
+        wrap.appendChild(sel);
+        const hint = document.createElement("div");
+        hint.className = "status";
+        hint.style.fontSize = "11px";
+        hint.textContent = `cap → ${want}`;
+        wrap.appendChild(hint);
+      } else {
+        const note = document.createElement("div");
+        note.className = "status";
+        note.textContent = "(untyped capability param — not pickable; left unset)";
+        wrap.dataset.skip = "1";
+        wrap.appendChild(note);
+      }
       return wrap;
     }
     if (type === "object") {
@@ -1266,6 +1295,7 @@
     }
     const input = node.querySelector(":scope > .con-input");
     if (!input) return undefined;
+    if (kind === "capref") return input.value === "" ? undefined : input.value;
     if (kind === "bool") return input.checked;
     if (kind === "integer") return input.value === "" ? 0 : parseInt(input.value, 10);
     if (kind === "number") return input.value === "" ? 0 : parseFloat(input.value);

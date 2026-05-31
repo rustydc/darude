@@ -226,6 +226,7 @@ async fn run() -> Result<()> {
                         principal,
                         rights,
                         authority_cap_id,
+                        user_id,
                         respond,
                     } => {
                         let sup = sup.clone();
@@ -242,6 +243,8 @@ async fn run() -> Result<()> {
                                 principal,
                                 rights,
                                 authority_cap_id,
+                                &user_id,
+                                sup.db(),
                                 sup.broker(),
                                 sup.sessions(),
                                 starter,

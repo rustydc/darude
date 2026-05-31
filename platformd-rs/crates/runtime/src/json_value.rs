@@ -19,7 +19,16 @@ use capnp::introspect::TypeVariant;
 use capnp::schema::StructSchema;
 use serde_json::{Map, Value as Json};
 
-use crate::introspect::Value;
+use crate::introspect::{CapRef, Value};
+
+/// Resolves a cap-typed param: given the reference string the form
+/// supplied and the interface id the field declares, produce a live
+/// `CapRef` (or error). Implemented by the caller (platformd's console),
+/// which alone can check access + mint a caretaker. `json_to_value`
+/// passes `None` to forbid caps (scheduling, where a live cap can't be
+/// stored); `json_to_typed`'s `Capability` arm errors if a cap is
+/// supplied but no resolver is set.
+pub type CapResolver<'a> = &'a mut dyn FnMut(&str, u64) -> Result<CapRef>;
 
 /// Placeholder string emitted for a live cap in `value_to_json`. Not a
 /// real cap-ref (the console has no cap registry yet) — a human-readable
@@ -63,6 +72,20 @@ pub fn value_to_json(v: &Value) -> Json {
 /// absent from the JSON are omitted (capnp default applies); JSON keys
 /// not in the schema are ignored.
 pub fn json_to_value(json: &Json, schema: StructSchema) -> Result<Value> {
+    json_to_value_with(json, schema, &mut None)
+}
+
+/// Like `json_to_value`, but resolves cap-typed params via `resolver`.
+/// A cap field whose JSON value is a non-empty string is handed to the
+/// resolver along with the interface id the field declares; the result
+/// is bound as a live `Value::Cap`. With `resolver = None`, a supplied
+/// cap reference errors (so scheduling rejects caps) while an
+/// absent/empty one is simply left unset.
+pub fn json_to_value_with(
+    json: &Json,
+    schema: StructSchema,
+    resolver: &mut Option<CapResolver>,
+) -> Result<Value> {
     let Json::Object(obj) = json else {
         bail!("expected a JSON object for struct, got {json}");
     };
@@ -75,15 +98,44 @@ pub fn json_to_value(json: &Json, schema: StructSchema) -> Result<Value> {
         if node.is_null() {
             continue;
         }
-        out.push((name.to_string(), json_to_typed(node, field.get_type(), name)?));
+        let iface_id = cap_field_interface_id(field);
+        if let Some(v) = json_to_typed(node, field.get_type(), name, iface_id, resolver)? {
+            out.push((name.to_string(), v));
+        }
     }
     Ok(Value::Struct(out))
 }
 
+/// The interface id a typed-cap field declares, or 0 for a bare
+/// `:Capability` / non-cap field.
+fn cap_field_interface_id(field: capnp::schema::Field) -> u64 {
+    use capnp::schema_capnp::{field as f, type_};
+    (|| {
+        let f::Slot(slot) = field.get_proto().which().ok()? else {
+            return None;
+        };
+        if let type_::Interface(i) = slot.get_type().ok()?.which().ok()? {
+            return Some(i.get_type_id());
+        }
+        None
+    })()
+    .unwrap_or(0)
+}
+
 /// Coerce one JSON node to a `Value` per a declared capnp field type.
-fn json_to_typed(node: &Json, ty: capnp::introspect::Type, ctx: &str) -> Result<Value> {
+/// Returns None when the field should be left unset (an unresolved or
+/// empty cap reference). `cap_iface_id` is the interface the field wants
+/// (0 for a bare Capability); `resolver` turns a cap reference into a
+/// live `CapRef`.
+fn json_to_typed(
+    node: &Json,
+    ty: capnp::introspect::Type,
+    ctx: &str,
+    cap_iface_id: u64,
+    resolver: &mut Option<CapResolver>,
+) -> Result<Option<Value>> {
     use TypeVariant::*;
-    Ok(match ty.which() {
+    Ok(Some(match ty.which() {
         Void => Value::Null,
         Bool => Value::Bool(node.as_bool().ok_or_else(|| mismatch(ctx, "bool", node))?),
         Int8 | Int16 | Int32 | Int64 => {
@@ -116,19 +168,47 @@ fn json_to_typed(node: &Json, ty: capnp::introspect::Type, ctx: &str) -> Result<
             let arr = node.as_array().ok_or_else(|| mismatch(ctx, "array", node))?;
             let mut items = Vec::with_capacity(arr.len());
             for (i, item) in arr.iter().enumerate() {
-                items.push(json_to_typed(item, el, &format!("{ctx}[{i}]"))?);
+                // List elements have no per-element field, so a typed-cap
+                // list carries the element interface id from `el`.
+                let el_iface = cap_type_interface_id(el);
+                if let Some(v) =
+                    json_to_typed(item, el, &format!("{ctx}[{i}]"), el_iface, resolver)?
+                {
+                    items.push(v);
+                }
             }
             Value::List(items)
         }
         Struct(rbs) => {
             let s: StructSchema = rbs.into();
-            json_to_value(node, s)?
+            json_to_value_with(node, s, resolver)?
         }
-        // A cap-typed param can't be produced from JSON in v1 (the form
-        // has no live cap to bind). Leave it unset rather than erroring,
-        // so a method with an optional cap arg still dispatches.
-        Capability | AnyPointer => Value::Null,
-    })
+        Capability => {
+            // A cap reference is a non-empty string naming a cap the user
+            // holds. Empty / non-string → leave the field unset.
+            let Some(refstr) = node.as_str().filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            match resolver {
+                Some(resolve) => Value::Cap(resolve(refstr, cap_iface_id)?),
+                None => bail!(
+                    "field `{ctx}` is a capability; caps can't be supplied here \
+                     (e.g. a scheduled call can't carry a live cap)"
+                ),
+            }
+        }
+        // AnyPointer has no JSON form; leave unset.
+        AnyPointer => return Ok(None),
+    }))
+}
+
+/// Interface id declared by a cap `Type` (for list elements), or 0.
+fn cap_type_interface_id(ty: capnp::introspect::Type) -> u64 {
+    // The introspect Type doesn't expose the interface id directly for a
+    // bare Capability variant; element caps are rare and resolve by the
+    // value's own interface, so 0 (unconstrained) is acceptable here.
+    let _ = ty;
+    0
 }
 
 fn as_i64(node: &Json) -> Option<i64> {
@@ -201,6 +281,56 @@ mod tests {
         value_to_struct(&mut b, &v).expect("coerced Value fits the param struct");
         // (Reading dynamic structs back is covered by introspect's
         // dynamic_dispatch test; here we only assert the marshal path.)
+    }
+
+    // wave.v1.listen(listener :ChangeListener) — its param struct has a
+    // single typed-cap field, the real shape a cap resolver handles.
+    fn listen_params_schema() -> (SchemaCache, StructSchema) {
+        let (iface_id, bytes) =
+            darude_wire::schema_for_interface("wave.v1").expect("known interface");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(iface_id).unwrap();
+        let listen = info.method("listen").expect("listen method");
+        let params = cache.struct_schema(listen.param_type_id).unwrap();
+        (cache, params)
+    }
+
+    #[test]
+    fn cap_param_without_resolver_errors_when_supplied() {
+        let (_c, schema) = listen_params_schema();
+        // A supplied cap reference with no resolver is rejected...
+        let j = json!({ "listener": "grain://g/change_listener.v1" });
+        assert!(json_to_value(&j, schema.clone()).is_err());
+        // ...but an absent/empty cap field is simply left unset.
+        let v = json_to_value(&json!({}), schema).unwrap();
+        assert_eq!(v, Value::Struct(vec![]));
+    }
+
+    #[test]
+    fn cap_param_with_resolver_binds_cap() {
+        use crate::introspect::CapRef;
+        use capnp::capability::FromClientHook;
+        // A stub hook to hand back as the resolved cap.
+        struct Stub;
+        impl darude_wire::change_listener_capnp::change_listener::Server for Stub {}
+        let client: darude_wire::change_listener_capnp::change_listener::Client =
+            capnp_rpc::new_client(Stub);
+        let want = darude_wire::schema_for_interface("change_listener.v1").unwrap().0;
+
+        let (_c, schema) = listen_params_schema();
+        let mut seen: Option<(String, u64)> = None;
+        let mut resolver = |refstr: &str, iface: u64| -> anyhow::Result<CapRef> {
+            seen = Some((refstr.to_string(), iface));
+            Ok(CapRef::new(client.clone().into_client_hook(), iface))
+        };
+        let mut opt: Option<CapResolver> = Some(&mut resolver);
+        let j = json!({ "listener": "grain://g/change_listener.v1" });
+        let v = json_to_value_with(&j, schema, &mut opt).unwrap();
+        // The resolver saw the reference + the field's declared interface.
+        assert_eq!(seen, Some(("grain://g/change_listener.v1".to_string(), want)));
+        // The field bound a live cap.
+        assert!(matches!(v.get("listener"), Some(Value::Cap(_))));
     }
 
     #[test]

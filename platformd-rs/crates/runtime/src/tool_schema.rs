@@ -43,7 +43,19 @@ pub fn lower_struct(schema: StructSchema) -> Result<Value> {
     for i in 0..fields.len() {
         let field = fields.get(i);
         let name = field.get_proto().get_name()?.to_str()?.to_string();
-        properties.insert(name.clone(), lower_type(field.get_type())?);
+        let mut lowered = lower_type(field.get_type())?;
+        // A typed-cap field knows which interface it wants (the id lives
+        // on the field's slot, not the Type), so annotate the cap-ref
+        // with the interface name — the console form uses it to offer
+        // only grains that provide that interface.
+        if matches!(field.get_type().which(), TypeVariant::Capability) {
+            if let Some(iface) = cap_field_interface_name(field) {
+                if let Value::Object(m) = &mut lowered {
+                    m.insert("x-cap-interface".into(), Value::String(iface.into()));
+                }
+            }
+        }
+        properties.insert(name.clone(), lowered);
         required.push(Value::String(name));
     }
     Ok(json!({
@@ -51,6 +63,22 @@ pub fn lower_struct(schema: StructSchema) -> Result<Value> {
         "properties": Value::Object(properties),
         "required": Value::Array(required),
     }))
+}
+
+/// The platform-known interface name a typed-cap field wants, or None
+/// for a bare `:Capability` (no declared interface) or an unknown one.
+fn cap_field_interface_name(field: capnp::schema::Field) -> Option<&'static str> {
+    use capnp::schema_capnp::{field as f, type_};
+    let f::Slot(slot) = field.get_proto().which().ok()? else {
+        return None;
+    };
+    if let type_::Interface(i) = slot.get_type().ok()?.which().ok()? {
+        let id = i.get_type_id();
+        if id != 0 {
+            return darude_wire::interface_name_for_id(id);
+        }
+    }
+    None
 }
 
 /// JSON Schema for one field type.

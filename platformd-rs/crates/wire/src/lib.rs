@@ -206,6 +206,39 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
     }
 }
 
+/// Every platform-known interface name, in a stable order. The single
+/// source of truth for "which interfaces can the platform introspect";
+/// `interface_name_for_id` walks this against `schema_for_interface`.
+pub const KNOWN_INTERFACES: &[&str] = &[
+    "accept_cap.v1",
+    "change_listener.v1",
+    "grist.v1",
+    "llm.chat.v1",
+    "memos.v1",
+    "rustpad.v1",
+    "saver.v1",
+    "deliver.v1",
+    "schedule.v1",
+    "text_writer.v1",
+    "trigger.v1",
+    "wave.v1",
+    "web.fetch.v1",
+    "web.search.v1",
+    "code.exec.v1",
+];
+
+/// Reverse of `schema_for_interface`'s id half: map a capnp interface
+/// type id back to its platform-known name. Used when introspecting a
+/// cap-typed method parameter — the form needs the interface NAME the
+/// field wants so it can offer grains that provide it. None if the
+/// platform doesn't know this interface.
+pub fn interface_name_for_id(id: u64) -> Option<&'static str> {
+    KNOWN_INTERFACES
+        .iter()
+        .copied()
+        .find(|name| schema_for_interface(name).map(|(tid, _)| tid) == Some(id))
+}
+
 /// Reverse of `schema_for_interface`: look up the CGR bytes for a
 /// known interface by its capnp type id. Used by callers that get a
 /// cap back from a method (typed `:Capability` field) and need its
