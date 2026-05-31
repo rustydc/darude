@@ -74,15 +74,15 @@ struct TriggerValue {
 }
 
 interface Trigger {
-  # Fire-and-forget. `kind` is a coarse routing/type hint the receiver
-  # can switch on without parsing the payload (e.g. "script.launch",
-  # "agent.request", "notify"); `payload` is the open-ended metadata,
-  # possibly carrying caps.
+  # Fire-and-forget. `payload` is the open-ended metadata, possibly
+  # carrying caps; the receiver decides what to do with it (launch a
+  # script, ask an agent, surface a notification). Any type/routing
+  # discriminator a receiver needs lives inside the payload itself.
   #
   # Returns nothing: this is a notification, not a request/response. A
   # caller wanting a result puts a callback cap in `payload` and waits
   # for the receiver to call back through it. As with ChangeListener,
   # capnp-rpc serialises concurrent calls FIFO per cap, so a receiver
   # sees triggers in send order.
-  trigger @0 (kind :Text, payload :TriggerValue) -> ();
+  trigger @0 (payload :TriggerValue) -> ();
 }
