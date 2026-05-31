@@ -206,111 +206,93 @@ async fn run() -> Result<()> {
 }
 
 /// Returns the enforcer's new instance id if we just seeded it, or
-/// None if seeding was already done. The caller looks the id up from
-/// First-run seed. Pure catalog: install the three known packages so
-/// they show up in /api/apps. No instances created, no grants minted,
-/// no platform-owned resources — admin launches whatever they want
-/// (typically: provider first with the API key as a secret, then
-/// users launch their own chat bound to it).
+/// First-run + ongoing catalog seed. Walks a static list of known
+/// app dirs and installs each that isn't already present (keyed
+/// by source_url, the `file://<abs>` path install_app stamps on
+/// every row). Existing installations are left alone, so this is
+/// safe to re-run on every platformd start — new entries added
+/// to the SEED_APPS list show up on the next launch without
+/// disturbing whatever the admin already had. Pure catalog: no
+/// instances created, no grants minted, no platform-owned
+/// resources.
 fn maybe_seed_defaults(
     db: &Db,
     _broker: &Broker,
     _data_dir: &std::path::Path,
     workspace_root: &std::path::Path,
 ) -> Result<()> {
-    let already: i64 = db.with(|c| {
-        c.query_row("SELECT COUNT(*) FROM app_packages", [], |r| r.get(0))
-    })?;
-    if already > 0 {
-        // Catalog seeded; re-running install_app would create
-        // duplicate package rows.
-        return Ok(());
+    // Apps to surface in the catalog. Order doesn't matter; the
+    // shell sorts by name. New apps land here.
+    let seeds: &[&str] = &[
+        // Agent + building blocks. The agent package bundles
+        // these as sub-grains and auto-offers their caps into the
+        // chat; installing them standalone too lets advanced
+        // users powerbox them into other grains.
+        "platformd-rs/crates/apps/llm-openai-provider",
+        "platformd-rs/crates/apps/llm-enforcer",
+        "platformd-rs/crates/apps/llm-fake",
+        "platformd-rs/crates/apps/basic-chat",
+        "platformd-rs/crates/apps/web-fetch",
+        "platformd-rs/crates/apps/web-search",
+        "platformd-rs/crates/apps/code-exec",
+        // The agent multi-grain package — the user-facing chat.
+        "platformd-rs/crates/apps/agent",
+        // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
+        // host before launch.
+        "apps/wave",
+        // Rustpad — real-time collaborative code editor.
+        "apps/rustpad",
+        // Immich — photos via the compose runner.
+        "platformd-rs/crates/apps/immich",
+        // Memos — markdown notes / micro-blog (apps/memos/fetch.sh
+        // pulls the upstream binary).
+        "apps/memos",
+        // Grist — spreadsheet grain. apps/grist/fetch.sh clones
+        // and builds grist-core.
+        "apps/grist",
+        // Grist Pad — composite grist + code-exec package.
+        // Reuses apps/grist's dist tree.
+        "apps/grist-pad",
+    ];
+    let mut added: Vec<String> = Vec::new();
+    for rel in seeds {
+        let app_dir = workspace_root.join(rel);
+        if !app_dir.join("darude.app.yaml").is_file() {
+            // Skip rather than fail: in a sparse checkout (or
+            // when an app dir hasn't landed yet on the host)
+            // the rest of the catalog should still seed.
+            tracing::debug!(app = %rel, "seed: no manifest, skipping");
+            continue;
+        }
+        // Match install_app's source_url shape exactly so we can
+        // tell whether THIS dir's package is already in the
+        // table.
+        let abs = match std::fs::canonicalize(&app_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(app = %rel, "seed: canonicalize: {e}");
+                continue;
+            }
+        };
+        let source_url = format!("file://{}", abs.display());
+        let exists: i64 = db.with(|c| -> Result<i64> {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM app_packages WHERE source_url = ?1",
+                rusqlite::params![source_url],
+                |r| r.get(0),
+            )?)
+        })?;
+        if exists > 0 {
+            continue;
+        }
+        match install::install_app(db, workspace_root, &app_dir) {
+            Ok(_) => added.push((*rel).to_string()),
+            Err(e) => tracing::warn!(app = %rel, "seed: install failed: {e}"),
+        }
     }
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/llm-openai-provider"),
-    );
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/llm-enforcer"),
-    );
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/llm-fake"),
-    );
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/basic-chat"),
-    );
-    // Apache Wave 0.4 grain (Java + Rust sidecar via start.sh).
-    // Requires the wave JAR + bridge JAR to be fetched/built on the
-    // host before a user can actually launch it — see apps/wave's
-    // start.sh for the preflight bail-out if they're missing.
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("apps/wave"),
-    );
-    // Rustpad — real-time collaborative code editor, vendored from
-    // upstream. Same shape as wave: apps/rustpad/fetch.sh builds
-    // the server + frontend on the host before a user can launch
-    // (start.sh bails with a clear message if the artifacts are
-    // missing).
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("apps/rustpad"),
-    );
-    // Immich — self-hosted photos as a single compose grain. Launchable
-    // from the shell; actually running it needs a host with a rootless
-    // container engine (see the manifest + crates/compose-runner).
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/immich"),
-    );
-    // The agent — the provider+enforcer+chat trio plus the three tool
-    // grains (web search/fetch, code exec) as one multi-grain package.
-    // Launching it brings up the whole wired cluster and auto-offers
-    // the tools into the chat (see launch_auto_start_grains + the
-    // launch handler's offer_to pass); no powerbox step. This is the
-    // top-level chat app users launch; the building-block packages
-    // above are hidden from the shell's Apps tab.
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/agent"),
-    );
-    // Agent tool grains, also installed standalone (hidden) so the
-    // agent's command paths resolve and advanced users can offer them
-    // to other grains via the powerbox.
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/web-fetch"),
-    );
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/web-search"),
-    );
-    // code-exec — Monty Python sandbox. A normal workspace member now
-    // (the whole workspace pins rustc 1.95 for Monty), so its binary is
-    // in the shared target dir.
-    let _ = install::install_app(
-        db,
-        workspace_root,
-        &workspace_root.join("platformd-rs/crates/apps/code-exec"),
-    );
-    tracing::info!(
-        "seed: catalog populated (agent + provider + enforcer + llm-fake + \
-         basic-chat + web-fetch + web-search + code-exec + wave + rustpad + \
-         immich packages)"
-    );
+    if !added.is_empty() {
+        tracing::info!(added = ?added, "seed: catalog updated");
+    }
     Ok(())
 }
 

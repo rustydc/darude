@@ -1,6 +1,6 @@
 id: grist
 name: Grist
-version: 1.6.2
+version: 1.7.14
 
 # Grist (gristlabs/grist-core) packaged as a grain-per-doc.
 # Each grain hosts ONE Grist instance pinned to ONE doc, owned by

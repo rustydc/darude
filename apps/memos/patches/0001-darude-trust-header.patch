@@ -1,0 +1,247 @@
+diff --git a/server/auth/authenticator.go b/server/auth/authenticator.go
+index 16e9861..29e67b1 100644
+--- a/server/auth/authenticator.go
++++ b/server/auth/authenticator.go
+@@ -2,11 +2,12 @@ package auth
+ 
+ import (
+ 	"context"
+-	"log/slog"
+ 	"strings"
++	"log/slog"
+ 	"time"
+ 
+ 	"github.com/pkg/errors"
++	"golang.org/x/crypto/bcrypt"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+ 
+ 	"github.com/usememos/memos/internal/util"
+@@ -123,6 +124,86 @@ func (a *Authenticator) AuthenticateByPAT(ctx context.Context, token string) (*s
+ 	return result.User, result.PAT, nil
+ }
+ 
++// DarudeRoleFromPermissions parses the X-Darude-Permissions
++// header value (comma-joined session rights or "owner") and
++// maps it to a memos store role:
++//   - "owner" or "admin" anywhere in the list -> Admin
++//   - everything else -> User
++// An empty header yields User.
++func DarudeRoleFromPermissions(perms string) store.Role {
++	for _, tok := range strings.Split(perms, ",") {
++		switch strings.TrimSpace(tok) {
++		case "owner", "admin":
++			return store.RoleAdmin
++		}
++	}
++	return store.RoleUser
++}
++
++// AuthenticateByDarudeUsername resolves a darude principal handle
++// to a *store.User, auto-creating one on first sight and keeping
++// the memos role in sync with the darude permissions value.
++//
++// The X-Darude-Username + X-Darude-Permissions headers are set
++// only by trusted darude components - the platformd HTTP proxy
++// and the per-grain capnp bridge - both of which derive them
++// from a supervisor-verified session. There is no untrusted code
++// inside the grain that can forge them. Treating the headers as
++// authoritative lets us collapse the whole sign-in / token /
++// cookie / refresh flow into a header check.
++//
++// `desiredRole` comes from DarudeRoleFromPermissions(headerVal).
++// On auto-create it's the new user's role; on an existing user
++// it's compared and the row is updated if it has drifted (so a
++// revoked admin share-grant downgrades on the next request).
++func (a *Authenticator) AuthenticateByDarudeUsername(ctx context.Context, username string, desiredRole store.Role) (*store.User, error) {
++	user, err := a.store.GetUser(ctx, &store.FindUser{Username: &username})
++	if err != nil {
++		return nil, errors.Wrap(err, "lookup darude user")
++	}
++	if user != nil {
++		if user.RowStatus == store.Archived {
++			return nil, errors.New("user is archived")
++		}
++		if desiredRole != "" && user.Role != desiredRole {
++			updated, uerr := a.store.UpdateUser(ctx, &store.UpdateUser{
++				ID:   user.ID,
++				Role: &desiredRole,
++			})
++			if uerr == nil && updated != nil {
++				return updated, nil
++			}
++		}
++		return user, nil
++	}
++	pw, err := util.RandomString(20)
++	if err != nil {
++		return nil, errors.Wrap(err, "gen password")
++	}
++	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
++	if err != nil {
++		return nil, errors.Wrap(err, "hash password")
++	}
++	role := desiredRole
++	if role == "" {
++		role = store.RoleUser
++	}
++	// First user on a fresh store must be Admin - memos requires
++	// at least one to be usable, and the platform may first hit
++	// the grain with an unprivileged session.
++	one := 1
++	existing, listErr := a.store.ListUsers(ctx, &store.FindUser{Limit: &one})
++	if listErr == nil && len(existing) == 0 {
++		role = store.RoleAdmin
++	}
++	return a.store.CreateUser(ctx, &store.User{
++		Username:     username,
++		Role:         role,
++		Nickname:     username,
++		PasswordHash: string(hash),
++	})
++}
++
+ // AuthResult contains the result of an authentication attempt.
+ type AuthResult struct {
+ 	User        *store.User // Set for PAT authentication
+diff --git a/server/router/api/v1/auth_service.go b/server/router/api/v1/auth_service.go
+index aeb43df..b176c91 100644
+--- a/server/router/api/v1/auth_service.go
++++ b/server/router/api/v1/auth_service.go
+@@ -449,6 +449,41 @@ func (s *APIV1Service) SignOut(ctx context.Context, _ *v1pb.SignOutRequest) (*em
+ // Authentication: Requires valid refresh token in cookie (public endpoint)
+ // Returns: New access token and expiry timestamp.
+ func (s *APIV1Service) RefreshToken(ctx context.Context, _ *v1pb.RefreshTokenRequest) (*v1pb.RefreshTokenResponse, error) {
++	// darude trust shortcut: when the supervisor-set
++	// X-Darude-Username header is present, mint a fresh access
++	// token for that user directly. The browser-side cookie
++	// dance is broken in v0.29 (sign-in cookies are emitted via
++	// Grpc-Metadata-Set-Cookie and never reach the browser);
++	// since the darude trust path is authoritative anyway, just
++	// short-circuit here so the SPA's startup refresh call
++	// succeeds and the UI renders signed-in.
++	if md, ok := metadata.FromIncomingContext(ctx); ok {
++		if dh := md.Get("x-darude-username"); len(dh) > 0 && dh[0] != "" {
++			authenticator := auth.NewAuthenticator(s.Store, s.Secret)
++			perms := ""
++			if dp := md.Get("x-darude-permissions"); len(dp) > 0 {
++				perms = dp[0]
++			}
++			role := auth.DarudeRoleFromPermissions(perms)
++			user, err := authenticator.AuthenticateByDarudeUsername(ctx, dh[0], role)
++			if err == nil && user != nil {
++				accessToken, expiresAt, atErr := auth.GenerateAccessTokenV2(
++					user.ID,
++					user.Username,
++					string(user.Role),
++					string(user.RowStatus),
++					[]byte(s.Secret),
++				)
++				if atErr == nil {
++					return &v1pb.RefreshTokenResponse{
++						AccessToken: accessToken,
++						ExpiresAt:   timestamppb.New(expiresAt),
++					}, nil
++				}
++			}
++		}
++	}
++
+ 	// Extract refresh token from cookie
+ 	refreshToken := ""
+ 	if md, ok := metadata.FromIncomingContext(ctx); ok {
+diff --git a/server/router/api/v1/connect_interceptors.go b/server/router/api/v1/connect_interceptors.go
+index 84d736e..f2600bb 100644
+--- a/server/router/api/v1/connect_interceptors.go
++++ b/server/router/api/v1/connect_interceptors.go
+@@ -57,6 +57,16 @@ func (*MetadataInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc
+ 		if cookie := header.Get("Cookie"); cookie != "" {
+ 			md.Set("cookie", cookie)
+ 		}
++		// Forward the darude supervisor's per-request identity
++		// header so RefreshToken (which reads identity from
++		// metadata, not from the request struct) can pick it up
++		// on the connect path too.
++		if du := header.Get("X-Darude-Username"); du != "" {
++			md.Set("x-darude-username", du)
++		}
++		if dp := header.Get("X-Darude-Permissions"); dp != "" {
++			md.Set("x-darude-permissions", dp)
++		}
+ 
+ 		// Set metadata in context so services can use metadata.FromIncomingContext()
+ 		ctx = metadata.NewIncomingContext(ctx, md)
+@@ -222,6 +232,22 @@ func NewAuthInterceptor(store *store.Store, secret string) *AuthInterceptor {
+ func (in *AuthInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+ 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+ 		header := req.Header()
++
++		// darude trust shortcut: the X-Darude-Username header is
++		// set by the supervisor-trusted darude components (the
++		// platformd HTTP proxy on UI traffic, the per-grain
++		// capnp bridge on REST). When present, it is the
++		// authoritative identity for this request and we skip
++		// the whole JWT / cookie auth dance.
++		if du := header.Get("X-Darude-Username"); du != "" {
++			role := auth.DarudeRoleFromPermissions(header.Get("X-Darude-Permissions"))
++			user, err := in.authenticator.AuthenticateByDarudeUsername(ctx, du, role)
++			if err == nil && user != nil {
++				ctx = auth.SetUserInContext(ctx, user, "")
++				return next(ctx, req)
++			}
++		}
++
+ 		authHeader := header.Get("Authorization")
+ 
+ 		result := in.authenticator.Authenticate(ctx, authHeader)
+diff --git a/server/router/api/v1/v1.go b/server/router/api/v1/v1.go
+index 17269da..2b84b3c 100644
+--- a/server/router/api/v1/v1.go
++++ b/server/router/api/v1/v1.go
+@@ -73,6 +73,23 @@ func (s *APIV1Service) RegisterGateway(ctx context.Context, echoServer *echo.Ech
+ 		return func(w http.ResponseWriter, r *http.Request, pathParams map[string]string) {
+ 			ctx := r.Context()
+ 
++			// darude trust shortcut: the X-Darude-Username header is
++			// set by the supervisor-trusted darude components (the
++			// platformd HTTP proxy on UI traffic, the per-grain
++			// capnp bridge on REST). When present, it is the
++			// authoritative identity for this request and we skip
++			// the whole JWT / cookie auth dance.
++			if du := r.Header.Get("X-Darude-Username"); du != "" {
++				role := auth.DarudeRoleFromPermissions(r.Header.Get("X-Darude-Permissions"))
++				user, err := authenticator.AuthenticateByDarudeUsername(ctx, du, role)
++				if err == nil && user != nil {
++					ctx = auth.SetUserInContext(ctx, user, "")
++					r = r.WithContext(ctx)
++					next(w, r, pathParams)
++					return
++				}
++			}
++
+ 			// Get the RPC method name from context (set by grpc-gateway after routing)
+ 			rpcMethod, ok := runtime.RPCMethod(ctx)
+ 
+@@ -98,9 +115,22 @@ func (s *APIV1Service) RegisterGateway(ctx context.Context, echoServer *echo.Ech
+ 		}
+ 	}
+ 
+-	// Create gRPC-Gateway mux with auth middleware.
++	// Create gRPC-Gateway mux with auth middleware. Configure an
++	// incoming-header matcher so the darude trust header reaches
++	// the gRPC-side metadata (the gateway only forwards
++	// Grpc-Metadata-* prefixed headers by default; we need
++	// X-Darude-Username for the RefreshToken short-circuit).
+ 	gwMux := runtime.NewServeMux(
+ 		runtime.WithMiddlewares(gatewayAuthMiddleware),
++		runtime.WithIncomingHeaderMatcher(func(key string) (string, bool) {
++			if strings.EqualFold(key, "X-Darude-Username") {
++				return "x-darude-username", true
++			}
++			if strings.EqualFold(key, "X-Darude-Permissions") {
++				return "x-darude-permissions", true
++			}
++			return runtime.DefaultHeaderMatcher(key)
++		}),
+ 	)
+ 	if err := v1pb.RegisterInstanceServiceHandlerServer(ctx, gwMux, s); err != nil {
+ 		return err
