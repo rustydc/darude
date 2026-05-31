@@ -91,6 +91,9 @@ pub enum SupervisorCmd {
         params: serde_json::Value,
         principal: crate::rpc::session_pool::PrincipalKey,
         rights: Vec<String>,
+        /// The caller's access-grant cap id (anchors the audit/sever
+        /// caretaker), or None for an owner.
+        authority_cap_id: Option<String>,
         respond: oneshot::Sender<Result<serde_json::Value, String>>,
     },
 }

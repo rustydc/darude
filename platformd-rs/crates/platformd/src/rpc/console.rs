@@ -18,14 +18,17 @@
 // user's principal, so the caretaker audits the call as them.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
+use darude_broker::{Broker, CapabilityRow};
 use darude_runtime::introspect::{dynamic_call, SchemaCache};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::tool_schema;
 use serde_json::{json, Value as Json};
 
-use super::lazy_provider::InstanceStarter;
+use super::generic_caretaker::mint_caretaker;
+use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
 
 /// List the introspectable methods of every interface in
@@ -70,17 +73,16 @@ pub fn list_methods(provided_interfaces: &[String]) -> Result<Json> {
 
 /// Resolve `grain_id`'s cap for `interface`, marshal `params_json` into
 /// the method's param struct, dispatch, and return the result as JSON.
-/// Wakes the grain via the session pool; the call runs under
-/// `principal` (the grain attributes its own work to that session).
+/// Wakes the grain via the session pool; the call runs under `principal`.
 ///
-/// NOTE: this pulls the grain's provided hook straight from the session
-/// and calls it directly — it does NOT route through a GenericCaretaker,
-/// so the call is NOT audited or sever-checked by the broker. That's
-/// acceptable for the console today because access is already gated at
-/// the HTTP layer (own/shared grains only), but if console calls should
-/// appear in the audit log / honour mid-session severance, wrap the hook
-/// in mint_caretaker against the user's access-grant cap before
-/// dispatch. Tracked as a follow-up.
+/// The dispatch goes through a `GenericCaretaker` (not the raw provided
+/// hook), so it is audited and sever-checked like every other membrane
+/// call. `authority_cap_id` anchors that caretaker: pass the caller's
+/// access-grant cap id when they reached the grain via a share (severing
+/// the share then kills console calls too), or `None` for an owner —
+/// whose access is by ownership row, not a cap, so the caretaker is
+/// anchored at a synthetic, never-severed id used only for audit
+/// attribution.
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_method(
     grain_id: &str,
@@ -89,6 +91,8 @@ pub async fn invoke_method(
     params_json: &Json,
     principal: PrincipalKey,
     rights: Vec<String>,
+    authority_cap_id: Option<String>,
+    broker: Arc<Broker>,
     sessions: Rc<SessionPool>,
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<Json> {
@@ -108,20 +112,33 @@ pub async fn invoke_method(
         .ok_or_else(|| anyhow!("result schema for `{method_name}` not loaded"))?;
     let args = json_to_value(params_json, param_schema)?;
 
-    // Resolve the cap (wakes the grain on a session cache miss) and hold
-    // a call guard across the dispatch so hibernation can't reap it mid-
-    // call. get_or_open runs ensure_running internally.
-    let entry = sessions
-        .get_or_open(grain_id, &principal, &rights, &starter)
-        .await?;
-    let _guard = starter.note_call_start(grain_id);
-    let hook = entry.get(interface).ok_or_else(|| {
-        anyhow!(
-            "grain `{grain_id}` session as `{}` didn't provide `{interface}`; available: {:?}",
-            principal.username,
-            entry.interface_names().collect::<Vec<_>>(),
-        )
-    })?;
+    // Wrap the grain's provided cap in a caretaker so the call audits +
+    // sever-checks. The LazyProvider re-resolves through the session pool
+    // on dispatch (waking the grain on a cache miss), so we don't open
+    // the session here — mint_caretaker + dynamic_call drive it.
+    let cap_row = CapabilityRow {
+        id: authority_cap_id.unwrap_or_else(|| format!("console:{grain_id}")),
+        subject_id: grain_id.to_string(),
+        object_id: grain_id.to_string(),
+        rights_json: "[]".into(),
+        parent_id: None,
+        logical: None,
+        display_tag: Some("console".into()),
+        offerer_username: None,
+        created_at: 0,
+        expires_at: None,
+        revoked_at: None,
+    };
+    let lp = LazyProvider::direct(
+        grain_id.to_string(),
+        interface.to_string(),
+        starter,
+        sessions,
+        principal,
+        rights,
+    );
+    let hook = mint_caretaker(&broker, &cap_row, interface, grain_id, "console", lp)
+        .ok_or_else(|| anyhow!("mint_caretaker returned None for `{interface}`"))?;
 
     let result = dynamic_call(&*hook, iface_id, method, param_schema, result_schema, &args).await?;
     Ok(value_to_json(&result))

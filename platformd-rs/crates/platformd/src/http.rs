@@ -2308,7 +2308,9 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     }
     // The access grant's rights scope which interfaces the session
     // returns. rights_json is a JSON array of opaque strings; owners
-    // get ["owner"]. A malformed/absent grant yields no rights.
+    // get ["owner"]. A malformed/absent grant yields no rights. The
+    // cap_id (None for owners) anchors the audit/sever caretaker.
+    let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
     let rights: Vec<String> = access
         .and_then(|a| serde_json::from_str(&a.rights_json).ok())
         .unwrap_or_default();
@@ -2340,6 +2342,7 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
                 display_name: user.display_name.clone(),
             },
             rights,
+            authority_cap_id,
             respond: resp_tx,
         })
         .is_err()
