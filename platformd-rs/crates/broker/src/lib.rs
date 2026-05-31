@@ -621,6 +621,33 @@ mod tests {
     }
 
     #[test]
+    fn privileged_restore_skips_owner_check_but_honors_sever() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "alice", Some(&parent))
+            .unwrap();
+        // The platform fire path restores without being the owner.
+        let row = b
+            .restore_sturdy_ref_privileged(&token)
+            .unwrap()
+            .expect("privileged restore ignores requesting subject");
+        assert_eq!(row.provider_id, "prov");
+        assert_eq!(row.object_id.as_deref(), Some("blob"));
+        // The grain-facing restore still rejects the same non-owner.
+        assert!(b.restore_sturdy_ref(&token, "platform").unwrap().is_none());
+        // ...but severing the parent stops even the privileged path.
+        b.sever(&parent, "test").unwrap();
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+    }
+
+    #[test]
+    fn privileged_restore_unknown_token_returns_none() {
+        let b = fresh();
+        assert!(b.restore_sturdy_ref_privileged("nope").unwrap().is_none());
+    }
+
+    #[test]
     fn audit_writes_row() {
         let b = fresh();
         b.audit(&AuditInput {

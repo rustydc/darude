@@ -27,6 +27,8 @@ fn main() {
         "principal.capnp",
         "restorable.capnp",
         "rustpad-v1.capnp",
+        "saver.capnp",
+        "schedule-v1.capnp",
         "session.capnp",
         "shelf.capnp",
         "spawn.capnp",
