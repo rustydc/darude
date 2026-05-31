@@ -355,28 +355,7 @@ impl Broker {
         token: &str,
         requesting_subject: &str,
     ) -> Result<Option<SturdyRefRow>> {
-        let row = self.db.with(|c| -> Result<Option<SturdyRefRow>> {
-            let mut stmt = c.prepare(
-                "SELECT token, provider_id, interface, object_id,
-                        owner_subject, parent_cap_id, created_at, last_used_at
-                 FROM sturdy_refs WHERE token = ?1",
-            )?;
-            let mut q = stmt.query(params![token])?;
-            match q.next()? {
-                Some(r) => Ok(Some(SturdyRefRow {
-                    token: r.get(0)?,
-                    provider_id: r.get(1)?,
-                    interface: r.get(2)?,
-                    object_id: r.get(3)?,
-                    owner_subject: r.get(4)?,
-                    parent_cap_id: r.get(5)?,
-                    created_at: r.get(6)?,
-                    last_used_at: r.get(7)?,
-                })),
-                None => Ok(None),
-            }
-        })?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(None) };
         if row.owner_subject != requesting_subject {
             return Ok(None);
         }
@@ -396,6 +375,50 @@ impl Broker {
         })?;
         let mut row = row;
         row.last_used_at = Some(now);
+        Ok(Some(row))
+    }
+
+    /// Look up a SturdyRef row by token, with no ownership or sever
+    /// checks and without touching `last_used_at`. Shared by
+    /// `restore_sturdy_ref` and `restore_sturdy_ref_privileged`.
+    fn lookup_sturdy_ref(&self, token: &str) -> Result<Option<SturdyRefRow>> {
+        self.db.with(|c| -> Result<Option<SturdyRefRow>> {
+            let mut stmt = c.prepare(
+                "SELECT token, provider_id, interface, object_id,
+                        owner_subject, parent_cap_id, created_at, last_used_at
+                 FROM sturdy_refs WHERE token = ?1",
+            )?;
+            let mut q = stmt.query(params![token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(SturdyRefRow {
+                    token: r.get(0)?,
+                    provider_id: r.get(1)?,
+                    interface: r.get(2)?,
+                    object_id: r.get(3)?,
+                    owner_subject: r.get(4)?,
+                    parent_cap_id: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_used_at: r.get(7)?,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Privileged restore for the platform's trigger-fire paths
+    /// (`Deliver.deliver` and the scheduler sweep). Unlike
+    /// `restore_sturdy_ref`, it does NOT check the requesting subject —
+    /// the caller is the trusted platform core acting on the token
+    /// holder's behalf. Authorization is the `parent_cap_id` sever walk
+    /// only: revoke any ancestor grant and the token stops resolving.
+    /// Does not update `last_used_at`.
+    pub fn restore_sturdy_ref_privileged(&self, token: &str) -> Result<Option<SturdyRefRow>> {
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(None) };
+        if let Some(p) = &row.parent_cap_id {
+            if self.is_severed(p) {
+                return Ok(None);
+            }
+        }
         Ok(Some(row))
     }
 
