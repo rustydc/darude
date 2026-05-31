@@ -1,0 +1,23 @@
+id: cap-echo
+name: Cap Echo (test)
+version: 0.1.0
+
+# Hidden test fixture: exercises the console's cap-param delegation. Its
+# one method, echo(llm :llm.chat.v1, prompt), calls chat() through the
+# passed-in cap and returns the text. No egress, no secret — the llm cap
+# it uses is supplied per-call by the caller (the console resolves the
+# user's pick into a caretaker and binds it).
+hidden: true
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/cap-echo"]
+
+routes: []
+
+provides:
+  - interface: cap_echo.v1
+    rights: [echo]
+
+permissions:
+  - owner

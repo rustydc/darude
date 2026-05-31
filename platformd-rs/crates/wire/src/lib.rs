@@ -14,6 +14,9 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
+pub mod cap_echo_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/cap_echo_v1_capnp.rs"));
+}
 pub mod change_listener_capnp {
     include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
 }
@@ -92,6 +95,8 @@ pub mod web_search_v1_capnp {
 /// the receiver needs to dispatch.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
+pub const CAP_ECHO_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cap-echo-v1.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
@@ -145,6 +150,10 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
         "accept_cap.v1" => Some((
             <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID,
             ACCEPT_CAP_SCHEMA,
+        )),
+        "cap_echo.v1" => Some((
+            <cap_echo_v1_capnp::cap_echo::Client as HasTypeId>::TYPE_ID,
+            CAP_ECHO_V1_SCHEMA,
         )),
         "change_listener.v1" => Some((
             <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID,
@@ -211,6 +220,7 @@ pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
 /// `interface_name_for_id` walks this against `schema_for_interface`.
 pub const KNOWN_INTERFACES: &[&str] = &[
     "accept_cap.v1",
+    "cap_echo.v1",
     "change_listener.v1",
     "grist.v1",
     "llm.chat.v1",
@@ -248,6 +258,8 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
     use capnp::traits::HasTypeId;
     if id == <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID {
         Some(ACCEPT_CAP_SCHEMA)
+    } else if id == <cap_echo_v1_capnp::cap_echo::Client as HasTypeId>::TYPE_ID {
+        Some(CAP_ECHO_V1_SCHEMA)
     } else if id == <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID {
         Some(CHANGE_LISTENER_SCHEMA)
     } else if id == <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID {
