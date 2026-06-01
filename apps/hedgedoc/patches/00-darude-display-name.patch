@@ -1,0 +1,21 @@
+diff --git a/lib/realtime.js b/lib/realtime.js
+index 35b8626..e8ce704 100644
+--- a/lib/realtime.js
++++ b/lib/realtime.js
+@@ -614,7 +614,15 @@ function updateUserData (socket, user) {
+     user.login = true
+   } else {
+     user.userid = null
+-    user.name = 'Guest ' + chance.last()
++    // darude: the platform's reverse proxy injects the signed-in
++    // user's display name as an HTTP header on the socket.io
++    // handshake request (X-Darude-Display-Name). Each hedgedoc grain
++    // is a single per-user space running with anonymous auth, so use
++    // that name for the guest identity when present, falling back to
++    // hedgedoc's random "Guest <name>" generator otherwise.
++    const darudeName = socket.request.headers &&
++      socket.request.headers['x-darude-display-name']
++    user.name = darudeName ? String(darudeName) : 'Guest ' + chance.last()
+     user.login = false
+   }
+ }
