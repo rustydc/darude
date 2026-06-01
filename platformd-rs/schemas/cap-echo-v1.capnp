@@ -13,4 +13,9 @@ interface CapEcho {
   # Call `llm.chat({user: prompt})` through the passed-in cap and return
   # the response text. `llm` is a typed-cap param — the thing under test.
   echo @0 (llm :Llm.LlmChatV1, prompt :Text) -> (text :Text);
+
+  # Hand the passed-in cap straight back. Exercises the console's
+  # RETURNED-cap path: the result carries a live llm.chat.v1 cap, which
+  # the console stashes as a re-usable ref and can feed into echo's `llm`.
+  passthru @1 (llm :Llm.LlmChatV1) -> (llm :Llm.LlmChatV1);
 }

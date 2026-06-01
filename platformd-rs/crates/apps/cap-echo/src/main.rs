@@ -50,6 +50,17 @@ impl cap_echo::Server for CapEcho {
             Ok(())
         })
     }
+
+    fn passthru(
+        &mut self,
+        params: cap_echo::PassthruParams,
+        mut results: cap_echo::PassthruResults,
+    ) -> Promise<(), capnp::Error> {
+        // Hand the passed cap straight back as the result.
+        let llm: llm_chat_v1::Client = pry!(pry!(params.get()).get_llm());
+        results.get().set_llm(llm);
+        Promise::ok(())
+    }
 }
 
 fn main() -> Result<()> {

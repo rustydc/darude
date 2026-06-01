@@ -1080,6 +1080,7 @@
   // we can rebuild the form on selection without another round-trip.
   let consoleMethods = []; // [{ interface, name, params }]
   let consoleGrains = []; // the user's grains (from /api/instances), for cap pickers
+  let consoleStashedCaps = []; // caps returned by prior invokes: [{ ref, interface }]
 
   async function loadConsole() {
     const grainSel = document.getElementById("con-grain");
@@ -1178,6 +1179,14 @@
           const o = document.createElement("option");
           o.value = `grain://${g.id}/${want}`;
           o.textContent = `${g.name} (${g.id.slice(0, 8)})`;
+          sel.appendChild(o);
+        }
+        // Caps returned by prior invokes that match the wanted interface.
+        for (const c of consoleStashedCaps) {
+          if (c.interface && c.interface !== want) continue;
+          const o = document.createElement("option");
+          o.value = c.ref;
+          o.textContent = `↩ returned cap (${c.ref.slice(0, 22)}…)`;
           sel.appendChild(o);
         }
         wrap.dataset.kind = "capref";
@@ -1324,7 +1333,18 @@
     });
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
-      result.innerHTML = `<pre class="mono" style="white-space:pre-wrap;font-size:12px;">${escapeHtml(JSON.stringify(body.result, null, 2))}</pre>`;
+      // Record any returned caps so they can be fed into a later cap
+      // param, and note them below the result.
+      let capNote = "";
+      for (const c of (body.caps || [])) {
+        consoleStashedCaps.push(c); // { ref, interface }
+        capNote += `<div class="status" style="font-size:11px">returned cap: <code>${escapeHtml(c.ref)}</code>${c.interface ? ` (${escapeHtml(c.interface)})` : ""}</div>`;
+      }
+      result.innerHTML =
+        `<pre class="mono" style="white-space:pre-wrap;font-size:12px;">${escapeHtml(JSON.stringify(body.result, null, 2))}</pre>` +
+        capNote;
+      // Refresh the form so any cap-param picker shows the new stashed cap.
+      if (body.caps && body.caps.length) renderConsoleForm();
     } else {
       result.textContent = `failed: ${body.error || r.statusText}`;
     }

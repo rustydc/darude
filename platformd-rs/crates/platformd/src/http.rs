@@ -2360,7 +2360,13 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
     }
     match resp_rx.await {
-        Ok(Ok(v)) => Json(serde_json::json!({ "ok": true, "result": v })).into_response(),
+        // invoke_method returns { result, caps }; add ok and pass through.
+        Ok(Ok(mut v)) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("ok".into(), serde_json::Value::Bool(true));
+            }
+            Json(v).into_response()
+        }
         Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
