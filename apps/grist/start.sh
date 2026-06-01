@@ -44,6 +44,14 @@ export GRIST_INST_DIR=/darude/state
 export GRIST_DOCS_PATH=/darude/state/docs
 mkdir -p "$GRIST_DOCS_PATH"
 
+# Home DB (users/orgs/workspaces/docs metadata) location. Grist's
+# dbUtils defaults TYPEORM_DATABASE to the bare relative path
+# "landing.db", resolved against the process cwd — which is $GRIST_DIR,
+# inside the read-only workspace bind mount. SQLite then can't create
+# the file (SQLITE_CANTOPEN). Point it at the writable per-instance
+# state dir so the home DB persists alongside the docs.
+export TYPEORM_DATABASE=/darude/state/landing.db
+
 # Forward-auth: trust the X-Darude-Username header platformd's
 # proxy already stamps on every UI request, and grist-bridge sets
 # the same one on every REST call. Grist resolves unknown values
