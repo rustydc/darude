@@ -1,0 +1,306 @@
+# Grist as a tool surface: capability-mediated formulas & automations
+
+> Status: **design proposal** (not yet implemented). This is the
+> "modern Apps Script for a modern Sandstorm" sketch — letting Grist
+> spreadsheets call the *same* darude cap surface that agents and
+> code-exec already use, through the *same* brokered, audited, fast
+> mechanism.
+
+## 1. Goal
+
+One tool surface, three callers:
+
+- **Agents** call tools today via `code.exec.v1` (the model emits a
+  call, code-exec dispatches it into a forwarded cap).
+- **Scripts** (code-exec) call any cap in their `CapSet`
+  generically via `darude_runtime::introspect`.
+- **Users**, via Grist formulas, should be able to call those same
+  caps: `=CALL("web.fetch.v1", "fetch", {"url": …})`, and have it
+  go through the broker (sever check + audit row + principal bind)
+  exactly like every other cross-grain call.
+
+The win is *cohesion*: a spreadsheet formula, an agent tool call, and
+a code-exec script all bottom out in the same caretaker membrane, the
+same `introspect` dispatch, and the same powerbox-grant model. Nothing
+new in the trust path; we extend reach, not authority.
+
+This document is the counterpart to `agent-call-flow.md` — that one
+traces agent→rustpad; this one traces **formula→cap**.
+
+## 2. The key discovery: Grist already has the seam
+
+The Grist data engine is CPython, runs **sandboxed (gvisor) with no
+network and no caps by design**, and talks to the Node doc-worker over
+a bidirectional pipe-RPC. That pipe already carries calls *from* the
+sandbox *to* the trusted Node side:
+
+```
+sandbox.call_external(name, *args)        # sandbox/grist/sandbox.py:120,168
+```
+
+And Grist's own `REQUEST()` formula is the existence proof that this
+round-trips an external side effect back into a cell — **including
+under gvisor**, where the formula itself can't touch the network:
+
+```
+Formula:  =REQUEST(url)                          # formula writer's view (synchronous)
+Python:   engine._requesting(key, args)          # engine.py:909 — cache-by-key or defer
+          sandbox.call_external("request", …)     # only on the sync path
+Node:     exports: { request: … }                # ActiveDoc.ts:3428 — trusted side, has I/O
+          DocRequests.handleSingleRequestWithCache # performs fetch, caches, triggers re-eval
+```
+
+The sandbox never gets authority. It sends a message over the existing
+pipe; **Node** (trusted) does the privileged work. That is exactly the
+shape we need, and it means:
+
+- **No new Python interpreter.** The data engine stays CPython in
+  gvisor. We do not need "a code-exec sandbox that supports more of
+  Python" for this feature.
+- **Isolation is unchanged.** All egress remains a brokered cap call
+  made by trusted Rust, never by the sandbox.
+
+So the design is: **add a `CALL()` formula function that mirrors
+`REQUEST()`, but targets the darude cap surface instead of raw HTTP.**
+
+## 3. Architecture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant PY as Grist data engine<br/>(CPython, gvisor)
+    participant NODE as Grist doc-worker<br/>(Node, trusted)
+    participant BR as grist-bridge<br/>(Rust, capnp citizen)
+    participant CT as caretaker<br/>(broker membrane)
+    participant TOOL as target grain<br/>(e.g. web.fetch.v1)
+
+    Note over PY: =CALL("web.fetch.v1","fetch",{url})
+    PY->>PY: _requesting(key, args)
+    alt response cached for key
+        PY-->>PY: return cached JSON → cell
+    else not cached
+        PY->>NODE: out_actions.requests[key]=args<br/>raise RequestingError (cell NOT saved)
+        NODE->>BR: POST /tool {iface,method,argsJson}  (loopback)
+        BR->>BR: CapSet (from ctx.requires) →<br/>introspect dispatch (args JSON → capnp)
+        BR->>CT: iface.method(params)
+        CT->>TOOL: (sever check + audit + bind) method(params)
+        TOOL-->>CT: results
+        CT-->>BR: results
+        BR-->>NODE: JSON response
+        NODE->>PY: RespondToRequests: _request_responses[key]=resp<br/>re-evaluate dep cells
+        PY-->>PY: _requesting returns resp → cell written once
+    end
+```
+
+The underlay is identical to code-exec: a `CapSet` built from the
+grain's caps, dispatched generically via `darude_runtime::introspect`
+(args marshalled from JSON into a capnp message by walking the schema,
+results walked back to JSON). Adding a callable interface is "wire its
+cap in"; there is no per-method marshalling code.
+
+### 3.1 Why the bridge, not Node, makes the cap call
+
+The Node doc-worker is **not** a capnp citizen — it can't dial caps.
+The **grist-bridge** is: it's a `serve_sessions` member
+(`grist-bridge/src/main.rs:736`) that already vends `grist.v1` by
+translating capnp → Grist REST. We extend it from *inbound-only* to
+**also outbound**:
+
+- **Today:** capnp(`grist.v1`) → HTTP(Grist REST @ 8484). The bridge is
+  a server.
+- **Added:** HTTP(Node control @ loopback) → capnp(tool cap). The
+  bridge becomes a *client* of the tool caps, reusing the same
+  `introspect` dispatch code-exec uses.
+
+Node's new `callTool` export (added alongside `request` at
+`ActiveDoc.ts:3428`) POSTs `{iface, method, argsJson}` to a small
+loopback control endpoint on the bridge (e.g. `127.0.0.1:8485`). All
+on `lo`; the grain's netns still has no egress. The bridge holds the
+caps; Node merely delegates.
+
+### 3.2 Where the caps come from (cap-set model)
+
+Decision (made): **dynamic powerbox grants.** The grist grain holds
+tool caps in its `requires` set, populated by the user powerbox-granting
+caps to the grist grain at runtime (the same grant flow that shares a
+rustpad cap into a chat grain in `agent-call-flow.md` §1).
+
+- The bridge already receives these on every session as
+  `SessionContext.requires` (`sessions.rs:132`), keyed by logical name,
+  schema bytes riding along — exactly what `introspect` needs.
+- These are **grain-scope**, not user-session-scope: a formula tool
+  call is the *grain* acting on its own authority (the doc owner's
+  grant), not an impersonation of whoever's currently browsing. That
+  matches how the bridge already freezes a principal per session and
+  how the grain's static authority works. The broker audit row attributes
+  the call to the grist grain's principal.
+- Practically, the bridge maintains one grain-scope `CapSet` rebuilt
+  from `requires` (a base set may also be declared statically in the
+  manifest; both compose, like code-exec's static-requires + per-call
+  tools).
+
+A `LISTTOOLS()` helper (enumerating the current `CapSet`'s interfaces
+and methods, sourced from the introspected schemas) lets formula authors
+discover what's grantable/granted — the spreadsheet equivalent of the
+agent's tool list.
+
+## 4. The deferral mechanism & fire-once semantics
+
+This is the load-bearing detail for *writes*. The `_requesting` flow
+(`engine.py:909`) behaves as follows:
+
+1. `CALL(...)` → if the response isn't cached, the request is recorded
+   in `out_actions.requests` **keyed by a deterministic `key`**, the
+   requesting cell is tracked in `deps`, and `RequestingError` is
+   raised → `save_value = False` (`engine.py:853`). **The cell is not
+   written on this pass.**
+2. The request bundle bubbles to Node (`ActiveDoc.ts:2097` →
+   `handleRequestsBatchFromUserActions`). Node performs it **once**
+   (deduped by `key`), then issues a `RespondToRequests` action that
+   caches the result in `_request_responses[key]` and re-evaluates
+   *only* the recorded dep cells.
+3. On re-eval the formula re-runs from the top; `_requesting` returns
+   the cached response (`engine.py:922`); the cell is written **once**.
+
+Consequences:
+
+- **The formula body re-evaluates multiple times, but the external
+  call is deduped by `key` and executed exactly once by Node.** If the
+  side effect *is* the cap call, and `key` is derived deterministically
+  from `(iface, method, args)`, it fires once. This is precisely how
+  `REQUEST()` stays safe.
+- **The `use_current_time()` knob.** `_requesting` calls
+  `self.use_current_time()` (`engine.py:921`) so that `REQUEST()`
+  formulas **auto-refresh on a timer** ("assumes the response changes
+  with time"). That is correct for a *read* but wrong for a *write* —
+  it would re-fire the effect periodically. `CALL` therefore needs two
+  modes:
+  - **read mode** (default for cell formulas): may call
+    `use_current_time()`; result cached by key; refreshes are fine.
+  - **write mode** (for trigger formulas / explicit opt-in): **does
+    not** call `use_current_time()`; the response is cached for the
+    cell's lifetime (until `recalcDeps` change), so the effect fires
+    once per data event and never re-polls.
+
+## 5. The three surfaces (same `CALL`, different safety semantics)
+
+`CALL()` itself doesn't distinguish read from write; the **surface you
+put it in** gives the semantics, reusing Grist's own recalc model rather
+than inventing one.
+
+| Surface | Fires when | Best for | Fire-once mechanism |
+|---|---|---|---|
+| **Cell formula** | any dependency recompute (often, unpredictable) | reads / lookups (idempotent) | key-cache; auto-refresh OK |
+| **Trigger formula** (`recalcWhen=DEFAULT`, `gristTypes.ts:234`) | on record add + when `recalcDeps` change | writes tied to row events | key-dedup + **suppress** `use_current_time` |
+| **Automation `CapAction`** (`_grist_Triggers`, `schema.ts:166`) | on row add/update, server-side, queued | writes / notifications, with UI | trigger queue (native, clean) |
+
+### 5.1 Phase 2 — trigger formulas as the write path
+
+A trigger formula is a *data* column (`isFormula=false`) carrying a
+formula that runs on record-add or watched-field change, writing its
+(editable) cell. That is Grist's own `onChange`: event-scoped, once per
+event, purpose-built to compute-and-write. A `CALL` in write mode here
+gives **one data event → one keyed cap call → one cell write**, with no
+auto-refresh re-firing. This is the natural home for side-effecting
+tools (e.g. `=CALL("grist-other.v1","append_row",{…})`) and avoids the
+"writes in cell formulas are awkward" problem entirely (cell formulas
+recompute unpredictably; trigger formulas don't).
+
+### 5.2 Phase 3 — a `CapAction` in the automations engine
+
+Grist has a real server-side event→action engine — `_grist_Triggers`
+(`schema.ts:166`: `eventTypes`, `watchedColRefList`, `isReadyColRef`,
+`condition`, `actions`) plus `Triggers.ts` / `DocApiTriggers.ts` /
+`WebhookQueue.ts` (detect row changes from the action bundle, ready-gate,
+enqueue, deliver with retries), and a client UI gated behind
+`Features.automations` (`AutomationsPageEntry.ts`, `AutomationStatus.ts`).
+
+But its action types are limited:
+
+```ts
+// app/common/Triggers.ts:138
+export type TriggerAction = WebhookAction | EmailAction;
+```
+
+The cleanest long-term home for side-effecting cap calls is a **new
+`TriggerAction` variant** — `type: "tool"` (a `CapAction`) — that dials
+a brokered cap when a trigger fires. It reuses the entire trigger
+machinery (detection, ready-gating, queue, retries, UI) and gets
+fire-once **for free** from the queue (one event per row change), with
+**no `use_current_time` gotcha** because it never enters the formula
+recompute path. Cost: it touches more surface (the action union +
+`Triggers`/`WebhookQueue` + UI + the `automations` feature flag), and
+the automations UI is nascent in this Grist version.
+
+## 6. Security analysis
+
+- **Sandbox isolation unchanged.** The CPython data engine keeps zero
+  network and zero caps; gvisor stays as-is. Every privileged action is
+  a brokered cap call made by trusted Rust (the bridge), never by the
+  sandbox.
+- **No new egress.** The grain's netns still has only `lo` up
+  (`start.sh`). Node↔bridge is loopback; bridge→tool is the existing
+  session socket to platformd. Outbound reach is exactly the set of
+  powerbox-granted caps — nothing more.
+- **Audit & attribution.** Every `CALL` traverses the caretaker
+  membrane (sever check + audit row + lazy-resolve + optional Personable
+  bind), so formula-initiated tool use shows up in the same audit log as
+  agent and script tool use, attributed to the grist grain's principal.
+- **Least authority.** A doc can only call caps explicitly granted to
+  *its* grist grain. Revoking the grant (sever) instantly kills the
+  formula's reach, mid-recompute.
+- **Side-effect containment.** Reads in cell formulas are idempotent and
+  key-cached. Writes are confined to surfaces with event semantics
+  (trigger formulas / automations) and deduped by key, so recompute
+  storms cannot multiply effects.
+
+## 7. Concrete patch points
+
+| Layer | File | Change |
+|---|---|---|
+| Formula fn | `sandbox/grist/functions/info.py` (next to `REQUEST`, :706) | add `CALL(iface, method, args, *, write=False)`; build deterministic `key`; route through `engine._requesting`; in write mode skip the time-refresh path |
+| Engine | `sandbox/grist/engine.py` (:909 `_requesting`) | parameterize the `use_current_time()` call so write-mode `CALL` opts out; thread a "kind" tag so Node can distinguish `request` vs `tool` |
+| Node export | `app/server/lib/ActiveDoc.ts` (:3428 `exports`) | add `callTool: (key, {iface,method,args}) => this._toolCalls.handle(...)`; cache like `DocRequests` |
+| Node client | new `app/server/lib/ToolCalls.ts` (mirror `Requests.ts`) | dedupe/cache by key; POST to the bridge's loopback control endpoint; feed result back via `RespondToRequests` |
+| Bridge | `platformd-rs/crates/apps/grist-bridge/src/main.rs` | add a loopback HTTP control server; build a grain-scope `CapSet` from `ctx.requires`; dispatch via `darude_runtime::introspect` (reuse code-exec's pattern, `code-exec/src/main.rs:82` `CapSet`) |
+| Manifest | `apps/grist/*` (manifest + `start.sh`) | declare any static `requires`; document the powerbox-grant flow; pass the control-port env |
+| Phase 3 | `app/common/Triggers.ts:138`, `Triggers.ts`/`WebhookQueue.ts`, automations UI | add `CapAction` to the `TriggerAction` union and wire it through the queue |
+
+## 8. Open questions
+
+1. **Control channel shape.** Loopback HTTP (symmetric with the bridge's
+   existing reqwest usage) vs. a dedicated UDS. HTTP is simplest and
+   matches the current trust model; revisit if framing/streaming needs
+   grow.
+2. **Cache lifetime & busting.** Cell-formula reads want a refresh story
+   (REQUEST uses the time-tick); we likely want an explicit
+   `CALL(..., nocache=True)` or a key that incorporates a user-bumped
+   token, instead of unconditional time-based polling.
+3. **Schema discovery on the bridge.** `requires` carries schema bytes;
+   confirm they're always populated for powerbox-granted caps (vs. only
+   the static-requires path), since `introspect` needs them.
+4. **Streaming / large results.** Cells hold bounded values; large tool
+   outputs (e.g. a fetched document body) may need attachment storage or
+   truncation, as `REQUEST().content` already implies.
+5. **Concurrency & ordering.** Multiple deferred `CALL`s in one bundle
+   are fine (batched), but write-mode ordering guarantees across columns
+   need a spec.
+6. **`automations` maturity.** Assess whether the Phase-3 UI is
+   complete enough this Grist version to host `CapAction`, or whether
+   Phase 2 (trigger formulas) is the practical write surface for now.
+
+## 9. Phasing
+
+- **Phase 1 — read-only cell-formula `CALL`.** Proves the whole
+  vertical: Python builtin → `call_external`/`_requesting` → `callTool`
+  export → bridge `CapSet`/`introspect` → brokered cap → response into a
+  cell. Lowest risk; immediately useful (`=CALL("web.fetch.v1","fetch",{…})`).
+- **Phase 2 — trigger-formula writes.** Add write mode (the
+  `use_current_time` opt-out) and document trigger formulas as the write
+  surface. Fire-once per data event.
+- **Phase 3 — `CapAction` automations.** Extend the `TriggerAction`
+  union and the trigger/queue/UI for the full "Apps Script automations"
+  experience.
+
+Phase 1 validates the cap-bridging seam cheaply before touching the
+heavier trigger/automation machinery.
