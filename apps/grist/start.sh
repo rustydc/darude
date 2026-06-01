@@ -97,11 +97,14 @@ export GRIST_ORG_IN_PATH=false
 export GRIST_IN_SERVICE=true
 
 # Single-document grain. Our 01-darude-single-document patch makes the
-# Grist home page redirect to this one doc; it reads the doc id from the
-# file named here, per request, since the id isn't known until start.sh
-# provisions the doc (section 4) after the server is already up. Exported
-# before launch so the server process inherits it.
+# Grist home page redirect to this one doc. We pin the doc to a stable,
+# human-readable urlId so the redirect targets a constant (/doc/default)
+# instead of the random docId. The patch uses the marker file's
+# existence as the "doc is provisioned" signal and DARUDE_GRIST_DOC_URLID
+# as the redirect target; both are exported before launch so the server
+# process inherits them.
 export DARUDE_GRIST_DOC_ID_FILE=/darude/state/.doc-id
+export DARUDE_GRIST_DOC_URLID=default
 
 # Formula sandbox: the grain's bwrap is the isolation. Setting
 # `unsandboxed` here tells Grist's python invoker to spawn the
@@ -228,6 +231,23 @@ if [ ! -s "$DOC_ID_FILE" ]; then
   DOC_ID=$(echo "$DOC_RESP" | tr -d '"' | tr -d '[:space:]')
   if [ -z "$DOC_ID" ]; then
     echo "grist: doc create failed: $DOC_RESP" >&2
+    exit 1
+  fi
+  # Pin a stable, human-readable urlId so the doc lives at /doc/default
+  # and the home-page redirect can target a constant rather than the
+  # random docId. Addressing the PATCH by docId works because a doc's
+  # urlId initially equals (a prefix of) its docId. Done BEFORE the
+  # marker file is written, so the marker's existence -- which the
+  # redirect patch treats as "doc is ready" -- also implies the urlId is
+  # live, leaving no window where /doc/default would 404.
+  URLID_RESP=$(curl -sS -o /tmp/grist-urlid.json -w '%{http_code}' -X PATCH \
+    "http://127.0.0.1:$PORT/api/docs/$DOC_ID" \
+    -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -d "{\"urlId\":\"$DARUDE_GRIST_DOC_URLID\"}" || echo 000)
+  if [ "$URLID_RESP" != "200" ]; then
+    echo "grist: failed to set urlId=$DARUDE_GRIST_DOC_URLID (status $URLID_RESP):" >&2
+    cat /tmp/grist-urlid.json >&2 2>/dev/null || true
     exit 1
   fi
   echo -n "$DOC_ID" > "$DOC_ID_FILE"
