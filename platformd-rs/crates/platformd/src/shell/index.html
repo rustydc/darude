@@ -1553,12 +1553,17 @@
     await loadSidebar();
     loadAppList();
     await applyRoute(parsePath(), "replace");
+    // Tabs that are interactive forms, not live views: auto-refreshing
+    // them re-runs their loader, which wipes in-progress input and any
+    // shown result (the console clears its query result after each poll).
+    // Leave them alone; the user drives them.
+    const NO_AUTO_REFRESH = new Set(["console", "powerbox"]);
     setInterval(() => {
       loadSidebar();
       // Refresh the active tab in place; when a grain is framed no tab is
       // active, so we leave the iframe untouched.
       const active = document.querySelector("[data-tab].active")?.dataset?.tab;
-      if (active) showTab(active);
+      if (active && !NO_AUTO_REFRESH.has(active)) showTab(active);
     }, 5000);
   })();
 </script>
