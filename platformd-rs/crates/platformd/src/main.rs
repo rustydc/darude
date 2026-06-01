@@ -196,10 +196,18 @@ async fn run() -> Result<()> {
                         });
                     }
                     state::SupervisorCmd::ListMethods { grain_id, respond } => {
-                        // Pure schema work; spawn so a slow disk read of
-                        // the manifest doesn't stall the command loop.
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
+                            // Open the grain's session first so it ships
+                            // its provided interfaces' schemas (which the
+                            // platform may not have compiled in) into the
+                            // wire registry before we introspect them.
+                            // Best-effort: a grain with no recorded owner
+                            // or that won't start just yields whatever
+                            // schemas are already registered.
+                            if let Err(e) = sup.open_owner_session(&grain_id).await {
+                                tracing::warn!(grain = %grain_id, "list_methods: open session: {e}");
+                            }
                             let r = (|| {
                                 let (m, gid) =
                                     rpc::offer::read_manifest_and_grain_for_instance(

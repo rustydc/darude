@@ -147,10 +147,15 @@ pub async fn invoke_saved(
     let Some(method) = method else {
         return deliver(token, params, db, broker, sessions, starter).await;
     };
-    // The sturdy_ref names the interface; load its schema to resolve the
-    // method + marshal params. (Privileged lookup — same sever-checked
-    // read restore_for_fire does; the small double-read is fine.)
     let Some(row) = broker.restore_sturdy_ref_privileged(token)? else {
+        return Ok(false);
+    };
+    // Restore (and wake the target grain) FIRST: opening its session
+    // registers the interface's schema in the wire registry, which —
+    // after a platformd restart that dropped the in-memory registration
+    // for a third-party interface — is what makes the schema_for_interface
+    // lookup below succeed.
+    let Some(hook) = restore_for_fire(token, db, broker, sessions, starter).await? else {
         return Ok(false);
     };
     let Some((iface_id, schema_bytes)) = darude_wire::schema_for_interface(&row.interface) else {
@@ -168,9 +173,6 @@ pub async fn invoke_saved(
         cache.struct_schema(minfo.param_type_id),
         cache.struct_schema(minfo.result_type_id),
     ) else {
-        return Ok(false);
-    };
-    let Some(hook) = restore_for_fire(token, db, broker, sessions, starter).await? else {
         return Ok(false);
     };
     match dynamic_call(&*hook, iface_id, minfo, param_schema, result_schema, params).await {

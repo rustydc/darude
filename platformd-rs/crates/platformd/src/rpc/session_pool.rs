@@ -274,6 +274,16 @@ async fn open_session(
     for i in 0..provides_reader.len() {
         let p = provides_reader.get(i);
         let name = p.get_name()?.to_str()?.to_string();
+        // Register the interface's schema (shipped by the grain in the
+        // handshake) so the platform can introspect/offer it without
+        // compiling it in. The registry is first-wins, so a built-in is
+        // never shadowed; a third-party interface becomes known here, on
+        // first contact.
+        let iface_id = p.get_interface_id();
+        let schema = p.get_schema()?;
+        if iface_id != 0 && !schema.is_empty() {
+            darude_wire::register_schema(&name, iface_id, schema.to_vec());
+        }
         // Cap field is untyped :Capability; the AnyPointer→Cap fix
         // applies on both sides, so this just works.
         let client: accept_cap::Client = p.get_cap().get_as_capability()?;

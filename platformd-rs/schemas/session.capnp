@@ -53,6 +53,16 @@ interface SessionBootstrap {
   struct Provided {
     name @0 :Text;
     cap  @1 :Capability;
+    # The interface's capnp type id and its serialized
+    # CodeGeneratorRequest (CGR) schema bytes. The grain fills these
+    # from its own schema source, so platformd can introspect/offer the
+    # interface without compiling it in (it registers them in the wire
+    # schema registry on handshake). Both MAY be empty/0 for interfaces
+    # platformd already knows (the registry's first-wins keeps its
+    # built-in) — they only matter the first time a third-party
+    # interface is seen.
+    interfaceId @2 :UInt64;
+    schema      @3 :Data;
   }
   struct Required {
     name @0 :Text;
