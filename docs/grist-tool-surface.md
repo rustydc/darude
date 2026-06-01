@@ -1,10 +1,11 @@
 # Grist as a tool surface: capability-mediated formulas & automations
 
-> Status: **design proposal** (not yet implemented). This is the
-> "modern Apps Script for a modern Sandstorm" sketch — letting Grist
-> spreadsheets call the *same* darude cap surface that agents and
-> code-exec already use, through the *same* brokered, audited, fast
-> mechanism.
+> Status: **Phase 1 implemented** (read-only cell-formula `CALL`);
+> Phases 2–3 still proposed. This is the "modern Apps Script for a
+> modern Sandstorm" sketch — letting Grist spreadsheets call the *same*
+> darude cap surface that agents and code-exec already use, through the
+> *same* brokered, audited, fast mechanism. See **§10 Implementation
+> status** for what landed and how it differs from the sketch below.
 
 ## 1. Goal
 
@@ -304,3 +305,69 @@ the automations UI is nascent in this Grist version.
 
 Phase 1 validates the cap-bridging seam cheaply before touching the
 heavier trigger/automation machinery.
+
+## 10. Implementation status (Phase 1)
+
+Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
+
+```
+=CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
+```
+
+**What landed**
+
+- **Formula function** `CALL(interface, method, args)` and a `CallError`
+  exception in `sandbox/grist/functions/info.py` (uppercase, so it
+  auto-exports as a builtin). It builds a deterministic `key`, tags the
+  request `{"_grist_tool": …}`, and routes through the engine's existing
+  `_requesting` defer/reevaluate machinery — the same path `REQUEST()`
+  uses. Shipped as `apps/grist/patches/02-darude-tool-calls.patch`.
+- **Node routing** in `app/server/lib/Requests.ts`: `DocRequests`
+  detects `_grist_tool` and forwards `{iface, method, args}` over the
+  bridge tool socket instead of doing an HTTP fetch, caching the JSON
+  reply as-is (no base64 `content` juggling). Same patch.
+- **Bridge outbound** in `platformd-rs/crates/apps/grist-bridge/src/main.rs`:
+  a Unix-socket server on the LocalSet builds a `ToolRegistry` from the
+  session `requires` and dispatches each call generically via
+  `darude_runtime::introspect::dynamic_call` (+ `json_to_value` /
+  `value_to_json`) — reusing exactly the code-exec mechanism, no
+  per-method marshalling.
+- **Wiring**: the grist manifest (`apps/grist/darude.app.yaml`) declares
+  `requires: web → web.fetch.v1` (powerbox-filled, no `from:`), and
+  `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker
+  and the bridge.
+
+**Deviations from the sketch above**
+
+- **Transport is a Unix socket, not loopback HTTP.** The bridge's capnp
+  caps are `!Send`; an axum/hyper server would force `Send` handlers and
+  a channel hop. A newline-delimited-JSON UDS server on the same
+  LocalSet keeps cap dispatch on the thread that owns the caps — simpler
+  and dependency-free. (§3.1's "loopback HTTP" → UDS.)
+- **This grain runs `GRIST_SANDBOX_FLAVOR=unsandboxed` (bwrap), not
+  gvisor.** The `call_external` seam and the "sandbox has no caps; the
+  host makes the call" property hold identically regardless of flavor —
+  the isolation argument in §2/§6 is unchanged.
+- **Cap set is statically mapped for now.** `TOOL_REQUIRES` in the
+  bridge maps `web → web.fetch.v1` with a typed `requires.get`. The slot
+  is still powerbox-granted (dynamic authority), but *discovering*
+  arbitrary granted caps generically needs `SessionRequires` to carry
+  interface id + schema bytes (like `SessionProvides` does); that's the
+  next increment toward fully-dynamic grants. Adding a tool today = one
+  row in `TOOL_REQUIRES` + one manifest `requires` entry.
+
+**Known Phase-1 limitations** (by design, addressed later)
+
+- `_requesting` calls `use_current_time()`, so a `CALL` cell re-polls
+  over time like `REQUEST()` — fine for reads, and the reason writes
+  wait for Phase 2's auto-refresh opt-out (§4).
+- Tool caps are captured from the most recent session (last-write-wins);
+  robust cap-lifetime handling across session churn is future work.
+- Errors are cached alongside results for the calculation's lifetime,
+  matching `REQUEST()`'s behavior.
+
+**Verification**: the bridge builds (`cargo build -p darude-grist-bridge`,
+debug + release); the patch applies cleanly after `01` on a clean
+v1.7.14 tree; `info.py` parses. A live end-to-end run needs a built
+grist-core + a running platformd with a web.fetch grant, which isn't
+exercisable from the patch tree alone.

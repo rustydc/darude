@@ -1,0 +1,161 @@
+diff --git a/app/server/lib/Requests.ts b/app/server/lib/Requests.ts
+index 30a9bc1..ca1746f 100644
+--- a/app/server/lib/Requests.ts
++++ b/app/server/lib/Requests.ts
+@@ -5,6 +5,7 @@ import { httpEncoding } from "app/server/lib/httpEncoding";
+ import log from "app/server/lib/log";
+ import { fetchUntrustedWithAgent } from "app/server/lib/ProxyAgent";
+ 
++import * as net from "net";
+ import * as path from "path";
+ 
+ import * as fse from "fs-extra";
+@@ -64,6 +65,24 @@ export class DocRequests {
+     }
+ 
+     const cachePath = path.resolve(this._cacheDir.name, key);
++
++    // darude: a `CALL()` formula tags its request with `_grist_tool` and
++    // expects a capability call (routed to the grist-bridge), not an HTTP
++    // fetch. Its response shape is plain JSON ({result} / {error}) with no
++    // binary `content`, so it skips the base64 content juggling below and
++    // caches as-is.
++    const tool = (request as any)._grist_tool;
++    if (tool) {
++      try {
++        return await fse.readJSON(cachePath);
++      } catch {
++        const result = await this._handleToolRequest(tool);
++        fse.writeJSON(cachePath, result)
++          .catch(e => log.warn(`Failed to save tool response to cache file: ${e}`));
++        return result;
++      }
++    }
++
+     try {
+       const result = await fse.readJSON(cachePath);
+       result.content = Buffer.from(result.content, "base64");
+@@ -106,6 +125,62 @@ export class DocRequests {
+       return { error: String(e) };
+     }
+   }
++
++  // darude: forward a `CALL()` request to the grist-bridge over its tool
++  // socket (DARUDE_GRIST_TOOL_SOCK). The bridge holds the grain's tool
++  // caps and dispatches the call through the broker, returning {result}
++  // or {error}. The sandbox itself never touches the socket or the caps.
++  private async _handleToolRequest(tool: ToolRequest): Promise<Response> {
++    const sockPath = process.env.DARUDE_GRIST_TOOL_SOCK;
++    if (!sockPath) {
++      return { error: "tool calls are not enabled (DARUDE_GRIST_TOOL_SOCK unset)" };
++    }
++    try {
++      log.rawInfo("Handling sandbox tool call", {
++        iface: tool.iface, method: tool.method, docId: this._activeDoc.docName,
++      });
++      return await callToolSocket(sockPath, tool);
++    } catch (e) {
++      return { error: String(e) };
++    }
++  }
++}
++
++interface ToolRequest {
++  iface: string;
++  method: string;
++  args: any;
++}
++
++// Send one newline-delimited JSON request to the bridge tool socket and
++// read one newline-delimited JSON reply. One connection per call keeps
++// the protocol trivial; the bridge dispatches each line independently.
++function callToolSocket(sockPath: string, payload: ToolRequest): Promise<ToolResponse> {
++  return new Promise((resolve, reject) => {
++    const conn = net.createConnection(sockPath);
++    let buf = "";
++    let done = false;
++    const finish = (fn: () => void) => {
++      if (done) { return; }
++      done = true;
++      conn.destroy();
++      fn();
++    };
++    conn.setTimeout(30000, () => finish(() => reject(new Error("tool call timed out"))));
++    conn.on("connect", () => conn.write(JSON.stringify(payload) + "\n"));
++    conn.on("data", (d) => {
++      buf += d.toString("utf8");
++      const nl = buf.indexOf("\n");
++      if (nl >= 0) {
++        const line = buf.slice(0, nl);
++        finish(() => {
++          try { resolve(JSON.parse(line)); } catch (e) { reject(e); }
++        });
++      }
++    });
++    conn.on("error", (e) => finish(() => reject(e)));
++    conn.on("close", () => finish(() => reject(new Error("tool socket closed with no response"))));
++  });
+ }
+ 
+ interface SuccessfulResponse {
+@@ -120,4 +195,10 @@ interface RequestError {
+   error: string;
+ }
+ 
+-type Response = RequestError | SuccessfulResponse;
++// darude: a successful tool call ({result}) or its failure ({error}).
++interface ToolResponse {
++  result?: any;
++  error?: string;
++}
++
++type Response = RequestError | SuccessfulResponse | ToolResponse;
+diff --git a/sandbox/grist/functions/info.py b/sandbox/grist/functions/info.py
+index 05dbe89..3dae94a 100644
+--- a/sandbox/grist/functions/info.py
++++ b/sandbox/grist/functions/info.py
+@@ -742,6 +742,44 @@ class HTTPError(Exception):
+   pass
+ 
+ 
++class CallError(Exception):
++  pass
++
++
++def CALL(interface, method, args=None):
++  """
++  Call a darude tool capability granted to this document's grain and
++  return its result.
++
++  Like `REQUEST()`, the call is delegated to the trusted host
++  (grist-bridge) — the formula sandbox has no network or capabilities
++  of its own — cached by argument key, and the formula re-evaluates
++  once the result is ready. Every call still flows through the broker,
++  so it is audited and revocable like any other capability use.
++
++  Read-oriented: a plain cell formula recomputes unpredictably, so use
++  `CALL` in one only for idempotent / read-only tools. Side-effecting
++  tools belong in trigger formulas (see docs/grist-tool-surface.md).
++
++      CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
++  """
++  request = {"iface": interface, "method": method, "args": args or {}}
++  # Identical calls share a key, so they dedupe and cache (and the
++  # host performs the underlying capability call at most once).
++  key = "tool:" + hashlib.sha256(
++      json_module.dumps(request, sort_keys=True).encode()).hexdigest()
++  # Reuses the same defer/reevaluate machinery as REQUEST: this may
++  # return the cached response or raise RequestingError to delegate the
++  # call and re-run the formula later. The host routes anything tagged
++  # `_grist_tool` to the bridge rather than to an HTTP fetch.
++  response = docmodel.global_docmodel._engine._requesting(key, {"_grist_tool": request})
++  if not isinstance(response, dict):
++    raise CallError("tool call returned a non-object response")
++  if response.get("error"):
++    raise CallError(response["error"])
++  return response.get("result")
++
++
+ class Response(object):
+   """
+   Similar to the Response class from the `requests` library.

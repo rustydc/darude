@@ -106,6 +106,15 @@ export GRIST_IN_SERVICE=true
 export DARUDE_GRIST_DOC_ID_FILE=/darude/state/.doc-id
 export DARUDE_GRIST_DOC_URLID=default
 
+# Tool socket (Phase 1 of docs/grist-tool-surface.md): the path the Node
+# doc-worker connects to and the grist-bridge binds. A `=CALL(...)`
+# formula's request travels engine -> Node -> this socket -> bridge ->
+# broker -> tool cap. Exported before both launches so each inherits it;
+# both processes share this mount namespace, so the UDS path resolves in
+# both. If the bridge is absent the socket never appears and CALL() just
+# returns an error, like REQUEST() with the feature off.
+export DARUDE_GRIST_TOOL_SOCK=/darude/state/grist-tool.sock
+
 # Formula sandbox: the grain's bwrap is the isolation. Setting
 # `unsandboxed` here tells Grist's python invoker to spawn the
 # formula process directly, no nested gvisor/pynbox required.

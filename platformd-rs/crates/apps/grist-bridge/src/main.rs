@@ -18,13 +18,36 @@
 // schema's Field.valueJson. We don't try to type them on this
 // side — Grist's REST already speaks JSON for fields, and the
 // agent on the other end is comfortable with raw values.
+//
+// Outbound tool socket (Phase 1 of the Grist-as-tool-surface
+// design, docs/grist-tool-surface.md): besides *serving* grist.v1
+// inbound, the bridge also lets Grist *call out* to the grain's
+// tool caps. A `=CALL("web.fetch.v1","fetch",{...})` formula reaches
+// the Grist data engine, which (having no network of its own) hands
+// the request to the Node doc-worker, which forwards it over a Unix
+// socket (DARUDE_GRIST_TOOL_SOCK) to us. We dispatch it generically
+// against the caps in the session `requires` set using the same
+// `darude_runtime::introspect` machinery code-exec uses — no
+// per-method marshalling. Every call still flows through the broker
+// membrane (audit + sever), so formula tool use is attributed and
+// revocable like any other cap call.
 
 use anyhow::{anyhow, Context as _, Result};
 use capnp::capability::{FromClientHook, Promise};
+use capnp::introspect::TypeVariant;
+use capnp::private::capability::ClientHook;
+use capnp::schema::StructSchema;
 use capnp_rpc::pry;
 use darude_runtime::grist_v1;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
+use darude_runtime::json_value::{json_to_value, value_to_json};
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides, SessionRequires};
+use darude_runtime::web_fetch_v1;
 use serde::Deserialize;
+use serde_json::{json, Value as Json};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 const GRIST_BASE: &str = "http://127.0.0.1:8484";
@@ -37,13 +60,94 @@ const ANON_USER: &str = "anonymous";
 struct Inner {
     http: reqwest::Client,
     doc_id: String,
+    /// Tool caps formulas may call, captured from the session
+    /// `requires` set. `None` until the first session lands; refreshed
+    /// on each session so the hooks track a live RPC connection. Read
+    /// by the tool-socket dispatcher; an `Rc` snapshot is cloned out
+    /// before any await so we never hold the `RefCell` borrow across one.
+    tools: RefCell<Option<Rc<ToolRegistry>>>,
 }
 
 impl Inner {
     fn new(doc_id: String) -> Result<Self> {
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Self { http, doc_id })
+        Ok(Self {
+            http,
+            doc_id,
+            tools: RefCell::new(None),
+        })
     }
+
+    /// (Re)build the tool registry from a session's requires. Phase 1
+    /// uses a statically-mapped require set (logical name -> interface),
+    /// mirroring code-exec's `StaticCap` list; adding a tool is adding a
+    /// row here. The dynamic-powerbox path (enumerating arbitrary
+    /// granted caps with their schema bytes off the wire) is future work
+    /// and needs `SessionRequires` to carry interface id + schema, the
+    /// way `SessionProvides` already does.
+    fn refresh_tools(&self, req: &SessionRequires) {
+        match build_tool_registry(req) {
+            Ok(reg) if !reg.by_name.is_empty() => {
+                tracing::info!(
+                    tools = ?reg.by_name.keys().collect::<Vec<_>>(),
+                    "grist-bridge: tool registry ready"
+                );
+                *self.tools.borrow_mut() = Some(Rc::new(reg));
+            }
+            Ok(_) => {} // no tool caps granted to this grain; leave as-is
+            Err(e) => tracing::warn!("grist-bridge: building tool registry failed: {e}"),
+        }
+    }
+}
+
+/// The caps a formula can reach, keyed by interface name (e.g.
+/// "web.fetch.v1"). One `SchemaCache` backs every entry's introspected
+/// `iface`/struct schemas.
+struct ToolRegistry {
+    cache: SchemaCache,
+    by_name: HashMap<String, ToolEntry>,
+}
+
+struct ToolEntry {
+    interface_id: u64,
+    iface: InterfaceInfo,
+    hook: Box<dyn ClientHook>,
+}
+
+/// Phase 1 static require map: logical require name -> interface name.
+/// The grain manifests these under `requires`; platformd fills them
+/// (statically wired or via a powerbox grant) and hands them over on
+/// each session.
+const TOOL_REQUIRES: &[(&str, &str)] = &[("web", "web.fetch.v1")];
+
+fn build_tool_registry(req: &SessionRequires) -> Result<ToolRegistry> {
+    let cache = SchemaCache::new();
+    let mut by_name = HashMap::new();
+    for (logical, interface) in TOOL_REQUIRES {
+        // Each tool's typed get; for Phase 1 the only interface is
+        // web.fetch.v1. A new interface adds its own typed get + the
+        // schema lookup below (the rest is generic).
+        let hook: Option<Box<dyn ClientHook>> = match *interface {
+            "web.fetch.v1" => req
+                .get::<web_fetch_v1::Client>(logical)
+                .map(|c| c.into_client_hook()),
+            _ => None,
+        };
+        let Some(hook) = hook else { continue };
+        let (interface_id, schema) = darude_wire::schema_for_interface(interface)
+            .ok_or_else(|| anyhow!("unknown interface `{interface}`"))?;
+        cache.load(schema)?;
+        let iface = cache.interface(interface_id)?;
+        by_name.insert(
+            interface.to_string(),
+            ToolEntry {
+                interface_id,
+                iface,
+                hook,
+            },
+        );
+    }
+    Ok(ToolRegistry { cache, by_name })
 }
 
 /// Per-session capability. `principal` is the value we set on
@@ -691,6 +795,158 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------
+// Outbound tool socket
+// ---------------------------------------------------------------------
+
+/// One request line on the tool socket: which cap, which method, and
+/// the args as a JSON object. Schema-directed coercion (int vs uint vs
+/// float, nested structs) happens in `json_to_value` against the
+/// method's param schema, so the engine doesn't need to know capnp.
+#[derive(Deserialize)]
+struct ToolCall {
+    iface: String,
+    method: String,
+    #[serde(default)]
+    args: Json,
+}
+
+/// Dispatch one tool call against the registry and return the result as
+/// JSON. Generic over the interface: looks the method up in the
+/// introspected schema, marshals args in, calls through the live cap
+/// (which traverses the broker membrane), marshals the result back.
+async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
+    let entry = reg
+        .by_name
+        .get(&call.iface)
+        .ok_or_else(|| anyhow!("tool `{}` not available to this grain", call.iface))?;
+    let method = entry
+        .iface
+        .method(&call.method)
+        .ok_or_else(|| anyhow!("`{}` has no method `{}`", call.iface, call.method))?
+        .clone();
+    let param_schema = reg
+        .cache
+        .struct_schema(method.param_type_id)
+        .ok_or_else(|| anyhow!("param schema for `{}` not loaded", call.method))?;
+    let result_schema = reg
+        .cache
+        .struct_schema(method.result_type_id)
+        .ok_or_else(|| anyhow!("result schema for `{}` not loaded", call.method))?;
+
+    let args = if call.args.is_null() {
+        json!({})
+    } else {
+        call.args.clone()
+    };
+    let arg_value = build_args(param_schema, &args)?;
+    let hook = entry.hook.add_ref();
+    let result = introspect::dynamic_call(
+        &*hook,
+        entry.interface_id,
+        &method,
+        param_schema,
+        result_schema,
+        &arg_value,
+    )
+    .await?;
+    Ok(value_to_json(&unwrap_result(result_schema, result)))
+}
+
+/// Build the param `Value` from a JSON args object. Mirrors code-exec's
+/// `build_args`: when the method takes a single inner struct (the
+/// `method (req :T)` shape), the args fill that inner struct; otherwise
+/// they map onto the param struct's own fields.
+fn build_args(param_schema: StructSchema, args: &Json) -> Result<Value> {
+    if let Some((field, inner)) = single_struct_field(param_schema) {
+        Ok(Value::struct_of([(field, json_to_value(args, inner)?)]))
+    } else {
+        json_to_value(args, param_schema)
+    }
+}
+
+/// If `schema` is a struct with exactly one field that is itself a
+/// struct (`method (req :T)` / `-> (resp :T)`), return that field's name
+/// and inner schema. Lets callers/readers use the inner struct directly.
+fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
+    let fields = schema.get_fields().ok()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let f = fields.get(0);
+    if let TypeVariant::Struct(inner) = f.get_type().which() {
+        let name = f.get_proto().get_name().ok()?.to_str().ok()?.to_string();
+        Some((name, inner.into()))
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single-struct-field result (`-> (resp :T)`) to its inner
+/// struct, so the formula reads result fields directly.
+fn unwrap_result(result_schema: StructSchema, value: Value) -> Value {
+    match single_struct_field(result_schema) {
+        Some((field, _)) => value.get(&field).cloned().unwrap_or(Value::Null),
+        None => value,
+    }
+}
+
+/// Serve the tool socket: newline-delimited JSON, one `ToolCall` per
+/// line, one `{"result":…}` or `{"error":…}` reply per line. Lives on
+/// the LocalSet alongside `serve_sessions`, so cap calls (which are
+/// `!Send`) dispatch on the same thread that owns them.
+async fn serve_tool_socket(inner: Rc<Inner>, path: PathBuf) -> Result<()> {
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path)
+        .with_context(|| format!("bind tool socket at {}", path.display()))?;
+    tracing::info!("grist-bridge: tool socket listening at {}", path.display());
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let inner = inner.clone();
+        tokio::task::spawn_local(async move {
+            if let Err(e) = handle_tool_conn(inner, stream).await {
+                tracing::warn!("grist-bridge: tool connection ended: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_tool_conn(inner: Rc<Inner>, stream: tokio::net::UnixStream) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read_half, mut write_half) = stream.into_split();
+    let mut lines = BufReader::new(read_half).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = process_tool_line(&inner, &line).await;
+        let mut buf = serde_json::to_vec(&reply)?;
+        buf.push(b'\n');
+        write_half.write_all(&buf).await?;
+        write_half.flush().await?;
+    }
+    Ok(())
+}
+
+async fn process_tool_line(inner: &Inner, line: &str) -> Json {
+    let call: ToolCall = match serde_json::from_str(line) {
+        Ok(c) => c,
+        Err(e) => return json!({ "error": format!("malformed tool call: {e}") }),
+    };
+    // Snapshot the registry (an Rc clone) and drop the borrow before the
+    // await, so a tool call never holds the RefCell across a suspension.
+    let reg = match inner.tools.borrow().as_ref() {
+        Some(r) => r.clone(),
+        None => {
+            return json!({ "error": "no tools available yet (no session established)" })
+        }
+    };
+    match dispatch_tool(&reg, &call).await {
+        Ok(result) => json!({ "result": result }),
+        Err(e) => json!({ "error": e.to_string() }),
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -708,10 +964,26 @@ fn main() -> Result<()> {
         })?;
         let inner = Rc::new(Inner::new(doc_id).context("init grist-bridge state")?);
 
+        // Outbound tool socket (optional; start.sh sets the path). Spawned
+        // on the LocalSet so cap dispatch shares the bridge's single
+        // thread with serve_sessions. Tool caps are filled in lazily as
+        // sessions arrive (see refresh_tools below).
+        if let Ok(sock) = std::env::var("DARUDE_GRIST_TOOL_SOCK") {
+            let inner = inner.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = serve_tool_socket(inner, PathBuf::from(sock)).await {
+                    tracing::error!("grist-bridge: tool socket failed: {e}");
+                }
+            });
+        }
+
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
                 let inner = inner.clone();
                 Box::pin(async move {
+                    // Capture the grain's tool caps off this session's
+                    // requires so formulas can call them (Phase 1).
+                    inner.refresh_tools(&ctx.requires);
                     // Same shape platformd's proxy uses on UI
                     // traffic: bare handle on X-Darude-Username.
                     // grist's forward-auth treats it as the user
