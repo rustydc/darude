@@ -1,11 +1,12 @@
 # Grist as a tool surface: capability-mediated formulas & automations
 
-> Status: **Phase 1 implemented** (read-only cell-formula `CALL`);
-> Phases 2–3 still proposed. This is the "modern Apps Script for a
-> modern Sandstorm" sketch — letting Grist spreadsheets call the *same*
-> darude cap surface that agents and code-exec already use, through the
-> *same* brokered, audited, fast mechanism. See **§10 Implementation
-> status** for what landed and how it differs from the sketch below.
+> Status: **Phases 1 & 2 implemented** (read-only cell-formula `CALL`,
+> plus side-effecting `CALL(..., write=True)` for trigger formulas);
+> Phase 3 still proposed. This is the "modern Apps Script for a modern
+> Sandstorm" sketch — letting Grist spreadsheets call the *same* darude
+> cap surface that agents and code-exec already use, through the *same*
+> brokered, audited, fast mechanism. See **§10 Implementation status**
+> for what landed and how it differs from the sketch below.
 
 ## 1. Goal
 
@@ -356,15 +357,70 @@ Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
   next increment toward fully-dynamic grants. Adding a tool today = one
   row in `TOOL_REQUIRES` + one manifest `requires` entry.
 
-**Known Phase-1 limitations** (by design, addressed later)
+**Known limitations** (by design, addressed later)
 
-- `_requesting` calls `use_current_time()`, so a `CALL` cell re-polls
-  over time like `REQUEST()` — fine for reads, and the reason writes
-  wait for Phase 2's auto-refresh opt-out (§4).
 - Tool caps are captured from the most recent session (last-write-wins);
   robust cap-lifetime handling across session churn is future work.
 - Errors are cached alongside results for the calculation's lifetime,
   matching `REQUEST()`'s behavior.
+
+## 11. Implementation status (Phase 2 — writes)
+
+Phase 2 — side-effecting `CALL(..., write=True)` for trigger formulas —
+is implemented (same `02-darude-tool-calls.patch`):
+
+```
+# in a trigger formula on a column that recalcs on record-add:
+CALL("mail.v1", "send", {"to": $Email}, write=True)
+```
+
+**What landed**
+
+- **The auto-refresh opt-out** (`sandbox/grist/engine.py`):
+  `_requesting` gained a `poll=True` parameter and only registers the
+  current-time dependency (`use_current_time()`) when `poll` is set.
+  `REQUEST()` and read-mode `CALL` are unchanged; write-mode passes
+  `poll=False`, so a write never re-fires on the clock. The deferred
+  re-evaluation that delivers the response is driven by the recorded
+  request `deps`, not by the time node, so the response still arrives
+  exactly once regardless of `poll`.
+- **`write=True`** (`sandbox/grist/functions/info.py`): selects
+  `poll=False` and folds the current cell identity
+  (`engine._current_node` + `_current_row_id`) into the request key.
+  That stops the within-batch dedup from collapsing identical-argument
+  writes on *different rows* into one call (each row must fire its own
+  side effect) while keeping the key stable across a single cell's
+  defer→re-evaluate cycle (so that cell still fires exactly once).
+
+**Why trigger formulas, and the fire-once argument**
+
+A plain cell formula recomputes on every dependency change, so a side
+effect in one is unpredictable. A **trigger formula** is a data column
+that recalculates only on record-add or when watched fields change
+(`RecalcWhen.DEFAULT`, `gristTypes.ts:234`) and writes its own cell —
+Grist's native `onChange`. With `write=True`:
+
+1. on the data event the trigger fires, `CALL` defers (cell unsaved),
+   the host makes the cap call exactly once (keyed per cell), responds;
+2. the trigger re-evaluates, gets the cached response, writes the cell;
+3. with no time dependency registered, nothing re-fires it until the
+   next data event.
+
+`_request_responses` and the file cache are both cleared once the batch
+settles, so a *later* event on the same row re-fires correctly (same key,
+but the cache is gone) — fire-once *per event*, not fire-once-ever.
+
+**Not yet done / caveats**
+
+- `write=True` is not *enforced* to be inside a trigger formula — the
+  engine doesn't expose column kind to a formula function cleanly, so
+  the guidance is documentation, not a guard. Using it in a plain cell
+  formula will fire once per recompute event (no clock re-polling, but
+  still more often than a trigger formula). A later guard could reject
+  writes from non-trigger columns.
+- No live end-to-end run (same constraint as Phase 1): the engine change
+  and `write` path are verified by syntax check + clean patch apply;
+  exercising an actual trigger-formula write needs a built grist-core.
 
 **Verification**: the bridge builds (`cargo build -p darude-grist-bridge`,
 debug + release); the patch applies cleanly after `01` on a clean

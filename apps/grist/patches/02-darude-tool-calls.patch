@@ -110,11 +110,45 @@ index 30a9bc1..ca1746f 100644
 +}
 +
 +type Response = RequestError | SuccessfulResponse | ToolResponse;
+diff --git a/sandbox/grist/engine.py b/sandbox/grist/engine.py
+index cc7ada7..a3ed6a6 100644
+--- a/sandbox/grist/engine.py
++++ b/sandbox/grist/engine.py
+@@ -906,18 +906,26 @@ class Engine(object):
+       if not self.recompute_map[node]:
+         self.recompute_map.pop(node)
+ 
+-  def _requesting(self, key, args):
++  def _requesting(self, key, args, poll=True):
+     """
+     Called by the REQUEST function. If we don't have a response already and we can't
+     synchronously get it from the JS side, then note the request to be made in JS asynchronously
+     and raise RequestingError to indicate that the formula
+     should be evaluated again later when we have a response.
++
++    `poll` (default True) registers a dependency on the current time so the formula
++    re-evaluates periodically (REQUEST's behavior). darude's side-effecting CALL(write=True)
++    passes poll=False: a write should fire once per data event (e.g. a trigger formula on
++    record add), not re-fire on every time tick. The deferred re-evaluation that delivers
++    the response is driven by the recorded request `deps`, not by the time node, so it still
++    happens exactly once regardless of `poll`.
+     """
+-    # This will make the formula reevaluate periodically with the UpdateCurrentTime action.
++    # When polling, make the formula reevaluate periodically with the UpdateCurrentTime action.
+     # This assumes that the response changes with time and having the latest data is ideal.
+     # We will probably want to reconsider this to avoid making unwanted requests,
+     # along with avoiding refreshing the request when the doc is loaded with the Calculate action.
+-    self.use_current_time()
++    if poll:
++      self.use_current_time()
+ 
+     if key in self._request_responses:
+       # This formula is being reevaluated in a RespondToRequests action, and the response is ready.
 diff --git a/sandbox/grist/functions/info.py b/sandbox/grist/functions/info.py
-index 05dbe89..3dae94a 100644
+index 05dbe89..eef0c2f 100644
 --- a/sandbox/grist/functions/info.py
 +++ b/sandbox/grist/functions/info.py
-@@ -742,6 +742,44 @@ class HTTPError(Exception):
+@@ -742,6 +742,63 @@ class HTTPError(Exception):
    pass
  
  
@@ -122,7 +156,7 @@ index 05dbe89..3dae94a 100644
 +  pass
 +
 +
-+def CALL(interface, method, args=None):
++def CALL(interface, method, args=None, write=False):
 +  """
 +  Call a darude tool capability granted to this document's grain and
 +  return its result.
@@ -133,22 +167,41 @@ index 05dbe89..3dae94a 100644
 +  once the result is ready. Every call still flows through the broker,
 +  so it is audited and revocable like any other capability use.
 +
-+  Read-oriented: a plain cell formula recomputes unpredictably, so use
-+  `CALL` in one only for idempotent / read-only tools. Side-effecting
-+  tools belong in trigger formulas (see docs/grist-tool-surface.md).
++  By default `CALL` is read-oriented: a plain cell formula recomputes
++  unpredictably and re-polls over time, so use the default form only for
++  idempotent / read-only tools.
 +
++  Pass `write=True` for a side-effecting tool (it sends an email, appends
++  a row, …). A write does NOT re-poll on the clock, and is keyed per cell
++  so identical calls on different rows each fire rather than dedupe. Put
++  these in a *trigger formula* — a data column that recalculates on
++  record-add or when watched fields change — so the effect fires once per
++  data event, the way Grist's own onChange does. See
++  docs/grist-tool-surface.md.
++
++      # read (cell formula):
 +      CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
++      # write (trigger formula on new records):
++      CALL("mail.v1", "send", {"to": $Email}, write=True)
 +  """
++  engine = docmodel.global_docmodel._engine
 +  request = {"iface": interface, "method": method, "args": args or {}}
-+  # Identical calls share a key, so they dedupe and cache (and the
-+  # host performs the underlying capability call at most once).
++  # Identical calls share a key, so within one calculation they dedupe and
++  # the host performs the underlying capability call at most once.
 +  key = "tool:" + hashlib.sha256(
 +      json_module.dumps(request, sort_keys=True).encode()).hexdigest()
++  if write:
++    # Side effects must not be deduped *across rows* in a batch (two new
++    # records calling the same tool should each fire), so fold the current
++    # cell identity into the key. It stays stable across this cell's
++    # defer->reevaluate cycle, so the call is still made once per event.
++    key += ":%r:%r" % (engine._current_node, engine._current_row_id)
 +  # Reuses the same defer/reevaluate machinery as REQUEST: this may
 +  # return the cached response or raise RequestingError to delegate the
 +  # call and re-run the formula later. The host routes anything tagged
-+  # `_grist_tool` to the bridge rather than to an HTTP fetch.
-+  response = docmodel.global_docmodel._engine._requesting(key, {"_grist_tool": request})
++  # `_grist_tool` to the bridge rather than to an HTTP fetch. `poll=False`
++  # for writes keeps the effect from re-firing on the clock.
++  response = engine._requesting(key, {"_grist_tool": request}, poll=not write)
 +  if not isinstance(response, dict):
 +    raise CallError("tool call returned a non-object response")
 +  if response.get("error"):
