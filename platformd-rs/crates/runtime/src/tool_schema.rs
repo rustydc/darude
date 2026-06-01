@@ -67,7 +67,7 @@ pub fn lower_struct(schema: StructSchema) -> Result<Value> {
 
 /// The platform-known interface name a typed-cap field wants, or None
 /// for a bare `:Capability` (no declared interface) or an unknown one.
-fn cap_field_interface_name(field: capnp::schema::Field) -> Option<&'static str> {
+fn cap_field_interface_name(field: capnp::schema::Field) -> Option<String> {
     use capnp::schema_capnp::{field as f, type_};
     let f::Slot(slot) = field.get_proto().which().ok()? else {
         return None;

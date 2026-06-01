@@ -131,10 +131,10 @@ pub async fn invoke_method(
         // up front so a wave cap can't be dropped into an llm slot.
         if want_iface_id != 0 {
             let want_name = darude_wire::interface_name_for_id(want_iface_id);
-            if want_name != Some(tgt_iface.as_str()) {
+            if want_name.as_deref() != Some(tgt_iface.as_str()) {
                 bail!(
                     "cap param wants interface {:?} but reference names `{tgt_iface}`",
-                    want_name.unwrap_or("<unknown>")
+                    want_name.as_deref().unwrap_or("<unknown>")
                 );
             }
         }
