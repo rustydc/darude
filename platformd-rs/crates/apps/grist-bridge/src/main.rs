@@ -1012,3 +1012,194 @@ fn main() -> Result<()> {
     })?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------
+// Offline harness for the outbound tool path
+// ---------------------------------------------------------------------
+//
+// Exercises the dispatch path without a built grist-core or a running
+// platformd: a real `web.fetch.v1` server stands in for a granted tool
+// cap, and we drive calls both directly (`dispatch_tool`) and over the
+// wire (`serve_tool_socket` + a UnixStream client), asserting the JSON
+// the engine would see. Mirrors `introspect`'s dynamic-dispatch test.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::capability::Promise;
+    use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // A real web.fetch.v1 cap: echoes the url + maxBytes it received so
+    // the test can prove args marshalled in and results marshalled back.
+    struct StubWeb;
+    impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
+    impl web_fetch_v1::Server for StubWeb {
+        fn fetch(
+            &mut self,
+            params: web_fetch_v1::FetchParams,
+            mut results: web_fetch_v1::FetchResults,
+        ) -> Promise<(), capnp::Error> {
+            let req = pry!(pry!(params.get()).get_req());
+            let url = pry!(req.get_url()).to_str().unwrap_or("").to_string();
+            let max = req.get_max_bytes();
+            let mut resp = results.get().init_resp();
+            resp.set_status(200);
+            resp.set_content_type("text/plain");
+            resp.set_body(&format!("fetched {url} (max={max})"));
+            resp.set_error("");
+            resp.set_truncated(false);
+            Promise::ok(())
+        }
+    }
+
+    // Build a registry holding the stub under its real interface name,
+    // the way `refresh_tools` would after a session granted `web`.
+    fn registry_with_stub() -> ToolRegistry {
+        let (interface_id, schema) =
+            darude_wire::schema_for_interface("web.fetch.v1").expect("known interface");
+        let cache = SchemaCache::new();
+        cache.load(schema).unwrap();
+        let iface = cache.interface(interface_id).unwrap();
+        let client: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "web.fetch.v1".to_string(),
+            ToolEntry {
+                interface_id,
+                iface,
+                hook: client.into_client_hook(),
+            },
+        );
+        ToolRegistry { cache, by_name }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, fut)
+    }
+
+    #[test]
+    fn dispatch_marshals_args_and_results() {
+        block_on(async {
+            let reg = registry_with_stub();
+            // Args are the inner FetchRequest fields; build_args wraps
+            // them into the method's `req` param, and unwrap_result peels
+            // the single `resp` result field back off.
+            let call = ToolCall {
+                iface: "web.fetch.v1".into(),
+                method: "fetch".into(),
+                args: json!({ "url": "http://example.com", "maxBytes": 1024 }),
+            };
+            let out = dispatch_tool(&reg, &call).await.expect("dispatch ok");
+            assert_eq!(out.get("status").and_then(Json::as_u64), Some(200));
+            assert_eq!(
+                out.get("body").and_then(Json::as_str),
+                Some("fetched http://example.com (max=1024)")
+            );
+            assert_eq!(out.get("truncated").and_then(Json::as_bool), Some(false));
+        });
+    }
+
+    #[test]
+    fn unknown_tool_is_an_error() {
+        block_on(async {
+            let reg = registry_with_stub();
+            let call = ToolCall {
+                iface: "nope.v1".into(),
+                method: "x".into(),
+                args: json!({}),
+            };
+            let err = dispatch_tool(&reg, &call).await.unwrap_err();
+            assert!(err.to_string().contains("not available"), "got: {err}");
+        });
+    }
+
+    #[test]
+    fn unknown_method_is_an_error() {
+        block_on(async {
+            let reg = registry_with_stub();
+            let call = ToolCall {
+                iface: "web.fetch.v1".into(),
+                method: "nope".into(),
+                args: json!({}),
+            };
+            let err = dispatch_tool(&reg, &call).await.unwrap_err();
+            assert!(err.to_string().contains("no method"), "got: {err}");
+        });
+    }
+
+    #[test]
+    fn tool_socket_round_trip() {
+        block_on(async {
+            let path = std::env::temp_dir()
+                .join(format!("grist-tool-test-{}.sock", std::process::id()));
+            let inner = Rc::new(Inner::new("doc".into()).unwrap());
+            *inner.tools.borrow_mut() = Some(Rc::new(registry_with_stub()));
+
+            let srv = inner.clone();
+            let srv_path = path.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_tool_socket(srv, srv_path).await;
+            });
+            // Wait for the listener to bind.
+            for _ in 0..200 {
+                if path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            stream
+                .write_all(
+                    b"{\"iface\":\"web.fetch.v1\",\"method\":\"fetch\",\"args\":{\"url\":\"http://x\"}}\n",
+                )
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+            let reply: Json = serde_json::from_str(line.trim()).unwrap();
+            assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+            assert_eq!(reply["result"]["status"].as_u64(), Some(200));
+            assert_eq!(
+                reply["result"]["body"].as_str(),
+                Some("fetched http://x (max=0)")
+            );
+
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    #[test]
+    fn tool_socket_reports_no_tools() {
+        block_on(async {
+            // Inner with no tools captured yet → a clear error, not a hang.
+            let inner = Rc::new(Inner::new("doc".into()).unwrap());
+            let reply =
+                process_tool_line(&inner, r#"{"iface":"web.fetch.v1","method":"fetch","args":{}}"#)
+                    .await;
+            assert!(
+                reply["error"].as_str().unwrap_or("").contains("no tools available"),
+                "got: {reply}"
+            );
+        });
+    }
+
+    #[test]
+    fn malformed_line_is_reported() {
+        block_on(async {
+            let inner = Rc::new(Inner::new("doc".into()).unwrap());
+            let reply = process_tool_line(&inner, "not json").await;
+            assert!(
+                reply["error"].as_str().unwrap_or("").contains("malformed"),
+                "got: {reply}"
+            );
+        });
+    }
+}
