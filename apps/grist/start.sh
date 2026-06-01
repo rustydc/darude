@@ -116,25 +116,51 @@ done
 DOC_ID_FILE="/darude/state/.doc-id"
 DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
 
-if [ ! -s "$DOC_ID_FILE" ]; then
-  # First-run: hit the docs endpoint to create the grain's doc.
-  # Forward-auth resolves the call to OWNER_HANDLE (set on the
-  # X-Darude-Username header), so the doc is owned by them.
-  RESP=$(curl -sS -X POST \
-    "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
-    -H "Content-Type: application/json" \
-    -H "X-Darude-Username: $OWNER_HANDLE" \
-    -d "{\"name\":\"main\"}" || true)
-  WORKSPACE_ID=$(echo "$RESP" | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
-  if [ -z "$WORKSPACE_ID" ]; then
-    # Workspace may already exist (idempotent restart paths). Look it up.
-    WORKSPACE_ID=$(curl -sS -H "X-Darude-Username: $OWNER_HANDLE" \
-      "http://127.0.0.1:$PORT/api/orgs/current/workspaces" \
-      | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
+# Binding :$PORT only means the listener is up; on first boot Grist is
+# still running its home-db migrations and the REST API can 404/503 or
+# redirect to login for a beat. Poll an authenticated API endpoint until
+# it answers 200 before we try to create anything, so the workspace POST
+# below isn't racing startup. (curl -w writes the HTTP status; -o the
+# body, which we keep for diagnostics.)
+ORG_WS_URL="http://127.0.0.1:$PORT/api/orgs/current/workspaces"
+api_ready=
+for i in $(seq 1 60); do
+  code=$(curl -sS -o /tmp/grist-ws.json -w '%{http_code}' \
+    -H "X-Darude-Username: $OWNER_HANDLE" "$ORG_WS_URL" 2>/dev/null || echo 000)
+  if [ "$code" = "200" ]; then
+    api_ready=1
+    break
   fi
-  if [ -z "$WORKSPACE_ID" ]; then
-    echo "grist: failed to resolve workspace id" >&2
+  if ! kill -0 $GRIST_PID 2>/dev/null; then
+    echo "grist: server died before the API came up" >&2
     exit 1
+  fi
+  sleep 0.5
+done
+if [ -z "$api_ready" ]; then
+  echo "grist: API not ready after 30s (last status $code):" >&2
+  cat /tmp/grist-ws.json >&2 2>/dev/null || true
+  exit 1
+fi
+
+if [ ! -s "$DOC_ID_FILE" ]; then
+  # The readiness poll above already fetched the workspace list; an
+  # existing workspace (idempotent restart) is reused. Otherwise create
+  # one. Forward-auth resolves the call to OWNER_HANDLE (set on the
+  # X-Darude-Username header), so the workspace/doc is owned by them.
+  WORKSPACE_ID=$(grep -o '"id":[0-9]*' /tmp/grist-ws.json | head -1 | sed 's/"id"://')
+  if [ -z "$WORKSPACE_ID" ]; then
+    WS_RESP=$(curl -sS -o /tmp/grist-ws-create.json -w '%{http_code}' -X POST \
+      "$ORG_WS_URL" \
+      -H "Content-Type: application/json" \
+      -H "X-Darude-Username: $OWNER_HANDLE" \
+      -d "{\"name\":\"main\"}" || echo 000)
+    WORKSPACE_ID=$(grep -o '"id":[0-9]*' /tmp/grist-ws-create.json | head -1 | sed 's/"id"://')
+    if [ -z "$WORKSPACE_ID" ]; then
+      echo "grist: failed to resolve workspace id (create status $WS_RESP):" >&2
+      cat /tmp/grist-ws-create.json >&2 2>/dev/null || true
+      exit 1
+    fi
   fi
   DOC_RESP=$(curl -sS -X POST \
     "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/docs" \
