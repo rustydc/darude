@@ -17,12 +17,15 @@
 // the grain before dispatching either. invoke resolves the cap under the
 // user's principal, so the caretaker audits the call as them.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
+use capnp::private::capability::ClientHook;
 use darude_broker::{Broker, CapabilityRow, Db};
-use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
+use darude_runtime::introspect::{dynamic_call, CapRef, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::tool_schema;
 use serde_json::{json, Value as Json};
@@ -30,6 +33,94 @@ use serde_json::{json, Value as Json};
 use super::generic_caretaker::mint_caretaker;
 use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
+
+// -- Returned-cap stash ----------------------------------------------
+//
+// A live invoke can RETURN a capability. A live cap has no JSON form and
+// can't be re-derived, so we stash it here (on the LocalSet, where all
+// console work runs) under a fresh `cap-stash://<token>` ref. The result
+// JSON shows that ref instead of dropping the cap, and the ref can be fed
+// back into a later call's cap-typed param (the resolver below accepts
+// it). Bounded so a long session can't leak unboundedly — oldest evicted.
+
+const STASH_PREFIX: &str = "cap-stash://";
+const STASH_MAX: usize = 256;
+
+struct StashedCap {
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+}
+
+thread_local! {
+    // token -> stashed cap, plus an insertion-order ring for eviction.
+    static CAP_STASH: RefCell<HashMap<String, StashedCap>> = RefCell::new(HashMap::new());
+    static STASH_ORDER: RefCell<std::collections::VecDeque<String>> =
+        RefCell::new(std::collections::VecDeque::new());
+}
+
+/// Stash a returned cap, returning its `cap-stash://<token>` ref.
+fn stash_cap(cap: &CapRef) -> String {
+    let refstr = format!("{STASH_PREFIX}{}", uuid::Uuid::new_v4());
+    CAP_STASH.with(|s| {
+        s.borrow_mut().insert(
+            refstr.clone(),
+            StashedCap { hook: cap.add_ref(), interface_id: cap.interface_id() },
+        );
+    });
+    STASH_ORDER.with(|o| {
+        let mut o = o.borrow_mut();
+        o.push_back(refstr.clone());
+        while o.len() > STASH_MAX {
+            if let Some(old) = o.pop_front() {
+                CAP_STASH.with(|s| {
+                    s.borrow_mut().remove(&old);
+                });
+            }
+        }
+    });
+    refstr
+}
+
+/// Look up a stashed cap by ref, returning a fresh `CapRef` (live hook +
+/// its interface id) for re-binding into a call. None if evicted/unknown.
+fn lookup_stashed(refstr: &str) -> Option<CapRef> {
+    CAP_STASH.with(|s| {
+        s.borrow()
+            .get(refstr)
+            .map(|c| CapRef::new(c.hook.add_ref(), c.interface_id))
+    })
+}
+
+/// Walk a result `Value`, replacing every `Value::Cap` with a stashed
+/// `cap-stash://` ref string and collecting `(ref, interface_name)` so
+/// the response can tell the form what's now re-usable. Returns the
+/// rewritten JSON plus the list of stashed caps.
+fn lower_result_with_caps(v: &Value) -> (Json, Vec<Json>) {
+    let mut caps = Vec::new();
+    let json = lower_walk(v, &mut caps);
+    (json, caps)
+}
+
+fn lower_walk(v: &Value, caps: &mut Vec<Json>) -> Json {
+    match v {
+        Value::Cap(c) => {
+            let refstr = stash_cap(c);
+            let iface = darude_wire::interface_name_for_id(c.interface_id());
+            caps.push(json!({ "ref": refstr, "interface": iface }));
+            Json::String(refstr)
+        }
+        Value::List(items) => Json::Array(items.iter().map(|x| lower_walk(x, caps)).collect()),
+        Value::Struct(fields) => {
+            let mut obj = serde_json::Map::new();
+            for (k, val) in fields {
+                obj.insert(k.clone(), lower_walk(val, caps));
+            }
+            Json::Object(obj)
+        }
+        // Scalars: defer to value_to_json (no caps inside).
+        other => value_to_json(other),
+    }
+}
 
 /// List the introspectable methods of every interface in
 /// `provided_interfaces` that the platform has a schema for. Interfaces
@@ -134,6 +225,22 @@ pub async fn invoke_method(
     let res_starter = starter.clone();
     let res_principal = principal.clone();
     let mut resolver = move |refstr: &str, want_iface_id: u64| -> Result<darude_runtime::introspect::CapRef> {
+        // A `cap-stash://` ref is a cap returned by a PRIOR console call,
+        // held live on this LocalSet. Re-bind it directly (no grain
+        // lookup); it's already a cap the user obtained through an
+        // access-gated call, so no further authorization is needed here.
+        if let Some(stashed) = lookup_stashed(refstr) {
+            if want_iface_id != 0 && stashed.interface_id() != 0
+                && stashed.interface_id() != want_iface_id
+            {
+                bail!(
+                    "stashed cap is interface {:#x} but the param wants {:#x}",
+                    stashed.interface_id(),
+                    want_iface_id
+                );
+            }
+            return Ok(stashed);
+        }
         let (tgt_grain, tgt_iface) = parse_cap_ref(refstr)?;
         // The field declares which interface it wants; reject a mismatch
         // up front so a wave cap can't be dropped into an llm slot.
@@ -228,7 +335,9 @@ pub async fn invoke_method(
         .ok_or_else(|| anyhow!("mint_caretaker returned None for `{interface}`"))?;
 
     let result = dynamic_call(&*hook, iface_id, method, param_schema, result_schema, &args).await?;
-    Ok(value_to_json(&result))
+    // Stash any returned caps and surface them as re-usable refs.
+    let (result_json, stashed) = lower_result_with_caps(&result);
+    Ok(json!({ "result": result_json, "caps": stashed }))
 }
 
 /// Validate that `method_name` exists on `interface` and is invocable —
