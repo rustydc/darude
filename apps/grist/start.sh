@@ -120,6 +120,21 @@ for i in $(seq 1 120); do
   sleep 0.5
 done
 
+# --- 3b. socat UDS<->TCP, brought up as soon as the port binds ---
+#
+# The platform marks the grain Ready when http.sock appears (30s
+# deadline). Bring socat up NOW — right after Grist binds :$PORT —
+# rather than after the workspace/doc bootstrap below, which on a cold
+# first boot (home-db migrations + API warmup + workspace + doc create)
+# can easily exceed 30s and trip "readiness timed out". The HTTP UI is
+# serveable the moment the port is up; the bootstrap only needs to
+# finish before the bridge starts.
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
 # --- 4. ensure the doc exists, resolve its id ---
 DOC_ID_FILE="/darude/state/.doc-id"
 DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
@@ -197,12 +212,7 @@ else
   BRIDGE_PID=
 fi
 
-# --- 6. socat UDS↔TCP ---
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
+# socat (section 3b) and the bridge are now both up.
 
 # Take everyone down together if any child dies.
 if [ -n "$BRIDGE_PID" ]; then

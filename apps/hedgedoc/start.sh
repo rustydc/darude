@@ -69,6 +69,10 @@ export NODE_ENV=production
 export CMD_CONFIG_FILE="$CONFIG_FILE"
 export CMD_HOST=127.0.0.1
 export CMD_PORT="$PORT"
+# Verbose logging while we debug the realtime/OFFLINE behaviour: this
+# surfaces socket.io connect/disconnect/'secure' lines that never reach
+# the browser. Drop back to info (the default) once the grain is stable.
+export CMD_LOGLEVEL="${CMD_LOGLEVEL:-debug}"
 # Sandstorm-style anonymous single-user grain: the shell owns auth, so
 # HedgeDoc's own login surface stays off and anonymous editing stays on.
 export CMD_ALLOW_ANONYMOUS=true
