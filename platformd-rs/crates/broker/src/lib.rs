@@ -563,6 +563,49 @@ impl Broker {
         })
     }
 
+    /// Record (upsert) an interface schema a grain declared at handshake:
+    /// its platform name, capnp type id, and serialized CGR bytes. The
+    /// wire schema registry rehydrates from these at boot, so a grain's
+    /// interfaces are introspectable/offerable without compiling them in
+    /// or contacting the grain first. `interface_id` is a u64 stored in
+    /// the i64 column via bit-cast.
+    pub fn record_interface_schema(&self, name: &str, interface_id: u64, schema: &[u8]) -> Result<()> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO interface_schemas (name, interface_id, schema, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(name) DO UPDATE SET
+                   interface_id = excluded.interface_id,
+                   schema = excluded.schema,
+                   updated_at = excluded.updated_at",
+                params![name, interface_id as i64, schema, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// All grain-declared interface schemas: (name, interface_id, bytes).
+    /// Used at boot to seed the wire schema registry.
+    pub fn list_interface_schemas(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+        self.db.with(|c| {
+            let mut stmt =
+                c.prepare("SELECT name, interface_id, schema FROM interface_schemas")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
         self.listeners.lock().unwrap().push(Box::new(listener));
     }
@@ -862,6 +905,25 @@ mod tests {
         let bobs = b.list_scheduled_triggers_for_owner("bob").unwrap();
         assert_eq!(bobs.len(), 1);
         assert_eq!(bobs[0].method, None);
+    }
+
+    #[test]
+    fn interface_schemas_record_list_and_upsert() {
+        let b = fresh();
+        // u64 type ids round-trip through the i64 column (incl. high bit).
+        let big_id = 0x_8000_0000_0000_0001_u64;
+        b.record_interface_schema("wave.v1", big_id, &[1, 2, 3]).unwrap();
+        b.record_interface_schema("grist.v1", 42, &[9]).unwrap();
+        let mut rows = b.list_interface_schemas().unwrap();
+        rows.sort_by(|a, c| a.0.cmp(&c.0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], ("wave.v1".to_string(), big_id, vec![1, 2, 3]));
+        // Re-record same name upserts (no dup row; new bytes win).
+        b.record_interface_schema("wave.v1", big_id, &[4, 5]).unwrap();
+        let rows = b.list_interface_schemas().unwrap();
+        assert_eq!(rows.len(), 2);
+        let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
+        assert_eq!(wave.2, vec![4, 5]);
     }
 
     #[test]

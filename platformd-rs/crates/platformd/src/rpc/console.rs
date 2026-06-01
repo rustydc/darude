@@ -189,14 +189,8 @@ pub async fn invoke_method(
     sessions: Rc<SessionPool>,
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<Json> {
-    // Open the grain's session first so it registers its interface
-    // schemas (which the platform may not have compiled in) before we
-    // look one up. The caretaker dispatch below re-resolves the same
-    // session, so this isn't an extra wake — it just guarantees the
-    // schema is registered before introspection.
-    let _ = sessions
-        .get_or_open(grain_id, &principal, &rights, &starter)
-        .await;
+    // The interface schema comes from the (rehydrated) registry; the
+    // caretaker dispatch below wakes the grain for the actual call.
     let (iface_id, schema_bytes) = darude_wire::schema_for_interface(interface)
         .ok_or_else(|| anyhow!("interface `{interface}` is not introspectable"))?;
     let cache = SchemaCache::new();

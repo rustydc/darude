@@ -50,6 +50,18 @@ async fn run() -> Result<()> {
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
     let db = Db::open(&data_dir)?;
     let broker = Arc::new(Broker::new(db.clone())?);
+    // Rehydrate the wire schema registry from grain-declared interface
+    // schemas persisted in prior sessions, so a grain's interfaces are
+    // introspectable/offerable right after boot — without contacting the
+    // grain first. (First-wins keeps built-ins authoritative.)
+    match broker.list_interface_schemas() {
+        Ok(rows) => {
+            for (name, id, bytes) in rows {
+                darude_wire::register_schema(&name, id, bytes);
+            }
+        }
+        Err(e) => tracing::warn!("rehydrate interface schemas: {e}"),
+    }
     let server_salt = state::load_or_create_salt(&data_dir)?;
     let snapshot = snapshot::SupervisorSnapshot::new();
 
@@ -198,16 +210,10 @@ async fn run() -> Result<()> {
                     state::SupervisorCmd::ListMethods { grain_id, respond } => {
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
-                            // Open the grain's session first so it ships
-                            // its provided interfaces' schemas (which the
-                            // platform may not have compiled in) into the
-                            // wire registry before we introspect them.
-                            // Best-effort: a grain with no recorded owner
-                            // or that won't start just yields whatever
-                            // schemas are already registered.
-                            if let Err(e) = sup.open_owner_session(&grain_id).await {
-                                tracing::warn!(grain = %grain_id, "list_methods: open session: {e}");
-                            }
+                            // Pure schema work — read the grain's provided
+                            // interfaces from the (rehydrated) registry. No
+                            // need to open a session: introspecting a
+                            // grain's API doesn't require waking it.
                             let r = (|| {
                                 let (m, gid) =
                                     rpc::offer::read_manifest_and_grain_for_instance(
@@ -379,10 +385,3 @@ fn maybe_seed_defaults(
     Ok(())
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}

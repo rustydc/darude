@@ -275,26 +275,18 @@ pub fn known_interfaces() -> Vec<String> {
     reg.by_name.keys().cloned().collect()
 }
 
-/// Reverse lookup: map a capnp interface type id back to its name. Used
-/// when introspecting a cap-typed method parameter — the form needs the
-/// interface NAME the field wants. Checks the runtime registry first
-/// (covers handshake-registered third-party interfaces), then falls back
-/// to the COMPILED map. The fallback matters: a cap field's wanted
-/// interface is a static schema fact, independent of whether the platform
-/// has contacted a grain providing it — without it, an app interface that
-/// isn't registry-seeded would show as "untyped, not pickable" in the
-/// console even though it's perfectly typed. None only if truly unknown.
+/// Reverse lookup: map a capnp interface type id back to its platform
+/// name, from the runtime registry only. The registry is seeded with the
+/// platform's own interfaces and grown from grain-declared schemas (live
+/// handshake + durable rehydrate at boot), so this resolves any interface
+/// a connected/known grain provides — without falling back to a
+/// compile-time table. None if no grain has declared this id.
 pub fn interface_name_for_id(id: u64) -> Option<String> {
-    {
-        let reg = registry().read().unwrap();
-        if let Some((name, _)) = reg.by_name.iter().find(|(_, e)| e.id == id) {
-            return Some(name.clone());
-        }
-    }
-    compiled()
+    let reg = registry().read().unwrap();
+    reg.by_name
         .iter()
         .find(|(_, e)| e.id == id)
-        .map(|(name, _)| name.to_string())
+        .map(|(name, _)| name.clone())
 }
 
 /// Reverse of `schema_for_interface`: look up CGR bytes by type id. Used
