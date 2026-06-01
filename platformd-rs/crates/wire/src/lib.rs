@@ -14,6 +14,9 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
+pub mod cap_echo_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/cap_echo_v1_capnp.rs"));
+}
 pub mod change_listener_capnp {
     include!(concat!(env!("OUT_DIR"), "/change_listener_capnp.rs"));
 }
@@ -92,6 +95,8 @@ pub mod web_search_v1_capnp {
 /// the receiver needs to dispatch.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
+pub const CAP_ECHO_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cap-echo-v1.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
@@ -131,121 +136,163 @@ pub const WEB_FETCH_V1_SCHEMA: &[u8] =
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
 
-/// Map a platform-known interface name (the same string used in
-/// manifest `requires:` and `provides:`) to its capnp type id and
-/// the CGR bytes for the .capnp file that defines it. Powerbox uses
-/// this to fill in OpaqueCap.interfaceId + OpaqueCap.schema when
-/// vending a cap.
-///
-/// Returns None for interfaces this platform doesn't know about.
-/// Add new entries as new schemas land.
-pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
-    use capnp::traits::HasTypeId;
-    match name {
-        "accept_cap.v1" => Some((
-            <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID,
-            ACCEPT_CAP_SCHEMA,
-        )),
-        "change_listener.v1" => Some((
-            <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID,
-            CHANGE_LISTENER_SCHEMA,
-        )),
-        "grist.v1" => Some((
-            <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID,
-            GRIST_V1_SCHEMA,
-        )),
-        "llm.chat.v1" => Some((
-            <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID,
-            LLM_CHAT_V1_SCHEMA,
-        )),
-        "memos.v1" => Some((
-            <memos_v1_capnp::memos_v1::Client as HasTypeId>::TYPE_ID,
-            MEMOS_V1_SCHEMA,
-        )),
-        "rustpad.v1" => Some((
-            <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID,
-            RUSTPAD_V1_SCHEMA,
-        )),
-        "saver.v1" => Some((
-            <saver_capnp::saver::Client as HasTypeId>::TYPE_ID,
-            SAVER_SCHEMA,
-        )),
-        "deliver.v1" => Some((
-            <schedule_v1_capnp::deliver::Client as HasTypeId>::TYPE_ID,
-            SCHEDULE_V1_SCHEMA,
-        )),
-        "schedule.v1" => Some((
-            <schedule_v1_capnp::schedule::Client as HasTypeId>::TYPE_ID,
-            SCHEDULE_V1_SCHEMA,
-        )),
-        "text_writer.v1" => Some((
-            <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID,
-            TEXT_WRITER_SCHEMA,
-        )),
-        "trigger.v1" => Some((
-            <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID,
-            TRIGGER_V1_SCHEMA,
-        )),
-        "wave.v1" => Some((
-            <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID,
-            WAVE_V1_SCHEMA,
-        )),
-        "web.fetch.v1" => Some((
-            <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID,
-            WEB_FETCH_V1_SCHEMA,
-        )),
-        "web.search.v1" => Some((
-            <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID,
-            WEB_SEARCH_V1_SCHEMA,
-        )),
-        "code.exec.v1" => Some((
-            <code_exec_v1_capnp::code_exec_v1::Client as HasTypeId>::TYPE_ID,
-            CODE_EXEC_V1_SCHEMA,
-        )),
-        _ => None,
-    }
+// -- Schema registry --------------------------------------------------
+//
+// Interface name/id -> CGR schema bytes, backed by a process-global
+// registry instead of a compile-time `match`. It's seeded once with the
+// schemas compiled into this crate (built-ins below), and `register_schema`
+// lets the platform add more at runtime — e.g. schemas a grain ships in
+// its SessionBootstrap handshake (phase 2), so a third-party interface
+// becomes offerable/introspectable without recompiling platformd.
+//
+// `schema_for_interface{,_id}` keep returning `&'static [u8]`: built-in
+// bytes are already `'static`, and runtime-registered bytes are leaked
+// once (a bounded, intentional leak — each interface is registered at
+// most once and its schema lives for the whole process). This keeps
+// every call site byte-for-byte identical to the old free functions.
+
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
+struct SchemaEntry {
+    id: u64,
+    bytes: &'static [u8],
 }
 
-/// Reverse of `schema_for_interface`: look up the CGR bytes for a
-/// known interface by its capnp type id. Used by callers that get a
-/// cap back from a method (typed `:Capability` field) and need its
-/// schema bytes to package it as an OpaqueCap for downstream peers.
-/// Returns None if the platform doesn't know this interface.
-pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
-    use capnp::traits::HasTypeId;
-    if id == <accept_cap_capnp::accept_cap::Client as HasTypeId>::TYPE_ID {
-        Some(ACCEPT_CAP_SCHEMA)
-    } else if id == <change_listener_capnp::change_listener::Client as HasTypeId>::TYPE_ID {
-        Some(CHANGE_LISTENER_SCHEMA)
-    } else if id == <grist_v1_capnp::grist_v1::Client as HasTypeId>::TYPE_ID {
-        Some(GRIST_V1_SCHEMA)
-    } else if id == <llm_chat_v1_capnp::llm_chat_v1::Client as HasTypeId>::TYPE_ID {
-        Some(LLM_CHAT_V1_SCHEMA)
-    } else if id == <memos_v1_capnp::memos_v1::Client as HasTypeId>::TYPE_ID {
-        Some(MEMOS_V1_SCHEMA)
-    } else if id == <rustpad_v1_capnp::rustpad_v1::Client as HasTypeId>::TYPE_ID {
-        Some(RUSTPAD_V1_SCHEMA)
-    } else if id == <saver_capnp::saver::Client as HasTypeId>::TYPE_ID {
-        Some(SAVER_SCHEMA)
-    } else if id == <schedule_v1_capnp::deliver::Client as HasTypeId>::TYPE_ID {
-        Some(SCHEDULE_V1_SCHEMA)
-    } else if id == <schedule_v1_capnp::schedule::Client as HasTypeId>::TYPE_ID {
-        Some(SCHEDULE_V1_SCHEMA)
-    } else if id == <text_writer_capnp::text_writer::Client as HasTypeId>::TYPE_ID {
-        Some(TEXT_WRITER_SCHEMA)
-    } else if id == <trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID {
-        Some(TRIGGER_V1_SCHEMA)
-    } else if id == <wave_v1_capnp::wave_v1::Client as HasTypeId>::TYPE_ID {
-        Some(WAVE_V1_SCHEMA)
-    } else if id == <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID {
-        Some(WEB_FETCH_V1_SCHEMA)
-    } else if id == <web_search_v1_capnp::web_search_v1::Client as HasTypeId>::TYPE_ID {
-        Some(WEB_SEARCH_V1_SCHEMA)
-    } else if id == <code_exec_v1_capnp::code_exec_v1::Client as HasTypeId>::TYPE_ID {
-        Some(CODE_EXEC_V1_SCHEMA)
-    } else {
-        None
+/// Every interface schema compiled into THIS crate, by name -> (id,
+/// bytes). This is the static build artifact: a grain in this workspace
+/// links `darude_wire`, so it can self-describe its provided interfaces
+/// from here at SessionBootstrap time (see runtime's SessionProvides).
+/// Unlike the registry below, this never changes and includes the
+/// app-defined interfaces too — a grain providing one needs its bytes.
+fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
+    static MAP: OnceLock<HashMap<&'static str, SchemaEntry>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        use capnp::traits::HasTypeId;
+        let mut m = HashMap::new();
+        macro_rules! compiled {
+            ($name:literal, $client:ty, $bytes:expr) => {
+                m.insert($name, SchemaEntry { id: <$client as HasTypeId>::TYPE_ID, bytes: $bytes });
+            };
+        }
+        compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
+        compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
+        compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
+        compiled!("grist.v1", grist_v1_capnp::grist_v1::Client, GRIST_V1_SCHEMA);
+        compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
+        compiled!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
+        compiled!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
+        compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
+        compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
+        compiled!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
+        compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
+        compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
+        compiled!("wave.v1", wave_v1_capnp::wave_v1::Client, WAVE_V1_SCHEMA);
+        compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
+        compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
+        compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
+        m
+    })
+}
+
+/// Look up a compiled-in schema by interface name. Used by grains to
+/// self-describe their provided interfaces at handshake — independent of
+/// the runtime registry's state (which is platform knowledge, not the
+/// grain's). Returns the full compiled set, app interfaces included.
+pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
+    compiled().get(name).map(|e| (e.id, e.bytes))
+}
+
+/// Interface names the PLATFORM seeds its registry with at startup: the
+/// platform's own infrastructure + the services platformd itself speaks
+/// or introspects. Interfaces defined by a single app (cap_echo, wave,
+/// rustpad) are deliberately omitted — the platform learns them only when
+/// a grain ships them in its handshake (register_schema), which proves
+/// platformd doesn't depend on app schemas being compiled into it.
+/// (change_listener stays: it's referenced by the cap-param annotation's
+/// id->name mapping, not provided by a single app.)
+const PLATFORM_SEEDED: &[&str] = &[
+    "accept_cap.v1",
+    "change_listener.v1",
+    "grist.v1",
+    "llm.chat.v1",
+    "memos.v1",
+    "saver.v1",
+    "deliver.v1",
+    "schedule.v1",
+    "text_writer.v1",
+    "trigger.v1",
+    "web.fetch.v1",
+    "web.search.v1",
+    "code.exec.v1",
+];
+
+struct Registry {
+    by_name: HashMap<String, SchemaEntry>,
+}
+
+fn registry() -> &'static RwLock<Registry> {
+    static REG: OnceLock<RwLock<Registry>> = OnceLock::new();
+    REG.get_or_init(|| {
+        let mut by_name = HashMap::new();
+        for name in PLATFORM_SEEDED {
+            if let Some(e) = compiled().get(name) {
+                by_name.insert(name.to_string(), SchemaEntry { id: e.id, bytes: e.bytes });
+            }
+        }
+        RwLock::new(Registry { by_name })
+    })
+}
+
+/// Register an interface's CGR schema bytes at runtime, keyed by name +
+/// type id. Idempotent: re-registering the same name is a no-op (the
+/// first registration wins, so a built-in can't be shadowed). The bytes
+/// are leaked to `'static` so lookups can hand them out as `&'static`;
+/// callers pass owned `Vec<u8>` (e.g. from a grain's handshake) and
+/// transfer ownership.
+pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
+    let mut reg = registry().write().unwrap();
+    if reg.by_name.contains_key(name) {
+        return;
     }
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
+}
+
+/// Map an interface name (the same string used in manifest `requires:`
+/// and `provides:`) to its capnp type id and CGR schema bytes. Powerbox
+/// uses this to fill OpaqueCap.interfaceId + OpaqueCap.schema when vending
+/// a cap. None for interfaces the platform doesn't know about.
+pub fn schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
+    let reg = registry().read().unwrap();
+    reg.by_name.get(name).map(|e| (e.id, e.bytes))
+}
+
+/// Every interface name currently in the registry. Order is unspecified
+/// (it's a hash map); callers that need determinism should sort.
+pub fn known_interfaces() -> Vec<String> {
+    let reg = registry().read().unwrap();
+    reg.by_name.keys().cloned().collect()
+}
+
+/// Reverse lookup: map a capnp interface type id back to its registered
+/// name. Used when introspecting a cap-typed method parameter — the form
+/// needs the interface NAME the field wants. None if unknown.
+pub fn interface_name_for_id(id: u64) -> Option<String> {
+    let reg = registry().read().unwrap();
+    reg.by_name
+        .iter()
+        .find(|(_, e)| e.id == id)
+        .map(|(name, _)| name.clone())
+}
+
+/// Reverse of `schema_for_interface`: look up CGR bytes by type id. Used
+/// by callers that get a cap back from a method (typed `:Capability`
+/// field) and need its schema bytes to package it as an OpaqueCap. None
+/// if the platform doesn't know this interface.
+pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
+    let reg = registry().read().unwrap();
+    reg.by_name.values().find(|e| e.id == id).map(|e| e.bytes)
 }
 
 #[cfg(test)]
@@ -266,5 +313,51 @@ mod tests {
         assert!(!schema.is_empty(), "CGR bytes must ship in the OpaqueCap");
         // Unknown interfaces stay None.
         assert!(schema_for_interface("nope.v1").is_none());
+    }
+
+    #[test]
+    fn app_interfaces_compiled_but_not_platform_seeded() {
+        // The split: an app-defined interface (wave.v1) is in the compiled
+        // map (so a grain can self-describe it) but NOT in the platform's
+        // registry seed — the platform only learns it from a handshake.
+        // This is what proves platformd doesn't depend on app schemas
+        // being seeded into it.
+        assert!(compiled_schema_for_interface("wave.v1").is_some());
+        assert!(compiled_schema_for_interface("cap_echo.v1").is_some());
+        assert!(compiled_schema_for_interface("rustpad.v1").is_some());
+        // Not in the registry until a grain ships it.
+        assert!(schema_for_interface("wave.v1").is_none());
+        assert!(schema_for_interface("cap_echo.v1").is_none());
+        assert!(schema_for_interface("rustpad.v1").is_none());
+        // Platform-own interfaces ARE seeded.
+        assert!(schema_for_interface("trigger.v1").is_some());
+        assert!(schema_for_interface("accept_cap.v1").is_some());
+    }
+
+    #[test]
+    fn register_schema_adds_runtime_interface_and_is_idempotent() {
+        // A schema not compiled into this crate (e.g. one a grain ships
+        // in its handshake) becomes resolvable by name + id after
+        // registration — the phase-2 path.
+        let id = 0x1234_5678_9abc_def0;
+        assert!(schema_for_interface("thirdparty.v1").is_none());
+        register_schema("thirdparty.v1", id, vec![1, 2, 3]);
+        let (got_id, bytes) = schema_for_interface("thirdparty.v1").expect("registered");
+        assert_eq!(got_id, id);
+        assert_eq!(bytes, &[1, 2, 3]);
+        assert_eq!(schema_for_interface_id(id), Some(&[1u8, 2, 3][..]));
+        assert_eq!(interface_name_for_id(id).as_deref(), Some("thirdparty.v1"));
+        // Re-registering the same name is a no-op (first registration
+        // wins; a built-in can't be shadowed).
+        register_schema("thirdparty.v1", 0xdead, vec![9, 9]);
+        assert_eq!(schema_for_interface("thirdparty.v1").unwrap().0, id);
+    }
+
+    #[test]
+    fn builtins_cannot_be_shadowed() {
+        // Registering over a compiled-in name leaves the built-in intact.
+        let (orig_id, _) = schema_for_interface("web.fetch.v1").unwrap();
+        register_schema("web.fetch.v1", 0xbad, vec![0]);
+        assert_eq!(schema_for_interface("web.fetch.v1").unwrap().0, orig_id);
     }
 }

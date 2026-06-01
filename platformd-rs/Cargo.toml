@@ -17,6 +17,7 @@ members = [
     "crates/apps/web-fetch",
     "crates/apps/web-search",
     "crates/apps/code-exec",
+    "crates/apps/cap-echo",
     "crates/compose-runner",
 ]
 

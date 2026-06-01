@@ -72,6 +72,33 @@ pub enum SupervisorCmd {
         offerer_username: Option<String>,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Console: list the introspectable methods (with param JSON
+    /// schemas) of the interfaces a grain provides. Pure schema work,
+    /// but runs on the LocalSet because SchemaCache is !Send. The HTTP
+    /// layer awaits the JSON result.
+    ListMethods {
+        grain_id: String,
+        respond: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    /// Console: invoke one method on a grain's provided cap with
+    /// JSON-encoded params, returning the result as JSON. Resolves the
+    /// cap under `principal` (so the call audits as that user), waking
+    /// the grain if needed.
+    InvokeMethod {
+        grain_id: String,
+        interface: String,
+        method: String,
+        params: serde_json::Value,
+        principal: crate::rpc::session_pool::PrincipalKey,
+        rights: Vec<String>,
+        /// The caller's access-grant cap id (anchors the audit/sever
+        /// caretaker), or None for an owner.
+        authority_cap_id: Option<String>,
+        /// The calling user's id — used to authorize cap-typed params
+        /// (the user must have access to any grain a cap reference names).
+        user_id: String,
+        respond: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 #[derive(Clone)]

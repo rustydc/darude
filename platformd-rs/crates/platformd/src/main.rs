@@ -88,11 +88,23 @@ async fn run() -> Result<()> {
     }
 
     // Schedule sweep: fire scheduled triggers as they come due. Sleeps
-    // until the next fire_at; the clock half of the trigger system.
+    // until the next fire_at; the clock half of the trigger system. A
+    // Notify lets schedule_trigger inserts (which happen on other
+    // threads, via the HTTP handler or the grain-facing Schedule cap)
+    // wake the sweep immediately instead of waiting for the next poll.
     {
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        // Bridge the broker's ScheduledTriggerAdded event to the Notify.
+        // on_event listeners are Send + Sync; Notify is too.
+        let wake_for_listener = wake.clone();
+        broker.on_event(move |ev| {
+            if matches!(ev, darude_broker::BrokerEvent::ScheduledTriggerAdded { .. }) {
+                wake_for_listener.notify_one();
+            }
+        });
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
-            sup.schedule_sweep_loop().await;
+            sup.schedule_sweep_loop(wake).await;
         });
     }
 
@@ -183,6 +195,73 @@ async fn run() -> Result<()> {
                             let _ = respond.send(r);
                         });
                     }
+                    state::SupervisorCmd::ListMethods { grain_id, respond } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            // Open the grain's session first so it ships
+                            // its provided interfaces' schemas (which the
+                            // platform may not have compiled in) into the
+                            // wire registry before we introspect them.
+                            // Best-effort: a grain with no recorded owner
+                            // or that won't start just yields whatever
+                            // schemas are already registered.
+                            if let Err(e) = sup.open_owner_session(&grain_id).await {
+                                tracing::warn!(grain = %grain_id, "list_methods: open session: {e}");
+                            }
+                            let r = (|| {
+                                let (m, gid) =
+                                    rpc::offer::read_manifest_and_grain_for_instance(
+                                        &sup.db(),
+                                        &grain_id,
+                                    )?;
+                                let grain = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                                let provides: Vec<String> = grain
+                                    .provides
+                                    .iter()
+                                    .map(|p| p.interface.clone())
+                                    .collect();
+                                rpc::console::list_methods(&provides)
+                            })()
+                            .map_err(|e: anyhow::Error| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
+                    state::SupervisorCmd::InvokeMethod {
+                        grain_id,
+                        interface,
+                        method,
+                        params,
+                        principal,
+                        rights,
+                        authority_cap_id,
+                        user_id,
+                        respond,
+                    } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                                std::rc::Rc::new(supervisor::SupervisorStarter {
+                                    sup: sup.clone(),
+                                });
+                            let r = rpc::console::invoke_method(
+                                &grain_id,
+                                &interface,
+                                &method,
+                                &params,
+                                principal,
+                                rights,
+                                authority_cap_id,
+                                &user_id,
+                                sup.db(),
+                                sup.broker(),
+                                sup.sessions(),
+                                starter,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
                 }
             }
         });
@@ -232,6 +311,10 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/llm-enforcer",
         "platformd-rs/crates/apps/llm-fake",
         "platformd-rs/crates/apps/basic-chat",
+        // cap-echo — hidden test grain exercising the console's
+        // cap-param delegation (echo(llm, prompt) calls chat()
+        // through the passed cap).
+        "platformd-rs/crates/apps/cap-echo",
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",

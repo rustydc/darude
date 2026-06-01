@@ -32,15 +32,45 @@ pub use darude_wire::session_capnp::session_bootstrap;
 /// response.
 #[derive(Default)]
 pub struct SessionProvides {
-    pub entries: Vec<(String, Box<dyn ClientHook>)>,
+    /// (name, hook, interface_id, schema_bytes). The id + schema are
+    /// attached so platformd can introspect/offer the interface without
+    /// compiling it in; `add` auto-fills them from the wire schema
+    /// registry by name (empty when the name is unknown to this grain's
+    /// linked schemas — fine for platform-known interfaces).
+    pub entries: Vec<(String, Box<dyn ClientHook>, u64, Vec<u8>)>,
 }
 
 impl SessionProvides {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Add a provided interface. The interface's type id + CGR schema
+    /// bytes are looked up from the wire schema registry by `name` and
+    /// shipped in the handshake, so the platform can register them.
     pub fn add(mut self, name: impl Into<String>, hook: Box<dyn ClientHook>) -> Self {
-        self.entries.push((name.into(), hook));
+        let name = name.into();
+        // Self-describe from the COMPILED schemas (the build artifact this
+        // grain links), not the platform's runtime registry — a grain
+        // knows its own interface's bytes regardless of what platformd has
+        // registered. This is what lets an app interface that platformd
+        // doesn't seed still ship its schema at handshake.
+        let (id, schema) = darude_wire::compiled_schema_for_interface(&name)
+            .map(|(id, bytes)| (id, bytes.to_vec()))
+            .unwrap_or((0, Vec::new()));
+        self.entries.push((name, hook, id, schema));
+        self
+    }
+    /// Add a provided interface with explicit schema bytes — for a grain
+    /// whose interface isn't in `darude_wire` (a true third party). The
+    /// grain supplies its own compiled CGR bytes + type id.
+    pub fn add_with_schema(
+        mut self,
+        name: impl Into<String>,
+        hook: Box<dyn ClientHook>,
+        interface_id: u64,
+        schema: Vec<u8>,
+    ) -> Self {
+        self.entries.push((name.into(), hook, interface_id, schema));
         self
     }
 }
@@ -232,9 +262,13 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
                 .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
             let mut provides_builder =
                 results.get().init_provides(provides.entries.len() as u32);
-            for (i, (name, hook)) in provides.entries.into_iter().enumerate() {
+            for (i, (name, hook, id, schema)) in provides.entries.into_iter().enumerate() {
                 let mut entry = provides_builder.reborrow().get(i as u32);
                 entry.set_name(&name);
+                entry.set_interface_id(id);
+                if !schema.is_empty() {
+                    entry.set_schema(&schema);
+                }
                 entry.get_cap().set_as_capability(hook);
             }
             Ok(())

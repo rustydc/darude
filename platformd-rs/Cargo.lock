@@ -474,6 +474,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-cap-echo"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-code-exec"
 version = "0.0.0"
 dependencies = [
@@ -627,10 +641,12 @@ name = "darude-runtime"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "darude-wire",
  "futures",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

@@ -18,6 +18,16 @@ pub mod introspect;
 /// same machinery as OpaqueCap tool arguments.
 pub mod trigger;
 
+/// Lower a capnp param/result struct to JSON Schema. Shared by the LLM
+/// provider (OpenAI tool defs) and the platform console (HTML forms).
+pub mod tool_schema;
+
+/// JSON <-> neutral `Value` conversion. `json_to_value` is schema-
+/// directed (JSON flattens int/uint/float); `value_to_json` renders a
+/// result tree (caps become a placeholder). Used by the platform console
+/// to marshal form input and render results.
+pub mod json_value;
+
 /// Grain-side SessionBootstrap server. Listens on
 /// `DARUDE_SESSION_SOCKET` and runs an RpcSystem per accepted
 /// connection, calling a grain-supplied factory to build the

@@ -861,30 +861,40 @@ impl Supervisor {
     }
 
     /// Background sweep: fire scheduled triggers as they come due. The
-    /// clock twin of `hibernation_sweep_loop`, but it sleeps until the
-    /// next `fire_at` (not a fixed interval) so alarms land on time
-    /// without a tight poll. A short floor keeps a tipple of new
-    /// schedules from busy-looping, and the cap bounds how long we sleep
-    /// when the table is empty (so freshly-inserted rows are noticed).
+    /// clock twin of `hibernation_sweep_loop`. It sleeps until the next
+    /// `fire_at`, then fires due rows. `wake` is poked by a broker
+    /// listener whenever a row is inserted (on another thread, via the
+    /// HTTP handler or the grain-facing Schedule cap), so a
+    /// just-scheduled trigger fires on time instead of waiting out a
+    /// sleep computed before it existed. `BACKSTOP` bounds the sleep so
+    /// the loop re-reads the table periodically even if a wake is ever
+    /// missed (belt-and-braces against wall-clock adjustments).
     ///
     /// Designed to be spawned once from main on the LocalSet.
-    pub async fn schedule_sweep_loop(self: Rc<Self>) {
+    pub async fn schedule_sweep_loop(self: Rc<Self>, wake: Arc<tokio::sync::Notify>) {
         const FLOOR: Duration = Duration::from_millis(250);
-        const EMPTY_CAP: Duration = Duration::from_secs(60);
+        const BACKSTOP: Duration = Duration::from_secs(60);
         loop {
             let now = now_millis();
             let sleep = match self.broker.next_scheduled_trigger_at() {
                 Ok(Some(next)) => {
                     let delta = (next - now).max(0) as u64;
-                    Duration::from_millis(delta).clamp(FLOOR, EMPTY_CAP)
+                    Duration::from_millis(delta).clamp(FLOOR, BACKSTOP)
                 }
-                Ok(None) => EMPTY_CAP,
+                Ok(None) => BACKSTOP,
                 Err(e) => {
                     tracing::warn!("schedule sweep: next_scheduled_trigger_at: {e}");
-                    EMPTY_CAP
+                    BACKSTOP
                 }
             };
-            tokio::time::sleep(sleep).await;
+            // Wake on the sooner of: the computed sleep elapsing, or a
+            // new row being inserted. A wake just re-reads the table on
+            // the next loop iteration (recomputing the sleep), so an
+            // insert of an imminent trigger fires it right away.
+            tokio::select! {
+                _ = tokio::time::sleep(sleep) => {}
+                _ = wake.notified() => {}
+            }
             self.schedule_sweep_once().await;
         }
     }
@@ -908,8 +918,9 @@ impl Supervisor {
             Rc::new(SupervisorStarter { sup: self.clone() });
         for row in due {
             let payload = decode_trigger_payload(row.payload.as_deref());
-            let fired = crate::rpc::triggers::deliver(
+            let fired = crate::rpc::triggers::invoke_saved(
                 &row.token,
+                row.method.as_deref(),
                 &payload,
                 &self.db,
                 &self.broker,
@@ -1614,12 +1625,12 @@ mod tests {
 
             // A due one-shot whose token resolves to no grain → pruned.
             sup.broker
-                .schedule_trigger("dead-token", None, 1, None, "owner", None)
+                .schedule_trigger("dead-token", None, None, 1, None, "owner", None)
                 .unwrap();
             // A far-future row → untouched by this sweep.
             let future = now_millis() + 60_000;
             sup.broker
-                .schedule_trigger("later-token", None, future, None, "owner", None)
+                .schedule_trigger("later-token", None, None, future, None, "owner", None)
                 .unwrap();
 
             sup.schedule_sweep_once().await;
