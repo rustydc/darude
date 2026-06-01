@@ -96,6 +96,13 @@ export GRIST_ORG_IN_PATH=false
 # "false" and keeps the install in service.
 export GRIST_IN_SERVICE=true
 
+# Single-document grain. Our 01-darude-single-document patch makes the
+# Grist home page redirect to this one doc; it reads the doc id from the
+# file named here, per request, since the id isn't known until start.sh
+# provisions the doc (section 4) after the server is already up. Exported
+# before launch so the server process inherits it.
+export DARUDE_GRIST_DOC_ID_FILE=/darude/state/.doc-id
+
 # Formula sandbox: the grain's bwrap is the isolation. Setting
 # `unsandboxed` here tells Grist's python invoker to spawn the
 # formula process directly, no nested gvisor/pynbox required.
@@ -161,8 +168,10 @@ rm -f "$DARUDE_HTTP_SOCKET"
 SOCAT_PID=$!
 
 # --- 4. ensure the doc exists, resolve its id ---
-DOC_ID_FILE="/darude/state/.doc-id"
-DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
+# Same path the home-page redirect patch reads (exported above), so the
+# writer here and the reader there can't drift apart.
+DOC_ID_FILE="$DARUDE_GRIST_DOC_ID_FILE"
+DOC_NAME="${DARUDE_GRAIN_NAME:-Default}"
 
 # Binding :$PORT only means the listener is up; on first boot Grist is
 # still running its home-db migrations and the REST API can 404/503 or

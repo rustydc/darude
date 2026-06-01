@@ -45,6 +45,21 @@ fi
 
 cd "$TARGET"
 
+# Apply our local patches (idempotent). These touch TypeScript under
+# app/, so they must land before the build below recompiles to _build.
+# git apply --reverse --check first, so a re-run over an already-patched
+# checkout (without GRIST_CLEAN) is a no-op instead of a hard failure.
+if compgen -G "../patches/*.patch" >/dev/null; then
+  for p in ../patches/*.patch; do
+    if git apply --reverse --check "$p" 2>/dev/null; then
+      echo "grist: patch already applied: $(basename "$p")"
+    else
+      echo "grist: applying patch: $(basename "$p")"
+      git apply "$p"
+    fi
+  done
+fi
+
 echo "grist: installing node deps (this is slow)..."
 # Bypass corepack's project-pin search. corepack walks up from
 # cwd looking for the nearest package.json with a

@@ -1,0 +1,35 @@
+diff --git a/app/server/lib/FlexServer.ts b/app/server/lib/FlexServer.ts
+index bb1424b..532b208 100644
+--- a/app/server/lib/FlexServer.ts
++++ b/app/server/lib/FlexServer.ts
+@@ -1257,6 +1257,30 @@ export class FlexServer implements GristServer {
+       expressWrap(async (req, res, next) => {
+         const mreq = req as RequestWithLogin;
+         const user = getUser(req);
++        // darude: single-document grain. This Grist instance hosts
++        // exactly one doc, so the home / doc-list page is meaningless
++        // here -- send every visit to the org root straight to that
++        // doc. start.sh creates the doc after this server binds its
++        // port and records its id in the file named by
++        // DARUDE_GRIST_DOC_ID_FILE; we read that file per request (it
++        // is tiny) rather than at launch, because the id is not known
++        // when this process starts. Requests for the doc itself arrive
++        // under /doc/... or /<docId>/..., never "/", so this fires only
++        // on the home page and cannot loop. Until the file exists (the
++        // brief startup window before the doc is created) we fall
++        // through to the normal home page.
++        const darudeDocIdFile = process.env.DARUDE_GRIST_DOC_ID_FILE;
++        if (darudeDocIdFile && (mreq.path === "/" || mreq.path === "")) {
++          let darudeDocId = "";
++          try {
++            darudeDocId = fse.readFileSync(darudeDocIdFile, "utf8").trim();
++          } catch (e) {
++            // doc not provisioned yet; show the normal page this once.
++          }
++          if (darudeDocId) {
++            return res.redirect(this.getMergedOrgUrl(mreq, `/doc/${darudeDocId}`));
++          }
++        }
+         if (user?.isFirstTimeUser) {
+           log.debug(`welcoming user: ${user.name}`);
+           // Reset isFirstTimeUser flag.
