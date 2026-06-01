@@ -38,8 +38,8 @@ interface LlmChatV1 extends(Persistent) {
   # tool_call reaches the underlying caretaker tagged with whatever
   # display_tag the agent cap was minted under. So an agent cap
   # minted as `withTag("alice [agent]")` and given a wave cap
-  # tagged `withParticipant("alice@local.net")` produces audit
-  # rows attributing the writes to alice [agent].
+  # bound to participant `alice@local.net` produces audit rows
+  # attributing the writes to alice [agent].
   agent @1 (req :AgentRequest) -> (resp :AgentResponse);
 
   # Streaming variant of agent(). Same semantics — the model loops

@@ -413,8 +413,9 @@ impl Supervisor {
         }
         // Owner identity (the username, not the opaque id) so an app
         // can bind incoming caps to its owner where the cap's
-        // interface has a per-user attribution method (e.g. wave.v1's
-        // withParticipant). Absent for grains with no owner row.
+        // interface attributes per user (e.g. wave.v1 binds the
+        // participant at session handshake). Absent for grains with
+        // no owner row.
         if let Ok(Some(owner_id)) = crate::owners::get_owner(&self.db, &row.id) {
             if let Ok(Some(user)) = crate::users::get_user_by_id(&self.db, &owner_id) {
                 env.push(("DARUDE_GRAIN_OWNER".into(), user.handle));
