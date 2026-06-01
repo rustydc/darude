@@ -150,14 +150,8 @@ pub async fn invoke_saved(
     let Some(row) = broker.restore_sturdy_ref_privileged(token)? else {
         return Ok(false);
     };
-    // Restore (and wake the target grain) FIRST: opening its session
-    // registers the interface's schema in the wire registry, which —
-    // after a platformd restart that dropped the in-memory registration
-    // for a third-party interface — is what makes the schema_for_interface
-    // lookup below succeed.
-    let Some(hook) = restore_for_fire(token, db, broker, sessions, starter).await? else {
-        return Ok(false);
-    };
+    // The interface schema comes from the (rehydrated) registry; no need
+    // to contact the grain just to resolve the method.
     let Some((iface_id, schema_bytes)) = darude_wire::schema_for_interface(&row.interface) else {
         tracing::warn!(interface = %row.interface, "invoke_saved: interface not introspectable");
         return Ok(false);
@@ -173,6 +167,10 @@ pub async fn invoke_saved(
         cache.struct_schema(minfo.param_type_id),
         cache.struct_schema(minfo.result_type_id),
     ) else {
+        return Ok(false);
+    };
+    // Restore (waking the target grain) to get the live cap to call.
+    let Some(hook) = restore_for_fire(token, db, broker, sessions, starter).await? else {
         return Ok(false);
     };
     match dynamic_call(&*hook, iface_id, minfo, param_schema, result_schema, params).await {

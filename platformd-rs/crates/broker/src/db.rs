@@ -62,6 +62,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (12, "0012_drop_capabilities_interface.sql", include_str!("../migrations/0012_drop_capabilities_interface.sql")),
     (13, "0013_scheduled_triggers.sql", include_str!("../migrations/0013_scheduled_triggers.sql")),
     (14, "0014_scheduled_trigger_method.sql", include_str!("../migrations/0014_scheduled_trigger_method.sql")),
+    (15, "0015_interface_schemas.sql", include_str!("../migrations/0015_interface_schemas.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

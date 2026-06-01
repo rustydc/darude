@@ -190,18 +190,6 @@ pub async fn offer_cap(
         },
         _ => PrincipalKey::anonymous(),
     };
-    // Open the source grain's session first so it registers the schema
-    // for the interface being offered. The platform only seeds its own
-    // interfaces; an app interface (wave, etc.) is learned here, on first
-    // contact, before the schema_for_interface lookup below. Best-effort:
-    // if the source won't open, the lookup falls back to whatever's
-    // registered and errors cleanly if still unknown.
-    if let Err(e) = sessions
-        .get_or_open(&source, &source_principal, &[], &starter)
-        .await
-    {
-        tracing::warn!(source = %source, "offer: open source session for schema: {e}");
-    }
     let lp = super::lazy_provider::LazyProvider::direct(
         source.clone(),
         primary_iface.clone(),
@@ -344,11 +332,10 @@ pub async fn replay_auto_offers_for_target(
             },
             _ => PrincipalKey::anonymous(),
         };
-        // Open the source session (wakes the grain AND registers its
-        // interface schema, which the platform may not seed for an app
-        // interface). The receiver's first call would wake it anyway;
-        // doing it here surfaces a clear error and makes the schema
-        // lookup below succeed for not-yet-seen interfaces.
+        // Open the source session: replay routes the offered cap through
+        // the source grain, so it has to be running. (The receiver's
+        // first call would wake it anyway; doing it here surfaces a clear
+        // error if the source is gone.)
         if let Err(e) = sessions
             .get_or_open(&source, &source_principal, &[], &starter)
             .await

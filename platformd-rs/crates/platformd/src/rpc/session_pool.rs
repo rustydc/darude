@@ -128,6 +128,10 @@ pub struct SessionPool {
     data_dir: PathBuf,
     entries: RefCell<HashMap<SessionKey, Rc<SessionEntry>>>,
     requires_resolver: RefCell<Rc<dyn RequiresResolver>>,
+    /// Broker handle, used to persist interface schemas a grain declares
+    /// at handshake so the wire registry can rehydrate at boot. None in
+    /// standalone test pools that don't exercise schema persistence.
+    broker: Option<std::sync::Arc<darude_broker::Broker>>,
 }
 
 impl SessionPool {
@@ -136,6 +140,17 @@ impl SessionPool {
             data_dir,
             entries: RefCell::new(HashMap::new()),
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+            broker: None,
+        }
+    }
+
+    /// Pool that persists grain-declared interface schemas via `broker`.
+    pub fn with_broker(data_dir: PathBuf, broker: std::sync::Arc<darude_broker::Broker>) -> Self {
+        Self {
+            data_dir,
+            entries: RefCell::new(HashMap::new()),
+            requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+            broker: Some(broker),
         }
     }
 
@@ -195,7 +210,7 @@ impl SessionPool {
             .resolve_for(grain_id, principal, rights)
             .await
             .with_context(|| format!("resolve requires for {grain_id}"))?;
-        let entry = open_session(&sock_path, principal, rights, requires)
+        let entry = open_session(&sock_path, principal, rights, requires, self.broker.as_ref())
             .await
             .with_context(|| {
                 format!(
@@ -229,6 +244,7 @@ async fn open_session(
     principal: &PrincipalKey,
     rights: &[String],
     requires: Vec<(String, Box<dyn ClientHook>)>,
+    broker: Option<&std::sync::Arc<darude_broker::Broker>>,
 ) -> Result<SessionEntry> {
     let stream = tokio::net::UnixStream::connect(sock_path)
         .await
@@ -274,15 +290,22 @@ async fn open_session(
     for i in 0..provides_reader.len() {
         let p = provides_reader.get(i);
         let name = p.get_name()?.to_str()?.to_string();
-        // Register the interface's schema (shipped by the grain in the
-        // handshake) so the platform can introspect/offer it without
-        // compiling it in. The registry is first-wins, so a built-in is
-        // never shadowed; a third-party interface becomes known here, on
-        // first contact.
+        // The grain declares its interface's schema (capnp type id + CGR
+        // bytes) in the handshake. Register it in the live wire registry
+        // and durably persist it, so the platform can introspect/offer
+        // the interface without compiling it in — and after a restart,
+        // without having to contact the grain again (the registry
+        // rehydrates from the broker at boot). First-wins in the registry
+        // keeps a built-in from being shadowed.
         let iface_id = p.get_interface_id();
         let schema = p.get_schema()?;
         if iface_id != 0 && !schema.is_empty() {
             darude_wire::register_schema(&name, iface_id, schema.to_vec());
+            if let Some(b) = broker {
+                if let Err(e) = b.record_interface_schema(&name, iface_id, schema) {
+                    tracing::warn!(interface = %name, "persist interface schema: {e}");
+                }
+            }
         }
         // Cap field is untyped :Capability; the AnyPointer→Cap fix
         // applies on both sides, so this just works.

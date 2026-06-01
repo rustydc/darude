@@ -148,7 +148,7 @@ impl Supervisor {
         public_scheme: String,
         public_host: String,
     ) -> Self {
-        let sessions = Rc::new(SessionPool::new(data_dir.clone()));
+        let sessions = Rc::new(SessionPool::with_broker(data_dir.clone(), broker.clone()));
         Self {
             db,
             broker,
