@@ -71,6 +71,21 @@ export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
 export GRIST_SINGLE_ORG="$OWNER_HANDLE"
 export GRIST_ORG_IN_PATH=false
 
+# Disable Grist's first-run "setup gate". On first boot Grist's
+# ActivationsManager writes GRIST_IN_SERVICE="false" (plus a random
+# GRIST_BOOT_KEY) into the activation record in the home DB; with the
+# install "out of service", FlexServer.addSetupGate redirects every
+# non-admin browser request to /boot to demand that boot key + an admin
+# email. That gate exists to lock a fresh self-hosted install until an
+# operator with server-log access claims it — but here *we* are the
+# operator, provisioning Grist programmatically behind forward-auth, so
+# the gate is redundant and just blocks the grain.
+#
+# AppSettings reads process.env before the DB-persisted prefs (first
+# match wins), so a process-env value here overrides the persisted
+# "false" and keeps the install in service.
+export GRIST_IN_SERVICE=true
+
 # Formula sandbox: the grain's bwrap is the isolation. Setting
 # `unsandboxed` here tells Grist's python invoker to spawn the
 # formula process directly, no nested gvisor/pynbox required.
