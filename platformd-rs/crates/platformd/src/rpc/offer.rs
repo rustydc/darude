@@ -190,6 +190,18 @@ pub async fn offer_cap(
         },
         _ => PrincipalKey::anonymous(),
     };
+    // Open the source grain's session first so it registers the schema
+    // for the interface being offered. The platform only seeds its own
+    // interfaces; an app interface (wave, etc.) is learned here, on first
+    // contact, before the schema_for_interface lookup below. Best-effort:
+    // if the source won't open, the lookup falls back to whatever's
+    // registered and errors cleanly if still unknown.
+    if let Err(e) = sessions
+        .get_or_open(&source, &source_principal, &[], &starter)
+        .await
+    {
+        tracing::warn!(source = %source, "offer: open source session for schema: {e}");
+    }
     let lp = super::lazy_provider::LazyProvider::direct(
         source.clone(),
         primary_iface.clone(),
@@ -325,12 +337,23 @@ pub async fn replay_auto_offers_for_target(
                 continue;
             }
         };
-        // Bring the source up if hibernated — offered caps route
-        // through it, so the receiver's first call would wake it
-        // anyway. Doing it here gives a clearer error if the source
-        // is gone.
-        if let Err(e) = starter.ensure_running(&source).await {
-            tracing::warn!(target = %target, source = %source, "replay: ensure_running: {e}");
+        let source_principal = match row.offerer_username.as_deref() {
+            Some(u) if !u.is_empty() => PrincipalKey {
+                username: u.to_string(),
+                display_name: lookup_display_name(db, u).unwrap_or_default(),
+            },
+            _ => PrincipalKey::anonymous(),
+        };
+        // Open the source session (wakes the grain AND registers its
+        // interface schema, which the platform may not seed for an app
+        // interface). The receiver's first call would wake it anyway;
+        // doing it here surfaces a clear error and makes the schema
+        // lookup below succeed for not-yet-seen interfaces.
+        if let Err(e) = sessions
+            .get_or_open(&source, &source_principal, &[], &starter)
+            .await
+        {
+            tracing::warn!(target = %target, source = %source, "replay: open source session: {e}");
             continue;
         }
         let label = read_grain_id_for_instance(db, &source).unwrap_or_else(|_| source.clone());
@@ -340,13 +363,6 @@ pub async fn replay_auto_offers_for_target(
                 tracing::warn!(iface = %iface, "replay: no schema for interface");
                 continue;
             }
-        };
-        let source_principal = match row.offerer_username.as_deref() {
-            Some(u) if !u.is_empty() => PrincipalKey {
-                username: u.to_string(),
-                display_name: lookup_display_name(db, u).unwrap_or_default(),
-            },
-            _ => PrincipalKey::anonymous(),
         };
         let lp = super::lazy_provider::LazyProvider::direct(
             source.clone(),

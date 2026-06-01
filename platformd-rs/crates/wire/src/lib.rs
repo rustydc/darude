@@ -159,6 +159,74 @@ struct SchemaEntry {
     bytes: &'static [u8],
 }
 
+/// Every interface schema compiled into THIS crate, by name -> (id,
+/// bytes). This is the static build artifact: a grain in this workspace
+/// links `darude_wire`, so it can self-describe its provided interfaces
+/// from here at SessionBootstrap time (see runtime's SessionProvides).
+/// Unlike the registry below, this never changes and includes the
+/// app-defined interfaces too — a grain providing one needs its bytes.
+fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
+    static MAP: OnceLock<HashMap<&'static str, SchemaEntry>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        use capnp::traits::HasTypeId;
+        let mut m = HashMap::new();
+        macro_rules! compiled {
+            ($name:literal, $client:ty, $bytes:expr) => {
+                m.insert($name, SchemaEntry { id: <$client as HasTypeId>::TYPE_ID, bytes: $bytes });
+            };
+        }
+        compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
+        compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
+        compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
+        compiled!("grist.v1", grist_v1_capnp::grist_v1::Client, GRIST_V1_SCHEMA);
+        compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
+        compiled!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
+        compiled!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
+        compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
+        compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
+        compiled!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
+        compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
+        compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
+        compiled!("wave.v1", wave_v1_capnp::wave_v1::Client, WAVE_V1_SCHEMA);
+        compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
+        compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
+        compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
+        m
+    })
+}
+
+/// Look up a compiled-in schema by interface name. Used by grains to
+/// self-describe their provided interfaces at handshake — independent of
+/// the runtime registry's state (which is platform knowledge, not the
+/// grain's). Returns the full compiled set, app interfaces included.
+pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])> {
+    compiled().get(name).map(|e| (e.id, e.bytes))
+}
+
+/// Interface names the PLATFORM seeds its registry with at startup: the
+/// platform's own infrastructure + the services platformd itself speaks
+/// or introspects. Interfaces defined by a single app (cap_echo, wave,
+/// rustpad) are deliberately omitted — the platform learns them only when
+/// a grain ships them in its handshake (register_schema), which proves
+/// platformd doesn't depend on app schemas being compiled into it.
+/// (change_listener stays: it's referenced by the cap-param annotation's
+/// id->name mapping, not provided by a single app.)
+const PLATFORM_SEEDED: &[&str] = &[
+    "accept_cap.v1",
+    "change_listener.v1",
+    "grist.v1",
+    "llm.chat.v1",
+    "memos.v1",
+    "saver.v1",
+    "deliver.v1",
+    "schedule.v1",
+    "text_writer.v1",
+    "trigger.v1",
+    "web.fetch.v1",
+    "web.search.v1",
+    "code.exec.v1",
+];
+
 struct Registry {
     by_name: HashMap<String, SchemaEntry>,
 }
@@ -166,35 +234,12 @@ struct Registry {
 fn registry() -> &'static RwLock<Registry> {
     static REG: OnceLock<RwLock<Registry>> = OnceLock::new();
     REG.get_or_init(|| {
-        use capnp::traits::HasTypeId;
         let mut by_name = HashMap::new();
-        // The platform's built-in schemas, compiled into this crate.
-        // (Phase 3 will trim app-specific entries once grains ship their
-        // own schemas via the handshake.)
-        macro_rules! seed {
-            ($name:literal, $client:ty, $bytes:expr) => {
-                by_name.insert(
-                    $name.to_string(),
-                    SchemaEntry { id: <$client as HasTypeId>::TYPE_ID, bytes: $bytes },
-                );
-            };
+        for name in PLATFORM_SEEDED {
+            if let Some(e) = compiled().get(name) {
+                by_name.insert(name.to_string(), SchemaEntry { id: e.id, bytes: e.bytes });
+            }
         }
-        seed!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
-        seed!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
-        seed!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
-        seed!("grist.v1", grist_v1_capnp::grist_v1::Client, GRIST_V1_SCHEMA);
-        seed!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
-        seed!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
-        seed!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
-        seed!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
-        seed!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
-        seed!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
-        seed!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
-        seed!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
-        seed!("wave.v1", wave_v1_capnp::wave_v1::Client, WAVE_V1_SCHEMA);
-        seed!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
-        seed!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
-        seed!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
         RwLock::new(Registry { by_name })
     })
 }
@@ -268,6 +313,25 @@ mod tests {
         assert!(!schema.is_empty(), "CGR bytes must ship in the OpaqueCap");
         // Unknown interfaces stay None.
         assert!(schema_for_interface("nope.v1").is_none());
+    }
+
+    #[test]
+    fn app_interfaces_compiled_but_not_platform_seeded() {
+        // The split: an app-defined interface (wave.v1) is in the compiled
+        // map (so a grain can self-describe it) but NOT in the platform's
+        // registry seed — the platform only learns it from a handshake.
+        // This is what proves platformd doesn't depend on app schemas
+        // being seeded into it.
+        assert!(compiled_schema_for_interface("wave.v1").is_some());
+        assert!(compiled_schema_for_interface("cap_echo.v1").is_some());
+        assert!(compiled_schema_for_interface("rustpad.v1").is_some());
+        // Not in the registry until a grain ships it.
+        assert!(schema_for_interface("wave.v1").is_none());
+        assert!(schema_for_interface("cap_echo.v1").is_none());
+        assert!(schema_for_interface("rustpad.v1").is_none());
+        // Platform-own interfaces ARE seeded.
+        assert!(schema_for_interface("trigger.v1").is_some());
+        assert!(schema_for_interface("accept_cap.v1").is_some());
     }
 
     #[test]

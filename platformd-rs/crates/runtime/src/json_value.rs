@@ -286,8 +286,10 @@ mod tests {
     // wave.v1.listen(listener :ChangeListener) — its param struct has a
     // single typed-cap field, the real shape a cap resolver handles.
     fn listen_params_schema() -> (SchemaCache, StructSchema) {
+        // wave.v1 is an app interface (not platform-seeded), so use the
+        // compiled-in bytes directly rather than the runtime registry.
         let (iface_id, bytes) =
-            darude_wire::schema_for_interface("wave.v1").expect("known interface");
+            darude_wire::compiled_schema_for_interface("wave.v1").expect("compiled");
         let cache = SchemaCache::new();
         cache.load(bytes).unwrap();
         let info = cache.interface(iface_id).unwrap();

@@ -49,7 +49,12 @@ impl SessionProvides {
     /// shipped in the handshake, so the platform can register them.
     pub fn add(mut self, name: impl Into<String>, hook: Box<dyn ClientHook>) -> Self {
         let name = name.into();
-        let (id, schema) = darude_wire::schema_for_interface(&name)
+        // Self-describe from the COMPILED schemas (the build artifact this
+        // grain links), not the platform's runtime registry — a grain
+        // knows its own interface's bytes regardless of what platformd has
+        // registered. This is what lets an app interface that platformd
+        // doesn't seed still ship its schema at handshake.
+        let (id, schema) = darude_wire::compiled_schema_for_interface(&name)
             .map(|(id, bytes)| (id, bytes.to_vec()))
             .unwrap_or((0, Vec::new()));
         self.entries.push((name, hook, id, schema));

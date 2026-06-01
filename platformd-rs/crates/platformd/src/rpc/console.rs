@@ -395,6 +395,16 @@ mod tests {
         // wave.v1.listen(listener :ChangeListener) is a real method with
         // a typed-cap param; the lowering should mark it x-cap-ref and
         // name the wanted interface so the form can offer matching grains.
+        //
+        // wave.v1 is an app interface, so the platform doesn't seed it —
+        // it'd be registered from a real grain's handshake. Simulate that
+        // here from the compiled bytes so the unit test can introspect it.
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("wave.v1").expect("compiled");
+        darude_wire::register_schema("wave.v1", id, bytes.to_vec());
+        let (cl_id, cl_bytes) =
+            darude_wire::compiled_schema_for_interface("change_listener.v1").unwrap();
+        darude_wire::register_schema("change_listener.v1", cl_id, cl_bytes.to_vec());
         let out = list_methods(&["wave.v1".into()]).unwrap();
         let methods = out["interfaces"][0]["methods"].as_array().unwrap();
         let listen = methods
