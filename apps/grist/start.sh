@@ -61,6 +61,16 @@ export TYPEORM_DATABASE=/darude/state/landing.db
 export GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
 export GRIST_FORWARD_AUTH_LOGIN_PATH=/auth/login
 export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
+# Stateless forward-auth. Without this, Grist only treats a request as
+# logged-in if it carries a session cookie established by a prior round
+# trip through /auth/login -- so a fresh hit on "/" bounces to
+# /auth/login, which sets the cookie and redirects back to "/", and if
+# the cookie doesn't stick we get an endless 302 loop. The darude proxy
+# injects the trusted X-Darude-Username header on every request, so
+# Grist needs no session of its own: GRIST_IGNORE_SESSION makes
+# forward-auth read the header on each request (overrideProfile),
+# authenticating "/" directly with no login redirect or cookie.
+export GRIST_IGNORE_SESSION=true
 
 # Single-org mode: all docs in this grain live in one org named
 # after the grain owner. The owner handle comes from
