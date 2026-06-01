@@ -8,12 +8,13 @@
 // access is limited to the grain netns (only `lo` is up — same as
 // Wave itself), so we can reach Wave but nothing else.
 //
-// Identity. Every wave.v1 call carries a participant id (see the
-// withParticipant() idiom in the schema, mirroring llm.chat.v1's
-// withTag). The bridge attaches X-Darude-Username on outbound HTTP;
-// Wave's DarudeAuthFilter (apps/wave/bridge-java) auto-creates the
-// account if missing and stamps the HttpSession's `user` field, so
-// each request is properly attributed in Wave's audit trail.
+// Identity. Each wave.v1 cap is bound to a participant id at
+// session-handshake time (the session factory below reads it from
+// the dialing principal). The bridge attaches X-Darude-Username on
+// outbound HTTP; Wave's DarudeAuthFilter (apps/wave/bridge-java)
+// auto-creates the account if missing and stamps the HttpSession's
+// `user` field, so each request is properly attributed in Wave's
+// audit trail.
 
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
@@ -52,31 +53,16 @@ impl Inner {
 }
 
 /// One wave.v1 capability. `participant` is the participant id every
-/// call through this cap will be attributed to. The bridge starts
-/// with a sentinel value the auto-login filter will refuse to do
-/// anything dangerous with; real callers should always go through
-/// withParticipant() first.
+/// call through this cap will be attributed to. The session factory
+/// binds it to the dialing principal's username at handshake time;
+/// the sentinel default (`DEFAULT_PARTICIPANT`) only applies to
+/// anonymous sessions the auto-login filter treats as untrusted.
 struct WaveBridge {
     inner: Rc<Inner>,
     participant: String,
 }
 
 impl wave_v1::Server for WaveBridge {
-    fn with_participant(
-        &mut self,
-        params: wave_v1::WithParticipantParams,
-        mut results: wave_v1::WithParticipantResults,
-    ) -> Promise<(), capnp::Error> {
-        let pid = pry!(pry!(pry!(params.get()).get_participant_id()).to_str()).to_string();
-        let child = WaveBridge {
-            inner: self.inner.clone(),
-            participant: pid,
-        };
-        let client: wave_v1::Client = capnp_rpc::new_client(child);
-        results.get().set_cap(client);
-        Promise::ok(())
-    }
-
     fn search(
         &mut self,
         params: wave_v1::SearchParams,
@@ -737,7 +723,7 @@ fn main() -> Result<()> {
         // platformd dials our session.sock per (principal, rights).
         // The factory builds a fresh WaveBridge bound to the
         // principal's username so every call attributes to the
-        // right user without a withParticipant indirection.
+        // right user.
         let factory_inner = inner.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {

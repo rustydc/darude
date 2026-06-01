@@ -12,24 +12,18 @@
 # to that user in Wave's audit trail. The platform's powerbox-offer
 # flow dials the bridge's session.sock with (Principal, rights); the
 # bridge returns a wave.v1 cap whose participant is the principal's
-# username. withParticipant remains for in-process callers who want
-# to mint child caps explicitly.
+# username.
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ChangeListener = import "change-listener.capnp".ChangeListener;
 using ChangeSubscription = import "change-listener.capnp".Subscription;
 
 interface WaveV1 {
-  # Mint a child cap that fixes the participant for every call
-  # made through it. Per-user attribution without spamming the
-  # capability table — the broker caches by (parent, participant).
-  withParticipant @0 (participantId :Text) -> (cap :WaveV1);
-
-  search     @1 (req :SearchRequest)     -> (resp :SearchResponse);
-  getWave    @2 (req :GetWaveRequest)    -> (resp :GetWaveResponse);
-  getBlip    @3 (req :GetBlipRequest)    -> (resp :GetBlipResponse);
-  createWave @4 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
-  appendBlip @5 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
+  search     @0 (req :SearchRequest)     -> (resp :SearchResponse);
+  getWave    @1 (req :GetWaveRequest)    -> (resp :GetWaveResponse);
+  getBlip    @2 (req :GetBlipRequest)    -> (resp :GetBlipResponse);
+  createWave @3 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
+  appendBlip @4 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
 
   # Subscribe to wave-change notifications. The caller hands the
   # bridge a Subscriber cap; the bridge calls .event(...) once per
@@ -42,7 +36,7 @@ interface WaveV1 {
   # registers as a WaveBus.Subscriber inside the JVM and fans deltas
   # into per-connection queues. Events arrive in commit order per
   # wavelet; no ordering guarantee across wavelets.
-  subscribe  @6 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
+  subscribe  @5 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
 
   # Lightweight text-only change notifications. Same wire mechanism
   # as subscribe() (the bridge taps the SSE stream once per wave)
@@ -51,7 +45,7 @@ interface WaveV1 {
   # (rustpad.v1.listen returns the same Subscription type), so an
   # agent can hold one ChangeListener and route both wave + pad
   # events through it.
-  listen @8 (listener :ChangeListener) -> (subscription :ChangeSubscription);
+  listen @7 (listener :ChangeListener) -> (subscription :ChangeSubscription);
 
   # Open a streaming writer onto an existing blip. Holding the
   # returned cap holds the writer; every append() commits a small
@@ -75,7 +69,7 @@ interface WaveV1 {
   # it (or sever via broker) and the bridge stops accepting
   # appends. There is no explicit close — the cap going away IS
   # the close.
-  openBlipWriter @7 (req :OpenBlipWriterRequest) -> (writer :TextWriter);
+  openBlipWriter @6 (req :OpenBlipWriterRequest) -> (writer :TextWriter);
 
   struct OpenBlipWriterRequest {
     waveId @0 :Text;

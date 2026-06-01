@@ -120,16 +120,16 @@ launched from `start.sh` alongside the JVM and `socat`. It:
    `WaveV1` impl into the bootstrap. The supervisor exposes it via
    the broker like any other cross-grain interface.
 2. Translates each method call into HTTP against Wave's loopback
-   `127.0.0.1:9898`. Identity per call: the schema's
-   `withParticipant()` mints a child caretaker that pre-binds a
-   participant id; the bridge sets `X-Darude-Username` on outbound
-   requests and `DarudeAuthFilter` auto-creates / auto-logs in.
+   `127.0.0.1:9898`. Identity: the cap is bound to a participant id
+   at session-handshake time (the bridge's session factory reads it
+   from the dialing principal); the bridge sets `X-Darude-Username`
+   on outbound requests and `DarudeAuthFilter` auto-creates /
+   auto-logs in.
 
 Cap surface:
 
 | method            | status                                                          |
 | ----------------- | --------------------------------------------------------------- |
-| `withParticipant` | implemented (returns a child cap, pure capnp-side)              |
 | `search`          | implemented (proxies to Wave's `/search/` JSON endpoint)        |
 | `getWave`         | wired (proxies to `/fetch/`); response parsing is a stub        |
 | `getBlip`         | `unimplemented` — walk `getWave`'s blip list as a workaround    |
