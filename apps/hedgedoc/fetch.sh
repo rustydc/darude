@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 UPSTREAM_URL="https://github.com/hedgedoc/hedgedoc.git"
-UPSTREAM_REV="8f3ac40dee0fab1fad9a09a89db2bcf75b8f7e08"  # tag 1.10.8
+UPSTREAM_REV="b09975a3ba1191cc354112097236ca57eab763c8"  # tag 1.10.8
 
 # HedgeDoc 1.10.8 declares `engines.node >=18`. Unlike the 1.9.x line it
 # ships as a Yarn 4 project (package.json `packageManager: yarn@4.x`)
