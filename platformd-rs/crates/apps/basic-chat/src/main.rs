@@ -19,6 +19,8 @@
 // LlmChatV1.with_tag is added to llm-chat-v1.capnp and the caretaker
 // impl on the platform side ports the TS withTag pattern.
 
+mod store;
+
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
@@ -40,6 +42,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::store::Store;
 
 /// Boxed body so we can return either a buffered JSON response
 /// (e2e path) or a streaming SSE body from the same handler.
@@ -83,13 +87,6 @@ struct UserState {
 }
 
 impl UserState {
-    fn ensure(&mut self) {
-        if self.conversations.is_empty() {
-            self.next_id = 1;
-            let c = self.fresh("new chat");
-            self.conversations.push(c);
-        }
-    }
     fn fresh(&mut self, title: &str) -> Conversation {
         let id = format!("c{}", self.next_id);
         self.next_id += 1;
@@ -113,6 +110,80 @@ struct AppCtx {
     /// Caps the user has powerbox-offered into this chat. Included
     /// in every agent() turn so the LLM can dispatch on them.
     stash: Rc<RefCell<Vec<StashedCap>>>,
+    /// Durable conversation store. The `users` map is a write-through
+    /// in-memory cache over this; mutations land in both.
+    store: Rc<Store>,
+}
+
+impl AppCtx {
+    /// Ensure a user's conversations are in the in-memory cache,
+    /// loading from the store on first access, and that the user has
+    /// at least one conversation (minting + persisting one if not).
+    fn ensure_user_loaded(&self, user_id: &str) {
+        if !self.users.borrow().contains_key(user_id) {
+            let (conversations, next_id) = self.store.load_user(user_id).unwrap_or_else(|e| {
+                tracing::warn!("chat store: load_user({user_id}) failed: {e}");
+                (Vec::new(), 1)
+            });
+            self.users
+                .borrow_mut()
+                .insert(user_id.to_string(), UserState { conversations, next_id });
+        }
+        // Mint an initial conversation if the user has none. Done
+        // outside the borrow so the store write doesn't nest.
+        let created = {
+            let mut users = self.users.borrow_mut();
+            let state = users.get_mut(user_id).unwrap();
+            if state.conversations.is_empty() {
+                let c = state.fresh("new chat");
+                state.conversations.push(c.clone());
+                Some(c)
+            } else {
+                None
+            }
+        };
+        if let Some(c) = created {
+            if let Err(e) = self.store.insert_conversation(user_id, &c) {
+                tracing::warn!("chat store: insert initial conversation failed: {e}");
+            }
+        }
+    }
+
+    /// Append a message to a conversation in both the in-memory cache
+    /// and the store. Assumes the user is loaded.
+    fn push_message(&self, user_id: &str, idx: usize, role: &str, content: &str) {
+        let m = Message { role: role.into(), content: content.into() };
+        let (conv_id, mi) = {
+            let mut users = self.users.borrow_mut();
+            let conv = &mut users.get_mut(user_id).unwrap().conversations[idx];
+            conv.messages.push(m.clone());
+            (conv.id.clone(), conv.messages.len() - 1)
+        };
+        if let Err(e) = self.store.append_message(user_id, &conv_id, mi, &m) {
+            tracing::warn!("chat store: append_message failed: {e}");
+        }
+    }
+
+    /// Replace a conversation's "new chat" placeholder title with the
+    /// first user message (truncated), in both cache and store. No-op
+    /// if the title was already set.
+    fn maybe_title(&self, user_id: &str, idx: usize, first_user_msg: &str) {
+        let set = {
+            let mut users = self.users.borrow_mut();
+            let conv = &mut users.get_mut(user_id).unwrap().conversations[idx];
+            if conv.title == "new chat" {
+                conv.title = first_user_msg.chars().take(40).collect();
+                Some((conv.id.clone(), conv.title.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((conv_id, title)) = set {
+            if let Err(e) = self.store.update_title(user_id, &conv_id, &title) {
+                tracing::warn!("chat store: update_title failed: {e}");
+            }
+        }
+    }
 }
 
 /// AcceptCap server. Each accept() call pushes one StashedCap onto
@@ -319,7 +390,7 @@ fn start_streaming_send(
     // as SSE error events; the channel drops trigger the body to
     // close.
     let agent_done_tx = tx.clone();
-    let users_for_done = ctx.users.clone();
+    let ctx_done = ctx.clone();
     let user_id_done = user_id.clone();
     let user_content_done = user_content.clone();
     tokio::task::spawn_local(async move {
@@ -393,18 +464,8 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    {
-                        let mut users = users_for_done.borrow_mut();
-                        let state = users.get_mut(&user_id_done).unwrap();
-                        state.conversations[idx].messages.push(Message {
-                            role: "assistant".into(),
-                            content: text.clone(),
-                        });
-                        if state.conversations[idx].title == "new chat" {
-                            state.conversations[idx].title =
-                                user_content_done.chars().take(40).collect();
-                        }
-                    }
+                    ctx_done.push_message(&user_id_done, idx, "assistant", &text);
+                    ctx_done.maybe_title(&user_id_done, idx, &user_content_done);
                     let meta = serde_json::json!({
                         "reply": text,
                         "inputTokens": in_tok,
@@ -553,9 +614,9 @@ async fn handle(
         })));
     }
 
+    ctx.ensure_user_loaded(&u.user_id);
     let mut users = ctx.users.borrow_mut();
-    let state = users.entry(u.user_id.clone()).or_default();
-    state.ensure();
+    let state = users.get_mut(&u.user_id).unwrap();
 
     if method == Method::GET && path == "/api/conversations" {
         let summary: Vec<_> = state
@@ -621,14 +682,8 @@ async fn handle(
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
 
-                // Push user message + build llm request.
-                {
-                    let mut users = ctx.users.borrow_mut();
-                    let state = users.get_mut(&u.user_id).unwrap();
-                    state.conversations[idx]
-                        .messages
-                        .push(Message { role: "user".into(), content: content.clone() });
-                }
+                // Push user message (cache + store) + build llm request.
+                ctx.push_message(&u.user_id, idx, "user", &content);
                 let msgs_snapshot = {
                     let users = ctx.users.borrow();
                     users.get(&u.user_id).unwrap().conversations[idx].messages.clone()
@@ -692,17 +747,8 @@ async fn handle(
                         }
                     }
                 };
-                {
-                    let mut users = ctx.users.borrow_mut();
-                    let conv = &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
-                    conv.messages.push(Message {
-                        role: "assistant".into(),
-                        content: text.clone(),
-                    });
-                    if conv.title == "new chat" {
-                        conv.title = content.chars().take(40).collect();
-                    }
-                }
+                ctx.push_message(&u.user_id, idx, "assistant", &text);
+                ctx.maybe_title(&u.user_id, idx, &content);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -720,6 +766,9 @@ async fn handle(
         }
         let new = state.fresh("new chat");
         let id = new.id.clone();
+        if let Err(e) = ctx.store.insert_conversation(&u.user_id, &new) {
+            tracing::warn!("chat store: insert conversation failed: {e}");
+        }
         state.conversations.insert(0, new);
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "id": id })));
     }
@@ -748,12 +797,21 @@ fn main() -> Result<()> {
         // that carries an `llm` cap (typically the owner session
         // the supervisor opens at mark_ready); HTTP requests that
         // arrive in the window before that error out cleanly.
+        // Durable conversation store in the grain's private state dir.
+        // No state dir (standalone/test) → in-memory db: still works,
+        // just doesn't survive a restart. A store-open failure is
+        // fatal — better to refuse to start than silently lose every
+        // conversation on each request.
+        let state_dir = std::env::var("DARUDE_STATE_DIR").ok().map(std::path::PathBuf::from);
+        let store = Rc::new(Store::open(state_dir.as_deref())?);
+
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
         let ctx = AppCtx {
             users: Rc::new(RefCell::new(HashMap::new())),
             llm: Rc::new(RefCell::new(None)),
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: stash.clone(),
+            store,
         };
 
         // SessionBootstrap server: every session gets a fresh
