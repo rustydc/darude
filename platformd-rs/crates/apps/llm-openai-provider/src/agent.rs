@@ -39,6 +39,41 @@ use crate::{openai, tool_schema};
 const DEFAULT_MAX_STEPS: u32 = 8;
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 const CAP_REF_PREFIX: &str = "cap://";
+
+/// Base operating manual prepended to every agent loop. Teaches the
+/// model the capability model it runs under — that its tools are real
+/// resources the user granted, how cap-refs and code-exec forwarding
+/// work, and how to behave when acting on someone's data. Applies to
+/// `agent`/`agentStream` only (plain `chat` has no tools to explain).
+/// Override with `DARUDE_AGENT_SYSTEM_PROMPT` for experimentation.
+const BASE_SYSTEM_PROMPT: &str = "\
+You are an AI assistant operating as an agent inside Darude, a capability-based \
+application platform. Keep these facts in mind:
+
+- Your tools are capabilities the user has explicitly shared into this \
+conversation. Each tool is a method on one of the user's real resources — a \
+document, a search service, a notes app, and so on — so calling a tool acts on \
+their actual data, not a private copy.
+- You can only use what you have been granted; there is no ambient access. If a \
+task needs a capability you don't hold, say so and ask the user to share it \
+rather than guessing or pretending.
+- Capabilities are named by `cap://N` ids. When a tool argument asks for a \
+cap-ref, pass one of those ids. A tool result may hand back a new capability \
+with its own id that you can use on later turns.
+- If you have a code-execution tool, it runs a short script in a sandbox and \
+lets you forward other capabilities in so the script can call them. Use it to \
+compose several capability calls into one step; for a single simple action, \
+call the capability's method directly.
+
+How to act: be transparent about anything that touches the user's resources — \
+briefly say what you're about to do, then do it, then report the result. Prefer \
+the smallest action that accomplishes the task, and don't call tools you don't \
+need. Every tool call is audited and attributed to the user you act for.";
+
+/// The base system prompt, with an optional env override.
+fn base_system_prompt() -> String {
+    std::env::var("DARUDE_AGENT_SYSTEM_PROMPT").unwrap_or_else(|_| BASE_SYSTEM_PROMPT.to_string())
+}
 /// Schema id of `introspectable.OpaqueCap`. When the model passes a
 /// cap-ref string into an OpaqueCap-typed field we look the id up in
 /// `cap_registry` and synthesize a Value::Struct from the entry.
@@ -176,6 +211,11 @@ pub async fn run_agent(
         }
         register_cap(&mut st, t.hook, t.interface_id, &t.label, t.schema);
     }
+
+    // Base operating manual first: teach the model the capability
+    // model it runs under, before any caps are listed or the user's
+    // own messages arrive.
+    st.conversation.push(json!({ "role": "system", "content": base_system_prompt() }));
 
     // Surface the initial cap-ref → label/interface map so the model
     // knows which cap-refs exist when calling a tool that takes a

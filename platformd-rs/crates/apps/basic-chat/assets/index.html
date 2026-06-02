@@ -95,13 +95,43 @@
     max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
   }
   .debug .empty { color: var(--muted); padding: 2px 0; }
+  button.ghost {
+    background: transparent; color: var(--muted); font-size: 16px;
+    padding: 4px 8px; margin-left: auto;
+  }
+  button.ghost:hover { color: var(--fg); }
+  #settings {
+    border-bottom: 1px solid var(--border); background: var(--card);
+    padding: 12px 16px;
+  }
+  #settings .inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+  #settings label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  #settings textarea {
+    resize: vertical; min-height: 56px; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--fg); font: inherit;
+  }
+  #settings .srow { display: flex; align-items: center; gap: 10px; }
+  #settings .hint { color: var(--muted); font-size: 11px; }
 </style>
 </head>
 <body>
 <header>
   <h1>Basic Chat</h1>
   <span class="muted" id="who">…</span>
+  <button id="settingsBtn" class="ghost" title="personality &amp; instructions">⚙</button>
 </header>
+<div id="settings" hidden>
+  <div class="inner">
+    <label for="personalityInput">Personality &amp; custom instructions</label>
+    <textarea id="personalityInput" placeholder="e.g. Be concise and a little witty. Explain what you're about to do before using a tool."></textarea>
+    <div class="srow">
+      <button id="savePersonality">save</button>
+      <span class="hint">Sent as a leading system message on every turn. The system's own capability briefing is always included too.</span>
+      <span class="muted" id="settingsMsg"></span>
+    </div>
+  </div>
+</div>
 <main id="log"></main>
 <footer>
   <div class="row">
@@ -117,6 +147,11 @@
   const sendBtn = document.getElementById("send");
   const err = document.getElementById("err");
   const who = document.getElementById("who");
+  const settingsBtn = document.getElementById("settingsBtn");
+  const settingsPanel = document.getElementById("settings");
+  const personalityInput = document.getElementById("personalityInput");
+  const savePersonality = document.getElementById("savePersonality");
+  const settingsMsg = document.getElementById("settingsMsg");
   let conversationId = null;
 
   async function loadWhoami() {
@@ -128,6 +163,7 @@
       if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
         input.disabled = true; sendBtn.disabled = true;
         input.placeholder = "read-only access";
+        personalityInput.disabled = true; savePersonality.disabled = true;
       }
     } catch {
       who.textContent = "(identity unavailable)";
@@ -315,6 +351,36 @@
     }
   }
 
+  async function loadSettings() {
+    try {
+      const s = await (await fetch("/api/settings")).json();
+      personalityInput.value = s.personality || "";
+    } catch {}
+  }
+
+  settingsBtn.addEventListener("click", () => {
+    settingsPanel.hidden = !settingsPanel.hidden;
+    if (!settingsPanel.hidden) personalityInput.focus();
+  });
+
+  savePersonality.addEventListener("click", async () => {
+    settingsMsg.textContent = "";
+    savePersonality.disabled = true;
+    try {
+      const r = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ personality: personalityInput.value }),
+      });
+      settingsMsg.textContent = r.ok ? "saved ✓" : "save failed";
+    } catch {
+      settingsMsg.textContent = "save failed";
+    } finally {
+      savePersonality.disabled = false;
+      setTimeout(() => { settingsMsg.textContent = ""; }, 2000);
+    }
+  });
+
   sendBtn.addEventListener("click", send);
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
@@ -323,6 +389,7 @@
     }
   });
   loadWhoami();
+  loadSettings();
   listConvs();
 </script>
 </body>

@@ -126,9 +126,36 @@ impl Store {
                input_tokens    INTEGER NOT NULL,
                output_tokens   INTEGER NOT NULL,
                PRIMARY KEY (user_id, conversation_id, message_idx, step_idx)
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+               user_id     TEXT NOT NULL PRIMARY KEY,
+               personality TEXT NOT NULL
              );",
         )?;
         Ok(Self { conn: RefCell::new(conn) })
+    }
+
+    /// The user's configurable personality prompt, or empty if unset.
+    pub fn get_personality(&self, user_id: &str) -> rusqlite::Result<String> {
+        self.conn
+            .borrow()
+            .query_row(
+                "SELECT personality FROM settings WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|o| o.unwrap_or_default())
+    }
+
+    /// Set (or clear) the user's personality prompt.
+    pub fn set_personality(&self, user_id: &str, personality: &str) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT INTO settings (user_id, personality) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET personality = excluded.personality",
+            params![user_id, personality],
+        )?;
+        Ok(())
     }
 
     /// Load a user's conversations (newest first) with their messages
@@ -509,6 +536,19 @@ mod tests {
         assert_eq!(steps[0].kind, "modelTurn");
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
+    }
+
+    #[test]
+    fn personality_round_trips_and_is_per_user() {
+        let store = Store::open(None).unwrap();
+        assert_eq!(store.get_personality("u1").unwrap(), "");
+        store.set_personality("u1", "talk like a pirate").unwrap();
+        store.set_personality("u2", "be terse").unwrap();
+        assert_eq!(store.get_personality("u1").unwrap(), "talk like a pirate");
+        assert_eq!(store.get_personality("u2").unwrap(), "be terse");
+        // Upsert overwrites.
+        store.set_personality("u1", "be formal").unwrap();
+        assert_eq!(store.get_personality("u1").unwrap(), "be formal");
     }
 
     #[test]

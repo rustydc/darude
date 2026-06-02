@@ -117,6 +117,9 @@ struct Conversation {
 struct UserState {
     conversations: Vec<Conversation>,
     next_id: u32,
+    /// User-configurable personality prompt, sent as a leading system
+    /// message on every turn. Empty = none.
+    personality: String,
 }
 
 impl UserState {
@@ -165,9 +168,10 @@ impl AppCtx {
                 tracing::warn!("chat store: load_user({user_id}) failed: {e}");
                 (Vec::new(), 1)
             });
+            let personality = self.store.get_personality(user_id).unwrap_or_default();
             self.users
                 .borrow_mut()
-                .insert(user_id.to_string(), UserState { conversations, next_id });
+                .insert(user_id.to_string(), UserState { conversations, next_id, personality });
         }
         // Mint an initial conversation if the user has none. Done
         // outside the borrow so the store write doesn't nest.
@@ -219,6 +223,35 @@ impl AppCtx {
         };
         if let Err(e) = self.store.insert_steps(user_id, &conv_id, message_idx, steps) {
             tracing::warn!("chat store: insert_steps failed: {e}");
+        }
+    }
+
+    /// The user's personality prompt (empty if unset).
+    fn personality(&self, user_id: &str) -> String {
+        self.users
+            .borrow()
+            .get(user_id)
+            .map(|s| s.personality.clone())
+            .unwrap_or_default()
+    }
+
+    /// Persist a new personality prompt and update the in-memory cache.
+    fn set_personality(&self, user_id: &str, personality: &str) {
+        if let Some(state) = self.users.borrow_mut().get_mut(user_id) {
+            state.personality = personality.to_string();
+        }
+        if let Err(e) = self.store.set_personality(user_id, personality) {
+            tracing::warn!("chat store: set_personality failed: {e}");
+        }
+    }
+
+    /// Prepend the user's personality prompt as a leading system
+    /// message, if set. Applied to the context the model sees, not the
+    /// stored transcript — same treatment as the compaction summary.
+    fn prepend_personality(&self, user_id: &str, msgs: &mut Vec<Message>) {
+        let p = self.personality(user_id);
+        if !p.trim().is_empty() {
+            msgs.insert(0, Message { role: "system".into(), content: p });
         }
     }
 
@@ -825,6 +858,40 @@ async fn handle(
     }
 
     ctx.ensure_user_loaded(&u.user_id);
+
+    // User-configurable personality prompt. GET is open; PUT needs
+    // write access (it's a per-user setting, but viewers can't chat
+    // anyway). Handled before the `users` borrow since the AppCtx
+    // helpers take their own borrows.
+    if method == Method::GET && path == "/api/settings" {
+        return Ok(json_resp(
+            StatusCode::OK,
+            &serde_json::json!({ "personality": ctx.personality(&u.user_id) }),
+        ));
+    }
+    if method == Method::PUT && path == "/api/settings" {
+        if !u.has_write() {
+            return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+        }
+        let body_bytes = match req.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+        };
+        #[derive(Deserialize)]
+        struct SettingsBody {
+            personality: Option<String>,
+        }
+        let personality = serde_json::from_slice::<SettingsBody>(&body_bytes)
+            .ok()
+            .and_then(|s| s.personality)
+            .unwrap_or_default();
+        ctx.set_personality(&u.user_id, &personality);
+        return Ok(json_resp(
+            StatusCode::OK,
+            &serde_json::json!({ "personality": personality }),
+        ));
+    }
+
     let mut users = ctx.users.borrow_mut();
     let state = users.get_mut(&u.user_id).unwrap();
 
@@ -924,7 +991,9 @@ async fn handle(
                 // then build the (possibly summarized) message list the
                 // model actually sees. The stored transcript is
                 // untouched — this only chooses context.
-                let context_msgs = ctx.build_context(&llm, &u.user_id, idx).await;
+                let mut context_msgs = ctx.build_context(&llm, &u.user_id, idx).await;
+                // Lead with the user's personality prompt, if any.
+                ctx.prepend_personality(&u.user_id, &mut context_msgs);
                 // Streaming branch: when the caller set
                 // `Accept: text/event-stream` (read above before the
                 // body was consumed), switch from JSON to SSE. The
