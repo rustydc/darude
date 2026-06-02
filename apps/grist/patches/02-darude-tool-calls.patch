@@ -391,3 +391,128 @@ index 05dbe89..eef0c2f 100644
  class Response(object):
    """
    Similar to the Response class from the `requests` library.
+diff --git a/sandbox/grist/test_tool_calls.py b/sandbox/grist/test_tool_calls.py
+new file mode 100644
+index 0000000..d642e29
+--- /dev/null
++++ b/sandbox/grist/test_tool_calls.py
+@@ -0,0 +1,119 @@
++# coding=utf-8
++#
++# darude: data-engine tests for the CALL() tool-call formula function.
++# These exercise the *Python half* of the Grist-as-tool-surface work
++# (docs/grist-tool-surface.md) directly against the engine — no Node
++# build, no bridge, no platformd. The host side (which would forward the
++# request to grist-bridge) is simulated with the same RespondToRequests
++# user action the REQUEST() function uses, so we can assert the full
++# defer -> respond -> resolve cycle.
++
++import test_engine
++import testutil
++
++
++class TestToolCalls(test_engine.EngineTestCase):
++  sample = testutil.parse_test_sample({
++    "SCHEMA": [
++      [1, "Table1", [
++        [2, "A", "Any", True, "", "", ""],
++      ]],
++    ],
++    "DATA": {
++      "Table1": [["id"], [1], [2]],
++    }
++  })
++
++  def test_read_call_defers_and_resolves(self):
++    self.load_sample(self.sample)
++
++    # A read-mode CALL. The formula is identical across rows, so read mode
++    # dedupes it to a single request that both cells depend on.
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++
++    self.assertEqual(len(out_actions.requests), 1)
++    key = list(out_actions.requests)[0]
++    self.assertTrue(key.startswith("tool:"), key)
++    req = out_actions.requests[key]
++    # The request is tagged for the bridge, not an HTTP fetch.
++    self.assertEqual(req["_grist_tool"], {
++      "iface": "web.fetch.v1",
++      "method": "fetch",
++      "args": {"url": "http://x"},
++    })
++    # Both rows recorded as deps of the one request.
++    self.assertEqual(req["deps"], {"Table1": {"A": [1, 2]}})
++    # Cells are blank until the response arrives.
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, None],
++      [2, None],
++    ])
++
++    # Host responds with the tool result; CALL returns response["result"].
++    response = {"result": {"status": 200, "body": "hi"}, "deps": req["deps"]}
++    self.apply_user_action(["RespondToRequests", {key: response.copy()}, [key]])
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, {"status": 200, "body": "hi"}],
++      [2, {"status": 200, "body": "hi"}],
++    ])
++
++  def test_write_call_keys_per_cell(self):
++    self.load_sample(self.sample)
++
++    # A write-mode CALL with identical args on every row. Unlike read mode,
++    # each row must get its own request key so the side effect fires once
++    # per row rather than being deduped across the batch.
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('x.v1', 'do', {'n': 1}, write=True)")
++
++    self.assertEqual(len(out_actions.requests), 2)  # one per row, not deduped
++    responses = {}
++    seen_rows = []
++    for key, req in out_actions.requests.items():
++      self.assertTrue(key.startswith("tool:"), key)
++      # Same tool payload on each...
++      self.assertEqual(req["_grist_tool"],
++                       {"iface": "x.v1", "method": "do", "args": {"n": 1}})
++      # ...but each request's deps name exactly one distinct row.
++      rows = req["deps"]["Table1"]["A"]
++      self.assertEqual(len(rows), 1)
++      seen_rows.extend(rows)
++      responses[key] = {"result": "ok", "deps": req["deps"]}
++    self.assertEqual(sorted(seen_rows), [1, 2])
++
++    self.apply_user_action(
++        ["RespondToRequests", responses, list(responses)])
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, "ok"],
++      [2, "ok"],
++    ])
++
++  def test_call_error_surfaces(self):
++    self.load_sample(self.sample)
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++    key = list(out_actions.requests)[0]
++    deps = out_actions.requests[key]["deps"]
++
++    # An {error} response makes CALL raise, so the cells hold an error value.
++    response = {"error": "boom", "deps": deps}
++    self.apply_user_action(["RespondToRequests", {key: response.copy()}, [key]])
++    # The cell is an error; its message mentions the tool failure.
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, objtypes.RaisedException(_CallError("boom"))],
++      [2, objtypes.RaisedException(_CallError("boom"))],
++    ])
++
++
++# Imports placed at the bottom so the module reads top-down; objtypes and the
++# CallError class are only needed for the error-path assertion.
++import objtypes                          # noqa: E402
++from functions.info import CallError as _CallError  # noqa: E402

@@ -486,3 +486,35 @@ of the batch.
 - Same live-run caveat: verified by clean patch apply + the bridge
   harness covering the shared `dispatch_tool` path; an actual
   trigger→cap fire needs a built grist-core.
+
+## 13. Testing
+
+Two automated layers, wired into CI as `.github/workflows/grist-tool-surface.yml`:
+
+- **Bridge tool-dispatch (Rust)** — `cargo test -p darude-grist-bridge`
+  (`crates/apps/grist-bridge/src/main.rs` test module). Covers generic
+  `dispatch_tool` marshalling through a real `web.fetch.v1` stub,
+  unknown-tool/method errors, and a full `serve_tool_socket` UDS
+  round-trip — the exact wire protocol the Node side speaks.
+- **`CALL()` data engine (Python)** — `apps/grist/test.sh` applies the
+  patches to a pinned grist-core and runs
+  `sandbox/grist/test_tool_calls.py` against the **real** formula engine
+  (no Node build needed). It drives the genuine
+  defer → `RespondToRequests` → resolve cycle and asserts:
+  - read-mode `CALL` dedupes identical calls to one request that both
+    rows depend on, then resolves to `response["result"]`;
+  - `CALL(write=True)` keys per cell, so identical-argument calls on
+    different rows produce *distinct* requests (one side effect per row);
+  - an `{error}` response surfaces as a cell error.
+
+  Run locally with `apps/grist/test.sh` (clones grist-core + builds a
+  venv on first run; both persist under `dist/grist-core-test`).
+
+**What these cover vs. don't.** Together they exercise both ends of the
+formula path — the Python that emits the tagged request, and the Rust
+that dispatches it — meeting in the middle at the JSON line protocol that
+both sides are tested against. Still unexercised end-to-end: the Node
+glue in `Requests.ts` (the socket client + `DocRequests` routing) and the
+Phase-3 TypeScript (`WebhookQueue`/`ActiveDoc`/`Triggers`), which need a
+full grist-core build to run; their correctness currently rests on review
+plus the contract being pinned from both sides.
