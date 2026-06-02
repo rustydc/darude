@@ -71,6 +71,34 @@ struct Message {
     content: String,
 }
 
+/// The current (latest) compaction summary for a conversation: a
+/// summary of its first `covered` messages, sent to the model in
+/// place of that prefix. Every version is also persisted in the store
+/// for the debug UI; this is just the live one used to build context.
+#[derive(Debug, Clone, Serialize)]
+struct SummaryState {
+    covered: usize,
+    content: String,
+}
+
+/// One step of an agent turn, mirroring `llm.chat.v1`'s `Step` — a
+/// model turn or a dispatched tool call with its args + result.
+/// Captured from `AgentResponse.steps` and persisted so the tool
+/// inputs/outputs stay inspectable in the UI.
+#[derive(Debug, Clone, Serialize)]
+struct Step {
+    kind: String,
+    #[serde(rename = "toolName")]
+    tool_name: String,
+    #[serde(rename = "toolArgs")]
+    tool_args: String,
+    content: String,
+    #[serde(rename = "inputTokens")]
+    input_tokens: u32,
+    #[serde(rename = "outputTokens")]
+    output_tokens: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct Conversation {
     id: String,
@@ -78,6 +106,11 @@ struct Conversation {
     messages: Vec<Message>,
     #[serde(rename = "createdAt")]
     created_at: u128,
+    // Live compaction state — the GET handler exposes the full,
+    // versioned summary history separately, so keep this out of the
+    // serialized conversation to avoid two sources of truth.
+    #[serde(skip)]
+    summary: Option<SummaryState>,
 }
 
 #[derive(Default)]
@@ -95,6 +128,7 @@ impl UserState {
             title: title.to_string(),
             messages: vec![],
             created_at: now_millis(),
+            summary: None,
         }
     }
 }
@@ -113,6 +147,12 @@ struct AppCtx {
     /// Durable conversation store. The `users` map is a write-through
     /// in-memory cache over this; mutations land in both.
     store: Rc<Store>,
+    /// Compaction: when the verbatim tail sent to the model exceeds
+    /// this many estimated tokens, fold older messages into a summary.
+    compact_tokens: usize,
+    /// Compaction: always send at least this many of the most recent
+    /// messages verbatim, never folded into a summary.
+    keep_recent: usize,
 }
 
 impl AppCtx {
@@ -150,8 +190,9 @@ impl AppCtx {
     }
 
     /// Append a message to a conversation in both the in-memory cache
-    /// and the store. Assumes the user is loaded.
-    fn push_message(&self, user_id: &str, idx: usize, role: &str, content: &str) {
+    /// and the store. Returns the message's index in the conversation.
+    /// Assumes the user is loaded.
+    fn push_message(&self, user_id: &str, idx: usize, role: &str, content: &str) -> usize {
         let m = Message { role: role.into(), content: content.into() };
         let (conv_id, mi) = {
             let mut users = self.users.borrow_mut();
@@ -162,6 +203,100 @@ impl AppCtx {
         if let Err(e) = self.store.append_message(user_id, &conv_id, mi, &m) {
             tracing::warn!("chat store: append_message failed: {e}");
         }
+        mi
+    }
+
+    /// Persist an agent turn's step trace, attached to the assistant
+    /// message at `message_idx`. Best-effort: a store error is logged,
+    /// not surfaced (the reply still went out).
+    fn record_steps(&self, user_id: &str, idx: usize, message_idx: usize, steps: &[Step]) {
+        if steps.is_empty() {
+            return;
+        }
+        let conv_id = {
+            let users = self.users.borrow();
+            users.get(user_id).unwrap().conversations[idx].id.clone()
+        };
+        if let Err(e) = self.store.insert_steps(user_id, &conv_id, message_idx, steps) {
+            tracing::warn!("chat store: insert_steps failed: {e}");
+        }
+    }
+
+    /// Build the message list to send to the model for the next turn,
+    /// compacting first if needed. Non-destructive: the stored
+    /// transcript is untouched; this only chooses what the model sees
+    /// — `[summary] + recent tail` once the tail grows past the token
+    /// budget, otherwise the whole conversation.
+    ///
+    /// Compaction folds everything except the last `keep_recent`
+    /// messages into the summary via one `llm.chat` call, persists the
+    /// new summary version, and updates the live summary. If that call
+    /// fails it logs and falls back to sending the full tail — never
+    /// drops content.
+    async fn build_context(
+        &self,
+        llm: &llm_chat_v1::Client,
+        user_id: &str,
+        idx: usize,
+    ) -> Vec<Message> {
+        // Snapshot the conversation, dropping the borrow before any await.
+        let (mut covered, mut summary_text, messages, conv_id) = {
+            let users = self.users.borrow();
+            let conv = &users.get(user_id).unwrap().conversations[idx];
+            let (cov, txt) = match &conv.summary {
+                Some(s) => (s.covered.min(conv.messages.len()), s.content.clone()),
+                None => (0, String::new()),
+            };
+            (cov, txt, conv.messages.clone(), conv.id.clone())
+        };
+
+        // Fold everything except the most recent `keep_recent`
+        // messages once the verbatim tail outgrows the budget.
+        let fold_end = messages.len().saturating_sub(self.keep_recent);
+        if fold_end > covered {
+            let tail_tokens: usize = est_tokens(&summary_text)
+                + messages[covered..].iter().map(|m| est_tokens(&m.content)).sum::<usize>();
+            if tail_tokens > self.compact_tokens {
+                let chunk = &messages[covered..fold_end];
+                match summarize(llm, &summary_text, chunk).await {
+                    Ok(new_summary) if !new_summary.trim().is_empty() => {
+                        covered = fold_end;
+                        summary_text = new_summary;
+                        if let Err(e) =
+                            self.store.insert_summary(user_id, &conv_id, covered, &summary_text)
+                        {
+                            tracing::warn!("chat store: insert_summary failed: {e}");
+                        }
+                        if let Some(conv) = self
+                            .users
+                            .borrow_mut()
+                            .get_mut(user_id)
+                            .and_then(|s| s.conversations.get_mut(idx))
+                        {
+                            conv.summary =
+                                Some(SummaryState { covered, content: summary_text.clone() });
+                        }
+                        tracing::info!(
+                            covered, conv = %conv_id, "compaction: folded prefix into summary"
+                        );
+                    }
+                    Ok(_) => {} // empty summary — skip, keep full tail
+                    Err(e) => {
+                        tracing::warn!("compaction: summarize failed; sending full tail: {e}");
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        if !summary_text.is_empty() {
+            out.push(Message {
+                role: "system".into(),
+                content: format!("Summary of earlier conversation:\n{summary_text}"),
+            });
+        }
+        out.extend_from_slice(&messages[covered.min(messages.len())..]);
+        out
     }
 
     /// Replace a conversation's "new chat" placeholder title with the
@@ -257,13 +392,14 @@ async fn send_chat(
 
 /// agent() — pass the stashed caps as OpaqueCap tools. The provider's
 /// loop introspects each, lowers to LLM tool definitions, dispatches
-/// each tool_call dynamically. Returns the same shape send_chat does
-/// so callers don't branch on the response.
+/// each tool_call dynamically. Returns (text, input_tokens,
+/// output_tokens, steps) — the step trace is captured so the chat can
+/// persist + show the tool inputs/outputs.
 async fn send_agent(
     llm: &llm_chat_v1::Client,
     stash: &Rc<RefCell<Vec<StashedCap>>>,
     messages: &[Message],
-) -> Result<(String, String, u32, u32), String> {
+) -> Result<(String, u32, u32, Vec<Step>), String> {
     let mut req = llm.agent_request();
     {
         let mut req_b = req.get().init_req();
@@ -296,14 +432,81 @@ async fn send_agent(
     if !err.is_empty() && text.is_empty() {
         return Err(err.to_string());
     }
-    // Sum token usage across the loop's steps.
+    let (steps, input_tokens, output_tokens) = collect_steps(inner)?;
+    Ok((text, input_tokens, output_tokens, steps))
+}
+
+/// A capnp Text field as an owned String, empty on any error.
+fn text_of(r: ::capnp::Result<::capnp::text::Reader<'_>>) -> String {
+    r.ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// Extract the per-step trace and token totals from an AgentResponse.
+/// Shared by the buffered (`send_agent`) and streaming send paths.
+fn collect_steps(
+    inner: llm_chat_v1::agent_response::Reader<'_>,
+) -> Result<(Vec<Step>, u32, u32), String> {
+    let mut steps = Vec::new();
     let mut input_tokens: u32 = 0;
     let mut output_tokens: u32 = 0;
     for s in inner.get_steps().map_err(|e| e.to_string())?.iter() {
-        input_tokens = input_tokens.saturating_add(s.get_input_tokens());
-        output_tokens = output_tokens.saturating_add(s.get_output_tokens());
+        let kind = match s.get_kind() {
+            Ok(llm_chat_v1::StepKind::ModelTurn) => "modelTurn",
+            Ok(llm_chat_v1::StepKind::ToolResult) => "toolResult",
+            Err(_) => "unknown",
+        }
+        .to_string();
+        let it = s.get_input_tokens();
+        let ot = s.get_output_tokens();
+        input_tokens = input_tokens.saturating_add(it);
+        output_tokens = output_tokens.saturating_add(ot);
+        steps.push(Step {
+            kind,
+            tool_name: text_of(s.get_tool_name()),
+            tool_args: text_of(s.get_tool_args()),
+            content: text_of(s.get_text()),
+            input_tokens: it,
+            output_tokens: ot,
+        });
     }
-    Ok((text, String::new(), input_tokens, output_tokens))
+    Ok((steps, input_tokens, output_tokens))
+}
+
+/// Cheap token estimate (~4 chars/token) for the compaction trigger.
+/// Deliberately approximate — it only decides *when* to summarize, and
+/// the model's real context window has slack.
+fn est_tokens(s: &str) -> usize {
+    s.len() / 4 + 1
+}
+
+/// Fold a prior summary plus a chunk of messages into one updated
+/// summary via a plain `chat()` call. Used by `build_context` when a
+/// conversation outgrows the token budget.
+async fn summarize(
+    llm: &llm_chat_v1::Client,
+    prior: &str,
+    chunk: &[Message],
+) -> Result<String, String> {
+    let mut rendered = String::new();
+    for m in chunk {
+        rendered.push_str(&m.role);
+        rendered.push_str(": ");
+        rendered.push_str(&m.content);
+        rendered.push('\n');
+    }
+    let prior_disp = if prior.trim().is_empty() { "(none)" } else { prior };
+    let sys = "You compress chat history. Merge the prior summary and the new \
+               messages into a single concise summary that preserves facts, \
+               decisions, names, identifiers, and unresolved questions, so the \
+               assistant can continue the conversation seamlessly. Output only \
+               the summary, no preamble.";
+    let user = format!("Prior summary:\n{prior_disp}\n\nNew messages:\n{rendered}");
+    let msgs = vec![
+        Message { role: "system".into(), content: sys.into() },
+        Message { role: "user".into(), content: user },
+    ];
+    let (text, _model, _inp, _out) = send_chat(llm, &msgs).await?;
+    Ok(text)
 }
 
 /// TextWriter::Server bound to an mpsc Sender. Each .append() pushes
@@ -429,6 +632,7 @@ fn start_streaming_send(
                 let mut err_text = String::new();
                 let mut in_tok = 0u32;
                 let mut out_tok = 0u32;
+                let mut steps: Vec<Step> = Vec::new();
                 if let Some(inner) = inner {
                     text = inner
                         .get_text()
@@ -442,11 +646,10 @@ fn start_streaming_send(
                         .and_then(|t| t.to_str().ok())
                         .map(|s| s.to_string())
                         .unwrap_or_default();
-                    if let Ok(steps) = inner.get_steps() {
-                        for s in steps.iter() {
-                            in_tok = in_tok.saturating_add(s.get_input_tokens());
-                            out_tok = out_tok.saturating_add(s.get_output_tokens());
-                        }
+                    if let Ok((s, i, o)) = collect_steps(inner) {
+                        steps = s;
+                        in_tok = i;
+                        out_tok = o;
                     }
                 }
                 // Empty-text + error means the agent loop returned an
@@ -464,8 +667,9 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    ctx_done.push_message(&user_id_done, idx, "assistant", &text);
+                    let mi = ctx_done.push_message(&user_id_done, idx, "assistant", &text);
                     ctx_done.maybe_title(&user_id_done, idx, &user_content_done);
+                    ctx_done.record_steps(&user_id_done, idx, mi, &steps);
                     let meta = serde_json::json!({
                         "reply": text,
                         "inputTokens": in_tok,
@@ -538,6 +742,12 @@ fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// Read a usize from an env var, falling back to `default` if unset or
+/// unparseable.
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 #[derive(Debug, Clone)]
@@ -632,12 +842,29 @@ async fn handle(
         return Ok(json_resp(StatusCode::OK, &summary));
     }
 
-    // /api/conversations/<id>
+    // /api/conversations/<id> — the conversation plus its full,
+    // non-destructive debug record: every summary version and the
+    // agent step trace (tool inputs/outputs).
     if method == Method::GET {
         if let Some(id) = path.strip_prefix("/api/conversations/") {
             if !id.is_empty() && !id.contains('/') {
                 return Ok(match state.conversations.iter().find(|c| c.id == id) {
-                    Some(c) => json_resp(StatusCode::OK, c),
+                    Some(c) => {
+                        let mut v = serde_json::to_value(c).unwrap_or_default();
+                        let summaries = ctx.store.all_summaries(&u.user_id, id).unwrap_or_default();
+                        let steps = ctx.store.all_steps(&u.user_id, id).unwrap_or_default();
+                        if let serde_json::Value::Object(ref mut m) = v {
+                            m.insert(
+                                "summaries".into(),
+                                serde_json::to_value(summaries).unwrap_or_default(),
+                            );
+                            m.insert(
+                                "steps".into(),
+                                serde_json::to_value(steps).unwrap_or_default(),
+                            );
+                        }
+                        json_resp(StatusCode::OK, &v)
+                    }
                     None => err_resp(StatusCode::NOT_FOUND, "not found"),
                 });
             }
@@ -682,12 +909,8 @@ async fn handle(
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
 
-                // Push user message (cache + store) + build llm request.
+                // Push user message (cache + store).
                 ctx.push_message(&u.user_id, idx, "user", &content);
-                let msgs_snapshot = {
-                    let users = ctx.users.borrow();
-                    users.get(&u.user_id).unwrap().conversations[idx].messages.clone()
-                };
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
                 };
@@ -697,6 +920,11 @@ async fn handle(
                         return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
                     }
                 };
+                // Compact if the conversation has outgrown the budget,
+                // then build the (possibly summarized) message list the
+                // model actually sees. The stored transcript is
+                // untouched — this only chooses context.
+                let context_msgs = ctx.build_context(&llm, &u.user_id, idx).await;
                 // Streaming branch: when the caller set
                 // `Accept: text/event-stream` (read above before the
                 // body was consumed), switch from JSON to SSE. The
@@ -709,7 +937,7 @@ async fn handle(
                         content.clone(),
                         llm,
                         ctx.stash.clone(),
-                        msgs_snapshot,
+                        context_msgs,
                     ));
                 }
                 // Branch: if the user has offered any caps into this
@@ -718,9 +946,9 @@ async fn handle(
                 // back to plain chat() — same wire shape, lower
                 // overhead, preserves the existing e2e behavior.
                 let has_tools = !ctx.stash.borrow().is_empty();
-                let (text, model, inp, out) = if has_tools {
-                    match send_agent(&llm, &ctx.stash, &msgs_snapshot).await {
-                        Ok(v) => v,
+                let (text, model, inp, out, steps) = if has_tools {
+                    match send_agent(&llm, &ctx.stash, &context_msgs).await {
+                        Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
                         Err(msg) => {
                             let mut users = ctx.users.borrow_mut();
                             let conv =
@@ -733,8 +961,8 @@ async fn handle(
                         }
                     }
                 } else {
-                    match send_chat(&llm, &msgs_snapshot).await {
-                        Ok(v) => v,
+                    match send_chat(&llm, &context_msgs).await {
+                        Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
                         Err(msg) => {
                             let mut users = ctx.users.borrow_mut();
                             let conv =
@@ -747,8 +975,9 @@ async fn handle(
                         }
                     }
                 };
-                ctx.push_message(&u.user_id, idx, "assistant", &text);
+                let mi = ctx.push_message(&u.user_id, idx, "assistant", &text);
                 ctx.maybe_title(&u.user_id, idx, &content);
+                ctx.record_steps(&u.user_id, idx, mi, &steps);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -805,6 +1034,12 @@ fn main() -> Result<()> {
         let state_dir = std::env::var("DARUDE_STATE_DIR").ok().map(std::path::PathBuf::from);
         let store = Rc::new(Store::open(state_dir.as_deref())?);
 
+        // Compaction knobs (env-overridable). The defaults bound the
+        // context modestly so long threads don't grow unbounded while
+        // keeping recent turns verbatim.
+        let compact_tokens = env_usize("DARUDE_CHAT_COMPACT_TOKENS", 3000);
+        let keep_recent = env_usize("DARUDE_CHAT_KEEP_RECENT", 6);
+
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
         let ctx = AppCtx {
             users: Rc::new(RefCell::new(HashMap::new())),
@@ -812,6 +1047,8 @@ fn main() -> Result<()> {
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: stash.clone(),
             store,
+            compact_tokens,
+            keep_recent,
         };
 
         // SessionBootstrap server: every session gets a fresh

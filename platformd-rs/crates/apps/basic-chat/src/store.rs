@@ -10,7 +10,18 @@
 // Keyed by the opaque per-instance `X-Darude-User-Id` — the same key
 // the in-memory map uses. We never store names (the platform owns
 // identity); only the user id, the per-user logical conversation id
-// ("c1", "c2", ...), titles, and message rows.
+// ("c1", "c2", ...), titles, message rows, and the debug record below.
+//
+// Compaction is non-destructive. The `messages` table is the complete,
+// untouched transcript. Two append-only side tables hold the debug
+// record context compaction produces and consumes:
+//   - `summaries`: every summary the compactor ever wrote, versioned
+//     by `seq`. The newest covers a prefix of `covered` messages and
+//     is what gets sent to the model in place of that prefix; the
+//     older versions are kept purely so the history stays inspectable.
+//   - `steps`: the agent loop's per-turn trace (model turns + tool
+//     calls with their args and results), attached to the assistant
+//     message that produced them.
 //
 // With no state dir (standalone / test runs without DARUDE_STATE_DIR)
 // the store falls back to an in-memory SQLite db: every method still
@@ -19,12 +30,47 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 
-use crate::{Conversation, Message};
+use crate::{Conversation, Message, Step, SummaryState};
 
 const DB_FILE: &str = "chat.db";
+
+/// One persisted summary version, as served to the debug UI.
+#[derive(Serialize)]
+pub struct SummaryRow {
+    pub seq: i64,
+    /// Number of leading messages this summary folds in.
+    pub covered: i64,
+    pub content: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+}
+
+/// One persisted agent step, as served to the debug UI.
+#[derive(Serialize)]
+pub struct StepRow {
+    /// The assistant message (its index in the conversation) this step
+    /// belongs to.
+    #[serde(rename = "messageIdx")]
+    pub message_idx: i64,
+    #[serde(rename = "stepIdx")]
+    pub step_idx: i64,
+    /// "modelTurn" | "toolResult".
+    pub kind: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "toolArgs")]
+    pub tool_args: String,
+    pub content: String,
+    #[serde(rename = "inputTokens")]
+    pub input_tokens: i64,
+    #[serde(rename = "outputTokens")]
+    pub output_tokens: i64,
+}
 
 pub struct Store {
     // basic-chat runs on a current-thread runtime / LocalSet, so a
@@ -58,16 +104,39 @@ impl Store {
                role            TEXT    NOT NULL,
                content         TEXT    NOT NULL,
                PRIMARY KEY (user_id, conversation_id, idx)
+             );
+             CREATE TABLE IF NOT EXISTS summaries (
+               user_id         TEXT    NOT NULL,
+               conversation_id TEXT    NOT NULL,
+               seq             INTEGER NOT NULL,
+               covered         INTEGER NOT NULL,
+               content         TEXT    NOT NULL,
+               created_at      INTEGER NOT NULL,
+               PRIMARY KEY (user_id, conversation_id, seq)
+             );
+             CREATE TABLE IF NOT EXISTS steps (
+               user_id         TEXT    NOT NULL,
+               conversation_id TEXT    NOT NULL,
+               message_idx     INTEGER NOT NULL,
+               step_idx        INTEGER NOT NULL,
+               kind            TEXT    NOT NULL,
+               tool_name       TEXT    NOT NULL,
+               tool_args       TEXT    NOT NULL,
+               content         TEXT    NOT NULL,
+               input_tokens    INTEGER NOT NULL,
+               output_tokens   INTEGER NOT NULL,
+               PRIMARY KEY (user_id, conversation_id, message_idx, step_idx)
              );",
         )?;
         Ok(Self { conn: RefCell::new(conn) })
     }
 
-    /// Load a user's conversations (newest first) with their messages,
-    /// and the next conversation seq to mint. Ordering by `seq` desc
-    /// reproduces the in-memory "new conversations at the front"
-    /// behavior; the initial conversation has the lowest seq and so
-    /// sorts last. `next_id` is `max(seq) + 1`, or 1 for a new user.
+    /// Load a user's conversations (newest first) with their messages
+    /// and current (latest) summary, and the next conversation seq to
+    /// mint. Ordering by `seq` desc reproduces the in-memory "new
+    /// conversations at the front" behavior; the initial conversation
+    /// has the lowest seq and so sorts last. `next_id` is
+    /// `max(seq) + 1`, or 1 for a new user.
     pub fn load_user(&self, user_id: &str) -> rusqlite::Result<(Vec<Conversation>, u32)> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
@@ -89,11 +158,13 @@ impl Store {
             let (id, title, created_at, seq) = row?;
             max_seq = max_seq.max(seq);
             let messages = load_messages(&conn, user_id, &id)?;
+            let summary = latest_summary(&conn, user_id, &id)?;
             conversations.push(Conversation {
                 id,
                 title,
                 messages,
                 created_at: created_at as u128,
+                summary,
             });
         }
         Ok((conversations, (max_seq + 1) as u32))
@@ -138,6 +209,108 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Append a new summary version covering the first `covered`
+    /// messages. Append-only: prior versions stay for inspection. The
+    /// seq is allocated monotonically per conversation.
+    pub fn insert_summary(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        covered: usize,
+        content: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM summaries
+             WHERE user_id = ?1 AND conversation_id = ?2",
+            params![user_id, conv_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO summaries (user_id, conversation_id, seq, covered, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![user_id, conv_id, seq, covered as i64, content, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Record an agent turn's step trace, attached to the assistant
+    /// message at `message_idx`.
+    pub fn insert_steps(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        message_idx: usize,
+        steps: &[Step],
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        for (i, s) in steps.iter().enumerate() {
+            conn.execute(
+                "INSERT OR REPLACE INTO steps
+                   (user_id, conversation_id, message_idx, step_idx, kind,
+                    tool_name, tool_args, content, input_tokens, output_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    user_id,
+                    conv_id,
+                    message_idx as i64,
+                    i as i64,
+                    s.kind,
+                    s.tool_name,
+                    s.tool_args,
+                    s.content,
+                    s.input_tokens as i64,
+                    s.output_tokens as i64,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every summary version for a conversation, oldest first — the
+    /// non-destructive compaction record for the debug UI.
+    pub fn all_summaries(&self, user_id: &str, conv_id: &str) -> rusqlite::Result<Vec<SummaryRow>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT seq, covered, content, created_at FROM summaries
+             WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, conv_id], |r| {
+            Ok(SummaryRow {
+                seq: r.get(0)?,
+                covered: r.get(1)?,
+                content: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Every recorded agent step for a conversation, in turn + step
+    /// order — the tool input/output record for the debug UI.
+    pub fn all_steps(&self, user_id: &str, conv_id: &str) -> rusqlite::Result<Vec<StepRow>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT message_idx, step_idx, kind, tool_name, tool_args,
+                    content, input_tokens, output_tokens
+             FROM steps WHERE user_id = ?1 AND conversation_id = ?2
+             ORDER BY message_idx ASC, step_idx ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, conv_id], |r| {
+            Ok(StepRow {
+                message_idx: r.get(0)?,
+                step_idx: r.get(1)?,
+                kind: r.get(2)?,
+                tool_name: r.get(3)?,
+                tool_args: r.get(4)?,
+                content: r.get(5)?,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
 }
 
 fn load_messages(
@@ -155,11 +328,36 @@ fn load_messages(
     rows.collect()
 }
 
+/// The newest summary for a conversation, if any — the one compaction
+/// currently builds context from.
+fn latest_summary(
+    conn: &Connection,
+    user_id: &str,
+    conv_id: &str,
+) -> rusqlite::Result<Option<SummaryState>> {
+    conn.query_row(
+        "SELECT covered, content FROM summaries
+         WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY seq DESC LIMIT 1",
+        params![user_id, conv_id],
+        |r| {
+            Ok(SummaryState {
+                covered: r.get::<_, i64>(0)? as usize,
+                content: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
 /// Numeric part of a logical conversation id ("c12" -> 12). The id is
 /// always `c<n>` (see `UserState::fresh`); anything unexpected maps to
 /// 0, which only affects list ordering, never correctness.
 fn seq_of(id: &str) -> i64 {
     id.trim_start_matches('c').parse().unwrap_or(0)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -171,7 +369,24 @@ mod tests {
     }
 
     fn conv(id: &str, title: &str) -> Conversation {
-        Conversation { id: id.into(), title: title.into(), messages: vec![], created_at: 0 }
+        Conversation {
+            id: id.into(),
+            title: title.into(),
+            messages: vec![],
+            created_at: 0,
+            summary: None,
+        }
+    }
+
+    fn step(kind: &str, tool: &str, args: &str, content: &str) -> Step {
+        Step {
+            kind: kind.into(),
+            tool_name: tool.into(),
+            tool_args: args.into(),
+            content: content.into(),
+            input_tokens: 1,
+            output_tokens: 2,
+        }
     }
 
     #[test]
@@ -214,8 +429,9 @@ mod tests {
 
     #[test]
     fn survives_reopen() {
-        // The actual feature: a second Store opened on the same file
-        // (a grain restart) sees everything the first one wrote.
+        // The durability feature: a second Store opened on the same
+        // file (a grain restart) sees everything the first one wrote,
+        // including the latest summary and the step trace.
         let dir = std::env::temp_dir().join(format!("darude-chat-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join(DB_FILE));
@@ -225,6 +441,10 @@ mod tests {
             store.insert_conversation("u1", &conv("c1", "new chat")).unwrap();
             store.append_message("u1", "c1", 0, &msg("user", "remember me")).unwrap();
             store.update_title("u1", "c1", "remember me").unwrap();
+            store.insert_summary("u1", "c1", 1, "user said remember me").unwrap();
+            store
+                .insert_steps("u1", "c1", 1, &[step("toolResult", "rustpad_getText", "{}", "ok")])
+                .unwrap();
         } // drop: connection closed, like a process exit
 
         let store = Store::open(Some(&dir)).unwrap();
@@ -232,9 +452,63 @@ mod tests {
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].title, "remember me");
         assert_eq!(convs[0].messages[0].content, "remember me");
+        let summary = convs[0].summary.as_ref().unwrap();
+        assert_eq!(summary.covered, 1);
+        assert_eq!(summary.content, "user said remember me");
         assert_eq!(next_id, 2);
 
+        let steps = store.all_steps("u1", "c1").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool_name, "rustpad_getText");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summaries_are_versioned_and_non_destructive() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        store.insert_summary("u1", "c1", 2, "first fold").unwrap();
+        store.insert_summary("u1", "c1", 5, "second fold").unwrap();
+
+        // Both versions are kept...
+        let all = store.all_summaries("u1", "c1").unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].seq, 1);
+        assert_eq!(all[0].content, "first fold");
+        assert_eq!(all[1].seq, 2);
+        assert_eq!(all[1].covered, 5);
+
+        // ...but load uses only the newest.
+        let (convs, _) = store.load_user("u1").unwrap();
+        let s = convs[0].summary.as_ref().unwrap();
+        assert_eq!(s.covered, 5);
+        assert_eq!(s.content, "second fold");
+    }
+
+    #[test]
+    fn steps_recorded_per_turn_in_order() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        store
+            .insert_steps(
+                "u1",
+                "c1",
+                3,
+                &[
+                    step("modelTurn", "", "", "thinking"),
+                    step("toolResult", "web_fetch", "{\"url\":\"x\"}", "{\"body\":\"y\"}"),
+                ],
+            )
+            .unwrap();
+
+        let steps = store.all_steps("u1", "c1").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].message_idx, 3);
+        assert_eq!(steps[0].step_idx, 0);
+        assert_eq!(steps[0].kind, "modelTurn");
+        assert_eq!(steps[1].tool_name, "web_fetch");
+        assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
     }
 
     #[test]

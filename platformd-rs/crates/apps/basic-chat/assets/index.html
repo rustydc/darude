@@ -65,6 +65,36 @@
   }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
+  /* Non-destructive debug record: every compaction summary + the
+     agent step trace (tool inputs/outputs), kept and inspectable. */
+  .debug {
+    max-width: 720px; margin: 4px auto 8px; width: 100%;
+    border: 1px dashed var(--border); border-radius: 8px;
+    background: var(--card);
+    font-size: 12px;
+  }
+  .debug > summary {
+    cursor: pointer; padding: 8px 12px; color: var(--muted);
+    font-weight: 600; user-select: none;
+  }
+  .debug .dbody { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .debug h4 {
+    margin: 6px 0 2px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.04em; color: var(--muted);
+  }
+  .debug .item {
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+    background: var(--bg);
+  }
+  .debug .tag {
+    display: inline-block; font-size: 10px; font-weight: 600;
+    color: var(--muted); margin-bottom: 3px;
+  }
+  .debug pre {
+    margin: 2px 0 0; white-space: pre-wrap; word-wrap: break-word;
+    max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
+  }
+  .debug .empty { color: var(--muted); padding: 2px 0; }
 </style>
 </head>
 <body>
@@ -131,7 +161,60 @@
       div.innerHTML = `<div class="role">${m.role}</div>${escapeHtml(m.content)}`;
       log.appendChild(div);
     }
+    const dbg = renderDebug(c.summaries || [], c.steps || []);
+    if (dbg) log.appendChild(dbg);
     log.scrollTop = log.scrollHeight;
+  }
+
+  // Render the non-destructive debug record: every compaction summary
+  // version and the agent step trace (tool calls + results). Collapsed
+  // by default so it stays out of the way.
+  function renderDebug(summaries, steps) {
+    if (summaries.length === 0 && steps.length === 0) return null;
+    const det = document.createElement("details");
+    det.className = "debug";
+    const sum = document.createElement("summary");
+    sum.textContent = `🔧 context & tool log · ${summaries.length} ${summaries.length === 1 ? "summary" : "summaries"} · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
+    det.appendChild(sum);
+    const body = document.createElement("div");
+    body.className = "dbody";
+
+    if (summaries.length) {
+      const h = document.createElement("h4");
+      h.textContent = "Compaction summaries";
+      body.appendChild(h);
+      for (const s of summaries) {
+        const it = document.createElement("div");
+        it.className = "item";
+        const tag = `summary v${s.seq} · folds first ${s.covered} message${s.covered === 1 ? "" : "s"}`;
+        it.innerHTML = `<span class="tag">${escapeHtml(tag)}</span><pre>${escapeHtml(s.content)}</pre>`;
+        body.appendChild(it);
+      }
+    }
+
+    if (steps.length) {
+      const h = document.createElement("h4");
+      h.textContent = "Agent steps (tool inputs / outputs)";
+      body.appendChild(h);
+      for (const s of steps) {
+        const it = document.createElement("div");
+        it.className = "item";
+        let label, detail;
+        if (s.kind === "toolResult") {
+          label = `🛠 ${s.toolName || "tool"}  ·  msg ${s.messageIdx}`;
+          const args = s.toolArgs ? `args: ${s.toolArgs}\n` : "";
+          detail = `${args}result: ${s.content}`;
+        } else {
+          label = `💭 model turn  ·  msg ${s.messageIdx}`;
+          detail = s.content || "(tool call only)";
+        }
+        it.innerHTML = `<span class="tag">${escapeHtml(label)}</span><pre>${escapeHtml(detail)}</pre>`;
+        body.appendChild(it);
+      }
+    }
+
+    det.appendChild(body);
+    return det;
   }
 
   function makeMsgEl(role, text) {
@@ -217,6 +300,9 @@
       const ct = r.headers.get("content-type") || "";
       if (ct.includes("text/event-stream")) {
         await consumeSse(r.body, assistantEl);
+        // Re-sync from the server so the debug panel (summaries +
+        // tool steps) and the canonical transcript reflect this turn.
+        await refreshLog();
       } else {
         // Server-side SSE may be disabled; fall back to the JSON
         // one-shot path and refresh from the conversation.

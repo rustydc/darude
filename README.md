@@ -128,7 +128,7 @@ instances tab.
 | 4. bubblewrap sandbox                        | `sandbox.ts` — empty netns for no-egress, full netns for egress               |
 | 5. provider app                              | `apps/llm-openai-provider` (with `DARUDE_FAKE_OPENAI=1` fake mode for tests) |
 | 6. enforcer app                              | `apps/llm-enforcer` — provides + consumes `llm.chat.v1`, in-memory ledger     |
-| 7. chat app                                  | `apps/basic-chat` — one chat page, in-memory history, no OpenAI SDK           |
+| 7. chat app                                  | `apps/basic-chat` — chat UI, SQLite-durable history + auto-compaction, no OpenAI SDK |
 | 8. shell UI                                  | `packages/platformd/src/shell/` — instances · capabilities · audit            |
 
 ## What's intentionally *not* here
