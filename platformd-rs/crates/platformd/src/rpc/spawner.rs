@@ -187,12 +187,14 @@ async fn do_spawn(
         app_dir: std::path::PathBuf::new(), // create_instance only reads .manifest
         app_dir_rel: String::new(),
     };
+    // The spawned subagent nests under its spawner in the app tree.
     let inst = crate::install::create_instance(
         &db,
         &installed_pkg,
         &data_dir,
         Some(&pkg_manifest.id),
         &grain_id,
+        Some(&spawner_id),
     )
     .with_context(|| "create_instance")?;
 

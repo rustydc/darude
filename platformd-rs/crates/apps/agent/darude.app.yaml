@@ -2,6 +2,10 @@ id: agent
 name: Agent
 version: 0.1.0
 
+# The user-facing grain the shell opens when the app is clicked. The
+# provider/enforcer/tool grains are plumbing; `chat` is the surface.
+default_grain: chat
+
 # The self-contained agent, as one installable multi-grain package:
 # a real OpenAI-backed provider, a budget enforcer, a chat UI, and
 # three tool grains (web search, web fetch, code exec). Launching it

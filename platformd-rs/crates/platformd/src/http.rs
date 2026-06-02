@@ -689,6 +689,19 @@ async fn route_api_instances(
             //   - otherwise           → role "shared"
             // route_path truthy means "has HTTP routes" → eligible for sharing.
             let owner_id = crate::owners::get_owner(&state.db, &e.instance_id).ok().flatten();
+            // Parent instance in the app tree (NULL = a root). The shell
+            // groups grains into apps by walking these links.
+            let parent_id: Option<String> = state
+                .db
+                .with(|c| -> Result<Option<String>> {
+                    Ok(c.query_row(
+                        "SELECT parent_id FROM app_instances WHERE id = ?1",
+                        rusqlite::params![e.instance_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?)
+                })
+                .ok()
+                .flatten();
             let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
             // Pluck the manifest's `provides:` interface names so
             // the shell can filter which grains are valid powerbox
@@ -696,26 +709,36 @@ async fn route_api_instances(
             // (must have at least one non-acceptCap interface).
             // Missing/unreadable manifest → empty list rather than
             // erroring the whole call.
-            let provides: Vec<String> = crate::rpc::offer::read_manifest_and_grain_for_instance(
+            // Resolve THIS instance's grain within its package. For a
+            // multi-grain package the primary grain (the provider) is
+            // not the grain this instance runs, so we key off the
+            // instance's own grain_id.
+            let mani = crate::rpc::offer::read_manifest_and_grain_for_instance(
                 &state.db, &e.instance_id,
             )
-            .ok()
-            .and_then(|(m, grain_id)| {
-                // Resolve THIS instance's grain — for a multi-grain
-                // package the primary grain (the provider) is not the
-                // grain this instance runs, so reading primary_grain()
-                // here mislabels every grain's provides and the chat
-                // grain never shows its accept_cap.v1 (→ empty
-                // powerbox target dropdown).
-                m.grain(&grain_id).map(|g| {
-                    g.provides.iter().map(|p| p.interface.clone()).collect()
+            .ok();
+            // App grouping fields: which grain this is, the package's
+            // display name, and whether it's the app's user-facing
+            // default grain (the one the shell opens on app click).
+            let grain_id = mani.as_ref().map(|(_, g)| g.clone());
+            let app_name = mani.as_ref().map(|(m, _)| m.name.clone());
+            let is_default =
+                mani.as_ref().map(|(m, g)| m.default_grain_id() == g).unwrap_or(false);
+            let provides: Vec<String> = mani
+                .as_ref()
+                .and_then(|(m, grain_id)| {
+                    m.grain(grain_id)
+                        .map(|g| g.provides.iter().map(|p| p.interface.clone()).collect())
                 })
-            })
-            .unwrap_or_default();
+                .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
                 "app_id": e.app_id,
+                "app_name": app_name,
+                "grain_id": grain_id,
+                "is_default": is_default,
+                "parent_id": parent_id,
                 "status": e.status.as_str(),
                 "owner_id": owner_id,
                 "route_path": route_path,

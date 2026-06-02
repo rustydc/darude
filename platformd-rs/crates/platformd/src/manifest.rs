@@ -33,6 +33,12 @@ pub struct Manifest {
     /// shell's Apps tab so users only see top-level launchable apps.
     pub hidden: bool,
     pub grains: Vec<GrainConfig>,
+    /// The user-facing "default" grain — the one the shell opens when an
+    /// app row is clicked. Required for multi-grain packages (validated
+    /// at parse); for a flat/single-grain package it's the only grain.
+    /// NOT the same as `primary_grain()` (which is the first auto_start
+    /// grain — typically a provider, not the user-facing surface).
+    pub default_grain: String,
 }
 
 /// One sandboxed process template within a package.
@@ -82,6 +88,12 @@ impl Manifest {
 
     pub fn auto_start_grains(&self) -> impl Iterator<Item = &GrainConfig> {
         self.grains.iter().filter(|g| g.auto_start)
+    }
+
+    /// The user-facing default grain id (see the field). Always a valid
+    /// grain id — parse() validates it.
+    pub fn default_grain_id(&self) -> &str {
+        &self.default_grain
     }
 }
 
@@ -189,6 +201,8 @@ struct RawManifest {
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     grains: Option<Vec<RawGrain>>,
+    #[serde(default)]
+    default_grain: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -276,12 +290,34 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         }
     };
 
+    // Resolve the user-facing default grain. Multi-grain packages MUST
+    // declare `default_grain:` (the first auto_start grain is usually a
+    // provider, the wrong thing to open); single-grain packages default
+    // to their one grain.
+    let default_grain = match (&raw_m.default_grain, grains.len()) {
+        (Some(id), _) => {
+            if !grains.iter().any(|g| &g.id == id) {
+                return Err(anyhow!("manifest: default_grain `{id}` is not a declared grain"));
+            }
+            id.clone()
+        }
+        (None, 1) => grains[0].id.clone(),
+        (None, _) => {
+            return Err(anyhow!(
+                "manifest: multi-grain package `{}` must declare `default_grain:` \
+                 (the grain the shell opens when the app is clicked)",
+                raw_m.id
+            ));
+        }
+    };
+
     Ok(Manifest {
         id: raw_m.id,
         name: raw_m.name,
         version: raw_m.version,
         hidden: raw_m.hidden,
         grains,
+        default_grain,
     })
 }
 
@@ -464,6 +500,7 @@ requires:
 id: chat-stack
 name: Chat Stack
 version: 1.0.0
+default_grain: chat
 grains:
   - id: provider
     auto_start: true
@@ -510,6 +547,7 @@ grains:
 id: wave
 name: Wave
 version: 1.0.0
+default_grain: launcher
 grains:
   - id: launcher
     auto_start: true
@@ -525,6 +563,44 @@ grains:
         assert_eq!(m.auto_start_grains().count(), 1);
         assert_eq!(m.primary_grain().id, "launcher");
         assert!(!m.grain("wave-grain").unwrap().auto_start);
+        // default_grain is the declared face grain, not the (auto_start)
+        // primary one.
+        assert_eq!(m.default_grain_id(), "launcher");
+    }
+
+    #[test]
+    fn default_grain_rules() {
+        // Multi-grain without default_grain is rejected.
+        let multi = r#"
+id: two
+name: Two
+version: 1.0.0
+grains:
+  - id: a
+    auto_start: true
+    runtime: { type: command, command: ["./a"] }
+  - id: b
+    auto_start: true
+    runtime: { type: command, command: ["./b"] }
+"#;
+        assert!(parse(multi).is_err());
+
+        // ...and rejected when it names a grain that doesn't exist.
+        let bad = multi.replace("name: Two", "name: Two\ndefault_grain: nope");
+        assert!(parse(&bad).is_err());
+
+        // ...and accepted (with the named grain) otherwise.
+        let good = multi.replace("name: Two", "name: Two\ndefault_grain: b");
+        assert_eq!(parse(&good).unwrap().default_grain_id(), "b");
+
+        // Single/flat manifest defaults to its one grain, no field needed.
+        let flat = r#"
+id: solo
+name: Solo
+version: 1.0.0
+runtime: { type: command, command: ["./solo"] }
+"#;
+        assert_eq!(parse(flat).unwrap().default_grain_id(), DEFAULT_GRAIN_ID);
     }
 
     #[test]
