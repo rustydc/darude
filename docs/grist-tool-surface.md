@@ -8,6 +8,9 @@
 > code-exec already use, through the *same* brokered, audited, fast
 > mechanism. See **§10–§12 Implementation status** for what landed and
 > how it differs from the sketch below.
+>
+> For how the *same* cap call is written across every surface (agent,
+> script, formula, automation), see `tool-calling-conventions.md`.
 
 ## 1. Goal
 
