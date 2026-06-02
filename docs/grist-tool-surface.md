@@ -1,12 +1,13 @@
 # Grist as a tool surface: capability-mediated formulas & automations
 
-> Status: **Phases 1 & 2 implemented** (read-only cell-formula `CALL`,
-> plus side-effecting `CALL(..., write=True)` for trigger formulas);
-> Phase 3 still proposed. This is the "modern Apps Script for a modern
-> Sandstorm" sketch — letting Grist spreadsheets call the *same* darude
-> cap surface that agents and code-exec already use, through the *same*
-> brokered, audited, fast mechanism. See **§10 Implementation status**
-> for what landed and how it differs from the sketch below.
+> Status: **Phases 1–3 implemented** — read-only cell-formula `CALL`,
+> side-effecting `CALL(..., write=True)` for trigger formulas, and a
+> `CapAction` ("tool") in the automations engine. This is the "modern
+> Apps Script for a modern Sandstorm" sketch — letting Grist
+> spreadsheets call the *same* darude cap surface that agents and
+> code-exec already use, through the *same* brokered, audited, fast
+> mechanism. See **§10–§12 Implementation status** for what landed and
+> how it differs from the sketch below.
 
 ## 1. Goal
 
@@ -427,3 +428,61 @@ debug + release); the patch applies cleanly after `01` on a clean
 v1.7.14 tree; `info.py` parses. A live end-to-end run needs a built
 grist-core + a running platformd with a web.fetch grant, which isn't
 exercisable from the patch tree alone.
+
+## 12. Implementation status (Phase 3 — automation `CapAction`)
+
+Phase 3 — fire a cap call server-side when a trigger fires, no formula
+needed — is implemented (same `02-darude-tool-calls.patch`). It plugs
+into Grist's existing trigger/automation engine rather than the formula
+path, so it gets the queue's native fire-once-per-event semantics for
+free (no `use_current_time` knob).
+
+**What landed**
+
+- **A third `TriggerAction` variant** (`app/common/Triggers.ts`):
+  ```ts
+  interface CapAction extends ActionBase {
+    type: "tool"; iface: string; method: string; args?: Record<string, any>;
+  }
+  type TriggerAction = WebhookAction | EmailAction | CapAction;
+  ```
+  Unlike `WebhookAction`, it carries **no secret** (the cap is held by
+  the grain, not a stored URL/token), so it skips the home-DB secret
+  machinery entirely.
+- **The generated checker** (`app/common/Triggers-ti.ts`): added
+  `CapAction` to the runtime `TriggerAction` union and the type suite, so
+  `DocTriggers`' `TriggerActionTI.check(action)` accepts tool actions and
+  emits one event per triggered row (the event loop is type-agnostic).
+- **A `"tool"` executor** (`app/server/lib/ActiveDoc.ts`): registered on
+  the existing `ComposedActionQueue` next to `webhook`/`email` —
+  `actionRoute.use("tool", events => this._requests.handleToolActions(events))`.
+- **Dispatch** (`app/server/lib/Requests.ts`): `handleToolActions`
+  resolves per-row args and calls each through the **same**
+  `callToolSocket` → bridge → `dispatch_tool` path that `=CALL()` uses.
+  `ActionPayloadMap` gained `tool: CapActionPayload` so the registry is
+  type-checked.
+- **Per-row args**: `resolveToolArgs` substitutes string values of the
+  form `"$ColId"` from the triggering record (mirroring `EmailAction`'s
+  `dynamicTo` and Grist's `$col` convention), recursing through nested
+  objects/arrays.
+
+**Why this path (vs. trigger-formula writes)**
+
+The automations queue already detects row add/update, ready-gates,
+batches, and produces exactly one event per row per change — so
+fire-once is structural, with none of Phase 2's recompute subtleties.
+Tool actions are fire-and-forget side effects (no cell to write back to):
+results are logged, and a failed call is logged without blocking the rest
+of the batch.
+
+**Not yet done / caveats**
+
+- **No retries / status UI for tool actions.** Webhooks get retry+usage
+  tracking via `WebhookQueue`; the `tool` executor is a simpler direct
+  dispatch. Routing tool actions through a retrying queue is future work.
+- **No automations editor UI** for authoring a `CapAction` — it's
+  created via the trigger API (`_grist_Triggers.actions` JSON). The
+  `Features.automations` UI would need a tool-action form.
+- Same live-run caveat: verified by clean patch apply + the bridge
+  harness covering the shared `dispatch_tool` path; an actual
+  trigger→cap fire needs a built grist-core.

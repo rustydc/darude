@@ -1,16 +1,112 @@
+diff --git a/app/common/Triggers-ti.ts b/app/common/Triggers-ti.ts
+index b07a625..b040d2c 100644
+--- a/app/common/Triggers-ti.ts
++++ b/app/common/Triggers-ti.ts
+@@ -127,7 +127,7 @@ export const WebhookUsage = t.iface([], {
+   })),
+ });
+ 
+-export const TriggerAction = t.union("WebhookAction", "EmailAction");
++export const TriggerAction = t.union("WebhookAction", "EmailAction", "CapAction");
+ 
+ export const ActionSecretData = t.iface([], {
+   "url": t.opt("string"),
+@@ -152,6 +152,13 @@ export const EmailAction = t.iface(["ActionBase"], {
+   "body": "string",
+ });
+ 
++export const CapAction = t.iface(["ActionBase"], {
++  "type": t.lit("tool"),
++  "iface": "string",
++  "method": "string",
++  "args": t.opt("object"),
++});
++
+ export const TriggerFields = t.iface([], {
+   "tableRef": "number",
+   "label": t.opt("string"),
+@@ -226,6 +233,7 @@ const exportedTypeSuite: t.ITypeSuite = {
+   ActionBase,
+   WebhookAction,
+   EmailAction,
++  CapAction,
+   TriggerFields,
+   TriggerPatchFields,
+   TriggerAddRequest,
+diff --git a/app/common/Triggers.ts b/app/common/Triggers.ts
+index d927985..1fcc6f2 100644
+--- a/app/common/Triggers.ts
++++ b/app/common/Triggers.ts
+@@ -135,7 +135,7 @@ export interface WebhookUsage {
+ }
+ 
+ // Union type for trigger actions.
+-export type TriggerAction = WebhookAction | EmailAction;
++export type TriggerAction = WebhookAction | EmailAction | CapAction;
+ 
+ /** Secret data extracted from an action (url, authorization, unsubscribeKey). */
+ export interface ActionSecretData {
+@@ -162,6 +162,23 @@ export interface EmailAction extends ActionBase {
+   body: string;
+ }
+ 
++/**
++ * darude: fire a capability call server-side when the trigger fires
++ * (Phase 3 of docs/grist-tool-surface.md). The cap is held by the grain
++ * — no stored URL or token — so unlike webhooks this carries no secret.
++ * The call is dispatched through the same grist-bridge tool socket that
++ * `=CALL(...)` formulas use, so formula and automation tool calls bottom
++ * out in the same brokered, audited path.
++ */
++export interface CapAction extends ActionBase {
++  type: "tool";
++  iface: string;  // e.g. "web.fetch.v1"
++  method: string; // e.g. "fetch"
++  // String arg values of the form "$ColId" are substituted per-row from
++  // the triggering record (mirroring Grist's $col convention).
++  args?: Record<string, any>;
++}
++
+ /// //////////////// Checkers for the Trigger API.
+ 
+ /** Fields accepted when creating a new trigger. */
+diff --git a/app/server/lib/ActiveDoc.ts b/app/server/lib/ActiveDoc.ts
+index 27c676c..1c30249 100644
+--- a/app/server/lib/ActiveDoc.ts
++++ b/app/server/lib/ActiveDoc.ts
+@@ -466,6 +466,12 @@ export class ActiveDoc extends EventEmitter {
+     actionRoute.use("email", async (events) => {
+       await (this._notifMgr?.rowNotification(this._docName, events) ?? Promise.resolve());
+     });
++    // darude: CapAction automations dispatch through the grist-bridge tool
++    // socket, the same path =CALL() formulas use. `this._requests` is
++    // assigned just below; the closure reads it lazily at fire time.
++    actionRoute.use("tool", async (events) => {
++      await this._requests.handleToolActions(events);
++    });
+ 
+     this._triggers = new DocTriggers(this, actionRoute);
+     this._requests = new DocRequests(this);
 diff --git a/app/server/lib/Requests.ts b/app/server/lib/Requests.ts
-index 30a9bc1..ca1746f 100644
+index 30a9bc1..e3eaad9 100644
 --- a/app/server/lib/Requests.ts
 +++ b/app/server/lib/Requests.ts
-@@ -5,6 +5,7 @@ import { httpEncoding } from "app/server/lib/httpEncoding";
+@@ -1,10 +1,14 @@
+ import { SandboxRequest } from "app/common/ActionBundle";
++import type { CapAction } from "app/common/Triggers";
++import type { RowRecord } from "app/plugin/GristData";
+ import { ActiveDoc } from "app/server/lib/ActiveDoc";
+ import { makeExceptionalDocSession } from "app/server/lib/DocSession";
+ import { httpEncoding } from "app/server/lib/httpEncoding";
  import log from "app/server/lib/log";
  import { fetchUntrustedWithAgent } from "app/server/lib/ProxyAgent";
++import type { ActionPayload } from "app/server/lib/WebhookQueue";
  
 +import * as net from "net";
  import * as path from "path";
  
  import * as fse from "fs-extra";
-@@ -64,6 +65,24 @@ export class DocRequests {
+@@ -64,6 +68,24 @@ export class DocRequests {
      }
  
      const cachePath = path.resolve(this._cacheDir.name, key);
@@ -35,7 +131,7 @@ index 30a9bc1..ca1746f 100644
      try {
        const result = await fse.readJSON(cachePath);
        result.content = Buffer.from(result.content, "base64");
-@@ -106,6 +125,62 @@ export class DocRequests {
+@@ -106,6 +128,115 @@ export class DocRequests {
        return { error: String(e) };
      }
    }
@@ -58,6 +154,59 @@ index 30a9bc1..ca1746f 100644
 +      return { error: String(e) };
 +    }
 +  }
++
++  // darude: fire CapAction automations (Phase 3 of grist-tool-surface.md).
++  // Each event is a triggered row paired with a `type: "tool"` action; we
++  // dispatch the cap call through the same bridge socket `=CALL()` uses.
++  // These are fire-and-forget side effects (no cell to write back to), so
++  // results are logged and failures don't block the rest of the batch.
++  public async handleToolActions(events: ActionPayload<CapAction>[]): Promise<void> {
++    const sockPath = process.env.DARUDE_GRIST_TOOL_SOCK;
++    if (!sockPath) {
++      log.warn("Tool automation actions ignored: DARUDE_GRIST_TOOL_SOCK unset");
++      return;
++    }
++    for (const event of events) {
++      const { iface, method } = event.action;
++      const args = resolveToolArgs(event.action.args || {}, event.payload);
++      try {
++        const reply = await callToolSocket(sockPath, { iface, method, args });
++        if (reply.error) {
++          log.warn(`Tool action ${iface}.${method} failed: ${reply.error}`);
++        } else {
++          log.rawInfo("Delivered tool action", {
++            iface, method, docId: this._activeDoc.docName, trigger: event.triggerLabel,
++          });
++        }
++      } catch (e) {
++        log.warn(`Tool action ${iface}.${method} errored: ${e}`);
++      }
++    }
++  }
++}
++
++// darude: resolve "$ColId" string values in a CapAction's args from the
++// triggering row, mirroring Grist's $col convention. Walks nested objects
++// and arrays; non-string and non-$-prefixed values pass through unchanged.
++function resolveToolArgs(args: any, row: RowRecord): any {
++  if (typeof args === "string") {
++    if (args.startsWith("$")) {
++      const col = args.slice(1);
++      return col in row ? (row as any)[col] : args;
++    }
++    return args;
++  }
++  if (Array.isArray(args)) {
++    return args.map(a => resolveToolArgs(a, row));
++  }
++  if (args && typeof args === "object") {
++    const out: Record<string, any> = {};
++    for (const [k, v] of Object.entries(args)) {
++      out[k] = resolveToolArgs(v, row);
++    }
++    return out;
++  }
++  return args;
 +}
 +
 +interface ToolRequest {
@@ -98,7 +247,7 @@ index 30a9bc1..ca1746f 100644
  }
  
  interface SuccessfulResponse {
-@@ -120,4 +195,10 @@ interface RequestError {
+@@ -120,4 +251,10 @@ interface RequestError {
    error: string;
  }
  
@@ -110,6 +259,36 @@ index 30a9bc1..ca1746f 100644
 +}
 +
 +type Response = RequestError | SuccessfulResponse | ToolResponse;
+diff --git a/app/server/lib/WebhookQueue.ts b/app/server/lib/WebhookQueue.ts
+index 4b7cac1..9962089 100644
+--- a/app/server/lib/WebhookQueue.ts
++++ b/app/server/lib/WebhookQueue.ts
+@@ -2,6 +2,7 @@ import { MapWithTTL } from "app/common/AsyncCreate";
+ import { WebhookMessageType } from "app/common/CommTypes";
+ import { safeJsonParse } from "app/common/gutil";
+ import {
++  CapAction,
+   EmailAction,
+   TriggerAction,
+   WebhookAction,
+@@ -47,6 +48,9 @@ export type WebhookActionPayload = ActionPayload<WebhookAction>;
+ /** Payload for email actions specifically. */
+ export type EmailActionPayload = ActionPayload<EmailAction>;
+ 
++/** Payload for darude capability (tool) actions specifically. */
++export type CapActionPayload = ActionPayload<CapAction>;
++
+ const MAX_QUEUE_SIZE =
+   process.env.GRIST_MAX_QUEUE_SIZE ? parseInt(process.env.GRIST_MAX_QUEUE_SIZE, 10) : 1000;
+ 
+@@ -75,6 +79,7 @@ type ActionExecutor<T extends ActionPayload = ActionPayload> = ActionQueue<T> |
+ interface ActionPayloadMap {
+   webhook: WebhookActionPayload;
+   email: EmailActionPayload;
++  tool: CapActionPayload;
+ }
+ 
+ /**
 diff --git a/sandbox/grist/engine.py b/sandbox/grist/engine.py
 index cc7ada7..a3ed6a6 100644
 --- a/sandbox/grist/engine.py
