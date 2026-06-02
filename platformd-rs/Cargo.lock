@@ -436,6 +436,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-agent-core"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "darude-basic-chat"
 version = "0.0.0"
 dependencies = [
@@ -523,6 +536,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-llm-anthropic-provider"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-agent-core",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-llm-enforcer"
 version = "0.0.0"
 dependencies = [
@@ -558,6 +590,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "capnpc",
+ "darude-agent-core",
  "darude-runtime",
  "darude-wire",
  "futures",

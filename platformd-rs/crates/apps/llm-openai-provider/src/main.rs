@@ -13,10 +13,9 @@
 // the wire-compatible stand-in used by the e2e scripts so tests don't
 // need a key or egress.)
 
-mod agent;
+mod client;
 mod key_ui;
 mod openai;
-mod tool_schema;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,7 +29,7 @@ mod agent_test_capnp {
     include!(concat!(env!("OUT_DIR"), "/agent_test_capnp.rs"));
 }
 
-use agent::{AgentConfig, AgentOutput, ToolInput};
+use agent_core::{AgentOutput, ModelClient, ToolInput};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
@@ -38,7 +37,7 @@ use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::{accept_cap, llm_chat_v1, persistent};
 use serde_json::{json, Value};
 
-const DEFAULT_MODEL: &str = "gpt-4o-mini";
+pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
 struct OpenAIProvider {
     /// Shared with the key-entry UI: a key entered through the web UI
@@ -51,7 +50,7 @@ struct OpenAIProvider {
     fake: bool,
     /// Test-only scripted fake responses (one per agent step). Empty in
     /// production; `fake` is false there too.
-    fake_script: Vec<Value>,
+    fake_script: Vec<agent_core::ModelTurn>,
     http: reqwest::Client,
 }
 
@@ -143,9 +142,18 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
         let model = self.resolve_model(model);
-        let cfg = self.agent_config(None);
+        let client = self.model_client();
         Promise::from_future(async move {
-            let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
+            let out = agent_core::run_agent(
+                client.as_ref(),
+                messages,
+                tools,
+                model,
+                temperature,
+                max_steps,
+                None,
+            )
+            .await;
             write_agent_response(results.get().init_resp(), out);
             Ok(())
         })
@@ -161,9 +169,18 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(p.get_req())));
         let model = self.resolve_model(model);
-        let cfg = self.agent_config(Some(sink));
+        let client = self.model_client();
         Promise::from_future(async move {
-            let out = agent::run_agent(cfg, messages, tools, model, temperature, max_steps).await;
+            let out = agent_core::run_agent(
+                client.as_ref(),
+                messages,
+                tools,
+                model,
+                temperature,
+                max_steps,
+                Some(sink),
+            )
+            .await;
             write_agent_response(results.get().init_resp(), out);
             Ok(())
         })
@@ -171,8 +188,8 @@ impl llm_chat_v1::Server for OpenAIProvider {
 }
 
 impl OpenAIProvider {
-    /// Apply the UI-picked default when the caller didn't specify one,
-    /// then let agent.rs apply its own fallback if both are empty.
+    /// Apply the UI-picked default when the caller didn't specify one;
+    /// the model client applies the hard DEFAULT_MODEL if still empty.
     fn resolve_model(&self, requested: String) -> String {
         if !requested.is_empty() {
             return requested;
@@ -180,16 +197,16 @@ impl OpenAIProvider {
         self.model.borrow().clone()
     }
 
-    fn agent_config(
-        &self,
-        sink: Option<darude_wire::text_writer_capnp::text_writer::Client>,
-    ) -> AgentConfig {
-        AgentConfig {
-            fake: self.fake,
-            api_key: self.api_key.borrow().clone(),
-            http: self.http.clone(),
-            fake_script: self.fake_script.clone(),
-            sink,
+    /// Pick the model client for this turn: the real OpenAI adapter, or
+    /// the provider-agnostic fake (tests / no-key stand-in).
+    fn model_client(&self) -> Box<dyn ModelClient> {
+        if self.fake {
+            Box::new(agent_core::FakeClient { script: self.fake_script.clone() })
+        } else {
+            Box::new(client::OpenAIClient {
+                api_key: self.api_key.borrow().clone(),
+                http: self.http.clone(),
+            })
         }
     }
 }
@@ -238,7 +255,10 @@ fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: Age
     let mut steps = resp.init_steps(out.steps.len() as u32);
     for (i, s) in out.steps.iter().enumerate() {
         let mut e = steps.reborrow().get(i as u32);
-        e.set_kind(s.kind);
+        e.set_kind(match s.kind {
+            agent_core::StepKind::ModelTurn => llm_chat_v1::StepKind::ModelTurn,
+            agent_core::StepKind::ToolResult => llm_chat_v1::StepKind::ToolResult,
+        });
         e.set_text(&s.text);
         e.set_tool_name(&s.tool_name);
         e.set_tool_args(&s.tool_args);
@@ -397,28 +417,21 @@ mod tests {
         local.block_on(&rt, fut)
     }
 
-    fn tool_call_turn(id: &str, fn_name: &str, args: Value) -> Value {
-        json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": id,
-                        "type": "function",
-                        "function": { "name": fn_name, "arguments": args.to_string() },
-                    }],
-                }
+    fn tool_call_turn(id: &str, fn_name: &str, args: Value) -> agent_core::ModelTurn {
+        agent_core::ModelTurn {
+            text: String::new(),
+            tool_calls: vec![agent_core::ToolCall {
+                id: id.to_string(),
+                name: fn_name.to_string(),
+                args_json: args.to_string(),
             }],
-            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
-        })
+            input_tokens: 10,
+            output_tokens: 5,
+        }
     }
 
-    fn text_turn(text: &str) -> Value {
-        json!({
-            "choices": [{ "message": { "role": "assistant", "content": text } }],
-            "usage": { "prompt_tokens": 5, "completion_tokens": 3 },
-        })
+    fn text_turn(text: &str) -> agent_core::ModelTurn {
+        agent_core::ModelTurn { text: text.to_string(), ..Default::default() }
     }
 
     // Proves the full dynamic-dispatch path: an OpaqueCap carrying CGR
