@@ -1,0 +1,593 @@
+// The dashboard tab views (everything that renders inside #tabviews) plus
+// the share and new-user dialogs. The console tab lives in its own module
+// (console.js) because of its recursive schema-form machinery.
+import { html, Fragment, useState, useEffect, useRef } from "@app/preact.js";
+import {
+  caches,
+  nameFor,
+  short,
+  fmtTs,
+  getJson,
+  post,
+  del,
+  loadInstances,
+  loadCaps,
+  loadUsers,
+} from "@app/api.js";
+import { Pill, Chain, descendantsOf, useLoader, AsyncButton } from "@app/ui.js";
+import { useApp } from "@app/ctx.js";
+
+// --- instances: "my apps" ---------------------------------------------
+
+function roleOf(inst, me) {
+  if (inst.owner_id === me.id) return "owner";
+  if (inst.owner_id == null) return me.is_admin ? "platform" : "shared";
+  return "shared";
+}
+
+export function InstancesTab() {
+  const app = useApp();
+  const me = app.me;
+  const { data, reload } = useLoader(() => loadInstances(), [app.tick]);
+  const rows = (data || []).filter((x) => !x.deleted);
+  return html`<section>
+    <h2>my apps</h2>
+    <table>
+      <thead><tr>
+        <th>name</th><th>status</th><th>role</th><th>id</th><th>open</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${rows.map((i) => {
+          const role = roleOf(i, me);
+          const canManage = role === "owner" || me.is_admin;
+          return html`<tr key=${i.id}>
+            <td>${i.name}</td>
+            <td><${Pill} kind=${i.status} /></td>
+            <td><${Pill} kind=${role} /></td>
+            <td><code class="id">${short(i.id)}</code></td>
+            <td>
+              ${i.route_url
+                ? html`<a
+                    href=${i.route_url}
+                    onClick=${(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+                      e.preventDefault();
+                      app.openGrain(i);
+                    }}
+                  >open</a>`
+                : html`<span class="status">no HTTP</span>`}
+            </td>
+            <td>
+              <div class="row-actions">
+                ${canManage && i.route_path
+                  ? html`<button onClick=${() => app.openShare(i.id, i.name)}>share</button>`
+                  : null}
+                ${canManage
+                  ? html`<${AsyncButton}
+                      busy="restarting…"
+                      onClick=${async () => {
+                        await post(`/api/instances/${i.id}/restart`);
+                        reload();
+                      }}
+                    >restart<//>`
+                  : null}
+              </div>
+            </td>
+          </tr>`;
+        })}
+      </tbody>
+    </table>
+  </section>`;
+}
+
+// --- installed apps ----------------------------------------------------
+
+// Interfaces the platform auto-binds in launch_instance; surfaced in the
+// requires column so the user sees what's prompted vs. filled in.
+const AUTO_BIND_INTERFACES = new Set(["llm.chat.v1"]);
+
+function requiresLabel(requires) {
+  const entries = Object.entries(requires || {});
+  if (entries.length === 0) return html`—`;
+  return entries.map(([logical, r], idx) => {
+    let text;
+    if (r.interface) {
+      const auto = AUTO_BIND_INTERFACES.has(r.interface) ? " (auto)" : "";
+      text = `${logical}: ${r.interface}${auto}`;
+    } else if (r.egress !== undefined) {
+      text = `${logical}: egress=${r.egress}`;
+    } else {
+      text = `${logical}: ?`;
+    }
+    return html`<${Fragment} key=${logical}>${idx > 0 ? html`<br />` : null}${text}<//>`;
+  });
+}
+
+export function AppsTab() {
+  const app = useApp();
+  const { data } = useLoader(() => getJson("/api/apps"), [app.tick]);
+  const apps = (data || []).filter((a) => !a.hidden);
+  return html`<section>
+    <h2>installed apps</h2>
+    <p class="status">
+      Each row is an installed package. <code>launch</code> creates a new
+      instance owned by you with a default title (rename it from the sidebar
+      or top bar). The same one-click launch is on each app's <code>+</code>
+      in the sidebar.
+    </p>
+    <table>
+      <thead><tr>
+        <th>name</th><th>id</th><th>provides</th><th>requires</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${apps.map(
+          (a) => html`<tr key=${a.id}>
+            <td>${a.name || a.app_id}</td>
+            <td><code class="id">${short(a.id)}</code></td>
+            <td>${(a.provides || []).join(", ") || "—"}</td>
+            <td>${requiresLabel(a.requires)}</td>
+            <td>
+              <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+            </td>
+          </tr>`,
+        )}
+      </tbody>
+    </table>
+  </section>`;
+}
+
+// --- capabilities (the membrane) --------------------------------------
+
+export function CapabilitiesTab() {
+  const app = useApp();
+  const [subtreeRoot, setSubtreeRoot] = useState(null);
+  // Names first (for subject/object resolution), then the cap graph.
+  const { data, reload } = useLoader(async () => {
+    if (!caches.instanceNames.size) await loadInstances();
+    return loadCaps();
+  }, [app.tick]);
+
+  let rows = data || [];
+  const rootValid = subtreeRoot && caches.capsById.has(subtreeRoot);
+  if (rootValid) {
+    const set = descendantsOf(subtreeRoot);
+    rows = rows.filter((c) => set.has(c.id));
+  }
+  const rootCap = rootValid ? caches.capsById.get(subtreeRoot) : null;
+
+  return html`<section>
+    <h2>capabilities (the membrane)</h2>
+    <p class="status">
+      Each row is a durable bootstrap grant. Live caretakers are minted per
+      session. Sever to revoke; the next call fails with CapabilityRevoked.
+      Descendants are severed transitively.
+    </p>
+    ${rootCap
+      ? html`<div class="filter-banner">
+          filtering to subtree of <span class="mono"><${Chain} cap=${rootCap} /></span>
+          <button onClick=${() => setSubtreeRoot(null)}>show all</button>
+        </div>`
+      : null}
+    <table>
+      <thead><tr>
+        <th>subject</th><th>→</th><th>object</th><th>interface</th>
+        <th>tag chain</th><th>rights</th><th>status</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${rows.map((c) => {
+          const hasDescendants = [...caches.capsById.values()].some((x) => x.parent_id === c.id);
+          return html`<tr key=${c.id}>
+            <td><${Chain} cap=${c} /></td>
+            <td>→</td>
+            <td>${nameFor(c.object_id)}</td>
+            <td>${c.interface}</td>
+            <td>${c.display_tag
+              ? html`<span class="tag">${c.display_tag}</span>`
+              : html`<span class="status">—</span>`}</td>
+            <td>${c.rights_json}</td>
+            <td>${c.revoked_at
+              ? html`<${Pill} kind="revoked" />`
+              : html`<${Pill} kind="alive" />`}</td>
+            <td>
+              <div class="row-actions">
+                ${hasDescendants
+                  ? html`<button onClick=${() => setSubtreeRoot(c.id)}>subtree</button>`
+                  : null}
+                ${c.revoked_at
+                  ? null
+                  : html`<button
+                      class="danger"
+                      onClick=${async () => {
+                        if (!confirm("Sever this capability? Subsequent calls throw CapabilityRevoked. Descendants minted via delegation also stop working.")) return;
+                        const r = await post(`/api/capabilities/${c.id}/sever`);
+                        if (!r.ok) alert(r.data.error || "error");
+                        reload();
+                      }}
+                    >sever</button>`}
+              </div>
+            </td>
+          </tr>`;
+        })}
+      </tbody>
+    </table>
+  </section>`;
+}
+
+// --- audit log ---------------------------------------------------------
+
+export function AuditTab() {
+  const app = useApp();
+  const { data, reload } = useLoader(async () => {
+    // Need caps (attribution chains) and instance names alongside the log.
+    const [audit] = await Promise.all([
+      getJson("/api/audit?limit=200"),
+      loadCaps(),
+      caches.instanceNames.size ? Promise.resolve() : loadInstances(),
+    ]);
+    return audit;
+  }, [app.tick]);
+  const rows = data || [];
+  return html`<section>
+    <h2>audit log <button onClick=${reload}>refresh</button></h2>
+    <table>
+      <thead><tr>
+        <th>ts</th><th>attribution chain</th><th>iface</th><th>op</th>
+        <th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
+      </tr></thead>
+      <tbody>
+        ${rows.map((e, idx) => {
+          const cap = caches.capsById.get(e.caretaker_id);
+          return html`<tr key=${idx}>
+            <td class="mono">${fmtTs(e.ts)}</td>
+            <td>${cap
+              ? html`<${Chain} cap=${cap} />`
+              : html`<span class="chain"><span class="subj">${caches.instanceNames.get(e.subject_id) ?? short(e.subject_id)}</span></span>`}</td>
+            <td>${e.interface ?? ""}</td>
+            <td>${e.operation}</td>
+            <td class=${e.status === "ok" ? "ok" : "err"}>${e.status}</td>
+            <td>${[e.input_tokens, e.output_tokens].filter((x) => x != null).join(" / ")}</td>
+            <td>${e.model ?? ""}</td>
+            <td class="err">${e.error ?? ""}</td>
+          </tr>`;
+        })}
+      </tbody>
+    </table>
+  </section>`;
+}
+
+// --- share links -------------------------------------------------------
+
+export function ShareLinksTab() {
+  const app = useApp();
+  const { data, reload } = useLoader(async () => {
+    if (caches.capsById.size === 0) await loadCaps();
+    if (caches.instanceNames.size === 0) await loadInstances();
+    return getJson("/api/share-links");
+  }, [app.tick]);
+  const rows = data || [];
+  return html`<section>
+    <h2>share links</h2>
+    <p class="status">
+      Links you've created. Revoking a link severs the parent capability —
+      every redemption descended from it dies transitively, audited as such.
+    </p>
+    <table>
+      <thead><tr>
+        <th>chain</th><th>instance</th><th>rights</th><th>uses</th>
+        <th>status</th><th>url</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${rows.map((t) => {
+          const cap = caches.capsById.get(t.capability_id);
+          const url = location.origin + "/shared/" + t.token;
+          const uses = t.max_uses != null ? `${t.uses} / ${t.max_uses}` : `${t.uses}`;
+          return html`<tr key=${t.token}>
+            <td>${cap ? html`<${Chain} cap=${cap} />` : "?"}</td>
+            <td>${nameFor(t.instance_id)}</td>
+            <td>${t.rights_json}</td>
+            <td>${uses}</td>
+            <td><${Pill} kind=${t.status === "ok" ? "alive" : "revoked"}>${t.status}<//></td>
+            <td><code class="mono" style="font-size:11px">${url}</code></td>
+            <td>${t.status === "ok"
+              ? html`<button
+                  class="danger"
+                  onClick=${async () => {
+                    if (!confirm("Revoke this link? Every user who redeemed it loses access. (The parent capability is severed; transitive sever takes the redemptions down.)")) return;
+                    const r = await del("/api/share-links/" + t.token);
+                    if (!r.ok) alert(r.data.error || "error");
+                    reload();
+                  }}
+                >revoke</button>`
+              : null}</td>
+          </tr>`;
+        })}
+      </tbody>
+    </table>
+  </section>`;
+}
+
+// --- powerbox: hand caps between grains -------------------------------
+
+export function PowerboxTab() {
+  // No auto-refresh dep: this is an interactive form, not a live view.
+  const { data } = useLoader(() => getJson("/api/instances"), []);
+  const arr = data || [];
+  const targets = arr.filter((i) => (i.provides || []).includes("accept_cap.v1"));
+  const sources = [];
+  for (const i of arr) {
+    const provides = i.provides || [];
+    const ordered = [
+      ...provides.filter((p) => p !== "accept_cap.v1"),
+      ...provides.filter((p) => p === "accept_cap.v1"),
+    ];
+    for (const iface of ordered) {
+      sources.push({ value: `${i.id}|${iface}`, label: `${i.name} (${short(i.id)}) — ${iface}` });
+    }
+  }
+
+  const [target, setTarget] = useState("");
+  const [source, setSource] = useState("");
+  const [label, setLabel] = useState("");
+  const [result, setResult] = useState("");
+
+  // Default the selects to the first option once data arrives.
+  useEffect(() => {
+    if (targets.length && !target) setTarget(targets[0].id);
+    if (sources.length && !source) setSource(sources[0].value);
+  }, [arr.length]);
+
+  let hint = "";
+  if (targets.length === 0 && sources.length === 0) hint = "no acceptCap targets and no offerable sources yet";
+  else if (targets.length === 0) hint = "no grains expose accept_cap.v1 yet — install / boot one first";
+  else if (sources.length === 0) hint = "no grains advertise an offerable interface";
+
+  async function offer() {
+    if (!target || !source) {
+      setResult("pick a target and source first");
+      return;
+    }
+    const [src, iface] = source.split("|");
+    setResult("...");
+    const body = { target, source: src, interface: iface };
+    if (label.trim()) body.label = label.trim();
+    const r = await fetch("/api/powerbox/offer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) {
+      setResult(`offered ${short(src)}'s ${iface} → ${short(target)}` + (label.trim() ? ` as "${label.trim()}"` : ""));
+      setLabel("");
+    } else {
+      setResult(`failed: ${await r.text()}`);
+    }
+  }
+
+  return html`<section>
+    <h2>powerbox — hand caps between grains</h2>
+    <p class="status">
+      Pick a target (must advertise <code>accept_cap.v1</code> — e.g. a chat
+      grain) and a source (any grain you can use). The platform introduces
+      the source's primary interface to the target; the target stashes it and
+      surfaces it however it wants (the basic-chat exposes incoming caps as
+      LLM tools on the next message).
+    </p>
+    <div class="powerbox-form">
+      <label>target (the grain that accepts the cap)</label>
+      <select value=${target} onChange=${(e) => setTarget(e.target.value)}>
+        ${targets.map((i) => html`<option key=${i.id} value=${i.id}>${i.name} (${short(i.id)})</option>`)}
+      </select>
+      <label>source (the grain whose cap you're handing over)</label>
+      <select value=${source} onChange=${(e) => setSource(e.target.value)}>
+        ${sources.map((s) => html`<option key=${s.value} value=${s.value}>${s.label}</option>`)}
+      </select>
+      <label>label <span class="status">(optional — appears as the LLM's tool-name prefix)</span></label>
+      <input value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="e.g. lunch plans" />
+      <button onClick=${offer}>offer</button>
+      <div class="status" style="margin-top:8px">${hint || result}</div>
+    </div>
+  </section>`;
+}
+
+// --- users (admin) -----------------------------------------------------
+
+export function UsersTab() {
+  const app = useApp();
+  const { data, reload } = useLoader(() => loadUsers(), [app.tick]);
+  const rows = data || [];
+  const [dialogOpen, setDialogOpen] = useState(false);
+  return html`<section>
+    <h2>users <button class="primary" onClick=${() => setDialogOpen(true)}>new user</button></h2>
+    <table>
+      <thead><tr>
+        <th>handle</th><th>display name</th><th>admin</th><th>id</th><th>created</th>
+      </tr></thead>
+      <tbody>
+        ${rows.map(
+          (u) => html`<tr key=${u.id}>
+            <td>${u.handle}</td>
+            <td>${u.display_name}</td>
+            <td>${u.is_admin ? html`<${Pill} kind="admin" />` : null}</td>
+            <td><code class="id">${short(u.id)}</code></td>
+            <td class="mono">${fmtTs(u.created_at)}</td>
+          </tr>`,
+        )}
+      </tbody>
+    </table>
+    <${NewUserDialog} open=${dialogOpen} onClose=${() => setDialogOpen(false)} onCreated=${reload} />
+  </section>`;
+}
+
+// --- dialogs -----------------------------------------------------------
+
+// Drive a native <dialog> from a boolean `open` prop. Returns the ref to
+// attach. Syncs the parent via onClose when dismissed (Esc / close()).
+function useDialog(open) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (open && !d.open) d.showModal();
+    else if (!open && d.open) d.close();
+  }, [open]);
+  return ref;
+}
+
+export function ShareDialog({ open, instanceId, instanceName, onClose, onShared }) {
+  const ref = useDialog(open);
+  const [mode, setMode] = useState("direct");
+  const [handle, setHandle] = useState("");
+  const [tag, setTag] = useState("");
+  const [view, setView] = useState(true);
+  const [edit, setEdit] = useState(false);
+  const [anon, setAnon] = useState(false);
+  const [signup, setSignup] = useState(false);
+  const [maxUses, setMaxUses] = useState(0);
+  const [ttl, setTtl] = useState(0);
+  const [linkUrl, setLinkUrl] = useState("");
+
+  // Reset the form each time the dialog opens.
+  useEffect(() => {
+    if (open) {
+      setMode("direct");
+      setHandle("");
+      setTag("");
+      setView(true);
+      setEdit(false);
+      setAnon(false);
+      setSignup(false);
+      setMaxUses(0);
+      setTtl(0);
+      setLinkUrl("");
+    }
+  }, [open, instanceId]);
+
+  async function submit() {
+    const permissions = [];
+    if (view) permissions.push("view");
+    if (edit) permissions.push("edit");
+    if (mode === "direct") {
+      const r = await post(`/api/instances/${instanceId}/share`, {
+        handle,
+        permissions,
+        tag: tag || undefined,
+      });
+      if (!r.ok) {
+        alert(r.data.error || "error");
+        return;
+      }
+      onClose();
+      onShared && onShared();
+    } else {
+      const r = await post(`/api/instances/${instanceId}/share-link`, {
+        permissions,
+        tag: tag || undefined,
+        maxUses: maxUses > 0 ? Number(maxUses) : undefined,
+        expiresInMs: ttl > 0 ? Number(ttl) * 3600 * 1000 : undefined,
+        allowAnonymous: anon,
+        allowSignup: signup,
+      });
+      if (!r.ok) {
+        alert(r.data.error || "error");
+        return;
+      }
+      setLinkUrl(location.origin + r.data.url);
+    }
+  }
+
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    <h3>share ${instanceName}</h3>
+    <div class="tabs">
+      <button class=${"tab-btn" + (mode === "direct" ? " active" : "")} onClick=${() => setMode("direct")}>to user</button>
+      <button class=${"tab-btn" + (mode === "link" ? " active" : "")} onClick=${() => setMode("link")}>by URL</button>
+    </div>
+
+    ${mode === "direct"
+      ? html`<div>
+          <label>handle of user to share with</label>
+          <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} />
+        </div>`
+      : html`<div>
+          <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+          <div class="perm-row">
+            <label><input type="checkbox" checked=${anon} onChange=${(e) => setAnon(e.target.checked)} /> allow anonymous (logged-out viewers get an ephemeral session)</label>
+          </div>
+          <div class="perm-row">
+            <label><input type="checkbox" checked=${signup} onChange=${(e) => setSignup(e.target.checked)} /> allow signup (logged-out viewers can create an account on this link)</label>
+          </div>
+          <label>max uses (optional, 0 = unlimited)</label>
+          <input type="number" min="0" value=${maxUses} onInput=${(e) => setMaxUses(e.target.value)} />
+          <label>expires in hours (optional, 0 = never)</label>
+          <input type="number" min="0" value=${ttl} onInput=${(e) => setTtl(e.target.value)} />
+        </div>`}
+
+    <label>permissions</label>
+    <div class="perm-row">
+      <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
+      <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
+    </div>
+    <label>tag (optional) — surfaces in the audit log, e.g. "agent", "review", "automation"</label>
+    <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="agent" />
+
+    ${linkUrl
+      ? html`<div>
+          <label>link (copy and send)</label>
+          <input readonly value=${linkUrl} onClick=${(e) => e.target.select()} />
+        </div>`
+      : null}
+
+    <div class="row">
+      <button onClick=${onClose}>close</button>
+      <button class="primary" onClick=${submit}>${mode === "link" ? "create link" : "share"}</button>
+    </div>
+  </div></dialog>`;
+}
+
+function NewUserDialog({ open, onClose, onCreated }) {
+  const ref = useDialog(open);
+  const [handle, setHandle] = useState("");
+  const [display, setDisplay] = useState("");
+  const [pw, setPw] = useState("");
+  const [admin, setAdmin] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setHandle("");
+      setDisplay("");
+      setPw("");
+      setAdmin(false);
+    }
+  }, [open]);
+
+  async function create() {
+    const r = await post("/api/users", {
+      handle,
+      displayName: display,
+      password: pw,
+      isAdmin: admin,
+    });
+    if (!r.ok) {
+      alert(r.data.error || "error");
+      return;
+    }
+    onClose();
+    onCreated && onCreated();
+  }
+
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    <h3>create user</h3>
+    <label>handle (lowercase, 2-32 chars)</label>
+    <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} />
+    <label>display name</label>
+    <input value=${display} onInput=${(e) => setDisplay(e.target.value)} />
+    <label>password (min 8)</label>
+    <input type="password" value=${pw} onInput=${(e) => setPw(e.target.value)} />
+    <div class="perm-row">
+      <label><input type="checkbox" checked=${admin} onChange=${(e) => setAdmin(e.target.checked)} /> admin</label>
+    </div>
+    <div class="row">
+      <button onClick=${onClose}>cancel</button>
+      <button class="primary" onClick=${create}>create</button>
+    </div>
+  </div></dialog>`;
+}

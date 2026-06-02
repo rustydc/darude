@@ -1,0 +1,104 @@
+// Data layer: thin fetch wrappers over the platformd /api endpoints plus
+// the shared name-resolution caches. The caches mirror the globals the
+// old vanilla shell kept (instanceNames / userNames / capsById): loaders
+// populate them as a side effect so the capabilities, audit and
+// share-link views can resolve subject/object ids to friendly names
+// without an extra round-trip.
+
+export const caches = {
+  me: null,
+  instanceNames: new Map(), // id -> instance name (includes tombstoned grains)
+  userNames: new Map(), // user_id -> handle (admin-visible)
+  capsById: new Map(), // capability id -> capability row
+};
+
+export function short(id) {
+  return (id ?? "").slice(0, 8);
+}
+
+export function fmtTs(ts) {
+  return new Date(ts).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+}
+
+// Resolve an id (user, instance, or platform pseudo-subject) to a label.
+export function nameFor(id) {
+  const me = caches.me;
+  if (!id) return "?";
+  if (me && id === me.id) return "@" + me.handle;
+  if (caches.instanceNames.has(id)) return caches.instanceNames.get(id);
+  if (caches.userNames.has(id)) return "@" + caches.userNames.get(id);
+  if (id === "platform.egress") return "net.egress";
+  return short(id);
+}
+
+// --- low-level fetch helpers ------------------------------------------
+
+async function readJson(r) {
+  try {
+    return await r.json();
+  } catch {
+    return {};
+  }
+}
+
+// GET + parse JSON. Throws on a non-2xx so callers can try/catch; most
+// view loaders prefer the softer `send`/`get` variants below.
+export async function getJson(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+// Generic mutating request. Returns { ok, status, data } so call sites
+// can branch on ok and surface data.error, matching the old shell's
+// `if (!r.ok) alert((await r.json()).error)` pattern.
+export async function send(method, path, body) {
+  const opt = { method };
+  if (body !== undefined) {
+    opt.headers = { "content-type": "application/json" };
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  const data = await readJson(r);
+  return { ok: r.ok, status: r.status, data };
+}
+
+export const post = (path, body) => send("POST", path, body ?? {});
+export const del = (path) => send("DELETE", path);
+
+// --- cache-populating loaders -----------------------------------------
+
+// Current user. On 401 the shell bounces to /login (same as the old
+// fetchMe). Returns null when unauthenticated.
+export async function loadMe() {
+  const r = await fetch("/api/me");
+  if (!r.ok) {
+    location.href = "/login";
+    return null;
+  }
+  const me = await r.json();
+  caches.me = me;
+  caches.userNames.set(me.id, me.handle);
+  return me;
+}
+
+export async function loadInstances() {
+  const arr = await getJson("/api/instances");
+  // Keep tombstoned grains in the name map (audit/caps resolve names from
+  // here) but callers filter `deleted` out of live tables themselves.
+  caches.instanceNames = new Map(arr.map((i) => [i.id, i.name]));
+  return arr;
+}
+
+export async function loadCaps() {
+  const arr = await getJson("/api/capabilities");
+  caches.capsById = new Map(arr.map((c) => [c.id, c]));
+  return arr;
+}
+
+export async function loadUsers() {
+  const arr = await getJson("/api/users");
+  caches.userNames = new Map(arr.map((u) => [u.id, u.handle]));
+  if (caches.me) caches.userNames.set(caches.me.id, caches.me.handle);
+  return arr;
+}
