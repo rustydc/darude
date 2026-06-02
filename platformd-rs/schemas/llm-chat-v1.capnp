@@ -59,6 +59,22 @@ interface LlmChatV1 extends(Persistent) {
   # (output streams into a pad). No new schema needed for those.
   agentStream @2 (req :AgentRequest, sink :TextWriter) -> (resp :AgentResponse);
 
+  # List the models this endpoint can serve. A leaf provider returns
+  # its own catalog; an enforcer forwards its upstream's; a router
+  # aggregates the union across its configured providers (stamping each
+  # with the originating provider, so a UI can group by it). The `id`
+  # is what a caller puts in Request.model / AgentRequest.model to
+  # select that model. Optional — implementers that don't override it
+  # return the default "unimplemented", which callers treat as "no
+  # catalog" (empty list).
+  listModels @3 () -> (models :List(ModelInfo));
+
+  struct ModelInfo {
+    id          @0 :Text;  # value for Request.model / AgentRequest.model
+    displayName @1 :Text;  # human-facing label
+    provider    @2 :Text;  # originating provider, e.g. "OpenAI" — group key
+  }
+
   struct Message {
     role    @0 :Role;
     content @1 :Text;

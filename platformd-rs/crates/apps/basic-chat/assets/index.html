@@ -113,6 +113,12 @@
   }
   #settings .srow { display: flex; align-items: center; gap: 10px; }
   #settings .hint { color: var(--muted); font-size: 11px; }
+  .modelrow { max-width: 720px; margin: 0 auto 6px; display: flex; justify-content: flex-end; }
+  #modelSelect {
+    font: 12px inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
+    max-width: 60%;
+  }
 </style>
 </head>
 <body>
@@ -134,6 +140,9 @@
 </div>
 <main id="log"></main>
 <footer>
+  <div class="modelrow">
+    <select id="modelSelect" title="model" hidden></select>
+  </div>
   <div class="row">
     <textarea id="input" placeholder="message..." rows="1"></textarea>
     <button id="send">send</button>
@@ -152,6 +161,7 @@
   const personalityInput = document.getElementById("personalityInput");
   const savePersonality = document.getElementById("savePersonality");
   const settingsMsg = document.getElementById("settingsMsg");
+  const modelSelect = document.getElementById("modelSelect");
   let conversationId = null;
 
   async function loadWhoami() {
@@ -164,6 +174,7 @@
         input.disabled = true; sendBtn.disabled = true;
         input.placeholder = "read-only access";
         personalityInput.disabled = true; savePersonality.disabled = true;
+        modelSelect.disabled = true;
       }
     } catch {
       who.textContent = "(identity unavailable)";
@@ -345,6 +356,8 @@
         await r.json().catch(() => null);
         await refreshLog();
       }
+      // The model just used moves to the front of "Recent".
+      await loadModels();
     } finally {
       sendBtn.disabled = false;
       input.focus();
@@ -357,6 +370,67 @@
       personalityInput.value = s.personality || "";
     } catch {}
   }
+
+  // Model picker: a <select> with a "Recent" optgroup on top, then one
+  // optgroup per provider. Populated from the upstream's listModels
+  // (aggregated by the router across its configured providers).
+  async function loadModels() {
+    try {
+      const data = await (await fetch("/api/models")).json();
+      renderModels(data.models || [], data.selected || "", data.recents || []);
+    } catch {}
+  }
+
+  function modelOption(m) {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.displayName || m.id;
+    return o;
+  }
+
+  function renderModels(models, selected, recents) {
+    modelSelect.innerHTML = "";
+    if (models.length === 0) { modelSelect.hidden = true; return; }
+    modelSelect.hidden = false;
+    const byId = {};
+    for (const m of models) byId[m.id] = m;
+
+    // Recent group: resolve recent ids (most-recent first) to known models.
+    const recentModels = recents.map((id) => byId[id]).filter(Boolean);
+    if (recentModels.length) {
+      const og = document.createElement("optgroup");
+      og.label = "Recent";
+      for (const m of recentModels) og.appendChild(modelOption(m));
+      modelSelect.appendChild(og);
+    }
+
+    // Then group by provider, preserving first-seen order.
+    const groups = {};
+    const order = [];
+    for (const m of models) {
+      const p = m.provider || "Other";
+      if (!groups[p]) { groups[p] = []; order.push(p); }
+      groups[p].push(m);
+    }
+    for (const p of order) {
+      const og = document.createElement("optgroup");
+      og.label = p;
+      for (const m of groups[p]) og.appendChild(modelOption(m));
+      modelSelect.appendChild(og);
+    }
+
+    modelSelect.value = selected || (models[0] && models[0].id) || "";
+  }
+
+  modelSelect.addEventListener("change", async () => {
+    try {
+      await fetch("/api/models/select", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: modelSelect.value }),
+      });
+    } catch {}
+  });
 
   settingsBtn.addEventListener("click", () => {
     settingsPanel.hidden = !settingsPanel.hidden;
@@ -390,6 +464,7 @@
   });
   loadWhoami();
   loadSettings();
+  loadModels();
   listConvs();
 </script>
 </body>

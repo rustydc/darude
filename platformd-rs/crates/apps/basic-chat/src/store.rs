@@ -130,9 +130,51 @@ impl Store {
              CREATE TABLE IF NOT EXISTS settings (
                user_id     TEXT NOT NULL PRIMARY KEY,
                personality TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS model_prefs (
+               user_id  TEXT NOT NULL PRIMARY KEY,
+               selected TEXT NOT NULL,
+               recents  TEXT NOT NULL
              );",
         )?;
         Ok(Self { conn: RefCell::new(conn) })
+    }
+
+    /// The user's selected model id and recently-used model ids (most
+    /// recent first). Empty / `[]` if never set.
+    pub fn get_model_prefs(&self, user_id: &str) -> rusqlite::Result<(String, Vec<String>)> {
+        let row = self
+            .conn
+            .borrow()
+            .query_row(
+                "SELECT selected, recents FROM model_prefs WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((selected, recents)) => {
+                (selected, serde_json::from_str(&recents).unwrap_or_default())
+            }
+            None => (String::new(), Vec::new()),
+        })
+    }
+
+    /// Upsert the user's selected model + recents list.
+    pub fn set_model_prefs(
+        &self,
+        user_id: &str,
+        selected: &str,
+        recents: &[String],
+    ) -> rusqlite::Result<()> {
+        let recents_json = serde_json::to_string(recents).unwrap_or_else(|_| "[]".to_string());
+        self.conn.borrow().execute(
+            "INSERT INTO model_prefs (user_id, selected, recents) VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id) DO UPDATE SET
+               selected = excluded.selected, recents = excluded.recents",
+            params![user_id, selected, recents_json],
+        )?;
+        Ok(())
     }
 
     /// The user's configurable personality prompt, or empty if unset.
@@ -549,6 +591,18 @@ mod tests {
         // Upsert overwrites.
         store.set_personality("u1", "be formal").unwrap();
         assert_eq!(store.get_personality("u1").unwrap(), "be formal");
+    }
+
+    #[test]
+    fn model_prefs_round_trip() {
+        let store = Store::open(None).unwrap();
+        assert_eq!(store.get_model_prefs("u1").unwrap(), (String::new(), vec![]));
+        store
+            .set_model_prefs("u1", "gpt-4o", &["gpt-4o".into(), "claude-opus-4-8".into()])
+            .unwrap();
+        let (sel, recents) = store.get_model_prefs("u1").unwrap();
+        assert_eq!(sel, "gpt-4o");
+        assert_eq!(recents, vec!["gpt-4o".to_string(), "claude-opus-4-8".to_string()]);
     }
 
     #[test]

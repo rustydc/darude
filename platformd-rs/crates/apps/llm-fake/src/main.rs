@@ -50,6 +50,22 @@ impl llm_chat_v1::Server for FakeLlm {
     // the generic Taggable interface, handled entirely by the
     // platform caretaker (taggable.capnp). Providers never see it.
 
+    fn list_models(
+        &mut self,
+        _params: llm_chat_v1::ListModelsParams,
+        mut results: llm_chat_v1::ListModelsResults,
+    ) -> Promise<(), capnp::Error> {
+        let models = [("gpt-4o-mini-fake", "Fake model", "Fake")];
+        let mut list = results.get().init_models(models.len() as u32);
+        for (i, (id, name, prov)) in models.iter().enumerate() {
+            let mut e = list.reborrow().get(i as u32);
+            e.set_id(id);
+            e.set_display_name(name);
+            e.set_provider(prov);
+        }
+        Promise::ok(())
+    }
+
     fn agent(
         &mut self,
         _params: llm_chat_v1::AgentParams,

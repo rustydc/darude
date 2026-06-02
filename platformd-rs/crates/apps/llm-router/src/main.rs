@@ -1,0 +1,266 @@
+// LLM router app — fans one llm.chat.v1 out across several configured
+// providers, selecting per request by model id.
+//
+// Authority: { secret: none, egress: false, caps: [llm.chat.v1 → each
+// configured provider] }. Like the enforcer, it *provides and consumes*
+// llm.chat.v1, so a consumer (chat / enforcer) can't tell it apart from
+// a single provider. Its two jobs:
+//
+//   - listModels aggregates the catalogs of every upstream, stamping
+//     each model with its originating provider so a UI can group by it,
+//     and building the model-id → upstream routing table.
+//   - chat / agent / agentStream read the request's `model`, look up
+//     which upstream serves it, and forward there (falling back to a
+//     default upstream for an empty/unknown model).
+//
+// Upstreams come from the manifest `requires:` map — every logical name
+// bound to an llm.chat.v1 cap is a provider, and the logical name is
+// the group label when the provider doesn't stamp its own.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use agent_core::ModelInfo;
+use anyhow::Result;
+use capnp::capability::{FromClientHook, Promise};
+use capnp_rpc::pry;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{llm_chat_v1, persistent};
+
+/// Aggregated catalog + routing table, built once from the upstreams'
+/// listModels and shared grain-wide (model ids and provider labels are
+/// stable across sessions, even though the upstream caps are per-session).
+#[derive(Default)]
+struct Catalog {
+    models: Vec<ModelInfo>,
+    /// model id -> upstream logical label.
+    route: HashMap<String, String>,
+}
+
+struct Router {
+    /// This session's upstream caps, keyed by logical label.
+    upstreams: HashMap<String, llm_chat_v1::Client>,
+    /// Where an empty/unknown model goes.
+    default_label: String,
+    catalog: Rc<RefCell<Catalog>>,
+}
+
+impl Router {
+    /// Pick the upstream for `model`: the one whose catalog advertises
+    /// it, else the default. None only if there are no upstreams.
+    fn pick(&self, model: &str) -> Option<llm_chat_v1::Client> {
+        let label = self
+            .catalog
+            .borrow()
+            .route
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| self.default_label.clone());
+        self.upstreams
+            .get(&label)
+            .or_else(|| self.upstreams.get(&self.default_label))
+            .cloned()
+    }
+}
+
+impl persistent::Server for Router {}
+
+impl llm_chat_v1::Server for Router {
+    fn list_models(
+        &mut self,
+        _params: llm_chat_v1::ListModelsParams,
+        mut results: llm_chat_v1::ListModelsResults,
+    ) -> Promise<(), capnp::Error> {
+        agent_core::write_models(results.get(), &self.catalog.borrow().models);
+        Promise::ok(())
+    }
+
+    fn chat(
+        &mut self,
+        params: llm_chat_v1::ChatParams,
+        mut results: llm_chat_v1::ChatResults,
+    ) -> Promise<(), capnp::Error> {
+        let in_req = pry!(pry!(params.get()).get_req());
+        let model = pry!(pry!(in_req.get_model()).to_str()).to_string();
+        let Some(upstream) = self.pick(&model) else {
+            return Promise::err(capnp::Error::failed("router: no upstream providers".into()));
+        };
+        let mut req = upstream.chat_request();
+        pry!(req.get().set_req(in_req));
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            results.get().set_resp(resp.get()?.get_resp()?)?;
+            Ok(())
+        })
+    }
+
+    fn agent(
+        &mut self,
+        params: llm_chat_v1::AgentParams,
+        mut results: llm_chat_v1::AgentResults,
+    ) -> Promise<(), capnp::Error> {
+        let in_req = pry!(pry!(params.get()).get_req());
+        let model = pry!(pry!(in_req.get_model()).to_str()).to_string();
+        let Some(upstream) = self.pick(&model) else {
+            return Promise::err(capnp::Error::failed("router: no upstream providers".into()));
+        };
+        let mut req = upstream.agent_request();
+        pry!(req.get().set_req(in_req));
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            results.get().set_resp(resp.get()?.get_resp()?)?;
+            Ok(())
+        })
+    }
+
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let in_req = pry!(p.get_req());
+        let sink = pry!(p.get_sink());
+        let model = pry!(pry!(in_req.get_model()).to_str()).to_string();
+        let Some(upstream) = self.pick(&model) else {
+            return Promise::err(capnp::Error::failed("router: no upstream providers".into()));
+        };
+        let mut req = upstream.agent_stream_request();
+        pry!(req.get().set_req(in_req));
+        req.get().set_sink(sink);
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            results.get().set_resp(resp.get()?.get_resp()?)?;
+            Ok(())
+        })
+    }
+}
+
+/// Sweep the upstreams' listModels into one catalog + routing table.
+/// Tolerant: an upstream that doesn't implement listModels (or is
+/// unavailable) contributes no models but stays routable as a fallback.
+async fn build_catalog(
+    upstreams: &HashMap<String, llm_chat_v1::Client>,
+    ordered: &[String],
+) -> Catalog {
+    let mut cat = Catalog::default();
+    for label in ordered {
+        let Some(client) = upstreams.get(label) else { continue };
+        match client.list_models_request().send().promise.await {
+            Ok(resp) => {
+                let models = resp
+                    .get()
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| agent_core::read_models(r).map_err(|e| e.to_string()));
+                match models {
+                    Ok(ms) => {
+                        for mut m in ms {
+                            if m.provider.is_empty() {
+                                m.provider = label.clone();
+                            }
+                            cat.route.entry(m.id.clone()).or_insert_with(|| label.clone());
+                            cat.models.push(m);
+                        }
+                    }
+                    Err(e) => tracing::warn!("router: reading models from `{label}`: {e}"),
+                }
+            }
+            Err(e) => {
+                tracing::warn!("router: `{label}` listModels unavailable: {e}");
+            }
+        }
+    }
+    cat
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // The catalog is built once (from the first session's upstreams)
+        // and shared; the routing labels are stable across sessions.
+        let catalog: Rc<RefCell<Catalog>> = Rc::new(RefCell::new(Catalog::default()));
+        let built = Rc::new(RefCell::new(false));
+
+        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |ctx: SessionContext| {
+            let catalog = catalog.clone();
+            let built = built.clone();
+            Box::pin(async move {
+                let mut requires = ctx.requires;
+                // Every logical name bound to an llm.chat.v1 is a provider.
+                let mut ordered: Vec<String> =
+                    requires.logical_names().map(|s| s.to_string()).collect();
+                ordered.sort(); // deterministic default
+                let mut upstreams = HashMap::new();
+                for label in &ordered {
+                    if let Some(c) = requires.take::<llm_chat_v1::Client>(label) {
+                        upstreams.insert(label.clone(), c);
+                    }
+                }
+                // Keep only labels we actually bound.
+                ordered.retain(|l| upstreams.contains_key(l));
+                if upstreams.is_empty() {
+                    return Err(anyhow::anyhow!("router: no llm.chat.v1 upstreams in requires"));
+                }
+
+                // Build the shared catalog once.
+                if !*built.borrow() {
+                    let cat = build_catalog(&upstreams, &ordered).await;
+                    tracing::info!(
+                        "router: catalog has {} models across {} providers",
+                        cat.models.len(),
+                        ordered.len()
+                    );
+                    *catalog.borrow_mut() = cat;
+                    *built.borrow_mut() = true;
+                }
+
+                let default_label = std::env::var("DARUDE_ROUTER_DEFAULT")
+                    .ok()
+                    .filter(|d| upstreams.contains_key(d))
+                    .or_else(|| ordered.first().cloned())
+                    .unwrap_or_default();
+
+                let cap: llm_chat_v1::Client = capnp_rpc::new_client(Router {
+                    upstreams,
+                    default_label,
+                    catalog,
+                });
+                Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+            })
+        });
+
+        tracing::info!("router: ready");
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route_for<'a>(route: &'a HashMap<String, String>, default: &'a str, model: &str) -> &'a str {
+        route.get(model).map(|s| s.as_str()).unwrap_or(default)
+    }
+
+    #[test]
+    fn selects_upstream_by_model_with_default_fallback() {
+        let mut route = HashMap::new();
+        route.insert("gpt-4o".to_string(), "openai".to_string());
+        route.insert("claude-opus-4-8".to_string(), "anthropic".to_string());
+        assert_eq!(route_for(&route, "openai", "claude-opus-4-8"), "anthropic");
+        assert_eq!(route_for(&route, "openai", "gpt-4o"), "openai");
+        // Unknown + empty fall back to the default.
+        assert_eq!(route_for(&route, "openai", "mystery-model"), "openai");
+        assert_eq!(route_for(&route, "anthropic", ""), "anthropic");
+    }
+}

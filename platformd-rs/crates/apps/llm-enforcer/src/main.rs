@@ -78,6 +78,21 @@ impl llm_chat_v1::Server for Enforcer {
         })
     }
 
+    /// Forward listModels straight through — the enforcer adds no
+    /// models of its own; it just relays whatever its upstream serves.
+    fn list_models(
+        &mut self,
+        _params: llm_chat_v1::ListModelsParams,
+        mut results: llm_chat_v1::ListModelsResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = self.upstream.list_models_request();
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            results.get().set_models(resp.get()?.get_models()?)?;
+            Ok(())
+        })
+    }
+
     fn agent_stream(
         &mut self,
         params: llm_chat_v1::AgentStreamParams,

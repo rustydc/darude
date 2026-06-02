@@ -134,6 +134,15 @@ impl llm_chat_v1::Server for OpenAIProvider {
         })
     }
 
+    fn list_models(
+        &mut self,
+        _params: llm_chat_v1::ListModelsParams,
+        mut results: llm_chat_v1::ListModelsResults,
+    ) -> Promise<(), capnp::Error> {
+        agent_core::write_models(results.get(), &openai_models());
+        Promise::ok(())
+    }
+
     fn agent(
         &mut self,
         params: llm_chat_v1::AgentParams,
@@ -209,6 +218,31 @@ impl OpenAIProvider {
             })
         }
     }
+}
+
+/// Curated OpenAI catalog. `DARUDE_OPENAI_MODELS` (comma-separated
+/// ids) overrides it; otherwise a small sensible default.
+fn openai_models() -> Vec<agent_core::ModelInfo> {
+    if let Ok(csv) = std::env::var("DARUDE_OPENAI_MODELS") {
+        return csv
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|id| agent_core::ModelInfo {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                provider: "OpenAI".to_string(),
+            })
+            .collect();
+    }
+    [("gpt-4o", "GPT-4o"), ("gpt-4o-mini", "GPT-4o mini")]
+        .iter()
+        .map(|(id, name)| agent_core::ModelInfo {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            provider: "OpenAI".to_string(),
+        })
+        .collect()
 }
 
 fn role_str(role: llm_chat_v1::Role) -> &'static str {

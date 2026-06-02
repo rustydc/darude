@@ -30,6 +30,7 @@ use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp::traits::HasTypeId;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
+use darude_runtime::llm_chat_v1;
 use darude_runtime::opaque_cap;
 use darude_runtime::tool_schema as lower;
 use darude_wire::text_writer_capnp::text_writer;
@@ -76,6 +77,43 @@ need. Every tool call is audited and attributed to the user you act for.";
 /// The base system prompt, with an optional env override.
 pub fn base_system_prompt() -> String {
     std::env::var("DARUDE_AGENT_SYSTEM_PROMPT").unwrap_or_else(|_| BASE_SYSTEM_PROMPT.to_string())
+}
+
+// -- model catalog (llm.chat.v1 listModels) ------------------------
+
+/// One entry in a provider's model catalog. `provider` is the group
+/// key a UI uses to bucket models (e.g. "OpenAI", "Anthropic").
+#[derive(Debug, Clone)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub provider: String,
+}
+
+/// Write a model catalog into a `listModels` results builder. Shared by
+/// every provider/router that answers listModels.
+pub fn write_models(builder: llm_chat_v1::list_models_results::Builder, models: &[ModelInfo]) {
+    let mut list = builder.init_models(models.len() as u32);
+    for (i, m) in models.iter().enumerate() {
+        let mut e = list.reborrow().get(i as u32);
+        e.set_id(&m.id);
+        e.set_display_name(&m.display_name);
+        e.set_provider(&m.provider);
+    }
+}
+
+/// Read a model catalog out of a `listModels` response reader. Shared by
+/// the enforcer (forward) and router (aggregate).
+pub fn read_models(reader: llm_chat_v1::list_models_results::Reader) -> Result<Vec<ModelInfo>> {
+    let mut out = Vec::new();
+    for m in reader.get_models()?.iter() {
+        out.push(ModelInfo {
+            id: m.get_id()?.to_str()?.to_string(),
+            display_name: m.get_display_name()?.to_str()?.to_string(),
+            provider: m.get_provider()?.to_str()?.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 // -- the model seam ------------------------------------------------

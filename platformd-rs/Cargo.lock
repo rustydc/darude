@@ -607,6 +607,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-llm-router"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-agent-core",
+ "darude-runtime",
+ "futures",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-memos-bridge"
 version = "0.0.0"
 dependencies = [

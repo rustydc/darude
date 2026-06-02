@@ -1,0 +1,41 @@
+id: llm-router
+name: LLM Router
+version: 0.1.0
+
+# Hidden building block: fans one llm.chat.v1 across several upstream
+# providers, picking per request by model id. listModels aggregates the
+# upstreams' catalogs (stamped by provider so a UI can group them).
+# Wire-compatible with a single provider, so it drops in wherever an
+# llm.chat.v1 is expected — e.g. between the enforcer and the providers:
+#
+#   chat → enforcer → router → { openai-provider, anthropic-provider }
+#
+# Each `requires:` logical name is one provider; the name is the group
+# label when the provider doesn't stamp its own. Set DARUDE_ROUTER_DEFAULT
+# to the logical name that should serve requests with an empty/unknown
+# model (otherwise the first label alphabetically) — point it at a
+# provider you've actually given a key.
+hidden: true
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/llm-router"]
+
+routes: []
+
+provides:
+  - interface: llm.chat.v1
+    rights: [complete]
+
+# Standalone, these are unbound; a package wires each to a provider via
+# `from:` (see the agent package's chat→enforcer→provider pattern).
+requires:
+  openai:
+    interface: llm.chat.v1
+    rights: [complete]
+  anthropic:
+    interface: llm.chat.v1
+    rights: [complete]
+
+permissions:
+  - owner

@@ -71,6 +71,16 @@ struct Message {
     content: String,
 }
 
+/// One model the upstream `llm.chat.v1` advertises (from listModels).
+/// `provider` is the group label the UI buckets by.
+#[derive(Debug, Clone, Serialize)]
+struct Model {
+    id: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+    provider: String,
+}
+
 /// The current (latest) compaction summary for a conversation: a
 /// summary of its first `covered` messages, sent to the model in
 /// place of that prefix. Every version is also persisted in the store
@@ -120,6 +130,10 @@ struct UserState {
     /// User-configurable personality prompt, sent as a leading system
     /// message on every turn. Empty = none.
     personality: String,
+    /// The user's selected model id (empty = upstream default).
+    selected_model: String,
+    /// Recently-used model ids, most recent first.
+    recent_models: Vec<String>,
 }
 
 impl UserState {
@@ -156,6 +170,10 @@ struct AppCtx {
     /// Compaction: always send at least this many of the most recent
     /// messages verbatim, never folded into a summary.
     keep_recent: usize,
+    /// Cached model catalog from the upstream's listModels (grain-wide;
+    /// the catalog is the same for every user). `None` until first
+    /// fetched.
+    models: Rc<RefCell<Option<Vec<Model>>>>,
 }
 
 impl AppCtx {
@@ -169,9 +187,18 @@ impl AppCtx {
                 (Vec::new(), 1)
             });
             let personality = self.store.get_personality(user_id).unwrap_or_default();
-            self.users
-                .borrow_mut()
-                .insert(user_id.to_string(), UserState { conversations, next_id, personality });
+            let (selected_model, recent_models) =
+                self.store.get_model_prefs(user_id).unwrap_or_default();
+            self.users.borrow_mut().insert(
+                user_id.to_string(),
+                UserState {
+                    conversations,
+                    next_id,
+                    personality,
+                    selected_model,
+                    recent_models,
+                },
+            );
         }
         // Mint an initial conversation if the user has none. Done
         // outside the borrow so the store write doesn't nest.
@@ -253,6 +280,71 @@ impl AppCtx {
         if !p.trim().is_empty() {
             msgs.insert(0, Message { role: "system".into(), content: p });
         }
+    }
+
+    /// The user's selected model id (empty = upstream default).
+    fn selected_model(&self, user_id: &str) -> String {
+        self.users.borrow().get(user_id).map(|s| s.selected_model.clone()).unwrap_or_default()
+    }
+
+    /// Set the user's selected model, persisting alongside its recents.
+    fn set_selected_model(&self, user_id: &str, model: &str) {
+        let recents = {
+            let mut users = self.users.borrow_mut();
+            let Some(s) = users.get_mut(user_id) else { return };
+            s.selected_model = model.to_string();
+            s.recent_models.clone()
+        };
+        if let Err(e) = self.store.set_model_prefs(user_id, model, &recents) {
+            tracing::warn!("chat store: set_model_prefs failed: {e}");
+        }
+    }
+
+    /// Record that `model` was just used: move it to the front of the
+    /// recents list (deduped, capped), persisting with the selection.
+    fn note_model_used(&self, user_id: &str, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let (selected, recents) = {
+            let mut users = self.users.borrow_mut();
+            let Some(s) = users.get_mut(user_id) else { return };
+            s.recent_models.retain(|m| m != model);
+            s.recent_models.insert(0, model.to_string());
+            s.recent_models.truncate(6);
+            (s.selected_model.clone(), s.recent_models.clone())
+        };
+        if let Err(e) = self.store.set_model_prefs(user_id, &selected, &recents) {
+            tracing::warn!("chat store: set_model_prefs failed: {e}");
+        }
+    }
+
+    /// Fetch (and cache) the upstream model catalog via listModels.
+    /// Best-effort: an upstream that doesn't implement listModels yields
+    /// an empty catalog (the UI just shows no dropdown).
+    async fn fetch_models(&self, llm: &llm_chat_v1::Client) -> Vec<Model> {
+        if let Some(m) = self.models.borrow().as_ref() {
+            return m.clone();
+        }
+        let mut out = Vec::new();
+        if let Ok(resp) = llm.list_models_request().send().promise.await {
+            if let Ok(r) = resp.get() {
+                if let Ok(list) = r.get_models() {
+                    for m in list.iter() {
+                        let get = |r: ::capnp::Result<::capnp::text::Reader<'_>>| {
+                            r.ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string()
+                        };
+                        out.push(Model {
+                            id: get(m.get_id()),
+                            display_name: get(m.get_display_name()),
+                            provider: get(m.get_provider()),
+                        });
+                    }
+                }
+            }
+        }
+        *self.models.borrow_mut() = Some(out.clone());
+        out
     }
 
     /// Build the message list to send to the model for the next turn,
@@ -401,10 +493,12 @@ impl accept_cap::Server for AcceptCapImpl {
 async fn send_chat(
     llm: &llm_chat_v1::Client,
     messages: &[Message],
+    model: &str,
 ) -> Result<(String, String, u32, u32), String> {
     let mut req = llm.chat_request();
     {
         let mut req_b = req.get().init_req();
+        req_b.set_model(model);
         let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
         for (i, m) in messages.iter().enumerate() {
             let mut entry = msgs_b.reborrow().get(i as u32);
@@ -432,10 +526,12 @@ async fn send_agent(
     llm: &llm_chat_v1::Client,
     stash: &Rc<RefCell<Vec<StashedCap>>>,
     messages: &[Message],
+    model: &str,
 ) -> Result<(String, u32, u32, Vec<Step>), String> {
     let mut req = llm.agent_request();
     {
         let mut req_b = req.get().init_req();
+        req_b.set_model(model);
         // Messages.
         let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
         for (i, m) in messages.iter().enumerate() {
@@ -538,7 +634,9 @@ async fn summarize(
         Message { role: "system".into(), content: sys.into() },
         Message { role: "user".into(), content: user },
     ];
-    let (text, _model, _inp, _out) = send_chat(llm, &msgs).await?;
+    // Summarization uses the upstream default model (cheap, and
+    // independent of the user's chat model choice).
+    let (text, _model, _inp, _out) = send_chat(llm, &msgs, "").await?;
     Ok(text)
 }
 
@@ -603,6 +701,7 @@ fn start_streaming_send(
     llm: llm_chat_v1::Client,
     stash: Rc<RefCell<Vec<StashedCap>>>,
     messages: Vec<Message>,
+    model: String,
 ) -> Response<ChatBody> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let tx_chunks = tx.clone();
@@ -637,6 +736,7 @@ fn start_streaming_send(
         let mut req = llm.agent_stream_request();
         {
             let mut req_b = req.get().init_req();
+            req_b.set_model(&model);
             let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
             for (i, m) in messages.iter().enumerate() {
                 let mut entry = msgs_b.reborrow().get(i as u32);
@@ -703,6 +803,7 @@ fn start_streaming_send(
                     let mi = ctx_done.push_message(&user_id_done, idx, "assistant", &text);
                     ctx_done.maybe_title(&user_id_done, idx, &user_content_done);
                     ctx_done.record_steps(&user_id_done, idx, mi, &steps);
+                    ctx_done.note_model_used(&user_id_done, &model);
                     let meta = serde_json::json!({
                         "reply": text,
                         "inputTokens": in_tok,
@@ -892,6 +993,44 @@ async fn handle(
         ));
     }
 
+    // Model catalog (from the upstream's listModels) + the user's
+    // selection and recents — what the UI's model dropdown is built
+    // from.
+    if method == Method::GET && path == "/api/models" {
+        let models = match ctx.llm.borrow().clone() {
+            Some(llm) => ctx.fetch_models(&llm).await,
+            None => Vec::new(),
+        };
+        let (selected, recents) = {
+            let users = ctx.users.borrow();
+            let s = users.get(&u.user_id).unwrap();
+            (s.selected_model.clone(), s.recent_models.clone())
+        };
+        return Ok(json_resp(
+            StatusCode::OK,
+            &serde_json::json!({ "models": models, "selected": selected, "recents": recents }),
+        ));
+    }
+    if method == Method::PUT && path == "/api/models/select" {
+        if !u.has_write() {
+            return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+        }
+        let body_bytes = match req.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+        };
+        #[derive(Deserialize)]
+        struct SelectBody {
+            model: Option<String>,
+        }
+        let model = serde_json::from_slice::<SelectBody>(&body_bytes)
+            .ok()
+            .and_then(|s| s.model)
+            .unwrap_or_default();
+        ctx.set_selected_model(&u.user_id, &model);
+        return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "selected": model })));
+    }
+
     let mut users = ctx.users.borrow_mut();
     let state = users.get_mut(&u.user_id).unwrap();
 
@@ -994,6 +1133,9 @@ async fn handle(
                 let mut context_msgs = ctx.build_context(&llm, &u.user_id, idx).await;
                 // Lead with the user's personality prompt, if any.
                 ctx.prepend_personality(&u.user_id, &mut context_msgs);
+                // The user's chosen model (empty = upstream default);
+                // the router picks the provider from it.
+                let req_model = ctx.selected_model(&u.user_id);
                 // Streaming branch: when the caller set
                 // `Accept: text/event-stream` (read above before the
                 // body was consumed), switch from JSON to SSE. The
@@ -1007,6 +1149,7 @@ async fn handle(
                         llm,
                         ctx.stash.clone(),
                         context_msgs,
+                        req_model,
                     ));
                 }
                 // Branch: if the user has offered any caps into this
@@ -1016,7 +1159,7 @@ async fn handle(
                 // overhead, preserves the existing e2e behavior.
                 let has_tools = !ctx.stash.borrow().is_empty();
                 let (text, model, inp, out, steps) = if has_tools {
-                    match send_agent(&llm, &ctx.stash, &context_msgs).await {
+                    match send_agent(&llm, &ctx.stash, &context_msgs, &req_model).await {
                         Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
                         Err(msg) => {
                             let mut users = ctx.users.borrow_mut();
@@ -1030,7 +1173,7 @@ async fn handle(
                         }
                     }
                 } else {
-                    match send_chat(&llm, &context_msgs).await {
+                    match send_chat(&llm, &context_msgs, &req_model).await {
                         Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
                         Err(msg) => {
                             let mut users = ctx.users.borrow_mut();
@@ -1047,6 +1190,7 @@ async fn handle(
                 let mi = ctx.push_message(&u.user_id, idx, "assistant", &text);
                 ctx.maybe_title(&u.user_id, idx, &content);
                 ctx.record_steps(&u.user_id, idx, mi, &steps);
+                ctx.note_model_used(&u.user_id, &req_model);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -1118,6 +1262,7 @@ fn main() -> Result<()> {
             store,
             compact_tokens,
             keep_recent,
+            models: Rc::new(RefCell::new(None)),
         };
 
         // SessionBootstrap server: every session gets a fresh
