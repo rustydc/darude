@@ -17,6 +17,12 @@ cd "$(dirname "$0")"
 VERSION="${GRIST_VERSION:-v1.7.14}"
 REPO="https://github.com/gristlabs/grist-core.git"
 TARGET="dist/grist-core"
+# Absolute path to the patch dir, resolved BEFORE we cd into the checkout.
+# `cd "$TARGET"` below moves us two levels down (apps/grist -> dist/grist-core),
+# so a "../patches" relative glob there resolves to the nonexistent
+# apps/grist/dist/patches and silently matches nothing -- building grist with
+# none of our patches applied. Pin it absolutely so the location can't drift.
+PATCHES_DIR="$PWD/patches"
 
 if [ -d "$TARGET/_build" ] && [ -z "${GRIST_CLEAN:-}" ]; then
   echo "grist: $TARGET/_build already present; skipping fetch."
@@ -49,8 +55,8 @@ cd "$TARGET"
 # app/, so they must land before the build below recompiles to _build.
 # git apply --reverse --check first, so a re-run over an already-patched
 # checkout (without GRIST_CLEAN) is a no-op instead of a hard failure.
-if compgen -G "../patches/*.patch" >/dev/null; then
-  for p in ../patches/*.patch; do
+if compgen -G "$PATCHES_DIR/*.patch" >/dev/null; then
+  for p in "$PATCHES_DIR"/*.patch; do
     if git apply --reverse --check "$p" 2>/dev/null; then
       echo "grist: patch already applied: $(basename "$p")"
     else
