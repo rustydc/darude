@@ -39,14 +39,16 @@ routes:
   - path: /
     type: http
 
+# hedgedoc.v1 capability surface: a Rust sidecar (crates/apps/hedgedoc-bridge,
+# launched from start.sh) holds a socket.io connection to HedgeDoc's realtime
+# server and lets agent grains read/append/edit the note through the broker.
+# Same shape as rustpad.v1 / wave.v1.
+provides:
+  - interface: hedgedoc.v1
+    rights: [read, write]
+
 # permission strings the share dialog can attach to share-link rights
 permissions:
   - owner
   - edit
   - view
-
-# NOTE: a hedgedoc.v1 capability bridge (a Rust sidecar like
-# rustpad-bridge / wave-bridge, letting agent grains read/append note
-# content through the broker) is deferred — not required for a working
-# editor grain. Add a `provides: [{ interface: hedgedoc.v1, ... }]` block
-# and a crates/apps/hedgedoc-bridge alongside it when that lands.

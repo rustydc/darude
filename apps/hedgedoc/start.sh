@@ -122,12 +122,33 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 
+# Launch the hedgedoc-bridge sidecar. The port is up by now, so it can
+# mint its connect.sid and open the socket.io connection. It serves the
+# hedgedoc.v1 capnp surface on DARUDE_SESSION_SOCKET, translating capnp
+# calls into OT ops against HedgeDoc's realtime server. Optional — if the
+# binary's missing the editor grain still serves HTTP fine; we just don't
+# provide the capnp surface (so agents can't attach via powerbox-offer).
+BRIDGE=/darude/workspace/platformd-rs/target/release/hedgedoc-bridge
+if [ -x "$BRIDGE" ]; then
+  "$BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "hedgedoc: hedgedoc-bridge binary missing at $BRIDGE; hedgedoc.v1 will not be provided." >&2
+  echo "hedgedoc: (run 'cd platformd-rs && cargo build --release -p darude-hedgedoc-bridge')" >&2
+  BRIDGE_PID=
+fi
+
 rm -f "$DARUDE_HTTP_SOCKET"
 /usr/bin/socat -T 86400 -d \
   UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
 
-wait -n $SERVER_PID $SOCAT_PID
-kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+if [ -n "$BRIDGE_PID" ]; then
+  wait -n $SERVER_PID $SOCAT_PID $BRIDGE_PID
+  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+else
+  wait -n $SERVER_PID $SOCAT_PID
+  kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+fi
 exit 0

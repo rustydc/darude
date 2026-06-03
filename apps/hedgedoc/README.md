@@ -134,11 +134,36 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   "Neither 'domain' nor 'CMD_DOMAIN' is configured" startup line is a
   benign warning under subdomain routing.)
 
-## Deferred
+## hedgedoc.v1 capability bridge
 
-A `hedgedoc.v1` capability bridge — a Rust sidecar like
-`crates/apps/rustpad-bridge` / `wave-bridge` that registers on
-`cap.sock` so agent grains can read/append note content through the
-broker — is not included. Add it (plus a `provides:` block in the
-manifest) when agents need to operate on notes; the editor grain works
-without it.
+`crates/apps/hedgedoc-bridge` exposes the note to agent / script grains
+through the broker as the `hedgedoc.v1` capnp interface (declared in the
+manifest's `provides:` block, served on `DARUDE_SESSION_SOCKET`).
+`start.sh` launches it as a sidecar after HedgeDoc's port is up; if the
+binary is absent the editor grain still serves HTTP fine — only the capnp
+surface is missing. Build it with
+`cd platformd-rs && cargo build --release -p darude-hedgedoc-bridge`.
+
+The surface (see `schemas/hedgedoc-v1.capnp`): `getText` / `getLength` /
+`getRange` reads, `insertText` / `deleteRange` / `appendText` /
+`replaceAll` edits, plus the shared `TextWriter` (`openWriter`) and
+`ChangeListener` (`listen`) interfaces. Offsets and lengths are in UTF-16
+code units, matching HedgeDoc's OT counting (== characters for BMP text).
+
+How it works (and why it's heavier than the rustpad bridge):
+
+- **Transport.** HedgeDoc speaks socket.io v4 (Engine.IO v4), not
+  rustpad's bare JSON-over-WebSocket. The bridge hand-rolls the framing
+  subset it needs (`mod sio`) over `tokio-tungstenite`.
+- **Auth.** `io.use(realtime.secure)` rejects a cookieless socket, so the
+  bridge first does `GET /note` over HTTP to mint a signed `connect.sid`
+  (which also auto-creates the note), then replays that cookie on the
+  socket.io handshake. It connects with `?noteId=note` and an
+  `X-Darude-Display-Name` header so the agent shows up as a named editor
+  (via `patches/00-darude-display-name.patch`).
+- **OT in UTF-16.** `mod ot` is a faithful port of HedgeDoc's
+  `lib/ot/{text-operation,client}.js` — TextOperation (apply / compose /
+  transform) plus the Client synchronization state machine — working in
+  UTF-16 units, so the bridge and a human editing concurrently converge.
+  Unit-tested for apply / transform-convergence / compose / the
+  local-edit-vs-remote-op round trip and the socket.io frame codec.
