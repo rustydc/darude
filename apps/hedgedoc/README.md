@@ -77,6 +77,19 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   socket.io. `start.sh` brings loopback up in the per-instance netns and
   runs `socat -T 86400` as a UDS↔TCP bridge — the long idle timeout
   keeps editing sessions alive (same fix as rustpad/wave).
+- **Cross-site session cookie (iframe).** The shell frames each grain
+  cross-site, so HedgeDoc's own `connect.sid` session cookie is a
+  third-party cookie inside the frame. HedgeDoc's socket.io gatekeeper
+  (`lib/realtime.js` `secure()`) *rejects any handshake with no
+  `connect.sid`* (`AUTH failed: No cookie transmitted.`), and HedgeDoc
+  sets that cookie `SameSite=Lax` with no `Secure`/`Partitioned` (and
+  can't emit `Partitioned` at all), so the browser withholds it in the
+  frame — the editor loads fine in a new tab but sits OFFLINE when
+  embedded. The darude reverse proxy now re-stamps every upstream
+  `Set-Cookie` with the same cross-site-iframe attributes it gives its
+  own grain cookie (`SameSite=None; Secure; Partitioned` in a secure
+  context — see `rewrite_grain_set_cookies` in `platformd/src/http.rs`),
+  so no app-side cookie config is needed here.
 - **No egress.** Anonymous auth + filesystem uploads + `CMD_USECDN=false`
   need no outbound network, so the grain runs in an empty netns
   (`egress: false`). `yarn install` happens host-side in `fetch.sh`.
