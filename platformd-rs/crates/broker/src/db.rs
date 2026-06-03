@@ -64,6 +64,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (14, "0014_scheduled_trigger_method.sql", include_str!("../migrations/0014_scheduled_trigger_method.sql")),
     (15, "0015_interface_schemas.sql", include_str!("../migrations/0015_interface_schemas.sql")),
     (16, "0016_instance_parent.sql", include_str!("../migrations/0016_instance_cluster.sql")),
+    (17, "0017_interface_schema_key_by_id.sql", include_str!("../migrations/0017_interface_schema_key_by_id.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

@@ -229,34 +229,41 @@ const PLATFORM_SEEDED: &[&str] = &[
 
 struct Registry {
     by_name: HashMap<String, SchemaEntry>,
+    /// Reverse index: capnp type id -> interface name. The type id is the
+    /// canonical identity (it's what the wire + dynamic_call key on), so
+    /// id lookups are O(1), not a scan, and dedup happens on the id.
+    id_to_name: HashMap<u64, String>,
 }
 
 fn registry() -> &'static RwLock<Registry> {
     static REG: OnceLock<RwLock<Registry>> = OnceLock::new();
     REG.get_or_init(|| {
         let mut by_name = HashMap::new();
+        let mut id_to_name = HashMap::new();
         for name in PLATFORM_SEEDED {
             if let Some(e) = compiled().get(name) {
                 by_name.insert(name.to_string(), SchemaEntry { id: e.id, bytes: e.bytes });
+                id_to_name.insert(e.id, name.to_string());
             }
         }
-        RwLock::new(Registry { by_name })
+        RwLock::new(Registry { by_name, id_to_name })
     })
 }
 
-/// Register an interface's CGR schema bytes at runtime, keyed by name +
-/// type id. Idempotent: re-registering the same name is a no-op (the
-/// first registration wins, so a built-in can't be shadowed). The bytes
-/// are leaked to `'static` so lookups can hand them out as `&'static`;
-/// callers pass owned `Vec<u8>` (e.g. from a grain's handshake) and
-/// transfer ownership.
+/// Register an interface's CGR schema bytes at runtime, keyed by its
+/// capnp type id (with the name as a descriptor). First-wins on EITHER
+/// axis: a grain can't shadow a built-in's name, nor reuse a type id
+/// already mapped — one type id is one schema. The bytes are leaked to
+/// `'static` so lookups can hand them out as `&'static`; callers pass
+/// owned `Vec<u8>` (e.g. from a grain's handshake) and transfer ownership.
 pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     let mut reg = registry().write().unwrap();
-    if reg.by_name.contains_key(name) {
+    if reg.id_to_name.contains_key(&id) || reg.by_name.contains_key(name) {
         return;
     }
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
+    reg.id_to_name.insert(id, name.to_string());
 }
 
 /// Map an interface name (the same string used in manifest `requires:`
@@ -283,10 +290,7 @@ pub fn known_interfaces() -> Vec<String> {
 /// compile-time table. None if no grain has declared this id.
 pub fn interface_name_for_id(id: u64) -> Option<String> {
     let reg = registry().read().unwrap();
-    reg.by_name
-        .iter()
-        .find(|(_, e)| e.id == id)
-        .map(|(name, _)| name.clone())
+    reg.id_to_name.get(&id).cloned()
 }
 
 /// Reverse of `schema_for_interface`: look up CGR bytes by type id. Used
@@ -295,7 +299,7 @@ pub fn interface_name_for_id(id: u64) -> Option<String> {
 /// if the platform doesn't know this interface.
 pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
     let reg = registry().read().unwrap();
-    reg.by_name.values().find(|e| e.id == id).map(|e| e.bytes)
+    reg.id_to_name.get(&id).and_then(|n| reg.by_name.get(n)).map(|e| e.bytes)
 }
 
 #[cfg(test)]
@@ -354,6 +358,18 @@ mod tests {
         // wins; a built-in can't be shadowed).
         register_schema("thirdparty.v1", 0xdead, vec![9, 9]);
         assert_eq!(schema_for_interface("thirdparty.v1").unwrap().0, id);
+    }
+
+    #[test]
+    fn register_schema_dedups_on_type_id() {
+        // A different name reusing an already-mapped type id is rejected:
+        // one type id is one schema.
+        let id = 0x0bad_f00d_0bad_f00d;
+        register_schema("alpha.v1", id, vec![7, 7]);
+        register_schema("alpha-alias.v1", id, vec![8]);
+        assert!(schema_for_interface("alpha-alias.v1").is_none());
+        assert_eq!(interface_name_for_id(id).as_deref(), Some("alpha.v1"));
+        assert_eq!(schema_for_interface_id(id), Some(&[7u8, 7][..]));
     }
 
     #[test]

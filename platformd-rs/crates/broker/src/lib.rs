@@ -572,14 +572,13 @@ impl Broker {
     pub fn record_interface_schema(&self, name: &str, interface_id: u64, schema: &[u8]) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
+            // Keyed by interface_id (PK); `name` is a unique-indexed
+            // descriptor. OR REPLACE so a re-declaration replaces the row
+            // whether it collides on the id or the name.
             c.execute(
-                "INSERT INTO interface_schemas (name, interface_id, schema, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(name) DO UPDATE SET
-                   interface_id = excluded.interface_id,
-                   schema = excluded.schema,
-                   updated_at = excluded.updated_at",
-                params![name, interface_id as i64, schema, now],
+                "INSERT OR REPLACE INTO interface_schemas (interface_id, name, schema, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![interface_id as i64, name, schema, now],
             )?;
             Ok(())
         })
@@ -918,12 +917,22 @@ mod tests {
         rows.sort_by(|a, c| a.0.cmp(&c.0));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1], ("wave.v1".to_string(), big_id, vec![1, 2, 3]));
-        // Re-record same name upserts (no dup row; new bytes win).
+        // Re-record same id upserts (no dup row; new bytes win).
         b.record_interface_schema("wave.v1", big_id, &[4, 5]).unwrap();
         let rows = b.list_interface_schemas().unwrap();
         assert_eq!(rows.len(), 2);
         let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
         assert_eq!(wave.2, vec![4, 5]);
+
+        // Keyed by interface_id: re-declaring the SAME id under a new
+        // name replaces the row (one type id = one schema), it doesn't
+        // add a second.
+        b.record_interface_schema("wave-renamed.v1", big_id, &[6]).unwrap();
+        let rows = b.list_interface_schemas().unwrap();
+        assert_eq!(rows.len(), 2);
+        let by_id = rows.iter().find(|r| r.1 == big_id).unwrap();
+        assert_eq!(by_id.0, "wave-renamed.v1");
+        assert_eq!(by_id.2, vec![6]);
     }
 
     #[test]
