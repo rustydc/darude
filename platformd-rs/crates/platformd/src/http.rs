@@ -160,6 +160,61 @@ fn grain_cookie_attrs(state: &AppState) -> &'static str {
     }
 }
 
+// Re-stamp the SameSite/Secure/Partitioned attributes on every cookie an
+// upstream grain sets, so its *own* session cookie survives being framed
+// cross-site in the shell iframe — the same treatment `grain_cookie_attrs`
+// already gives darude's grain cookie.
+//
+// Grains always run embedded in the shell's iframe, which makes them a
+// cross-site (third-party) context. An app that sets a `SameSite=Lax`
+// cookie (the express-session / helmet default) — or that can't emit
+// `Partitioned` at all — has that cookie withheld by the browser inside
+// the frame, even though it works fine in a first-party new tab. HedgeDoc
+// is the motivating case: its socket.io handshake gatekeeper
+// (`lib/realtime.js` `secure()`) rejects any connection whose handshake
+// carries no `connect.sid` cookie ("AUTH failed: No cookie transmitted."),
+// so the realtime editor never connects in the frame. The proxy passes
+// upstream `Set-Cookie` through verbatim, so the fix is here: strip the
+// app's own SameSite/Secure/Partitioned and append the cross-site-iframe
+// attributes. On a plain-http non-loopback deploy `grain_cookie_attrs` is
+// just "SameSite=Lax", leaving these cookies as the app intended.
+fn rewrite_grain_set_cookies(mut resp: Response, state: &AppState) -> Response {
+    let headers = resp.headers_mut();
+    let existing: Vec<HeaderValue> = headers.get_all("set-cookie").iter().cloned().collect();
+    if existing.is_empty() {
+        return resp;
+    }
+    let attrs = grain_cookie_attrs(state);
+    headers.remove("set-cookie");
+    for v in existing {
+        let Ok(s) = v.to_str() else {
+            // Non-UTF8 cookie value: pass it through untouched.
+            headers.append("set-cookie", v);
+            continue;
+        };
+        // Keep name=value and every attribute except the ones we own.
+        let mut kept: Vec<&str> = Vec::new();
+        for (i, part) in s.split(';').enumerate() {
+            let t = part.trim();
+            if i == 0 {
+                kept.push(t);
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if lower == "secure" || lower == "partitioned" || lower.starts_with("samesite") {
+                continue;
+            }
+            kept.push(t);
+        }
+        let rebuilt = format!("{}; {}", kept.join("; "), attrs);
+        match HeaderValue::from_str(&rebuilt) {
+            Ok(hv) => headers.append("set-cookie", hv),
+            Err(_) => headers.append("set-cookie", v),
+        };
+    }
+    resp
+}
+
 // --- Session extraction -----------------------------------------------------
 
 fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
@@ -484,7 +539,7 @@ async fn route_app_proxy(
         proxy_to_uds(&sock, &path_and_query, req, out_headers).await
     };
     match result {
-        Ok(r) => r,
+        Ok(r) => rewrite_grain_set_cookies(r, &state),
         Err(e) => {
             tracing::warn!("app proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
@@ -2129,7 +2184,7 @@ async fn route_grain_subdomain(
         proxy_to_uds(&sock, &path_and_query, req, out_headers).await
     };
     match result {
-        Ok(r) => r,
+        Ok(r) => rewrite_grain_set_cookies(r, &state),
         Err(e) => {
             tracing::warn!("grain proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
@@ -2835,6 +2890,72 @@ mod tests {
             grain_cookie_attrs(&state_for("http", "darude.example.com")),
             "SameSite=Lax"
         );
+    }
+
+    #[test]
+    fn grain_set_cookies_get_cross_site_iframe_attrs() {
+        // An upstream grain's own session cookie (HedgeDoc's connect.sid,
+        // here SameSite=Lax with no Secure) must be re-stamped so it
+        // survives being framed cross-site, while its other attributes
+        // (Path, HttpOnly, Max-Age) are preserved.
+        let state = state_for("https", "darude.example.com");
+        let resp = Response::builder()
+            .header(
+                "set-cookie",
+                "connect.sid=abc; Path=/; HttpOnly; SameSite=Lax",
+            )
+            .header("set-cookie", "io=xyz; Path=/; Secure")
+            .header("content-type", "text/html")
+            .body(Body::empty())
+            .unwrap();
+        let out = rewrite_grain_set_cookies(resp, &state);
+        let cookies: Vec<String> = out
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(cookies.len(), 2);
+        for c in &cookies {
+            assert!(c.ends_with("SameSite=None; Secure; Partitioned"), "{c}");
+            // The app's own SameSite/Secure must not survive duplicated.
+            assert_eq!(c.matches("SameSite").count(), 1, "{c}");
+            assert_eq!(c.to_ascii_lowercase().matches("secure").count(), 1, "{c}");
+        }
+        assert!(cookies[0].starts_with("connect.sid=abc; Path=/; HttpOnly"));
+        assert!(cookies[1].starts_with("io=xyz; Path=/"));
+        // Untouched header survives.
+        assert_eq!(out.headers().get("content-type").unwrap(), "text/html");
+    }
+
+    #[test]
+    fn grain_set_cookies_plain_http_stay_lax() {
+        // No secure context (plain-http non-loopback): leave cookies as
+        // the app effectively intended — just SameSite=Lax.
+        let state = state_for("http", "darude.example.com");
+        let resp = Response::builder()
+            .header("set-cookie", "connect.sid=abc; Path=/; HttpOnly")
+            .body(Body::empty())
+            .unwrap();
+        let out = rewrite_grain_set_cookies(resp, &state);
+        let c = out
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(c, "connect.sid=abc; Path=/; HttpOnly; SameSite=Lax");
+    }
+
+    #[test]
+    fn grain_set_cookies_noop_without_cookies() {
+        let state = state_for("https", "darude.example.com");
+        let resp = Response::builder()
+            .header("content-type", "text/html")
+            .body(Body::empty())
+            .unwrap();
+        let out = rewrite_grain_set_cookies(resp, &state);
+        assert!(out.headers().get("set-cookie").is_none());
     }
 
     #[tokio::test]

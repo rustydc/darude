@@ -1,4 +1,13 @@
-# hedgedoc.v1 bridge — implementation plan (deferred)
+# hedgedoc.v1 bridge — implementation plan (IMPLEMENTED)
+
+> **Status: implemented.** This bridge now exists at
+> `platformd-rs/crates/apps/hedgedoc-bridge`. The realized surface is a
+> content API (`getText`/`getLength`/`getRange` + `insertText`/
+> `deleteRange`/`appendText`/`replaceAll` + `TextWriter`/`ChangeListener`)
+> rather than rustpad's cursor/selection/search surface — see
+> `schemas/hedgedoc-v1.capnp` and the README. The notes below are kept as
+> the design record; the OFFLINE open issue at the bottom was resolved by
+> the cross-site cookie fix in `platformd/src/http.rs`.
 
 Design notes for a future write-capable `hedgedoc.v1` capability bridge,
 so agent grains can read/append the note through the broker. The grain

@@ -49,6 +49,14 @@ passwords** — so we run HedgeDoc the Sandstorm way:
   reopens the same document instead of HedgeDoc's landing/history page —
   the rustpad model. `allowFreeURL` auto-creates the note on first visit
   and reopens it after.
+- **No "+ New" note.** Since the grain *is* one document, note creation
+  is off (`CMD_DISABLE_NOTE_CREATION=true`): HedgeDoc hides the "+ New"
+  button in the editor navbar and its `/new` routes return 403
+  (`controller.createFromPOST` → `errorForbidden`). That flag also makes
+  upstream 404 the free-URL auto-create of the fixed note, so
+  `patches/02-darude-no-new-note.patch` carves out the one
+  `createIfNotFound` path (`showNote` → `findNote`) to still create
+  `/note` on first visit.
 - For attribution, `patches/00-darude-display-name.patch` reads the
   `X-Darude-Display-Name` header the reverse proxy injects on the
   socket.io handshake and uses it as the editor's name, instead of
@@ -77,6 +85,19 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   socket.io. `start.sh` brings loopback up in the per-instance netns and
   runs `socat -T 86400` as a UDS↔TCP bridge — the long idle timeout
   keeps editing sessions alive (same fix as rustpad/wave).
+- **Cross-site session cookie (iframe).** The shell frames each grain
+  cross-site, so HedgeDoc's own `connect.sid` session cookie is a
+  third-party cookie inside the frame. HedgeDoc's socket.io gatekeeper
+  (`lib/realtime.js` `secure()`) *rejects any handshake with no
+  `connect.sid`* (`AUTH failed: No cookie transmitted.`), and HedgeDoc
+  sets that cookie `SameSite=Lax` with no `Secure`/`Partitioned` (and
+  can't emit `Partitioned` at all), so the browser withholds it in the
+  frame — the editor loads fine in a new tab but sits OFFLINE when
+  embedded. The darude reverse proxy now re-stamps every upstream
+  `Set-Cookie` with the same cross-site-iframe attributes it gives its
+  own grain cookie (`SameSite=None; Secure; Partitioned` in a secure
+  context — see `rewrite_grain_set_cookies` in `platformd/src/http.rs`),
+  so no app-side cookie config is needed here.
 - **No egress.** Anonymous auth + filesystem uploads + `CMD_USECDN=false`
   need no outbound network, so the grain runs in an empty netns
   (`egress: false`). `yarn install` happens host-side in `fetch.sh`.
@@ -112,12 +133,50 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   `CMD_DOMAIN`/`CMD_PROTOCOL_USESSL` in `start.sh` to match. (The
   "Neither 'domain' nor 'CMD_DOMAIN' is configured" startup line is a
   benign warning under subdomain routing.)
+- **MathJax web fonts forced (`patches/03-darude-mathjax-webfonts.patch`).**
+  MathJax (HTML-CSS output) decides between locally-installed fonts and its
+  bundled web fonts by *measuring* test glyphs. Inside the shell iframe that
+  measurement misfires — MathJax concludes the TeX fonts are installed
+  locally, never loads a single `.woff`, and sets `font-family: MathJax_*`.
+  The browser then substitutes: ordinary letters limp by on a serif
+  fallback while glyphs with no system equivalent (`\mathcal`, `\mathfrak`,
+  large operators) render as tofu boxes. The patch sets HTML-CSS
+  `availableFonts: []` + `webFont: 'TeX'` in `mathjax-config-extra.js`,
+  forcing the bundled web fonts unconditionally. They load fine from
+  `/build/fonts/HTML-CSS/TeX/woff` — webpack copies the unpacked MathJax to
+  `/build/MathJax/` and the font binaries to the sibling `/build/fonts/`,
+  which is exactly where unpacked MathJax looks (`[MathJax]/../fonts`).
 
-## Deferred
+## hedgedoc.v1 capability bridge
 
-A `hedgedoc.v1` capability bridge — a Rust sidecar like
-`crates/apps/rustpad-bridge` / `wave-bridge` that registers on
-`cap.sock` so agent grains can read/append note content through the
-broker — is not included. Add it (plus a `provides:` block in the
-manifest) when agents need to operate on notes; the editor grain works
-without it.
+`crates/apps/hedgedoc-bridge` exposes the note to agent / script grains
+through the broker as the `hedgedoc.v1` capnp interface (declared in the
+manifest's `provides:` block, served on `DARUDE_SESSION_SOCKET`).
+`start.sh` launches it as a sidecar after HedgeDoc's port is up; if the
+binary is absent the editor grain still serves HTTP fine — only the capnp
+surface is missing. Build it with
+`cd platformd-rs && cargo build --release -p darude-hedgedoc-bridge`.
+
+The surface (see `schemas/hedgedoc-v1.capnp`): `getText` / `getLength` /
+`getRange` reads, `insertText` / `deleteRange` / `appendText` /
+`replaceAll` edits, plus the shared `TextWriter` (`openWriter`) and
+`ChangeListener` (`listen`) interfaces. Offsets and lengths are in UTF-16
+code units, matching HedgeDoc's OT counting (== characters for BMP text).
+
+How it works (and why it's heavier than the rustpad bridge):
+
+- **Transport.** HedgeDoc speaks socket.io v4 (Engine.IO v4), not
+  rustpad's bare JSON-over-WebSocket. The bridge hand-rolls the framing
+  subset it needs (`mod sio`) over `tokio-tungstenite`.
+- **Auth.** `io.use(realtime.secure)` rejects a cookieless socket, so the
+  bridge first does `GET /note` over HTTP to mint a signed `connect.sid`
+  (which also auto-creates the note), then replays that cookie on the
+  socket.io handshake. It connects with `?noteId=note` and an
+  `X-Darude-Display-Name` header so the agent shows up as a named editor
+  (via `patches/00-darude-display-name.patch`).
+- **OT in UTF-16.** `mod ot` is a faithful port of HedgeDoc's
+  `lib/ot/{text-operation,client}.js` — TextOperation (apply / compose /
+  transform) plus the Client synchronization state machine — working in
+  UTF-16 units, so the bridge and a human editing concurrently converge.
+  Unit-tested for apply / transform-convergence / compose / the
+  local-edit-vs-remote-op round trip and the socket.io frame codec.

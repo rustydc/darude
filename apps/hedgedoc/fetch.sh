@@ -50,6 +50,12 @@ fi
   #     instead of HedgeDoc's random "Guest <name>".
   #   - 01-darude-single-document: redirect the grain root to one fixed
   #     note (no welcome/landing page), the rustpad single-document model.
+  #   - 02-darude-no-new-note: with CMD_DISABLE_NOTE_CREATION on (hides
+  #     "+ New", 403s /new), still auto-create the grain's one fixed note
+  #     on first visit instead of 404ing the free-URL create.
+  #   - 03-darude-mathjax-webfonts: force MathJax's bundled TeX web fonts
+  #     (local-font detection misfires in the framed grain, so \mathcal &
+  #     friends would otherwise render as tofu boxes).
   # git apply each .patch, skipping any already applied (so re-running
   # fetch.sh is idempotent), exactly like apps/rustpad/fetch.sh.
   for p in ../patches/*.patch; do

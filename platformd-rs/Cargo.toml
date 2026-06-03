@@ -14,6 +14,7 @@ members = [
     "crates/apps/llm-router",
     "crates/apps/basic-chat",
     "crates/apps/grist-bridge",
+    "crates/apps/hedgedoc-bridge",
     "crates/apps/memos-bridge",
     "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",
