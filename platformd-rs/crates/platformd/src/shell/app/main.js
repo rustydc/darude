@@ -295,8 +295,9 @@ function App() {
 
 // --- sidebar ----------------------------------------------------------
 
-// Strip a redundant "App (" prefix so a grain reads "chat" under the
-// "Agent" header instead of "Agent (chat)".
+// Strip a redundant "<root> (" prefix so a grain reads "scripts" under the
+// "Grist Pad" header instead of "Grist Pad (scripts)". The prefix is the
+// app's root (primary) grain name, passed down the tree.
 function shortGrainName(name, appName) {
   if (appName && name && name.startsWith(appName + " (") && name.endsWith(")")) {
     return name.slice(appName.length + 2, -1);
@@ -321,10 +322,10 @@ function buildForest(grains) {
   const byName = (a, b) => (a.name || "").localeCompare(b.name || "");
   roots.sort(byName);
   for (const kids of childrenOf.values()) kids.sort(byName);
-  // Disambiguate roots that share an app name (multiple launches).
+  // Disambiguate roots that share a name (multiple launches of one app).
   const nameCounts = {};
   for (const r of roots) {
-    const n = r.app_name || r.app_id;
+    const n = r.name || r.app_id;
     nameCounts[n] = (nameCounts[n] || 0) + 1;
   }
   return { childrenOf, roots, nameCounts };
@@ -344,7 +345,7 @@ function Sidebar({ me, grains, apps, currentId, onOpen, onRename, onLaunch, onHo
                 key=${i.id}
                 node=${i}
                 depth=${0}
-                appName=${i.app_name}
+                appName=${i.name}
                 childrenOf=${childrenOf}
                 nameCounts=${nameCounts}
                 me=${me}
@@ -389,17 +390,64 @@ function AppNode(props) {
   const containsActive = (n) =>
     n.id === currentId || (childrenOf.get(n.id) || []).some(containsActive);
   const [open, setOpen] = useState(() => containsActive(node));
+  const canManage = node.owner_id === me.id || me.is_admin;
   const framable = !!node.route_url;
-  let label = node.app_name || node.name;
-  if ((nameCounts[label] || 0) > 1) label += " · " + node.id.slice(0, 4);
-  const childAppName = node.app_name || appName;
+  const pad = `padding-left:${16 + depth * 14}px`;
+
+  // An app is labelled by its root (primary) grain's name — the same
+  // editable name as any grain, renameable inline here too.
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(node.name);
+  function begin() {
+    if (!canManage) return;
+    setValue(node.name);
+    setEditing(true);
+    setPaused(true);
+  }
+  async function finish(commit) {
+    if (!editing) return;
+    setEditing(false);
+    setPaused(false);
+    const name = value.trim();
+    if (commit && name && name !== node.name) await onRename(node, name);
+  }
+
+  let label = depth > 0 ? shortGrainName(node.name, appName) : node.name;
+  if ((nameCounts[node.name] || 0) > 1) label += " · " + node.id.slice(0, 4);
+  const childAppName = node.name;
+
+  if (editing) {
+    return html`<li>
+      <input
+        class="sidebar-rename"
+        style=${pad}
+        maxLength="100"
+        value=${value}
+        autofocus
+        onInput=${(e) => setValue(e.target.value)}
+        onClick=${(e) => e.stopPropagation()}
+        onBlur=${() => finish(true)}
+        onKeyDown=${(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") {
+            e.preventDefault();
+            finish(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            finish(false);
+          }
+        }}
+      />
+    </li>`;
+  }
 
   return html`<li>
     <div
       class=${"app-head" + (node.id === currentId ? " active" : "")}
-      style=${`padding-left:${16 + depth * 14}px`}
-      title=${label}
+      style=${pad}
+      title=${canManage ? "double-click to rename" : label}
       onClick=${() => (framable ? onOpen(node) : setOpen(!open))}
+      onDblClick=${(e) => { e.preventDefault(); begin(); }}
     >
       <span class="caret" onClick=${(e) => { e.stopPropagation(); setOpen(!open); }}>${open ? "▾" : "▸"}</span>
       <span class=${"dot " + node.status}></span>
