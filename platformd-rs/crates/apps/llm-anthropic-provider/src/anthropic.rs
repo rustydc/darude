@@ -10,7 +10,41 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
+const MODELS_ENDPOINT: &str = "https://api.anthropic.com/v1/models";
 const VERSION: &str = "2023-06-01";
+
+/// GET the live model catalog: `(id, display_name)` pairs. Anthropic's
+/// `/v1/models` exposes a friendly `display_name` per model, and every
+/// entry is chat-capable, so no filtering is needed. The catalog is
+/// small (well under the default page size), so a single page suffices.
+pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<(String, String)>> {
+    let res = client
+        .get(MODELS_ENDPOINT)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", VERSION)
+        .send()
+        .await
+        .map_err(|e| anyhow!("anthropic request: {e}"))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        return Err(anyhow!("anthropic {}: {}", status, text.chars().take(500).collect::<String>()));
+    }
+    let j: Value = res.json().await.map_err(|e| anyhow!("anthropic parse: {e}"))?;
+    Ok(j.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(Value::as_str)?.to_string();
+                    let name =
+                        m.get("display_name").and_then(Value::as_str).unwrap_or(&id).to_string();
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
 
 fn request(client: &reqwest::Client, api_key: &str, body: &Value) -> reqwest::RequestBuilder {
     client

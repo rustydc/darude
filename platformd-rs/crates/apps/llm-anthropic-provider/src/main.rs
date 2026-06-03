@@ -36,6 +36,10 @@ struct AnthropicProvider {
     api_key: Shared,
     model: Shared,
     http: reqwest::Client,
+    /// Cached live model catalog (from `/v1/models`), shared grain-wide
+    /// across sessions. `None` until first fetched; a failed fetch falls
+    /// back to the curated default without poisoning the cache.
+    models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>>,
 }
 
 impl persistent::Server for AnthropicProvider {}
@@ -113,8 +117,42 @@ impl llm_chat_v1::Server for AnthropicProvider {
         _params: llm_chat_v1::ListModelsParams,
         mut results: llm_chat_v1::ListModelsResults,
     ) -> Promise<(), capnp::Error> {
-        agent_core::write_models(results.get(), &anthropic_models());
-        Promise::ok(())
+        // Explicit override: skip the network, serve the curated list.
+        if std::env::var_os("DARUDE_ANTHROPIC_MODELS").is_some() {
+            agent_core::write_models(results.get(), &anthropic_models());
+            return Promise::ok(());
+        }
+        // Serve the cached live catalog if we've already fetched one.
+        if let Some(models) = self.models.borrow().as_ref() {
+            agent_core::write_models(results.get(), models);
+            return Promise::ok(());
+        }
+        let api_key = self.api_key.borrow().clone();
+        let http = self.http.clone();
+        let cache = self.models.clone();
+        Promise::from_future(async move {
+            let models = match anthropic::list_models(&http, &api_key).await {
+                Ok(pairs) if !pairs.is_empty() => {
+                    let m: Vec<agent_core::ModelInfo> = pairs
+                        .into_iter()
+                        .map(|(id, display_name)| agent_core::ModelInfo {
+                            id,
+                            display_name,
+                            provider: "Anthropic".to_string(),
+                        })
+                        .collect();
+                    *cache.borrow_mut() = Some(m.clone());
+                    m
+                }
+                Ok(_) => anthropic_models(),
+                Err(e) => {
+                    tracing::warn!("anthropic: live listModels failed, using curated default: {e}");
+                    anthropic_models()
+                }
+            };
+            agent_core::write_models(results.get(), &models);
+            Ok(())
+        })
     }
 
     fn agent(
@@ -186,8 +224,9 @@ impl AnthropicProvider {
     }
 }
 
-/// Curated Anthropic catalog. `DARUDE_ANTHROPIC_MODELS` (comma-separated
-/// ids) overrides it; otherwise a small sensible default.
+/// Curated Anthropic catalog — the fallback when the live `/v1/models`
+/// fetch is unavailable. `DARUDE_ANTHROPIC_MODELS` (comma-separated ids)
+/// overrides it; otherwise a small sensible default.
 fn anthropic_models() -> Vec<agent_core::ModelInfo> {
     if let Ok(csv) = std::env::var("DARUDE_ANTHROPIC_MODELS") {
         return csv
@@ -297,13 +336,16 @@ fn main() -> Result<()> {
         let model: Shared =
             Rc::new(RefCell::new(std::env::var("ANTHROPIC_MODEL").unwrap_or_default()));
         let http = reqwest::Client::new();
+        // Shared grain-wide: the catalog is identical for every session,
+        // so fetch it once and reuse it across sessions.
+        let models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>> = Rc::new(RefCell::new(None));
 
-        let factory_state = (api_key, model, http);
+        let factory_state = (api_key, model, http, models);
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |_ctx: SessionContext| {
-                let (api_key, model, http) = factory_state.clone();
+                let (api_key, model, http, models) = factory_state.clone();
                 Box::pin(async move {
-                    let provider = AnthropicProvider { api_key, model, http };
+                    let provider = AnthropicProvider { api_key, model, http, models };
                     let cap: llm_chat_v1::Client = capnp_rpc::new_client(provider);
                     Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
                 })
