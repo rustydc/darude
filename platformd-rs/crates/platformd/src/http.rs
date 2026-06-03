@@ -36,22 +36,59 @@ const LOGIN_HTML: &str = include_str!("shell/login.html");
 const SIGNUP_HTML: &str = include_str!("shell/signup.html");
 const SETUP_HTML: &str = include_str!("shell/setup.html");
 
-fn shell_asset(name: &str) -> Option<&'static str> {
-    match name {
-        "" | "index.html" => Some(INDEX_HTML),
-        "login.html" => Some(LOGIN_HTML),
-        "signup.html" => Some(SIGNUP_HTML),
-        "setup.html" => Some(SETUP_HTML),
-        _ => None,
-    }
+// The shell is a no-build Preact + HTM app. index.html declares an import
+// map and loads /shell/app/main.js as an ES module; the app modules and
+// the vendored Preact/HTM ESM builds are embedded here and served as
+// static assets under /shell/. None carry secrets — all data flows
+// through the session-gated /api/* endpoints — so they're served
+// unauthenticated alongside the auth pages.
+const APP_MAIN_JS: &str = include_str!("shell/app/main.js");
+const APP_PREACT_JS: &str = include_str!("shell/app/preact.js");
+const APP_API_JS: &str = include_str!("shell/app/api.js");
+const APP_UI_JS: &str = include_str!("shell/app/ui.js");
+const APP_CTX_JS: &str = include_str!("shell/app/ctx.js");
+const APP_DASHBOARD_JS: &str = include_str!("shell/app/dashboard.js");
+const APP_CONSOLE_JS: &str = include_str!("shell/app/console.js");
+const VENDOR_PREACT_JS: &str = include_str!("shell/vendor/preact.module.js");
+const VENDOR_HOOKS_JS: &str = include_str!("shell/vendor/hooks.module.js");
+const VENDOR_HTM_JS: &str = include_str!("shell/vendor/htm.module.js");
+
+const CT_HTML: &str = "text/html; charset=utf-8";
+const CT_JS: &str = "text/javascript; charset=utf-8";
+
+/// A static shell asset addressed by its `/shell/<name>` path, returning
+/// the content-type and embedded body. Matching is exact (an allowlist),
+/// so there's no path-traversal surface.
+fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "" | "index.html" => (CT_HTML, INDEX_HTML),
+        "login.html" => (CT_HTML, LOGIN_HTML),
+        "signup.html" => (CT_HTML, SIGNUP_HTML),
+        "setup.html" => (CT_HTML, SETUP_HTML),
+        "app/main.js" => (CT_JS, APP_MAIN_JS),
+        "app/preact.js" => (CT_JS, APP_PREACT_JS),
+        "app/api.js" => (CT_JS, APP_API_JS),
+        "app/ui.js" => (CT_JS, APP_UI_JS),
+        "app/ctx.js" => (CT_JS, APP_CTX_JS),
+        "app/dashboard.js" => (CT_JS, APP_DASHBOARD_JS),
+        "app/console.js" => (CT_JS, APP_CONSOLE_JS),
+        "vendor/preact.module.js" => (CT_JS, VENDOR_PREACT_JS),
+        "vendor/hooks.module.js" => (CT_JS, VENDOR_HOOKS_JS),
+        "vendor/htm.module.js" => (CT_JS, VENDOR_HTM_JS),
+        _ => return None,
+    })
+}
+
+fn static_response(content_type: &'static str, body: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", content_type)
+        .body(Body::from(body))
+        .unwrap()
 }
 
 fn html(body: &'static str) -> Response {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/html; charset=utf-8")
-        .body(Body::from(body))
-        .unwrap()
+    static_response(CT_HTML, body)
 }
 
 fn redirect(location: &str) -> Response {
@@ -168,10 +205,11 @@ async fn route_root(State(state): State<AppState>, req: Request<Body>) -> Respon
         }
         return html(INDEX_HTML);
     }
-    // /shell/<asset> — the auth pages are served unauthenticated.
+    // /shell/<asset> — the auth pages and the static shell JS/vendor
+    // bundles are served unauthenticated.
     let name = path.trim_start_matches("/shell/");
-    if let Some(body) = shell_asset(name) {
-        return html(body);
+    if let Some((content_type, body)) = shell_asset(name) {
+        return static_response(content_type, body);
     }
     // Otherwise treat it as a client-side route of the shell SPA
     // (e.g. /shell/grain/<id> or /shell/<tab>) so a reload or a

@@ -1,0 +1,565 @@
+// Shell entry point: the App component wires together routing, the
+// sidebar, the top bar, the framed-grain view and the dashboard tabs,
+// then mounts into #app. State that the whole shell shares (current user,
+// navigation, the share dialog, the 5s refresh tick) lives here and is
+// handed to the tabs through AppCtx.
+import { html, render, useState, useEffect, useRef } from "@app/preact.js";
+import {
+  caches,
+  loadMe,
+  loadInstances,
+  loadUsers,
+  getJson,
+  post,
+  del,
+  short,
+} from "@app/api.js";
+import { useInterval } from "@app/ui.js";
+import { AppCtx } from "@app/ctx.js";
+import {
+  InstancesTab,
+  AppsTab,
+  CapabilitiesTab,
+  AuditTab,
+  ShareLinksTab,
+  PowerboxTab,
+  UsersTab,
+  ShareDialog,
+} from "@app/dashboard.js";
+import { ConsoleTab } from "@app/console.js";
+
+const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users"];
+
+const TAB_COMPONENTS = {
+  instances: InstancesTab,
+  apps: AppsTab,
+  capabilities: CapabilitiesTab,
+  audit: AuditTab,
+  "share-links": ShareLinksTab,
+  powerbox: PowerboxTab,
+  console: ConsoleTab,
+  users: UsersTab,
+};
+
+const REFRESH_MS = 5000;
+
+// --- client-side routing ----------------------------------------------
+// The shell is a single page served at /shell/. We mirror the current
+// view into the path (/shell/grain/<id> for a framed grain, /shell/<tab>
+// for a dashboard tab) so reload and deep links land on the same view.
+// The server serves index.html for any /shell/* path.
+
+function routeToPath(route) {
+  if (route.type === "grain") return "/shell/grain/" + encodeURIComponent(route.id);
+  if (route.tab && route.tab !== "instances") return "/shell/" + route.tab;
+  return "/shell/";
+}
+
+function parsePath() {
+  const p = location.pathname;
+  if (p === "/" || p === "/shell" || p === "/shell/") return { type: "tab", tab: "instances" };
+  const rest = p.replace(/^\/shell\/?/, "").replace(/\/$/, "");
+  if (rest.startsWith("grain/")) return { type: "grain", id: decodeURIComponent(rest.slice("grain/".length)) };
+  if (SHELL_TABS.includes(rest)) return { type: "tab", tab: rest };
+  return { type: "tab", tab: "instances" };
+}
+
+// mode: "push" (default) | "replace" | "none"
+function setUrl(route, mode) {
+  if (mode === "none") return;
+  const path = routeToPath(route);
+  if (mode === "replace") {
+    history.replaceState({}, "", path);
+    return;
+  }
+  if (path !== location.pathname) history.pushState({}, "", path);
+}
+
+// --- App --------------------------------------------------------------
+
+function App() {
+  const [me, setMe] = useState(null);
+  const [route, setRoute] = useState({ type: "tab", tab: "instances" });
+  const [currentGrain, setCurrentGrain] = useState(null);
+  const [grains, setGrains] = useState([]); // framable grains for the sidebar
+  const [apps, setApps] = useState([]); // launchable packages for the sidebar
+  const [tick, setTick] = useState(0);
+  const [share, setShare] = useState({ open: false, id: null, name: "" });
+
+  const grainsRef = useRef([]);
+  grainsRef.current = grains;
+  const pausedRef = useRef(false); // gates auto-refresh during inline edits/menus/dialogs
+  const lastTabRef = useRef("instances");
+
+  function setPaused(b) {
+    pausedRef.current = b;
+  }
+
+  // Reload the sidebar's grains + apps (also refreshes the name caches).
+  async function refreshLists() {
+    try {
+      const arr = await loadInstances();
+      const g = arr.filter((i) => i.route_url && !i.deleted);
+      grainsRef.current = g;
+      setGrains(g);
+    } catch {
+      /* keep last good list */
+    }
+    try {
+      const a = await getJson("/api/apps");
+      setApps(a.filter((x) => !x.hidden));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function navigate(r, mode = "push") {
+    setRoute(r);
+    setUrl(r, mode);
+  }
+
+  function openGrain(inst, mode = "push") {
+    if (!inst || !inst.route_url) return;
+    setCurrentGrain(inst);
+    navigate({ type: "grain", id: inst.id }, mode);
+  }
+
+  function goTab(tab, mode = "push") {
+    setCurrentGrain(null);
+    navigate({ type: "tab", tab }, mode);
+  }
+
+  function goHome() {
+    goTab(lastTabRef.current);
+  }
+
+  // Render whatever the path says (first load + back/forward).
+  async function applyRoute(r, mode) {
+    if (r.type === "grain") {
+      let inst = grainsRef.current.find((x) => x.id === r.id);
+      if (!inst) {
+        try {
+          const arr = await loadInstances();
+          inst = arr.find((x) => x.id === r.id && x.route_url);
+        } catch {
+          /* fall through */
+        }
+      }
+      if (inst) openGrain(inst, mode);
+      else goTab("instances", mode);
+      return;
+    }
+    goTab(r.tab, mode);
+  }
+
+  function openShare(id, name) {
+    setPaused(true);
+    setShare({ open: true, id, name });
+  }
+  function closeShare() {
+    setPaused(false);
+    setShare((s) => ({ ...s, open: false }));
+  }
+
+  async function launch(packageId) {
+    const r = await post(`/api/apps/${packageId}/launch`);
+    if (!r.ok) {
+      alert(r.data.error || "launch failed");
+      return;
+    }
+    await refreshLists();
+    const inst = grainsRef.current.find((i) => i.id === r.data.instanceId);
+    if (inst) openGrain(inst);
+    else goTab("instances");
+  }
+
+  async function rename(inst, name) {
+    const r = await post(`/api/instances/${inst.id}/rename`, { name });
+    if (!r.ok) {
+      alert(r.data.error || "rename failed");
+      return false;
+    }
+    if (currentGrain && currentGrain.id === inst.id) setCurrentGrain({ ...currentGrain, name });
+    await refreshLists();
+    return true;
+  }
+
+  async function grainAction(path, method = "POST") {
+    if (!currentGrain) return;
+    await fetch(`/api/instances/${currentGrain.id}${path}`, { method });
+    await refreshLists();
+  }
+
+  async function deleteGrain() {
+    if (!currentGrain) return;
+    if (!confirm(`Permanently delete "${currentGrain.name}"? This stops it and removes the grain, its capabilities, and its data. This cannot be undone.`)) return;
+    const r = await del(`/api/instances/${currentGrain.id}`);
+    if (!r.ok) {
+      alert(r.data.error || "delete failed");
+      return;
+    }
+    goHome();
+    await refreshLists();
+  }
+
+  // Bootstrap: identity, admin user map, sidebar, then the initial route.
+  useEffect(() => {
+    (async () => {
+      const m = await loadMe();
+      if (!m) return;
+      if (m.is_admin) {
+        try {
+          await loadUsers();
+        } catch {
+          /* ignore */
+        }
+      }
+      setMe(m);
+      await refreshLists();
+      await applyRoute(parsePath(), "replace");
+    })();
+  }, []);
+
+  // Track the last dashboard tab so "home" returns where you left off.
+  useEffect(() => {
+    if (route.type === "tab") lastTabRef.current = route.tab;
+  }, [route]);
+
+  // Browser back/forward: re-render the path without pushing a new entry.
+  useEffect(() => {
+    const onpop = () => applyRoute(parsePath(), "none");
+    window.addEventListener("popstate", onpop);
+    return () => window.removeEventListener("popstate", onpop);
+  }, []);
+
+  // 5s auto-refresh: reload the sidebar and bump the tick the tabs watch.
+  // Paused during inline edits, open menus and dialogs so they aren't
+  // yanked away. The console/powerbox tabs ignore tick (interactive forms).
+  useInterval(() => {
+    if (pausedRef.current) return;
+    refreshLists();
+    setTick((t) => t + 1);
+  }, REFRESH_MS);
+
+  if (!me) return null;
+
+  const ctx = { me, tick, openGrain: (i) => openGrain(i), goTab, openShare, launch, setPaused };
+
+  return html`<${AppCtx.Provider} value=${ctx}>
+    <div id="layout">
+      <${Sidebar}
+        me=${me}
+        grains=${grains}
+        apps=${apps}
+        currentId=${route.type === "grain" ? route.id : null}
+        onOpen=${(i) => openGrain(i)}
+        onRename=${rename}
+        onLaunch=${launch}
+        onHome=${goHome}
+        setPaused=${setPaused}
+      />
+      <main>
+        <${Topbar}
+          me=${me}
+          grain=${route.type === "grain" ? currentGrain : null}
+          onHome=${goHome}
+          onRename=${rename}
+          onShare=${() => currentGrain && openShare(currentGrain.id, currentGrain.name)}
+          onRestart=${() => grainAction("/restart")}
+          onStop=${() => grainAction("/stop")}
+          onDelete=${deleteGrain}
+          setPaused=${setPaused}
+        />
+        ${route.type === "grain" && currentGrain
+          ? html`<section id="tab-grain"><${GrainFrame} inst=${currentGrain} /></section>`
+          : html`<div id="tabviews">
+              <${Nav} me=${me} active=${route.tab} onTab=${(t) => goTab(t)} />
+              <${ActiveTab} tab=${route.tab} />
+            </div>`}
+      </main>
+    </div>
+    <${ShareDialog}
+      open=${share.open}
+      instanceId=${share.id}
+      instanceName=${share.name}
+      onClose=${closeShare}
+      onShared=${() => {
+        refreshLists();
+        setTick((t) => t + 1);
+      }}
+    />
+  <//>`;
+}
+
+// --- sidebar ----------------------------------------------------------
+
+function Sidebar({ me, grains, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+  return html`<aside id="sidebar">
+    <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
+    <div class="sidebar-scroll">
+      <div class="sidebar-head">grains</div>
+      <ul id="grain-list">
+        ${grains.length === 0
+          ? html`<li class="empty">no running grains</li>`
+          : grains.map(
+              (i) => html`<${GrainRow}
+                key=${i.id}
+                inst=${i}
+                me=${me}
+                active=${i.id === currentId}
+                onOpen=${onOpen}
+                onRename=${onRename}
+                setPaused=${setPaused}
+              />`,
+            )}
+      </ul>
+      <div class="sidebar-head">apps</div>
+      <ul id="app-list">
+        ${apps.length === 0
+          ? html`<li class="empty">no apps</li>`
+          : apps.map(
+              (a) => html`<${AppRow} key=${a.id} app=${a} onLaunch=${onLaunch} />`,
+            )}
+      </ul>
+    </div>
+  </aside>`;
+}
+
+function GrainRow({ inst, me, active, onOpen, onRename, setPaused }) {
+  const canManage = inst.owner_id === me.id || me.is_admin;
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(inst.name);
+
+  function begin() {
+    if (!canManage) return;
+    setValue(inst.name);
+    setEditing(true);
+    setPaused(true);
+  }
+  async function finish(commit) {
+    if (!editing) return;
+    setEditing(false);
+    setPaused(false);
+    const name = value.trim();
+    if (commit && name && name !== inst.name) await onRename(inst, name);
+  }
+
+  if (editing) {
+    return html`<li>
+      <input
+        class="sidebar-rename"
+        maxLength="100"
+        value=${value}
+        autofocus
+        onInput=${(e) => setValue(e.target.value)}
+        onClick=${(e) => e.stopPropagation()}
+        onBlur=${() => finish(true)}
+        onKeyDown=${(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") {
+            e.preventDefault();
+            finish(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            finish(false);
+          }
+        }}
+      />
+    </li>`;
+  }
+
+  return html`<li>
+    <a
+      class=${active ? "active" : ""}
+      title=${canManage ? "double-click to rename" : inst.name}
+      onClick=${(e) => {
+        e.preventDefault();
+        onOpen(inst);
+      }}
+      onDblClick=${(e) => {
+        e.preventDefault();
+        begin();
+      }}
+    >
+      <span class=${"dot " + inst.status}></span>
+      <span class="grain-name">${inst.name}</span>
+    </a>
+  </li>`;
+}
+
+function AppRow({ app, onLaunch }) {
+  const [busy, setBusy] = useState(false);
+  const label = app.name || app.app_id;
+  return html`<li>
+    <span class="app-name" title=${label}>${label}</span>
+    <button
+      class="app-add"
+      title=${`Launch ${label}`}
+      disabled=${busy}
+      onClick=${async () => {
+        setBusy(true);
+        try {
+          await onLaunch(app.id);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >${busy ? "…" : "+"}</button>
+  </li>`;
+}
+
+// --- top bar ----------------------------------------------------------
+
+function Topbar({ me, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
+  const canManage = grain && (grain.owner_id === me.id || me.is_admin);
+  const [renaming, setRenaming] = useState(false);
+  const [value, setValue] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrap = useRef(null);
+
+  // Dismiss the actions menu on any outside click.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const ondoc = (e) => {
+      if (menuWrap.current && !menuWrap.current.contains(e.target)) setMenuOpen(false);
+    };
+    document.addEventListener("click", ondoc);
+    return () => document.removeEventListener("click", ondoc);
+  }, [menuOpen]);
+
+  // Leaving the grain view drops any half-open edit/menu.
+  useEffect(() => {
+    setRenaming(false);
+    setMenuOpen(false);
+  }, [grain && grain.id]);
+
+  function beginRename() {
+    if (!canManage) return;
+    setValue(grain.name);
+    setRenaming(true);
+    setPaused(true);
+  }
+  async function commitRename() {
+    if (!renaming) return;
+    setRenaming(false);
+    setPaused(false);
+    const name = value.trim();
+    if (name && name !== grain.name) await onRename(grain, name);
+  }
+  function cancelRename() {
+    setRenaming(false);
+    setPaused(false);
+  }
+
+  function toggleMenu(e) {
+    e.stopPropagation();
+    const next = !menuOpen;
+    setMenuOpen(next);
+    setPaused(next);
+  }
+  function runMenu(fn) {
+    setMenuOpen(false);
+    setPaused(false);
+    fn();
+  }
+
+  async function logout() {
+    await fetch("/logout", { method: "POST" });
+    location.href = "/login";
+  }
+
+  const who = `${me.display_name} (@${me.handle})${me.is_admin ? " · admin" : ""}`;
+
+  return html`<header id="topbar">
+    ${grain && renaming
+      ? html`<input
+          class="grain-title-input"
+          value=${value}
+          autofocus
+          onInput=${(e) => setValue(e.target.value)}
+          onBlur=${commitRename}
+          onKeyDown=${(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitRename();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              cancelRename();
+            }
+          }}
+        />`
+      : html`<span
+          class="grain-title"
+          title=${grain ? (canManage ? "Click to rename" : "") : ""}
+          style=${grain && canManage ? "cursor:pointer" : "cursor:default"}
+          onClick=${() => grain && beginRename()}
+        >${grain ? grain.name : "Dashboard"}</span>`}
+    <div class="right">
+      ${grain
+        ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener">open in new tab ↗</a>`
+        : null}
+      ${canManage
+        ? html`<div class="grain-menu-wrap" ref=${menuWrap}>
+            <button class="grain-menu-btn" title="grain actions" aria-haspopup="true" onClick=${toggleMenu}>☰</button>
+            ${menuOpen
+              ? html`<div class="grain-menu">
+                  <button onClick=${() => runMenu(onShare)}>share</button>
+                  <button onClick=${() => runMenu(onRestart)}>restart</button>
+                  <button onClick=${() => runMenu(onStop)}>stop</button>
+                  <button class="danger" onClick=${() => runMenu(onDelete)}>delete</button>
+                </div>`
+              : null}
+          </div>`
+        : null}
+      <span>${who}</span>
+      <button onClick=${logout}>logout</button>
+    </div>
+  </header>`;
+}
+
+// --- framed grain -----------------------------------------------------
+
+// Swap the main pane to an iframe of the grain. We mint the handoff token
+// from the shell's first-party origin and point the iframe at the grain's
+// /_handoff_redeem so no session cookie has to cross origins. Keyed by id
+// upstream, so a tick refresh never reloads the frame.
+function GrainFrame({ inst }) {
+  const [src, setSrc] = useState(null);
+  useEffect(() => {
+    let live = true;
+    setSrc(null);
+    (async () => {
+      let url = inst.route_url;
+      try {
+        const r = await fetch("/api/grain-handoff?grain=" + encodeURIComponent(inst.route_host));
+        if (r.ok) url = (await r.json()).url;
+      } catch {
+        /* fall back to the grain URL + in-iframe dance */
+      }
+      if (live) setSrc(url);
+    })();
+    return () => {
+      live = false;
+    };
+  }, [inst.id]);
+  return html`<iframe id="grain-frame" title="grain" src=${src || undefined}></iframe>`;
+}
+
+// --- dashboard nav + active tab ---------------------------------------
+
+function Nav({ me, active, onTab }) {
+  const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => t !== "users");
+  return html`<nav id="nav">
+    ${tabs.map(
+      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}>${t}</a>`,
+    )}
+  </nav>`;
+}
+
+function ActiveTab({ tab }) {
+  const C = TAB_COMPONENTS[tab] || InstancesTab;
+  // Key by tab so switching remounts the view (fresh loader run).
+  return html`<${C} key=${tab} />`;
+}
+
+render(html`<${App} />`, document.getElementById("app"));
