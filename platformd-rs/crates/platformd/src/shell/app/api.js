@@ -8,6 +8,7 @@
 export const caches = {
   me: null,
   instanceNames: new Map(), // id -> instance name (includes tombstoned grains)
+  instanceApps: new Map(), // id -> app (package) display name, for grouping caps by app
   userNames: new Map(), // user_id -> handle (admin-visible)
   capsById: new Map(), // capability id -> capability row
 };
@@ -87,6 +88,7 @@ export async function loadInstances() {
   // Keep tombstoned grains in the name map (audit/caps resolve names from
   // here) but callers filter `deleted` out of live tables themselves.
   caches.instanceNames = new Map(arr.map((i) => [i.id, i.name]));
+  caches.instanceApps = new Map(arr.map((i) => [i.id, i.app_name || i.app_id || "—"]));
   return arr;
 }
 

@@ -174,40 +174,54 @@ export function CapabilitiesTab() {
         <th>tag chain</th><th>rights</th><th>status</th><th></th>
       </tr></thead>
       <tbody>
-        ${rows.map((c) => {
-          const hasDescendants = [...caches.capsById.values()].some((x) => x.parent_id === c.id);
-          return html`<tr key=${c.id}>
-            <td><${Chain} cap=${c} /></td>
-            <td>→</td>
-            <td>${nameFor(c.object_id)}</td>
-            <td>${c.interface}</td>
-            <td>${c.display_tag
-              ? html`<span class="tag">${c.display_tag}</span>`
-              : html`<span class="status">—</span>`}</td>
-            <td>${c.rights_json}</td>
-            <td>${c.revoked_at
-              ? html`<${Pill} kind="revoked" />`
-              : html`<${Pill} kind="alive" />`}</td>
-            <td>
-              <div class="row-actions">
-                ${hasDescendants
-                  ? html`<button onClick=${() => setSubtreeRoot(c.id)}>subtree</button>`
-                  : null}
-                ${c.revoked_at
-                  ? null
-                  : html`<button
-                      class="danger"
-                      onClick=${async () => {
-                        if (!confirm("Sever this capability? Subsequent calls throw CapabilityRevoked. Descendants minted via delegation also stop working.")) return;
-                        const r = await post(`/api/capabilities/${c.id}/sever`);
-                        if (!r.ok) alert(r.data.error || "error");
-                        reload();
-                      }}
-                    >sever</button>`}
-              </div>
-            </td>
-          </tr>`;
-        })}
+        ${(() => {
+          // Group rows by the subject grain's app, so a cluster's wiring
+          // reads together (a header row per app). Stable within a group.
+          const appOf = (c) => caches.instanceApps.get(c.subject_id) || "—";
+          const sorted = [...rows].sort((a, b) => appOf(a).localeCompare(appOf(b)));
+          const out = [];
+          let lastApp = null;
+          for (const c of sorted) {
+            const a = appOf(c);
+            if (a !== lastApp) {
+              lastApp = a;
+              out.push(html`<tr class="cap-group-head" key=${"h:" + a}><td colspan="8">${a}</td></tr>`);
+            }
+            const hasDescendants = [...caches.capsById.values()].some((x) => x.parent_id === c.id);
+            out.push(html`<tr key=${c.id}>
+              <td><${Chain} cap=${c} /></td>
+              <td>→</td>
+              <td>${nameFor(c.object_id)}</td>
+              <td>${c.interface}</td>
+              <td>${c.display_tag
+                ? html`<span class="tag">${c.display_tag}</span>`
+                : html`<span class="status">—</span>`}</td>
+              <td>${c.rights_json}</td>
+              <td>${c.revoked_at
+                ? html`<${Pill} kind="revoked" />`
+                : html`<${Pill} kind="alive" />`}</td>
+              <td>
+                <div class="row-actions">
+                  ${hasDescendants
+                    ? html`<button onClick=${() => setSubtreeRoot(c.id)}>subtree</button>`
+                    : null}
+                  ${c.revoked_at
+                    ? null
+                    : html`<button
+                        class="danger"
+                        onClick=${async () => {
+                          if (!confirm("Sever this capability? Subsequent calls throw CapabilityRevoked. Descendants minted via delegation also stop working.")) return;
+                          const r = await post(`/api/capabilities/${c.id}/sever`);
+                          if (!r.ok) alert(r.data.error || "error");
+                          reload();
+                        }}
+                      >sever</button>`}
+                </div>
+              </td>
+            </tr>`);
+          }
+          return out;
+        })()}
       </tbody>
     </table>
   </section>`;

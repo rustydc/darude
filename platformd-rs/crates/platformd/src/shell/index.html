@@ -49,13 +49,24 @@
   #app-list .empty { padding: 6px 16px; color: var(--subtle); font-size: 12px; }
   .sidebar-rename { width: calc(100% - 26px); margin: 0 13px; font: inherit; font-size: 13px; padding: 1px 4px; border: 1px solid var(--accent); border-radius: 3px; background: var(--bg); color: var(--fg); }
   #grain-list { list-style: none; margin: 4px 0 0; padding: 0; }
-  #grain-list a { display: flex; align-items: center; gap: 8px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
+  #grain-list a { display: flex; align-items: center; gap: 6px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
   #grain-list a:hover { background: var(--bg); }
   #grain-list a.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); font-weight: 600; box-shadow: inset 2px 0 0 var(--accent); }
-  #grain-list a .grain-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #grain-list a .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
-  #grain-list a .dot.ready, #grain-list a .dot.alive { background: var(--ok); }
-  #grain-list a .dot.starting { background: var(--accent); }
+  #grain-list a.infra { color: var(--muted); cursor: default; }
+  #grain-list a.infra:hover { background: transparent; }
+  #grain-list .grain-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #grain-list .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
+  #grain-list .dot.ready, #grain-list .dot.alive { background: var(--ok); }
+  #grain-list .dot.starting { background: var(--accent); }
+  /* App (cluster) header over a nested list of grains. The shared caret
+     slot — a real caret on headers, an empty span on leaves — keeps
+     dots/labels aligned across both at the same depth. */
+  .app-head { display: flex; align-items: center; gap: 6px; padding: 6px 16px; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg); }
+  .app-head:hover { background: var(--bg); }
+  .app-head.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .app-head .app-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #grain-list .caret { flex: none; width: 10px; font-size: 9px; color: var(--muted); text-align: center; }
+  ul.app-grains { list-style: none; margin: 0; padding: 0; }
   #grain-list .empty { padding: 6px 16px; color: var(--subtle); font-size: 12px; }
   main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
   #tabviews { max-width: 1100px; width: 100%; margin: 0 auto; padding: 0 20px 24px; overflow-y: auto; flex: 1; }
@@ -68,6 +79,7 @@
   tr:last-child td { border-bottom: none; }
   code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
   .id { color: var(--subtle); }
+  tr.cap-group-head td { background: var(--bg); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 6px 10px; }
   .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }
   .pill.ready, .pill.alive, .pill.owner { background: rgba(22, 101, 52, 0.15); color: var(--ok); }
   .pill.stopped, .pill.revoked { background: rgba(185, 28, 28, 0.15); color: var(--danger); }
