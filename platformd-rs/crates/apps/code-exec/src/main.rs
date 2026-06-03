@@ -3,11 +3,20 @@
 //
 // A cap is modelled as a Monty `Dataclass` whose `type_id` is a handle
 // into our cap table. When the script calls a method the dataclass
-// doesn't have (`web.fetch(url=...)`), Monty dispatches it to us as a
-// MethodCall (FunctionCall with method_call=true, args[0]=self). We read
-// args[0]'s handle, route to the real capnp cap, do the call (async, on
-// the same LocalSet — Monty's pause/resume hands control back to our
-// async loop between steps), and resume with the result.
+// doesn't have (`await web.fetch(url=...)`), Monty dispatches it to us as
+// a MethodCall (FunctionCall with method_call=true, args[0]=self). We read
+// args[0]'s handle, route to the real capnp cap, and run the call.
+//
+// Cap calls are *awaitable*: rather than block the script on each call, we
+// hand it a pending future (`FunctionCall::resume_pending`) and run the
+// real capnp request concurrently on the LocalSet. The script can race
+// ahead and fan out — `await asyncio.gather(web.fetch(a), web.fetch(b))`
+// issues both before either resolves, and we run them in parallel. When
+// the script blocks on a future, Monty yields `ResolveFutures` with the
+// pending `call_id`s; we drive the in-flight requests to completion and
+// resume with their results (incrementally — a subset is fine). Scripts
+// must therefore `await` cap calls; a bare `web.fetch(...)` yields the
+// future object, not the result.
 //
 // Dispatch is fully *introspectable*: rather than hand-marshalling each
 // interface, we load the cap's capnp schema at runtime (darude-wire's
@@ -34,7 +43,12 @@ use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::code_exec_v1;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
-use monty::{DictPairs, MontyObject, MontyRun, NoLimitTracker, PrintWriter, RunProgress};
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
+use monty::{
+    DictPairs, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyRun, NoLimitTracker, PrintWriter,
+    RunProgress,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -337,8 +351,10 @@ struct Outcome {
 }
 
 /// Drive the Monty script to completion, routing cap method calls to
-/// capnp. Single-threaded: Monty's sync pause/resume interleaves with
-/// our `.await`ed capnp calls on the LocalSet.
+/// capnp. Single-threaded: Monty's pause/resume interleaves with our
+/// `.await`ed capnp calls on the LocalSet. Cap calls run concurrently —
+/// the script is resumed with a pending future on each call, and the
+/// in-flight requests are driven when the script blocks awaiting them.
 async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
     let objs = caps.initial_dataclasses();
     let runner = match MontyRun::new(script, "agent.py", caps.initial_names()) {
@@ -352,6 +368,17 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
         Ok(p) => p,
         Err(e) => return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() },
     };
+
+    // Cap calls the script has kicked off but that haven't resolved yet.
+    // Each future yields `(call_id, Result<unwrapped-result, error>)`. They
+    // make progress only while we `.await` `inflight.next()` below, so the
+    // script can fire off a batch (e.g. via `asyncio.gather`) before any of
+    // them runs.
+    let mut inflight = FuturesUnordered::new();
+    // Results for futures that have resolved but whose values the script
+    // hasn't awaited yet (its current block is on a different call_id).
+    let mut ready: Vec<(u32, MontyObject)> = Vec::new();
+
     loop {
         match progress {
             RunProgress::Complete(v) => {
@@ -368,17 +395,81 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
                     return_caps,
                 };
             }
-            RunProgress::FunctionCall(call) => match dispatch(&call, &caps).await {
-                Ok(val) => {
-                    progress = match call.resume(val, PrintWriter::CollectString(&mut stdout)) {
+            RunProgress::FunctionCall(call) => match prepare_call(&call, &caps) {
+                Ok(prepared) => {
+                    // Hand the script a pending future and let it run ahead;
+                    // the capnp request runs concurrently in `inflight`.
+                    let call_id = call.call_id;
+                    progress = match call.resume_pending(PrintWriter::CollectString(&mut stdout)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                        }
+                    };
+                    inflight.push(async move { (call_id, prepared.execute().await) });
+                }
+                Err(e) => {
+                    // Couldn't route the call (not a cap, unknown handle or
+                    // method): raise it in the script as a RuntimeError so
+                    // `await`/`gather` see an ordinary, catchable exception.
+                    let exc = MontyException::new(ExcType::RuntimeError, Some(e));
+                    progress = match call.resume(ExtFunctionResult::Error(exc), PrintWriter::CollectString(&mut stdout))
+                    {
                         Ok(p) => p,
                         Err(e) => {
                             return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
                         }
                     };
                 }
-                Err(e) => return Outcome { ok: false, error: e, stdout, ..Default::default() },
             },
+            RunProgress::ResolveFutures(state) => {
+                // The script is blocked awaiting one or more futures. Hand
+                // back any matching results we've already stashed, then drive
+                // in-flight calls until at least one awaited future resolves.
+                let pending = state.pending_call_ids().to_vec();
+                let mut results: Vec<(u32, ExtFunctionResult)> = Vec::new();
+                let mut i = 0;
+                while i < ready.len() {
+                    if pending.contains(&ready[i].0) {
+                        let (id, obj) = ready.remove(i);
+                        results.push((id, ExtFunctionResult::Return(obj)));
+                    } else {
+                        i += 1;
+                    }
+                }
+                while results.is_empty() {
+                    match inflight.next().await {
+                        // Convert the result here, on the run loop, so caps
+                        // returned by the call get registered single-threaded.
+                        Some((call_id, Ok(value))) => {
+                            let obj = value_to_monty(&value, &caps);
+                            if pending.contains(&call_id) {
+                                results.push((call_id, ExtFunctionResult::Return(obj)));
+                            } else {
+                                ready.push((call_id, obj));
+                            }
+                        }
+                        // A cap call failed: abort the whole run, as before.
+                        Some((_, Err(e))) => {
+                            return Outcome { ok: false, error: e, stdout, ..Default::default() }
+                        }
+                        None => {
+                            return Outcome {
+                                ok: false,
+                                error: format!(
+                                    "script is awaiting futures {pending:?} but no cap calls are in flight"
+                                ),
+                                stdout,
+                                ..Default::default()
+                            }
+                        }
+                    }
+                }
+                progress = match state.resume(results, PrintWriter::CollectString(&mut stdout)) {
+                    Ok(p) => p,
+                    Err(e) => return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() },
+                };
+            }
             other => {
                 return Outcome {
                     ok: false,
@@ -442,23 +533,40 @@ fn cap_dataclass(iface: &str, handle: u64) -> MontyObject {
     }
 }
 
-/// Route a Monty MethodCall to the capnp cap it targets, dispatching the
-/// method dynamically against the loaded schema and marshalling the
-/// result back into a Monty object. Caps in the result get registered
-/// in the CapSet (with fresh handles) and surface as Monty dataclasses
-/// so the script can both call methods on them and return them to the
-/// host.
-async fn dispatch<T: monty::ResourceTracker>(
+/// A cap method call routed to its capnp cap, ready to run. We pull
+/// everything the request needs out of the Monty `FunctionCall` *before*
+/// resuming the script (which consumes the call), so the actual capnp
+/// request can run concurrently while the script races ahead issuing more
+/// calls. The schemas are `Copy` handles into the cap set's loader arena,
+/// which `caps` keeps alive for the whole run, so the future owns them.
+struct PreparedCall {
+    cap_name: String,
+    function_name: String,
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+    method: introspect::MethodInfo,
+    param_schema: StructSchema,
+    result_schema: StructSchema,
+    args: Value,
+}
+
+/// Route a Monty MethodCall to the capnp cap it targets, snapshotting the
+/// schema-driven call info needed to dispatch it. This borrows the cap
+/// table only briefly (synchronously) and does *not* issue the request —
+/// `PreparedCall::execute` does that, off the run loop. Caps in the
+/// *result* are registered later, when the result is marshalled back via
+/// `value_to_monty` on the single-threaded run loop.
+fn prepare_call<T: monty::ResourceTracker>(
     call: &monty::FunctionCall<T>,
     caps: &CapSet,
-) -> Result<MontyObject, String> {
+) -> Result<PreparedCall, String> {
     let recv = match call.args.first() {
         Some(MontyObject::Dataclass { type_id, .. }) => *type_id,
         _ => return Err(format!("`{}` is not a cap method call", call.function_name)),
     };
-    // Snapshot the cap's static info while we hold the borrow, then
-    // drop it so dispatch's await + any cap-returning result can
-    // remutate the CapSet.
+    // Snapshot the cap's static info while we hold the borrow, then drop
+    // it so concurrent calls (and any cap-returning result) can remutate
+    // the CapSet.
     let (cap_name, hook, interface_id, method, param_schema, result_schema) = {
         let caps_vec = caps.caps.borrow();
         let cap = caps_vec
@@ -488,35 +596,54 @@ async fn dispatch<T: monty::ResourceTracker>(
     };
 
     let args = build_args(param_schema, call)?;
-    let started = std::time::Instant::now();
-    tracing::info!(
-        cap = %cap_name, method = %call.function_name,
-        "code-exec dispatch: start"
-    );
-    let result = introspect::dynamic_call(
-        &*hook,
+    Ok(PreparedCall {
+        cap_name,
+        function_name: call.function_name.clone(),
+        hook,
         interface_id,
-        &method,
+        method,
         param_schema,
         result_schema,
-        &args,
-    )
-    .await
-    .map_err(|e| {
-        tracing::warn!(
-            cap = %cap_name, method = %call.function_name,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "code-exec dispatch: failed: {e}"
-        );
-        format!("{cap_name}.{} failed: {e}", call.function_name)
-    })?;
-    tracing::info!(
-        cap = %cap_name, method = %call.function_name,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "code-exec dispatch: done"
-    );
+        args,
+    })
+}
 
-    Ok(value_to_monty(&unwrap_result(result_schema, result), caps))
+impl PreparedCall {
+    /// Issue the capnp request and return the *unwrapped* result struct as
+    /// a neutral `Value`. Marshalling it into a Monty object — and
+    /// registering any caps it carries — happens back on the run loop, so
+    /// this future touches neither the cap table nor Monty.
+    async fn execute(self) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            cap = %self.cap_name, method = %self.function_name,
+            "code-exec dispatch: start"
+        );
+        let result = introspect::dynamic_call(
+            &*self.hook,
+            self.interface_id,
+            &self.method,
+            self.param_schema,
+            self.result_schema,
+            &self.args,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                cap = %self.cap_name, method = %self.function_name,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "code-exec dispatch: failed: {e}"
+            );
+            format!("{}.{} failed: {e}", self.cap_name, self.function_name)
+        })?;
+        tracing::info!(
+            cap = %self.cap_name, method = %self.function_name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "code-exec dispatch: done"
+        );
+
+        Ok(unwrap_result(self.result_schema, result))
+    }
 }
 
 /// Builds the parameter `Value` for a call. If the method's parameter
@@ -766,14 +893,13 @@ mod tests {
 
     #[test]
     fn script_calls_web_fetch_and_reads_result() {
-        // The script calls the injected `web` cap (synchronous from the
-        // script's view; the host does the async capnp call behind the
-        // pause/resume), then reads a field of the result. The whole
-        // marshal/dispatch path is schema-driven — no web.fetch-specific
-        // code in this grain.
+        // The script awaits the injected `web` cap (the host runs the capnp
+        // call behind the pause/resume), then reads a field of the result.
+        // The whole marshal/dispatch path is schema-driven — no
+        // web.fetch-specific code in this grain.
         let out = run_script(
             r#"
-r = web.fetch(url="http://example.com")
+r = await web.fetch(url="http://example.com")
 r["body"]
 "#,
         );
@@ -784,11 +910,14 @@ r["body"]
     #[test]
     fn script_can_loop_over_cap_calls() {
         // Real control flow over a cap: fetch several urls, collect
-        // bodies. Proves the resume loop handles repeated MethodCalls.
+        // bodies. Proves the resume loop handles repeated awaited calls.
         let out = run_script(
             r#"
 urls = ["http://a", "http://b", "http://c"]
-bodies = [web.fetch(url=u)["body"] for u in urls]
+bodies = []
+for u in urls:
+    r = await web.fetch(url=u)
+    bodies.append(r["body"])
 ",".join(bodies)
 "#,
         );
@@ -797,12 +926,34 @@ bodies = [web.fetch(url=u)["body"] for u in urls]
     }
 
     #[test]
+    fn script_can_fan_out_concurrently() {
+        // asyncio.gather issues both fetches before either resolves, so the
+        // host runs them concurrently and resolves the futures incrementally.
+        let out = run_script(
+            r#"
+import asyncio
+
+async def go():
+    a, b = await asyncio.gather(
+        web.fetch(url="http://a"),
+        web.fetch(url="http://b"),
+    )
+    return a["body"] + "|" + b["body"]
+
+await go()
+"#,
+        );
+        assert!(out.ok, "error: {}", out.error);
+        assert_eq!(out.result, "fetched http://a|fetched http://b");
+    }
+
+    #[test]
     fn script_reads_typed_result_fields() {
         // status comes back as an int and truncated as a bool — proves
         // the dynamic result marshalling preserves capnp scalar types.
         let out = run_script(
             r#"
-r = web.fetch(url="http://x")
+r = await web.fetch(url="http://x")
 str(r["status"]) + "/" + str(r["truncated"])
 "#,
         );
@@ -815,7 +966,7 @@ str(r["status"]) + "/" + str(r["truncated"])
         let out = run_script(
             r#"
 print("hello from script")
-web.fetch(url="http://x")["status"]
+(await web.fetch(url="http://x"))["status"]
 "#,
         );
         assert!(out.ok, "error: {}", out.error);
