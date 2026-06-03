@@ -1,0 +1,321 @@
+// Anthropic provider app — holds the Anthropic API key + outbound
+// network, and speaks the same llm.chat.v1 interface as the OpenAI
+// provider. Authority: { secret: ANTHROPIC_API_KEY, egress: true }.
+//
+// The point of this crate: it shares the entire agent loop with the
+// OpenAI provider via `agent-core`, differing only in its `ModelClient`
+// impl (client.rs) and HTTP layer (anthropic.rs). Two keys, two
+// processes, two disjoint compromise scopes — but one agent loop. A
+// consumer (chat / enforcer / a model-router grain) can't tell which
+// provider is behind the caretaker; both export llm.chat.v1.
+//
+// Key handling is intentionally lean here (env or a state-dir file) —
+// the OpenAI grain's web key UI could be factored out and shared later.
+
+mod anthropic;
+mod client;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use agent_core::{AgentOutput, ModelClient, ToolInput};
+use anyhow::Result;
+use capnp::capability::{FromClientHook, Promise};
+use capnp_rpc::pry;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::{accept_cap, llm_chat_v1, persistent};
+use serde_json::{json, Value};
+
+pub(crate) const DEFAULT_MODEL: &str = "claude-haiku-4-5";
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+const KEY_FILE: &str = "anthropic_key";
+
+type Shared = Rc<RefCell<String>>;
+
+struct AnthropicProvider {
+    api_key: Shared,
+    model: Shared,
+    http: reqwest::Client,
+}
+
+impl persistent::Server for AnthropicProvider {}
+
+impl llm_chat_v1::Server for AnthropicProvider {
+    fn chat(
+        &mut self,
+        params: llm_chat_v1::ChatParams,
+        mut results: llm_chat_v1::ChatResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        // Split system turns out (Anthropic wants them top-level).
+        let mut system = String::new();
+        let mut messages: Vec<Value> = Vec::new();
+        for m in pry!(req.get_messages()).iter() {
+            let role = role_str(pry!(m.get_role()));
+            let content = pry!(pry!(m.get_content()).to_str()).to_string();
+            if role == "system" {
+                if !system.is_empty() {
+                    system.push_str("\n\n");
+                }
+                system.push_str(&content);
+            } else {
+                messages.push(json!({ "role": role, "content": content }));
+            }
+        }
+        let model = self.resolve_model(pry!(pry!(req.get_model()).to_str()).to_string());
+        let model = if model.is_empty() { DEFAULT_MODEL.to_string() } else { model };
+        let temp = req.get_temperature();
+        let temperature = if temp.is_nan() { None } else { Some(temp) };
+        let max_out = req.get_max_output_tokens();
+
+        let api_key = self.api_key.borrow().clone();
+        let http = self.http.clone();
+        Promise::from_future(async move {
+            let mut body = json!({
+                "model": model,
+                "max_tokens": if max_out != 0 { max_out } else { DEFAULT_MAX_TOKENS },
+                "messages": messages,
+            });
+            if !system.is_empty() {
+                body["system"] = json!(system);
+            }
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            let j = anthropic::post(&http, &api_key, &body)
+                .await
+                .map_err(|e| capnp::Error::failed(e.to_string()))?;
+            let mut resp = results.get().init_resp();
+            // Concatenate text blocks.
+            let mut text = String::new();
+            if let Some(blocks) = j.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("text") {
+                        text.push_str(b.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+            }
+            resp.set_text(&text);
+            resp.set_model(j.get("model").and_then(Value::as_str).unwrap_or(&model));
+            resp.set_input_tokens(
+                j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+            );
+            resp.set_output_tokens(
+                j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+            );
+            resp.set_provider_response_id(j.get("id").and_then(Value::as_str).unwrap_or(""));
+            Ok(())
+        })
+    }
+
+    fn list_models(
+        &mut self,
+        _params: llm_chat_v1::ListModelsParams,
+        mut results: llm_chat_v1::ListModelsResults,
+    ) -> Promise<(), capnp::Error> {
+        agent_core::write_models(results.get(), &anthropic_models());
+        Promise::ok(())
+    }
+
+    fn agent(
+        &mut self,
+        params: llm_chat_v1::AgentParams,
+        mut results: llm_chat_v1::AgentResults,
+    ) -> Promise<(), capnp::Error> {
+        let (messages, tools, model, temperature, max_steps) =
+            pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
+        let model = self.resolve_model(model);
+        let client = self.model_client();
+        Promise::from_future(async move {
+            let out = agent_core::run_agent(
+                client.as_ref(),
+                messages,
+                tools,
+                model,
+                temperature,
+                max_steps,
+                None,
+            )
+            .await;
+            write_agent_response(results.get().init_resp(), out);
+            Ok(())
+        })
+    }
+
+    fn agent_stream(
+        &mut self,
+        params: llm_chat_v1::AgentStreamParams,
+        mut results: llm_chat_v1::AgentStreamResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let sink = pry!(p.get_sink());
+        let (messages, tools, model, temperature, max_steps) =
+            pry!(read_agent_request(pry!(p.get_req())));
+        let model = self.resolve_model(model);
+        let client = self.model_client();
+        Promise::from_future(async move {
+            let out = agent_core::run_agent(
+                client.as_ref(),
+                messages,
+                tools,
+                model,
+                temperature,
+                max_steps,
+                Some(sink),
+            )
+            .await;
+            write_agent_response(results.get().init_resp(), out);
+            Ok(())
+        })
+    }
+}
+
+impl AnthropicProvider {
+    fn resolve_model(&self, requested: String) -> String {
+        if !requested.is_empty() {
+            return requested;
+        }
+        self.model.borrow().clone()
+    }
+
+    fn model_client(&self) -> Box<dyn ModelClient> {
+        Box::new(client::AnthropicClient {
+            api_key: self.api_key.borrow().clone(),
+            http: self.http.clone(),
+        })
+    }
+}
+
+/// Curated Anthropic catalog. `DARUDE_ANTHROPIC_MODELS` (comma-separated
+/// ids) overrides it; otherwise a small sensible default.
+fn anthropic_models() -> Vec<agent_core::ModelInfo> {
+    if let Ok(csv) = std::env::var("DARUDE_ANTHROPIC_MODELS") {
+        return csv
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|id| agent_core::ModelInfo {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                provider: "Anthropic".to_string(),
+            })
+            .collect();
+    }
+    [
+        ("claude-opus-4-8", "Claude Opus 4.8"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-haiku-4-5", "Claude Haiku 4.5"),
+    ]
+    .iter()
+    .map(|(id, name)| agent_core::ModelInfo {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        provider: "Anthropic".to_string(),
+    })
+    .collect()
+}
+
+fn role_str(role: llm_chat_v1::Role) -> &'static str {
+    match role {
+        llm_chat_v1::Role::System => "system",
+        llm_chat_v1::Role::User => "user",
+        llm_chat_v1::Role::Assistant => "assistant",
+    }
+}
+
+fn read_agent_request(
+    req: llm_chat_v1::agent_request::Reader,
+) -> Result<(Vec<(String, String)>, Vec<ToolInput>, String, Option<f32>, u32), capnp::Error> {
+    let mut messages = Vec::new();
+    for m in req.get_messages()?.iter() {
+        let role = role_str(m.get_role()?);
+        messages.push((role.to_string(), m.get_content()?.to_str()?.to_string()));
+    }
+    let mut tools = Vec::new();
+    for oc in req.get_tools()?.iter() {
+        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
+        tools.push(ToolInput {
+            interface_id: oc.get_interface_id(),
+            schema: oc.get_schema()?.to_vec(),
+            label: oc.get_label()?.to_str()?.to_string(),
+            hook: cap.into_client_hook(),
+        });
+    }
+    let model = req.get_model()?.to_str()?.to_string();
+    let temp = req.get_temperature();
+    let temperature = if temp.is_nan() { None } else { Some(temp) };
+    let max_steps = req.get_max_steps();
+    Ok((messages, tools, model, temperature, max_steps))
+}
+
+fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
+    resp.reborrow().set_text(&out.text);
+    resp.reborrow().set_error(&out.error);
+    let mut steps = resp.init_steps(out.steps.len() as u32);
+    for (i, s) in out.steps.iter().enumerate() {
+        let mut e = steps.reborrow().get(i as u32);
+        e.set_kind(match s.kind {
+            agent_core::StepKind::ModelTurn => llm_chat_v1::StepKind::ModelTurn,
+            agent_core::StepKind::ToolResult => llm_chat_v1::StepKind::ToolResult,
+        });
+        e.set_text(&s.text);
+        e.set_tool_name(&s.tool_name);
+        e.set_tool_args(&s.tool_args);
+        e.set_input_tokens(s.input_tokens);
+        e.set_output_tokens(s.output_tokens);
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // Key precedence: a state-dir file wins, else the env seed.
+        // Lives in this grain only — never handed to the chat/enforcer.
+        let state_dir = std::env::var("DARUDE_STATE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let initial = std::fs::read_to_string(state_dir.join(KEY_FILE))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .unwrap_or_default();
+        if initial.is_empty() {
+            eprintln!(
+                "anthropic-provider: no API key (set ANTHROPIC_API_KEY or write \
+                 $DARUDE_STATE_DIR/{KEY_FILE}); calls will fail until then"
+            );
+        }
+        let api_key: Shared = Rc::new(RefCell::new(initial));
+        let model: Shared =
+            Rc::new(RefCell::new(std::env::var("ANTHROPIC_MODEL").unwrap_or_default()));
+        let http = reqwest::Client::new();
+
+        let factory_state = (api_key, model, http);
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let (api_key, model, http) = factory_state.clone();
+                Box::pin(async move {
+                    let provider = AnthropicProvider { api_key, model, http };
+                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(provider);
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
+        tokio::task::spawn_local(async move {
+            if let Err(e) = serve_sessions(factory).await {
+                tracing::warn!("anthropic-provider: serve_sessions ended: {e}");
+            }
+        });
+        tracing::info!("anthropic-provider: ready");
+        std::future::pending::<()>().await;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}

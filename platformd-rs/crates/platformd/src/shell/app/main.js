@@ -81,7 +81,7 @@ function App() {
   const [me, setMe] = useState(null);
   const [route, setRoute] = useState({ type: "tab", tab: "instances" });
   const [currentGrain, setCurrentGrain] = useState(null);
-  const [grains, setGrains] = useState([]); // framable grains for the sidebar
+  const [grains, setGrains] = useState([]); // all live grains for the sidebar forest
   const [apps, setApps] = useState([]); // launchable packages for the sidebar
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
@@ -99,9 +99,11 @@ function App() {
   async function refreshLists() {
     try {
       const arr = await loadInstances();
-      const g = arr.filter((i) => i.route_url && !i.deleted);
-      grainsRef.current = g;
-      setGrains(g);
+      // The sidebar groups all live grains into an app forest; openGrain
+      // only frames the framable ones (it checks route_url).
+      const live = arr.filter((i) => !i.deleted);
+      grainsRef.current = live;
+      setGrains(live);
     } catch {
       /* keep last good list */
     }
@@ -293,20 +295,60 @@ function App() {
 
 // --- sidebar ----------------------------------------------------------
 
+// Strip a redundant "App (" prefix so a grain reads "chat" under the
+// "Agent" header instead of "Agent (chat)".
+function shortGrainName(name, appName) {
+  if (appName && name && name.startsWith(appName + " (") && name.endsWith(")")) {
+    return name.slice(appName.length + 2, -1);
+  }
+  return name;
+}
+
+// Build the app forest from instance parent_id links: roots (no visible
+// parent) are top-level apps; descendants nest under them.
+function buildForest(grains) {
+  const byId = new Map(grains.map((i) => [i.id, i]));
+  const childrenOf = new Map();
+  const roots = [];
+  for (const i of grains) {
+    if (i.parent_id && byId.has(i.parent_id)) {
+      if (!childrenOf.has(i.parent_id)) childrenOf.set(i.parent_id, []);
+      childrenOf.get(i.parent_id).push(i);
+    } else {
+      roots.push(i);
+    }
+  }
+  const byName = (a, b) => (a.name || "").localeCompare(b.name || "");
+  roots.sort(byName);
+  for (const kids of childrenOf.values()) kids.sort(byName);
+  // Disambiguate roots that share an app name (multiple launches).
+  const nameCounts = {};
+  for (const r of roots) {
+    const n = r.app_name || r.app_id;
+    nameCounts[n] = (nameCounts[n] || 0) + 1;
+  }
+  return { childrenOf, roots, nameCounts };
+}
+
 function Sidebar({ me, grains, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+  const { childrenOf, roots, nameCounts } = buildForest(grains);
   return html`<aside id="sidebar">
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
     <div class="sidebar-scroll">
       <div class="sidebar-head">grains</div>
       <ul id="grain-list">
-        ${grains.length === 0
+        ${roots.length === 0
           ? html`<li class="empty">no running grains</li>`
-          : grains.map(
-              (i) => html`<${GrainRow}
+          : roots.map(
+              (i) => html`<${AppNode}
                 key=${i.id}
-                inst=${i}
+                node=${i}
+                depth=${0}
+                appName=${i.app_name}
+                childrenOf=${childrenOf}
+                nameCounts=${nameCounts}
                 me=${me}
-                active=${i.id === currentId}
+                currentId=${currentId}
                 onOpen=${onOpen}
                 onRename=${onRename}
                 setPaused=${setPaused}
@@ -325,10 +367,72 @@ function Sidebar({ me, grains, apps, currentId, onOpen, onRename, onLaunch, onHo
   </aside>`;
 }
 
-function GrainRow({ inst, me, active, onOpen, onRename, setPaused }) {
+// One node in the app forest. A node with children renders as an
+// expandable app header (clicking it opens the node's framable grain);
+// a leaf renders as a grain row.
+function AppNode(props) {
+  const { node, depth, appName, childrenOf, nameCounts, me, currentId, onOpen, onRename, setPaused } = props;
+  const kids = childrenOf.get(node.id) || [];
+  if (kids.length === 0) {
+    return html`<${GrainRow}
+      inst=${node}
+      depth=${depth}
+      appName=${appName}
+      me=${me}
+      active=${node.id === currentId}
+      onOpen=${onOpen}
+      onRename=${onRename}
+      setPaused=${setPaused}
+    />`;
+  }
+
+  const containsActive = (n) =>
+    n.id === currentId || (childrenOf.get(n.id) || []).some(containsActive);
+  const [open, setOpen] = useState(() => containsActive(node));
+  const framable = !!node.route_url;
+  let label = node.app_name || node.name;
+  if ((nameCounts[label] || 0) > 1) label += " · " + node.id.slice(0, 4);
+  const childAppName = node.app_name || appName;
+
+  return html`<li>
+    <div
+      class=${"app-head" + (node.id === currentId ? " active" : "")}
+      style=${`padding-left:${16 + depth * 14}px`}
+      title=${label}
+      onClick=${() => (framable ? onOpen(node) : setOpen(!open))}
+    >
+      <span class="caret" onClick=${(e) => { e.stopPropagation(); setOpen(!open); }}>${open ? "▾" : "▸"}</span>
+      <span class=${"dot " + node.status}></span>
+      <span class="app-name">${label}</span>
+    </div>
+    ${open
+      ? html`<ul class="app-grains">
+          ${kids.map(
+            (k) => html`<${AppNode}
+              key=${k.id}
+              node=${k}
+              depth=${depth + 1}
+              appName=${childAppName}
+              childrenOf=${childrenOf}
+              nameCounts=${nameCounts}
+              me=${me}
+              currentId=${currentId}
+              onOpen=${onOpen}
+              onRename=${onRename}
+              setPaused=${setPaused}
+            />`,
+          )}
+        </ul>`
+      : null}
+  </li>`;
+}
+
+function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPaused }) {
   const canManage = inst.owner_id === me.id || me.is_admin;
+  const framable = !!inst.route_url;
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(inst.name);
+  const pad = `padding-left:${16 + (depth || 0) * 14}px`;
 
   function begin() {
     if (!canManage) return;
@@ -348,6 +452,7 @@ function GrainRow({ inst, me, active, onOpen, onRename, setPaused }) {
     return html`<li>
       <input
         class="sidebar-rename"
+        style=${pad}
         maxLength="100"
         value=${value}
         autofocus
@@ -368,21 +473,26 @@ function GrainRow({ inst, me, active, onOpen, onRename, setPaused }) {
     </li>`;
   }
 
+  const label = depth > 0 ? shortGrainName(inst.name, appName) : inst.name;
   return html`<li>
     <a
-      class=${active ? "active" : ""}
-      title=${canManage ? "double-click to rename" : inst.name}
+      class=${(active ? "active" : "") + (framable ? "" : " infra")}
+      style=${pad}
+      title=${canManage
+        ? framable ? "double-click to rename" : inst.name + " — no UI (double-click to rename)"
+        : inst.name}
       onClick=${(e) => {
         e.preventDefault();
-        onOpen(inst);
+        if (framable) onOpen(inst);
       }}
       onDblClick=${(e) => {
         e.preventDefault();
         begin();
       }}
     >
+      <span class="caret"></span>
       <span class=${"dot " + inst.status}></span>
-      <span class="grain-name">${inst.name}</span>
+      <span class="grain-name">${label}</span>
     </a>
   </li>`;
 }

@@ -99,12 +99,46 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
 /// manifest to instantiate; pass DEFAULT_GRAIN_ID ("main") for
 /// auto-promoted flat manifests. The instance's route_host is
 /// allocated only if that grain has an HTTP route.
+/// The grain that should *parent* `grain_id` in the app tree: the
+/// sibling that consumes it (requires it via `from:`, or is the target
+/// of its `offer_to`), else the package's default/face grain. Returns
+/// None for the default grain itself — it's the root.
+fn parent_grain_of(
+    manifest: &crate::manifest::Manifest,
+    grain_id: &str,
+    default_grain: &str,
+) -> Option<String> {
+    use crate::manifest::Requirement;
+    if grain_id == default_grain {
+        return None;
+    }
+    // A sibling whose `requires.<x>.from` points at this grain consumes it.
+    for h in &manifest.grains {
+        for req in h.requires.values() {
+            if let Requirement::Interface { from: Some(f), .. } = req {
+                if f == grain_id {
+                    return Some(h.id.clone());
+                }
+            }
+        }
+    }
+    // Or this grain auto-offers into a sibling (`offer_to`).
+    if let Some(g) = manifest.grain(grain_id) {
+        if let Some(target) = &g.offer_to {
+            return Some(target.clone());
+        }
+    }
+    // Otherwise nest directly under the face grain.
+    Some(default_grain.to_string())
+}
+
 pub fn create_instance(
     db: &Db,
     pkg: &InstalledPackage,
     data_dir: &Path,
     name: Option<&str>,
     grain_id: &str,
+    parent_id: Option<&str>,
 ) -> Result<InstalledInstance> {
     let now = wall_clock_millis();
     let grain: &GrainConfig = pkg
@@ -135,8 +169,8 @@ pub fn create_instance(
         let tx = c.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_instances
-              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8)",
+              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8, ?9)",
             params![
                 instance_id,
                 pkg.package_id,
@@ -146,6 +180,7 @@ pub fn create_instance(
                 now,
                 route_host,
                 grain_id,
+                parent_id,
             ],
         )?;
         tx.execute(
@@ -232,13 +267,38 @@ pub fn launch_auto_start_grains(
     let mut instance_of: BTreeMap<String, String> = BTreeMap::new();
     for grain in pkg.manifest.auto_start_grains() {
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
-        let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id)?;
+        let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None)?;
         let _ = crate::owners::set_owner(db, &inst.instance_id, owner_id);
         instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
             grain_id: grain.id.clone(),
             instance: inst,
         });
+    }
+
+    // 1b. Parent links: each grain's parent is the sibling that
+    //     consumes it (via `from:` / `offer_to`), falling back to the
+    //     package's default grain. The default grain stays a ROOT
+    //     (parent NULL), so this launch is one tree the shell can show.
+    let default_grain = pkg.manifest.default_grain_id().to_string();
+    for grain in pkg.manifest.auto_start_grains() {
+        let Some(parent_grain) = parent_grain_of(&pkg.manifest, &grain.id, &default_grain) else {
+            continue; // the default grain — leave it a root
+        };
+        let (Some(child), Some(parent)) =
+            (instance_of.get(&grain.id), instance_of.get(&parent_grain))
+        else {
+            continue; // parent grain not instantiated (e.g. a template)
+        };
+        let child = child.clone();
+        let parent = parent.clone();
+        db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE app_instances SET parent_id = ?1 WHERE id = ?2",
+                params![parent, child],
+            )?;
+            Ok(())
+        })?;
     }
 
     // 2. Sibling wiring + spawn caps.
@@ -502,6 +562,7 @@ mod tests {
 id: chat-stack
 name: Chat Stack
 version: 0.0.0
+default_grain: chat
 grains:
   - id: provider
     auto_start: true
@@ -608,6 +669,7 @@ grains:
 id: bad
 name: Bad
 version: 0.0.0
+default_grain: consumer
 grains:
   - id: consumer
     auto_start: true

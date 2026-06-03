@@ -1114,6 +1114,7 @@ mod tests {
             version: "0.0.0".into(),
             hidden: false,
             grains: vec![dummy_grain(hibernate)],
+            default_grain: crate::manifest::DEFAULT_GRAIN_ID.into(),
         }
     }
 

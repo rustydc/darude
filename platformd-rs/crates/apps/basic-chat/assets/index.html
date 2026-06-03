@@ -65,15 +65,84 @@
   }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
+  /* Non-destructive debug record: every compaction summary + the
+     agent step trace (tool inputs/outputs), kept and inspectable. */
+  .debug {
+    max-width: 720px; margin: 4px auto 8px; width: 100%;
+    border: 1px dashed var(--border); border-radius: 8px;
+    background: var(--card);
+    font-size: 12px;
+  }
+  .debug > summary {
+    cursor: pointer; padding: 8px 12px; color: var(--muted);
+    font-weight: 600; user-select: none;
+  }
+  .debug .dbody { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .debug h4 {
+    margin: 6px 0 2px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.04em; color: var(--muted);
+  }
+  .debug .item {
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+    background: var(--bg);
+  }
+  .debug .tag {
+    display: inline-block; font-size: 10px; font-weight: 600;
+    color: var(--muted); margin-bottom: 3px;
+  }
+  .debug pre {
+    margin: 2px 0 0; white-space: pre-wrap; word-wrap: break-word;
+    max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
+  }
+  .debug .empty { color: var(--muted); padding: 2px 0; }
+  button.ghost {
+    background: transparent; color: var(--muted); font-size: 16px;
+    padding: 4px 8px; margin-left: auto;
+  }
+  button.ghost:hover { color: var(--fg); }
+  #settings {
+    border-bottom: 1px solid var(--border); background: var(--card);
+    padding: 12px 16px;
+  }
+  #settings .inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+  #settings label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  #settings textarea {
+    resize: vertical; min-height: 56px; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--fg); font: inherit;
+  }
+  #settings .srow { display: flex; align-items: center; gap: 10px; }
+  #settings .hint { color: var(--muted); font-size: 11px; }
+  .modelrow { max-width: 720px; margin: 0 auto 6px; display: flex; justify-content: flex-end; }
+  #modelSelect {
+    font: 12px inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
+    max-width: 60%;
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>Basic Chat</h1>
   <span class="muted" id="who">…</span>
+  <button id="settingsBtn" class="ghost" title="personality &amp; instructions">⚙</button>
 </header>
+<div id="settings" hidden>
+  <div class="inner">
+    <label for="personalityInput">Personality &amp; custom instructions</label>
+    <textarea id="personalityInput" placeholder="e.g. Be concise and a little witty. Explain what you're about to do before using a tool."></textarea>
+    <div class="srow">
+      <button id="savePersonality">save</button>
+      <span class="hint">Sent as a leading system message on every turn. The system's own capability briefing is always included too.</span>
+      <span class="muted" id="settingsMsg"></span>
+    </div>
+  </div>
+</div>
 <main id="log"></main>
 <footer>
+  <div class="modelrow">
+    <select id="modelSelect" title="model" hidden></select>
+  </div>
   <div class="row">
     <textarea id="input" placeholder="message..." rows="1"></textarea>
     <button id="send">send</button>
@@ -87,6 +156,12 @@
   const sendBtn = document.getElementById("send");
   const err = document.getElementById("err");
   const who = document.getElementById("who");
+  const settingsBtn = document.getElementById("settingsBtn");
+  const settingsPanel = document.getElementById("settings");
+  const personalityInput = document.getElementById("personalityInput");
+  const savePersonality = document.getElementById("savePersonality");
+  const settingsMsg = document.getElementById("settingsMsg");
+  const modelSelect = document.getElementById("modelSelect");
   let conversationId = null;
 
   async function loadWhoami() {
@@ -98,6 +173,8 @@
       if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
         input.disabled = true; sendBtn.disabled = true;
         input.placeholder = "read-only access";
+        personalityInput.disabled = true; savePersonality.disabled = true;
+        modelSelect.disabled = true;
       }
     } catch {
       who.textContent = "(identity unavailable)";
@@ -131,7 +208,60 @@
       div.innerHTML = `<div class="role">${m.role}</div>${escapeHtml(m.content)}`;
       log.appendChild(div);
     }
+    const dbg = renderDebug(c.summaries || [], c.steps || []);
+    if (dbg) log.appendChild(dbg);
     log.scrollTop = log.scrollHeight;
+  }
+
+  // Render the non-destructive debug record: every compaction summary
+  // version and the agent step trace (tool calls + results). Collapsed
+  // by default so it stays out of the way.
+  function renderDebug(summaries, steps) {
+    if (summaries.length === 0 && steps.length === 0) return null;
+    const det = document.createElement("details");
+    det.className = "debug";
+    const sum = document.createElement("summary");
+    sum.textContent = `🔧 context & tool log · ${summaries.length} ${summaries.length === 1 ? "summary" : "summaries"} · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
+    det.appendChild(sum);
+    const body = document.createElement("div");
+    body.className = "dbody";
+
+    if (summaries.length) {
+      const h = document.createElement("h4");
+      h.textContent = "Compaction summaries";
+      body.appendChild(h);
+      for (const s of summaries) {
+        const it = document.createElement("div");
+        it.className = "item";
+        const tag = `summary v${s.seq} · folds first ${s.covered} message${s.covered === 1 ? "" : "s"}`;
+        it.innerHTML = `<span class="tag">${escapeHtml(tag)}</span><pre>${escapeHtml(s.content)}</pre>`;
+        body.appendChild(it);
+      }
+    }
+
+    if (steps.length) {
+      const h = document.createElement("h4");
+      h.textContent = "Agent steps (tool inputs / outputs)";
+      body.appendChild(h);
+      for (const s of steps) {
+        const it = document.createElement("div");
+        it.className = "item";
+        let label, detail;
+        if (s.kind === "toolResult") {
+          label = `🛠 ${s.toolName || "tool"}  ·  msg ${s.messageIdx}`;
+          const args = s.toolArgs ? `args: ${s.toolArgs}\n` : "";
+          detail = `${args}result: ${s.content}`;
+        } else {
+          label = `💭 model turn  ·  msg ${s.messageIdx}`;
+          detail = s.content || "(tool call only)";
+        }
+        it.innerHTML = `<span class="tag">${escapeHtml(label)}</span><pre>${escapeHtml(detail)}</pre>`;
+        body.appendChild(it);
+      }
+    }
+
+    det.appendChild(body);
+    return det;
   }
 
   function makeMsgEl(role, text) {
@@ -217,17 +347,113 @@
       const ct = r.headers.get("content-type") || "";
       if (ct.includes("text/event-stream")) {
         await consumeSse(r.body, assistantEl);
+        // Re-sync from the server so the debug panel (summaries +
+        // tool steps) and the canonical transcript reflect this turn.
+        await refreshLog();
       } else {
         // Server-side SSE may be disabled; fall back to the JSON
         // one-shot path and refresh from the conversation.
         await r.json().catch(() => null);
         await refreshLog();
       }
+      // The model just used moves to the front of "Recent".
+      await loadModels();
     } finally {
       sendBtn.disabled = false;
       input.focus();
     }
   }
+
+  async function loadSettings() {
+    try {
+      const s = await (await fetch("/api/settings")).json();
+      personalityInput.value = s.personality || "";
+    } catch {}
+  }
+
+  // Model picker: a <select> with a "Recent" optgroup on top, then one
+  // optgroup per provider. Populated from the upstream's listModels
+  // (aggregated by the router across its configured providers).
+  async function loadModels() {
+    try {
+      const data = await (await fetch("/api/models")).json();
+      renderModels(data.models || [], data.selected || "", data.recents || []);
+    } catch {}
+  }
+
+  function modelOption(m) {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.displayName || m.id;
+    return o;
+  }
+
+  function renderModels(models, selected, recents) {
+    modelSelect.innerHTML = "";
+    if (models.length === 0) { modelSelect.hidden = true; return; }
+    modelSelect.hidden = false;
+    const byId = {};
+    for (const m of models) byId[m.id] = m;
+
+    // Recent group: resolve recent ids (most-recent first) to known models.
+    const recentModels = recents.map((id) => byId[id]).filter(Boolean);
+    if (recentModels.length) {
+      const og = document.createElement("optgroup");
+      og.label = "Recent";
+      for (const m of recentModels) og.appendChild(modelOption(m));
+      modelSelect.appendChild(og);
+    }
+
+    // Then group by provider, preserving first-seen order.
+    const groups = {};
+    const order = [];
+    for (const m of models) {
+      const p = m.provider || "Other";
+      if (!groups[p]) { groups[p] = []; order.push(p); }
+      groups[p].push(m);
+    }
+    for (const p of order) {
+      const og = document.createElement("optgroup");
+      og.label = p;
+      for (const m of groups[p]) og.appendChild(modelOption(m));
+      modelSelect.appendChild(og);
+    }
+
+    modelSelect.value = selected || (models[0] && models[0].id) || "";
+  }
+
+  modelSelect.addEventListener("change", async () => {
+    try {
+      await fetch("/api/models/select", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: modelSelect.value }),
+      });
+    } catch {}
+  });
+
+  settingsBtn.addEventListener("click", () => {
+    settingsPanel.hidden = !settingsPanel.hidden;
+    if (!settingsPanel.hidden) personalityInput.focus();
+  });
+
+  savePersonality.addEventListener("click", async () => {
+    settingsMsg.textContent = "";
+    savePersonality.disabled = true;
+    try {
+      const r = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ personality: personalityInput.value }),
+      });
+      settingsMsg.textContent = r.ok ? "saved ✓" : "save failed";
+    } catch {
+      settingsMsg.textContent = "save failed";
+    } finally {
+      savePersonality.disabled = false;
+      setTimeout(() => { settingsMsg.textContent = ""; }, 2000);
+    }
+  });
 
   sendBtn.addEventListener("click", send);
   input.addEventListener("keydown", (ev) => {
@@ -237,6 +463,8 @@
     }
   });
   loadWhoami();
+  loadSettings();
+  loadModels();
   listConvs();
 </script>
 </body>
