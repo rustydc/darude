@@ -49,6 +49,14 @@ passwords** — so we run HedgeDoc the Sandstorm way:
   reopens the same document instead of HedgeDoc's landing/history page —
   the rustpad model. `allowFreeURL` auto-creates the note on first visit
   and reopens it after.
+- **No "+ New" note.** Since the grain *is* one document, note creation
+  is off (`CMD_DISABLE_NOTE_CREATION=true`): HedgeDoc hides the "+ New"
+  button in the editor navbar and its `/new` routes return 403
+  (`controller.createFromPOST` → `errorForbidden`). That flag also makes
+  upstream 404 the free-URL auto-create of the fixed note, so
+  `patches/02-darude-no-new-note.patch` carves out the one
+  `createIfNotFound` path (`showNote` → `findNote`) to still create
+  `/note` on first visit.
 - For attribution, `patches/00-darude-display-name.patch` reads the
   `X-Darude-Display-Name` header the reverse proxy injects on the
   socket.io handshake and uses it as the editor's name, instead of

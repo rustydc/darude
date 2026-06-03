@@ -1,0 +1,25 @@
+diff --git a/lib/web/note/util.js b/lib/web/note/util.js
+index 7be117b..a51ed34 100644
+--- a/lib/web/note/util.js
++++ b/lib/web/note/util.js
+@@ -19,11 +19,15 @@ exports.findNote = function (req, res, callback, include = null, createIfNotFoun
+       include: include || null
+     }).then(function (note) {
+       if (!note && createIfNotFound) {
+-        if (config.disableNoteCreation) {
+-          return errors.errorNotFound(res)
+-        } else {
+-          return exports.newNote(req, res, '')
+-        }
++        // darude: single-document grain. CMD_DISABLE_NOTE_CREATION is on
++        // to hide the "+ New" button and 403 the /new handler, but the
++        // grain's one fixed note must still auto-create on first visit:
++        // start.sh redirects the root to /note and allowFreeURL creates
++        // it right here. The only caller that sets createIfNotFound is
++        // showNote for that fixed free-URL note, so always create on this
++        // path and ignore disableNoteCreation (which still blocks the
++        // /new note-creation routes via controller.createFromPOST).
++        return exports.newNote(req, res, '')
+       }
+       if (!note && !createIfNotFound) {
+         return errors.errorNotFound(res)

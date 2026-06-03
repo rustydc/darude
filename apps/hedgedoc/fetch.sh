@@ -50,6 +50,9 @@ fi
   #     instead of HedgeDoc's random "Guest <name>".
   #   - 01-darude-single-document: redirect the grain root to one fixed
   #     note (no welcome/landing page), the rustpad single-document model.
+  #   - 02-darude-no-new-note: with CMD_DISABLE_NOTE_CREATION on (hides
+  #     "+ New", 403s /new), still auto-create the grain's one fixed note
+  #     on first visit instead of 404ing the free-URL create.
   # git apply each .patch, skipping any already applied (so re-running
   # fetch.sh is idempotent), exactly like apps/rustpad/fetch.sh.
   for p in ../patches/*.patch; do

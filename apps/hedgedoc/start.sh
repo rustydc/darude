@@ -79,6 +79,13 @@ export CMD_ALLOW_ANONYMOUS=true
 export CMD_ALLOW_ANONYMOUS_EDITS=true
 export CMD_ALLOW_FREEURL=true
 export CMD_DEFAULT_PERMISSION=freely
+# Single-document grain: there is only ever the one fixed /note. Disable
+# HedgeDoc's note-creation surface so the "+ New" button is hidden and
+# the /new routes 403 (controller.createFromPOST → errorForbidden). The
+# grain's own fixed note still auto-creates on first visit — that one
+# carve-out lives in patches/02-darude-no-new-note.patch, since upstream
+# would otherwise 404 the free-URL auto-create too.
+export CMD_DISABLE_NOTE_CREATION=true
 export CMD_EMAIL=false
 export CMD_ALLOW_EMAIL_REGISTER=false
 export CMD_ALLOW_GRAVATAR=false
