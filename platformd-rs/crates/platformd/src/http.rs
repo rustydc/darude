@@ -717,13 +717,11 @@ async fn route_api_instances(
                 &state.db, &e.instance_id,
             )
             .ok();
-            // App grouping fields: which grain this is, the package's
-            // display name, and whether it's the app's user-facing
-            // default grain (the one the shell opens on app click).
+            // Which grain template this instance runs. The shell groups
+            // grains into an app tree via parent_id and labels each app
+            // by its root grain's (renameable) name — there's no separate
+            // package "app name" in the running-grain UI.
             let grain_id = mani.as_ref().map(|(_, g)| g.clone());
-            let app_name = mani.as_ref().map(|(m, _)| m.name.clone());
-            let is_default =
-                mani.as_ref().map(|(m, g)| m.default_grain_id() == g).unwrap_or(false);
             let provides: Vec<String> = mani
                 .as_ref()
                 .and_then(|(m, grain_id)| {
@@ -735,9 +733,7 @@ async fn route_api_instances(
                 "id": e.instance_id,
                 "name": e.name,
                 "app_id": e.app_id,
-                "app_name": app_name,
                 "grain_id": grain_id,
-                "is_default": is_default,
                 "parent_id": parent_id,
                 "status": e.status.as_str(),
                 "owner_id": owner_id,

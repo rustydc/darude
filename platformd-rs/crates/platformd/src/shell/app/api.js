@@ -8,7 +8,7 @@
 export const caches = {
   me: null,
   instanceNames: new Map(), // id -> instance name (includes tombstoned grains)
-  instanceApps: new Map(), // id -> app (package) display name, for grouping caps by app
+  instanceApps: new Map(), // id -> app root-grain name, for grouping caps by app
   userNames: new Map(), // user_id -> handle (admin-visible)
   capsById: new Map(), // capability id -> capability row
 };
@@ -88,7 +88,20 @@ export async function loadInstances() {
   // Keep tombstoned grains in the name map (audit/caps resolve names from
   // here) but callers filter `deleted` out of live tables themselves.
   caches.instanceNames = new Map(arr.map((i) => [i.id, i.name]));
-  caches.instanceApps = new Map(arr.map((i) => [i.id, i.app_name || i.app_id || "—"]));
+  // Group caps by a grain's "app": the name of its tree root (the app's
+  // primary grain), found by walking parent_id. Falls back to the grain's
+  // own name when the parent isn't in the list (e.g. a tombstone).
+  const byId = new Map(arr.map((i) => [i.id, i]));
+  const rootName = (i) => {
+    const seen = new Set();
+    let cur = i;
+    while (cur && cur.parent_id && byId.has(cur.parent_id) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      cur = byId.get(cur.parent_id);
+    }
+    return (cur && cur.name) || "—";
+  };
+  caches.instanceApps = new Map(arr.map((i) => [i.id, rootName(i)]));
   return arr;
 }
 
