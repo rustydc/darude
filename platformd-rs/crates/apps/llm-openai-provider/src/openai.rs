@@ -15,6 +15,37 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+const MODELS_ENDPOINT: &str = "https://api.openai.com/v1/models";
+
+/// GET the live model catalog. Returns the raw model ids OpenAI
+/// advertises for this key (no display names — the API exposes none).
+/// Caller filters to chat-capable models.
+pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<String>> {
+    let res = client
+        .get(MODELS_ENDPOINT)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| anyhow!("openai request: {e}"))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "openai {}: {}",
+            status,
+            text.chars().take(500).collect::<String>()
+        ));
+    }
+    let j: Value = res.json().await.map_err(|e| anyhow!("openai parse: {e}"))?;
+    Ok(j.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
+}
 
 /// POST `body` and return the parsed JSON response. Rejects on a
 /// non-2xx status with the status + a prefix of the body.

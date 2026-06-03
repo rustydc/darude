@@ -52,6 +52,11 @@ struct OpenAIProvider {
     /// production; `fake` is false there too.
     fake_script: Vec<agent_core::ModelTurn>,
     http: reqwest::Client,
+    /// Cached live model catalog (from `/v1/models`), shared grain-wide
+    /// across sessions. `None` until first fetched; the fetch is
+    /// best-effort, so a failure falls back to the curated default
+    /// without poisoning the cache.
+    models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>>,
 }
 
 // LlmChatV1 extends(Persistent); the default save() returns
@@ -139,8 +144,41 @@ impl llm_chat_v1::Server for OpenAIProvider {
         _params: llm_chat_v1::ListModelsParams,
         mut results: llm_chat_v1::ListModelsResults,
     ) -> Promise<(), capnp::Error> {
-        agent_core::write_models(results.get(), &openai_models());
-        Promise::ok(())
+        // Explicit override or fake/no-key mode: skip the network and
+        // serve the curated list (tests rely on this deterministic path).
+        if self.fake || std::env::var_os("DARUDE_OPENAI_MODELS").is_some() {
+            agent_core::write_models(results.get(), &openai_models());
+            return Promise::ok(());
+        }
+        // Serve the cached live catalog if we've already fetched one.
+        if let Some(models) = self.models.borrow().as_ref() {
+            agent_core::write_models(results.get(), models);
+            return Promise::ok(());
+        }
+        let api_key = self.api_key.borrow().clone();
+        let http = self.http.clone();
+        let cache = self.models.clone();
+        Promise::from_future(async move {
+            let models = match openai::list_models(&http, &api_key).await {
+                Ok(ids) => {
+                    let m = models_from_ids(ids);
+                    // An empty result (e.g. everything filtered out) is
+                    // suspicious — fall back rather than show nothing.
+                    if m.is_empty() {
+                        openai_models()
+                    } else {
+                        *cache.borrow_mut() = Some(m.clone());
+                        m
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("openai: live listModels failed, using curated default: {e}");
+                    openai_models()
+                }
+            };
+            agent_core::write_models(results.get(), &models);
+            Ok(())
+        })
     }
 
     fn agent(
@@ -220,8 +258,46 @@ impl OpenAIProvider {
     }
 }
 
-/// Curated OpenAI catalog. `DARUDE_OPENAI_MODELS` (comma-separated
-/// ids) overrides it; otherwise a small sensible default.
+/// Turn the live `/v1/models` ids into a chat catalog: drop the
+/// non-chat models (embeddings, audio, image, …) the same endpoint
+/// also lists, sort for a stable order, and label each with its id
+/// (OpenAI exposes no display name).
+fn models_from_ids(ids: Vec<String>) -> Vec<agent_core::ModelInfo> {
+    let mut ids: Vec<String> = ids.into_iter().filter(|id| is_chat_model(id)).collect();
+    ids.sort();
+    ids.into_iter()
+        .map(|id| agent_core::ModelInfo {
+            display_name: id.clone(),
+            id,
+            provider: "OpenAI".to_string(),
+        })
+        .collect()
+}
+
+/// Heuristic: `/v1/models` mixes chat models with embeddings, audio,
+/// image, and moderation models that can't serve chat completions.
+/// Exclude the ones whose id carries a known non-chat marker.
+fn is_chat_model(id: &str) -> bool {
+    const NON_CHAT: &[&str] = &[
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "davinci",
+        "babbage",
+        "moderation",
+        "audio",
+        "realtime",
+        "transcribe",
+        "image",
+        "search",
+    ];
+    !NON_CHAT.iter().any(|kw| id.contains(kw))
+}
+
+/// Curated OpenAI catalog — the fallback when the live `/v1/models`
+/// fetch is unavailable. `DARUDE_OPENAI_MODELS` (comma-separated ids)
+/// overrides it; otherwise a small sensible default.
 fn openai_models() -> Vec<agent_core::ModelInfo> {
     if let Ok(csv) = std::env::var("DARUDE_OPENAI_MODELS") {
         return csv
@@ -339,10 +415,13 @@ fn main() -> Result<()> {
         let model: key_ui::ModelState = Rc::new(RefCell::new(initial_model));
 
         let http = reqwest::Client::new();
-        let factory_state = (api_key.clone(), model.clone(), http);
+        // Shared grain-wide: the model catalog is the same for every
+        // session, so fetch it once and reuse across sessions.
+        let models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>> = Rc::new(RefCell::new(None));
+        let factory_state = (api_key.clone(), model.clone(), http, models);
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |_ctx: SessionContext| {
-                let (api_key, model, http) = factory_state.clone();
+                let (api_key, model, http, models) = factory_state.clone();
                 Box::pin(async move {
                     let provider = OpenAIProvider {
                         api_key,
@@ -350,6 +429,7 @@ fn main() -> Result<()> {
                         fake: false,
                         fake_script: Vec::new(),
                         http,
+                        models,
                     };
                     let cap: llm_chat_v1::Client = capnp_rpc::new_client(provider);
                     Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
@@ -388,6 +468,22 @@ mod tests {
     // The CGR for the test schema — stands in for the OpaqueCap.schema
     // payload that ships on the wire in production.
     const AGENT_TEST_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent_test.schema.bin"));
+
+    #[test]
+    fn models_from_ids_filters_and_sorts() {
+        let ids = vec![
+            "gpt-4o".to_string(),
+            "text-embedding-3-small".to_string(),
+            "whisper-1".to_string(),
+            "gpt-4o-mini".to_string(),
+            "dall-e-3".to_string(),
+            "o1".to_string(),
+            "tts-1".to_string(),
+        ];
+        let got: Vec<String> = models_from_ids(ids).into_iter().map(|m| m.id).collect();
+        // Non-chat models dropped; chat models sorted; ids kept verbatim.
+        assert_eq!(got, vec!["gpt-4o", "gpt-4o-mini", "o1"]);
+    }
 
     struct HelloImpl;
     impl hello::Server for HelloImpl {
@@ -476,7 +572,7 @@ mod tests {
     fn basic_dispatch() {
         block_on(async {
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new(), models: Rc::new(RefCell::new(None)) };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -538,7 +634,7 @@ mod tests {
                 text_turn("all done"),
             ];
             let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new() };
+                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new(), models: Rc::new(RefCell::new(None)) };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
