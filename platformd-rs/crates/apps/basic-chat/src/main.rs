@@ -171,8 +171,9 @@ struct AppCtx {
     /// messages verbatim, never folded into a summary.
     keep_recent: usize,
     /// Cached model catalog from the upstream's listModels (grain-wide;
-    /// the catalog is the same for every user). `None` until first
-    /// fetched.
+    /// the catalog is the same for every user). `None` until a non-empty
+    /// catalog is fetched — an empty result isn't cached, so the UI
+    /// keeps retrying until the upstream provider has a key.
     models: Rc<RefCell<Option<Vec<Model>>>>,
 }
 
@@ -322,6 +323,11 @@ impl AppCtx {
     /// Fetch (and cache) the upstream model catalog via listModels.
     /// Best-effort: an upstream that doesn't implement listModels yields
     /// an empty catalog (the UI just shows no dropdown).
+    ///
+    /// Only a *non-empty* catalog is cached. An empty result means the
+    /// upstream isn't ready yet (e.g. the provider has no API key), so we
+    /// re-fetch on the next call rather than caching "no models" forever
+    /// — that's what lets the dropdown appear once a key is added.
     async fn fetch_models(&self, llm: &llm_chat_v1::Client) -> Vec<Model> {
         if let Some(m) = self.models.borrow().as_ref() {
             return m.clone();
@@ -343,7 +349,9 @@ impl AppCtx {
                 }
             }
         }
-        *self.models.borrow_mut() = Some(out.clone());
+        if !out.is_empty() {
+            *self.models.borrow_mut() = Some(out.clone());
+        }
         out
     }
 

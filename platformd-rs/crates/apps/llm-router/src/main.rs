@@ -72,8 +72,27 @@ impl llm_chat_v1::Server for Router {
         _params: llm_chat_v1::ListModelsParams,
         mut results: llm_chat_v1::ListModelsResults,
     ) -> Promise<(), capnp::Error> {
-        agent_core::write_models(results.get(), &self.catalog.borrow().models);
-        Promise::ok(())
+        // Serve the cached catalog once it's non-empty.
+        if !self.catalog.borrow().models.is_empty() {
+            agent_core::write_models(results.get(), &self.catalog.borrow().models);
+            return Promise::ok(());
+        }
+        // Empty so far — (re)build from the upstreams. An upstream with
+        // no key yet contributes nothing, so the catalog stays empty and
+        // we rebuild again next call; once a key is entered upstream, the
+        // rebuild picks up its real list. This is what lets the dropdown
+        // appear after a key is added without restarting the grain.
+        let upstreams = self.upstreams.clone();
+        let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
+        ordered.sort();
+        let catalog = self.catalog.clone();
+        Promise::from_future(async move {
+            let cat = build_catalog(&upstreams, &ordered).await;
+            let models = cat.models.clone();
+            *catalog.borrow_mut() = cat;
+            agent_core::write_models(results.get(), &models);
+            Ok(())
+        })
     }
 
     fn chat(
