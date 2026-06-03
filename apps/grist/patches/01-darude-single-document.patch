@@ -1,0 +1,28 @@
+diff --git a/app/server/lib/FlexServer.ts b/app/server/lib/FlexServer.ts
+index bb1424b..6a431fd 100644
+--- a/app/server/lib/FlexServer.ts
++++ b/app/server/lib/FlexServer.ts
+@@ -1257,6 +1257,23 @@ export class FlexServer implements GristServer {
+       expressWrap(async (req, res, next) => {
+         const mreq = req as RequestWithLogin;
+         const user = getUser(req);
++        // darude: single-document grain. This Grist instance hosts
++        // exactly one doc; the home / doc-list page is meaningless here,
++        // so send every visit to the org root straight to that doc.
++        // start.sh pins the doc to a stable urlId (DARUDE_GRIST_DOC_URLID,
++        // e.g. "default") and, once provisioning finishes, writes the
++        // marker file named by DARUDE_GRIST_DOC_ID_FILE. We gate on that
++        // marker's existence -- it is written last, after the urlId is
++        // live -- so /doc/<urlId> never 404s, and we stat rather than
++        // read per request. Doc pages arrive under /doc/..., never "/",
++        // so this fires only on the home page and cannot loop.
++        const darudeDocIdFile = process.env.DARUDE_GRIST_DOC_ID_FILE;
++        const darudeDocUrlId = process.env.DARUDE_GRIST_DOC_URLID;
++        if (darudeDocIdFile && darudeDocUrlId &&
++            (mreq.path === "/" || mreq.path === "") &&
++            fse.existsSync(darudeDocIdFile)) {
++          return res.redirect(this.getMergedOrgUrl(mreq, `/doc/${darudeDocUrlId}`));
++        }
+         if (user?.isFirstTimeUser) {
+           log.debug(`welcoming user: ${user.name}`);
+           // Reset isFirstTimeUser flag.

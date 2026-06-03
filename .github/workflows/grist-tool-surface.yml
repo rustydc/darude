@@ -1,0 +1,71 @@
+name: grist-tool-surface
+
+# Closes the live-test gap for the Grist-as-tool-surface work
+# (docs/grist-tool-surface.md). Two independent jobs:
+#
+#   bridge-harness — builds the grist-bridge and runs its tool-dispatch
+#                    tests (the Rust half: introspect dispatch + the UDS
+#                    tool socket the Node side speaks to).
+#   engine-tests   — applies apps/grist/patches/* to a real grist-core
+#                    and runs the CALL() data-engine tests (the Python
+#                    half: defer -> RespondToRequests -> resolve, read
+#                    dedup, write-mode per-cell keying, error surfacing).
+#                    No Node build required.
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "apps/grist/**"
+      - "platformd-rs/crates/apps/grist-bridge/**"
+      - "platformd-rs/crates/runtime/**"
+      - "platformd-rs/crates/wire/**"
+      - ".github/workflows/grist-tool-surface.yml"
+  pull_request:
+    paths:
+      - "apps/grist/**"
+      - "platformd-rs/crates/apps/grist-bridge/**"
+      - "platformd-rs/crates/runtime/**"
+      - "platformd-rs/crates/wire/**"
+      - ".github/workflows/grist-tool-surface.yml"
+  workflow_dispatch:
+
+jobs:
+  bridge-harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # capnpc (the build script's codegen) shells out to `capnp`; the
+      # Rust plugin itself rides in the capnpc crate.
+      - name: Install capnproto
+        run: sudo apt-get update && sudo apt-get install -y capnproto
+
+      # rustup honors platformd-rs/rust-toolchain.toml (pins 1.95.0).
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            platformd-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Bridge tool-dispatch tests
+        working-directory: platformd-rs
+        run: cargo test -p darude-grist-bridge
+
+  engine-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Clones grist-core @ the pinned tag, applies the patches, and runs
+      # the CALL() data-engine tests against the real formula engine.
+      - name: Apply patches + run CALL() data-engine tests
+        run: apps/grist/test.sh

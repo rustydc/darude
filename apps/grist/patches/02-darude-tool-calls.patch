@@ -1,0 +1,518 @@
+diff --git a/app/common/Triggers-ti.ts b/app/common/Triggers-ti.ts
+index b07a625..b040d2c 100644
+--- a/app/common/Triggers-ti.ts
++++ b/app/common/Triggers-ti.ts
+@@ -127,7 +127,7 @@ export const WebhookUsage = t.iface([], {
+   })),
+ });
+ 
+-export const TriggerAction = t.union("WebhookAction", "EmailAction");
++export const TriggerAction = t.union("WebhookAction", "EmailAction", "CapAction");
+ 
+ export const ActionSecretData = t.iface([], {
+   "url": t.opt("string"),
+@@ -152,6 +152,13 @@ export const EmailAction = t.iface(["ActionBase"], {
+   "body": "string",
+ });
+ 
++export const CapAction = t.iface(["ActionBase"], {
++  "type": t.lit("tool"),
++  "iface": "string",
++  "method": "string",
++  "args": t.opt("object"),
++});
++
+ export const TriggerFields = t.iface([], {
+   "tableRef": "number",
+   "label": t.opt("string"),
+@@ -226,6 +233,7 @@ const exportedTypeSuite: t.ITypeSuite = {
+   ActionBase,
+   WebhookAction,
+   EmailAction,
++  CapAction,
+   TriggerFields,
+   TriggerPatchFields,
+   TriggerAddRequest,
+diff --git a/app/common/Triggers.ts b/app/common/Triggers.ts
+index d927985..1fcc6f2 100644
+--- a/app/common/Triggers.ts
++++ b/app/common/Triggers.ts
+@@ -135,7 +135,7 @@ export interface WebhookUsage {
+ }
+ 
+ // Union type for trigger actions.
+-export type TriggerAction = WebhookAction | EmailAction;
++export type TriggerAction = WebhookAction | EmailAction | CapAction;
+ 
+ /** Secret data extracted from an action (url, authorization, unsubscribeKey). */
+ export interface ActionSecretData {
+@@ -162,6 +162,23 @@ export interface EmailAction extends ActionBase {
+   body: string;
+ }
+ 
++/**
++ * darude: fire a capability call server-side when the trigger fires
++ * (Phase 3 of docs/grist-tool-surface.md). The cap is held by the grain
++ * — no stored URL or token — so unlike webhooks this carries no secret.
++ * The call is dispatched through the same grist-bridge tool socket that
++ * `=CALL(...)` formulas use, so formula and automation tool calls bottom
++ * out in the same brokered, audited path.
++ */
++export interface CapAction extends ActionBase {
++  type: "tool";
++  iface: string;  // e.g. "web.fetch.v1"
++  method: string; // e.g. "fetch"
++  // String arg values of the form "$ColId" are substituted per-row from
++  // the triggering record (mirroring Grist's $col convention).
++  args?: Record<string, any>;
++}
++
+ /// //////////////// Checkers for the Trigger API.
+ 
+ /** Fields accepted when creating a new trigger. */
+diff --git a/app/server/lib/ActiveDoc.ts b/app/server/lib/ActiveDoc.ts
+index 27c676c..1c30249 100644
+--- a/app/server/lib/ActiveDoc.ts
++++ b/app/server/lib/ActiveDoc.ts
+@@ -466,6 +466,12 @@ export class ActiveDoc extends EventEmitter {
+     actionRoute.use("email", async (events) => {
+       await (this._notifMgr?.rowNotification(this._docName, events) ?? Promise.resolve());
+     });
++    // darude: CapAction automations dispatch through the grist-bridge tool
++    // socket, the same path =CALL() formulas use. `this._requests` is
++    // assigned just below; the closure reads it lazily at fire time.
++    actionRoute.use("tool", async (events) => {
++      await this._requests.handleToolActions(events);
++    });
+ 
+     this._triggers = new DocTriggers(this, actionRoute);
+     this._requests = new DocRequests(this);
+diff --git a/app/server/lib/Requests.ts b/app/server/lib/Requests.ts
+index 30a9bc1..e3eaad9 100644
+--- a/app/server/lib/Requests.ts
++++ b/app/server/lib/Requests.ts
+@@ -1,10 +1,14 @@
+ import { SandboxRequest } from "app/common/ActionBundle";
++import type { CapAction } from "app/common/Triggers";
++import type { RowRecord } from "app/plugin/GristData";
+ import { ActiveDoc } from "app/server/lib/ActiveDoc";
+ import { makeExceptionalDocSession } from "app/server/lib/DocSession";
+ import { httpEncoding } from "app/server/lib/httpEncoding";
+ import log from "app/server/lib/log";
+ import { fetchUntrustedWithAgent } from "app/server/lib/ProxyAgent";
++import type { ActionPayload } from "app/server/lib/WebhookQueue";
+ 
++import * as net from "net";
+ import * as path from "path";
+ 
+ import * as fse from "fs-extra";
+@@ -64,6 +68,24 @@ export class DocRequests {
+     }
+ 
+     const cachePath = path.resolve(this._cacheDir.name, key);
++
++    // darude: a `CALL()` formula tags its request with `_grist_tool` and
++    // expects a capability call (routed to the grist-bridge), not an HTTP
++    // fetch. Its response shape is plain JSON ({result} / {error}) with no
++    // binary `content`, so it skips the base64 content juggling below and
++    // caches as-is.
++    const tool = (request as any)._grist_tool;
++    if (tool) {
++      try {
++        return await fse.readJSON(cachePath);
++      } catch {
++        const result = await this._handleToolRequest(tool);
++        fse.writeJSON(cachePath, result)
++          .catch(e => log.warn(`Failed to save tool response to cache file: ${e}`));
++        return result;
++      }
++    }
++
+     try {
+       const result = await fse.readJSON(cachePath);
+       result.content = Buffer.from(result.content, "base64");
+@@ -106,6 +128,115 @@ export class DocRequests {
+       return { error: String(e) };
+     }
+   }
++
++  // darude: forward a `CALL()` request to the grist-bridge over its tool
++  // socket (DARUDE_GRIST_TOOL_SOCK). The bridge holds the grain's tool
++  // caps and dispatches the call through the broker, returning {result}
++  // or {error}. The sandbox itself never touches the socket or the caps.
++  private async _handleToolRequest(tool: ToolRequest): Promise<Response> {
++    const sockPath = process.env.DARUDE_GRIST_TOOL_SOCK;
++    if (!sockPath) {
++      return { error: "tool calls are not enabled (DARUDE_GRIST_TOOL_SOCK unset)" };
++    }
++    try {
++      log.rawInfo("Handling sandbox tool call", {
++        iface: tool.iface, method: tool.method, docId: this._activeDoc.docName,
++      });
++      return await callToolSocket(sockPath, tool);
++    } catch (e) {
++      return { error: String(e) };
++    }
++  }
++
++  // darude: fire CapAction automations (Phase 3 of grist-tool-surface.md).
++  // Each event is a triggered row paired with a `type: "tool"` action; we
++  // dispatch the cap call through the same bridge socket `=CALL()` uses.
++  // These are fire-and-forget side effects (no cell to write back to), so
++  // results are logged and failures don't block the rest of the batch.
++  public async handleToolActions(events: ActionPayload<CapAction>[]): Promise<void> {
++    const sockPath = process.env.DARUDE_GRIST_TOOL_SOCK;
++    if (!sockPath) {
++      log.warn("Tool automation actions ignored: DARUDE_GRIST_TOOL_SOCK unset");
++      return;
++    }
++    for (const event of events) {
++      const { iface, method } = event.action;
++      const args = resolveToolArgs(event.action.args || {}, event.payload);
++      try {
++        const reply = await callToolSocket(sockPath, { iface, method, args });
++        if (reply.error) {
++          log.warn(`Tool action ${iface}.${method} failed: ${reply.error}`);
++        } else {
++          log.rawInfo("Delivered tool action", {
++            iface, method, docId: this._activeDoc.docName, trigger: event.triggerLabel,
++          });
++        }
++      } catch (e) {
++        log.warn(`Tool action ${iface}.${method} errored: ${e}`);
++      }
++    }
++  }
++}
++
++// darude: resolve "$ColId" string values in a CapAction's args from the
++// triggering row, mirroring Grist's $col convention. Walks nested objects
++// and arrays; non-string and non-$-prefixed values pass through unchanged.
++function resolveToolArgs(args: any, row: RowRecord): any {
++  if (typeof args === "string") {
++    if (args.startsWith("$")) {
++      const col = args.slice(1);
++      return col in row ? (row as any)[col] : args;
++    }
++    return args;
++  }
++  if (Array.isArray(args)) {
++    return args.map(a => resolveToolArgs(a, row));
++  }
++  if (args && typeof args === "object") {
++    const out: Record<string, any> = {};
++    for (const [k, v] of Object.entries(args)) {
++      out[k] = resolveToolArgs(v, row);
++    }
++    return out;
++  }
++  return args;
++}
++
++interface ToolRequest {
++  iface: string;
++  method: string;
++  args: any;
++}
++
++// Send one newline-delimited JSON request to the bridge tool socket and
++// read one newline-delimited JSON reply. One connection per call keeps
++// the protocol trivial; the bridge dispatches each line independently.
++function callToolSocket(sockPath: string, payload: ToolRequest): Promise<ToolResponse> {
++  return new Promise((resolve, reject) => {
++    const conn = net.createConnection(sockPath);
++    let buf = "";
++    let done = false;
++    const finish = (fn: () => void) => {
++      if (done) { return; }
++      done = true;
++      conn.destroy();
++      fn();
++    };
++    conn.setTimeout(30000, () => finish(() => reject(new Error("tool call timed out"))));
++    conn.on("connect", () => conn.write(JSON.stringify(payload) + "\n"));
++    conn.on("data", (d) => {
++      buf += d.toString("utf8");
++      const nl = buf.indexOf("\n");
++      if (nl >= 0) {
++        const line = buf.slice(0, nl);
++        finish(() => {
++          try { resolve(JSON.parse(line)); } catch (e) { reject(e); }
++        });
++      }
++    });
++    conn.on("error", (e) => finish(() => reject(e)));
++    conn.on("close", () => finish(() => reject(new Error("tool socket closed with no response"))));
++  });
+ }
+ 
+ interface SuccessfulResponse {
+@@ -120,4 +251,10 @@ interface RequestError {
+   error: string;
+ }
+ 
+-type Response = RequestError | SuccessfulResponse;
++// darude: a successful tool call ({result}) or its failure ({error}).
++interface ToolResponse {
++  result?: any;
++  error?: string;
++}
++
++type Response = RequestError | SuccessfulResponse | ToolResponse;
+diff --git a/app/server/lib/WebhookQueue.ts b/app/server/lib/WebhookQueue.ts
+index 4b7cac1..9962089 100644
+--- a/app/server/lib/WebhookQueue.ts
++++ b/app/server/lib/WebhookQueue.ts
+@@ -2,6 +2,7 @@ import { MapWithTTL } from "app/common/AsyncCreate";
+ import { WebhookMessageType } from "app/common/CommTypes";
+ import { safeJsonParse } from "app/common/gutil";
+ import {
++  CapAction,
+   EmailAction,
+   TriggerAction,
+   WebhookAction,
+@@ -47,6 +48,9 @@ export type WebhookActionPayload = ActionPayload<WebhookAction>;
+ /** Payload for email actions specifically. */
+ export type EmailActionPayload = ActionPayload<EmailAction>;
+ 
++/** Payload for darude capability (tool) actions specifically. */
++export type CapActionPayload = ActionPayload<CapAction>;
++
+ const MAX_QUEUE_SIZE =
+   process.env.GRIST_MAX_QUEUE_SIZE ? parseInt(process.env.GRIST_MAX_QUEUE_SIZE, 10) : 1000;
+ 
+@@ -75,6 +79,7 @@ type ActionExecutor<T extends ActionPayload = ActionPayload> = ActionQueue<T> |
+ interface ActionPayloadMap {
+   webhook: WebhookActionPayload;
+   email: EmailActionPayload;
++  tool: CapActionPayload;
+ }
+ 
+ /**
+diff --git a/sandbox/grist/engine.py b/sandbox/grist/engine.py
+index cc7ada7..a3ed6a6 100644
+--- a/sandbox/grist/engine.py
++++ b/sandbox/grist/engine.py
+@@ -906,18 +906,26 @@ class Engine(object):
+       if not self.recompute_map[node]:
+         self.recompute_map.pop(node)
+ 
+-  def _requesting(self, key, args):
++  def _requesting(self, key, args, poll=True):
+     """
+     Called by the REQUEST function. If we don't have a response already and we can't
+     synchronously get it from the JS side, then note the request to be made in JS asynchronously
+     and raise RequestingError to indicate that the formula
+     should be evaluated again later when we have a response.
++
++    `poll` (default True) registers a dependency on the current time so the formula
++    re-evaluates periodically (REQUEST's behavior). darude's side-effecting CALL(write=True)
++    passes poll=False: a write should fire once per data event (e.g. a trigger formula on
++    record add), not re-fire on every time tick. The deferred re-evaluation that delivers
++    the response is driven by the recorded request `deps`, not by the time node, so it still
++    happens exactly once regardless of `poll`.
+     """
+-    # This will make the formula reevaluate periodically with the UpdateCurrentTime action.
++    # When polling, make the formula reevaluate periodically with the UpdateCurrentTime action.
+     # This assumes that the response changes with time and having the latest data is ideal.
+     # We will probably want to reconsider this to avoid making unwanted requests,
+     # along with avoiding refreshing the request when the doc is loaded with the Calculate action.
+-    self.use_current_time()
++    if poll:
++      self.use_current_time()
+ 
+     if key in self._request_responses:
+       # This formula is being reevaluated in a RespondToRequests action, and the response is ready.
+diff --git a/sandbox/grist/functions/info.py b/sandbox/grist/functions/info.py
+index 05dbe89..eef0c2f 100644
+--- a/sandbox/grist/functions/info.py
++++ b/sandbox/grist/functions/info.py
+@@ -742,6 +742,63 @@ class HTTPError(Exception):
+   pass
+ 
+ 
++class CallError(Exception):
++  pass
++
++
++def CALL(interface, method, args=None, write=False):
++  """
++  Call a darude tool capability granted to this document's grain and
++  return its result.
++
++  Like `REQUEST()`, the call is delegated to the trusted host
++  (grist-bridge) — the formula sandbox has no network or capabilities
++  of its own — cached by argument key, and the formula re-evaluates
++  once the result is ready. Every call still flows through the broker,
++  so it is audited and revocable like any other capability use.
++
++  By default `CALL` is read-oriented: a plain cell formula recomputes
++  unpredictably and re-polls over time, so use the default form only for
++  idempotent / read-only tools.
++
++  Pass `write=True` for a side-effecting tool (it sends an email, appends
++  a row, …). A write does NOT re-poll on the clock, and is keyed per cell
++  so identical calls on different rows each fire rather than dedupe. Put
++  these in a *trigger formula* — a data column that recalculates on
++  record-add or when watched fields change — so the effect fires once per
++  data event, the way Grist's own onChange does. See
++  docs/grist-tool-surface.md.
++
++      # read (cell formula):
++      CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
++      # write (trigger formula on new records):
++      CALL("mail.v1", "send", {"to": $Email}, write=True)
++  """
++  engine = docmodel.global_docmodel._engine
++  request = {"iface": interface, "method": method, "args": args or {}}
++  # Identical calls share a key, so within one calculation they dedupe and
++  # the host performs the underlying capability call at most once.
++  key = "tool:" + hashlib.sha256(
++      json_module.dumps(request, sort_keys=True).encode()).hexdigest()
++  if write:
++    # Side effects must not be deduped *across rows* in a batch (two new
++    # records calling the same tool should each fire), so fold the current
++    # cell identity into the key. It stays stable across this cell's
++    # defer->reevaluate cycle, so the call is still made once per event.
++    key += ":%r:%r" % (engine._current_node, engine._current_row_id)
++  # Reuses the same defer/reevaluate machinery as REQUEST: this may
++  # return the cached response or raise RequestingError to delegate the
++  # call and re-run the formula later. The host routes anything tagged
++  # `_grist_tool` to the bridge rather than to an HTTP fetch. `poll=False`
++  # for writes keeps the effect from re-firing on the clock.
++  response = engine._requesting(key, {"_grist_tool": request}, poll=not write)
++  if not isinstance(response, dict):
++    raise CallError("tool call returned a non-object response")
++  if response.get("error"):
++    raise CallError(response["error"])
++  return response.get("result")
++
++
+ class Response(object):
+   """
+   Similar to the Response class from the `requests` library.
+diff --git a/sandbox/grist/test_tool_calls.py b/sandbox/grist/test_tool_calls.py
+new file mode 100644
+index 0000000..d642e29
+--- /dev/null
++++ b/sandbox/grist/test_tool_calls.py
+@@ -0,0 +1,119 @@
++# coding=utf-8
++#
++# darude: data-engine tests for the CALL() tool-call formula function.
++# These exercise the *Python half* of the Grist-as-tool-surface work
++# (docs/grist-tool-surface.md) directly against the engine — no Node
++# build, no bridge, no platformd. The host side (which would forward the
++# request to grist-bridge) is simulated with the same RespondToRequests
++# user action the REQUEST() function uses, so we can assert the full
++# defer -> respond -> resolve cycle.
++
++import test_engine
++import testutil
++
++
++class TestToolCalls(test_engine.EngineTestCase):
++  sample = testutil.parse_test_sample({
++    "SCHEMA": [
++      [1, "Table1", [
++        [2, "A", "Any", True, "", "", ""],
++      ]],
++    ],
++    "DATA": {
++      "Table1": [["id"], [1], [2]],
++    }
++  })
++
++  def test_read_call_defers_and_resolves(self):
++    self.load_sample(self.sample)
++
++    # A read-mode CALL. The formula is identical across rows, so read mode
++    # dedupes it to a single request that both cells depend on.
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++
++    self.assertEqual(len(out_actions.requests), 1)
++    key = list(out_actions.requests)[0]
++    self.assertTrue(key.startswith("tool:"), key)
++    req = out_actions.requests[key]
++    # The request is tagged for the bridge, not an HTTP fetch.
++    self.assertEqual(req["_grist_tool"], {
++      "iface": "web.fetch.v1",
++      "method": "fetch",
++      "args": {"url": "http://x"},
++    })
++    # Both rows recorded as deps of the one request.
++    self.assertEqual(req["deps"], {"Table1": {"A": [1, 2]}})
++    # Cells are blank until the response arrives.
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, None],
++      [2, None],
++    ])
++
++    # Host responds with the tool result; CALL returns response["result"].
++    response = {"result": {"status": 200, "body": "hi"}, "deps": req["deps"]}
++    self.apply_user_action(["RespondToRequests", {key: response.copy()}, [key]])
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, {"status": 200, "body": "hi"}],
++      [2, {"status": 200, "body": "hi"}],
++    ])
++
++  def test_write_call_keys_per_cell(self):
++    self.load_sample(self.sample)
++
++    # A write-mode CALL with identical args on every row. Unlike read mode,
++    # each row must get its own request key so the side effect fires once
++    # per row rather than being deduped across the batch.
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('x.v1', 'do', {'n': 1}, write=True)")
++
++    self.assertEqual(len(out_actions.requests), 2)  # one per row, not deduped
++    responses = {}
++    seen_rows = []
++    for key, req in out_actions.requests.items():
++      self.assertTrue(key.startswith("tool:"), key)
++      # Same tool payload on each...
++      self.assertEqual(req["_grist_tool"],
++                       {"iface": "x.v1", "method": "do", "args": {"n": 1}})
++      # ...but each request's deps name exactly one distinct row.
++      rows = req["deps"]["Table1"]["A"]
++      self.assertEqual(len(rows), 1)
++      seen_rows.extend(rows)
++      responses[key] = {"result": "ok", "deps": req["deps"]}
++    self.assertEqual(sorted(seen_rows), [1, 2])
++
++    self.apply_user_action(
++        ["RespondToRequests", responses, list(responses)])
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, "ok"],
++      [2, "ok"],
++    ])
++
++  def test_call_error_surfaces(self):
++    self.load_sample(self.sample)
++    out_actions = self.modify_column(
++        "Table1", "A",
++        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++    key = list(out_actions.requests)[0]
++    deps = out_actions.requests[key]["deps"]
++
++    # An {error} response makes CALL raise, so the cells hold an error value.
++    response = {"error": "boom", "deps": deps}
++    self.apply_user_action(["RespondToRequests", {key: response.copy()}, [key]])
++    # The cell is an error; its message mentions the tool failure.
++    self.assertTableData("Table1", cols="subset", data=[
++      ["id", "A"],
++      [1, objtypes.RaisedException(_CallError("boom"))],
++      [2, objtypes.RaisedException(_CallError("boom"))],
++    ])
++
++
++# Imports placed at the bottom so the module reads top-down; objtypes and the
++# CallError class are only needed for the error-path assertion.
++import objtypes                          # noqa: E402
++from functions.info import CallError as _CallError  # noqa: E402

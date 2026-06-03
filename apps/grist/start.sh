@@ -61,6 +61,16 @@ export TYPEORM_DATABASE=/darude/state/landing.db
 export GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
 export GRIST_FORWARD_AUTH_LOGIN_PATH=/auth/login
 export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
+# Stateless forward-auth. Without this, Grist only treats a request as
+# logged-in if it carries a session cookie established by a prior round
+# trip through /auth/login -- so a fresh hit on "/" bounces to
+# /auth/login, which sets the cookie and redirects back to "/", and if
+# the cookie doesn't stick we get an endless 302 loop. The darude proxy
+# injects the trusted X-Darude-Username header on every request, so
+# Grist needs no session of its own: GRIST_IGNORE_SESSION makes
+# forward-auth read the header on each request (overrideProfile),
+# authenticating "/" directly with no login redirect or cookie.
+export GRIST_IGNORE_SESSION=true
 
 # Single-org mode: all docs in this grain live in one org named
 # after the grain owner. The owner handle comes from
@@ -70,6 +80,40 @@ OWNER_HANDLE="${DARUDE_GRAIN_OWNER:-darude-owner}"
 export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
 export GRIST_SINGLE_ORG="$OWNER_HANDLE"
 export GRIST_ORG_IN_PATH=false
+
+# Disable Grist's first-run "setup gate". On first boot Grist's
+# ActivationsManager writes GRIST_IN_SERVICE="false" (plus a random
+# GRIST_BOOT_KEY) into the activation record in the home DB; with the
+# install "out of service", FlexServer.addSetupGate redirects every
+# non-admin browser request to /boot to demand that boot key + an admin
+# email. That gate exists to lock a fresh self-hosted install until an
+# operator with server-log access claims it — but here *we* are the
+# operator, provisioning Grist programmatically behind forward-auth, so
+# the gate is redundant and just blocks the grain.
+#
+# AppSettings reads process.env before the DB-persisted prefs (first
+# match wins), so a process-env value here overrides the persisted
+# "false" and keeps the install in service.
+export GRIST_IN_SERVICE=true
+
+# Single-document grain. Our 01-darude-single-document patch makes the
+# Grist home page redirect to this one doc. We pin the doc to a stable,
+# human-readable urlId so the redirect targets a constant (/doc/default)
+# instead of the random docId. The patch uses the marker file's
+# existence as the "doc is provisioned" signal and DARUDE_GRIST_DOC_URLID
+# as the redirect target; both are exported before launch so the server
+# process inherits them.
+export DARUDE_GRIST_DOC_ID_FILE=/darude/state/.doc-id
+export DARUDE_GRIST_DOC_URLID=default
+
+# Tool socket (Phase 1 of docs/grist-tool-surface.md): the path the Node
+# doc-worker connects to and the grist-bridge binds. A `=CALL(...)`
+# formula's request travels engine -> Node -> this socket -> bridge ->
+# broker -> tool cap. Exported before both launches so each inherits it;
+# both processes share this mount namespace, so the UDS path resolves in
+# both. If the bridge is absent the socket never appears and CALL() just
+# returns an error, like REQUEST() with the feature off.
+export DARUDE_GRIST_TOOL_SOCK=/darude/state/grist-tool.sock
 
 # Formula sandbox: the grain's bwrap is the isolation. Setting
 # `unsandboxed` here tells Grist's python invoker to spawn the
@@ -136,8 +180,10 @@ rm -f "$DARUDE_HTTP_SOCKET"
 SOCAT_PID=$!
 
 # --- 4. ensure the doc exists, resolve its id ---
-DOC_ID_FILE="/darude/state/.doc-id"
-DOC_NAME="${DARUDE_GRAIN_NAME:-Document}"
+# Same path the home-page redirect patch reads (exported above), so the
+# writer here and the reader there can't drift apart.
+DOC_ID_FILE="$DARUDE_GRIST_DOC_ID_FILE"
+DOC_NAME="${DARUDE_GRAIN_NAME:-Default}"
 
 # Binding :$PORT only means the listener is up; on first boot Grist is
 # still running its home-db migrations and the REST API can 404/503 or
@@ -194,6 +240,23 @@ if [ ! -s "$DOC_ID_FILE" ]; then
   DOC_ID=$(echo "$DOC_RESP" | tr -d '"' | tr -d '[:space:]')
   if [ -z "$DOC_ID" ]; then
     echo "grist: doc create failed: $DOC_RESP" >&2
+    exit 1
+  fi
+  # Pin a stable, human-readable urlId so the doc lives at /doc/default
+  # and the home-page redirect can target a constant rather than the
+  # random docId. Addressing the PATCH by docId works because a doc's
+  # urlId initially equals (a prefix of) its docId. Done BEFORE the
+  # marker file is written, so the marker's existence -- which the
+  # redirect patch treats as "doc is ready" -- also implies the urlId is
+  # live, leaving no window where /doc/default would 404.
+  URLID_RESP=$(curl -sS -o /tmp/grist-urlid.json -w '%{http_code}' -X PATCH \
+    "http://127.0.0.1:$PORT/api/docs/$DOC_ID" \
+    -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -d "{\"urlId\":\"$DARUDE_GRIST_DOC_URLID\"}" || echo 000)
+  if [ "$URLID_RESP" != "200" ]; then
+    echo "grist: failed to set urlId=$DARUDE_GRIST_DOC_URLID (status $URLID_RESP):" >&2
+    cat /tmp/grist-urlid.json >&2 2>/dev/null || true
     exit 1
   fi
   echo -n "$DOC_ID" > "$DOC_ID_FILE"

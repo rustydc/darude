@@ -36,6 +36,16 @@ provides:
   - interface: grist.v1
     rights: [read, write, schema]
 
+# Tool caps a `=CALL(...)` formula may reach (Phase 1 of
+# docs/grist-tool-surface.md). No `from:`, so the slot is filled by a
+# powerbox grant — the owner shares a web.fetch cap into this grain, and
+# the bridge then exposes it to formulas over the tool socket. Add a row
+# here (plus a typed get in grist-bridge's TOOL_REQUIRES) per new tool.
+requires:
+  web:
+    interface: web.fetch.v1
+    rights: [fetch]
+
 permissions:
   - owner
   - edit
