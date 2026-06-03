@@ -1,0 +1,24 @@
+diff --git a/public/js/mathjax-config-extra.js b/public/js/mathjax-config-extra.js
+index 11ba59c..4f29c6f 100644
+--- a/public/js/mathjax-config-extra.js
++++ b/public/js/mathjax-config-extra.js
+@@ -4,5 +4,19 @@ window.MathJax = {
+   tex2jax: {
+     inlineMath: [['$', '$'], ['\\(', '\\)']],
+     processEscapes: true
++  },
++  // darude: each note renders inside the shell iframe, where MathJax's
++  // HTML-CSS local-font detection misfires and concludes the TeX fonts
++  // are installed locally -- so it never loads its bundled web fonts and
++  // glyphs with no system fallback (\\mathcal, \\mathfrak, large ops)
++  // render as tofu boxes. Force the bundled TeX web fonts: an empty
++  // availableFonts disables local-font use, and webFont 'TeX' makes
++  // MathJax load /build/fonts/HTML-CSS/TeX/woff (the unpacked copy's
++  // '[MathJax]/../fonts' path) unconditionally.
++  'HTML-CSS': {
++    availableFonts: [],
++    preferredFont: null,
++    webFont: 'TeX',
++    imageFont: null
+   }
+ }

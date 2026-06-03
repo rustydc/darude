@@ -133,6 +133,19 @@ Sharing/permissions ride darude's `http.route.v1` capability (the
   `CMD_DOMAIN`/`CMD_PROTOCOL_USESSL` in `start.sh` to match. (The
   "Neither 'domain' nor 'CMD_DOMAIN' is configured" startup line is a
   benign warning under subdomain routing.)
+- **MathJax web fonts forced (`patches/03-darude-mathjax-webfonts.patch`).**
+  MathJax (HTML-CSS output) decides between locally-installed fonts and its
+  bundled web fonts by *measuring* test glyphs. Inside the shell iframe that
+  measurement misfires — MathJax concludes the TeX fonts are installed
+  locally, never loads a single `.woff`, and sets `font-family: MathJax_*`.
+  The browser then substitutes: ordinary letters limp by on a serif
+  fallback while glyphs with no system equivalent (`\mathcal`, `\mathfrak`,
+  large operators) render as tofu boxes. The patch sets HTML-CSS
+  `availableFonts: []` + `webFont: 'TeX'` in `mathjax-config-extra.js`,
+  forcing the bundled web fonts unconditionally. They load fine from
+  `/build/fonts/HTML-CSS/TeX/woff` — webpack copies the unpacked MathJax to
+  `/build/MathJax/` and the font binaries to the sibling `/build/fonts/`,
+  which is exactly where unpacked MathJax looks (`[MathJax]/../fonts`).
 
 ## hedgedoc.v1 capability bridge
 
