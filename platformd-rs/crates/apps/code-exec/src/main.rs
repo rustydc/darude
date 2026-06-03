@@ -375,9 +375,10 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
     // script can fire off a batch (e.g. via `asyncio.gather`) before any of
     // them runs.
     let mut inflight = FuturesUnordered::new();
-    // Results for futures that have resolved but whose values the script
-    // hasn't awaited yet (its current block is on a different call_id).
-    let mut ready: Vec<(u32, MontyObject)> = Vec::new();
+    // Results for futures that have resolved (a value, or a failure turned
+    // into a script exception) but whose values the script hasn't awaited
+    // yet — its current block is on a different call_id.
+    let mut ready: Vec<(u32, ExtFunctionResult)> = Vec::new();
 
     loop {
         match progress {
@@ -431,27 +432,28 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
                 let mut i = 0;
                 while i < ready.len() {
                     if pending.contains(&ready[i].0) {
-                        let (id, obj) = ready.remove(i);
-                        results.push((id, ExtFunctionResult::Return(obj)));
+                        results.push(ready.remove(i));
                     } else {
                         i += 1;
                     }
                 }
                 while results.is_empty() {
                     match inflight.next().await {
-                        // Convert the result here, on the run loop, so caps
-                        // returned by the call get registered single-threaded.
-                        Some((call_id, Ok(value))) => {
-                            let obj = value_to_monty(&value, &caps);
+                        // Resolve the result here, on the run loop: a value is
+                        // marshalled to a Monty object (so any caps it carries
+                        // register single-threaded), a failure becomes a
+                        // RuntimeError raised at the script's `await` so it can
+                        // be caught with `try`/`except`.
+                        Some((call_id, outcome)) => {
+                            let res = match outcome {
+                                Ok(value) => ExtFunctionResult::Return(value_to_monty(&value, &caps)),
+                                Err(e) => ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(e))),
+                            };
                             if pending.contains(&call_id) {
-                                results.push((call_id, ExtFunctionResult::Return(obj)));
+                                results.push((call_id, res));
                             } else {
-                                ready.push((call_id, obj));
+                                ready.push((call_id, res));
                             }
-                        }
-                        // A cap call failed: abort the whole run, as before.
-                        Some((_, Err(e))) => {
-                            return Outcome { ok: false, error: e, stdout, ..Default::default() }
                         }
                         None => {
                             return Outcome {
@@ -867,6 +869,11 @@ mod tests {
                 .to_str()
                 .unwrap_or("")
                 .to_string();
+            // A sentinel url lets tests exercise the failure path: the cap
+            // returns an error, which the host turns into a script exception.
+            if url.contains("boom") {
+                return Promise::err(capnp::Error::failed("boom".into()));
+            }
             let mut resp = results.get().init_resp();
             resp.set_status(200);
             resp.set_content_type("text/plain");
@@ -945,6 +952,25 @@ await go()
         );
         assert!(out.ok, "error: {}", out.error);
         assert_eq!(out.result, "fetched http://a|fetched http://b");
+    }
+
+    #[test]
+    fn cap_failure_raises_catchable_exception() {
+        // A failed cap call surfaces as an exception at the `await`, so the
+        // script can recover with try/except rather than aborting the run.
+        let out = run_script(
+            r#"
+try:
+    await web.fetch(url="http://boom")
+    result = "no error"
+except Exception as e:
+    result = "caught: " + str(e)
+result
+"#,
+        );
+        assert!(out.ok, "error: {}", out.error);
+        assert!(out.result.contains("caught:"), "result: {}", out.result);
+        assert!(out.result.contains("boom"), "result: {}", out.result);
     }
 
     #[test]
