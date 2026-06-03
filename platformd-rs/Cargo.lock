@@ -510,6 +510,7 @@ dependencies = [
  "capnp-rpc",
  "darude-runtime",
  "darude-wire",
+ "futures",
  "monty",
  "tokio",
  "tracing",
