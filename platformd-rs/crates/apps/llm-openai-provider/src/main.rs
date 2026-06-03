@@ -144,38 +144,45 @@ impl llm_chat_v1::Server for OpenAIProvider {
         _params: llm_chat_v1::ListModelsParams,
         mut results: llm_chat_v1::ListModelsResults,
     ) -> Promise<(), capnp::Error> {
-        // Explicit override or fake/no-key mode: skip the network and
-        // serve the curated list (tests rely on this deterministic path).
+        // Fake mode or an explicit override: serve the curated list
+        // without hitting the network (tests rely on this path).
         if self.fake || std::env::var_os("DARUDE_OPENAI_MODELS").is_some() {
             agent_core::write_models(results.get(), &openai_models());
             return Promise::ok(());
         }
-        // Serve the cached live catalog if we've already fetched one.
+        // Serve the cached live catalog once we've fetched one.
         if let Some(models) = self.models.borrow().as_ref() {
             agent_core::write_models(results.get(), models);
             return Promise::ok(());
         }
         let api_key = self.api_key.borrow().clone();
+        // No key yet: return an *empty* catalog (not the curated
+        // fallback) and don't cache it. A non-empty fallback here would
+        // be cached by everything upstream (the router builds its
+        // catalog once; the chat UI caches it) and mask the real list
+        // forever. Empty keeps the dropdown hidden until a key is
+        // entered, at which point the next call fetches the live list.
+        if api_key.is_empty() {
+            agent_core::write_models(results.get(), &[]);
+            return Promise::ok(());
+        }
         let http = self.http.clone();
         let cache = self.models.clone();
         Promise::from_future(async move {
             let models = match openai::list_models(&http, &api_key).await {
-                Ok(ids) => {
-                    let m = models_from_ids(ids);
-                    // An empty result (e.g. everything filtered out) is
-                    // suspicious — fall back rather than show nothing.
-                    if m.is_empty() {
-                        openai_models()
-                    } else {
-                        *cache.borrow_mut() = Some(m.clone());
-                        m
-                    }
-                }
+                Ok(ids) => models_from_ids(ids),
                 Err(e) => {
-                    tracing::warn!("openai: live listModels failed, using curated default: {e}");
-                    openai_models()
+                    // Transient failure: serve an empty catalog (uncached)
+                    // so a later call retries rather than poisoning the
+                    // upstream caches with a stale fallback.
+                    tracing::warn!("openai: live listModels failed: {e}");
+                    Vec::new()
                 }
             };
+            // Cache only a real, non-empty result.
+            if !models.is_empty() {
+                *cache.borrow_mut() = Some(models.clone());
+            }
             agent_core::write_models(results.get(), &models);
             Ok(())
         })
@@ -295,9 +302,9 @@ fn is_chat_model(id: &str) -> bool {
     !NON_CHAT.iter().any(|kw| id.contains(kw))
 }
 
-/// Curated OpenAI catalog — the fallback when the live `/v1/models`
-/// fetch is unavailable. `DARUDE_OPENAI_MODELS` (comma-separated ids)
-/// overrides it; otherwise a small sensible default.
+/// Curated OpenAI catalog used for fake mode and as the
+/// `DARUDE_OPENAI_MODELS` override (comma-separated ids). The live
+/// path (a real key) ignores this and serves `/v1/models` instead.
 fn openai_models() -> Vec<agent_core::ModelInfo> {
     if let Ok(csv) = std::env::var("DARUDE_OPENAI_MODELS") {
         return csv

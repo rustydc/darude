@@ -128,28 +128,42 @@ impl llm_chat_v1::Server for AnthropicProvider {
             return Promise::ok(());
         }
         let api_key = self.api_key.borrow().clone();
+        // No key yet: return an *empty* catalog (not the curated
+        // fallback) and don't cache it. A non-empty fallback would be
+        // cached by everything upstream (the router builds its catalog
+        // once; the chat UI caches it) and mask the real list forever.
+        // Empty keeps the dropdown hidden until a key is entered, at
+        // which point the next call fetches the live list.
+        if api_key.is_empty() {
+            agent_core::write_models(results.get(), &[]);
+            return Promise::ok(());
+        }
         let http = self.http.clone();
         let cache = self.models.clone();
         Promise::from_future(async move {
-            let models = match anthropic::list_models(&http, &api_key).await {
-                Ok(pairs) if !pairs.is_empty() => {
-                    let m: Vec<agent_core::ModelInfo> = pairs
-                        .into_iter()
-                        .map(|(id, display_name)| agent_core::ModelInfo {
-                            id,
-                            display_name,
-                            provider: "Anthropic".to_string(),
-                        })
-                        .collect();
-                    *cache.borrow_mut() = Some(m.clone());
-                    m
-                }
-                Ok(_) => anthropic_models(),
+            let models: Vec<agent_core::ModelInfo> = match anthropic::list_models(&http, &api_key)
+                .await
+            {
+                Ok(pairs) => pairs
+                    .into_iter()
+                    .map(|(id, display_name)| agent_core::ModelInfo {
+                        id,
+                        display_name,
+                        provider: "Anthropic".to_string(),
+                    })
+                    .collect(),
                 Err(e) => {
-                    tracing::warn!("anthropic: live listModels failed, using curated default: {e}");
-                    anthropic_models()
+                    // Transient failure: serve an empty catalog (uncached)
+                    // so a later call retries rather than poisoning the
+                    // upstream caches with a stale fallback.
+                    tracing::warn!("anthropic: live listModels failed: {e}");
+                    Vec::new()
                 }
             };
+            // Cache only a real, non-empty result.
+            if !models.is_empty() {
+                *cache.borrow_mut() = Some(models.clone());
+            }
             agent_core::write_models(results.get(), &models);
             Ok(())
         })
@@ -224,9 +238,9 @@ impl AnthropicProvider {
     }
 }
 
-/// Curated Anthropic catalog — the fallback when the live `/v1/models`
-/// fetch is unavailable. `DARUDE_ANTHROPIC_MODELS` (comma-separated ids)
-/// overrides it; otherwise a small sensible default.
+/// Curated Anthropic catalog used as the `DARUDE_ANTHROPIC_MODELS`
+/// override (comma-separated ids). The live path (a real key) ignores
+/// this and serves `/v1/models` instead.
 fn anthropic_models() -> Vec<agent_core::ModelInfo> {
     if let Ok(csv) = std::env::var("DARUDE_ANTHROPIC_MODELS") {
         return csv
