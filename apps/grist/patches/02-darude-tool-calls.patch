@@ -46,7 +46,7 @@ index d927985..1fcc6f2 100644
  
  /** Secret data extracted from an action (url, authorization, unsubscribeKey). */
  export interface ActionSecretData {
-@@ -162,6 +162,23 @@ export interface EmailAction extends ActionBase {
+@@ -162,6 +162,29 @@ export interface EmailAction extends ActionBase {
    body: string;
  }
  
@@ -64,7 +64,13 @@ index d927985..1fcc6f2 100644
 +  method: string; // e.g. "fetch"
 +  // String arg values of the form "$ColId" are substituted per-row from
 +  // the triggering record (mirroring Grist's $col convention).
-+  args?: Record<string, any>;
++  //
++  // Typed `object` rather than `Record<string, any>` on purpose: the
++  // build regenerates Triggers-ti.ts from this file with
++  // ts-interface-builder, which has no support for generic type
++  // references and aborts on `Record<...>`. `object` round-trips to the
++  // `t.opt("object")` checker below, which is all the runtime needs.
++  args?: object;
 +}
 +
  /// //////////////// Checkers for the Trigger API.
