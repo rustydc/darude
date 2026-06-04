@@ -332,15 +332,19 @@ Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
   bridge tool socket instead of doing an HTTP fetch, caching the JSON
   reply as-is (no base64 `content` juggling). Same patch.
 - **Bridge outbound** in `platformd-rs/crates/apps/grist-bridge/src/main.rs`:
-  a Unix-socket server on the LocalSet builds a `ToolRegistry` from the
-  session `requires` and dispatches each call generically via
-  `darude_runtime::introspect::dynamic_call` (+ `json_to_value` /
+  a Unix-socket server on the LocalSet dispatches each call generically
+  via `darude_runtime::introspect::dynamic_call` (+ `json_to_value` /
   `value_to_json`) — reusing exactly the code-exec mechanism, no
-  per-method marshalling.
+  per-method marshalling. The `ToolRegistry` is built from caps **offered
+  into the grain** over `accept_cap.v1` (see Wiring), not from the session
+  `requires` set.
 - **Wiring**: the grist manifest (`apps/grist/darude.app.yaml`) declares
-  `requires: web → web.fetch.v1` (powerbox-filled, no `from:`), and
-  `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker
-  and the bridge.
+  `provides: accept_cap.v1` — the tool inlet — alongside `grist.v1`, and
+  `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker and
+  the bridge. The owner powerbox-offers a cap (e.g. web.fetch) into the
+  grain; it arrives at the bridge's `accept_cap` as an `OpaqueCap` and
+  becomes callable from formulas. No tool interface is named at compile or
+  manifest time — the **same** channel the agent's chat grain uses.
 
 **Deviations from the sketch above**
 
@@ -353,13 +357,17 @@ Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
   gvisor.** The `call_external` seam and the "sandbox has no caps; the
   host makes the call" property hold identically regardless of flavor —
   the isolation argument in §2/§6 is unchanged.
-- **Cap set is statically mapped for now.** `TOOL_REQUIRES` in the
-  bridge maps `web → web.fetch.v1` with a typed `requires.get`. The slot
-  is still powerbox-granted (dynamic authority), but *discovering*
-  arbitrary granted caps generically needs `SessionRequires` to carry
-  interface id + schema bytes (like `SessionProvides` does); that's the
-  next increment toward fully-dynamic grants. Adding a tool today = one
-  row in `TOOL_REQUIRES` + one manifest `requires` entry.
+- **Cap set is fully dynamic** (was statically mapped via a
+  `TOOL_REQUIRES` table + typed `requires.get` + manifest `requires:`
+  slot). Tool caps now arrive over `accept_cap.v1` as `OpaqueCap`s
+  carrying their interface id + CGR schema bytes on the wire, exactly like
+  the agent's tool caps. The bridge keys its registry by the interface's
+  darude name (via `darude_wire::interface_name_for_id`, so
+  `=CALL("web.fetch.v1", …)` resolves) and dispatches by introspecting the
+  schema. Adding a tool = **nothing** in the bridge or manifest; the owner
+  just offers the cap in. (This is the "next increment toward fully-dynamic
+  grants" the earlier draft anticipated — realized via the offer/accept
+  channel rather than by widening `SessionRequires`.)
 
 **Known limitations** (by design, addressed later)
 

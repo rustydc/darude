@@ -177,12 +177,6 @@ pub enum Requirement {
         /// by minting a broker grant. None = unbound; the user
         /// wires it via powerbox / admin.
         from: Option<String>,
-        /// Optional requirement: the grain launches fine with this
-        /// slot unbound and acquires it later via a powerbox grant
-        /// (e.g. grist's `web` tool cap, shared in after launch). The
-        /// launcher does not demand a binding for these; only
-        /// non-optional, no-`from:` requires must be bound at launch.
-        optional: bool,
     },
     Egress {
         enabled: bool,
@@ -362,17 +356,12 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 .get(Yaml::String("from".into()))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let optional = entry
-                .get(Yaml::String("optional".into()))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             out.insert(
                 logical,
                 Requirement::Interface {
                     interface: iface.clone(),
                     rights,
                     from,
-                    optional,
                 },
             );
         } else {
@@ -483,42 +472,6 @@ requires:
             Requirement::Interface { interface, from, .. } => {
                 assert_eq!(interface, "llm.chat.v1");
                 assert!(from.is_none());
-            }
-            _ => panic!("wrong kind"),
-        }
-    }
-
-    #[test]
-    fn parses_optional_requirement() {
-        // grist's `web` tool cap: no `from:`, powerbox-filled after
-        // launch, so it carries `optional: true`. A second require
-        // without the flag must default to optional=false.
-        let yaml = r#"
-id: foo
-name: Foo
-version: 0.1.0
-runtime: { type: command, command: ["/bin/true"] }
-requires:
-  web:
-    interface: web.fetch.v1
-    rights: [fetch]
-    optional: true
-  llm:
-    interface: llm.chat.v1
-    rights: []
-"#;
-        let m = parse(yaml).unwrap();
-        let g = m.primary_grain();
-        match g.requires.get("web").unwrap() {
-            Requirement::Interface { optional, from, .. } => {
-                assert!(optional, "web should be optional");
-                assert!(from.is_none());
-            }
-            _ => panic!("wrong kind"),
-        }
-        match g.requires.get("llm").unwrap() {
-            Requirement::Interface { optional, .. } => {
-                assert!(!optional, "llm should default to non-optional");
             }
             _ => panic!("wrong kind"),
         }

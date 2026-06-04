@@ -910,12 +910,10 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights, from, optional } => {
+                    crate::manifest::Requirement::Interface { interface, rights, from } => {
                         // `from` present = auto-wired to a sibling at
                         // launch; the shell skips prompting for these.
-                        // `optional` = powerbox-filled after launch, so
-                        // the shell skips prompting for these too.
-                        serde_json::json!({ "interface": interface, "rights": rights, "from": from, "optional": optional })
+                        serde_json::json!({ "interface": interface, "rights": rights, "from": from })
                     }
                     crate::manifest::Requirement::Egress { enabled } => {
                         serde_json::json!({ "egress": enabled })
@@ -1083,16 +1081,7 @@ async fn route_api_apps_launch(
             .grain(&only.grain_id)
             .expect("launched grain is in manifest");
         for (logical, req) in &grain.requires {
-            // Only non-optional, no-`from:` requires must be bound at
-            // launch. Optional ones (e.g. grist's `web` tool cap) are
-            // acquired later via a powerbox grant, so an unbound slot is
-            // fine; auto-wired (`from:`) ones get a sibling grant.
-            if let Requirement::Interface {
-                from: None,
-                optional: false,
-                ..
-            } = req
-            {
+            if let Requirement::Interface { from: None, .. } = req {
                 if !bindings.contains_key(logical) {
                     return err(
                         StatusCode::BAD_REQUEST,
