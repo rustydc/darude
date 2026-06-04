@@ -156,6 +156,8 @@ pub async fn offer_cap(
         // LazyProvider is gone after a restart; the broker row is
         // the durable source of truth).
         offerer_username: params.offerer_username.clone(),
+        // Persist the label so replay re-delivers under the same name.
+        offer_label: Some(label.clone()),
     })?;
 
     // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
@@ -173,6 +175,7 @@ pub async fn offer_cap(
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
         offerer_username: params.offerer_username.clone(),
+        offer_label: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -343,15 +346,18 @@ pub async fn replay_auto_offers_for_target(
             tracing::warn!(target = %target, source = %source, "replay: open source session: {e}");
             continue;
         }
-        // Label must match the original offer_cap default so the
-        // receiver dedups the initial delivery and this replay as one
-        // cap (the bridge keys its tool registry by label/handle). Like
-        // offer_cap: source grain's display name, else its instance id.
-        // (A user-supplied override label isn't persisted on the grant
-        // yet, so it isn't reproduced here — see offer.rs notes.)
-        let label = instance_display_name(db, &source)
-            .ok()
-            .flatten()
+        // Label must match the original offer so the receiver dedups the
+        // initial delivery and this replay as one cap (the bridge keys
+        // its tool registry by label/handle). Prefer the label persisted
+        // on the grant (offer_cap stores the override / display name);
+        // fall back to the same default offer_cap would have used —
+        // source grain display name, else instance id — for older grants
+        // minted before the column existed.
+        let label = row
+            .offer_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| instance_display_name(db, &source).ok().flatten())
             .unwrap_or_else(|| source.clone());
         let (type_id, schema_bytes) = match darude_wire::schema_for_interface(&iface) {
             Some(p) => p,

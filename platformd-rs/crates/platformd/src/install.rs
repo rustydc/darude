@@ -342,6 +342,7 @@ pub fn launch_auto_start_grains(
                 logical: Some(logical.clone()),
                 display_tag: Some("cluster-wire".into()),
                     offerer_username: None,
+                    offer_label: None,
             })?;
         }
         // Spawn caps (sibling-scoped to this package).
@@ -416,6 +417,7 @@ pub fn grant_bindings(
             logical: Some(logical.clone()),
             display_tag: None,
                     offerer_username: None,
+                    offer_label: None,
         })?;
     }
     Ok(())
@@ -461,6 +463,7 @@ pub fn grant_spawn_caps(
             logical: Some(logical.clone()),
             display_tag: Some("platform:spawn".into()),
                     offerer_username: None,
+                    offer_label: None,
         })?;
     }
     Ok(())

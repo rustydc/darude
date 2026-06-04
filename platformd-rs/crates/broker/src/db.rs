@@ -65,6 +65,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (15, "0015_interface_schemas.sql", include_str!("../migrations/0015_interface_schemas.sql")),
     (16, "0016_instance_parent.sql", include_str!("../migrations/0016_instance_cluster.sql")),
     (17, "0017_interface_schema_key_by_id.sql", include_str!("../migrations/0017_interface_schema_key_by_id.sql")),
+    (18, "0018_offer_label.sql", include_str!("../migrations/0018_offer_label.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

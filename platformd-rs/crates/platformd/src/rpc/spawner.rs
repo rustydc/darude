@@ -251,6 +251,7 @@ async fn do_spawn(
         logical: None,
         display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),
         offerer_username: None,
+        offer_label: None,
     })?;
 
     // 7. Build a caretaker pointing at the new instance's
@@ -266,6 +267,7 @@ async fn do_spawn(
         logical: None,
         display_tag: None,
         offerer_username: None,
+        offer_label: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
