@@ -120,12 +120,15 @@ impl Inner {
     }
 
     /// Rebuild the introspected `ToolRegistry` from the current stash.
-    /// Keyed by the interface's darude name (e.g. "web.fetch.v1") so a
-    /// formula's `=CALL("web.fetch.v1", ...)` resolves; an interface the
-    /// wire registry doesn't know falls back to its capnp type name.
+    /// Keyed by **handle** — a Python-identifier-safe form of the offer
+    /// label (the per-offer override, else the source grain name). A
+    /// formula addresses a cap by handle (`=CALL("notes", "appendText",
+    /// …)` / `TOOLS.notes.appendText(…)`), so two caps of the *same*
+    /// interface offered under different labels get distinct handles and
+    /// no longer collide.
     fn rebuild_tools(&self) {
         let cache = SchemaCache::new();
-        let mut by_name = HashMap::new();
+        let mut by_handle: HashMap<String, ToolEntry> = HashMap::new();
         for t in self.stash.borrow().iter() {
             // Schema bytes are needed to dispatch; prefer the inline CGR,
             // fall back to the wire registry for built-in interfaces.
@@ -147,37 +150,92 @@ impl Inner {
                     continue;
                 }
             };
-            let name = darude_wire::interface_name_for_id(t.interface_id)
+            let interface_name = darude_wire::interface_name_for_id(t.interface_id)
                 .unwrap_or_else(|| interface_short_name(&cache, t.interface_id));
-            by_name.insert(
-                name,
+            // Handle from the offer label, falling back to the interface
+            // name when the label is empty or sanitizes to nothing.
+            let base = sanitize_handle(&t.label)
+                .unwrap_or_else(|| sanitize_handle(&interface_name).unwrap_or_else(|| "tool".into()));
+            // Dedup: the stash already replaces same-(interface,label)
+            // re-offers, so a clash here is two *different* offers landing
+            // on the same handle — suffix the newcomer rather than clobber.
+            let handle = uniquify(&base, &by_handle);
+            by_handle.insert(
+                handle.clone(),
                 ToolEntry {
+                    handle,
                     interface_id: t.interface_id,
+                    interface_name,
+                    label: t.label.clone(),
                     iface,
                     hook: t.hook.add_ref(),
                 },
             );
         }
         tracing::info!(
-            tools = ?by_name.keys().collect::<Vec<_>>(),
+            tools = ?by_handle.keys().collect::<Vec<_>>(),
             "grist-bridge: tool registry rebuilt"
         );
-        *self.registry.borrow_mut() = Some(Rc::new(ToolRegistry { cache, by_name }));
+        *self.registry.borrow_mut() = Some(Rc::new(ToolRegistry { cache, by_handle }));
     }
 }
 
-/// The caps a formula can reach, keyed by interface name (e.g.
-/// "web.fetch.v1"). One `SchemaCache` backs every entry's introspected
-/// `iface`/struct schemas.
+/// The caps a formula can reach, keyed by **handle** (the offer label,
+/// sanitized to a Python identifier). One `SchemaCache` backs every
+/// entry's introspected `iface`/struct schemas.
 struct ToolRegistry {
     cache: SchemaCache,
-    by_name: HashMap<String, ToolEntry>,
+    by_handle: HashMap<String, ToolEntry>,
 }
 
 struct ToolEntry {
+    /// Python-identifier handle the formula addresses this cap by.
+    handle: String,
     interface_id: u64,
+    /// Darude interface name (e.g. "web.fetch.v1") — for the audit log
+    /// and the `describe` catalog; not the dispatch key.
+    interface_name: String,
+    /// Raw offer label (pre-sanitization) — informational.
+    label: String,
     iface: InterfaceInfo,
     hook: Box<dyn ClientHook>,
+}
+
+/// Sanitize an offer label into a Python identifier usable as `TOOLS.<h>`
+/// and as a dispatch key: lowercase, non-alphanumerics → `_`, collapse
+/// and trim `_`, prefix `t_` if it would start with a digit. Returns
+/// None if nothing usable remains (caller falls back to the interface).
+fn sanitize_handle(label: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s = trimmed.to_string();
+    Some(if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("t_{s}")
+    } else {
+        s
+    })
+}
+
+/// Make `base` unique within `existing` by appending `2`, `3`, … on
+/// collision (two distinct offers that sanitized to the same handle).
+fn uniquify(base: &str, existing: &HashMap<String, ToolEntry>) -> String {
+    if !existing.contains_key(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}{n}")).find(|h| !existing.contains_key(h)).unwrap()
 }
 
 /// Short name for an interface whose darude registry name is unknown:
@@ -887,7 +945,9 @@ fn urlencode(s: &str) -> String {
 /// method's param schema, so the engine doesn't need to know capnp.
 #[derive(Deserialize)]
 struct ToolCall {
-    iface: String,
+    /// The handle the formula addressed (`TOOLS.<handle>`); the dispatch
+    /// key into the registry.
+    handle: String,
     method: String,
     #[serde(default)]
     args: Json,
@@ -899,13 +959,13 @@ struct ToolCall {
 /// (which traverses the broker membrane), marshals the result back.
 async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
     let entry = reg
-        .by_name
-        .get(&call.iface)
-        .ok_or_else(|| anyhow!("tool `{}` not available to this grain", call.iface))?;
+        .by_handle
+        .get(&call.handle)
+        .ok_or_else(|| anyhow!("tool `{}` not available to this grain", call.handle))?;
     let method = entry
         .iface
         .method(&call.method)
-        .ok_or_else(|| anyhow!("`{}` has no method `{}`", call.iface, call.method))?
+        .ok_or_else(|| anyhow!("`{}` has no method `{}`", call.handle, call.method))?
         .clone();
     let param_schema = reg
         .cache
@@ -933,6 +993,63 @@ async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
     )
     .await?;
     Ok(value_to_json(&unwrap_result(result_schema, result)))
+}
+
+/// Catalog of available tools, for the `describe` op the sandbox calls
+/// to build the `TOOLS.<handle>.<method>(...)` namespace (and its
+/// autocomplete). One entry per offered cap; `params` are the kwarg
+/// names a formula passes, mirroring `build_args`' arg shape.
+fn describe_tools(reg: &ToolRegistry) -> Vec<Json> {
+    let mut out: Vec<Json> = reg
+        .by_handle
+        .values()
+        .map(|entry| {
+            let methods: Vec<Json> = entry
+                .iface
+                .methods
+                .iter()
+                .map(|m| {
+                    json!({ "name": m.name, "params": method_param_names(reg, m) })
+                })
+                .collect();
+            json!({
+                "handle": entry.handle,
+                "iface": entry.interface_name,
+                "label": entry.label,
+                "methods": methods,
+            })
+        })
+        .collect();
+    // Stable order so the namespace / autocomplete don't churn.
+    out.sort_by(|a, b| a["handle"].as_str().cmp(&b["handle"].as_str()));
+    out
+}
+
+/// The kwarg names a formula passes for `method`, matching `build_args`:
+/// for the `method (req :T)` shape the names are `T`'s fields; otherwise
+/// they're the param struct's own fields.
+fn method_param_names(reg: &ToolRegistry, method: &introspect::MethodInfo) -> Vec<String> {
+    let Some(param_schema) = reg.cache.struct_schema(method.param_type_id) else {
+        return Vec::new();
+    };
+    let schema = match single_struct_field(param_schema) {
+        Some((_, inner)) => inner,
+        None => param_schema,
+    };
+    let Ok(fields) = schema.get_non_union_fields() else {
+        return Vec::new();
+    };
+    (0..fields.len())
+        .filter_map(|i| {
+            fields
+                .get(i)
+                .get_proto()
+                .get_name()
+                .ok()
+                .and_then(|n| n.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .collect()
 }
 
 /// Build the param `Value` from a JSON args object. Mirrors code-exec's
@@ -1011,17 +1128,24 @@ async fn handle_tool_conn(inner: Rc<Inner>, stream: tokio::net::UnixStream) -> R
 }
 
 async fn process_tool_line(inner: &Inner, line: &str) -> Json {
-    let call: ToolCall = match serde_json::from_str(line) {
+    let v: Json = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": format!("malformed tool line: {e}") }),
+    };
+    // Snapshot the registry (an Rc clone) and drop the borrow before any
+    // await, so a tool call never holds the RefCell across a suspension.
+    // `describe` is answered even with an empty registry (it lists none).
+    let reg = inner.registry.borrow().as_ref().cloned();
+    if v.get("op").and_then(Json::as_str) == Some("describe") {
+        let tools = reg.as_deref().map(describe_tools).unwrap_or_default();
+        return json!({ "tools": tools });
+    }
+    let Some(reg) = reg else {
+        return json!({ "error": "no tools available yet (offer a cap into this grain)" });
+    };
+    let call: ToolCall = match serde_json::from_value(v) {
         Ok(c) => c,
         Err(e) => return json!({ "error": format!("malformed tool call: {e}") }),
-    };
-    // Snapshot the registry (an Rc clone) and drop the borrow before the
-    // await, so a tool call never holds the RefCell across a suspension.
-    let reg = match inner.registry.borrow().as_ref() {
-        Some(r) => r.clone(),
-        None => {
-            return json!({ "error": "no tools available yet (offer a cap into this grain)" })
-        }
     };
     match dispatch_tool(&reg, &call).await {
         Ok(result) => json!({ "result": result }),
@@ -1140,8 +1264,9 @@ mod tests {
         }
     }
 
-    // Build a registry holding the stub under its real interface name,
-    // the way `rebuild_tools` would after a web.fetch cap was offered in.
+    // Build a registry holding the stub under the handle "web", the way
+    // `rebuild_tools` would after a web.fetch cap was offered in labelled
+    // "web".
     fn registry_with_stub() -> ToolRegistry {
         let (interface_id, schema) =
             darude_wire::schema_for_interface("web.fetch.v1").expect("known interface");
@@ -1149,16 +1274,19 @@ mod tests {
         cache.load(schema).unwrap();
         let iface = cache.interface(interface_id).unwrap();
         let client: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
-        let mut by_name = HashMap::new();
-        by_name.insert(
-            "web.fetch.v1".to_string(),
+        let mut by_handle = HashMap::new();
+        by_handle.insert(
+            "web".to_string(),
             ToolEntry {
+                handle: "web".to_string(),
                 interface_id,
+                interface_name: "web.fetch.v1".to_string(),
+                label: "web".to_string(),
                 iface,
                 hook: client.into_client_hook(),
             },
         );
-        ToolRegistry { cache, by_name }
+        ToolRegistry { cache, by_handle }
     }
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -1171,37 +1299,65 @@ mod tests {
     }
 
     #[test]
-    fn accept_tool_registers_by_interface_name() {
+    fn accept_tool_registers_by_handle() {
         // The dynamic path: a cap offered over accept_cap.v1 (carrying its
-        // CGR schema bytes) becomes callable from `=CALL("web.fetch.v1",…)`
-        // with nothing tool-specific known ahead of time.
+        // CGR schema bytes) becomes callable by the handle derived from its
+        // offer label, with nothing tool-specific known ahead of time.
         block_on(async {
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let (interface_id, schema) =
                 darude_wire::schema_for_interface("web.fetch.v1").expect("known interface");
             let client: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+            // Label "My Notes" sanitizes to the handle "my_notes".
             inner.accept_tool(
                 interface_id,
-                "src-grain".into(),
+                "My Notes".into(),
                 schema.to_vec(),
                 client.into_client_hook(),
             );
             let reg = inner.registry.borrow().as_ref().expect("registry built").clone();
             assert!(
-                reg.by_name.contains_key("web.fetch.v1"),
-                "keyed by darude interface name; got {:?}",
-                reg.by_name.keys().collect::<Vec<_>>()
+                reg.by_handle.contains_key("my_notes"),
+                "keyed by sanitized handle; got {:?}",
+                reg.by_handle.keys().collect::<Vec<_>>()
             );
-            // Re-offer (replayed grant) dedups rather than duplicating.
+            // Re-offer the same (interface, label) dedups in the stash.
             let client2: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
             inner.accept_tool(
                 interface_id,
-                "src-grain".into(),
+                "My Notes".into(),
                 Vec::new(), // schema omitted on re-send; registry falls back
                 client2.into_client_hook(),
             );
             assert_eq!(inner.stash.borrow().len(), 1, "re-offer should dedup");
+
+            // A *different* label of the same interface gets its own handle
+            // (no collision) — the multiple-same-interface case.
+            let client3: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+            inner.accept_tool(interface_id, "scratch".into(), schema.to_vec(), client3.into_client_hook());
+            let reg = inner.registry.borrow().as_ref().expect("registry built").clone();
+            let mut handles: Vec<_> = reg.by_handle.keys().cloned().collect();
+            handles.sort();
+            assert_eq!(handles, vec!["my_notes".to_string(), "scratch".to_string()]);
+
+            // describe surfaces the handle, interface, and fetch's params.
+            let tools = describe_tools(&reg);
+            let web = tools.iter().find(|t| t["handle"] == "scratch").expect("scratch in catalog");
+            assert_eq!(web["iface"], "web.fetch.v1");
+            let fetch = web["methods"].as_array().unwrap().iter()
+                .find(|m| m["name"] == "fetch").expect("fetch method");
+            let params: Vec<&str> = fetch["params"].as_array().unwrap().iter()
+                .filter_map(|p| p.as_str()).collect();
+            assert!(params.contains(&"url"), "fetch params should include url; got {params:?}");
         });
+    }
+
+    #[test]
+    fn sanitize_handle_cases() {
+        assert_eq!(sanitize_handle("My Notes").as_deref(), Some("my_notes"));
+        assert_eq!(sanitize_handle("web.fetch.v1").as_deref(), Some("web_fetch_v1"));
+        assert_eq!(sanitize_handle("  --- ").as_deref(), None);
+        assert_eq!(sanitize_handle("2pad").as_deref(), Some("t_2pad"));
     }
 
     #[test]
@@ -1212,7 +1368,7 @@ mod tests {
             // them into the method's `req` param, and unwrap_result peels
             // the single `resp` result field back off.
             let call = ToolCall {
-                iface: "web.fetch.v1".into(),
+                handle: "web".into(),
                 method: "fetch".into(),
                 args: json!({ "url": "http://example.com", "maxBytes": 1024 }),
             };
@@ -1231,7 +1387,7 @@ mod tests {
         block_on(async {
             let reg = registry_with_stub();
             let call = ToolCall {
-                iface: "nope.v1".into(),
+                handle: "nope".into(),
                 method: "x".into(),
                 args: json!({}),
             };
@@ -1245,7 +1401,7 @@ mod tests {
         block_on(async {
             let reg = registry_with_stub();
             let call = ToolCall {
-                iface: "web.fetch.v1".into(),
+                handle: "web".into(),
                 method: "nope".into(),
                 args: json!({}),
             };
@@ -1278,7 +1434,7 @@ mod tests {
             let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
             stream
                 .write_all(
-                    b"{\"iface\":\"web.fetch.v1\",\"method\":\"fetch\",\"args\":{\"url\":\"http://x\"}}\n",
+                    b"{\"handle\":\"web\",\"method\":\"fetch\",\"args\":{\"url\":\"http://x\"}}\n",
                 )
                 .await
                 .unwrap();
@@ -1303,7 +1459,7 @@ mod tests {
             // Inner with no tools captured yet → a clear error, not a hang.
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let reply =
-                process_tool_line(&inner, r#"{"iface":"web.fetch.v1","method":"fetch","args":{}}"#)
+                process_tool_line(&inner, r#"{"handle":"web","method":"fetch","args":{}}"#)
                     .await;
             assert!(
                 reply["error"].as_str().unwrap_or("").contains("no tools available"),
