@@ -211,8 +211,8 @@ pub async fn offer_cap(
     // 5. Construct the AcceptCap.accept call. The capnp method is
     // `accept(cap :OpaqueCap)`, so we fill the request's `cap`
     // field — an OpaqueCap struct — with the source's interface
-    // id, label (source grain id), inline CGR bytes, and the
-    // caretaker-wrapped cap.
+    // id, label (override / source grain display name; see above),
+    // inline CGR bytes, and the caretaker-wrapped cap.
     let (type_id, schema_bytes) =
         darude_wire::schema_for_interface(&primary_iface).ok_or_else(|| {
             anyhow!("no schema registered for interface {primary_iface}")
@@ -343,7 +343,16 @@ pub async fn replay_auto_offers_for_target(
             tracing::warn!(target = %target, source = %source, "replay: open source session: {e}");
             continue;
         }
-        let label = read_grain_id_for_instance(db, &source).unwrap_or_else(|_| source.clone());
+        // Label must match the original offer_cap default so the
+        // receiver dedups the initial delivery and this replay as one
+        // cap (the bridge keys its tool registry by label/handle). Like
+        // offer_cap: source grain's display name, else its instance id.
+        // (A user-supplied override label isn't persisted on the grant
+        // yet, so it isn't reproduced here — see offer.rs notes.)
+        let label = instance_display_name(db, &source)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| source.clone());
         let (type_id, schema_bytes) = match darude_wire::schema_for_interface(&iface) {
             Some(p) => p,
             None => {
