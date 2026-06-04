@@ -30,7 +30,7 @@ index d2728a1..268b543 100644
    return (
      <Flex
        direction="column"
-@@ -145,69 +139,35 @@ function App() {
+@@ -145,69 +139,36 @@ function App() {
        bgColor={darkMode ? "#1e1e1e" : "white"}
        color={darkMode ? "#cbcaca" : "inherit"}
      >
@@ -78,6 +78,7 @@ index d2728a1..268b543 100644
 +          options={{
 +            automaticLayout: true,
 +            fontSize: 13,
++            unicodeHighlight: { ambiguousCharacters: false },
            }}
 +          onMount={(editor) => setEditor(editor)}
          />
