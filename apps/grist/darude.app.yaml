@@ -41,10 +41,16 @@ provides:
 # powerbox grant — the owner shares a web.fetch cap into this grain, and
 # the bridge then exposes it to formulas over the tool socket. Add a row
 # here (plus a typed get in grist-bridge's TOOL_REQUIRES) per new tool.
+#
+# `optional: true` — the grain launches fine with this slot empty
+# (formulas just can't call web.fetch until it's shared in). Without it
+# the launcher would reject the launch with "requires.web unbound; pass
+# it in requiresBindings", since there's no `from:` to auto-wire it.
 requires:
   web:
     interface: web.fetch.v1
     rights: [fetch]
+    optional: true
 
 permissions:
   - owner

@@ -309,6 +309,7 @@ pub fn launch_auto_start_grains(
                 interface,
                 rights,
                 from: Some(sibling),
+                ..
             } = req
             else {
                 continue;

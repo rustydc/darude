@@ -56,6 +56,11 @@ fi
   #   - 03-darude-mathjax-webfonts: force MathJax's bundled TeX web fonts
   #     (local-font detection misfires in the framed grain, so \mathcal &
   #     friends would otherwise render as tofu boxes).
+  #   - 04-darude-note-create-race: make the fixed note's first-visit
+  #     auto-create idempotent. On a cold start the browser and the
+  #     hedgedoc-bridge both GET /note and race to create it; the loser
+  #     would otherwise see HedgeDoc's 409 "This note already exists."
+  #     Reopen the existing note instead of erroring.
   # git apply each .patch, skipping any already applied (so re-running
   # fetch.sh is idempotent), exactly like apps/rustpad/fetch.sh.
   for p in ../patches/*.patch; do
