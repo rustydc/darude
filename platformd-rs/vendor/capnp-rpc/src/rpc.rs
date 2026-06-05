@@ -71,10 +71,11 @@ use crate::{broken, local, queued};
 //     that crossed the membrane without a caretaker. That is the leak.
 //
 // So the brand alone discriminates "membraned/local" from "raw foreign
-// cap" — no per-object marker needed. When an auditor is installed and a
-// brand!=0 cap is about to be exported, we call it. It's warn-only: the
-// export still proceeds, so this changes no behavior; it just makes a
-// leak loud and located. Flip to fail-closed once the log is clean.
+// cap" — no per-object marker needed. When a brand!=0 non-caretaker cap
+// is about to be exported, the tripwire fails closed: it notifies the
+// installed auditor (so the leak is loud and located) AND refuses the
+// export, substituting a broken cap so the peer receives a clean error
+// on use rather than a live, unrevocable, unaudited reference.
 //
 // Process-gated by installation: `platformd` calls `set_membrane_auditor`
 // at startup; grains link the same crate but never install one, so the
@@ -94,8 +95,9 @@ static MEMBRANE_AUDITOR: OnceLock<fn(&MembraneAuditEvent)> = OnceLock::new();
 
 /// Install the Darude membrane export auditor. Called once by the
 /// platform process at startup; grains never call it, so the tripwire is
-/// platformd-only. Warn-mode: the auditor is notified but the export is
-/// not blocked. Idempotent — a second call is ignored.
+/// platformd-only. The auditor is notified when a leak is detected; the
+/// export itself is refused regardless (fail-closed) at the call site in
+/// `write_descriptor`. Idempotent — a second call is ignored.
 pub fn set_membrane_auditor(f: fn(&MembraneAuditEvent)) {
     let _ = MEMBRANE_AUDITOR.set(f);
 }
@@ -111,8 +113,9 @@ fn membrane_export_is_leak(brand: usize, has_caretaker: bool) -> bool {
     brand != 0 && !has_caretaker
 }
 
-/// Warn-mode dispatch: notify the installed auditor (if any) when an
-/// export looks like a raw-cap leak. Never blocks the export.
+/// Notify the installed auditor (if any) when an export looks like a
+/// raw-cap leak. The blocking decision is made separately at the call
+/// site (via `membrane_export_is_leak`); this only surfaces the event.
 fn audit_membrane_export(brand: usize, has_caretaker: bool, ptr: usize) {
     if membrane_export_is_leak(brand, has_caretaker) {
         if let Some(auditor) = MEMBRANE_AUDITOR.get() {
@@ -1511,14 +1514,25 @@ impl<VatId> ConnectionState<VatId> {
             };
             Ok(result)
         } else {
-            // Darude membrane export audit (warn-only; the export still
-            // proceeds). `inner` is foreign to this connection; see
-            // `audit_membrane_export` for the brand-based leak rule.
-            audit_membrane_export(
-                inner.get_brand(),
-                inner.darude_caretaker_id().is_some(),
-                inner.get_ptr(),
-            );
+            // Darude membrane export tripwire (fail-closed). `inner` is
+            // foreign to this connection; see `audit_membrane_export` for
+            // the brand-based leak rule. A raw, non-membraned cap crossing
+            // the membrane is refused: we notify the auditor and substitute
+            // a broken cap, so the peer gets a clean error on use instead of
+            // a live, unrevocable, unaudited reference. The broken cap is
+            // brand 0 (platformd-local), so re-exporting it does not
+            // re-trip the wire.
+            let has_caretaker = inner.darude_caretaker_id().is_some();
+            let brand = inner.get_brand();
+            audit_membrane_export(brand, has_caretaker, inner.get_ptr());
+            if membrane_export_is_leak(brand, has_caretaker) {
+                let blocked = crate::broken::new_cap(Error::failed(format!(
+                    "membrane: refused to export a non-membraned capability \
+                     (brand {brand:#x}) — a raw cap crossed the membrane \
+                     without a caretaker beneath it"
+                )));
+                return Self::write_descriptor(state, blocked, descriptor);
+            }
             let ptr = inner.get_ptr();
             let contains_key = state.exports_by_cap.borrow().contains_key(&ptr);
             if contains_key {
@@ -3381,7 +3395,7 @@ mod membrane_audit_tests {
         assert!(!membrane_export_is_leak(0x5ad, true));
     }
 
-    // ---- the warn-mode dispatch (auditor wiring) --------------------
+    // ---- the auditor dispatch (notification wiring) -----------------
     //
     // The auditor is a process-global OnceLock. This crate has no other
     // unit tests that drive `audit_membrane_export`, and integration

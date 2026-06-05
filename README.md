@@ -218,14 +218,16 @@ no schema knowledge: a platform-local object — a broker caretaker, or a
 platform service handed out raw by design (`spawn`/`schedule`/…) — has
 brand `0`; a cap hosted by *another* grain connection, being forwarded
 raw, has a non-zero brand. The latter is exactly a cap that crossed the
-membrane without a caretaker beneath it. A process-global auditor
-(installed only by platformd, never by grains) is notified when one is
-about to be exported. It runs **warn-only** today — it logs at `error`
-level and the export still proceeds — so it changes no behavior while it
-proves out against the e2e suite; the intended endpoint is to fail
-closed. The point is to turn "the membrane is only as good as its most
-careless wrapping site" from a property you *audit for* into one a missed
-site can no longer hide.
+membrane without a caretaker beneath it. When one is about to be exported,
+the tripwire **fails closed**: a process-global auditor (installed only by
+platformd, never by grains) is notified — it logs at `error` level so the
+leak is loud and located — and the export is *refused*. The raw cap is
+replaced with a broken capability, so the grain receives a clean error on
+use instead of a live, unrevocable, unaudited reference. The point is to
+turn "the membrane is only as good as its most careless wrapping site"
+from a property you *audit for* into one a missed site cannot produce: a
+forgotten wrapping site now yields a dead cap and a logged error, never a
+silent leak.
 
 ### Honest caveats
 
