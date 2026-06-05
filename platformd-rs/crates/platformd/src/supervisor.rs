@@ -595,7 +595,8 @@ impl Supervisor {
     /// the process, drops it from the supervisor + snapshot, severs
     /// every capability into or out of it (transitive — grantees and
     /// share-link redemptions lose access), physically purges its
-    /// secrets and on-disk state, then flips `deleted_at` instead of
+    /// on-disk state (including any provider's grain-private API key),
+    /// then flips `deleted_at` instead of
     /// removing the row. The tombstone (plus the kept objects/owner
     /// rows and severed-not-deleted caps) keeps the append-only audit
     /// + capability history resolving the grain's name. The data is

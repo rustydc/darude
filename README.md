@@ -44,7 +44,7 @@ third-party apps.
 
 | Layer | Where |
 | --- | --- |
-| Control-plane store (SQLite: objects, packages, instances, capabilities, audit, secrets, sturdy refs, triggers) | `platformd-rs/crates/broker` |
+| Control-plane store (SQLite: objects, packages, instances, capabilities, audit, sturdy refs, triggers) | `platformd-rs/crates/broker` |
 | The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
 | Supervisor (spawns grains under bwrap, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
@@ -242,8 +242,8 @@ See `docs/plan.md` for the full deferred-work list and threat model.
               ┌─────────────┐      control.sqlite       ┌────────────────────┐
               │  platformd  │◄───── objects, packages,  │ shell UI  /shell/  │
               │  (axum +    │       instances, caps,    │ proxy  /app/<id>/  │
-              │   LocalSet) │       audit, secrets,     └────────────────────┘
-              └──────┬──────┘       sturdy refs, triggers
+              │   LocalSet) │       audit, sturdy refs, └────────────────────┘
+              └──────┬──────┘       triggers
                      │
                      ▼
    ┌───────────────────────────────────────────┐   ┌──────────────┐
