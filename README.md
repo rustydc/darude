@@ -241,10 +241,14 @@ first-party apps. It is *not* VM-grade isolation, and:
   already a caretaker is recognized and left untouched (no
   double-wrapping); an interface the platform can't introspect is
   *refused*, not forwarded raw (fail closed). Three honest residuals
-  remain: a cap inside a bare `List(Capability)` can't be re-wrapped
-  (no current schema uses one — such a call is refused, not leaked);
-  each crossing mints a fresh broker child row with no dedup, so a hot
-  path returning a new cap every call would grow the table; and a
+  remain: a cap hidden inside a `List(AnyPointer)` can't be re-wrapped
+  (`AnyPointer` is untyped, so the dynamic API can't tell a cap pointer
+  from a struct or list — such a call is refused, not leaked; no current
+  schema uses one, and typed `List(Capability)` *is* re-wrapped element
+  by element); crossings are deduped by cap identity (the same handle
+  recrossing a caretaker reuses one child row), but a cap that is
+  genuinely new on every call still mints a fresh row, so a hot path
+  returning a distinct cap each time would grow the table; and a
   returned ("captured") cap is valid only for the provider session that
   produced it unless it implements `Persistent`.
 - **Egress is mediated by a per-grain forward proxy.** A process grain
@@ -261,8 +265,15 @@ first-party apps. It is *not* VM-grade isolation, and:
   allowlisting only (no per-path/content DLP); and **compose grains**
   (immich) still keep host networking — rootless podman owns their netns
   — so the proxy doesn't yet cover them.
-- **Secrets are plaintext at rest** in the control DB. OS-keychain
-  sealing is deferred; the column is honestly *not* called "encrypted".
+- **Secrets are plaintext at rest** in the grain that holds them. An API
+  key lives only in its provider grain's private state dir (a plaintext
+  `openai_key` file), bind-mounted into that grain's sandbox and reachable
+  by nothing else — not the chat grain, not the enforcer, not the control
+  plane (the `secrets` table is gone; keys are never seeded from the
+  platform environment). What's deferred is *encryption* of that state:
+  at-rest sealing (TPM/KMS or an operator passphrase) is not yet wired, so
+  the protection today is sandbox mount isolation, not crypto. The threat
+  this leaves open is a stolen disk / leaked backup, not a live grain.
 - **Linux only.** bubblewrap is the sandbox; macOS needs a Linux VM.
 - **Single node.** Cross-node capability handoff is deferred;
   single-node delegation and attenuated subagents are core.
