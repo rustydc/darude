@@ -126,9 +126,30 @@ impl Inner {
     /// …)` / `TOOLS.notes.appendText(…)`), so two caps of the *same*
     /// interface offered under different labels get distinct handles and
     /// no longer collide.
+    ///
+    /// When several caps *share* a base handle — the common case is one
+    /// grain offering several different interfaces, which all carry that
+    /// grain's name as their label — we qualify each with its interface
+    /// name (`docs_web_fetch_v1` / `docs_grist_v1`) rather than suffixing
+    /// numerically (`docs` / `docs2`). That keeps handles stable across
+    /// restarts (a pure function of label + interface, not stash order)
+    /// and tells the formula author which cap is which. A per-offer
+    /// override label remains the clean way to pick your own name.
     fn rebuild_tools(&self) {
         let cache = SchemaCache::new();
-        let mut by_handle: HashMap<String, ToolEntry> = HashMap::new();
+
+        // Pass 1: load + introspect each stashed cap, deriving its base
+        // handle (sanitized offer label, else interface name). Skips caps
+        // whose schema won't load/introspect.
+        struct Resolved {
+            interface_id: u64,
+            interface_name: String,
+            label: String,
+            iface: InterfaceInfo,
+            hook: Box<dyn ClientHook>,
+            base: String,
+        }
+        let mut resolved: Vec<Resolved> = Vec::new();
         for t in self.stash.borrow().iter() {
             // Schema bytes are needed to dispatch; prefer the inline CGR,
             // fall back to the wire registry for built-in interfaces.
@@ -152,23 +173,45 @@ impl Inner {
             };
             let interface_name = darude_wire::interface_name_for_id(t.interface_id)
                 .unwrap_or_else(|| interface_short_name(&cache, t.interface_id));
-            // Handle from the offer label, falling back to the interface
-            // name when the label is empty or sanitizes to nothing.
             let base = sanitize_handle(&t.label)
                 .unwrap_or_else(|| sanitize_handle(&interface_name).unwrap_or_else(|| "tool".into()));
-            // Dedup: the stash already replaces same-(interface,label)
-            // re-offers, so a clash here is two *different* offers landing
-            // on the same handle — suffix the newcomer rather than clobber.
-            let handle = uniquify(&base, &by_handle);
+            resolved.push(Resolved {
+                interface_id: t.interface_id,
+                interface_name,
+                label: t.label.clone(),
+                iface,
+                hook: t.hook.add_ref(),
+                base,
+            });
+        }
+
+        // How many caps share each base handle?
+        let mut base_counts: HashMap<String, usize> = HashMap::new();
+        for r in &resolved {
+            *base_counts.entry(r.base.clone()).or_default() += 1;
+        }
+
+        // Pass 2: assign final handles — qualify shared bases by interface.
+        let mut by_handle: HashMap<String, ToolEntry> = HashMap::new();
+        for r in resolved {
+            let candidate = if base_counts.get(&r.base).copied().unwrap_or(0) > 1 {
+                sanitize_handle(&format!("{}_{}", r.base, r.interface_name))
+                    .unwrap_or_else(|| r.base.clone())
+            } else {
+                r.base.clone()
+            };
+            // Final guard against any residual clash (e.g. two caps that
+            // sanitize identically even after qualifying).
+            let handle = uniquify(&candidate, &by_handle);
             by_handle.insert(
                 handle.clone(),
                 ToolEntry {
                     handle,
-                    interface_id: t.interface_id,
-                    interface_name,
-                    label: t.label.clone(),
-                    iface,
-                    hook: t.hook.add_ref(),
+                    interface_id: r.interface_id,
+                    interface_name: r.interface_name,
+                    label: r.label,
+                    iface: r.iface,
+                    hook: r.hook,
                 },
             );
         }
@@ -1349,6 +1392,38 @@ mod tests {
             let params: Vec<&str> = fetch["params"].as_array().unwrap().iter()
                 .filter_map(|p| p.as_str()).collect();
             assert!(params.contains(&"url"), "fetch params should include url; got {params:?}");
+        });
+    }
+
+    #[test]
+    fn same_grain_multiple_interfaces_qualify_by_iface() {
+        // One grain offering two *different* interfaces carries the same
+        // label on both. They must not collapse or get opaque numeric
+        // suffixes — each is qualified by interface, stable + distinct.
+        block_on(async {
+            let inner = Rc::new(Inner::new("doc".into()).unwrap());
+            let (web_id, web_schema) =
+                darude_wire::schema_for_interface("web.fetch.v1").expect("web schema");
+            let (grist_id, grist_schema) =
+                darude_wire::schema_for_interface("grist.v1").expect("grist schema");
+            // Hooks aren't dispatched in this test; reuse a stub for both.
+            let h1: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+            let h2: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+            inner.accept_tool(web_id, "Docs".into(), web_schema.to_vec(), h1.into_client_hook());
+            inner.accept_tool(grist_id, "Docs".into(), grist_schema.to_vec(), h2.into_client_hook());
+
+            let reg = inner.registry.borrow().as_ref().expect("registry").clone();
+            let mut handles: Vec<_> = reg.by_handle.keys().cloned().collect();
+            handles.sort();
+            assert_eq!(handles.len(), 2, "expected two distinct handles; got {handles:?}");
+            // Both qualified by interface — neither is the bare "docs" nor a
+            // bare numeric suffix.
+            assert!(
+                handles.iter().all(|h| h.starts_with("docs_") && !h.ends_with('2')),
+                "handles should be interface-qualified; got {handles:?}"
+            );
+            assert!(reg.by_handle.values().any(|e| e.interface_name == "web.fetch.v1"));
+            assert!(reg.by_handle.values().any(|e| e.interface_name == "grist.v1"));
         });
     }
 

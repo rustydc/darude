@@ -387,7 +387,12 @@ handle is what lets two caps of the same interface coexist.
   (`sanitize_handle(label)`, falling back to the interface name), so a
   formula addresses a cap as `TOOLS.<handle>` / `CALL("<handle>", …)` and
   two caps of the same interface offered under different labels don't
-  collide. Dispatch is generic via introspection. Adding a tool =
+  collide. When several caps share a base handle — typically one grain
+  offering several interfaces, all labelled with that grain's name — each
+  is qualified by interface (`docs_web_fetch_v1` / `docs_grist_v1`) rather
+  than numbered, so handles stay stable and self-describing; a per-offer
+  override label is the clean way to pick your own. Dispatch is generic
+  via introspection. Adding a tool =
   **nothing** in the bridge or manifest; the owner just offers the cap in.
   The bridge also answers a `{"op":"describe"}` line on the tool socket
   with the handle/method/param catalog that drives the `TOOLS` namespace
