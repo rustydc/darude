@@ -3,7 +3,7 @@
 Real HedgeDoc 1.10.8 (the actively maintained successor to CodiMD)
 packaged as a darude grain. Same approach as `apps/rustpad` and
 `apps/wave`: vendor an unmodified upstream release and wrap it in a small
-`start.sh`. The only source changes are two small patches.
+`start.sh`. The only source changes are a few small patches.
 
 ## What's vendored
 
@@ -17,6 +17,9 @@ lists `upstream/`):
 | `start.sh`                        | sandbox launcher: lo-up, generate config, run, socat bridge             |
 | `patches/00-darude-display-name.patch`   | use the proxy's `X-Darude-Display-Name` as the anonymous editor name |
 | `patches/01-darude-single-document.patch` | redirect the grain root to one fixed note (no welcome page)        |
+| `patches/02-darude-no-new-note.patch`     | hide "+ New" / 403 `/new` but still auto-create the fixed note     |
+| `patches/03-darude-mathjax-webfonts.patch`| force MathJax's bundled TeX web fonts (no tofu boxes in the frame) |
+| `patches/04-darude-note-create-race.patch`| reopen the fixed note instead of 409 when first-visit creates race |
 
 Build it with `apps/hedgedoc/fetch.sh` on the host before launching the
 grain.

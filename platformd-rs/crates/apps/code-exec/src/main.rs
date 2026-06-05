@@ -42,6 +42,7 @@ use capnp_rpc::pry;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::code_exec_v1;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::tool_names::HandleAllocator;
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -86,6 +87,11 @@ struct InjectedCap {
 struct CapSet {
     cache: SchemaCache,
     caps: RefCell<Vec<InjectedCap>>,
+    /// Shared handle allocation — same rule the agent (LLM tools) and
+    /// Grist formulas use, so a cap is named consistently across surfaces.
+    /// Static `requires` caps reserve their fixed name; per-call and
+    /// returned caps are `assign`ed (collisions qualified by interface).
+    allocator: RefCell<HandleAllocator>,
     /// Interface id → CGR bytes for every interface we've loaded.
     /// Lets `try_register_returned_cap` look up bytes for a cap
     /// returned by a method call (we know its interface_id; we need
@@ -99,6 +105,7 @@ impl CapSet {
             cache: SchemaCache::new(),
             caps: RefCell::new(Vec::new()),
             schemas_by_id: RefCell::new(HashMap::new()),
+            allocator: RefCell::new(HandleAllocator::new()),
         }
     }
 
@@ -112,6 +119,9 @@ impl CapSet {
         self.cache.load(schema)?;
         let iface = self.cache.interface(interface_id)?;
         self.schemas_by_id.borrow_mut().insert(interface_id, schema.to_vec());
+        // Fixed name (compile-time known); reserve it so per-call/returned
+        // caps don't later collide with it.
+        self.allocator.borrow_mut().reserve(monty_name);
         self.caps.borrow_mut().push(InjectedCap {
             name: monty_name.to_string(),
             hook,
@@ -129,24 +139,27 @@ impl CapSet {
     /// per-call additions.
     fn add_with_schema(
         &self,
-        monty_name: &str,
+        label: Option<&str>,
         interface_id: u64,
         hook: Box<dyn ClientHook>,
         schema_bytes: &[u8],
-    ) -> Result<()> {
+    ) -> Result<String> {
         if !schema_bytes.is_empty() {
             self.cache.load(schema_bytes)?;
             self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.to_vec());
         }
         let iface = self.cache.interface(interface_id)?;
+        // Shared naming (same as the agent / Grist): the offer label, else
+        // the interface name; collisions qualified by interface.
+        let name = self.allocator.borrow_mut().assign(label, &self.cache, interface_id);
         self.caps.borrow_mut().push(InjectedCap {
-            name: monty_name.to_string(),
+            name: name.clone(),
             hook,
             interface_id,
             iface,
             schema_bytes: schema_bytes.to_vec(),
         });
-        Ok(())
+        Ok(name)
     }
 
     /// Try to register a cap returned by a method dispatch. Looks up
@@ -166,7 +179,7 @@ impl CapSet {
         // Load (idempotent if already in cache).
         self.cache.load(&schema_bytes).ok()?;
         let iface = self.cache.interface(interface_id).ok()?;
-        let name = interface_short_name(&self.cache, interface_id);
+        let name = self.allocator.borrow_mut().assign(None, &self.cache, interface_id);
         let mut caps = self.caps.borrow_mut();
         let handle = caps.len() as u64;
         self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.clone());
@@ -190,30 +203,6 @@ impl CapSet {
             .map(|(i, c)| cap_dataclass(&c.name, i as u64))
             .collect()
     }
-}
-
-/// Best-effort short name for the interface: the segment after the
-/// last `:` in the schema's display name (e.g.
-/// "text-writer.capnp:TextWriter" → "TextWriter"). Used as the
-/// Monty dataclass type name for caps registered mid-script.
-fn interface_short_name(cache: &SchemaCache, interface_id: u64) -> String {
-    let Some(node) = cache.loader().get_node(interface_id) else {
-        return "cap".to_string();
-    };
-    let Ok(name) = node.get_display_name() else {
-        return "cap".to_string();
-    };
-    let Ok(s) = name.to_str() else {
-        return "cap".to_string();
-    };
-    let prefix = node.get_display_name_prefix_length() as usize;
-    if prefix > 0 && prefix <= s.len() {
-        return s[prefix..].to_string();
-    }
-    if let Some(pos) = s.rfind(':') {
-        return s[pos + 1..].to_string();
-    }
-    s.to_string()
 }
 
 /// A statically-required cap held by the grain between calls. We
@@ -285,11 +274,14 @@ impl code_exec_v1::Server for CodeExec {
                 }
             };
             let hook = carrier.into_client_hook();
-            let name = if label.is_empty() { format!("cap{i}") } else { label };
-            if let Err(e) = set.add_with_schema(&name, interface_id, hook, &schema_bytes) {
+            // The handle (Monty global name) is derived by the shared
+            // allocator from the offer label (sanitized), else the
+            // interface — consistent with the agent and Grist surfaces.
+            let label_opt = (!label.is_empty()).then_some(label.as_str());
+            if let Err(e) = set.add_with_schema(label_opt, interface_id, hook, &schema_bytes) {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error(&format!("code-exec: tools[{i}] (`{name}`): {e}"));
+                resp.set_error(&format!("code-exec: tools[{i}] (`{label}`): {e}"));
                 return Promise::ok(());
             }
         }

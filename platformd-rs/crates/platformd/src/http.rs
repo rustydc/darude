@@ -1741,6 +1741,7 @@ async fn route_share_instance(
         logical: None,
         display_tag: body.tag.clone(),
                     offerer_username: None,
+                    offer_label: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

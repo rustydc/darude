@@ -1,5 +1,5 @@
 diff --git a/app/common/Triggers-ti.ts b/app/common/Triggers-ti.ts
-index b07a625..b040d2c 100644
+index b07a625..4c7d01b 100644
 --- a/app/common/Triggers-ti.ts
 +++ b/app/common/Triggers-ti.ts
 @@ -127,7 +127,7 @@ export const WebhookUsage = t.iface([], {
@@ -17,7 +17,7 @@ index b07a625..b040d2c 100644
  
 +export const CapAction = t.iface(["ActionBase"], {
 +  "type": t.lit("tool"),
-+  "iface": "string",
++  "handle": "string",
 +  "method": "string",
 +  "args": t.opt("object"),
 +});
@@ -34,7 +34,7 @@ index b07a625..b040d2c 100644
    TriggerPatchFields,
    TriggerAddRequest,
 diff --git a/app/common/Triggers.ts b/app/common/Triggers.ts
-index d927985..1fcc6f2 100644
+index d927985..391edd6 100644
 --- a/app/common/Triggers.ts
 +++ b/app/common/Triggers.ts
 @@ -135,7 +135,7 @@ export interface WebhookUsage {
@@ -60,7 +60,7 @@ index d927985..1fcc6f2 100644
 + */
 +export interface CapAction extends ActionBase {
 +  type: "tool";
-+  iface: string;  // e.g. "web.fetch.v1"
++  handle: string; // shared-cap handle, e.g. "web" or "notes"
 +  method: string; // e.g. "fetch"
 +  // String arg values of the form "$ColId" are substituted per-row from
 +  // the triggering record (mirroring Grist's $col convention).
@@ -77,7 +77,7 @@ index d927985..1fcc6f2 100644
  
  /** Fields accepted when creating a new trigger. */
 diff --git a/app/server/lib/ActiveDoc.ts b/app/server/lib/ActiveDoc.ts
-index 27c676c..1c30249 100644
+index 27c676c..05db9a8 100644
 --- a/app/server/lib/ActiveDoc.ts
 +++ b/app/server/lib/ActiveDoc.ts
 @@ -466,6 +466,12 @@ export class ActiveDoc extends EventEmitter {
@@ -93,8 +93,18 @@ index 27c676c..1c30249 100644
  
      this._triggers = new DocTriggers(this, actionRoute);
      this._requests = new DocRequests(this);
+@@ -3426,6 +3432,9 @@ export class ActiveDoc extends EventEmitter {
+       sandboxOptions: {
+         exports: {
+           request: (key: string, args: SandboxRequest) => this._requests.handleSingleRequestWithCache(key, args),
++          // darude: synchronous catalog of tool caps shared into this grain,
++          // for the sandbox's TOOLS.<handle> namespace + autocomplete.
++          getDarudeToolCatalog: () => this._requests.getToolCatalog(),
+           guessColInfo,
+           convertFromColumn,
+         },
 diff --git a/app/server/lib/Requests.ts b/app/server/lib/Requests.ts
-index 30a9bc1..e3eaad9 100644
+index 30a9bc1..18e6bec 100644
 --- a/app/server/lib/Requests.ts
 +++ b/app/server/lib/Requests.ts
 @@ -1,10 +1,14 @@
@@ -137,7 +147,7 @@ index 30a9bc1..e3eaad9 100644
      try {
        const result = await fse.readJSON(cachePath);
        result.content = Buffer.from(result.content, "base64");
-@@ -106,6 +128,115 @@ export class DocRequests {
+@@ -106,6 +128,133 @@ export class DocRequests {
        return { error: String(e) };
      }
    }
@@ -153,7 +163,7 @@ index 30a9bc1..e3eaad9 100644
 +    }
 +    try {
 +      log.rawInfo("Handling sandbox tool call", {
-+        iface: tool.iface, method: tool.method, docId: this._activeDoc.docName,
++        handle: tool.handle, method: tool.method, docId: this._activeDoc.docName,
 +      });
 +      return await callToolSocket(sockPath, tool);
 +    } catch (e) {
@@ -173,20 +183,35 @@ index 30a9bc1..e3eaad9 100644
 +      return;
 +    }
 +    for (const event of events) {
-+      const { iface, method } = event.action;
++      const { handle, method } = event.action;
 +      const args = resolveToolArgs(event.action.args || {}, event.payload);
 +      try {
-+        const reply = await callToolSocket(sockPath, { iface, method, args });
++        const reply = await callToolSocket(sockPath, { handle, method, args });
 +        if (reply.error) {
-+          log.warn(`Tool action ${iface}.${method} failed: ${reply.error}`);
++          log.warn(`Tool action ${handle}.${method} failed: ${reply.error}`);
 +        } else {
 +          log.rawInfo("Delivered tool action", {
-+            iface, method, docId: this._activeDoc.docName, trigger: event.triggerLabel,
++            handle, method, docId: this._activeDoc.docName, trigger: event.triggerLabel,
 +          });
 +        }
 +      } catch (e) {
-+        log.warn(`Tool action ${iface}.${method} errored: ${e}`);
++        log.warn(`Tool action ${handle}.${method} errored: ${e}`);
 +      }
++    }
++  }
++
++  // darude: return the catalog of tools shared into this grain, for the
++  // sandbox's `getDarudeToolCatalog` external (drives the TOOLS namespace
++  // + autocomplete). Asks the bridge to `describe` its live registry.
++  public async getToolCatalog(): Promise<any[]> {
++    const sockPath = process.env.DARUDE_GRIST_TOOL_SOCK;
++    if (!sockPath) { return []; }
++    try {
++      const reply: any = await callToolSocket(sockPath, { op: "describe" });
++      return Array.isArray(reply?.tools) ? reply.tools : [];
++    } catch (e) {
++      log.warn(`getToolCatalog failed: ${e}`);
++      return [];
 +    }
 +  }
 +}
@@ -216,7 +241,10 @@ index 30a9bc1..e3eaad9 100644
 +}
 +
 +interface ToolRequest {
-+  iface: string;
++  // darude: the tool's handle (offer label / source-grain name). The
++  // bridge keys its registry by handle, so two caps of the same interface
++  // shared under different labels stay distinct.
++  handle: string;
 +  method: string;
 +  args: any;
 +}
@@ -224,7 +252,7 @@ index 30a9bc1..e3eaad9 100644
 +// Send one newline-delimited JSON request to the bridge tool socket and
 +// read one newline-delimited JSON reply. One connection per call keeps
 +// the protocol trivial; the bridge dispatches each line independently.
-+function callToolSocket(sockPath: string, payload: ToolRequest): Promise<ToolResponse> {
++function callToolSocket(sockPath: string, payload: object): Promise<ToolResponse> {
 +  return new Promise((resolve, reject) => {
 +    const conn = net.createConnection(sockPath);
 +    let buf = "";
@@ -253,7 +281,7 @@ index 30a9bc1..e3eaad9 100644
  }
  
  interface SuccessfulResponse {
-@@ -120,4 +251,10 @@ interface RequestError {
+@@ -120,4 +269,10 @@ interface RequestError {
    error: string;
  }
  
@@ -330,10 +358,10 @@ index cc7ada7..a3ed6a6 100644
      if key in self._request_responses:
        # This formula is being reevaluated in a RespondToRequests action, and the response is ready.
 diff --git a/sandbox/grist/functions/info.py b/sandbox/grist/functions/info.py
-index 05dbe89..eef0c2f 100644
+index 05dbe89..0b85613 100644
 --- a/sandbox/grist/functions/info.py
 +++ b/sandbox/grist/functions/info.py
-@@ -742,6 +742,63 @@ class HTTPError(Exception):
+@@ -742,6 +742,192 @@ class HTTPError(Exception):
    pass
  
  
@@ -341,10 +369,13 @@ index 05dbe89..eef0c2f 100644
 +  pass
 +
 +
-+def CALL(interface, method, args=None, write=False):
++def CALL(handle, method, args=None, write=False):
 +  """
-+  Call a darude tool capability granted to this document's grain and
-+  return its result.
++  Call a tool capability shared into this document and return its result.
++
++  `handle` names the shared cap (the offer label / source grain name —
++  see `TOOLS` and `LISTTOOLS`). Prefer the `TOOLS.<handle>.<method>(...)`
++  surface in formulas; `CALL` is the underlying primitive.
 +
 +  Like `REQUEST()`, the call is delegated to the trusted host
 +  (grist-bridge) — the formula sandbox has no network or capabilities
@@ -365,12 +396,12 @@ index 05dbe89..eef0c2f 100644
 +  docs/grist-tool-surface.md.
 +
 +      # read (cell formula):
-+      CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
++      CALL("web", "fetch", {"url": "https://example.com"})
 +      # write (trigger formula on new records):
-+      CALL("mail.v1", "send", {"to": $Email}, write=True)
++      CALL("mailer", "send", {"to": $Email}, write=True)
 +  """
 +  engine = docmodel.global_docmodel._engine
-+  request = {"iface": interface, "method": method, "args": args or {}}
++  request = {"handle": handle, "method": method, "args": args or {}}
 +  # Identical calls share a key, so within one calculation they dedupe and
 +  # the host performs the underlying capability call at most once.
 +  key = "tool:" + hashlib.sha256(
@@ -394,15 +425,141 @@ index 05dbe89..eef0c2f 100644
 +  return response.get("result")
 +
 +
++# --- darude: tool namespace (TOOLS.<handle>.<method>(arg=...)) ----------
++#
++# A live, schema-aware namespace over the caps shared into this document.
++# Unlike a baked-in list, it resolves names dynamically: `TOOLS.notes`
++# and its methods come from the catalog the host introspects from the
++# *currently* offered caps, so a cap shared mid-session is usable at once
++# (no usercode rebuild). Each method proxy carries a real
++# `inspect.signature` built from the cap's schema, so Grist's autocomplete
++# offers the handles, methods, and kwarg names.
++#
++# The catalog is fetched synchronously from the host (grist-bridge holds
++# the caps + schemas). Tests override `_tool_catalog_provider`.
++
++def _fetch_tool_catalog():
++  import sandbox  # module-level call_external, as engine.py uses
++  try:
++    cat = sandbox.call_external("getDarudeToolCatalog")
++  except Exception:
++    return []
++  return cat if isinstance(cat, list) else []
++
++# Indirection so tests can inject a catalog without a live host.
++_tool_catalog_provider = _fetch_tool_catalog
++
++
++def set_tool_catalog_for_test(provider):
++  """Test hook: override the catalog source (or pass None to reset)."""
++  global _tool_catalog_provider
++  _tool_catalog_provider = provider or _fetch_tool_catalog
++
++
++def _tool_catalog():
++  cat = _tool_catalog_provider()
++  return cat if isinstance(cat, list) else []
++
++
++def LISTTOOLS():
++  """
++  List the tool capabilities shared into this document.
++
++  Returns a list of dicts: {"handle", "iface", "label", "methods": [
++  {"name", "params": [...]}, ...]}. Use the handle with `TOOLS.<handle>`
++  or `CALL(handle, method, args)`.
++  """
++  return _tool_catalog()
++
++
++class _ToolMethod(object):
++  """One method of a shared cap. Calling it issues a deferred CALL."""
++  def __init__(self, handle, method, params):
++    self._handle = handle
++    self._method = method
++    self.__name__ = str(method)
++    self.__qualname__ = "TOOLS.%s.%s" % (handle, method)
++    # A real signature so autocomplete shows the kwargs (+ write= for the
++    # side-effecting trigger-formula form).
++    import inspect
++    kw = inspect.Parameter.KEYWORD_ONLY
++    sig_params = [inspect.Parameter(str(p), kw) for p in params]
++    sig_params.append(inspect.Parameter("write", kw, default=False))
++    self.__signature__ = inspect.Signature(sig_params)
++    self.__doc__ = (
++        "Call %s.%s on a capability shared into this document.\n\n"
++        "Keyword args are the call parameters; pass write=True for a "
++        "side-effecting call in a trigger formula." % (handle, method))
++
++  def __call__(self, write=False, **kwargs):
++    return CALL(self._handle, self._method, kwargs, write=write)
++
++
++class _ToolHandle(object):
++  """A shared cap addressed by handle; its attributes are its methods."""
++  def __init__(self, handle, methods):
++    self._handle = handle
++    self._methods = methods  # {method_name: [param_name, ...]}
++
++  def __dir__(self):
++    return list(self._methods.keys())
++
++  def __getattr__(self, name):
++    if name.startswith("_"):
++      raise AttributeError(name)
++    if name not in self._methods:
++      raise AttributeError("tool %r has no method %r" % (self._handle, name))
++    return _ToolMethod(self._handle, name, self._methods[name])
++
++
++class _Tools(object):
++  """
++  Capabilities shared into this document, addressed by handle:
++
++      TOOLS.notes.appendText(text="hello")          # read/idempotent
++      TOOLS.mailer.send(to=$Email, write=True)      # side-effecting
++
++  `dir(TOOLS)` (and editor autocomplete) lists the available handles;
++  `LISTTOOLS()` returns the full catalog with methods and parameters.
++  """
++  def _catalog_map(self):
++    out = {}
++    for t in _tool_catalog():
++      if not isinstance(t, dict) or "handle" not in t:
++        continue
++      methods = {}
++      for m in t.get("methods", []):
++        methods[m["name"]] = list(m.get("params", []))
++      out[t["handle"]] = methods
++    return out
++
++  def __dir__(self):
++    return list(self._catalog_map().keys())
++
++  def __getattr__(self, name):
++    if name.startswith("_"):
++      raise AttributeError(name)
++    cat = self._catalog_map()
++    if name not in cat:
++      raise AttributeError("no tool %r shared into this document" % name)
++    return _ToolHandle(name, cat[name])
++
++  def __getitem__(self, name):
++    return self.__getattr__(name)
++
++
++TOOLS = _Tools()
++
++
  class Response(object):
    """
    Similar to the Response class from the `requests` library.
 diff --git a/sandbox/grist/test_tool_calls.py b/sandbox/grist/test_tool_calls.py
 new file mode 100644
-index 0000000..d642e29
+index 0000000..51b2ed5
 --- /dev/null
 +++ b/sandbox/grist/test_tool_calls.py
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,194 @@
 +# coding=utf-8
 +#
 +# darude: data-engine tests for the CALL() tool-call formula function.
@@ -436,7 +593,7 @@ index 0000000..d642e29
 +    # dedupes it to a single request that both cells depend on.
 +    out_actions = self.modify_column(
 +        "Table1", "A",
-+        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++        formula="CALL('web', 'fetch', {'url': 'http://x'})")
 +
 +    self.assertEqual(len(out_actions.requests), 1)
 +    key = list(out_actions.requests)[0]
@@ -444,7 +601,7 @@ index 0000000..d642e29
 +    req = out_actions.requests[key]
 +    # The request is tagged for the bridge, not an HTTP fetch.
 +    self.assertEqual(req["_grist_tool"], {
-+      "iface": "web.fetch.v1",
++      "handle": "web",
 +      "method": "fetch",
 +      "args": {"url": "http://x"},
 +    })
@@ -474,7 +631,7 @@ index 0000000..d642e29
 +    # per row rather than being deduped across the batch.
 +    out_actions = self.modify_column(
 +        "Table1", "A",
-+        formula="CALL('x.v1', 'do', {'n': 1}, write=True)")
++        formula="CALL('x', 'do', {'n': 1}, write=True)")
 +
 +    self.assertEqual(len(out_actions.requests), 2)  # one per row, not deduped
 +    responses = {}
@@ -483,7 +640,7 @@ index 0000000..d642e29
 +      self.assertTrue(key.startswith("tool:"), key)
 +      # Same tool payload on each...
 +      self.assertEqual(req["_grist_tool"],
-+                       {"iface": "x.v1", "method": "do", "args": {"n": 1}})
++                       {"handle": "x", "method": "do", "args": {"n": 1}})
 +      # ...but each request's deps name exactly one distinct row.
 +      rows = req["deps"]["Table1"]["A"]
 +      self.assertEqual(len(rows), 1)
@@ -503,7 +660,7 @@ index 0000000..d642e29
 +    self.load_sample(self.sample)
 +    out_actions = self.modify_column(
 +        "Table1", "A",
-+        formula="CALL('web.fetch.v1', 'fetch', {'url': 'http://x'})")
++        formula="CALL('web', 'fetch', {'url': 'http://x'})")
 +    key = list(out_actions.requests)[0]
 +    deps = out_actions.requests[key]["deps"]
 +
@@ -518,7 +675,82 @@ index 0000000..d642e29
 +    ])
 +
 +
++  def test_tools_namespace_routes_to_call(self):
++    self.load_sample(self.sample)
++    # Inject a catalog (no live host in the test harness) describing one
++    # shared cap "web" with a fetch(url, maxBytes) method.
++    catalog = [{
++      "handle": "web", "iface": "web.fetch.v1", "label": "web",
++      "methods": [{"name": "fetch", "params": ["url", "maxBytes"]}],
++    }]
++    info.set_tool_catalog_for_test(lambda: catalog)
++    try:
++      # dir(TOOLS) lists handles; the handle lists its methods; the method
++      # proxy carries a real signature (drives editor autocomplete).
++      self.assertEqual(dir(info.TOOLS), ["web"])
++      self.assertEqual(dir(info.TOOLS.web), ["fetch"])
++      sig = inspect.signature(info.TOOLS.web.fetch)
++      self.assertEqual(list(sig.parameters), ["url", "maxBytes", "write"])
++
++      # TOOLS.web.fetch(url=...) lowers to the same deferred CALL as
++      # CALL('web', 'fetch', {...}): one tagged request, addressed by handle.
++      out_actions = self.modify_column(
++          "Table1", "A", formula="TOOLS.web.fetch(url='http://x')")
++      self.assertEqual(len(out_actions.requests), 1)
++      key = list(out_actions.requests)[0]
++      self.assertEqual(out_actions.requests[key]["_grist_tool"], {
++        "handle": "web", "method": "fetch", "args": {"url": "http://x"},
++      })
++    finally:
++      info.set_tool_catalog_for_test(None)
++
++  def test_listtools_returns_catalog(self):
++    self.load_sample(self.sample)
++    catalog = [{"handle": "web", "iface": "web.fetch.v1", "label": "web",
++                "methods": [{"name": "fetch", "params": ["url"]}]}]
++    info.set_tool_catalog_for_test(lambda: catalog)
++    try:
++      self.assertEqual(info.LISTTOOLS(), catalog)
++    finally:
++      info.set_tool_catalog_for_test(None)
++
++
++  # A representative user for engine.autocomplete (mirrors test_completion).
++  _USER = {
++    'Name': 'Foo', 'UserID': 1, 'UserRef': '1', 'LinkKey': {},
++    'Origin': None, 'Email': 'foo@example.com', 'Access': 'owners',
++    'SessionID': 'u1', 'IsLoggedIn': True, 'ShareRef': None,
++  }
++
++  def test_autocomplete_surfaces_tools(self):
++    self.load_sample(self.sample)
++    catalog = [{
++      "handle": "web", "iface": "web.fetch.v1", "label": "web",
++      "methods": [{"name": "fetch", "params": ["url", "maxBytes"]}],
++    }]
++    info.set_tool_catalog_for_test(lambda: catalog)
++    try:
++      # TOOLS itself appears as a global completion.
++      top = [r for (r, _v) in
++             self.engine.autocomplete("TOOL", "Table1", "A", 1, self._USER)]
++      self.assertIn("TOOLS", top)
++      # Dotted completion drills into the live handle and its methods,
++      # via rlcompleter -> dir(TOOLS) / dir(TOOLS.web) on our proxies.
++      handles = [r for (r, _v) in
++                 self.engine.autocomplete("TOOLS.", "Table1", "A", 1, self._USER)]
++      self.assertTrue(any(r.endswith(".web") or r == "TOOLS.web" for r in handles),
++                      "TOOLS. completions: %r" % handles)
++      methods = [r for (r, _v) in
++                 self.engine.autocomplete("TOOLS.web.", "Table1", "A", 1, self._USER)]
++      self.assertTrue(any("fetch" in r for r in methods),
++                      "TOOLS.web. completions: %r" % methods)
++    finally:
++      info.set_tool_catalog_for_test(None)
++
++
 +# Imports placed at the bottom so the module reads top-down; objtypes and the
 +# CallError class are only needed for the error-path assertion.
++import inspect                           # noqa: E402
 +import objtypes                          # noqa: E402
++from functions import info               # noqa: E402
 +from functions.info import CallError as _CallError  # noqa: E402

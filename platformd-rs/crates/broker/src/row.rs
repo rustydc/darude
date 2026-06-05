@@ -13,6 +13,10 @@ pub struct CapabilityRow {
     pub logical: Option<String>,
     pub display_tag: Option<String>,
     pub offerer_username: Option<String>,
+    /// Powerbox offer label (override / source grain display name).
+    /// Read back by the replay-on-Ready path so re-delivery carries the
+    /// same label the original offer did. NULL for non-offer grants.
+    pub offer_label: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -29,6 +33,7 @@ impl CapabilityRow {
             logical: r.get("logical")?,
             display_tag: r.get("display_tag")?,
             offerer_username: r.get("offerer_username")?,
+            offer_label: r.get("offer_label")?,
             created_at: r.get("created_at")?,
             expires_at: r.get("expires_at")?,
             revoked_at: r.get("revoked_at")?,

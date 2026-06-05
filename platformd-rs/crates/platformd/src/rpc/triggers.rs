@@ -86,6 +86,7 @@ pub async fn restore_for_fire(
         logical: None,
         display_tag: None,
         offerer_username: None,
+        offer_label: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,

@@ -35,16 +35,16 @@ routes:
 provides:
   - interface: grist.v1
     rights: [read, write, schema]
-
-# Tool caps a `=CALL(...)` formula may reach (Phase 1 of
-# docs/grist-tool-surface.md). No `from:`, so the slot is filled by a
-# powerbox grant — the owner shares a web.fetch cap into this grain, and
-# the bridge then exposes it to formulas over the tool socket. Add a row
-# here (plus a typed get in grist-bridge's TOOL_REQUIRES) per new tool.
-requires:
-  web:
-    interface: web.fetch.v1
-    rights: [fetch]
+  # Tool inlet. A `=CALL(iface, method, args)` formula reaches caps that
+  # have been *offered into* this grain (the same accept_cap.v1 channel
+  # the agent's chat grain uses for its tools). The owner powerbox-offers
+  # a cap — e.g. web.fetch — into the grain; it arrives at the bridge's
+  # accept_cap as an OpaqueCap carrying its interface id + schema bytes,
+  # and the bridge dispatches against it generically (introspect). No
+  # tool interface is named at compile or manifest time — share in
+  # whatever you want a formula to be able to call.
+  - interface: accept_cap.v1
+    rights: []
 
 permissions:
   - owner

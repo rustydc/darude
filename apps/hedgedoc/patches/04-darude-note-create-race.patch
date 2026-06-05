@@ -1,0 +1,20 @@
+diff --git a/lib/web/note/util.js b/lib/web/note/util.js
+index 7be117b..a4eeb2c 100644
+--- a/lib/web/note/util.js
++++ b/lib/web/note/util.js
+@@ -77,7 +77,14 @@ exports.newNote = async function (req, res, body) {
+       })
+ 
+       if (id) {
+-        return errors.errorConflict(res)
++        // darude: single-document grain. The grain's one fixed note
++        // auto-creates on first visit (see findNote above). On a cold
++        // start the browser's GET /note and the hedgedoc-bridge's
++        // bootstrap GET /note race to create it; the loser's parseNoteId
++        // now resolves the note the winner just created. Don't surface
++        // HedgeDoc's 409 "This note already exists." — the note we would
++        // create *is* that note, so just reopen it.
++        return res.redirect(config.serverURL + '/' + noteId)
+       }
+     } catch (error) {
+       logger.error(error)

@@ -37,6 +37,13 @@ pub struct GrantParams {
     /// None for system-driven offers (auto-offer at launch, cluster
     /// from: wires).
     pub offerer_username: Option<String>,
+    /// Powerbox offer label (per-offer override, else the source grain's
+    /// display name). Persisted so the replay-on-Ready path re-delivers
+    /// the cap under the same label the original offer used — receivers
+    /// that key on the label (the grist bridge → tool handle) then dedup
+    /// the initial delivery and each replay into one cap. None for grants
+    /// with no offer label.
+    pub offer_label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,8 +146,8 @@ impl Broker {
                 "INSERT INTO capabilities (
                     id, subject_id, object_id, rights_json,
                     parent_id, logical, display_tag, offerer_username,
-                    created_at, expires_at, revoked_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL)",
+                    offer_label, created_at, expires_at, revoked_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)",
                 params![
                     id,
                     params.subject_id,
@@ -150,6 +157,7 @@ impl Broker {
                     params.logical,
                     params.display_tag,
                     params.offerer_username,
+                    params.offer_label,
                     created_at,
                 ],
             )?;
@@ -197,6 +205,7 @@ impl Broker {
             logical: None,
             display_tag: Some(tag.into()),
             offerer_username: None,
+            offer_label: None,
         })
     }
 
@@ -671,6 +680,7 @@ mod tests {
             logical: None,
             display_tag: None,
             offerer_username: None,
+            offer_label: None,
         })
         .unwrap()
     }
@@ -682,6 +692,33 @@ mod tests {
         let row = b.get_capability(&id).unwrap().unwrap();
         assert_eq!(row.subject_id, "subj");
         assert!(row.revoked_at.is_none());
+    }
+
+    #[test]
+    fn offer_label_round_trips() {
+        // The replay-on-Ready path reads offer_label off the grant to
+        // re-deliver under the same handle; persist + read it back.
+        let b = fresh();
+        let id = b
+            .grant_capability(&GrantParams {
+                subject_id: "subj".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: Some("powerbox:obj".into()),
+                offerer_username: None,
+                offer_label: Some("My Notes".into()),
+            })
+            .unwrap();
+        let row = b.get_capability(&id).unwrap().unwrap();
+        assert_eq!(row.offer_label.as_deref(), Some("My Notes"));
+        // Also visible through the list path the replay actually uses.
+        let listed = b.list_capabilities_for_subject("subj").unwrap();
+        assert_eq!(
+            listed.iter().find(|r| r.id == id).and_then(|r| r.offer_label.as_deref()),
+            Some("My Notes")
+        );
     }
 
     #[test]
@@ -730,6 +767,7 @@ mod tests {
                 logical: None,
                 display_tag: None,
             offerer_username: None,
+            offer_label: None,
             })
             .unwrap();
         let child = b1
@@ -741,6 +779,7 @@ mod tests {
                 logical: None,
                 display_tag: None,
             offerer_username: None,
+            offer_label: None,
             })
             .unwrap();
         b1.sever(&parent, "test").unwrap();

@@ -313,34 +313,60 @@ heavier trigger/automation machinery.
 
 ## 10. Implementation status (Phase 1)
 
-Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
+Phase 1 — read-only cell-formula tool calls — is implemented end to end.
+The formula surface is the **`TOOLS` namespace**, with `CALL` as the
+underlying primitive:
 
 ```
-=CALL("web.fetch.v1", "fetch", {"url": "https://example.com"})
+=TOOLS.web.fetch(url="https://example.com")          # preferred
+=CALL("web", "fetch", {"url": "https://example.com"}) # primitive
 ```
+
+`web` here is the cap's **handle** — the offer label (per-offer override,
+else the source grain name), *not* the interface name. Addressing by
+handle is what lets two caps of the same interface coexist.
 
 **What landed**
 
-- **Formula function** `CALL(interface, method, args)` and a `CallError`
-  exception in `sandbox/grist/functions/info.py` (uppercase, so it
-  auto-exports as a builtin). It builds a deterministic `key`, tags the
-  request `{"_grist_tool": …}`, and routes through the engine's existing
-  `_requesting` defer/reevaluate machinery — the same path `REQUEST()`
-  uses. Shipped as `apps/grist/patches/02-darude-tool-calls.patch`.
+- **`TOOLS` namespace + `CALL` + `LISTTOOLS`** in
+  `sandbox/grist/functions/info.py` (uppercase, so they auto-export as
+  builtins). `TOOLS.<handle>.<method>(**kwargs)` is a live, schema-aware
+  proxy: `__getattr__`/`__dir__` resolve names from a catalog the host
+  introspects from the *currently* offered caps (so a cap shared
+  mid-session is usable at once, no usercode rebuild), and each method
+  proxy carries a real `inspect.signature` built from the cap's schema —
+  which Grist's rlcompleter-based autocomplete surfaces (handles,
+  methods, kwarg names). Calling a method lowers to `CALL(handle, method,
+  kwargs)`, which builds a deterministic `key`, tags the request
+  `{"_grist_tool": {handle, method, args}}`, and routes through the
+  engine's existing `_requesting` defer/reevaluate machinery (the same
+  path `REQUEST()` uses). `LISTTOOLS()` returns the catalog as data.
+  Shipped as `apps/grist/patches/02-darude-tool-calls.patch`.
+- **Catalog delivery**: the proxy fetches the catalog synchronously via
+  `sandbox.call_external("getDarudeToolCatalog")` (the same module-level
+  seam `_requesting` uses for `request`). Node registers that export
+  (`ActiveDoc.ts` sandbox `exports`) → `DocRequests.getToolCatalog()`,
+  which asks the bridge to `describe` its live registry over the tool
+  socket. Tests override the catalog source via
+  `info.set_tool_catalog_for_test`.
 - **Node routing** in `app/server/lib/Requests.ts`: `DocRequests`
-  detects `_grist_tool` and forwards `{iface, method, args}` over the
+  detects `_grist_tool` and forwards `{handle, method, args}` over the
   bridge tool socket instead of doing an HTTP fetch, caching the JSON
   reply as-is (no base64 `content` juggling). Same patch.
 - **Bridge outbound** in `platformd-rs/crates/apps/grist-bridge/src/main.rs`:
-  a Unix-socket server on the LocalSet builds a `ToolRegistry` from the
-  session `requires` and dispatches each call generically via
-  `darude_runtime::introspect::dynamic_call` (+ `json_to_value` /
+  a Unix-socket server on the LocalSet dispatches each call generically
+  via `darude_runtime::introspect::dynamic_call` (+ `json_to_value` /
   `value_to_json`) — reusing exactly the code-exec mechanism, no
-  per-method marshalling.
+  per-method marshalling. The `ToolRegistry` is built from caps **offered
+  into the grain** over `accept_cap.v1` (see Wiring), not from the session
+  `requires` set.
 - **Wiring**: the grist manifest (`apps/grist/darude.app.yaml`) declares
-  `requires: web → web.fetch.v1` (powerbox-filled, no `from:`), and
-  `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker
-  and the bridge.
+  `provides: accept_cap.v1` — the tool inlet — alongside `grist.v1`, and
+  `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker and
+  the bridge. The owner powerbox-offers a cap (e.g. web.fetch) into the
+  grain; it arrives at the bridge's `accept_cap` as an `OpaqueCap` and
+  becomes callable from formulas. No tool interface is named at compile or
+  manifest time — the **same** channel the agent's chat grain uses.
 
 **Deviations from the sketch above**
 
@@ -353,13 +379,29 @@ Phase 1 — read-only cell-formula `CALL` — is implemented end to end:
   gvisor.** The `call_external` seam and the "sandbox has no caps; the
   host makes the call" property hold identically regardless of flavor —
   the isolation argument in §2/§6 is unchanged.
-- **Cap set is statically mapped for now.** `TOOL_REQUIRES` in the
-  bridge maps `web → web.fetch.v1` with a typed `requires.get`. The slot
-  is still powerbox-granted (dynamic authority), but *discovering*
-  arbitrary granted caps generically needs `SessionRequires` to carry
-  interface id + schema bytes (like `SessionProvides` does); that's the
-  next increment toward fully-dynamic grants. Adding a tool today = one
-  row in `TOOL_REQUIRES` + one manifest `requires` entry.
+- **Cap set is fully dynamic** (was statically mapped via a
+  `TOOL_REQUIRES` table + typed `requires.get` + manifest `requires:`
+  slot). Tool caps now arrive over `accept_cap.v1` as `OpaqueCap`s
+  carrying their interface id + CGR schema bytes on the wire, exactly like
+  the agent's tool caps. The bridge keys its registry by **handle** —
+  minted by the shared `darude_runtime::tool_names` helper (the same one
+  the agent's LLM tools and Monty scripts use, so a cap is named
+  identically across surfaces): the offer label, falling back to the
+  interface name. So a
+  formula addresses a cap as `TOOLS.<handle>` / `CALL("<handle>", …)` and
+  two caps of the same interface offered under different labels don't
+  collide. When several caps share a base handle — typically one grain
+  offering several interfaces, all labelled with that grain's name — each
+  is qualified by interface (`docs_web_fetch_v1` / `docs_grist_v1`) rather
+  than numbered, so handles stay stable and self-describing; a per-offer
+  override label is the clean way to pick your own. Dispatch is generic
+  via introspection. Adding a tool =
+  **nothing** in the bridge or manifest; the owner just offers the cap in.
+  The bridge also answers a `{"op":"describe"}` line on the tool socket
+  with the handle/method/param catalog that drives the `TOOLS` namespace
+  and its autocomplete. (This is the "next increment toward fully-dynamic
+  grants" the earlier draft anticipated — realized via the offer/accept
+  channel rather than by widening `SessionRequires`.)
 
 **Known limitations** (by design, addressed later)
 
@@ -375,7 +417,7 @@ is implemented (same `02-darude-tool-calls.patch`):
 
 ```
 # in a trigger formula on a column that recalcs on record-add:
-CALL("mail.v1", "send", {"to": $Email}, write=True)
+TOOLS.mailer.send(to=$Email, write=True)        # or CALL("mailer", "send", {"to": $Email}, write=True)
 ```
 
 **What landed**
@@ -445,7 +487,7 @@ free (no `use_current_time` knob).
 - **A third `TriggerAction` variant** (`app/common/Triggers.ts`):
   ```ts
   interface CapAction extends ActionBase {
-    type: "tool"; iface: string; method: string; args?: Record<string, any>;
+    type: "tool"; handle: string; method: string; args?: Record<string, any>;
   }
   type TriggerAction = WebhookAction | EmailAction | CapAction;
   ```
@@ -460,7 +502,7 @@ free (no `use_current_time` knob).
   the existing `ComposedActionQueue` next to `webhook`/`email` —
   `actionRoute.use("tool", events => this._requests.handleToolActions(events))`.
 - **Dispatch** (`app/server/lib/Requests.ts`): `handleToolActions`
-  resolves per-row args and calls each through the **same**
+  resolves per-row args (addressing the cap by `handle`) and calls each through the **same**
   `callToolSocket` → bridge → `dispatch_tool` path that `=CALL()` uses.
   `ActionPayloadMap` gained `tool: CapActionPayload` so the registry is
   type-checked.
@@ -497,18 +539,28 @@ Two automated layers, wired into CI as `.github/workflows/grist-tool-surface.yml
 - **Bridge tool-dispatch (Rust)** — `cargo test -p darude-grist-bridge`
   (`crates/apps/grist-bridge/src/main.rs` test module). Covers generic
   `dispatch_tool` marshalling through a real `web.fetch.v1` stub,
-  unknown-tool/method errors, and a full `serve_tool_socket` UDS
-  round-trip — the exact wire protocol the Node side speaks.
-- **`CALL()` data engine (Python)** — `apps/grist/test.sh` applies the
-  patches to a pinned grist-core and runs
+  unknown-tool/method errors, a full `serve_tool_socket` UDS round-trip,
+  handle-keyed registry building from an `accept_cap` offer (including the
+  same-grain-multiple-interfaces case), and the `describe`
+  op's handle/method/param catalog — the exact wire protocol the Node
+  side speaks. The shared handle helper itself is unit-tested in
+  `darude-runtime` (`tool_names`), and is what the agent and code-exec
+  surfaces use too.
+- **`CALL()` / `TOOLS` data engine (Python)** — `apps/grist/test.sh`
+  applies the patches to a pinned grist-core and runs
   `sandbox/grist/test_tool_calls.py` against the **real** formula engine
   (no Node build needed). It drives the genuine
   defer → `RespondToRequests` → resolve cycle and asserts:
-  - read-mode `CALL` dedupes identical calls to one request that both
-    rows depend on, then resolves to `response["result"]`;
-  - `CALL(write=True)` keys per cell, so identical-argument calls on
+  - read-mode tool calls dedupe identical calls to one request that both
+    rows depend on, then resolve to `response["result"]`;
+  - `write=True` keys per cell, so identical-argument calls on
     different rows produce *distinct* requests (one side effect per row);
-  - an `{error}` response surfaces as a cell error.
+  - an `{error}` response surfaces as a cell error;
+  - `TOOLS.<handle>.<method>(**kwargs)` lowers to a handle-addressed
+    deferred call, with `dir(TOOLS)` / `inspect.signature` reflecting an
+    injected catalog, and `LISTTOOLS()` returning it;
+  - **end-to-end autocomplete**: `engine.autocomplete("TOOLS.web.", …)`
+    surfaces the live handle's methods through Grist's own rlcompleter.
 
   Run locally with `apps/grist/test.sh` (clones grist-core + builds a
   venv on first run; both persist under `dist/grist-core-test`).
