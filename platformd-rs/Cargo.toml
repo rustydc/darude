@@ -23,6 +23,7 @@ members = [
     "crates/apps/code-exec",
     "crates/apps/cap-echo",
     "crates/compose-runner",
+    "crates/egress-bridge",
 ]
 
 [workspace.package]

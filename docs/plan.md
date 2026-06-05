@@ -263,14 +263,27 @@ written down honestly — so until the proxy lands the provider's authority set 
 `{ secret: openai_key, egress: true }` with `true` meaning all hosts.
 
 The enforcement principle (the same one that governs the budget ledger): **the thing
-being constrained must not be the thing enforcing the constraint.** The future allowlist
-is not baked into per-app sandbox profiles. Every egress-capable app's netns routes
-through a single platform-controlled forward proxy that enforces the host allowlist.
-Refining `egress: true` into `egress: [api.openai.com]` is then a tightening of an
-already-enumerated capability, not new surface.
+being constrained must not be the thing enforcing the constraint.** The allowlist is
+therefore not baked into per-app sandbox profiles. **Implemented:** an egress-capable
+*process* grain runs in the *same* empty netns as a no-egress grain; its only path out is
+a Unix-domain socket bind-mounted into its run dir, served on the host by a per-grain
+**forward proxy** (`crates/platformd/src/egress.rs`). A tiny supervisor-injected entrypoint
+(`crates/egress-bridge`) brings up `lo` and bridges the grain's `HTTPS_PROXY`
+(`127.0.0.1:3128`) onto that UDS. The proxy enforces the host allowlist, blocks
+SSRF/metadata targets on the *resolved* address, rejects bare IP-literal targets unless
+allowlisted, resolves DNS itself (the grain never does), and audits every connection. It
+does not terminate TLS — `CONNECT` is a blind tunnel. Refining `egress: true` into
+`egress: [api.openai.com]` is a tightening of an already-enumerated capability, parsed by
+the manifest and handed to the proxy as that grain's allowlist — not new surface.
+
+Egress is thus literally a held capability: a bind-mounted socket. Don't mount it / don't
+run the proxy and the grain physically cannot reach the network. Residuals: host-level
+allowlisting only (no per-path/content DLP, no TLS interception); and **compose grains**
+keep host networking (rootless podman owns their netns), so the proxy doesn't yet cover
+them.
 
 In the MVP: chat app and enforcer get `egress: false` (empty netns); the provider gets
-`egress: true` (full egress, documented). The allowlisting proxy is deferred.
+`egress: true` (any host, but proxied + SSRF-filtered + audited).
 
 ---
 
@@ -626,7 +639,6 @@ app.spawn.v1 and the platform-capability surface
 
 install-from-Git and app build      (build = arbitrary code execution;
                                       needs heavy sandboxing of its own)
-egress allowlist + forward proxy    (refines net.egress from bool to hosts)
 distributed capability handoff      (cross-node; single-node delegation
                                       is core, via the membrane)
 containers / workerd

@@ -1,0 +1,532 @@
+// Per-grain egress forward proxy.
+//
+// A proxied-egress grain lives in an empty network namespace; its only
+// way out is a Unix-domain socket bind-mounted into its run dir. This
+// module is the host end of that socket: a minimal HTTP forward proxy,
+// one instance per grain, that
+//
+//   * enforces the grain's host allowlist (the manifest's
+//     `egress: [hosts]`; an empty allowlist means "any host"),
+//   * blocks SSRF / metadata targets (loopback, RFC1918, link-local
+//     169.254.0.0/16 — which includes the cloud metadata endpoint —
+//     CGNAT, ULA, multicast, …) on the *resolved* address, so a
+//     public name that resolves to an internal IP is still refused,
+//   * rejects bare IP-literal CONNECT targets unless the literal is
+//     explicitly allowlisted (an IP literal bypasses name filtering),
+//   * resolves DNS itself — the grain never does, so "resolve a name,
+//     connect to a different IP" is not a move it can make,
+//   * audits every connection (allowed or denied) into the broker's
+//     audit stream, keyed to the grain, so egress shows up next to
+//     capability calls in the shell.
+//
+// It does NOT terminate TLS. A CONNECT is a blind byte tunnel: the
+// platform never sees plaintext prompts or keys, only the host it's
+// asked to reach. That keeps egress control orthogonal to the
+// secret-minimization the membrane is built around.
+//
+// Today an empty allowlist still permits any (public) host — the
+// `egress: true` legacy shape — so this is a strict tightening: nothing
+// that worked stops working, but every connection is now namespaced,
+// filtered for SSRF, and audited.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use darude_broker::{AuditInput, AuditStatus, Broker};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+
+/// One grain's outbound policy.
+pub struct EgressPolicy {
+    /// Host allowlist. Empty = any host (still SSRF-filtered + audited).
+    /// Entries may be exact (`api.openai.com`), apex+subdomain wildcards
+    /// (`*.openai.com` or `.openai.com`), or — to permit a raw IP
+    /// literal target — the literal itself (`10.0.0.5`).
+    pub allow: Vec<String>,
+}
+
+impl EgressPolicy {
+    pub fn new(allow: Vec<String>) -> Self {
+        Self { allow }
+    }
+}
+
+/// Why a target was refused (also the audited reason string).
+#[derive(Debug, PartialEq, Eq)]
+enum Deny {
+    NotAllowlisted,
+    IpLiteralNotAllowlisted,
+    BlockedAddress,
+    Unresolvable,
+}
+
+impl Deny {
+    fn reason(&self) -> &'static str {
+        match self {
+            Deny::NotAllowlisted => "host not in egress allowlist",
+            Deny::IpLiteralNotAllowlisted => "ip-literal target not allowlisted",
+            Deny::BlockedAddress => "target resolves to a blocked (private/metadata) address",
+            Deny::Unresolvable => "host did not resolve",
+        }
+    }
+}
+
+/// Spawn the proxy task for one grain. `listener` is already bound to
+/// the grain's egress UDS (bound synchronously by the caller so the
+/// grain never races a not-yet-ready socket). Runs on the current
+/// LocalSet; returns immediately.
+pub fn start(
+    listener: UnixListener,
+    policy: Arc<EgressPolicy>,
+    broker: Arc<Broker>,
+    subject_id: String,
+) {
+    tokio::task::spawn_local(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(subject = %subject_id, "egress: accept failed: {e}");
+                    break;
+                }
+            };
+            let policy = policy.clone();
+            let broker = broker.clone();
+            let subject = subject_id.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = handle_conn(stream, policy, broker, subject).await {
+                    tracing::debug!("egress: connection ended: {e}");
+                }
+            });
+        }
+    });
+}
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+async fn handle_conn(
+    mut client: UnixStream,
+    policy: Arc<EgressPolicy>,
+    broker: Arc<Broker>,
+    subject: String,
+) -> std::io::Result<()> {
+    // Read the request head (everything up to and including the blank
+    // line). Anything after it is the start of the body / tunnel and is
+    // preserved as `rest`.
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    let head_end;
+    loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            head_end = pos + 4;
+            break;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n").await;
+            return Ok(());
+        }
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(()); // client hung up before a full request
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let rest = buf[head_end..].to_vec();
+    let head = &buf[..head_end];
+    let head_str = String::from_utf8_lossy(head);
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        // target = host:port
+        let (host, port) = split_host_port(target, 443);
+        match resolve_checked(&host, port, &policy).await {
+            Ok(upstream) => {
+                audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await?;
+                // CONNECT clients send nothing before the 200, so `rest`
+                // is normally empty; forward it anyway for safety.
+                let mut upstream = upstream;
+                if !rest.is_empty() {
+                    upstream.write_all(&rest).await?;
+                }
+                tokio::io::copy_bidirectional(&mut client, &mut upstream).await.ok();
+                Ok(())
+            }
+            Err(d) => {
+                audit(
+                    &broker,
+                    &subject,
+                    format!("CONNECT {host}:{port}"),
+                    AuditStatus::Error,
+                    Some(d.reason().to_string()),
+                );
+                client
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                Ok(())
+            }
+        }
+    } else if target.starts_with("http://") {
+        // Plain-HTTP absolute-form request from a proxy-aware client.
+        let after = &target["http://".len()..];
+        let slash = after.find('/').unwrap_or(after.len());
+        let authority = &after[..slash];
+        let path = if slash < after.len() { &after[slash..] } else { "/" };
+        let (host, port) = split_host_port(authority, 80);
+        match resolve_checked(&host, port, &policy).await {
+            Ok(mut upstream) => {
+                audit(
+                    &broker,
+                    &subject,
+                    format!("{method} http://{host}:{port}{path}"),
+                    AuditStatus::Ok,
+                    None,
+                );
+                // Rewrite the request line to origin-form and replay the
+                // remaining headers + any buffered body verbatim.
+                let rest_of_head = &head_str[request_line.len()..]; // starts with \r\n…
+                let rewritten = format!("{method} {path} HTTP/1.1{rest_of_head}");
+                upstream.write_all(rewritten.as_bytes()).await?;
+                if !rest.is_empty() {
+                    upstream.write_all(&rest).await?;
+                }
+                tokio::io::copy_bidirectional(&mut client, &mut upstream).await.ok();
+                Ok(())
+            }
+            Err(d) => {
+                audit(
+                    &broker,
+                    &subject,
+                    format!("{method} http://{host}:{port}{path}"),
+                    AuditStatus::Error,
+                    Some(d.reason().to_string()),
+                );
+                client
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                Ok(())
+            }
+        }
+    } else {
+        client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        Ok(())
+    }
+}
+
+/// Apply policy to a host, resolve it, SSRF-filter the addresses, and
+/// connect — returning the open upstream stream or a `Deny`.
+async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result<TcpStream, Deny> {
+    check_host(host, policy)?;
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| Deny::Unresolvable)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Deny::Unresolvable);
+    }
+    let mut saw_blocked = false;
+    for addr in addrs {
+        if ip_is_blocked(addr.ip()) {
+            saw_blocked = true;
+            continue;
+        }
+        if let Ok(s) = TcpStream::connect(addr).await {
+            return Ok(s);
+        }
+    }
+    if saw_blocked {
+        Err(Deny::BlockedAddress)
+    } else {
+        Err(Deny::Unresolvable)
+    }
+}
+
+/// Allowlist check on the *name* the grain asked for (pre-resolution).
+fn check_host(host: &str, policy: &EgressPolicy) -> Result<(), Deny> {
+    let host = host.trim_end_matches('.'); // drop FQDN trailing dot
+    let is_ip_literal = host.parse::<IpAddr>().is_ok()
+        // bracketed IPv6 literal, e.g. [::1]
+        || host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).map(|h| h.parse::<IpAddr>().is_ok()).unwrap_or(false);
+
+    if is_ip_literal {
+        // IP literals bypass name allowlisting, so they must be named
+        // explicitly — never permitted by an empty ("any host") policy.
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if policy.allow.iter().any(|a| a.trim_start_matches('[').trim_end_matches(']') == bare) {
+            return Ok(());
+        }
+        return Err(Deny::IpLiteralNotAllowlisted);
+    }
+
+    if policy.allow.is_empty() {
+        return Ok(()); // any host (still SSRF-filtered after resolve)
+    }
+    if policy.allow.iter().any(|entry| host_matches(host, entry)) {
+        Ok(())
+    } else {
+        Err(Deny::NotAllowlisted)
+    }
+}
+
+/// Does `host` match allowlist `entry`? Exact (case-insensitive), or a
+/// wildcard `*.example.com` / `.example.com` matching the apex
+/// (`example.com`) and any subdomain (`a.b.example.com`).
+fn host_matches(host: &str, entry: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let entry = entry.trim().to_ascii_lowercase();
+    let apex = if let Some(rest) = entry.strip_prefix("*.") {
+        rest
+    } else if let Some(rest) = entry.strip_prefix('.') {
+        rest
+    } else {
+        return host == entry;
+    };
+    host == apex || host.ends_with(&format!(".{apex}"))
+}
+
+/// SSRF guard: is this a non-public address the proxy must refuse?
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0                                   // 0.0.0.0/8 "this network"
+                || o[0] == 10                           // 10/8 private
+                || o[0] == 127                          // loopback
+                || (o[0] == 169 && o[1] == 254)         // link-local incl 169.254.169.254 metadata
+                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16/12 private
+                || (o[0] == 192 && o[1] == 168)         // 192.168/16 private
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // TEST-NET-1
+                || o[0] >= 224 // multicast (224/4) + reserved/broadcast (240/4, 255…)
+        }
+        IpAddr::V6(v6) => {
+            // v4-mapped (::ffff:a.b.c.d) → apply v4 rules.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_blocked(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00       // fc00::/7 unique-local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn audit(broker: &Broker, subject: &str, operation: String, status: AuditStatus, error: Option<String>) {
+    let _ = broker.audit(&AuditInput {
+        caretaker_id: format!("egress:{subject}"),
+        subject_id: subject.to_string(),
+        session_id: None,
+        interface: Some("net.egress".to_string()),
+        operation,
+        status,
+        error,
+    });
+}
+
+/// Split `host:port`, honoring `[ipv6]:port`. Falls back to `default`.
+fn split_host_port(s: &str, default: u16) -> (String, u16) {
+    if let Some(rest) = s.strip_prefix('[') {
+        // [ipv6] or [ipv6]:port
+        if let Some(end) = rest.find(']') {
+            let host = &rest[..end];
+            let after = &rest[end + 1..];
+            let port = after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default);
+            return (host.to_string(), port);
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => (h.to_string(), p.parse().unwrap_or(default)),
+        _ => (s.to_string(), default),
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn policy(allow: &[&str]) -> EgressPolicy {
+        EgressPolicy::new(allow.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn empty_allowlist_permits_any_name() {
+        assert!(check_host("api.openai.com", &policy(&[])).is_ok());
+        assert!(check_host("example.org", &policy(&[])).is_ok());
+    }
+
+    #[test]
+    fn empty_allowlist_still_rejects_ip_literals() {
+        // An IP literal must never be reachable under "any host".
+        assert_eq!(check_host("1.2.3.4", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(check_host("[2606:4700::1]", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
+    }
+
+    #[test]
+    fn exact_allowlist() {
+        let p = policy(&["api.openai.com"]);
+        assert!(check_host("api.openai.com", &p).is_ok());
+        assert_eq!(check_host("evil.com", &p), Err(Deny::NotAllowlisted));
+        // exact entry does not match subdomains
+        assert_eq!(check_host("x.api.openai.com", &p), Err(Deny::NotAllowlisted));
+    }
+
+    #[test]
+    fn wildcard_allowlist_matches_apex_and_subdomains() {
+        for entry in ["*.openai.com", ".openai.com"] {
+            let p = policy(&[entry]);
+            assert!(check_host("openai.com", &p).is_ok(), "{entry} apex");
+            assert!(check_host("api.openai.com", &p).is_ok(), "{entry} sub");
+            assert!(check_host("a.b.openai.com", &p).is_ok(), "{entry} deep");
+            assert_eq!(check_host("openai.com.evil.com", &p), Err(Deny::NotAllowlisted));
+            assert_eq!(check_host("notopenai.com", &p), Err(Deny::NotAllowlisted));
+        }
+    }
+
+    #[test]
+    fn ip_literal_must_be_explicitly_allowlisted() {
+        let p = policy(&["10.0.0.5"]);
+        // allowlisted literal passes the *name* check (SSRF still applies later)
+        assert!(check_host("10.0.0.5", &p).is_ok());
+        assert_eq!(check_host("10.0.0.6", &p), Err(Deny::IpLiteralNotAllowlisted));
+    }
+
+    #[test]
+    fn trailing_dot_is_ignored() {
+        let p = policy(&["api.openai.com"]);
+        assert!(check_host("api.openai.com.", &p).is_ok());
+    }
+
+    #[test]
+    fn ssrf_blocks_internal_v4() {
+        for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            assert!(ip_is_blocked(s.parse().unwrap()), "{s} should be blocked");
+        }
+    }
+
+    #[test]
+    fn ssrf_allows_public_v4() {
+        for s in ["1.1.1.1", "8.8.8.8", "140.82.121.4", "172.15.0.1", "172.32.0.1"] {
+            assert!(!ip_is_blocked(s.parse().unwrap()), "{s} should be allowed");
+        }
+    }
+
+    #[test]
+    fn ssrf_blocks_internal_v6() {
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(ip_is_blocked("fc00::1".parse().unwrap())); // ULA
+        assert!(ip_is_blocked("fe80::1".parse().unwrap())); // link-local
+        assert!(ip_is_blocked("ff02::1".parse().unwrap())); // multicast
+        // v4-mapped metadata address
+        assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap()));
+    }
+
+    #[test]
+    fn ssrf_allows_public_v6() {
+        assert!(!ip_is_blocked("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(split_host_port("api.openai.com:443", 80), ("api.openai.com".into(), 443));
+        assert_eq!(split_host_port("api.openai.com", 80), ("api.openai.com".into(), 80));
+        assert_eq!(split_host_port("[::1]:8443", 80), ("::1".into(), 8443));
+        assert_eq!(split_host_port("[2606:4700::1]", 443), ("2606:4700::1".into(), 443));
+    }
+
+    // ── End-to-end proxy path (header parse → policy → audit → reply) ──
+
+    use darude_broker::{Broker, Db};
+
+    fn temp_sock(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("darude-egress-test-{tag}-{nanos}.sock"))
+    }
+
+    async fn connect_and_get_status(sock: &std::path::Path, request: &[u8]) -> String {
+        let mut c = UnixStream::connect(sock).await.unwrap();
+        c.write_all(request).await.unwrap();
+        let mut buf = vec![0u8; 256];
+        let n = c.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    /// Drive the proxy over a real UDS and assert the response status for
+    /// a denied target. Runs on a LocalSet because `start` uses
+    /// `spawn_local`.
+    async fn assert_denied(allow: &[&str], request: &[u8]) {
+        let sock = temp_sock("deny");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        start(
+            listener,
+            Arc::new(EgressPolicy::new(allow.iter().map(|s| s.to_string()).collect())),
+            broker.clone(),
+            "inst-test".to_string(),
+        );
+        let resp = connect_and_get_status(&sock, request).await;
+        assert!(resp.contains("403"), "expected 403, got: {resp:?}");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn connect_to_unlisted_host_is_denied() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(assert_denied(
+                &["api.openai.com"],
+                b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+            ))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_to_ip_literal_is_denied_under_any_host() {
+        // Empty allowlist = "any host", but a bare IP literal must still
+        // be refused (it bypasses name filtering).
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(assert_denied(&[], b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn non_proxy_request_is_bad_request() {
+        // An origin-form request (no absolute URI, not CONNECT) isn't a
+        // proxy request — reject it rather than guessing a target.
+        let sock = temp_sock("badreq");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker, "inst-test".into());
+                let resp =
+                    connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                assert!(resp.contains("400"), "expected 400, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock);
+    }
+}

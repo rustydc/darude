@@ -24,8 +24,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+use crate::egress::EgressPolicy;
 use crate::manifest::{
-    grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
+    grain_command, grain_egress, grain_egress_allow, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
 };
 use crate::rpc::{InstanceStarter, SessionPool};
@@ -38,6 +39,11 @@ use std::pin::Pin;
 /// finish well within this window; grains that ignore it (or are
 /// genuinely wedged) get force-killed and the platform moves on.
 const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
+
+/// Loopback port the egress bridge listens on inside a proxied-egress
+/// grain's netns; the grain's HTTP(S)_PROXY env vars point here. Each
+/// grain has its own netns, so the port never collides across grains.
+const EGRESS_PROXY_PORT: u16 = 3128;
 
 #[derive(Debug, Clone)]
 pub struct AppInstanceRow {
@@ -317,6 +323,11 @@ impl Supervisor {
             let _ = std::fs::remove_file(p);
         }
         let egress = grain_egress(&grain);
+        // The per-grain egress UDS: bound on the host by the forward
+        // proxy (below), bind-mounted into the grain's run dir, reached
+        // from inside the netns via the injected egress bridge.
+        let egress_sock = run_dir.join("egress.sock");
+        let _ = std::fs::remove_file(&egress_sock);
 
         let state = Rc::new(InstanceState {
             row: row.clone(),
@@ -343,6 +354,19 @@ impl Supervisor {
         // `podman unshare -- bwrap …` (podman owns the userns; bwrap
         // still does mount/pid confinement) — see the spawn below.
         let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
+        // Egress shape:
+        //   - no egress      → empty netns, no proxy
+        //   - proxied egress → empty netns; the grain reaches the network
+        //     ONLY through the per-grain forward proxy on its
+        //     bind-mounted UDS (every process grain with egress)
+        //   - host egress    → keep host networking. Compose grains run
+        //     rootless podman, which owns the netns and does its own
+        //     container networking; funneling that through a 127.0.0.1
+        //     HTTP proxy isn't meaningful, so they keep host net for now
+        //     (a documented residual — see README egress caveats).
+        let proxied_egress = egress && !is_compose;
+        let host_egress = egress && is_compose;
+        let unshare_net = !host_egress;
         // Compose grains bind state/run at their real host paths (see the
         // sandbox builder) so podman's recorded paths are consistent
         // across the podman-unshare/bwrap boundary, and podman rejects
@@ -418,6 +442,18 @@ impl Supervisor {
             }
         }
 
+        // Proxied-egress grains: point standard proxy env vars at the
+        // in-netns bridge listener (127.0.0.1:<EGRESS_PROXY_PORT>).
+        // reqwest, the OpenAI/Anthropic SDKs, curl, etc. all honor these.
+        // The grain does no DNS of its own — the proxy resolves — so
+        // there's nothing to leak by a name→IP mismatch.
+        if proxied_egress {
+            let proxy = format!("http://127.0.0.1:{EGRESS_PROXY_PORT}");
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                env.push((k.to_string(), proxy.clone()));
+            }
+        }
+
         // Substitute {{workspace}} → real workspace path in the
         // manifest's command. The Rust apps' manifests use this
         // placeholder so the manifest is checked in without an
@@ -425,10 +461,62 @@ impl Supervisor {
         let workspace_str = self.workspace_root.to_string_lossy().into_owned();
         let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
         let raw_command = grain_command(&grain, &node_path);
-        let command: Vec<String> = raw_command
+        let mut command: Vec<String> = raw_command
             .into_iter()
             .map(|s| s.replace("{{workspace}}", &workspace_str))
             .collect();
+
+        // Proxied-egress grains are launched under the egress bridge:
+        // `darude-egress-bridge --listen 127.0.0.1:PORT --uds … -- <cmd>`.
+        // The bridge becomes the sandbox entrypoint; the sandbox builder
+        // binds its host path into /darude/bin. The inner grain command
+        // is rewritten to reference the workspace under its in-sandbox
+        // mount (/darude/workspace) since the builder only binds argv[0].
+        if proxied_egress {
+            let bridge_host =
+                format!("{workspace_str}/platformd-rs/target/release/darude-egress-bridge");
+            let inner: Vec<String> = command
+                .into_iter()
+                .map(|c| match c.strip_prefix(&workspace_str) {
+                    Some(rest) => format!("/darude/workspace{rest}"),
+                    None => c,
+                })
+                .collect();
+            let mut wrapped = vec![
+                bridge_host,
+                "--listen".to_string(),
+                format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
+                "--uds".to_string(),
+                format!("{run_base}/egress.sock"),
+                "--".to_string(),
+            ];
+            wrapped.extend(inner);
+            command = wrapped;
+        }
+
+        // Start the per-grain forward proxy before the grain comes up.
+        // Bind the UDS synchronously (so the bridge never races a
+        // not-yet-bound socket), then hand the listener to the proxy task.
+        if proxied_egress {
+            match tokio::net::UnixListener::bind(&egress_sock) {
+                Ok(listener) => {
+                    crate::egress::start(
+                        listener,
+                        Arc::new(EgressPolicy::new(grain_egress_allow(&grain))),
+                        self.broker.clone(),
+                        row.id.clone(),
+                    );
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "instance {}: failed to bind egress proxy socket {}: {e}",
+                        row.id,
+                        egress_sock.display()
+                    ));
+                }
+            }
+        }
+
         let argv = build_bwrap_argv(&SandboxSpec {
             command,
             workspace_root: self.workspace_root.clone(),
@@ -436,6 +524,7 @@ impl Supervisor {
             state_dir: state_dir_spec.clone(),
             run_dir: run_dir_spec.clone(),
             egress,
+            unshare_net,
             env,
             extra_readonly_binds: grain
                 .runtime

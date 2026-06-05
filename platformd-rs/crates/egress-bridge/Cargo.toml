@@ -1,0 +1,14 @@
+[package]
+name = "darude-egress-bridge"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Deliberately dependency-free (std only). This binary is the sandbox
+# entrypoint for proxied-egress grains; keeping it tiny and std-only
+# keeps the trusted-path surface small and the build fast.
+
+[[bin]]
+name = "darude-egress-bridge"
+path = "src/main.rs"

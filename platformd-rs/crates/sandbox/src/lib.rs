@@ -13,7 +13,20 @@ pub struct SandboxSpec {
     pub app_dir: String, // relative to workspace
     pub state_dir: PathBuf,
     pub run_dir: PathBuf,
+    /// Does the grain have any outbound network authority? Controls
+    /// whether host TLS roots / resolver config are bind-mounted in.
+    /// Independent of `unshare_net`: a proxied-egress grain has
+    /// `egress: true` AND `unshare_net: true` — it reaches the network
+    /// only through the platform forward proxy on its bind-mounted UDS,
+    /// from inside an otherwise-empty network namespace.
     pub egress: bool,
+    /// Put the grain in a fresh, empty network namespace (lo only, no
+    /// route out). True for every grain except those that manage their
+    /// own host networking (compose grains with egress, where podman
+    /// owns the netns). A no-egress grain and a proxied-egress grain are
+    /// identical at the bwrap layer — both empty — the difference is
+    /// purely whether platformd runs a proxy and injects the bridge.
+    pub unshare_net: bool,
     pub env: Vec<(String, String)>,
     pub extra_readonly_binds: Vec<PathBuf>,
     /// Compose grains run podman-compose inside the sandbox. When set,
@@ -66,11 +79,12 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     push("--unshare-uts");
     push("--unshare-cgroup-try");
 
-    if !spec.egress {
+    if spec.unshare_net {
         push("--unshare-net");
-        // CAP_NET_ADMIN inside the new userns so start.sh can bring up
-        // `lo` before socat binds 127.0.0.1. The cap is scoped to the
-        // netns we just unshared (owned by our userns), so it grants
+        // CAP_NET_ADMIN inside the new userns so the grain (or the
+        // injected egress bridge, for proxied-egress grains) can bring
+        // up `lo` before anything binds 127.0.0.1. The cap is scoped to
+        // the netns we just unshared (owned by our userns), so it grants
         // no authority over the host's networking.
         push("--cap-add");
         push("CAP_NET_ADMIN");
@@ -263,6 +277,7 @@ mod tests {
             state_dir: PathBuf::from("/state"),
             run_dir: PathBuf::from("/run"),
             egress: false,
+            unshare_net: true,
             env: vec![("FOO".into(), "bar".into())],
             extra_readonly_binds: vec![],
             compose: false,
@@ -298,15 +313,30 @@ mod tests {
     }
 
     #[test]
-    fn unshares_net_when_egress_false() {
+    fn unshares_net_when_requested() {
         let argv = build_bwrap_argv(&base_spec()).unwrap();
         assert!(argv.iter().any(|a| a == "--unshare-net"));
     }
 
     #[test]
-    fn keeps_net_when_egress_true() {
+    fn proxied_egress_still_unshares_net() {
+        // A proxied-egress grain has egress=true but is still in an
+        // empty netns (unshare_net=true); it reaches out only via the
+        // platform proxy on its bind-mounted UDS.
         let mut s = base_spec();
         s.egress = true;
+        s.unshare_net = true;
+        let argv = build_bwrap_argv(&s).unwrap();
+        assert!(argv.iter().any(|a| a == "--unshare-net"));
+    }
+
+    #[test]
+    fn host_egress_keeps_net() {
+        // Only grains that manage their own host networking (compose
+        // with egress) skip the netns.
+        let mut s = base_spec();
+        s.egress = true;
+        s.unshare_net = false;
         let argv = build_bwrap_argv(&s).unwrap();
         assert!(!argv.iter().any(|a| a == "--unshare-net"));
     }
@@ -340,6 +370,7 @@ mod tests {
 
         let mut s = base_spec();
         s.egress = true;
+        s.unshare_net = false;
         let argv = build_bwrap_argv(&s).unwrap();
         assert!(!argv.iter().any(|a| a == "CAP_NET_ADMIN"));
     }
