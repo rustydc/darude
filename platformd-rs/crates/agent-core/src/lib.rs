@@ -32,6 +32,7 @@ use capnp::traits::HasTypeId;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
 use darude_runtime::llm_chat_v1;
 use darude_runtime::opaque_cap;
+use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::tool_schema as lower;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
@@ -230,7 +231,10 @@ struct AgentState {
     cap_registry: HashMap<String, CapEntry>,
     /// Tool defs (neutral); grows as new caps surface in results.
     tools: Vec<ToolDef>,
-    used_tool_prefixes: HashSet<String>,
+    /// Shared handle allocation — same rule the Grist/Monty surfaces use,
+    /// so a cap is named consistently across all of them. The minted
+    /// handle is the tool-name prefix (`<handle>_<method>`).
+    handles: HandleAllocator,
     next_cap_id: u32,
     conversation: Vec<Turn>,
     model: String,
@@ -248,7 +252,7 @@ impl AgentState {
             registry: HashMap::new(),
             cap_registry: HashMap::new(),
             tools: Vec::new(),
-            used_tool_prefixes: HashSet::new(),
+            handles: HandleAllocator::new(),
             next_cap_id: 1,
             conversation: Vec::new(),
             model: String::new(),
@@ -304,7 +308,7 @@ pub async fn run_agent(
         let mut entries: Vec<(&String, &CapEntry)> = st.cap_registry.iter().collect();
         entries.sort_by_key(|(id, _)| (*id).clone());
         for (id, entry) in entries {
-            let iface = interface_short_name(&st.cache, entry.interface_id);
+            let iface = interface_label(&st.cache, entry.interface_id);
             let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };
             lines.push(format!("  {id} — {lbl} ({iface})"));
         }
@@ -449,12 +453,11 @@ fn register_cap(
     st.next_cap_id += 1;
 
     if let Ok(info) = st.cache.interface(interface_id) {
-        let base = if label.is_empty() {
-            interface_short_name(&st.cache, interface_id)
-        } else {
-            label.to_string()
-        };
-        let prefix = mint_tool_prefix(st, &base);
+        // Shared handle allocation (same as Grist/Monty): the offer label,
+        // else the interface name; collisions qualified by interface.
+        let prefix = st
+            .handles
+            .assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
 
         let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
         for m in &info.methods {
@@ -479,58 +482,6 @@ fn register_cap(
         CapEntry { hook, interface_id, label: label.to_string(), schema: schema_bytes },
     );
     cap_id
-}
-
-fn mint_tool_prefix(st: &mut AgentState, preferred: &str) -> String {
-    let base = sanitize_label(preferred);
-    let mut p = base.clone();
-    let mut n = 2;
-    while st.used_tool_prefixes.contains(&p) {
-        p = format!("{base}_{n}");
-        n += 1;
-    }
-    st.used_tool_prefixes.insert(p.clone());
-    p
-}
-
-fn sanitize_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        out.push_str("cap");
-    }
-    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        out.insert(0, '_');
-    }
-    out
-}
-
-/// Short interface name from the loaded schema's display name, e.g.
-/// "wave-v1.capnp:WaveV1" -> "WaveV1". Falls back to "cap".
-fn interface_short_name(cache: &SchemaCache, interface_id: u64) -> String {
-    let Some(node) = cache.loader().get_node(interface_id) else {
-        return "cap".to_string();
-    };
-    let Ok(name) = node.get_display_name() else {
-        return "cap".to_string();
-    };
-    let Ok(s) = name.to_str() else {
-        return "cap".to_string();
-    };
-    let prefix = node.get_display_name_prefix_length() as usize;
-    if prefix > 0 && prefix <= s.len() {
-        return s[prefix..].to_string();
-    }
-    if let Some(pos) = s.rfind(':') {
-        return s[pos + 1..].to_string();
-    }
-    s.to_string()
 }
 
 // -- tool-def lowering (neutral) -----------------------------------

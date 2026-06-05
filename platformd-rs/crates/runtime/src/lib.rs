@@ -22,6 +22,11 @@ pub mod trigger;
 /// provider (OpenAI tool defs) and the platform console (HTML forms).
 pub mod tool_schema;
 
+/// Shared tool-naming: turns a cap's (label, interface) into a stable,
+/// identifier-safe handle, so the agent, Monty scripts, and Grist
+/// formulas all name the same cap the same way. See `tool_names`.
+pub mod tool_names;
+
 /// JSON <-> neutral `Value` conversion. `json_to_value` is schema-
 /// directed (JSON flattens int/uint/float); `value_to_json` renders a
 /// result tree (caps become a placeholder). Used by the platform console

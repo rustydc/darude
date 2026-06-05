@@ -383,8 +383,11 @@ handle is what lets two caps of the same interface coexist.
   `TOOL_REQUIRES` table + typed `requires.get` + manifest `requires:`
   slot). Tool caps now arrive over `accept_cap.v1` as `OpaqueCap`s
   carrying their interface id + CGR schema bytes on the wire, exactly like
-  the agent's tool caps. The bridge keys its registry by **handle**
-  (`sanitize_handle(label)`, falling back to the interface name), so a
+  the agent's tool caps. The bridge keys its registry by **handle** —
+  minted by the shared `darude_runtime::tool_names` helper (the same one
+  the agent's LLM tools and Monty scripts use, so a cap is named
+  identically across surfaces): the offer label, falling back to the
+  interface name. So a
   formula addresses a cap as `TOOLS.<handle>` / `CALL("<handle>", …)` and
   two caps of the same interface offered under different labels don't
   collide. When several caps share a base handle — typically one grain
@@ -538,9 +541,11 @@ Two automated layers, wired into CI as `.github/workflows/grist-tool-surface.yml
   `dispatch_tool` marshalling through a real `web.fetch.v1` stub,
   unknown-tool/method errors, a full `serve_tool_socket` UDS round-trip,
   handle-keyed registry building from an `accept_cap` offer (including the
-  two-caps-same-interface case and `sanitize_handle`), and the `describe`
+  same-grain-multiple-interfaces case), and the `describe`
   op's handle/method/param catalog — the exact wire protocol the Node
-  side speaks.
+  side speaks. The shared handle helper itself is unit-tested in
+  `darude-runtime` (`tool_names`), and is what the agent and code-exec
+  surfaces use too.
 - **`CALL()` / `TOOLS` data engine (Python)** — `apps/grist/test.sh`
   applies the patches to a pinned grist-core and runs
   `sandbox/grist/test_tool_calls.py` against the **real** formula engine

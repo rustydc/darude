@@ -54,12 +54,12 @@ interface WebFetchV1 {
 | Surface | How you write the call | Args | Result | Timing | Side effects | Who holds the cap |
 |---|---|---|---|---|---|---|
 | **capnp** (root) | `client.fetch_request().get().init_req()…` | typed struct | typed struct | async | n/a | the holder |
-| **LLM agent** | tool `WebFetchV1_fetch` | JSON-schema object | JSON text | per model turn | model decides | agent grain (requires + forwarded) |
+| **LLM agent** | tool `web_fetch` (handle `web`) | JSON-schema object | JSON text | per model turn | model decides | agent grain (requires + forwarded) |
 | **code-exec script** | `web.fetch(url=…)` | Python kwargs | object/dict | sync-feeling | script decides | session requires + per-call tools |
-| **Grist cell formula** | `=CALL("web.fetch.v1","fetch",{…})` | JSON dict | value (dict) | defer→resolve, re-polls | read-oriented | grain (powerbox grant) |
-| **Grist trigger formula** | `=CALL(…,{…},write=True)` | JSON dict | value, fire-once | defer→resolve, no re-poll | **writes**, per data event | grain (powerbox grant) |
+| **Grist cell formula** | `=TOOLS.web.fetch(…)` / `=CALL("web",…)` | JSON dict | value (dict) | defer→resolve, re-polls | read-oriented | grain (powerbox grant) |
+| **Grist trigger formula** | `=TOOLS.web.fetch(…, write=True)` | JSON dict | value, fire-once | defer→resolve, no re-poll | **writes**, per data event | grain (powerbox grant) |
 | **Grist automation** | `{"type":"tool",…}` record | JSON dict (`$Col`) | logged (fire-and-forget) | on row add/update | **writes**, queued | grain (powerbox grant) |
-| **bridge tool socket** | `{"iface","method","args"}\n` | JSON object | `{"result"\|"error"}` | request/reply | n/a (transport) | grist-bridge |
+| **bridge tool socket** | `{"handle","method","args"}\n` | JSON object | `{"result"\|"error"}` | request/reply | n/a (transport) | grist-bridge |
 
 ## Per-surface
 
@@ -77,20 +77,35 @@ it's the common bottom of the funnel.
 ### 2. LLM agent — a JSON tool call
 
 When a cap is offered to an agent (statically or by sharing it into the
-chat), it's lowered to one tool **per method**, named `<Prefix>_<method>`
-where `Prefix` is the cap's label or its interface short name
-(`agent.rs`: `format!("{prefix}_{}", m.name)`). The params become a JSON
-Schema object of the unwrapped param struct (`tool_schema::lower_method`).
+chat), it's lowered to one tool **per method**, named `<handle>_<method>`
+(`agent-core`: `format!("{prefix}_{}", m.name)`). The `<handle>` is minted
+by the shared `darude_runtime::tool_names` helper (see the note below), so
+it matches what the same cap is called in a Monty script or a Grist
+formula. The params become a JSON Schema object of the unwrapped param
+struct (`tool_schema::lower_method`).
 
 ```jsonc
-// tool the model sees:
-{ "name": "WebFetchV1_fetch",
+// tool the model sees (cap with handle "web"):
+{ "name": "web_fetch",
   "parameters": { "type": "object",
     "properties": { "url": {"type":"string"}, "maxBytes": {"type":"integer"} } } }
 
 // the model emits:
-{ "name": "WebFetchV1_fetch", "arguments": { "url": "https://example.com" } }
+{ "name": "web_fetch", "arguments": { "url": "https://example.com" } }
 ```
+
+> **Note — one naming rule, every surface.** A cap's handle comes from
+> `darude_runtime::tool_names`: the offer label (your per-offer override,
+> else the source grain's name), sanitized to a lowercase identifier
+> (`My Notes` → `my_notes`), falling back to the interface name
+> (`web.fetch.v1` → `web_fetch_v1`). Collisions — one grain offering
+> several interfaces — are qualified by interface (`docs_web_fetch_v1`),
+> not numbered. The same handle is used as the LLM tool prefix, the Monty
+> global, and the Grist `TOOLS.<handle>` / `CALL("<handle>", …)` key. The
+> separator is always `_`: dots are invalid in OpenAI/Anthropic function
+> names (`^[A-Za-z0-9_-]{1,64}$`) and aren't single identifiers in
+> Python/Monty either, so `web.fetch` can't be one flat name — it's
+> `web_fetch`.
 
 The result is handed back to the model as JSON text. A cap *returned* by a
 method shows up as a cap-ref string the model can pass into a later tool
@@ -98,8 +113,9 @@ method shows up as a cap-ref string the model can pass into a later tool
 
 ### 3. code-exec script — a Python method call
 
-The cap is injected into the Monty sandbox under a bound name (e.g. `web`);
-the script calls the method with kwargs and reads the result struct's fields:
+The cap is injected into the Monty sandbox under a bound name — the same
+shared handle (e.g. `web`); the script calls the method with kwargs and
+reads the result struct's fields:
 
 ```python
 resp = web.fetch(url="https://example.com", maxBytes=4096)
@@ -119,8 +135,9 @@ the request is delegated to the host (grist-bridge) and the cell resolves
 when the result returns.
 
 ```python
-# in a cell formula:
-CALL("web.fetch.v1", "fetch", {"url": "https://example.com", "maxBytes": 4096})
+# in a cell formula (address the cap by its handle):
+TOOLS.web.fetch(url="https://example.com", maxBytes=4096)
+# equivalently: CALL("web", "fetch", {"url": "https://example.com", "maxBytes": 4096})
 # -> {"status": 200, "contentType": "text/html", "body": "...", "error": "", "truncated": false}
 ```
 
@@ -137,7 +154,7 @@ side effect fires **once per data event**, not on every recompute:
 
 ```python
 # in a trigger formula on a column that recalcs on new records:
-CALL("mail.v1", "send", {"to": $Email, "subject": "Welcome"}, write=True)
+TOOLS.mailer.send(to=$Email, subject="Welcome", write=True)  # or CALL("mailer", "send", {...}, write=True)
 ```
 
 The returned value is written into the trigger column. See
@@ -150,7 +167,7 @@ trigger's `actions` JSON, fired by the automations queue on row add/update.
 
 ```jsonc
 { "type": "tool",
-  "iface": "web.fetch.v1",
+  "handle": "web",
   "method": "fetch",
   "args": { "url": "$Url" } }   // "$Col" values are filled per row from the record
 ```

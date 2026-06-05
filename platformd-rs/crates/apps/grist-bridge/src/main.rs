@@ -40,6 +40,7 @@ use capnp::schema::StructSchema;
 use capnp_rpc::pry;
 use darude_runtime::grist_v1;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
+use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::accept_cap;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
@@ -138,16 +139,14 @@ impl Inner {
     fn rebuild_tools(&self) {
         let cache = SchemaCache::new();
 
-        // Pass 1: load + introspect each stashed cap, deriving its base
-        // handle (sanitized offer label, else interface name). Skips caps
-        // whose schema won't load/introspect.
+        // Load + introspect each stashed cap; drop any whose schema won't
+        // load/introspect. Keep what the shared handle allocator needs.
         struct Resolved {
             interface_id: u64,
             interface_name: String,
             label: String,
             iface: InterfaceInfo,
             hook: Box<dyn ClientHook>,
-            base: String,
         }
         let mut resolved: Vec<Resolved> = Vec::new();
         for t in self.stash.borrow().iter() {
@@ -171,38 +170,28 @@ impl Inner {
                     continue;
                 }
             };
-            let interface_name = darude_wire::interface_name_for_id(t.interface_id)
-                .unwrap_or_else(|| interface_short_name(&cache, t.interface_id));
-            let base = sanitize_handle(&t.label)
-                .unwrap_or_else(|| sanitize_handle(&interface_name).unwrap_or_else(|| "tool".into()));
+            let interface_name = interface_label(&cache, t.interface_id);
             resolved.push(Resolved {
                 interface_id: t.interface_id,
                 interface_name,
                 label: t.label.clone(),
                 iface,
                 hook: t.hook.add_ref(),
-                base,
             });
         }
 
-        // How many caps share each base handle?
-        let mut base_counts: HashMap<String, usize> = HashMap::new();
-        for r in &resolved {
-            *base_counts.entry(r.base.clone()).or_default() += 1;
-        }
+        // Shared, order-independent handle assignment — the same rule the
+        // agent (LLM tools) and Monty scripts use, so a given cap is named
+        // identically across surfaces. Bases shared by several caps (one
+        // grain offering several interfaces) are all qualified by interface.
+        let items: Vec<(Option<&str>, u64)> = resolved
+            .iter()
+            .map(|r| ((!r.label.is_empty()).then_some(r.label.as_str()), r.interface_id))
+            .collect();
+        let (_alloc, handles) = HandleAllocator::from_batch(&items, &cache);
 
-        // Pass 2: assign final handles — qualify shared bases by interface.
         let mut by_handle: HashMap<String, ToolEntry> = HashMap::new();
-        for r in resolved {
-            let candidate = if base_counts.get(&r.base).copied().unwrap_or(0) > 1 {
-                sanitize_handle(&format!("{}_{}", r.base, r.interface_name))
-                    .unwrap_or_else(|| r.base.clone())
-            } else {
-                r.base.clone()
-            };
-            // Final guard against any residual clash (e.g. two caps that
-            // sanitize identically even after qualifying).
-            let handle = uniquify(&candidate, &by_handle);
+        for (r, handle) in resolved.into_iter().zip(handles) {
             by_handle.insert(
                 handle.clone(),
                 ToolEntry {
@@ -244,66 +233,6 @@ struct ToolEntry {
     hook: Box<dyn ClientHook>,
 }
 
-/// Sanitize an offer label into a Python identifier usable as `TOOLS.<h>`
-/// and as a dispatch key: lowercase, non-alphanumerics → `_`, collapse
-/// and trim `_`, prefix `t_` if it would start with a digit. Returns
-/// None if nothing usable remains (caller falls back to the interface).
-fn sanitize_handle(label: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut prev_us = false;
-    for ch in label.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_us = false;
-        } else if !prev_us {
-            out.push('_');
-            prev_us = true;
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let s = trimmed.to_string();
-    Some(if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        format!("t_{s}")
-    } else {
-        s
-    })
-}
-
-/// Make `base` unique within `existing` by appending `2`, `3`, … on
-/// collision (two distinct offers that sanitized to the same handle).
-fn uniquify(base: &str, existing: &HashMap<String, ToolEntry>) -> String {
-    if !existing.contains_key(base) {
-        return base.to_string();
-    }
-    (2..).map(|n| format!("{base}{n}")).find(|h| !existing.contains_key(h)).unwrap()
-}
-
-/// Short name for an interface whose darude registry name is unknown:
-/// the segment after the last `:` in the schema's display name (e.g.
-/// "web-fetch-v1.capnp:WebFetchV1" → "WebFetchV1"). Mirrors code-exec's
-/// helper of the same shape.
-fn interface_short_name(cache: &SchemaCache, interface_id: u64) -> String {
-    let Some(node) = cache.loader().get_node(interface_id) else {
-        return format!("cap-{interface_id:#x}");
-    };
-    let Ok(name) = node.get_display_name() else {
-        return format!("cap-{interface_id:#x}");
-    };
-    let Ok(s) = name.to_str() else {
-        return format!("cap-{interface_id:#x}");
-    };
-    let prefix = node.get_display_name_prefix_length() as usize;
-    if prefix > 0 && prefix <= s.len() {
-        return s[prefix..].to_string();
-    }
-    match s.rfind(':') {
-        Some(pos) => s[pos + 1..].to_string(),
-        None => s.to_string(),
-    }
-}
 
 /// `accept_cap.v1` server: the grain's tool inlet. Each `accept` stashes
 /// one offered cap into `Inner` and rebuilds the formula tool registry.
@@ -1427,13 +1356,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn sanitize_handle_cases() {
-        assert_eq!(sanitize_handle("My Notes").as_deref(), Some("my_notes"));
-        assert_eq!(sanitize_handle("web.fetch.v1").as_deref(), Some("web_fetch_v1"));
-        assert_eq!(sanitize_handle("  --- ").as_deref(), None);
-        assert_eq!(sanitize_handle("2pad").as_deref(), Some("t_2pad"));
-    }
 
     #[test]
     fn dispatch_marshals_args_and_results() {
