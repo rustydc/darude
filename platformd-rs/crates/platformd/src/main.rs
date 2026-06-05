@@ -28,20 +28,23 @@ async fn run() -> Result<()> {
         )
         .init();
 
-    // Membrane export tripwire (warn-mode). platformd is the capnp client
+    // Membrane export tripwire (fail-closed). platformd is the capnp client
     // on every grain connection, so this fires if a raw, non-caretaker cap
     // is ever about to be handed to a grain — the silent-leak failure mode
     // the broker membrane exists to prevent. Installed only here (the
-    // platform process), never in grains. Warn-only: it logs, the export
-    // still proceeds. See `capnp_rpc::set_membrane_auditor`.
+    // platform process), never in grains. The export is refused at the wire
+    // (a broken cap is substituted); this hook only logs the event so the
+    // missed wrapping site is loud and located. See
+    // `capnp_rpc::set_membrane_auditor`.
     capnp_rpc::set_membrane_auditor(|ev| {
         tracing::error!(
             target: "darude::membrane",
             brand = ev.brand,
             ptr = ev.ptr,
-            "MEMBRANE LEAK: a raw (non-caretaker) capability is being exported \
-             into app space — it will be unrevocable and unaudited. This is a \
-             missed wrapping site; see generic_caretaker.rs."
+            "MEMBRANE LEAK BLOCKED: a raw (non-caretaker) capability was about \
+             to be exported into app space — refused at the wire (the grain \
+             receives a broken cap). This is a missed wrapping site; see \
+             generic_caretaker.rs."
         );
     });
 

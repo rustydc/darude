@@ -218,14 +218,16 @@ no schema knowledge: a platform-local object — a broker caretaker, or a
 platform service handed out raw by design (`spawn`/`schedule`/…) — has
 brand `0`; a cap hosted by *another* grain connection, being forwarded
 raw, has a non-zero brand. The latter is exactly a cap that crossed the
-membrane without a caretaker beneath it. A process-global auditor
-(installed only by platformd, never by grains) is notified when one is
-about to be exported. It runs **warn-only** today — it logs at `error`
-level and the export still proceeds — so it changes no behavior while it
-proves out against the e2e suite; the intended endpoint is to fail
-closed. The point is to turn "the membrane is only as good as its most
-careless wrapping site" from a property you *audit for* into one a missed
-site can no longer hide.
+membrane without a caretaker beneath it. When one is about to be exported,
+the tripwire **fails closed**: a process-global auditor (installed only by
+platformd, never by grains) is notified — it logs at `error` level so the
+leak is loud and located — and the export is *refused*. The raw cap is
+replaced with a broken capability, so the grain receives a clean error on
+use instead of a live, unrevocable, unaudited reference. The point is to
+turn "the membrane is only as good as its most careless wrapping site"
+from a property you *audit for* into one a missed site cannot produce: a
+forgotten wrapping site now yields a dead cap and a logged error, never a
+silent leak.
 
 ### Honest caveats
 
@@ -241,10 +243,14 @@ first-party apps. It is *not* VM-grade isolation, and:
   already a caretaker is recognized and left untouched (no
   double-wrapping); an interface the platform can't introspect is
   *refused*, not forwarded raw (fail closed). Three honest residuals
-  remain: a cap inside a bare `List(Capability)` can't be re-wrapped
-  (no current schema uses one — such a call is refused, not leaked);
-  each crossing mints a fresh broker child row with no dedup, so a hot
-  path returning a new cap every call would grow the table; and a
+  remain: a cap hidden inside a `List(AnyPointer)` can't be re-wrapped
+  (`AnyPointer` is untyped, so the dynamic API can't tell a cap pointer
+  from a struct or list — such a call is refused, not leaked; no current
+  schema uses one, and typed `List(Capability)` *is* re-wrapped element
+  by element); crossings are deduped by cap identity (the same handle
+  recrossing a caretaker reuses one child row), but a cap that is
+  genuinely new on every call still mints a fresh row, so a hot path
+  returning a distinct cap each time would grow the table; and a
   returned ("captured") cap is valid only for the provider session that
   produced it unless it implements `Persistent`.
 - **Egress is mediated by a per-grain forward proxy.** A process grain
@@ -261,8 +267,15 @@ first-party apps. It is *not* VM-grade isolation, and:
   allowlisting only (no per-path/content DLP); and **compose grains**
   (immich) still keep host networking — rootless podman owns their netns
   — so the proxy doesn't yet cover them.
-- **Secrets are plaintext at rest** in the control DB. OS-keychain
-  sealing is deferred; the column is honestly *not* called "encrypted".
+- **Secrets are plaintext at rest** in the grain that holds them. An API
+  key lives only in its provider grain's private state dir (a plaintext
+  `openai_key` file), bind-mounted into that grain's sandbox and reachable
+  by nothing else — not the chat grain, not the enforcer, not the control
+  plane (the `secrets` table is gone; keys are never seeded from the
+  platform environment). What's deferred is *encryption* of that state:
+  at-rest sealing (TPM/KMS or an operator passphrase) is not yet wired, so
+  the protection today is sandbox mount isolation, not crypto. The threat
+  this leaves open is a stolen disk / leaked backup, not a live grain.
 - **Linux only.** bubblewrap is the sandbox; macOS needs a Linux VM.
 - **Single node.** Cross-node capability handoff is deferred;
   single-node delegation and attenuated subagents are core.
