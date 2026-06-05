@@ -48,6 +48,79 @@ use crate::rpc_capnp::{
 use crate::task_set::TaskSet;
 use crate::{broken, local, queued};
 
+// ---------------------------------------------------------------------------
+// Darude membrane export audit (warn-mode tripwire).
+//
+// The Darude membrane invariant is that no capability without a
+// broker caretaker beneath it ever escapes into app space. Today that
+// is enforced by hand at every wrapping site (the schema-walking
+// re-wrapper in `generic_caretaker.rs`); a single missed site leaks a
+// raw cap *silently* — unrevocable, unaudited, no error.
+//
+// This is a structural backstop that removes the *silence*. `platformd`
+// is the capnp client on every grain connection, so every cap it hands
+// a grain is serialized through `write_descriptor` below. When that cap
+// is foreign to the connection it's being written to (the `else` arm of
+// `write_descriptor`), exactly one of two things is true:
+//
+//   * `get_brand() == 0`  → a platformd-LOCAL object: a broker
+//     caretaker, or a platform service handed out raw by design
+//     (spawn/schedule/saver/deliver, the bootstrap). Legitimate.
+//   * `get_brand() != 0`  → a cap hosted by ANOTHER connection (a
+//     different grain), being forwarded raw into this one — i.e. a cap
+//     that crossed the membrane without a caretaker. That is the leak.
+//
+// So the brand alone discriminates "membraned/local" from "raw foreign
+// cap" — no per-object marker needed. When an auditor is installed and a
+// brand!=0 cap is about to be exported, we call it. It's warn-only: the
+// export still proceeds, so this changes no behavior; it just makes a
+// leak loud and located. Flip to fail-closed once the log is clean.
+//
+// Process-gated by installation: `platformd` calls `set_membrane_auditor`
+// at startup; grains link the same crate but never install one, so the
+// tripwire only runs in the platform process (where the invariant lives).
+
+use std::sync::OnceLock;
+
+/// Details of a raw, non-membraned capability about to be exported to a
+/// peer. `brand` is the originating connection's id; `ptr` is the cap's
+/// locally-unique identifier (for correlating repeated leaks).
+pub struct MembraneAuditEvent {
+    pub brand: usize,
+    pub ptr: usize,
+}
+
+static MEMBRANE_AUDITOR: OnceLock<fn(&MembraneAuditEvent)> = OnceLock::new();
+
+/// Install the Darude membrane export auditor. Called once by the
+/// platform process at startup; grains never call it, so the tripwire is
+/// platformd-only. Warn-mode: the auditor is notified but the export is
+/// not blocked. Idempotent — a second call is ignored.
+pub fn set_membrane_auditor(f: fn(&MembraneAuditEvent)) {
+    let _ = MEMBRANE_AUDITOR.set(f);
+}
+
+/// The leak decision, factored out so it can be tested without a live
+/// connection. A cap being exported in the `else` arm of
+/// `write_descriptor` is foreign to the connection it's written to.
+/// `brand == 0` means it's a platformd-LOCAL object (a broker caretaker,
+/// or a platform service handed out raw by design); `brand != 0` means
+/// it's hosted by ANOTHER connection (a grain) and is being forwarded
+/// raw. The latter, when not already a caretaker, is the leak.
+fn membrane_export_is_leak(brand: usize, has_caretaker: bool) -> bool {
+    brand != 0 && !has_caretaker
+}
+
+/// Warn-mode dispatch: notify the installed auditor (if any) when an
+/// export looks like a raw-cap leak. Never blocks the export.
+fn audit_membrane_export(brand: usize, has_caretaker: bool, ptr: usize) {
+    if membrane_export_is_leak(brand, has_caretaker) {
+        if let Some(auditor) = MEMBRANE_AUDITOR.get() {
+            auditor(&MembraneAuditEvent { brand, ptr });
+        }
+    }
+}
+
 pub type QuestionId = u32;
 pub type AnswerId = QuestionId;
 pub type ExportId = u32;
@@ -1438,6 +1511,14 @@ impl<VatId> ConnectionState<VatId> {
             };
             Ok(result)
         } else {
+            // Darude membrane export audit (warn-only; the export still
+            // proceeds). `inner` is foreign to this connection; see
+            // `audit_membrane_export` for the brand-based leak rule.
+            audit_membrane_export(
+                inner.get_brand(),
+                inner.darude_caretaker_id().is_some(),
+                inner.get_ptr(),
+            );
             let ptr = inner.get_ptr();
             let contains_key = state.exports_by_cap.borrow().contains_key(&ptr);
             if contains_key {
@@ -3263,5 +3344,79 @@ impl PipelineHook for SingleCapPipeline {
         } else {
             broken::new_cap(Error::failed("Invalid pipeline transform.".to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod membrane_audit_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---- the leak decision (pure, no connection needed) -------------
+
+    #[test]
+    fn local_caretaker_is_not_a_leak() {
+        // Broker caretaker: platformd-local (brand 0) and self-identifies.
+        assert!(!membrane_export_is_leak(0, true));
+    }
+
+    #[test]
+    fn local_platform_service_is_not_a_leak() {
+        // spawn/schedule/saver/deliver/bootstrap: local (brand 0), no
+        // caretaker id — handed out raw by design.
+        assert!(!membrane_export_is_leak(0, false));
+    }
+
+    #[test]
+    fn foreign_raw_cap_is_a_leak() {
+        // A cap hosted by another grain connection (brand != 0) with no
+        // caretaker beneath it: forwarded raw across the membrane.
+        assert!(membrane_export_is_leak(0x5ad, false));
+    }
+
+    #[test]
+    fn foreign_caretaker_is_not_a_leak() {
+        // Defensive: even if a caretaker ever carried a connection brand,
+        // self-identification keeps it out of the leak set.
+        assert!(!membrane_export_is_leak(0x5ad, true));
+    }
+
+    // ---- the warn-mode dispatch (auditor wiring) --------------------
+    //
+    // The auditor is a process-global OnceLock. This crate has no other
+    // unit tests that drive `audit_membrane_export`, and integration
+    // tests run in separate processes, so installing it here is safe.
+    // We assert on deltas (read-before / read-after) rather than absolute
+    // counts to stay robust.
+
+    static TEST_LEAKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn install_counting_auditor() {
+        set_membrane_auditor(|_ev| {
+            TEST_LEAKS.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    #[test]
+    fn dispatch_fires_only_on_a_leak() {
+        install_counting_auditor();
+
+        // A non-leak export must not notify the auditor.
+        let before = TEST_LEAKS.load(Ordering::SeqCst);
+        audit_membrane_export(0, false, 0x1); // local platform service
+        audit_membrane_export(0, true, 0x2); // local caretaker
+        assert_eq!(
+            TEST_LEAKS.load(Ordering::SeqCst),
+            before,
+            "non-leak exports must not fire the auditor"
+        );
+
+        // A leak export must notify exactly once.
+        audit_membrane_export(0x5ad, false, 0x3);
+        assert_eq!(
+            TEST_LEAKS.load(Ordering::SeqCst),
+            before + 1,
+            "a raw foreign-cap export must fire the auditor once"
+        );
     }
 }

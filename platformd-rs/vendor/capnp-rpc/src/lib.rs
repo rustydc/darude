@@ -69,6 +69,9 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll};
 
 pub use crate::rpc::Disconnector;
+/// Darude membrane export audit (warn-mode tripwire). See
+/// `rpc::set_membrane_auditor`.
+pub use crate::rpc::{set_membrane_auditor, MembraneAuditEvent};
 use crate::task_set::TaskSet;
 
 pub use crate::reconnect::{auto_reconnect, lazy_auto_reconnect, SetTarget};
