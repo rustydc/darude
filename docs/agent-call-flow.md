@@ -13,7 +13,7 @@ Three sequence diagrams cover the full path:
 Notation: solid arrows are method calls (sync or async); dashed
 arrows are returns. Every cross-grain call goes through a
 **caretaker** living in the platformd process (broker membrane: sever
-check + audit row + lazy-resolve + optional Personable bind). The
+check + audit row + lazy-resolve + session-scoped principal). The
 caretaker box is collapsed into a single `CT` lane for legibility; in
 reality there is one caretaker instance per cap row, and each is its
 own RpcTarget. `Reg` is the in-process `ProvidersRegistry` keyed by
@@ -95,7 +95,7 @@ sequenceDiagram
     Browser->>HTTP: POST /api/powerbox/offer {source=rustpad, target=chat}
     HTTP->>Sup: OfferCap{target=chat, source=rustpad, offerer_username="rusty"} [6]
     Sup->>Brk: grant_capability (display_tag="powerbox:rustpad", offerer_username="rusty") [7]
-    Sup->>Chat: AcceptCap.accept(OpaqueCap{cap=caretaker(bind_as_user="rusty"), iface_id=rustpad.v1, schema=…, label="rustpad"})
+    Sup->>Chat: AcceptCap.accept(OpaqueCap{cap=caretaker(principal="rusty"), iface_id=rustpad.v1, schema=…, label="rustpad"})
     Note right of Chat: stash now holds: search, fetch, code, rustpad
 ```
 
@@ -162,7 +162,7 @@ sequenceDiagram
     Code->>Code: dispatch: resolve "rustpad.appendText" method<br/>schema-driven introspect: build params
 
     Code->>CTrp: rustpad.v1.appendText(text="hello")
-    CTrp->>CTrp: sever check; ensure_running(rustpad);<br/>LazyProvider.resolve → withIdentity("rusty") [17]
+    CTrp->>CTrp: sever check; ensure_running(rustpad);<br/>LazyProvider.resolve → session scoped to principal "rusty" [17]
     CTrp->>RPB: forward appendText(text="hello") with X-Darude-Username = rusty
     RPB->>RPS: WS connect ws://127.0.0.1:3030/api/socket/default
     RPS-->>RPB: Identity{id=0}
@@ -207,7 +207,8 @@ for grains marked `egress:true` (provider, fetch, search). The grain
 sees `/darude/run/cap.sock` (bound to platformd) and
 `/darude/state/` (its private RW dir). `DARUDE_GRAIN_OWNER` is in the
 env so apps can self-bind cap types they understand (today: none —
-the platform now does it via Personable instead).
+the platform sets identity by scoping each grain session to a
+`Principal` at handshake instead).
 
 **[3] Auto-offer at launch.** The agent app manifest declares
 `offer_to: chat` on the search/fetch/code grains. The launch handler,
@@ -228,7 +229,7 @@ chat grain hibernates and wakes, the supervisor's `mark_ready` walks
 broker rows where `subject_id=chat` and `display_tag LIKE
 'powerbox:%'`, mints a fresh caretaker per row, and replays
 `AcceptCap.accept`. Restart-resilient — `offerer_username` from the
-row carries the Personable bind through the rebuild.
+row carries the principal binding through the rebuild.
 
 **[6] Powerbox offer with offerer.** The user-driven powerbox
 endpoint reads the session user's `handle` and threads it into
@@ -236,19 +237,21 @@ endpoint reads the session user's `handle` and threads it into
 passes `None`.
 
 **[7] Why offerer_username on the broker row.** So the
-replay-on-Ready path knows what identity to bind to after a restart;
-the in-memory `LazyProvider.bind_as_user` setting is gone after a
-grain process dies.
+replay-on-Ready path knows which principal to scope the rebuilt
+session to after a restart; the in-memory `SessionBinding` (its
+`PrincipalKey`) is gone after a grain process dies.
 
 **[8] Caretakers.** A caretaker is a `GenericCaretakerHook` living in
 platformd. Each holds: `broker`, `capability_id` (its broker row),
 `subject_id`, `session_id` (for audit attribution), `interface`,
 `LazyProvider` (the lazy upstream-resolver). Every forwarded call
-runs `is_severed` first, then `LazyProvider.resolve()` (which calls
-`ensure_running` on the source grain, fetches the hook from
-`ProvidersRegistry`, optionally calls `Personable.withIdentity` if
-`bind_as_user` is set), then forwards the call, then writes an audit
-row.
+runs `is_severed` first, then `LazyProvider.resolve()` (which opens
+or reuses a session to the source grain via the `SessionPool`, keyed
+by `(grain, principal, rights)` and running `ensure_running` on a
+cache miss, then pulls the interface out of that session's provides),
+then forwards the call, then writes an audit row. Identity is carried
+by the session's `Principal` — set once at handshake, not re-asserted
+per call.
 
 **[9] Per-user tag on the llm cap.** basic-chat calls
 `Taggable.withTag(<username>)` on its llm cap before the first
@@ -309,16 +312,19 @@ the script as a coroutine: when the script invokes a method on a cap
 call to the cap, awaits the result, and resumes the interpreter with
 that value. Memory + time limits are enforced by a `ResourceTracker`.
 
-**[17] Personable rebind on every call.** Because the offer recorded
-`offerer_username="rusty"`, the rustpad caretaker's `LazyProvider`
-has `bind_as_user=Some("rusty")`. Each `resolve()` (one per
-forwarded call) casts the post-lookup hook to `Personable.Client`
-and calls `withIdentity("rusty")`. For wave-style caps the bridge
-maps `withIdentity` to its `X-Darude-Username` header; for rustpad
-the bridge currently ignores the identity but the Personable hop is
-still cheap, generic, and audited. One extra round-trip per call —
-acceptable, and the rebind is restart-safe (per-call snapshot of
-identity, no caching).
+**[17] Session-scoped principal (no per-call rebind).** Because the
+offer recorded `offerer_username="rusty"`, the rustpad caretaker's
+`LazyProvider` carries a `SessionBinding` whose `PrincipalKey` is
+"rusty". `resolve()` opens (or reuses) a session to the grain keyed
+by `(grain, principal, rights)`, and the grain reads the `Principal`
+from the session handshake — constructing a per-session `Server` impl
+parameterized by it. The bridge maps that principal to its
+`X-Darude-Username` header (wave); rustpad currently ignores it. This
+replaces the old per-cap `Personable.withIdentity` rebind: identity is
+set once at session setup, not re-asserted on every call — no marker
+interface, no extra round-trip, no returned-cap fragility — and it's
+restart-safe because the principal is rebuilt from `offerer_username`
+on replay.
 
 **[18] Empty pad failure mode.** rustpad-server only sends `History`
 for documents whose `document` table row exists. For a brand-new pad
@@ -330,11 +336,6 @@ to match the patched rustpad frontend.
 
 ## Open follow-ups visible in this flow
 
-- **Returned caps from forwarded methods aren't re-wrapped** (see
-  `generic_caretaker.rs:28-30`). `Personable.withIdentity` returns a
-  raw upstream cap. Calls on it bypass the broker for audit + sever.
-  Fix is transitive membrane wrapping at call time; see prior
-  discussion.
 - **`offerer_username` doesn't propagate through tagged children
   yet** — if the user shares their rustpad with another user via
   `withTag`, the bind identity should follow the chain.
