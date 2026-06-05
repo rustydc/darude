@@ -200,6 +200,28 @@ because they make a subagent's authority membraned by construction:
 - **powerbox offers** — the offered cap is wrapped before it reaches the
   receiver.
 
+### The export tripwire (defense in depth)
+
+The re-wrapping above is enforced *per site* in `generic_caretaker.rs`.
+That is the membrane's one brittle spot: a single wrapping site that ever
+forwarded a cap raw would leak it *silently* — unrevocable, unauditable,
+no error. So there is a structural backstop underneath it. platformd is
+the capnp client on **every** grain connection, so every cap it hands a
+grain is serialized through one function in the vendored capnp-rpc fork
+(`write_descriptor`). There, the cap's *brand* settles the question with
+no schema knowledge: a platform-local object — a broker caretaker, or a
+platform service handed out raw by design (`spawn`/`schedule`/…) — has
+brand `0`; a cap hosted by *another* grain connection, being forwarded
+raw, has a non-zero brand. The latter is exactly a cap that crossed the
+membrane without a caretaker beneath it. A process-global auditor
+(installed only by platformd, never by grains) is notified when one is
+about to be exported. It runs **warn-only** today — it logs at `error`
+level and the export still proceeds — so it changes no behavior while it
+proves out against the e2e suite; the intended endpoint is to fail
+closed. The point is to turn "the membrane is only as good as its most
+careless wrapping site" from a property you *audit for* into one a missed
+site can no longer hide.
+
 ### Honest caveats
 
 This proves the **grant / audit / revoke** control plane and a real
