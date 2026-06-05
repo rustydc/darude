@@ -234,9 +234,6 @@ impl GenericCaretakerHook {
             // method NAME because that would require schema
             // reflection, i.e. interface-specific knowledge.
             operation: format!("{}#{method_id}", self.inner.interface),
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
             status,
             error,
         });

@@ -65,9 +65,6 @@ pub struct AuditInput {
     pub session_id: Option<String>,
     pub interface: Option<String>,
     pub operation: String,
-    pub model: Option<String>,
-    pub input_tokens: Option<u32>,
-    pub output_tokens: Option<u32>,
     pub status: AuditStatus,
     pub error: Option<String>,
 }
@@ -320,8 +317,8 @@ impl Broker {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO audit_events (
                         id, ts, caretaker_id, subject_id, session_id, interface,
-                        operation, model, input_tokens, output_tokens, status, error
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        operation, status, error
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for p in &batch {
                     stmt.execute(params![
@@ -332,9 +329,6 @@ impl Broker {
                         p.input.session_id,
                         p.input.interface,
                         p.input.operation,
-                        p.input.model,
-                        p.input.input_tokens,
-                        p.input.output_tokens,
                         p.input.status.as_str(),
                         p.input.error,
                     ])?;
@@ -1065,9 +1059,6 @@ mod tests {
             session_id: Some("sess".into()),
             interface: Some("llm.chat.v1".into()),
             operation: "chat".into(),
-            model: Some("gpt".into()),
-            input_tokens: Some(10),
-            output_tokens: Some(20),
             status: AuditStatus::Ok,
             error: None,
         })
@@ -1095,9 +1086,6 @@ mod tests {
             session_id: None,
             interface: None,
             operation: "op".into(),
-            model: None,
-            input_tokens: None,
-            output_tokens: None,
             status: AuditStatus::Ok,
             error: None,
         })

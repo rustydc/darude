@@ -246,7 +246,7 @@ export function AuditTab() {
     <table>
       <thead><tr>
         <th>ts</th><th>attribution chain</th><th>iface</th><th>op</th>
-        <th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
+        <th>status</th><th>error</th>
       </tr></thead>
       <tbody>
         ${rows.map((e, idx) => {
@@ -259,8 +259,6 @@ export function AuditTab() {
             <td>${e.interface ?? ""}</td>
             <td>${e.operation}</td>
             <td class=${e.status === "ok" ? "ok" : "err"}>${e.status}</td>
-            <td>${[e.input_tokens, e.output_tokens].filter((x) => x != null).join(" / ")}</td>
-            <td>${e.model ?? ""}</td>
             <td class="err">${e.error ?? ""}</td>
           </tr>`;
         })}

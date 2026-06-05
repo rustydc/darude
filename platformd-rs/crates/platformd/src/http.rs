@@ -1815,8 +1815,7 @@ async fn route_api_audit(
         // along — the tags e2e queries this directly.
         let mut stmt = c.prepare(
             "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
-                    e.interface, e.operation, e.model, e.input_tokens,
-                    e.output_tokens, e.status, e.error, c.display_tag
+                    e.interface, e.operation, e.status, e.error, c.display_tag
              FROM audit_events e
              LEFT JOIN capabilities c ON c.id = e.caretaker_id
              ORDER BY e.ts DESC LIMIT ?1",
@@ -1830,12 +1829,9 @@ async fn route_api_audit(
                 "session_id": r.get::<_, Option<String>>(4)?,
                 "interface": r.get::<_, Option<String>>(5)?,
                 "operation": r.get::<_, String>(6)?,
-                "model": r.get::<_, Option<String>>(7)?,
-                "input_tokens": r.get::<_, Option<i64>>(8)?,
-                "output_tokens": r.get::<_, Option<i64>>(9)?,
-                "status": r.get::<_, String>(10)?,
-                "error": r.get::<_, Option<String>>(11)?,
-                "display_tag": r.get::<_, Option<String>>(12)?,
+                "status": r.get::<_, String>(7)?,
+                "error": r.get::<_, Option<String>>(8)?,
+                "display_tag": r.get::<_, Option<String>>(9)?,
             }))
         })?;
         let mut out = Vec::new();
