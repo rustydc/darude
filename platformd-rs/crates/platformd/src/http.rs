@@ -952,11 +952,6 @@ struct LaunchPayload {
     /// logical.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
-    /// Env vars written as per-instance secrets the supervisor
-    /// injects into the bwrap'd child (see install::set_instance_secret).
-    /// Admin-only — these can carry API keys.
-    #[serde(default)]
-    secrets: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -1115,23 +1110,6 @@ async fn route_api_apps_launch(
             Some(&user.id),
         ) {
             return err(StatusCode::BAD_REQUEST, e.to_string());
-        }
-        // Secrets (admin-only) on the single grain.
-        if !body.secrets.is_empty() {
-            if !user.is_admin {
-                return err(StatusCode::FORBIDDEN, "admin only: secrets");
-            }
-            for (k, v) in &body.secrets {
-                if let Err(e) = crate::install::set_instance_secret(
-                    &state.db,
-                    &only.instance.instance_id,
-                    k,
-                    "env",
-                    v.as_bytes(),
-                ) {
-                    tracing::warn!("set secret {k} on {}: {e}", only.instance.instance_id);
-                }
-            }
         }
     } else if !bindings.is_empty() {
         // Multi-grain packages wire their grains via `from:`; ad-hoc

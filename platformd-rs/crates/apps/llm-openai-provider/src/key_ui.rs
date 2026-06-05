@@ -54,8 +54,8 @@ const MODEL_OPTIONS: &[&str] = &[
 ];
 
 /// Load the persisted key from the grain's state dir, if present and
-/// non-empty. Returns None when there's no saved key (caller falls
-/// back to the OPENAI_API_KEY env seed).
+/// non-empty. Returns None when there's no saved key — the key is
+/// grain-private state set through the web UI, with no env-seed fallback.
 pub fn load_persisted(state_dir: &Path) -> Option<String> {
     let s = std::fs::read_to_string(state_dir.join(KEY_FILE)).ok()?;
     let s = s.trim().to_string();

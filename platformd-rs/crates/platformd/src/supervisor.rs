@@ -24,7 +24,6 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-use crate::install::read_instance_secrets;
 use crate::manifest::{
     grain_command, grain_egress, grain_first_provided_interface, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
@@ -390,9 +389,6 @@ impl Supervisor {
             env.push(("HOME".into(), state_base.clone()));
             env.push(("XDG_RUNTIME_DIR".into(), run_base.clone()));
         }
-        for (k, v) in read_instance_secrets(&self.db, &row.id)? {
-            env.push((k, v));
-        }
         if http_socket_path.is_some() {
             env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
         }
@@ -636,15 +632,14 @@ impl Supervisor {
             }
         }
 
-        // 3. Purge the data (secrets carry API keys; the state dir
-        //    holds the grain's persistent bytes) and tombstone the
-        //    identity. The objects row + instance_owners stay so the
-        //    grain's name still resolves in audit/capability history.
-        let secret_like = format!("{instance_id}:%");
+        // 3. Purge the data (the state dir holds the grain's persistent
+        //    bytes, including any provider's grain-private API key) and
+        //    tombstone the identity. The objects row + instance_owners
+        //    stay so the grain's name still resolves in audit/capability
+        //    history.
         let now = crate::auth::wall_clock_millis();
         self.db.with(|c| -> Result<()> {
             let tx = c.unchecked_transaction()?;
-            tx.execute("DELETE FROM secrets WHERE name LIKE ?1", params![secret_like])?;
             tx.execute(
                 "UPDATE app_instances SET deleted_at = ?1 WHERE id = ?2",
                 params![now, instance_id],

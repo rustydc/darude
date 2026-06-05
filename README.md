@@ -64,9 +64,10 @@ First-party grains (`platformd-rs/crates/apps/`):
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK.
 - **llm-openai-provider** / **llm-anthropic-provider** — hold the API
-  key (entered via the grain's own web UI, or seeded from
-  `OPENAI_API_KEY`), have egress, make the outbound call. The trust
-  terminus: key + egress live here and nowhere else.
+  key (entered via the grain's own web UI; it lives only in the grain's
+  private state, never seeded from the platform environment), have
+  egress, make the outbound call. The trust terminus: key + egress live
+  here and nowhere else.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
   `llm.chat.v1`; tracks tokens / enforces budget in its own private
   state. A transparent proxy the chat can't tell from a raw provider.

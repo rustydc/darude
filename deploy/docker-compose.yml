@@ -12,7 +12,11 @@
 #   AWS_SECRET_ACCESS_KEY=...
 #   AWS_REGION=us-east-1
 #   ACME_EMAIL=you@example.com
-#   OPENAI_API_KEY=sk-...                   # optional; or omit + use fake
+#
+# LLM keys are NOT configured here. Each provider grain takes its own
+# API key through its own web UI after launch ("Agent (model)"), where
+# it stays grain-private — the platform never holds it. For a key-free
+# demo, launch a grain wired to the llm-fake app.
 #
 # Route 53 setup: a hosted zone for example.com (or just for
 # darude.example.com), wildcard A record `*.darude.example.com → <EIP>`,
@@ -33,10 +37,6 @@ services:
       DARUDE_PUBLIC_SCHEME: https
       DARUDE_PUBLIC_PORT: "0"        # 443 is implicit
       DARUDE_TRUST_PROXY: "1"
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      # Set DARUDE_FAKE_OPENAI=1 if you don't have a key and just want
-      # the chain to demo without burning tokens.
-      DARUDE_FAKE_OPENAI: ${DARUDE_FAKE_OPENAI:-}
     volumes:
       - darude_data:/opt/darude/data
     # Internal-only listener; Caddy proxies in.

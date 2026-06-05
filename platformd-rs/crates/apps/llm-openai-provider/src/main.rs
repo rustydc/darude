@@ -1,6 +1,6 @@
 // OpenAI provider app — holds the API key + outbound network.
 //
-// Authority: { secret: OPENAI_API_KEY, egress: true, caps: [] }
+// Authority: { secret: openai_key, egress: true, caps: [] }
 //
 // The trust terminus: the API key and outbound network capability live
 // here and nowhere else. Compromise scope is one key and the prompts
@@ -401,16 +401,14 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Key precedence: a key saved through the web UI (in the
-        // grain's private state dir) wins; otherwise fall back to the
-        // OPENAI_API_KEY env seed. Either way it lives in this grain
-        // only — never handed to the chat or enforcer.
+        // The key is grain-private state: it comes only from the web UI
+        // (saved in this grain's private state dir) and lives in this
+        // grain alone — never handed to the chat or enforcer, never
+        // seeded from the platform environment.
         let state_dir = std::env::var("DARUDE_STATE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let initial = key_ui::load_persisted(&state_dir)
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .unwrap_or_default();
+        let initial = key_ui::load_persisted(&state_dir).unwrap_or_default();
         if initial.is_empty() {
             eprintln!(
                 "openai-provider: no API key yet; set one via the grain's web UI \
