@@ -83,6 +83,15 @@ pub trait ClientHook {
 
     /// Repeatedly calls whenMoreResolved() until it returns nullptr.
     fn when_resolved(&self) -> Promise<(), crate::Error>;
+
+    /// Darude membrane extension. If this hook is a broker caretaker,
+    /// returns its capability id; otherwise `None`. The platform uses
+    /// this to recognize a cap that is already inside the membrane so it
+    /// doesn't double-wrap it when forwarding. Defaulted to `None` so no
+    /// other `ClientHook` impl needs to care.
+    fn darude_caretaker_id(&self) -> Option<alloc::string::String> {
+        None
+    }
 }
 
 impl Clone for alloc::boxed::Box<dyn ClientHook> {
