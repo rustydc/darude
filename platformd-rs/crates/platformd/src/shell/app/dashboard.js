@@ -246,21 +246,22 @@ export function AuditTab() {
     <table>
       <thead><tr>
         <th>ts</th><th>attribution chain</th><th>iface</th><th>op</th>
-        <th>status</th><th>tokens (in/out)</th><th>model</th><th>error</th>
+        <th>status</th><th>×</th><th>error</th>
       </tr></thead>
       <tbody>
         ${rows.map((e, idx) => {
           const cap = caches.capsById.get(e.caretaker_id);
           return html`<tr key=${idx}>
-            <td class="mono">${fmtTs(e.ts)}</td>
+            <td class="mono">${e.count > 1 && e.last_ts != null
+              ? `${fmtTs(e.ts)} – ${fmtTs(e.last_ts)}`
+              : fmtTs(e.ts)}</td>
             <td>${cap
               ? html`<${Chain} cap=${cap} />`
               : html`<span class="chain"><span class="subj">${caches.instanceNames.get(e.subject_id) ?? short(e.subject_id)}</span></span>`}</td>
             <td>${e.interface ?? ""}</td>
             <td>${e.operation}</td>
             <td class=${e.status === "ok" ? "ok" : "err"}>${e.status}</td>
-            <td>${[e.input_tokens, e.output_tokens].filter((x) => x != null).join(" / ")}</td>
-            <td>${e.model ?? ""}</td>
+            <td class="mono">${e.count > 1 ? e.count : ""}</td>
             <td class="err">${e.error ?? ""}</td>
           </tr>`;
         })}

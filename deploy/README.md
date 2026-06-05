@@ -109,8 +109,8 @@ Then:
 git clone https://github.com/rustydc/darude.git darude
 cd darude/deploy
 cp .env.example .env
-$EDITOR .env   # fill in DARUDE_SHELL_HOST, AWS creds, ACME email,
-               # optionally OPENAI_API_KEY (else leave DARUDE_FAKE_OPENAI=1)
+$EDITOR .env   # fill in DARUDE_SHELL_HOST, AWS creds, ACME email
+               # (LLM keys are entered per-grain via the web UI after launch)
 sudo docker compose build     # ~5 min (downloads Wave bundle in build)
 sudo docker compose up -d
 ```
@@ -127,8 +127,9 @@ wildcard for `*.darude.example.com`.
 git clone https://github.com/rustydc/darude.git darude
 cd darude/deploy
 cp .env.example .env
-$EDITOR .env   # DARUDE_SHELL_HOST, optionally OPENAI_API_KEY / DARUDE_FAKE_OPENAI.
-               # AWS creds and ACME_EMAIL are unused in this mode.
+$EDITOR .env   # DARUDE_SHELL_HOST only (LLM keys are entered per-grain
+               # via the web UI after launch). AWS creds and ACME_EMAIL
+               # are unused in this mode.
 sudo docker compose -f docker-compose.no-tls.yml build
 sudo docker compose -f docker-compose.no-tls.yml up -d
 ```

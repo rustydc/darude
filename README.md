@@ -44,7 +44,7 @@ third-party apps.
 
 | Layer | Where |
 | --- | --- |
-| Control-plane store (SQLite: objects, packages, instances, capabilities, audit, secrets, sturdy refs, triggers) | `platformd-rs/crates/broker` |
+| Control-plane store (SQLite: objects, packages, instances, capabilities, audit, sturdy refs, triggers) | `platformd-rs/crates/broker` |
 | The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
 | Supervisor (spawns grains under bwrap, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
@@ -64,9 +64,10 @@ First-party grains (`platformd-rs/crates/apps/`):
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK.
 - **llm-openai-provider** / **llm-anthropic-provider** — hold the API
-  key (entered via the grain's own web UI, or seeded from
-  `OPENAI_API_KEY`), have egress, make the outbound call. The trust
-  terminus: key + egress live here and nowhere else.
+  key (entered via the grain's own web UI; it lives only in the grain's
+  private state, never seeded from the platform environment), have
+  egress, make the outbound call. The trust terminus: key + egress live
+  here and nowhere else.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
   `llm.chat.v1`; tracks tokens / enforces budget in its own private
   state. A transparent proxy the chat can't tell from a raw provider.
@@ -241,8 +242,8 @@ See `docs/plan.md` for the full deferred-work list and threat model.
               ┌─────────────┐      control.sqlite       ┌────────────────────┐
               │  platformd  │◄───── objects, packages,  │ shell UI  /shell/  │
               │  (axum +    │       instances, caps,    │ proxy  /app/<id>/  │
-              │   LocalSet) │       audit, secrets,     └────────────────────┘
-              └──────┬──────┘       sturdy refs, triggers
+              │   LocalSet) │       audit, sturdy refs, └────────────────────┘
+              └──────┬──────┘       triggers
                      │
                      ▼
    ┌───────────────────────────────────────────┐   ┌──────────────┐

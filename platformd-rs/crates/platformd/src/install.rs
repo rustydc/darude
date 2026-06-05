@@ -469,54 +469,6 @@ pub fn grant_spawn_caps(
     Ok(())
 }
 
-pub fn set_instance_secret(db: &Db, instance_id: &str, env: &str, kind: &str, value: &[u8]) -> Result<()> {
-    let now = wall_clock_millis();
-    let name = format!("{instance_id}:{env}");
-    db.with(|c| -> Result<()> {
-        let existing: Option<String> = c
-            .query_row(
-                "SELECT id FROM secrets WHERE name = ?1",
-                params![name],
-                |r| r.get(0),
-            )
-            .ok();
-        if let Some(id) = existing {
-            c.execute(
-                "UPDATE secrets SET encrypted_value = ?1, kind = ?2 WHERE id = ?3",
-                params![value, kind, id],
-            )?;
-        } else {
-            c.execute(
-                "INSERT INTO secrets (id, name, kind, encrypted_value, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![Uuid::new_v4().to_string(), name, kind, value, now],
-            )?;
-        }
-        Ok(())
-    })
-}
-
-pub fn read_instance_secrets(db: &Db, instance_id: &str) -> Result<Vec<(String, String)>> {
-    let prefix = format!("{instance_id}:");
-    db.with(|c| -> Result<Vec<(String, String)>> {
-        let pattern = format!("{prefix}%");
-        let mut stmt = c.prepare(
-            "SELECT name, encrypted_value FROM secrets WHERE name LIKE ?1",
-        )?;
-        let rows = stmt.query_map(params![pattern], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (name, blob) = row?;
-            let env = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
-            let value = String::from_utf8(blob).unwrap_or_default();
-            out.push((env, value));
-        }
-        Ok(out)
-    })
-}
-
 fn slugify_app_id(id: &str) -> String {
     let s: String = id
         .to_ascii_lowercase()

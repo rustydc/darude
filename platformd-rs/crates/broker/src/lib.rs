@@ -12,7 +12,7 @@ pub mod db;
 pub mod row;
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -65,9 +65,6 @@ pub struct AuditInput {
     pub session_id: Option<String>,
     pub interface: Option<String>,
     pub operation: String,
-    pub model: Option<String>,
-    pub input_tokens: Option<u32>,
-    pub output_tokens: Option<u32>,
     pub status: AuditStatus,
     pub error: Option<String>,
 }
@@ -99,8 +96,58 @@ pub struct Broker {
     /// chain on every audited call.
     inner: RwLock<Inner>,
     listeners: Mutex<Vec<Listener>>,
+    /// In-memory audit buffer. `audit()` pushes here (cheap) instead of
+    /// writing through to SQLite on every forwarded call — the per-call
+    /// fsync was the dominant hot-path cost. `flush_audit()` drains the
+    /// buffer to disk in one batched transaction; platformd drives it on
+    /// a ~250ms timer, before each audit read, and on shutdown. The live
+    /// `BrokerEvent::Audit` still fires synchronously, so any real-time
+    /// listener is unaffected by the batching.
+    audit_buf: Mutex<Vec<PendingAudit>>,
     /// Test seam — defaults to wall-clock millis.
     now: fn() -> i64,
+}
+
+/// A fully-resolved audit row waiting to be flushed to SQLite. id + ts
+/// are stamped at `audit()` time (not flush time) so the durable row
+/// records when the call happened, not when the batch landed.
+struct PendingAudit {
+    id: String,
+    ts: i64,
+    input: AuditInput,
+}
+
+/// Flush the audit buffer inline once it reaches this many rows, so a
+/// burst between timer ticks can't grow memory unbounded. Normal
+/// operation flushes on the timer well below this.
+const AUDIT_BUF_SOFT_CAP: usize = 1024;
+
+/// Coalescing window for audit rows. Identical events are merged into one
+/// row as long as that row *started* within this window, so a hot path
+/// produces ~one row per key per window (bounding both row count and the
+/// time a single row can span) rather than one row per call.
+const AUDIT_COALESCE_WINDOW_MS: i64 = 60_000;
+
+/// The identity of an audit event for coalescing: everything except `id`
+/// and the timestamp. Two events with the same key are the "same" call
+/// repeated and collapse into one counted row.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CoalesceKey {
+    caretaker_id: String,
+    subject_id: String,
+    session_id: Option<String>,
+    interface: Option<String>,
+    operation: String,
+    status: &'static str,
+    error: Option<String>,
+}
+
+/// Aggregate for a CoalesceKey within one flush: how many events and
+/// their timestamp span.
+struct CoalesceAgg {
+    count: i64,
+    first_ts: i64,
+    last_ts: i64,
 }
 
 #[derive(Default)]
@@ -116,6 +163,7 @@ impl Broker {
             db,
             inner: RwLock::new(inner),
             listeners: Mutex::new(Vec::new()),
+            audit_buf: Mutex::new(Vec::new()),
             now: || chrono_millis(),
         })
     }
@@ -127,6 +175,7 @@ impl Broker {
             db,
             inner: RwLock::new(inner),
             listeners: Mutex::new(Vec::new()),
+            audit_buf: Mutex::new(Vec::new()),
             now,
         })
     }
@@ -248,38 +297,169 @@ impl Broker {
         false
     }
 
+    /// Record an audited call. Stamps id + timestamp and buffers the row
+    /// in memory; the durable SQLite write happens later in a batched
+    /// `flush_audit`. The live `BrokerEvent::Audit` fires synchronously
+    /// here so real-time observers don't wait for the flush. Returns an
+    /// error only if a soft-cap inline flush fails.
     pub fn audit(&self, input: &AuditInput) -> Result<()> {
-        let id = Uuid::new_v4().to_string();
-        let ts = (self.now)();
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "INSERT INTO audit_events (
-                    id, ts, caretaker_id, subject_id, session_id, interface,
-                    operation, model, input_tokens, output_tokens, status, error
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    id,
-                    ts,
-                    input.caretaker_id,
-                    input.subject_id,
-                    input.session_id,
-                    input.interface,
-                    input.operation,
-                    input.model,
-                    input.input_tokens,
-                    input.output_tokens,
-                    input.status.as_str(),
-                    input.error,
-                ],
-            )?;
-            Ok(())
-        })?;
+        let row = PendingAudit {
+            id: Uuid::new_v4().to_string(),
+            ts: (self.now)(),
+            input: input.clone(),
+        };
+        let over_cap = {
+            let mut buf = self.audit_buf.lock().unwrap();
+            buf.push(row);
+            buf.len() >= AUDIT_BUF_SOFT_CAP
+        };
         self.emit(BrokerEvent::Audit {
             caretaker_id: input.caretaker_id.clone(),
             operation: input.operation.clone(),
             status: input.status,
         });
+        if over_cap {
+            self.flush_audit()?;
+        }
         Ok(())
+    }
+
+    /// Drain the in-memory audit buffer to SQLite in one transaction,
+    /// coalescing identical events. Returns the number of *events* flushed
+    /// (not rows written — repeated identical calls collapse into one
+    /// counted row). Idempotent and cheap when the buffer is empty. On a
+    /// write failure the drained rows are pushed back so the next flush
+    /// retries them — buffered audit is never silently dropped. Call before
+    /// any read of `audit_events` for read-your-writes (platformd flushes
+    /// in the audit HTTP handler).
+    ///
+    /// Coalescing: events sharing a `CoalesceKey` are aggregated within the
+    /// batch, then merged into the most recent existing row for that key if
+    /// it started within `AUDIT_COALESCE_WINDOW_MS` (bumping its count and
+    /// last_ts); otherwise a fresh counted row is inserted. The merge target
+    /// is resolved from the durable table, so it survives restarts.
+    pub fn flush_audit(&self) -> Result<usize> {
+        let batch = {
+            let mut buf = self.audit_buf.lock().unwrap();
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut *buf)
+        };
+        let n = batch.len();
+
+        // Coalesce within the batch: group by key, aggregate count + span.
+        // `order` preserves first-seen order so inserts are deterministic.
+        let mut order: Vec<CoalesceKey> = Vec::new();
+        let mut groups: HashMap<CoalesceKey, CoalesceAgg> = HashMap::new();
+        for p in &batch {
+            let key = CoalesceKey {
+                caretaker_id: p.input.caretaker_id.clone(),
+                subject_id: p.input.subject_id.clone(),
+                session_id: p.input.session_id.clone(),
+                interface: p.input.interface.clone(),
+                operation: p.input.operation.clone(),
+                status: p.input.status.as_str(),
+                error: p.input.error.clone(),
+            };
+            match groups.get_mut(&key) {
+                Some(a) => {
+                    a.count += 1;
+                    a.first_ts = a.first_ts.min(p.ts);
+                    a.last_ts = a.last_ts.max(p.ts);
+                }
+                None => {
+                    order.push(key.clone());
+                    groups.insert(key, CoalesceAgg { count: 1, first_ts: p.ts, last_ts: p.ts });
+                }
+            }
+        }
+
+        let write = self.db.with(|c| -> Result<()> {
+            let tx = c.unchecked_transaction()?;
+            {
+                // Most recent existing row for a key that started within the
+                // coalescing window — the merge target, or none.
+                let mut find = tx.prepare_cached(
+                    "SELECT id FROM audit_events
+                     WHERE caretaker_id = ?1 AND subject_id = ?2 AND session_id IS ?3
+                       AND interface IS ?4 AND operation = ?5 AND status = ?6 AND error IS ?7
+                       AND ts >= ?8
+                     ORDER BY ts DESC LIMIT 1",
+                )?;
+                let mut upd = tx.prepare_cached(
+                    "UPDATE audit_events
+                     SET event_count = event_count + ?1, last_ts = MAX(COALESCE(last_ts, ts), ?2)
+                     WHERE id = ?3",
+                )?;
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO audit_events (
+                        id, ts, last_ts, event_count, caretaker_id, subject_id,
+                        session_id, interface, operation, status, error
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                for key in &order {
+                    let a = &groups[key];
+                    let cutoff = a.first_ts - AUDIT_COALESCE_WINDOW_MS;
+                    let existing: Option<String> = find
+                        .query_row(
+                            params![
+                                key.caretaker_id,
+                                key.subject_id,
+                                key.session_id,
+                                key.interface,
+                                key.operation,
+                                key.status,
+                                key.error,
+                                cutoff,
+                            ],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some(id) => {
+                            upd.execute(params![a.count, a.last_ts, id])?;
+                        }
+                        None => {
+                            ins.execute(params![
+                                Uuid::new_v4().to_string(),
+                                a.first_ts,
+                                a.last_ts,
+                                a.count,
+                                key.caretaker_id,
+                                key.subject_id,
+                                key.session_id,
+                                key.interface,
+                                key.operation,
+                                key.status,
+                                key.error,
+                            ])?;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        });
+        if let Err(e) = write {
+            // Re-buffer the failed batch ahead of anything enqueued
+            // since, preserving order, so we retry next flush.
+            let mut buf = self.audit_buf.lock().unwrap();
+            let mut combined = batch;
+            combined.append(&mut buf);
+            *buf = combined;
+            return Err(e);
+        }
+        Ok(n)
+    }
+
+    /// Delete durable audit rows older than `cutoff_ts` (epoch millis).
+    /// Retention sweep; returns the number of rows removed. Does not
+    /// touch buffered-but-unflushed rows. The `audit_events_ts` index
+    /// keeps this cheap.
+    pub fn prune_audit_older_than(&self, cutoff_ts: i64) -> Result<usize> {
+        self.db
+            .with(|c| Ok(c.execute("DELETE FROM audit_events WHERE ts < ?1", params![cutoff_ts])?))
     }
 
     pub fn get_capability(&self, id: &str) -> Result<Option<CapabilityRow>> {
@@ -983,16 +1163,130 @@ mod tests {
             session_id: Some("sess".into()),
             interface: Some("llm.chat.v1".into()),
             operation: "chat".into(),
-            model: Some("gpt".into()),
-            input_tokens: Some(10),
-            output_tokens: Some(20),
             status: AuditStatus::Ok,
             error: None,
         })
         .unwrap();
+        // audit() buffers; the durable row appears after a flush.
+        let count_before: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(count_before, 0, "audit should buffer, not write through");
+        assert_eq!(b.flush_audit().unwrap(), 1);
         let count: i64 = b
             .db()
             .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
         assert_eq!(count, 1);
+        // Flushing again is a no-op.
+        assert_eq!(b.flush_audit().unwrap(), 0);
+    }
+
+    #[test]
+    fn prune_removes_old_audit_rows() {
+        let b = fresh();
+        b.audit(&AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: None,
+            interface: None,
+            operation: "op".into(),
+            status: AuditStatus::Ok,
+            error: None,
+        })
+        .unwrap();
+        b.flush_audit().unwrap();
+        let ts: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT ts FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(b.prune_audit_older_than(ts).unwrap(), 0, "cutoff is exclusive");
+        assert_eq!(b.prune_audit_older_than(ts + 1).unwrap(), 1);
+        let count: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(count, 0);
+    }
+
+    fn audit_rows_and_total(b: &Broker) -> (i64, i64) {
+        b.db().with(|c| {
+            c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(event_count), 0) FROM audit_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        })
+    }
+
+    fn ev(op: &str) -> AuditInput {
+        AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: None,
+            interface: None,
+            operation: op.into(),
+            status: AuditStatus::Ok,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn flush_coalesces_identical_events_within_a_batch() {
+        let b = fresh();
+        for _ in 0..5 {
+            b.audit(&ev("op")).unwrap();
+        }
+        assert_eq!(b.flush_audit().unwrap(), 5, "five events drained");
+        let (rows, total) = audit_rows_and_total(&b);
+        assert_eq!(rows, 1, "collapsed to one row");
+        assert_eq!(total, 5, "event_count preserves the call total");
+    }
+
+    #[test]
+    fn flush_keeps_distinct_keys_separate() {
+        let b = fresh();
+        b.audit(&ev("op1")).unwrap();
+        b.audit(&ev("op2")).unwrap();
+        let mut err = ev("op1");
+        err.status = AuditStatus::Error;
+        err.error = Some("boom".into());
+        b.audit(&err).unwrap();
+        b.flush_audit().unwrap();
+        let (rows, total) = audit_rows_and_total(&b);
+        assert_eq!(rows, 3, "op1/ok, op2/ok and op1/error are distinct keys");
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn flush_merges_into_recent_row_across_flushes() {
+        let b = fresh();
+        b.audit(&ev("op")).unwrap();
+        b.flush_audit().unwrap();
+        b.audit(&ev("op")).unwrap();
+        b.flush_audit().unwrap();
+        let (rows, total) = audit_rows_and_total(&b);
+        assert_eq!(rows, 1, "second flush merges into the recent row");
+        assert_eq!(total, 2);
+    }
+
+    thread_local! {
+        static TEST_CLOCK: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+    fn test_clock() -> i64 {
+        TEST_CLOCK.with(|c| c.get())
+    }
+
+    #[test]
+    fn flush_starts_new_row_past_coalesce_window() {
+        let b = Broker::new_with_clock(Db::memory().unwrap(), test_clock).unwrap();
+        TEST_CLOCK.with(|c| c.set(1_000));
+        b.audit(&ev("op")).unwrap();
+        b.flush_audit().unwrap();
+        // Same key, but this event starts past the window from the first.
+        TEST_CLOCK.with(|c| c.set(1_000 + AUDIT_COALESCE_WINDOW_MS + 1));
+        b.audit(&ev("op")).unwrap();
+        b.flush_audit().unwrap();
+        let (rows, total) = audit_rows_and_total(&b);
+        assert_eq!(rows, 2, "beyond the window a fresh row starts");
+        assert_eq!(total, 2);
     }
 }

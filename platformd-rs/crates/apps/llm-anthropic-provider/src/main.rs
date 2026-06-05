@@ -1,6 +1,6 @@
 // Anthropic provider app — holds the Anthropic API key + outbound
 // network, and speaks the same llm.chat.v1 interface as the OpenAI
-// provider. Authority: { secret: ANTHROPIC_API_KEY, egress: true }.
+// provider. Authority: { secret: anthropic_key, egress: true }.
 //
 // The point of this crate: it shares the entire agent loop with the
 // OpenAI provider via `agent-core`, differing only in its `ModelClient`
@@ -329,8 +329,9 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Key precedence: a state-dir file wins, else the env seed.
-        // Lives in this grain only — never handed to the chat/enforcer.
+        // The key is grain-private state: it comes only from the
+        // state-dir file (set through the web UI) and lives in this
+        // grain alone — never handed to the chat/enforcer, never env-seeded.
         let state_dir = std::env::var("DARUDE_STATE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -338,12 +339,11 @@ fn main() -> Result<()> {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
             .unwrap_or_default();
         if initial.is_empty() {
             eprintln!(
-                "anthropic-provider: no API key (set ANTHROPIC_API_KEY or write \
-                 $DARUDE_STATE_DIR/{KEY_FILE}); calls will fail until then"
+                "anthropic-provider: no API key yet; set one via the grain's web UI \
+                 (write $DARUDE_STATE_DIR/{KEY_FILE}); calls will fail until then"
             );
         }
         let api_key: Shared = Rc::new(RefCell::new(initial));

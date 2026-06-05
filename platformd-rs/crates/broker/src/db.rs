@@ -24,7 +24,16 @@ impl Db {
         let conn = Connection::open(&path)
             .with_context(|| format!("open sqlite {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // NORMAL is safe under WAL: a commit fsyncs the WAL only at
+        // checkpoint, not per-transaction, so the hot path (audit flushes,
+        // grants) avoids a sync per commit. The only exposure is losing
+        // the last few committed transactions on power-loss/OS crash —
+        // never on a clean app exit, and never corruption.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Wait rather than erroring if another connection holds the write
+        // lock (e.g. a checkpoint racing the flush task).
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         run_migrations(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -66,6 +75,9 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (16, "0016_instance_parent.sql", include_str!("../migrations/0016_instance_cluster.sql")),
     (17, "0017_interface_schema_key_by_id.sql", include_str!("../migrations/0017_interface_schema_key_by_id.sql")),
     (18, "0018_offer_label.sql", include_str!("../migrations/0018_offer_label.sql")),
+    (19, "0019_drop_secrets.sql", include_str!("../migrations/0019_drop_secrets.sql")),
+    (20, "0020_drop_audit_model_tokens.sql", include_str!("../migrations/0020_drop_audit_model_tokens.sql")),
+    (21, "0021_audit_coalesce.sql", include_str!("../migrations/0021_audit_coalesce.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

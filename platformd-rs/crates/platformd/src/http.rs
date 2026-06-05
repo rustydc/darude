@@ -952,11 +952,6 @@ struct LaunchPayload {
     /// logical.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
-    /// Env vars written as per-instance secrets the supervisor
-    /// injects into the bwrap'd child (see install::set_instance_secret).
-    /// Admin-only — these can carry API keys.
-    #[serde(default)]
-    secrets: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -1115,23 +1110,6 @@ async fn route_api_apps_launch(
             Some(&user.id),
         ) {
             return err(StatusCode::BAD_REQUEST, e.to_string());
-        }
-        // Secrets (admin-only) on the single grain.
-        if !body.secrets.is_empty() {
-            if !user.is_admin {
-                return err(StatusCode::FORBIDDEN, "admin only: secrets");
-            }
-            for (k, v) in &body.secrets {
-                if let Err(e) = crate::install::set_instance_secret(
-                    &state.db,
-                    &only.instance.instance_id,
-                    k,
-                    "env",
-                    v.as_bytes(),
-                ) {
-                    tracing::warn!("set secret {k} on {}: {e}", only.instance.instance_id);
-                }
-            }
         }
     } else if !bindings.is_empty() {
         // Multi-grain packages wire their grains via `from:`; ad-hoc
@@ -1827,13 +1805,18 @@ async fn route_api_audit(
         .and_then(|s| s.parse().ok())
         .unwrap_or(200)
         .min(1000);
+    // Audit rows are buffered in the broker and flushed on a timer;
+    // flush here so the log read is consistent with calls just made.
+    if let Err(e) = state.broker.flush_audit() {
+        tracing::warn!("audit flush before read: {e}");
+    }
     let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
         // LEFT JOIN capabilities so the audit row's display_tag comes
         // along — the tags e2e queries this directly.
         let mut stmt = c.prepare(
             "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
-                    e.interface, e.operation, e.model, e.input_tokens,
-                    e.output_tokens, e.status, e.error, c.display_tag
+                    e.interface, e.operation, e.status, e.error, c.display_tag,
+                    e.event_count, e.last_ts
              FROM audit_events e
              LEFT JOIN capabilities c ON c.id = e.caretaker_id
              ORDER BY e.ts DESC LIMIT ?1",
@@ -1847,12 +1830,11 @@ async fn route_api_audit(
                 "session_id": r.get::<_, Option<String>>(4)?,
                 "interface": r.get::<_, Option<String>>(5)?,
                 "operation": r.get::<_, String>(6)?,
-                "model": r.get::<_, Option<String>>(7)?,
-                "input_tokens": r.get::<_, Option<i64>>(8)?,
-                "output_tokens": r.get::<_, Option<i64>>(9)?,
-                "status": r.get::<_, String>(10)?,
-                "error": r.get::<_, Option<String>>(11)?,
-                "display_tag": r.get::<_, Option<String>>(12)?,
+                "status": r.get::<_, String>(7)?,
+                "error": r.get::<_, Option<String>>(8)?,
+                "display_tag": r.get::<_, Option<String>>(9)?,
+                "count": r.get::<_, i64>(10)?,
+                "last_ts": r.get::<_, Option<i64>>(11)?,
             }))
         })?;
         let mut out = Vec::new();
