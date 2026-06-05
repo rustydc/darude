@@ -41,9 +41,9 @@ CREATE TABLE capabilities (
   parent_id        TEXT REFERENCES capabilities(id),
   logical          TEXT,                 -- subject-local name (the `requires:` key)
   -- Username of the user whose powerbox offer minted this row, if
-  -- any. Read back by the replay-on-Ready path so caps whose
-  -- interface extends Personable get re-bound to the same identity
-  -- after the receiver hibernates and restarts. NULL for grants
+  -- any. Read back by the replay-on-Ready path so the rebuilt
+  -- caretaker's session is scoped to the same principal after the
+  -- receiver hibernates and restarts. NULL for grants
   -- not initiated by a specific user (auto-offers at launch,
   -- cluster-wire from: bindings, etc.).
   offerer_username TEXT,

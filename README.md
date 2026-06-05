@@ -189,8 +189,9 @@ references are session-scoped — they die on grain restart/hibernate — so
 the table is also what lets the platform re-mint the same caretakers
 when a grain wakes.
 
-Two capabilities cross the membrane as *arguments* and are re-wrapped by
-construction:
+Caps that cross a caretaker call are re-wrapped in both directions (see
+the caveats below); two argument-crossing cases are worth calling out
+because they make a subagent's authority membraned by construction:
 
 - **`spawn`** (`spawn.v1`) — a holder instantiates an allowlisted
   package; caps it passes in become arguments on the spawn caretaker, so
@@ -205,13 +206,20 @@ This proves the **grant / audit / revoke** control plane and a real
 bubblewrap **network-isolation** boundary against cooperative,
 first-party apps. It is *not* VM-grade isolation, and:
 
-- **The membrane is transitive across arguments, not yet across
-  returns.** Caps passed *into* a caretaker call (spawn, offer) come out
-  wrapped; caps *returned from* a forwarded method currently come back
-  raw (documented in `generic_caretaker.rs`). Today's interfaces are
-  leaf-shaped (text, bytes), so this is latent — but closing it
-  (schema-driven re-wrapping of responses) is the highest-value next
-  step before any cap-returning interface ships.
+- **The membrane is transitive in both directions, by schema-driven
+  reflection.** Every caretaker call re-wraps the caps it carries —
+  passed *in* (spawn, offer) and *returned from* a forwarded method —
+  walking the called interface's capnp schema to find caps nested in
+  structs and lists-of-structs (`generic_caretaker.rs`). A cap that is
+  already a caretaker is recognized and left untouched (no
+  double-wrapping); an interface the platform can't introspect is
+  *refused*, not forwarded raw (fail closed). Three honest residuals
+  remain: a cap inside a bare `List(Capability)` can't be re-wrapped
+  (no current schema uses one — such a call is refused, not leaked);
+  each crossing mints a fresh broker child row with no dedup, so a hot
+  path returning a new cap every call would grow the table; and a
+  returned ("captured") cap is valid only for the provider session that
+  produced it unless it implements `Persistent`.
 - **`egress: true` means full outbound internet.** The allowlisting
   forward proxy that would refine it to specific hosts is deferred, so a
   provider can reach anywhere — the membrane bounds the key's blast
