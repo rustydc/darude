@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Deliberately dependency-free (std only). This binary is the sandbox
-# entrypoint for proxied-egress grains; keeping it tiny and std-only
-# keeps the trusted-path surface small and the build fast.
+# Dependency-light by design: this binary is the sandbox entrypoint for
+# proxied-egress grains, so we keep its trusted-path surface small. The
+# one dependency is `libc`, used only to forward termination signals to
+# the supervised grain (the bridge is PID 1 in the grain's pid
+# namespace, so it must relay SIGTERM/SIGINT itself).
+
+[dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "darude-egress-bridge"

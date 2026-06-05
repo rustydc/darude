@@ -34,7 +34,12 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
+
+/// PID of the supervised grain, published so the async-signal-safe
+/// handler can forward a termination signal to it. 0 = not yet spawned.
+static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -104,19 +109,67 @@ fn main() {
         });
     }
 
-    // 4. Spawn the real grain and wait. Its env already carries
+    // 4. Spawn the real grain. Its env already carries
     //    HTTPS_PROXY/HTTP_PROXY pointing at our listener.
-    let status = Command::new(&cmd[0])
+    let mut child = match Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status();
-    match status {
-        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
+        .spawn()
+    {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("egress-bridge: failed to exec {:?}: {e}", cmd[0]);
             std::process::exit(127);
+        }
+    };
+
+    // 5. Relay termination signals to the grain. The bridge is PID 1 in
+    //    the grain's pid namespace, where the kernel applies no default
+    //    disposition — an unhandled SIGTERM is simply dropped — so
+    //    without this the grain would never see the supervisor's
+    //    graceful-stop SIGTERM and would only ever die by SIGKILL. We
+    //    install the handler *after* spawning so CHILD_PID is set before
+    //    any signal can be forwarded.
+    CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
+    install_signal_forwarding();
+
+    // 6. Wait for the grain and exit with its status. A relayed SIGTERM
+    //    that the grain honors lands here as a normal exit; bwrap's
+    //    --die-with-parent + --unshare-pid tear down anything left.
+    match child.wait() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
+        Err(e) => {
+            eprintln!("egress-bridge: wait failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+extern "C" fn forward_signal(sig: libc::c_int) {
+    // Async-signal-safe: a single `kill(2)` on the recorded child pid.
+    let pid = CHILD_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn install_signal_forwarding() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            // Cast via an explicit fn pointer first (the lint dislikes a
+            // direct fn-item → integer cast).
+            let handler: extern "C" fn(libc::c_int) = forward_signal;
+            action.sa_sigaction = handler as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            // No SA_RESTART: we want a pending wait() to be interruptible,
+            // though we don't rely on it — the child exiting wakes wait().
+            action.sa_flags = 0;
+            libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
 }
