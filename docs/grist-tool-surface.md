@@ -249,8 +249,8 @@ the automations UI is nascent in this Grist version.
   session socket to platformd. Outbound reach is exactly the set of
   powerbox-granted caps — nothing more.
 - **Audit & attribution.** Every `CALL` traverses the caretaker
-  membrane (sever check + audit row + lazy-resolve + optional Personable
-  bind), so formula-initiated tool use shows up in the same audit log as
+  membrane (sever check + audit row + lazy-resolve + session-scoped
+  principal), so formula-initiated tool use shows up in the same audit log as
   agent and script tool use, attributed to the grist grain's principal.
 - **Least authority.** A doc can only call caps explicitly granted to
   *its* grist grain. Revoking the grant (sever) instantly kills the
