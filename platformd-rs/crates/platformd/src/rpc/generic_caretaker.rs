@@ -809,11 +809,14 @@ mod tests {
     }
 
     fn audit_count(broker: &Arc<Broker>, caretaker_id: &str, op_prefix: &str) -> i64 {
-        // audit() buffers; drain to disk before counting.
+        // audit() buffers; drain to disk before counting. Sum event_count
+        // rather than counting rows, since identical calls coalesce into one
+        // counted row — we want the number of calls, not rows.
         broker.flush_audit().unwrap();
         broker.db().with(|c| {
             c.query_row(
-                "SELECT COUNT(*) FROM audit_events WHERE caretaker_id = ?1 AND operation LIKE ?2",
+                "SELECT COALESCE(SUM(event_count), 0) FROM audit_events \
+                 WHERE caretaker_id = ?1 AND operation LIKE ?2",
                 rusqlite::params![caretaker_id, format!("{op_prefix}%")],
                 |r| r.get(0),
             )

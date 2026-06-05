@@ -77,6 +77,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (18, "0018_offer_label.sql", include_str!("../migrations/0018_offer_label.sql")),
     (19, "0019_drop_secrets.sql", include_str!("../migrations/0019_drop_secrets.sql")),
     (20, "0020_drop_audit_model_tokens.sql", include_str!("../migrations/0020_drop_audit_model_tokens.sql")),
+    (21, "0021_audit_coalesce.sql", include_str!("../migrations/0021_audit_coalesce.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
