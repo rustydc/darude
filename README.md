@@ -1,184 +1,277 @@
 # Darude
 
-Capability App Runtime. **Darude** is the platform — the membrane,
-runtime, sandbox, sharing, identity. **Noisestorm** is the (eventual)
-agentic framework that lives inside it; today that's the three-app
-LLM chain (provider → enforcer → chat).
+**Darude** is a single-node, object-capability application platform: a
+membrane that grants, audits, and revokes capabilities; a bubblewrap
+sandbox that makes network egress a held capability rather than ambient
+authority; and a Sandstorm-style multi-user shell where every app is a
+per-user *grain* and sharing is just delegating a capability.
 
-The design lives in [`docs/plan.md`](docs/plan.md); this README is the
-operator's view. For a hosted demo on AWS, see
-[`deploy/README.md`](deploy/README.md) — one EC2 box, Docker Compose,
-Caddy with wildcard TLS via Route 53.
+**Noisestorm** is the agentic layer that lives inside it. Today that's
+the `agent` package — a real OpenAI/Anthropic-backed chat whose tools
+(web search, web fetch, a Python code sandbox) are ordinary capabilities:
+sandboxed, audited, severable, and attenuable. An agent spawning a
+subagent with a *subset* of its authority is the same membrane machinery
+as wiring chat → enforcer → provider.
+
+The design rationale lives in [`docs/plan.md`](docs/plan.md). For a
+hosted deployment recipe (EC2 + Docker Compose + wildcard TLS), see
+[`deploy/README.md`](deploy/README.md).
 
 ```text
-chat app ──llm.chat.v1──> enforcer ──llm.chat.v1──> provider ──HTTPS──> OpenAI
+chat ──llm.chat.v1──> enforcer ──llm.chat.v1──> provider ──HTTPS──> OpenAI
 ```
 
-Every internal arrow is a broker-minted **caretaker** in a **membrane**:
-holding the reference *is* holding the capability; the broker mints, severs
-(revoke), and each caretaker logs its own invocations. Apps run under
-`bubblewrap`; `egress: false` means an empty network namespace (`ENETUNREACH`).
-The OpenAI key lives only in the provider's process env.
+Every internal arrow is a broker-minted **caretaker**: holding the
+reference *is* holding the capability. The broker mints caretakers,
+severs them (revocation cascades transitively down the delegation
+chain), and each caretaker logs its own invocations. Apps run under
+`bubblewrap`; an app with `egress: false` gets an **empty network
+namespace** (`ENETUNREACH` — strong, free, impossible to misconfigure).
+The OpenAI key lives only in the provider grain's private state.
 
-## Components
+> **Implementation note.** This is a Rust codebase (`platformd-rs/`)
+> built on **capnp-rpc** over Unix sockets, using a vendored fork of
+> `capnp-rpc-rust` that carries a runtime `SchemaLoader` (the
+> introspection primitive the OpaqueCap protocol needs). An earlier
+> TypeScript/"Cap'n Web" prototype has been fully superseded; only two
+> Java apps (`apps/collab-notes`, `apps/wave`) remain as pnpm packages.
 
-- `packages/platformd` — control plane: SQLite migrations, the broker
-  (the membrane), the supervisor (spawns apps under bwrap, runs the
-  Cap'n Web bootstrap handshake), the HTTP server, and the shell UI.
-- `packages/runtime` — shared interfaces (`llm.chat.v1`), manifest schema,
-  and the app-side `connectToPlatform` bootstrap helper.
-- `apps/llm-openai-provider` — holds the OpenAI key, has egress.
-- `apps/llm-enforcer` — no secret, no egress; provides AND consumes
-  `llm.chat.v1`. Budget ledger is private state.
-- `apps/basic-chat` — pure consumer; HTTP UI; no egress.
-- `apps/collab-notes` — a small **Java** collaborative-notes app
-  demonstrating the `runtime: command` manifest shape (any binary, not
-  just Node) and per-user attribution via the proxy's identity headers.
-- `apps/wave` — **real Apache Wave 0.4.0-incubating**, the last release
-  before the project retired. Runs on OpenJDK 8 under bwrap with
-  `socat` bridging UDS↔TCP-loopback. See `apps/wave/README.md` for the
-  modernization notes (no Wave source changes; just JDK pin + sandbox
-  wiring).
+## What's here
+
+A control plane, a membrane, a sandbox, a multi-user shell, and a
+working app catalog including a real LLM agent and several bridged
+third-party apps.
+
+| Layer | Where |
+| --- | --- |
+| Control-plane store (SQLite: objects, packages, instances, capabilities, audit, secrets, sturdy refs, triggers) | `platformd-rs/crates/broker` |
+| The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
+| Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
+| Supervisor (spawns grains under bwrap, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
+| Sandbox (the bwrap argv builder: empty netns vs. routed netns, mount/uid namespacing) | `crates/sandbox/src/lib.rs` |
+| HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
+| Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
+| Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
+
+### App catalog
+
+First-party grains (`platformd-rs/crates/apps/`):
+
+- **agent** — the user-facing chat, shipped as one multi-grain package:
+  a provider, a budget enforcer, a chat UI, and three tool grains (web
+  search, web fetch, code exec) auto-wired and auto-offered into the
+  chat on launch.
+- **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
+  history with auto-compaction; no egress, no LLM SDK.
+- **llm-openai-provider** / **llm-anthropic-provider** — hold the API
+  key (entered via the grain's own web UI, or seeded from
+  `OPENAI_API_KEY`), have egress, make the outbound call. The trust
+  terminus: key + egress live here and nowhere else.
+- **llm-enforcer** — no secret, no egress; *provides and consumes*
+  `llm.chat.v1`; tracks tokens / enforces budget in its own private
+  state. A transparent proxy the chat can't tell from a raw provider.
+- **llm-router** — fans `llm.chat.v1` across providers with a model
+  catalog and a UI picker.
+- **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for
+  the e2e scripts.
+- **web-fetch** / **web-search** — egress tool grains (`web.fetch.v1`,
+  `web.search.v1`).
+- **code-exec** — runs LLM-authored Python in a Monty sandbox with the
+  grain's capabilities injected as awaitable callables (`await
+  web.fetch(url=...)`), dispatched dynamically via runtime schema
+  introspection.
+- **cap-echo** — hidden test grain exercising cap-param delegation.
+- **immich** — self-hosted photos as a single `runtime: compose` grain
+  (Postgres + Redis + ML + server behind one boundary). Target artifact;
+  the rootless-under-bwrap execution is the remaining integration step.
+
+Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
+by a small Rust `*-bridge`):
+
+- **wave** — real Apache Wave 0.4.0-incubating on OpenJDK 8.
+- **rustpad** — real-time collaborative code editor.
+- **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
+- **grist** / **grist-pad** — spreadsheet grain; grist-pad pairs it with
+  code-exec for capability-mediated `CALL()` formulas.
+- **memos** — markdown notes / micro-blog.
+- **collab-notes** — a small Java app demonstrating the bare
+  `runtime: command` shape and per-user attribution.
 
 ## Multi-user model (Sandstorm-style)
 
-- **The shell owns all auth.** Apps have no login pages, see no passwords.
-- **Grains are per-user.** Provider + enforcer are platform-shared. Each
-  user gets their own chat grain on signup.
-- **Per-request identity reaches apps as HTTP headers** injected by the
-  `/app/<id>/*` reverse proxy:
+- **The shell owns all auth.** Apps have no login pages and see no
+  passwords. The shell session cookie never reaches a grain.
+- **Grains are per-user.** Each user gets their own chat grain at signup;
+  providers/enforcers are platform-shared.
+- **Per-request identity reaches grains as HTTP headers** injected by the
+  `/app/<id>/*` proxy and stripped from any inbound request:
   - `X-Darude-User-Id` — opaque, **per-instance** (unlinkable across
     grains), derived from a server salt + instance id + user id.
-  - `X-Darude-Username`, `X-Darude-Display-Name`
-  - `X-Darude-Permissions` — comma-separated, from the `http.route.v1`
-    capability's `rights`.
-  - `X-Darude-Tab-Id` — per-browser-tab identifier.
-  Any inbound `X-Darude-*` headers are stripped before forwarding.
-- **Per-grain subdomain routing with cookie isolation.** Each grain
-  with HTTP routes gets a hostname slug (`<app>-<random>.localhost`)
-  stored in `app_instances.route_host`. A single TCP listener routes
-  by `Host` header. The shell session cookie is host-only on
-  `localhost` and is *not* sent to `*.localhost`; a separate
-  HMAC-signed `darude_grain` cookie is set on each grain subdomain
-  via a brief shell→grain handoff dance. A compromised grain server
-  cannot impersonate the user against the shell.
-- **Sharing is a capability.** A share = grant a user-subject a
-  `http.route.v1` capability over an instance-object. Sever it from the
-  shell's capabilities tab and the next request fails — same broker
-  machinery as the app-to-app caps.
-- **Delegation tags.** A capability row carries an optional
-  `display_tag` ("agent", "automation", "review link"). Shares can be
-  labeled; apps can label sub-caps via `cap.withTag(name)`. The audit
-  log shows the tag inline ("alice [agent]"); tagged children are
-  severable independently of the parent, so revoking the [agent] sub-cap
-  does not revoke alice's own direct access.
-- **Sharing by URL (Sandstorm-style).** Owner generates `/shared/<token>`
-  with permissions + an optional tag; the URL itself is the capability.
-  Each recipient who clicks it creates a CHILD capability row parented
-  to the token's row. Revoke a single recipient by severing their child
-  cap; revoke the link itself by severing the parent — the membrane's
-  transitive sever drops every redemption at once.
-- **Anonymous redemption + signup-via-link.** When the link is created
-  the owner can mark `allowAnonymous` (logged-out visitors get an
-  ephemeral anonymous user + session, distinct opaque per-instance id
-  per visitor, still unlinkable across grains) and/or `allowSignup`
-  (logged-out visitors land on a token-gated signup form that creates a
-  real account and redeems in one shot). Default is login-required.
-- **Ambient vs. consent.** The per-instance opaque user id, username,
-  display name, permissions, and tab id are ambient. Richer info (email,
-  picture, cross-grain identity) would go through a separately-granted
-  `user.identity.v1` capability — designed but not implemented yet.
+  - `X-Darude-Username`, `X-Darude-Display-Name`,
+    `X-Darude-Permissions`, `X-Darude-Tab-Id`.
+- **Per-grain subdomain isolation.** Each grain with HTTP routes gets a
+  hostname slug; a separate HMAC-signed `darude_grain` cookie is handed
+  off via a brief shell→grain dance, so a compromised grain server can't
+  impersonate the user against the shell.
+- **Sharing is a capability.** A share grants a user a capability over an
+  instance. Sever it from the shell's capabilities tab and the next
+  request fails — the same broker machinery as app-to-app caps.
+- **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
+  capability; each redemption creates a child cap parented to the token,
+  so revoking one recipient and revoking the whole link are both single
+  severs. Links can allow anonymous redemption or signup-via-link.
+- **Delegation tags.** A grant carries an optional `display_tag`
+  ("agent", "automation"); the audit log shows it inline, and tagged
+  children are severable independently of the parent.
+- **Powerbox introduction.** A grain advertising `accept_cap.v1` can
+  receive a cap the user offers it from another grain — wrapped in a
+  caretaker first, so audit/sever/save all apply.
 
 ## Quickstart
 
+Requires a recent Rust toolchain and `bubblewrap` (Linux only). On
+Ubuntu, `scripts/setup-ubuntu.sh` installs the prerequisites.
+
 ```sh
-pnpm install
-pnpm build
+# Build the workspace (cargo, wrapped by pnpm for convenience).
+cargo build --release --manifest-path platformd-rs/Cargo.toml
+#   or: pnpm build
 
-# The four de-risking membrane invariants:
-pnpm membrane:check
-
-# End-to-end multi-user success criterion (provisions admin + bob, shares
-# alice's chat with view-only access, severs the share):
+# Unit + integration tests, then the end-to-end scenarios
+# (MVP chain, multi-user share, delegation tags, share links, wave).
+cargo test --manifest-path platformd-rs/Cargo.toml
 pnpm e2e
 
-# Run platformd. First boot prints a setup URL on stdout — visit it to
-# create the admin. From then on, sessions are cookies.
-DARUDE_FAKE_OPENAI=1 pnpm platformd
-#   → http://127.0.0.1:7777/setup?token=...   (one-time, create admin)
-#   → http://127.0.0.1:7777/login             (subsequent logins)
-#   → http://127.0.0.1:7777/shell/            (admin shell, after login)
-
-# With a real OpenAI key:
-OPENAI_API_KEY=sk-... pnpm platformd
+# Run platformd. Binds 127.0.0.1:7777 by default. First boot has no
+# admin and prints a one-time setup URL on stdout — visit it to create
+# the first user; after that, sessions are cookies.
+./platformd-rs/target/release/platformd
+#   → platformd: no admin yet. Visit: http://127.0.0.1:7777/setup?token=...
+#   → http://127.0.0.1:7777/login    (subsequent logins)
+#   → http://127.0.0.1:7777/shell/   (the shell, after login)
 ```
 
-The shell UI at `/shell/` lists the current user's instances (or all,
-if admin), the membrane's capabilities (with a sever button), and the
-audit log. The chat UI is at `/app/<chat-instance-id>/`, linked from the
-instances tab.
+Launch the **Agent** from the shell, open its provider grain
+("Agent (model)"), paste an OpenAI key, and chat. For a key-free demo,
+launch a grain wired to **llm-fake**.
 
-## How it maps to the plan
+The shell lists your grains, the membrane's live capabilities (with a
+sever button) grouped into an app forest, and the audit log. A grain's
+own UI is at `/app/<instance-id>/`.
 
-| Plan step                                    | What's here                                                                   |
-| -------------------------------------------- | ----------------------------------------------------------------------------- |
-| 1. control-plane SQLite migrations           | `packages/platformd/src/migrations/`                                          |
-| 2. platformd HTTP server                     | `packages/platformd/src/server.ts` + `index.ts`                               |
-| 3. **Cap'n Web membrane slice** (de-risking) | `broker.ts`, `caretakers.ts`, `membrane-check.ts` — all four invariants PASS  |
-| 4. bubblewrap sandbox                        | `sandbox.ts` — empty netns for no-egress, full netns for egress               |
-| 5. provider app                              | `apps/llm-openai-provider` (with `DARUDE_FAKE_OPENAI=1` fake mode for tests) |
-| 6. enforcer app                              | `apps/llm-enforcer` — provides + consumes `llm.chat.v1`, in-memory ledger     |
-| 7. chat app                                  | `apps/basic-chat` — chat UI, SQLite-durable history + auto-compaction, no OpenAI SDK |
-| 8. shell UI                                  | `packages/platformd/src/shell/` — instances · capabilities · audit            |
+### Configuration
 
-## What's intentionally *not* here
+All optional; sensible defaults shown.
 
-This proves the grant / audit / revoke control plane (the membrane) and a
-real bubblewrap network-isolation boundary. It does not prove VM-grade
-isolation. `egress: true` currently means **full outbound internet** — the
-allowlisting forward proxy is deferred.
+| Env var | Default | Meaning |
+| --- | --- | --- |
+| `DARUDE_DATA_DIR` | `./data` | SQLite control plane + per-grain state |
+| `DARUDE_PORT` | `7777` | HTTP listen port |
+| `DARUDE_BIND_HOST` | `127.0.0.1` | Listen address |
+| `DARUDE_SHELL_HOST` | `localhost:<port>` | Public host for cookies/links |
+| `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
+| `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
+| `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
 
-Deferred to follow-on milestones (see `docs/plan.md`):
+## How the membrane works
 
-- Dynamic post-bootstrap introduction (consent flow + grant UI).
-- `app.spawn.v1` and the platform-capability surface (agent / subagent
-  delegation at runtime).
-- Install-from-Git and the build sandbox.
-- Egress allowlist + forward proxy.
-- Secret sealing via OS keychain (today secrets are plain bytes in the
-  control DB — the column is named `encrypted_value` so the word "sealed"
-  doesn't do work the code does not).
-- macOS support (bubblewrap is Linux-only; the design's open item).
+The broker does **not** check permissions on every call. It is a
+membrane of platform-owned **caretaker** objects through which every
+capability is vended. A caretaker is a forwarding `ClientHook` that, on
+each call, checks a local *severed?* flag, appends one audit row, and
+forwards to the wrapped reference — no per-call database join, no ACL.
 
-## Topology in one diagram
+The durable `capabilities` table is the persistent record of each
+grant's place in the delegation tree (`parent_id` chains). Severing a
+grant marks it *and every descendant* revoked, so revoking a bootstrap
+cap collapses the whole subtree beneath it, at any depth. capnp-rpc
+references are session-scoped — they die on grain restart/hibernate — so
+the table is also what lets the platform re-mint the same caretakers
+when a grain wakes.
+
+Two capabilities cross the membrane as *arguments* and are re-wrapped by
+construction:
+
+- **`spawn`** (`spawn.v1`) — a holder instantiates an allowlisted
+  package; caps it passes in become arguments on the spawn caretaker, so
+  the subagent's bootstrap set is membraned automatically. Severing the
+  spawner cascades to every grain it spawned.
+- **powerbox offers** — the offered cap is wrapped before it reaches the
+  receiver.
+
+### Honest caveats
+
+This proves the **grant / audit / revoke** control plane and a real
+bubblewrap **network-isolation** boundary against cooperative,
+first-party apps. It is *not* VM-grade isolation, and:
+
+- **The membrane is transitive across arguments, not yet across
+  returns.** Caps passed *into* a caretaker call (spawn, offer) come out
+  wrapped; caps *returned from* a forwarded method currently come back
+  raw (documented in `generic_caretaker.rs`). Today's interfaces are
+  leaf-shaped (text, bytes), so this is latent — but closing it
+  (schema-driven re-wrapping of responses) is the highest-value next
+  step before any cap-returning interface ships.
+- **`egress: true` means full outbound internet.** The allowlisting
+  forward proxy that would refine it to specific hosts is deferred, so a
+  provider can reach anywhere — the membrane bounds the key's blast
+  radius to *one grain*, not below it.
+- **Secrets are plaintext at rest** in the control DB. OS-keychain
+  sealing is deferred; the column is honestly *not* called "encrypted".
+- **Linux only.** bubblewrap is the sandbox; macOS needs a Linux VM.
+- **Single node.** Cross-node capability handoff is deferred;
+  single-node delegation and attenuated subagents are core.
+
+See `docs/plan.md` for the full deferred-work list and threat model.
+
+## Topology
 
 ```
-              (HTTP) :7777
-                 │
-                 ▼
-            ┌─────────┐        control.sqlite        ┌────────────────────┐
-            │platformd│◄──┬─── (objects,             │ shell UI /shell/   │
-            └────┬────┘   │     capabilities,        └────────────────────┘
-                 │        │     audit_events,         /app/<chat-id>/ proxy
-                 │        │     secrets, packages)        │
-                 ▼        │                               ▼
-        ┌────────────────────────────────────────┐  ┌─────────────┐
-        │     supervisor + broker (membrane)     │  │  basic-chat │
-        │  · spawns app subprocesses under bwrap │  │  egress:false│
-        │  · cap socket per instance             │  └──────┬──────┘
-        │  · readiness-gated bootstrap handshake │         │ llm.chat.v1
-        │  · caretaker per capability — logs,    │         │ caretaker
-        │    severable, transitively wrapping    │         ▼
-        └────────────────────────────────────────┘  ┌─────────────┐
-                                                    │ llm-enforcer│
-                                                    │ egress:false│
-                                                    └──────┬──────┘
+                 (HTTP) :7777
+                     │
+                     ▼
+              ┌─────────────┐      control.sqlite       ┌────────────────────┐
+              │  platformd  │◄───── objects, packages,  │ shell UI  /shell/  │
+              │  (axum +    │       instances, caps,    │ proxy  /app/<id>/  │
+              │   LocalSet) │       audit, secrets,     └────────────────────┘
+              └──────┬──────┘       sturdy refs, triggers
+                     │
+                     ▼
+   ┌───────────────────────────────────────────┐   ┌──────────────┐
+   │      supervisor + broker (membrane)        │   │  basic-chat  │
+   │  · spawns grains under bwrap (UDS per      │   │  egress:false│
+   │    instance), bootstrap handshake          │   └──────┬───────┘
+   │  · caretaker per cap — logs, severable,    │          │ llm.chat.v1
+   │    transitive sever down the parent chain  │          ▼
+   │  · readiness gating, hibernation,          │   ┌──────────────┐
+   │    scheduled triggers                      │   │ llm-enforcer │  egress:false
+   └───────────────────────────────────────────┘   └──────┬───────┘
                                                            │ llm.chat.v1
-                                                           │ caretaker
                                                            ▼
-                                                    ┌─────────────┐
-                                                    │  provider   │
-                                                    │ egress:true │  ──HTTPS──► OpenAI
-                                                    │ holds key   │
-                                                    └─────────────┘
+                                                    ┌──────────────┐
+                                                    │   provider   │  egress:true
+                                                    │  holds key   │  ──HTTPS──► OpenAI
+                                                    └──────────────┘
+```
+
+## Repository layout
+
+```
+platformd-rs/
+  crates/
+    broker/        durable membrane: grants, transitive sever, audit, migrations
+    platformd/     supervisor, http + shell, per-grain proxy, rpc/ (caretaker,
+                   offer, spawn, schedule, sessions, lazy provider)
+    sandbox/       bubblewrap argv builder
+    wire/          capnp schemas → generated code + the schema registry
+    runtime/       sessions, OpaqueCap introspection, tool-schema lowering
+    agent-core/    provider-agnostic agent loop (OpenAI + Anthropic)
+    apps/          first-party grains (agent, providers, enforcer, tools, …)
+    compose-runner shim that runs podman-compose grains under the sandbox
+  schemas/         *.capnp interface + platform-primitive definitions
+  vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
+apps/              bridged third-party apps (wave, rustpad, hedgedoc, grist, …)
+deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
+docs/              plan.md (design) + tool-calling / agent-flow notes
+scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh
 ```
