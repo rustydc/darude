@@ -61,6 +61,17 @@ impl cap_echo::Server for CapEcho {
         results.get().set_llm(llm);
         Promise::ok(())
     }
+
+    fn passthru_many(
+        &mut self,
+        params: cap_echo::PassthruManyParams,
+        mut results: cap_echo::PassthruManyResults,
+    ) -> Promise<(), capnp::Error> {
+        // Hand the whole list of caps straight back.
+        let llms = pry!(pry!(params.get()).get_llms());
+        pry!(results.get().set_llms(llms));
+        Promise::ok(())
+    }
 }
 
 fn main() -> Result<()> {

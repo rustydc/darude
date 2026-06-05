@@ -124,6 +124,25 @@ impl<'a> Reader<'a> {
     pub fn iter(self) -> ListIter<Reader<'a>, Result<dynamic_value::Reader<'a>>> {
         ListIter::new(self, self.len())
     }
+
+    /// Reads the capability element at `index` of a `List(Capability)`,
+    /// returning the underlying client hook. The dynamic `get` above only
+    /// yields a unit `Capability` marker (a cap-list's element type carries
+    /// no per-element interface in the schema), so a caller that needs the
+    /// live cap — the membrane re-wrapping a `List(Capability)` that crosses
+    /// it — uses this. Errors with `TypeMismatch` if the element type isn't
+    /// a capability. (Darude addition.)
+    #[cfg(feature = "alloc")]
+    pub fn get_capability(
+        &self,
+        index: u32,
+    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
+        assert!(index < self.reader.len());
+        match self.element_type.which() {
+            TypeVariant::Capability => self.reader.get_pointer_element(index).get_capability(),
+            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
+        }
+    }
 }
 
 impl<'a> IndexMove<u32, Result<dynamic_value::Reader<'a>>> for Reader<'a> {
@@ -344,6 +363,51 @@ impl<'a> Builder<'a> {
                 Err(Error::from_kind(ErrorKind::ListCapabilityNotSupported))
             }
             (_, _) => Err(Error::from_kind(ErrorKind::TypeMismatch)),
+        }
+    }
+
+    /// Reads the capability element at `index` of a `List(Capability)`,
+    /// returning the underlying client hook. Mirrors `Reader::get_capability`
+    /// for the mutable side. Errors with `TypeMismatch` if the element type
+    /// isn't a capability. (Darude addition.)
+    #[cfg(feature = "alloc")]
+    pub fn get_capability(
+        &mut self,
+        index: u32,
+    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
+        assert!(index < self.builder.len());
+        match self.element_type.which() {
+            TypeVariant::Capability => self
+                .builder
+                .reborrow()
+                .get_pointer_element(index)
+                .get_capability(),
+            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
+        }
+    }
+
+    /// Writes a capability into the element at `index` of a
+    /// `List(Capability)`. The dynamic `set` above refuses capability
+    /// elements (`ListCapabilityNotSupported`); this is the cap-aware
+    /// counterpart the membrane uses to put a re-wrapped child caretaker
+    /// back into a cap list. Errors with `TypeMismatch` if the element type
+    /// isn't a capability. (Darude addition.)
+    #[cfg(feature = "alloc")]
+    pub fn set_capability(
+        &mut self,
+        index: u32,
+        cap: alloc::boxed::Box<dyn crate::private::capability::ClientHook>,
+    ) -> Result<()> {
+        assert!(index < self.builder.len());
+        match self.element_type.which() {
+            TypeVariant::Capability => {
+                self.builder
+                    .reborrow()
+                    .get_pointer_element(index)
+                    .set_capability(cap);
+                Ok(())
+            }
+            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
         }
     }
 
