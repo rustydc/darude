@@ -636,7 +636,7 @@ mod tests {
             // returned Greeter becomes cap://2.
             let script = vec![
                 tool_call_turn("c1", "bureau_makeGreeter", json!({ "name": "world" })),
-                tool_call_turn("c2", "Greeter_greet", json!({})),
+                tool_call_turn("c2", "greeter_greet", json!({})),
                 tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://2" })),
                 text_turn("all done"),
             ];
@@ -684,8 +684,10 @@ mod tests {
             let greeter_ref = mg.get("greeter").and_then(Value::as_str).expect("greeter field");
             assert!(greeter_ref.starts_with("cap://"), "greeter is a cap-ref: {greeter_ref}");
 
-            // The newly-introduced tool dispatched against the new cap.
-            let gr: Value = serde_json::from_str(&by_tool["Greeter_greet"]).unwrap();
+            // The newly-introduced tool — named from the returned cap's
+            // interface (sanitized lowercase: "Greeter" -> "greeter") —
+            // dispatched against the new cap.
+            let gr: Value = serde_json::from_str(&by_tool["greeter_greet"]).unwrap();
             assert_eq!(gr.get("message").and_then(Value::as_str), Some("hello world"));
 
             // The cap-ref param resolved to the real cap at the receiver.
