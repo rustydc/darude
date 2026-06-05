@@ -21,6 +21,9 @@ provides:
 
 requires:
   net:
+    # Fetches arbitrary user/agent-supplied URLs by design, so it can't
+    # be pinned to a host list — stays `true` (any host). Still proxied:
+    # SSRF/metadata targets are blocked and every fetch is audited.
     egress: true
 
 permissions:

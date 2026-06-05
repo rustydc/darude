@@ -24,7 +24,11 @@ provides:
 
 requires:
   net:
-    egress: true
+    # Least-privilege egress: the provider only ever calls the OpenAI
+    # API (chat completions + model catalog), both on api.openai.com.
+    # Anything else is denied at the platform forward proxy and shows
+    # up as a denied net.egress audit row.
+    egress: [api.openai.com]
 
 permissions:
   - owner

@@ -27,7 +27,10 @@ provides:
 
 requires:
   net:
-    egress: true
+    # Least-privilege egress: the Brave search API. If you point this
+    # grain at a different backend via BRAVE_SEARCH_ENDPOINT, add that
+    # host here too (the proxy denies anything not listed).
+    egress: [api.search.brave.com]
 
 permissions:
   - owner
