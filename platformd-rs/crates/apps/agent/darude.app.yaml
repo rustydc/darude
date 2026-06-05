@@ -34,7 +34,8 @@ grains:
         rights: [complete]
     requires:
       net:
-        egress: true
+        # Provider talks only to the OpenAI API; pinned at the proxy.
+        egress: [api.openai.com]
 
   - id: enforcer
     name: "Agent (budget)"
@@ -81,7 +82,8 @@ grains:
         rights: [search]
     requires:
       net:
-        egress: true
+        # Brave search API only; pinned at the proxy.
+        egress: [api.search.brave.com]
 
   - id: fetch
     name: "Agent (fetch)"
@@ -95,6 +97,10 @@ grains:
         rights: [fetch]
     requires:
       net:
+        # web-fetch fetches arbitrary user/agent-supplied URLs by
+        # design, so it can't be pinned to a host list. It stays
+        # `true` (any host) — but still proxied: SSRF/metadata targets
+        # are blocked and every fetch is audited.
         egress: true
 
   - id: code

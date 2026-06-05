@@ -23,7 +23,9 @@ provides:
 
 requires:
   net:
-    egress: true
+    # Least-privilege egress: the provider only calls the Anthropic API
+    # (messages + model catalog), both on api.anthropic.com.
+    egress: [api.anthropic.com]
 
 permissions:
   - owner

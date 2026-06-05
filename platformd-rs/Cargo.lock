@@ -518,6 +518,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-egress-bridge"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "darude-grist-bridge"
 version = "0.0.0"
 dependencies = [

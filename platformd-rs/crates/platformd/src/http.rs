@@ -915,8 +915,8 @@ async fn route_api_apps_list(
                         // launch; the shell skips prompting for these.
                         serde_json::json!({ "interface": interface, "rights": rights, "from": from })
                     }
-                    crate::manifest::Requirement::Egress { enabled } => {
-                        serde_json::json!({ "egress": enabled })
+                    crate::manifest::Requirement::Egress { enabled, allow } => {
+                        serde_json::json!({ "egress": enabled, "allow": allow })
                     }
                 };
                 (logical.clone(), v)

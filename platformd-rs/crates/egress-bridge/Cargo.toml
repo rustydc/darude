@@ -1,0 +1,19 @@
+[package]
+name = "darude-egress-bridge"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Dependency-light by design: this binary is the sandbox entrypoint for
+# proxied-egress grains, so we keep its trusted-path surface small. The
+# one dependency is `libc`, used only to forward termination signals to
+# the supervised grain (the bridge is PID 1 in the grain's pid
+# namespace, so it must relay SIGTERM/SIGINT itself).
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "darude-egress-bridge"
+path = "src/main.rs"

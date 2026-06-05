@@ -180,6 +180,14 @@ pub enum Requirement {
     },
     Egress {
         enabled: bool,
+        /// Host allowlist for outbound connections. Empty means "any
+        /// host" (the legacy `egress: true` shape) — still funneled
+        /// through the platform forward proxy, still audited, still
+        /// SSRF-filtered, just not restricted to named hosts. A
+        /// non-empty list restricts the grain to exactly these hosts
+        /// (exact match, or a leading-dot / `*.` wildcard for
+        /// subdomains). This is the manifest's `egress: [hosts]` form.
+        allow: Vec<String>,
     },
 }
 
@@ -337,11 +345,27 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             .as_mapping()
             .ok_or_else(|| anyhow!("manifest: requires.{logical} not a map"))?;
         if logical == "net" || entry.iter().any(|(k, _)| k.as_str() == Some("egress")) {
-            let enabled = entry
-                .get(Yaml::String("egress".into()))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            out.insert(logical, Requirement::Egress { enabled });
+            // `egress` accepts two shapes:
+            //   egress: true            → any host (still proxied/audited)
+            //   egress: [a.com, b.com]  → restricted to these hosts
+            // A bool false (or absence) means no egress.
+            let egress_val = entry.get(Yaml::String("egress".into()));
+            let (enabled, allow) = match egress_val {
+                Some(Yaml::Sequence(seq)) => {
+                    let hosts: Vec<String> = seq
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    // An explicit empty list is "egress declared but no
+                    // hosts" — treat as disabled rather than any-host, so
+                    // `egress: []` can't silently mean "everywhere".
+                    (!hosts.is_empty(), hosts)
+                }
+                Some(v) => (v.as_bool().unwrap_or(false), Vec::new()),
+                None => (false, Vec::new()),
+            };
+            out.insert(logical, Requirement::Egress { enabled, allow });
         } else if let Some(Yaml::String(iface)) = entry.get(Yaml::String("interface".into())) {
             let rights = entry
                 .get(Yaml::String("rights".into()))
@@ -378,8 +402,19 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
 
 pub fn grain_egress(g: &GrainConfig) -> bool {
     match g.requires.get("net") {
-        Some(Requirement::Egress { enabled }) => *enabled,
+        Some(Requirement::Egress { enabled, .. }) => *enabled,
         _ => false,
+    }
+}
+
+/// The grain's outbound host allowlist. Empty means "any host" (the
+/// legacy `egress: true` shape); a non-empty list restricts the grain
+/// to exactly those hosts at the platform forward proxy. Only
+/// meaningful when `grain_egress` is true.
+pub fn grain_egress_allow(g: &GrainConfig) -> Vec<String> {
+    match g.requires.get("net") {
+        Some(Requirement::Egress { allow, .. }) => allow.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -491,7 +526,42 @@ requires:
         let m = parse(yaml).unwrap();
         let g = m.primary_grain();
         assert!(grain_egress(g));
+        assert!(grain_egress_allow(g).is_empty()); // `egress: true` = any host
         assert!(!grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn parses_egress_allowlist() {
+        let yaml = r#"
+id: foo
+name: Foo
+version: 0.1.0
+runtime: { type: command, command: ["/bin/true"] }
+requires:
+  net:
+    egress: [api.openai.com, "*.anthropic.com"]
+"#;
+        let m = parse(yaml).unwrap();
+        let g = m.primary_grain();
+        assert!(grain_egress(g));
+        assert_eq!(grain_egress_allow(g), vec!["api.openai.com", "*.anthropic.com"]);
+    }
+
+    #[test]
+    fn empty_egress_list_is_disabled() {
+        // `egress: []` must not silently mean "any host".
+        let yaml = r#"
+id: foo
+name: Foo
+version: 0.1.0
+runtime: { type: command, command: ["/bin/true"] }
+requires:
+  net:
+    egress: []
+"#;
+        let m = parse(yaml).unwrap();
+        let g = m.primary_grain();
+        assert!(!grain_egress(g));
     }
 
     #[test]

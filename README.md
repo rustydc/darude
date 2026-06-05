@@ -27,7 +27,11 @@ severs them (revocation cascades transitively down the delegation
 chain), and each caretaker logs its own invocations. Apps run under
 `bubblewrap`; an app with `egress: false` gets an **empty network
 namespace** (`ENETUNREACH` — strong, free, impossible to misconfigure).
-The OpenAI key lives only in the provider grain's private state.
+An app with egress runs in *the same* empty namespace; its only way out
+is a bind-mounted socket served by a platform **forward proxy** that
+enforces a host allowlist, blocks SSRF/metadata targets, and audits
+every connection — so egress is, literally, a held capability. The
+OpenAI key lives only in the provider grain's private state.
 
 > **Implementation note.** This is a Rust codebase (`platformd-rs/`)
 > built on **capnp-rpc** over Unix sockets, using a vendored fork of
@@ -243,10 +247,20 @@ first-party apps. It is *not* VM-grade isolation, and:
   path returning a new cap every call would grow the table; and a
   returned ("captured") cap is valid only for the provider session that
   produced it unless it implements `Persistent`.
-- **`egress: true` means full outbound internet.** The allowlisting
-  forward proxy that would refine it to specific hosts is deferred, so a
-  provider can reach anywhere — the membrane bounds the key's blast
-  radius to *one grain*, not below it.
+- **Egress is mediated by a per-grain forward proxy.** A process grain
+  with egress runs in an empty netns and reaches the network *only*
+  through a platform-owned HTTP forward proxy on a bind-mounted UDS (the
+  grain's `HTTPS_PROXY`). The proxy enforces the manifest's host
+  allowlist (`egress: [api.openai.com]`; `egress: true` still means "any
+  host" but stays proxied), refuses SSRF/metadata targets (loopback,
+  RFC1918, `169.254.0.0/16`, CGNAT, ULA, …) on the *resolved* address,
+  rejects bare IP-literal targets unless explicitly allowlisted, and
+  audits every connection next to capability calls. It does **not**
+  terminate TLS — a `CONNECT` is a blind tunnel, so the platform sees the
+  host but never plaintext prompts or keys. Residuals: host-level
+  allowlisting only (no per-path/content DLP); and **compose grains**
+  (immich) still keep host networking — rootless podman owns their netns
+  — so the proxy doesn't yet cover them.
 - **Secrets are plaintext at rest** in the control DB. OS-keychain
   sealing is deferred; the column is honestly *not* called "encrypted".
 - **Linux only.** bubblewrap is the sandbox; macOS needs a Linux VM.
