@@ -54,7 +54,7 @@ ALICE_TAG_ROW=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/audit?limit=20" 
 import sys,json
 a=json.load(sys.stdin)
 for e in a:
-  if e.get('display_tag') == 'alice' and e['operation']=='complete' and e['status']=='ok':
+  if e.get('display_tag') == 'alice' and e['operation'].startswith('llm.chat.v1') and e['status']=='ok':
     print(e['display_tag']); break")
 [ "$ALICE_TAG_ROW" = "alice" ] \
   || { echo "FAIL: expected audit row tagged 'alice'; got '$ALICE_TAG_ROW'"; exit 1; }
@@ -91,7 +91,7 @@ BOB_TAG_ROW=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/audit?limit=20" | 
 import sys,json
 a=json.load(sys.stdin)
 for e in a:
-  if e.get('display_tag') == 'bob [agent]' and e['operation']=='complete' and e['status']=='ok':
+  if e.get('display_tag') == 'bob [agent]' and e['operation'].startswith('llm.chat.v1') and e['status']=='ok':
     print(e['display_tag']); break")
 [ "$BOB_TAG_ROW" = "bob [agent]" ] \
   || { echo "FAIL: expected audit row tagged 'bob [agent]'; got '$BOB_TAG_ROW'"; exit 1; }
@@ -127,7 +127,7 @@ import sys,json
 a=json.load(sys.stdin)
 tags={}
 for e in a:
-  if e['operation']=='complete':
+  if e['operation'].startswith('llm.chat.v1'):
     k = e.get('display_tag') or '(none)'
     tags[k] = tags.get(k,0)+1
 for k,v in sorted(tags.items()): print(f'    {k:24} x {v}')"

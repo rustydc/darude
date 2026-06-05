@@ -98,10 +98,13 @@ echo "$REPLY" | grep -q 'fake-echo: hello' \
 echo "PASS: chat → enforcer → provider chain delivered a reply"
 
 # Audit: at least 2 ok 'chat' rows (chat-caretaker + enforcer-caretaker).
+# The Rust generic caretaker records each forwarded call as
+# "<interface>#<method_id>" (here llm.chat.v1#0), not the TS port's
+# "complete" — count the ok chat hops in that shape.
 HOPS=$(api "http://localhost:$PORT/api/audit?limit=10" \
-  | python3 -c "import json,sys;a=json.load(sys.stdin);print(sum(1 for e in a if e['operation']=='complete' and e['status']=='ok'))")
+  | python3 -c "import json,sys;a=json.load(sys.stdin);print(sum(1 for e in a if e['operation'].startswith('llm.chat.v1') and e['status']=='ok'))")
 [ "$HOPS" -ge "2" ] \
-  || { echo "FAIL: expected >=2 ok 'complete' audits, got $HOPS"; exit 1; }
+  || { echo "FAIL: expected >=2 ok llm.chat.v1 audits, got $HOPS"; exit 1; }
 echo "PASS: $HOPS audit rows for the two-hop chain"
 
 # Sever chat's llm caretaker.
