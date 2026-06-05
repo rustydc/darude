@@ -24,7 +24,16 @@ impl Db {
         let conn = Connection::open(&path)
             .with_context(|| format!("open sqlite {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // NORMAL is safe under WAL: a commit fsyncs the WAL only at
+        // checkpoint, not per-transaction, so the hot path (audit flushes,
+        // grants) avoids a sync per commit. The only exposure is losing
+        // the last few committed transactions on power-loss/OS crash —
+        // never on a clean app exit, and never corruption.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Wait rather than erroring if another connection holds the write
+        // lock (e.g. a checkpoint racing the flush task).
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         run_migrations(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }

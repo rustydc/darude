@@ -46,6 +46,12 @@ async fn run() -> Result<()> {
     let trust_proxy = std::env::var("DARUDE_TRUST_PROXY")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    // Audit retention in days; 0 disables pruning. Rows older than this
+    // are swept hourly.
+    let audit_retention_days: i64 = std::env::var("DARUDE_AUDIT_RETENTION_DAYS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
 
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
     let db = Db::open(&data_dir)?;
@@ -117,6 +123,52 @@ async fn run() -> Result<()> {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
             sup.schedule_sweep_loop(wake).await;
+        });
+    }
+
+    // Audit flush + retention. The broker buffers audit rows in memory;
+    // drain them to SQLite in one batched transaction every 250ms (the
+    // hot path no longer writes through per call), and prune rows past
+    // the retention window hourly.
+    {
+        let broker = broker.clone();
+        tokio::task::spawn_local(async move {
+            let flush_every = std::time::Duration::from_millis(250);
+            let prune_every = std::time::Duration::from_secs(3600);
+            let mut since_prune = std::time::Duration::ZERO;
+            loop {
+                tokio::time::sleep(flush_every).await;
+                if let Err(e) = broker.flush_audit() {
+                    tracing::warn!("audit flush: {e}");
+                }
+                since_prune += flush_every;
+                if audit_retention_days > 0 && since_prune >= prune_every {
+                    since_prune = std::time::Duration::ZERO;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let cutoff = now_ms - audit_retention_days * 24 * 60 * 60 * 1000;
+                    match broker.prune_audit_older_than(cutoff) {
+                        Ok(n) if n > 0 => tracing::info!("audit retention: pruned {n} rows"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("audit prune: {e}"),
+                    }
+                }
+            }
+        });
+    }
+
+    // Flush buffered audit on a clean shutdown so a graceful stop loses
+    // nothing (docker stop sends SIGTERM and waits before SIGKILL).
+    {
+        let broker = broker.clone();
+        tokio::task::spawn_local(async move {
+            shutdown_signal().await;
+            if let Err(e) = broker.flush_audit() {
+                tracing::warn!("audit flush on shutdown: {e}");
+            }
+            std::process::exit(0);
         });
     }
 
@@ -288,6 +340,29 @@ async fn run() -> Result<()> {
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
     http::serve(app_state, addr).await
+}
+
+/// Resolve when the process receives Ctrl-C (SIGINT) or SIGTERM, so we
+/// can flush buffered audit before exiting on a graceful stop.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
 }
 
 /// Returns the enforcer's new instance id if we just seeded it, or

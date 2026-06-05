@@ -812,6 +812,8 @@ mod tests {
     }
 
     fn audit_count(broker: &Arc<Broker>, caretaker_id: &str, op_prefix: &str) -> i64 {
+        // audit() buffers; drain to disk before counting.
+        broker.flush_audit().unwrap();
         broker.db().with(|c| {
             c.query_row(
                 "SELECT COUNT(*) FROM audit_events WHERE caretaker_id = ?1 AND operation LIKE ?2",

@@ -1805,6 +1805,11 @@ async fn route_api_audit(
         .and_then(|s| s.parse().ok())
         .unwrap_or(200)
         .min(1000);
+    // Audit rows are buffered in the broker and flushed on a timer;
+    // flush here so the log read is consistent with calls just made.
+    if let Err(e) = state.broker.flush_audit() {
+        tracing::warn!("audit flush before read: {e}");
+    }
     let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
         // LEFT JOIN capabilities so the audit row's display_tag comes
         // along — the tags e2e queries this directly.

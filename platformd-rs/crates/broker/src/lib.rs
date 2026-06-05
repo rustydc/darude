@@ -99,9 +99,31 @@ pub struct Broker {
     /// chain on every audited call.
     inner: RwLock<Inner>,
     listeners: Mutex<Vec<Listener>>,
+    /// In-memory audit buffer. `audit()` pushes here (cheap) instead of
+    /// writing through to SQLite on every forwarded call — the per-call
+    /// fsync was the dominant hot-path cost. `flush_audit()` drains the
+    /// buffer to disk in one batched transaction; platformd drives it on
+    /// a ~250ms timer, before each audit read, and on shutdown. The live
+    /// `BrokerEvent::Audit` still fires synchronously, so any real-time
+    /// listener is unaffected by the batching.
+    audit_buf: Mutex<Vec<PendingAudit>>,
     /// Test seam — defaults to wall-clock millis.
     now: fn() -> i64,
 }
+
+/// A fully-resolved audit row waiting to be flushed to SQLite. id + ts
+/// are stamped at `audit()` time (not flush time) so the durable row
+/// records when the call happened, not when the batch landed.
+struct PendingAudit {
+    id: String,
+    ts: i64,
+    input: AuditInput,
+}
+
+/// Flush the audit buffer inline once it reaches this many rows, so a
+/// burst between timer ticks can't grow memory unbounded. Normal
+/// operation flushes on the timer well below this.
+const AUDIT_BUF_SOFT_CAP: usize = 1024;
 
 #[derive(Default)]
 struct Inner {
@@ -116,6 +138,7 @@ impl Broker {
             db,
             inner: RwLock::new(inner),
             listeners: Mutex::new(Vec::new()),
+            audit_buf: Mutex::new(Vec::new()),
             now: || chrono_millis(),
         })
     }
@@ -127,6 +150,7 @@ impl Broker {
             db,
             inner: RwLock::new(inner),
             listeners: Mutex::new(Vec::new()),
+            audit_buf: Mutex::new(Vec::new()),
             now,
         })
     }
@@ -248,38 +272,96 @@ impl Broker {
         false
     }
 
+    /// Record an audited call. Stamps id + timestamp and buffers the row
+    /// in memory; the durable SQLite write happens later in a batched
+    /// `flush_audit`. The live `BrokerEvent::Audit` fires synchronously
+    /// here so real-time observers don't wait for the flush. Returns an
+    /// error only if a soft-cap inline flush fails.
     pub fn audit(&self, input: &AuditInput) -> Result<()> {
-        let id = Uuid::new_v4().to_string();
-        let ts = (self.now)();
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "INSERT INTO audit_events (
-                    id, ts, caretaker_id, subject_id, session_id, interface,
-                    operation, model, input_tokens, output_tokens, status, error
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    id,
-                    ts,
-                    input.caretaker_id,
-                    input.subject_id,
-                    input.session_id,
-                    input.interface,
-                    input.operation,
-                    input.model,
-                    input.input_tokens,
-                    input.output_tokens,
-                    input.status.as_str(),
-                    input.error,
-                ],
-            )?;
-            Ok(())
-        })?;
+        let row = PendingAudit {
+            id: Uuid::new_v4().to_string(),
+            ts: (self.now)(),
+            input: input.clone(),
+        };
+        let over_cap = {
+            let mut buf = self.audit_buf.lock().unwrap();
+            buf.push(row);
+            buf.len() >= AUDIT_BUF_SOFT_CAP
+        };
         self.emit(BrokerEvent::Audit {
             caretaker_id: input.caretaker_id.clone(),
             operation: input.operation.clone(),
             status: input.status,
         });
+        if over_cap {
+            self.flush_audit()?;
+        }
         Ok(())
+    }
+
+    /// Drain the in-memory audit buffer to SQLite in one transaction.
+    /// Returns the number of rows written. Idempotent and cheap when the
+    /// buffer is empty. On a write failure the drained rows are pushed
+    /// back so the next flush retries them — buffered audit is never
+    /// silently dropped. Call before any read of `audit_events` to get
+    /// read-your-writes (platformd flushes in the audit HTTP handler).
+    pub fn flush_audit(&self) -> Result<usize> {
+        let batch = {
+            let mut buf = self.audit_buf.lock().unwrap();
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut *buf)
+        };
+        let n = batch.len();
+        let write = self.db.with(|c| -> Result<()> {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO audit_events (
+                        id, ts, caretaker_id, subject_id, session_id, interface,
+                        operation, model, input_tokens, output_tokens, status, error
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?;
+                for p in &batch {
+                    stmt.execute(params![
+                        p.id,
+                        p.ts,
+                        p.input.caretaker_id,
+                        p.input.subject_id,
+                        p.input.session_id,
+                        p.input.interface,
+                        p.input.operation,
+                        p.input.model,
+                        p.input.input_tokens,
+                        p.input.output_tokens,
+                        p.input.status.as_str(),
+                        p.input.error,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        });
+        if let Err(e) = write {
+            // Re-buffer the failed batch ahead of anything enqueued
+            // since, preserving order, so we retry next flush.
+            let mut buf = self.audit_buf.lock().unwrap();
+            let mut combined = batch;
+            combined.append(&mut buf);
+            *buf = combined;
+            return Err(e);
+        }
+        Ok(n)
+    }
+
+    /// Delete durable audit rows older than `cutoff_ts` (epoch millis).
+    /// Retention sweep; returns the number of rows removed. Does not
+    /// touch buffered-but-unflushed rows. The `audit_events_ts` index
+    /// keeps this cheap.
+    pub fn prune_audit_older_than(&self, cutoff_ts: i64) -> Result<usize> {
+        self.db
+            .with(|c| Ok(c.execute("DELETE FROM audit_events WHERE ts < ?1", params![cutoff_ts])?))
     }
 
     pub fn get_capability(&self, id: &str) -> Result<Option<CapabilityRow>> {
@@ -990,9 +1072,45 @@ mod tests {
             error: None,
         })
         .unwrap();
+        // audit() buffers; the durable row appears after a flush.
+        let count_before: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(count_before, 0, "audit should buffer, not write through");
+        assert_eq!(b.flush_audit().unwrap(), 1);
         let count: i64 = b
             .db()
             .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
         assert_eq!(count, 1);
+        // Flushing again is a no-op.
+        assert_eq!(b.flush_audit().unwrap(), 0);
+    }
+
+    #[test]
+    fn prune_removes_old_audit_rows() {
+        let b = fresh();
+        b.audit(&AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: None,
+            interface: None,
+            operation: "op".into(),
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            status: AuditStatus::Ok,
+            error: None,
+        })
+        .unwrap();
+        b.flush_audit().unwrap();
+        let ts: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT ts FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(b.prune_audit_older_than(ts).unwrap(), 0, "cutoff is exclusive");
+        assert_eq!(b.prune_audit_older_than(ts + 1).unwrap(), 1);
+        let count: i64 = b
+            .db()
+            .with(|c| c.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0)).unwrap());
+        assert_eq!(count, 0);
     }
 }
