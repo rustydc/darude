@@ -18,4 +18,10 @@ interface CapEcho {
   # RETURNED-cap path: the result carries a live llm.chat.v1 cap, which
   # the console stashes as a re-usable ref and can feed into echo's `llm`.
   passthru @1 (llm :Llm.LlmChatV1) -> (llm :Llm.LlmChatV1);
+
+  # Hand a whole LIST of caps straight back. The only schema that carries
+  # a bare `List(Capability)` across a method boundary — it exists to
+  # exercise the membrane's per-element re-wrapping of cap lists (every
+  # returned element must itself be a caretaker: audited and severable).
+  passthruMany @2 (llms :List(Llm.LlmChatV1)) -> (llms :List(Llm.LlmChatV1));
 }

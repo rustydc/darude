@@ -49,20 +49,27 @@
 // declares its schema at handshake, so this only bites a grain that
 // failed to self-describe.
 //
+// A cap that crosses the same caretaker more than once is deduped by
+// identity (its hook's get_ptr, a stable allocation address): the first
+// crossing mints a child caretaker / broker row, later crossings of the
+// same cap reuse it, so audit and sever stay coherent and a hot path that
+// returns the same handle every call no longer grows the table. The cache
+// pins the raw cap alive, so its address can't be recycled under us (no
+// ABA). Distinct caps still each mint a row, as they must.
+//
+// Caps inside a List(Capability) ARE re-wrapped, element by element, via
+// the vendored dynamic-list cap accessors (capnp/src/dynamic_list.rs) —
+// the same treatment as a scalar cap field or a List(Struct).
+//
 // Known limitations (documented for follow-ups):
 //   - A wrapped cap is "captured": valid only for the provider session
 //     that produced it (see LazyProvider::captured). A returned cap
 //     that must survive provider hibernation has to be Persistent — its
 //     save() forwards to the provider.
-//   - Each crossing mints a broker child row; a cap crossing the same
-//     caretaker repeatedly isn't deduped. Fine for setup-time caps
-//     (openWriter, listen, delegated tools); a hot path that returns or
-//     takes a fresh cap every call would grow rows. Dedup-by-identity
-//     is a possible follow-up.
-//   - Caps inside a List(Capability) can't be re-wrapped (the dynamic-
-//     list API has no cap accessor); such a call is refused rather than
-//     leaked. No current schema uses one. Caps in a List(Struct) ARE
-//     handled.
+//   - A List(AnyPointer) carrying caps still can't be re-wrapped (the
+//     dynamic API can't distinguish a cap pointer from any other), so
+//     such a call is refused rather than leaked. No current schema uses
+//     one.
 //   - Audit records only method-id + status; interface-specific
 //     extracts (token counts, model name) stay with the typed
 //     LlmChatV1Caretaker that overrides for that interface.
@@ -77,6 +84,8 @@ use capnp::Error;
 use capnp_rpc::local;
 use darude_broker::{AuditInput, AuditStatus, Broker, GrantParams};
 use darude_runtime::introspect::SchemaCache;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -187,6 +196,16 @@ pub struct GenericCaretaker {
     pub session_id: Option<String>,
     pub interface: String,
     pub provider: LazyProvider,
+    /// Identity dedup for caps re-wrapped as they cross this caretaker.
+    /// Keyed by the raw hook's `get_ptr()` — a stable allocation address
+    /// for the cap's lifetime (capnp-rpc resolves the same import to the
+    /// same `ImportClient`, so the same remote cap yields the same key).
+    /// The stored child hook pins the raw cap alive (the child caretaker
+    /// captures it), so the address can't be recycled under us — no ABA —
+    /// and a cap that crosses repeatedly reuses one child caretaker /
+    /// broker row instead of minting a fresh one each crossing. Shared
+    /// across hook clones via the enclosing `Rc<GenericCaretaker>`.
+    wrap_cache: RefCell<HashMap<usize, Box<dyn ClientHook>>>,
 }
 
 impl GenericCaretaker {
@@ -311,6 +330,7 @@ impl GenericCaretakerHook {
             session_id: self.inner.session_id.clone(),
             interface: self.inner.interface.clone(),
             provider: self.inner.provider.clone(),
+            wrap_cache: RefCell::new(HashMap::new()),
         };
         let child_hook = child.into_client_hook();
         let mut results = results;
@@ -419,13 +439,31 @@ impl GenericCaretakerHook {
                     }
                 }
             }
-            // List(Capability) has no dynamic cap accessor in this capnp,
-            // so we can't re-wrap its elements. No current schema returns
-            // or accepts one; fail closed rather than leak raw caps if
-            // that ever changes (consistent with requiring introspection).
-            TypeVariant::Capability | TypeVariant::AnyPointer => {
+            // List(Capability): re-wrap each element through a child
+            // caretaker, exactly like a scalar cap field, via the vendored
+            // dynamic-list cap accessors. The element type carries no
+            // declared interface (a cap list erases it in the schema), so
+            // we wrap with interface id 0 — the caretaker's own interface
+            // name is used as the child's label, matching the bare-cap /
+            // AnyPointer scalar path.
+            TypeVariant::Capability => {
+                for i in 0..list.len() {
+                    let hook = list.get_capability(i)?;
+                    // Already inside the membrane: don't double-wrap.
+                    if hook.darude_caretaker_id().is_some() {
+                        continue;
+                    }
+                    let wrapped = self.wrap_cap(hook, 0)?;
+                    list.set_capability(i, wrapped)?;
+                }
+            }
+            // A List(AnyPointer) carrying caps has no usable element
+            // accessor (the dynamic API can't tell a cap pointer from any
+            // other), and no current schema uses one. Fail closed rather
+            // than leak raw caps (consistent with requiring introspection).
+            TypeVariant::AnyPointer => {
                 return Err(Error::failed(format!(
-                    "{}: List(Capability) crosses the membrane but can't be \
+                    "{}: List(AnyPointer) crosses the membrane but can't be \
                      re-wrapped (unsupported); refusing to forward",
                     self.inner.interface
                 )));
@@ -445,6 +483,15 @@ impl GenericCaretakerHook {
         raw: Box<dyn ClientHook>,
         cap_interface_id: u64,
     ) -> Result<Box<dyn ClientHook>, Error> {
+        // Dedup by identity: a cap that crosses this caretaker more than
+        // once (e.g. a provider returning the same handle every call) gets
+        // the same child caretaker — one broker row, coherent audit/sever —
+        // rather than a fresh mint per crossing. The cached child pins the
+        // raw cap alive, so `get_ptr` stays a unique, non-recycled key.
+        let key = raw.get_ptr();
+        if let Some(existing) = self.inner.wrap_cache.borrow().get(&key) {
+            return Ok(existing.add_ref());
+        }
         let interface = (cap_interface_id != 0)
             .then(|| darude_wire::interface_name_for_id(cap_interface_id))
             .flatten()
@@ -461,6 +508,9 @@ impl GenericCaretakerHook {
                 logical: None,
                 display_tag: None,
                 offerer_username: None,
+                // A cap re-wrapped as it crosses the membrane carries no
+                // powerbox offer label (it isn't a user-driven offer).
+                offer_label: None,
             })
             .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
         let provider = self.inner.provider.with_captured(interface.clone(), raw);
@@ -471,8 +521,17 @@ impl GenericCaretakerHook {
             session_id: self.inner.session_id.clone(),
             interface,
             provider,
+            wrap_cache: RefCell::new(HashMap::new()),
         };
-        Ok(child.into_client_hook())
+        let child_hook = child.into_client_hook();
+        // Store a ref under the raw cap's identity. This both serves the
+        // next crossing of the same cap and keeps `raw` (captured inside
+        // the child) alive, so its `get_ptr` key can't be recycled.
+        self.inner
+            .wrap_cache
+            .borrow_mut()
+            .insert(key, child_hook.add_ref());
+        Ok(child_hook)
     }
 }
 
@@ -632,6 +691,7 @@ pub fn mint_caretaker(
         session_id: Some(session.into()),
         interface: interface.into(),
         provider,
+        wrap_cache: RefCell::new(HashMap::new()),
     };
     Some(g.into_client_hook())
 }
@@ -694,6 +754,17 @@ mod tests {
             results.get().set_llm(llm);
             Promise::ok(())
         }
+
+        fn passthru_many(
+            &mut self,
+            params: cap_echo::PassthruManyParams,
+            mut results: cap_echo::PassthruManyResults,
+        ) -> Promise<(), Error> {
+            // Hand the whole List(Capability) straight back.
+            let llms = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_llms());
+            capnp_rpc::pry!(results.get().set_llms(llms));
+            Promise::ok(())
+        }
     }
 
     fn caretaker_over(
@@ -720,6 +791,7 @@ mod tests {
             session_id: Some("sess".into()),
             interface: interface.into(),
             provider,
+            wrap_cache: RefCell::new(HashMap::new()),
         }
         .into_client_hook()
     }
@@ -760,6 +832,7 @@ mod tests {
                 logical: None,
                 display_tag: None,
                 offerer_username: None,
+                offer_label: None,
             })
             .unwrap()
     }
@@ -817,6 +890,143 @@ mod tests {
         });
     }
 
+    // Every element of a returned List(Capability) is re-wrapped in its
+    // own child caretaker — the cap-list path, not the scalar/struct one.
+    #[test]
+    fn returned_cap_list_elements_are_each_wrapped() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let echo_client: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let echo: cap_echo::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "cap_echo.v1",
+                echo_client.into_client_hook(),
+            ));
+
+            // Pass a list of THREE distinct raw llm caps through passthruMany.
+            let mut req = echo.passthru_many_request();
+            {
+                let mut llms = req.get().init_llms(3);
+                for i in 0..3 {
+                    let llm: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                    llms.set(i, llm.into_client_hook());
+                }
+            }
+            let resp = req.send().promise.await.unwrap();
+            let returned = resp.get().unwrap().get_llms().unwrap();
+            assert_eq!(returned.len(), 3);
+
+            // Each of the three distinct caps minted its own child broker
+            // row under `root` — the list was re-wrapped element by element.
+            let children: Vec<_> = broker
+                .list_capabilities()
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.parent_id.as_deref() == Some(root.as_str()))
+                .collect();
+            assert_eq!(
+                children.len(),
+                3,
+                "each List(Capability) element should mint its own child row"
+            );
+
+            // Every returned element is a live, audited caretaker.
+            for i in 0..3 {
+                let elem: llm_chat_v1::Client = returned.get(i).unwrap();
+                let mut creq = elem.chat_request();
+                creq.get().init_req().set_model("");
+                let cresp = creq.send().promise.await.unwrap();
+                assert_eq!(
+                    cresp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                    "fake-llm-reply"
+                );
+            }
+
+            // Transitive sever of the parent revokes every element.
+            broker.sever(&root, "test").unwrap();
+            let mut creq = returned.get(0).unwrap().chat_request();
+            creq.get().init_req().set_model("");
+            assert!(
+                creq.send().promise.await.is_err(),
+                "severing the parent must revoke each cap-list element"
+            );
+        });
+    }
+
+    // A cap that crosses the same caretaker more than once is deduped by
+    // identity: one child broker row, not one per crossing.
+    #[test]
+    fn same_cap_crossing_twice_is_deduped() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let echo_client: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let echo: cap_echo::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "cap_echo.v1",
+                echo_client.into_client_hook(),
+            ));
+
+            // ONE raw llm cap, passed through passthru twice.
+            let llm: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+
+            let mut r1 = echo.passthru_request();
+            r1.get().set_llm(llm.clone());
+            let resp1 = r1.send().promise.await.unwrap();
+            let ret1: llm_chat_v1::Client = resp1.get().unwrap().get_llm().unwrap();
+
+            let mut r2 = echo.passthru_request();
+            r2.get().set_llm(llm.clone());
+            let resp2 = r2.send().promise.await.unwrap();
+            let ret2: llm_chat_v1::Client = resp2.get().unwrap().get_llm().unwrap();
+
+            // Dedup: the same raw cap crossing twice mints exactly ONE
+            // child row under root, not one per crossing.
+            let children: Vec<_> = broker
+                .list_capabilities()
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.parent_id.as_deref() == Some(root.as_str()))
+                .collect();
+            assert_eq!(
+                children.len(),
+                1,
+                "the same cap crossing twice should dedup to one child row"
+            );
+
+            // Both returned references still work, auditing under that one
+            // child (so both crossings resolved to the same caretaker).
+            for ret in [ret1, ret2] {
+                let mut creq = ret.chat_request();
+                creq.get().init_req().set_model("");
+                let cresp = creq.send().promise.await.unwrap();
+                assert_eq!(
+                    cresp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                    "fake-llm-reply"
+                );
+            }
+            assert!(
+                audit_count(&broker, &children[0].id, "llm.chat.v1") >= 2,
+                "both calls should audit under the single deduped child"
+            );
+        });
+    }
+
     // A direct (non-captured) caretaker still handles save() in-broker;
     // only captured returned-cap caretakers forward it. Guards the
     // conditional in call().
@@ -847,6 +1057,7 @@ mod tests {
                 session_id: Some("sess".into()),
                 interface: "llm.chat.v1".into(),
                 provider,
+                wrap_cache: RefCell::new(HashMap::new()),
             }
             .into_client_hook();
             let cap: persistent::Client = FromClientHook::new(hook);
@@ -937,6 +1148,7 @@ mod tests {
                     logical: None,
                     display_tag: None,
                     offerer_username: None,
+                    offer_label: None,
                 })
                 .unwrap();
             let raw_llm: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
