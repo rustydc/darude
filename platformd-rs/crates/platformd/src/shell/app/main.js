@@ -24,11 +24,12 @@ import {
   ShareLinksTab,
   PowerboxTab,
   UsersTab,
+  IsolationTab,
   ShareDialog,
 } from "@app/dashboard.js";
 import { ConsoleTab } from "@app/console.js";
 
-const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users"];
+const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation"];
 
 const TAB_COMPONENTS = {
   instances: InstancesTab,
@@ -39,7 +40,11 @@ const TAB_COMPONENTS = {
   powerbox: PowerboxTab,
   console: ConsoleTab,
   users: UsersTab,
+  isolation: IsolationTab,
 };
+
+// Admin-only dashboard tabs (hidden from the nav for non-admins).
+const ADMIN_TABS = ["users", "isolation"];
 
 const REFRESH_MS = 5000;
 
@@ -706,7 +711,7 @@ function GrainFrame({ inst }) {
 // --- dashboard nav + active tab ---------------------------------------
 
 function Nav({ me, active, onTab }) {
-  const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => t !== "users");
+  const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => !ADMIN_TABS.includes(t));
   return html`<nav id="nav">
     ${tabs.map(
       (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}>${t}</a>`,
