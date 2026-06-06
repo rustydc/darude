@@ -300,8 +300,8 @@ function App() {
 
 // --- sidebar ----------------------------------------------------------
 
-// Strip a redundant "<root> (" prefix so a grain reads "scripts" under the
-// "Grist Pad" header instead of "Grist Pad (scripts)". The prefix is the
+// Strip a redundant "<root> (" prefix so a grain reads "model" under the
+// "Agent" header instead of "Agent (model)". The prefix is the
 // app's root (primary) grain name, passed down the tree.
 function shortGrainName(name, appName) {
   if (appName && name && name.startsWith(appName + " (") && name.endsWith(")")) {

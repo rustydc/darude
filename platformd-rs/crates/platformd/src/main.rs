@@ -438,9 +438,6 @@ fn maybe_seed_defaults(
         // Grist — spreadsheet grain. apps/grist/fetch.sh clones
         // and builds grist-core.
         "apps/grist",
-        // Grist Pad — composite grist + code-exec package.
-        // Reuses apps/grist's dist tree.
-        "apps/grist-pad",
     ];
     let mut added: Vec<String> = Vec::new();
     for rel in seeds {

@@ -810,13 +810,11 @@ fn main() -> Result<()> {
                             ctx.principal.username
                         );
                     }
-                    // Optional `grist` static cap — populated when
-                    // this code-exec is bundled into the grist-pad
-                    // composite package (or any other manifest that
-                    // wires `requires: grist`). Standalone code-exec
-                    // instances skip this silently; their scripts
-                    // can still get grist via per-call `tools` if
-                    // the caller passes it.
+                    // Optional `grist` static cap — populated when a
+                    // manifest wires `requires: grist` into this
+                    // code-exec. Standalone code-exec instances skip
+                    // this silently; their scripts can still get grist
+                    // via per-call `tools` if the caller passes it.
                     if let Some(grist) =
                         ctx.requires.get::<darude_runtime::grist_v1::Client>("grist")
                     {
