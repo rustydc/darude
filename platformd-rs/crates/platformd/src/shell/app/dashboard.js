@@ -433,6 +433,87 @@ export function UsersTab() {
   </section>`;
 }
 
+// --- isolation tiers (admin: the host-kernel sandbox whitelist) -------
+
+export function IsolationTab() {
+  const app = useApp();
+  const { data, reload } = useLoader(() => getJson("/api/admin/isolation"), [app.tick]);
+  const defaultIso = data?.defaultIsolation ?? "bwrap";
+  const count = data?.privilegedCount ?? 0;
+  const pkgs = data?.packages || [];
+
+  // The effective launcher for a package: an explicit grant wins; else the
+  // server default (gVisor when enabled, legacy bwrap otherwise). An
+  // ungranted compose package can't run under gVisor — flag it.
+  const effective = (p) => {
+    if (p.grantedTier) return p.grantedTier;
+    if (defaultIso === "gvisor") return p.isCompose ? "needs grant" : "gvisor";
+    return p.isCompose ? "compose" : "bwrap";
+  };
+
+  async function grant(p, tier) {
+    if (!p.contentDigest) {
+      alert("package has no content digest yet (reinstall to compute one)");
+      return;
+    }
+    const reason = prompt(`Reason for granting '${tier}' to ${p.name}?`, "");
+    if (reason === null) return;
+    const r = await post("/api/admin/isolation/grant", {
+      contentDigest: p.contentDigest,
+      tier,
+      reason,
+    });
+    if (!r.ok) alert(r.data.error || "grant failed");
+    reload();
+  }
+  async function revoke(p) {
+    const r = await post("/api/admin/isolation/revoke", { contentDigest: p.contentDigest });
+    if (!r.ok) alert(r.data.error || "revoke failed");
+    reload();
+  }
+
+  return html`<section>
+    <h2>isolation tiers</h2>
+    <p class="status">
+      Default sandbox: <code>${defaultIso}</code>${
+        defaultIso === "bwrap"
+          ? " (gVisor not enabled — set DARUDE_DEFAULT_ISOLATION=gvisor)"
+          : ""
+      }. ${count} package${count === 1 ? "" : "s"} granted a privileged
+      (host-kernel) tier. Grants key on a package's content digest, so an
+      update re-requires approval. See docs/isolation-tiers.md.
+    </p>
+    <table>
+      <thead><tr>
+        <th>app</th><th>runtime</th><th>digest</th><th>effective tier</th><th>grant</th>
+      </tr></thead>
+      <tbody>
+        ${pkgs.map(
+          (p) => html`<tr key=${p.packageId}>
+            <td>${p.name}</td>
+            <td>${p.isCompose ? "compose" : "process"}</td>
+            <td><code class="id">${p.contentDigest ? p.contentDigest.replace(/^sha256:/, "").slice(0, 10) : "—"}</code></td>
+            <td>${
+              p.grantedTier
+                ? html`<${Pill} kind="admin" /> ${p.grantedTier}`
+                : effective(p)
+            }</td>
+            <td>
+              ${
+                p.grantedTier
+                  ? html`<button onClick=${() => revoke(p)}>revoke</button>`
+                  : p.isCompose
+                    ? html`<button onClick=${() => grant(p, "compose")}>grant compose</button>`
+                    : html`<button onClick=${() => grant(p, "bwrap")}>grant bwrap</button>`
+              }
+            </td>
+          </tr>`,
+        )}
+      </tbody>
+    </table>
+  </section>`;
+}
+
 // --- dialogs -----------------------------------------------------------
 
 // Drive a native <dialog> from a boolean `open` prop. Returns the ref to

@@ -1,0 +1,36 @@
+# Standalone spike crate (its own workspace — see the empty [workspace]
+# table below — so the parent platformd-rs workspace build and CI are
+# untouched). Proves a gVisor/runsc-sandboxed grain can complete the
+# vendored-capnp-rpc bootstrap handshake over a host UDS the SANDBOX
+# created, with --host-uds + --network=none. See README.md in this dir.
+[package]
+name = "gvisor-bootstrap-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "spike-grain"
+path = "src/bin/spike_grain.rs"
+
+[[bin]]
+name = "spike-host"
+path = "src/bin/spike_host.rs"
+
+[build-dependencies]
+capnpc = "0.20"
+
+[dependencies]
+# The exact RPC stack Darude uses: the vendored capnp-rpc fork (which
+# needs the vendored capnp — it calls ClientHook::darude_caretaker_id()).
+capnp = "0.20"
+capnp-rpc = { path = "../../vendor/capnp-rpc" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+anyhow = "1"
+
+[patch.crates-io]
+capnp = { path = "../../vendor/capnp" }

@@ -297,6 +297,119 @@ impl Broker {
         false
     }
 
+    // --- Privileged isolation (the admin-controlled host-kernel whitelist) ---
+    //
+    // Default isolation for every package is gVisor. A `privileged_isolation`
+    // row opts a specific package *content digest* into a host-kernel tier
+    // ('bwrap'|'compose'). Keyed on the digest (not name/manifest, which an
+    // untrusted author controls), soft-revoked, and audited — the same
+    // discipline as capability grants. See docs/isolation-tiers.md.
+
+    /// Record a package's content digest (the identity an admin grant
+    /// references). Computed at install; a NULL digest never matches a grant.
+    pub fn set_package_content_digest(&self, package_id: &str, digest: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE app_packages SET content_digest = ?1 WHERE id = ?2",
+                params![digest, package_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The content digest recorded for a package, if any.
+    pub fn content_digest_for_package(&self, package_id: &str) -> Result<Option<String>> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT content_digest FROM app_packages WHERE id = ?1",
+                params![package_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+            .map_err(Into::into)
+        })
+    }
+
+    /// Admin grants a digest a privileged tier ('bwrap'|'compose'). Returns
+    /// the grant id. Emits an audit row.
+    pub fn grant_privileged_isolation(
+        &self,
+        content_digest: &str,
+        tier: &str,
+        reason: &str,
+        granted_by: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO privileged_isolation
+                   (id, content_digest, tier, reason, granted_by, created_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![id, content_digest, tier, reason, granted_by, now],
+            )?;
+            Ok(())
+        })?;
+        // Downgrading isolation is a security-relevant admin action; log it
+        // next to capability/egress events.
+        let _ = self.audit(&AuditInput {
+            caretaker_id: id.clone(),
+            subject_id: content_digest.to_string(),
+            session_id: Some(granted_by.to_string()),
+            interface: Some(tier.to_string()),
+            operation: "privileged_isolation.grant".to_string(),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        Ok(id)
+    }
+
+    /// Revoke every live privileged grant for a digest. The package falls
+    /// back to gVisor on its next launch. Emits an audit row. Returns the
+    /// number of grants revoked.
+    pub fn revoke_privileged_isolation(&self, content_digest: &str, revoked_by: &str) -> Result<usize> {
+        let now = (self.now)();
+        let n = self.db.with(|c| -> Result<usize> {
+            let n = c.execute(
+                "UPDATE privileged_isolation SET revoked_at = ?1
+                 WHERE content_digest = ?2 AND revoked_at IS NULL",
+                params![now, content_digest],
+            )?;
+            Ok(n)
+        })?;
+        if n > 0 {
+            let _ = self.audit(&AuditInput {
+                caretaker_id: content_digest.to_string(),
+                subject_id: content_digest.to_string(),
+                session_id: Some(revoked_by.to_string()),
+                interface: None,
+                operation: "privileged_isolation.revoke".to_string(),
+                status: AuditStatus::Ok,
+                error: None,
+            });
+        }
+        Ok(n)
+    }
+
+    /// The live (non-revoked) privileged tier granted to a digest, or None
+    /// — in which case the package runs under gVisor (the fail-safe default).
+    /// `None` digest input (caller had no digest) also yields `None`.
+    pub fn privileged_tier_for_digest(&self, content_digest: Option<&str>) -> Result<Option<String>> {
+        let Some(digest) = content_digest else { return Ok(None) };
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT tier FROM privileged_isolation
+                 WHERE content_digest = ?1 AND revoked_at IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![digest],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     /// Record an audited call. Stamps id + timestamp and buffers the row
     /// in memory; the durable SQLite write happens later in a batched
     /// `flush_audit`. The live `BrokerEvent::Audit` fires synchronously
@@ -1288,5 +1401,68 @@ mod tests {
         let (rows, total) = audit_rows_and_total(&b);
         assert_eq!(rows, 2, "beyond the window a fresh row starts");
         assert_eq!(total, 2);
+    }
+
+    // --- privileged isolation -----------------------------------------
+
+    #[test]
+    fn privileged_default_is_none() {
+        // No grant → no privileged tier → the package runs under gVisor.
+        let b = fresh();
+        assert_eq!(b.privileged_tier_for_digest(Some("sha256:abc")).unwrap(), None);
+        // A caller with no digest at all also gets None (fail safe).
+        assert_eq!(b.privileged_tier_for_digest(None).unwrap(), None);
+    }
+
+    #[test]
+    fn privileged_grant_then_query() {
+        let b = fresh();
+        b.grant_privileged_isolation("sha256:abc", "bwrap", "first-party perf", "admin1")
+            .unwrap();
+        assert_eq!(
+            b.privileged_tier_for_digest(Some("sha256:abc")).unwrap().as_deref(),
+            Some("bwrap")
+        );
+        // A different digest is unaffected — grants are per content digest.
+        assert_eq!(b.privileged_tier_for_digest(Some("sha256:other")).unwrap(), None);
+    }
+
+    #[test]
+    fn privileged_revoke_falls_back_to_gvisor() {
+        let b = fresh();
+        b.grant_privileged_isolation("sha256:abc", "compose", "needs podman", "admin1")
+            .unwrap();
+        assert_eq!(
+            b.privileged_tier_for_digest(Some("sha256:abc")).unwrap().as_deref(),
+            Some("compose")
+        );
+        let n = b.revoke_privileged_isolation("sha256:abc", "admin1").unwrap();
+        assert_eq!(n, 1);
+        // Back to the default.
+        assert_eq!(b.privileged_tier_for_digest(Some("sha256:abc")).unwrap(), None);
+        // Revoking again is a no-op.
+        assert_eq!(b.revoke_privileged_isolation("sha256:abc", "admin1").unwrap(), 0);
+    }
+
+    #[test]
+    fn content_digest_round_trips() {
+        let b = fresh();
+        b.db
+            .with(|c| -> Result<()> {
+                c.execute(
+                    "INSERT INTO app_packages
+                       (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg1','u','r','c','{}',0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(b.content_digest_for_package("pkg1").unwrap(), None);
+        b.set_package_content_digest("pkg1", "sha256:abc").unwrap();
+        assert_eq!(
+            b.content_digest_for_package("pkg1").unwrap().as_deref(),
+            Some("sha256:abc")
+        );
     }
 }

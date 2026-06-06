@@ -1,0 +1,37 @@
+# gVisor session validation harness (in-tree spike).
+#
+# Closes the gvisor-bootstrap spike's main open item: runs a REAL Darude
+# grain (llm-fake, via darude-runtime::serve_sessions) under runsc and
+# drives the REAL session_bootstrap handshake + an llm.chat.v1 call across
+# the gVisor boundary. Needs workspace-internal crates (darude-wire for the
+# real schema, darude-sandbox for the real build_oci_config), so unlike the
+# standalone gvisor-bootstrap spike it lives in the workspace.
+#
+# `gen-bundle`  — emits an OCI config.json via darude_sandbox::build_oci_config.
+# `session-host`— dials the grain and runs the real handshake (the platformd side).
+# run-session-spike.sh ties it together (manual: needs runsc + sudo).
+[package]
+name = "darude-gvisor-session-spike"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gen-bundle"
+path = "src/bin/gen_bundle.rs"
+
+[[bin]]
+name = "session-host"
+path = "src/bin/session_host.rs"
+
+[dependencies]
+darude-wire = { path = "../wire" }
+darude-sandbox = { path = "../sandbox" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

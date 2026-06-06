@@ -28,6 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use darude_broker::Db;
 use rand::RngCore;
 use rusqlite::params;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -49,6 +50,15 @@ pub struct InstalledInstance {
     pub state_dir: PathBuf,
     pub run_dir: PathBuf,
     pub route_host: Option<String>,
+}
+
+/// v1 package content digest: sha256 of the raw manifest. Stable and
+/// forgery-resistant for the privileged-isolation grant (an author can't
+/// claim a whitelisted digest without producing the same manifest bytes).
+pub fn manifest_content_digest(raw_manifest: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw_manifest.as_bytes());
+    format!("sha256:{:x}", h.finalize())
 }
 
 pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<InstalledPackage> {
@@ -77,12 +87,19 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
         // The TS reads back `manifest_json` for diagnostics only.
     }))?;
     let source_url = format!("file://{}", app_dir_abs.display());
+    // Content digest: the forgery-resistant identity an admin
+    // privileged-isolation grant keys on (docs/isolation-tiers.md). v1 is
+    // the sha256 of the raw manifest, so re-installing a changed manifest
+    // produces a new digest that falls off any existing grant (re-review on
+    // change). Hashing the built grain artifacts is a stronger follow-up.
+    let content_digest = manifest_content_digest(&raw);
     db.with(|c| -> Result<()> {
         c.execute(
             "INSERT INTO app_packages (
-                id, source_url, source_ref, resolved_commit, manifest_json, created_at
-            ) VALUES (?1, ?2, 'local', 'local', ?3, ?4)",
-            params![package_id, source_url, manifest_json, now],
+                id, source_url, source_ref, resolved_commit, manifest_json, created_at,
+                content_digest
+            ) VALUES (?1, ?2, 'local', 'local', ?3, ?4, ?5)",
+            params![package_id, source_url, manifest_json, now, content_digest],
         )?;
         Ok(())
     })?;
@@ -494,6 +511,16 @@ fn wall_clock_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_digest_is_stable_and_changes_with_manifest() {
+        let a = manifest_content_digest("id: foo\nversion: 1\n");
+        // Stable for identical bytes.
+        assert_eq!(a, manifest_content_digest("id: foo\nversion: 1\n"));
+        assert!(a.starts_with("sha256:"));
+        // Any change yields a different digest → falls off existing grants.
+        assert_ne!(a, manifest_content_digest("id: foo\nversion: 2\n"));
+    }
 
     #[test]
     fn slugify_strips_punctuation() {

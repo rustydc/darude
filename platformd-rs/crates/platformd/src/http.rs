@@ -1463,6 +1463,144 @@ async fn route_api_users_post(
     json(StatusCode::OK, sanitize_user(&new_user))
 }
 
+// --- admin: isolation tiers (the host-kernel sandbox whitelist) --------
+//
+// Default isolation is gVisor; an admin opts a package's *content digest*
+// into a privileged host-kernel tier ('bwrap'|'compose'). See
+// docs/isolation-tiers.md. Admin-only; keyed on digest (never name).
+
+/// GET /api/admin/isolation — packages with their digest + current grant,
+/// the server's default-isolation mode, and the privileged-package count.
+async fn route_api_admin_isolation_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let rows: Vec<(String, Option<String>, i64)> = match state.db.with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, content_digest, created_at FROM app_packages ORDER BY created_at ASC",
+        )?;
+        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let default_gvisor = std::env::var("DARUDE_DEFAULT_ISOLATION")
+        .map(|v| v.eq_ignore_ascii_case("gvisor"))
+        .unwrap_or(false);
+    let mut packages = Vec::new();
+    let mut privileged_count = 0;
+    for (id, digest, created_at) in rows {
+        let manifest = crate::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
+        let (name, is_compose) = match &manifest {
+            Some(m) => {
+                let is_compose = matches!(
+                    m.primary_grain().runtime,
+                    crate::manifest::RuntimeSpec::Compose { .. }
+                );
+                (
+                    if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
+                    is_compose,
+                )
+            }
+            None => (id.clone(), false),
+        };
+        let granted = digest
+            .as_deref()
+            .and_then(|d| state.broker.privileged_tier_for_digest(Some(d)).ok().flatten());
+        if granted.is_some() {
+            privileged_count += 1;
+        }
+        packages.push(serde_json::json!({
+            "packageId": id,
+            "name": name,
+            "contentDigest": digest,
+            "isCompose": is_compose,
+            "grantedTier": granted,
+            "createdAt": created_at,
+        }));
+    }
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "defaultIsolation": if default_gvisor { "gvisor" } else { "bwrap" },
+            "privilegedCount": privileged_count,
+            "packages": packages,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct IsolationGrantPayload {
+    #[serde(rename = "contentDigest")]
+    content_digest: String,
+    tier: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// POST /api/admin/isolation/grant — opt a digest into a privileged tier.
+async fn route_api_admin_isolation_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<IsolationGrantPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    if body.tier != "bwrap" && body.tier != "compose" {
+        return err(StatusCode::BAD_REQUEST, "tier must be 'bwrap' or 'compose'");
+    }
+    if body.content_digest.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "contentDigest required");
+    }
+    match state.broker.grant_privileged_isolation(
+        &body.content_digest,
+        &body.tier,
+        &body.reason,
+        &user.id,
+    ) {
+        Ok(id) => json(StatusCode::OK, serde_json::json!({ "id": id })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct IsolationRevokePayload {
+    #[serde(rename = "contentDigest")]
+    content_digest: String,
+}
+
+/// POST /api/admin/isolation/revoke — drop a digest back to gVisor.
+async fn route_api_admin_isolation_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<IsolationRevokePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state
+        .broker
+        .revoke_privileged_isolation(&body.content_digest, &user.id)
+    {
+        Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 struct SharePayload {
     handle: String,
@@ -2643,6 +2781,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
+        .route("/api/admin/isolation", get(route_api_admin_isolation_get))
+        .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
+        .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
         .route(
