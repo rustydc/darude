@@ -96,8 +96,7 @@ by a small Rust `*-bridge`):
 - **wave** — real Apache Wave 0.4.0-incubating on OpenJDK 8.
 - **rustpad** — real-time collaborative code editor.
 - **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
-- **grist** / **grist-pad** — spreadsheet grain; grist-pad pairs it with
-  code-exec for capability-mediated `CALL()` formulas.
+- **grist** — spreadsheet grain.
 - **memos** — markdown notes / micro-blog.
 - **collab-notes** — a small Java app demonstrating the bare
   `runtime: command` shape and per-user attribution.
