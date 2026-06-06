@@ -7,15 +7,18 @@ version: 0.1.0
 hidden: true
 
 # Provides web.search.v1, backed by the Brave Search API. Install
-# it, set its BRAVE_SEARCH_API_KEY instance secret, then offer its
+# it, set its Brave key in the grain's private state, then offer its
 # cap to a chat via the powerbox; the agent gains a search(query)
 # tool. Pairs with web-fetch: search returns urls, the agent
 # fetches the interesting ones.
 #
-# The API key is configured post-install as an instance secret
-# (env name BRAVE_SEARCH_API_KEY), same path the LLM provider's
-# OpenAI key uses — it is NOT baked into the manifest. Without the
-# key, search() returns an in-band error result.
+# The API key lives in this grain's private state dir as a
+# `brave_key` file ($DARUDE_STATE_DIR/brave_key) — the same
+# grain-private path the LLM provider grains use for their OpenAI /
+# Anthropic keys, never baked into the manifest or seeded from the
+# platform environment. (A BRAVE_SEARCH_API_KEY env var is still
+# honored as a fallback.) Without a key, search() returns an in-band
+# error result. See scripts/dev-setup.sh for a flow that populates it.
 
 runtime:
   type: command

@@ -159,6 +159,19 @@ Launch the **Agent** from the shell, open its provider grain
 ("Agent (model)"), paste an OpenAI key, and chat. For a key-free demo,
 launch a grain wired to **llm-fake**.
 
+For a one-command local dev loop — wipe `data/`, build, boot, mint an
+admin, launch the agent cluster (plus a key-free fake chat), populate
+the OpenAI/Anthropic/Brave keys into the grains that hold them, and
+demo a powerbox offer — use `scripts/dev-setup.sh`. Keys come from the
+environment or a gitignored `.env` (`cp .env.example .env`); any key
+you omit is skipped. It leaves the server running and prints the shell
+URL:
+
+```sh
+cp .env.example .env && $EDITOR .env   # optional: add your API keys
+scripts/dev-setup.sh                   # -y to skip the wipe prompt
+```
+
 The shell lists your grains, the membrane's live capabilities (with a
 sever button) grouped into an app forest, and the audit log. A grain's
 own UI is at `/app/<instance-id>/`.

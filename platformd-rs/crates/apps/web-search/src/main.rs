@@ -153,6 +153,26 @@ impl web_search_v1::Server for WebSearch {
     }
 }
 
+/// Load the Brave API key from the grain's private state dir
+/// (`$DARUDE_STATE_DIR/brave_key`), falling back to the
+/// `BRAVE_SEARCH_API_KEY` env var. The state-file path is the primary
+/// one — it matches how the OpenAI/Anthropic provider grains hold their
+/// keys (grain-private state, set out of band, never seeded from the
+/// platform environment). The env fallback stays for compatibility.
+/// Returns `None` when neither is set; `search()` then returns an
+/// in-band error.
+fn load_brave_key() -> Option<String> {
+    if let Ok(dir) = std::env::var("DARUDE_STATE_DIR") {
+        if let Ok(s) = std::fs::read_to_string(std::path::Path::new(&dir).join("brave_key")) {
+            let s = s.trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    std::env::var("BRAVE_SEARCH_API_KEY").ok().filter(|s| !s.is_empty())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -165,11 +185,11 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let api_key = std::env::var("BRAVE_SEARCH_API_KEY").ok().filter(|s| !s.is_empty());
+        let api_key = load_brave_key();
         if api_key.is_none() {
             tracing::warn!(
-                "web-search: BRAVE_SEARCH_API_KEY not set — search() will return an \
-                 error result until the key secret is configured"
+                "web-search: no Brave key — search() will return an error result \
+                 until one is set ($DARUDE_STATE_DIR/brave_key or BRAVE_SEARCH_API_KEY)"
             );
         }
         let endpoint =

@@ -5,3 +5,6 @@ dist/
 data/
 .DS_Store
 *.tsbuildinfo
+# Local dev secrets + dev-setup scratch (scripts/dev-setup.sh)
+.env
+.dev-setup.cookies
