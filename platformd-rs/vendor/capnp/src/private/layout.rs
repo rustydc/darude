@@ -594,7 +594,19 @@ mod wire_helpers {
     ) {
         match (*tag).kind() {
             WirePointerKind::Other => {
-                panic!("Don't know how to handle OTHER")
+                // A capability pointer carries no inline object data: the live
+                // `ClientHook` lives in the message's cap table, not in the
+                // segment. There is nothing to zero in the segment here, and the
+                // wire pointer itself is overwritten by the caller. Releasing the
+                // cap-table slot requires the `CapTableBuilder`, which this
+                // arena-only helper does not have; callers that hold it (e.g.
+                // `PointerBuilder::clear`) drop the cap before recursing. Any slot
+                // not dropped there is simply unreferenced and released when the
+                // message is dropped. Upstream capnp panics here; we tolerate it
+                // so that re-initializing a field that holds a capability works.
+                if !(*tag).is_capability() {
+                    panic!("Don't know how to handle OTHER")
+                }
             }
             WirePointerKind::Struct => {
                 let pointer_section: *mut WirePointer = ptr
@@ -3345,6 +3357,13 @@ impl<'a> PointerBuilder<'a> {
 
     pub fn clear(&mut self) {
         unsafe {
+            // If this slot directly holds a capability, release its cap-table
+            // entry before zeroing — `zero_object` cannot reach the cap table.
+            #[cfg(feature = "alloc")]
+            if (*self.pointer).is_capability() {
+                self.cap_table
+                    .drop_cap((*self.pointer).cap_index() as usize);
+            }
             wire_helpers::zero_object(self.arena, self.segment_id, self.pointer);
             ptr::write_bytes(self.pointer, 0, 1);
         }

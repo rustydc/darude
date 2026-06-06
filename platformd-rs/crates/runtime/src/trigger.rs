@@ -224,4 +224,41 @@ mod tests {
         ]);
         assert_eq!(round_trip(&v), v);
     }
+
+    #[test]
+    fn reinit_capability_field_does_not_panic() {
+        // Regression: `OpaqueCap.cap` is an AnyPointer slot. Re-initializing
+        // an OpaqueCap (as any rebuild of a cap-bearing value does) clears
+        // that slot, whose wire pointer already holds a capability. Zeroing a
+        // capability pointer used to abort with "Don't know how to handle
+        // OTHER"; it must now release the old cap and continue.
+        struct Stub;
+        impl darude_wire::persistent_capnp::persistent::Server for Stub {}
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let make_hook = || {
+                let client: darude_wire::persistent_capnp::persistent::Client =
+                    capnp_rpc::new_client(Stub);
+                client.into_client_hook()
+            };
+
+            let mut msg = capnp::message::Builder::new_default();
+            // A standalone builder has no cap table; imbue one so the
+            // capabilities have somewhere to live (RPC requests/results do
+            // this for the production callers of build_trigger_value).
+            let mut cap_table: capnp::private::layout::CapTable = Vec::new();
+            let mut root = msg.init_root::<trigger_value::Builder>();
+            capnp::traits::ImbueMut::imbue_mut(&mut root, &mut cap_table);
+            let mut oc = root.init_cap();
+            oc.reborrow().init_cap().set_as_capability(make_hook());
+            // Second init_cap() clears the `cap` slot that the line above
+            // filled with a live capability — the path that used to panic.
+            oc.reborrow().init_cap().set_as_capability(make_hook());
+        });
+    }
 }
