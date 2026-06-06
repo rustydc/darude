@@ -186,8 +186,8 @@ wrong.
 ## Build order
 
 1. ✅ `content_digest` on `app_packages` — migration 0022 + broker
-   `set_package_content_digest` / `content_digest_for_package`
-   (`crates/broker`). Remaining: actually compute it at install time.
+   `set_package_content_digest` / `content_digest_for_package`, **computed at
+   install** (`install::manifest_content_digest`, unit-tested).
 2. ✅ `privileged_isolation` table (migration 0023) + broker
    `grant_/revoke_/privileged_tier_for_digest` with audit emission, mirroring
    the capabilities-grant code (unit-tested).
@@ -196,10 +196,13 @@ wrong.
    `crates/gvisor-session-spike`).
 4. ✅ `select_tier` + dispatch at the launcher fork in `supervisor.rs`
    (`build_gvisor_command` + `stage_binary_rootfs`), behind the
-   `DARUDE_DEFAULT_ISOLATION` gate. Remaining: prove it inside a running
-   platformd and flip the default once runsc is provisioned.
-5. Admin shell panel (list / grant / revoke / count) + compute the digest
-   at install.
+   `DARUDE_DEFAULT_ISOLATION` gate. **Proven inside a running platformd** by
+   `scripts/e2e-gvisor-rs.sh` (launches the real llm-fake grain under
+   `tier=Gvisor`, asserts the real `session_bootstrap` completes). runsc is
+   provisioned by `scripts/setup-ubuntu.sh`. Remaining: flip the *default*
+   once the catalog runs under gVisor (needs the step-6 items).
+5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`
+   + the dashboard "isolation" tab (list / grant / revoke / count).
 6. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host,
    egress-UDS parity under `--network=none`, node/multi-file runtimes.
 ```

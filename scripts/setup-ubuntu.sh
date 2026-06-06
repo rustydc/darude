@@ -6,6 +6,8 @@
 #   - System packages: build toolchain, libs, sandboxing tools,
 #     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist), curl /
 #     git / unzip / xxd / socat / bubblewrap / capnp.
+#   - gVisor (runsc) — the untrusted-grain isolation tier — from the
+#     gVisor release bucket (sha512-verified), into /usr/local/bin.
 #   - Rust via rustup, then `rustup show` to pin whatever the
 #     workspace's rust-toolchain.toml asks for.
 #   - The real `yarn` (the JS package manager) via corepack —
@@ -54,7 +56,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap socat java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc socat java python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -100,6 +102,24 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   python3 \
   python3-pip \
   python3-venv
+
+# gVisor (runsc) — the untrusted-grain isolation tier (docs/isolation-
+# tiers.md). Not an apt package; fetched from the gVisor release bucket
+# with sha512 verification. Skipped if already present.
+step "gVisor (runsc)"
+if have runsc; then
+  note "$(runsc --version | head -1) already installed; skipping."
+else
+  GVISOR_ARCH="$(uname -m)"
+  GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/latest/${GVISOR_ARCH}"
+  TMP_RUNSC=$(mktemp -d)
+  curl -fsSL "${GVISOR_URL}/runsc" -o "$TMP_RUNSC/runsc"
+  curl -fsSL "${GVISOR_URL}/runsc.sha512" -o "$TMP_RUNSC/runsc.sha512"
+  ( cd "$TMP_RUNSC" && sha512sum -c runsc.sha512 )
+  need_sudo install -m 0755 "$TMP_RUNSC/runsc" /usr/local/bin/runsc
+  rm -rf "$TMP_RUNSC"
+  note "$(runsc --version | head -1)"
+fi
 
 # Node 24.x from NodeSource (memos web build requires >= 24,
 # grist works fine on 24 too). Skip if a recent enough node is
