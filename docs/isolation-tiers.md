@@ -26,23 +26,43 @@ and the governing rule is a **fail-safe default**:
 Nothing an app author writes can change its own tier. There is no manifest
 "request"; the admin alone decides.
 
-## Tiers
+## Two axes: trust class × packaging → runtime
 
-| tier | launcher | kernel boundary | who gets it |
+Isolation is **not** a single "tier" enum. It's the product of two
+independent axes, owned by different parties, that the platform combines
+into a concrete runtime (`darude_sandbox::{TrustClass, Packaging, Runtime,
+resolve}`):
+
+- **Trust class** — the *admin's* choice, the isolation axis.
+  `Gvisor` (userspace kernel, the fail-safe default) or `HostKernel`
+  (shared kernel, granted per content digest). `TrustClass::from_grant`
+  maps any host-kernel grant — `"host-kernel"`, or the legacy
+  `"bwrap"`/`"compose"` aliases — to `HostKernel`; absent/unknown → `Gvisor`.
+- **Packaging** — the *author's* choice, declared in the manifest.
+  `Binary` or `Image` (both **single-container**: one OCI bundle, run
+  directly; they differ only in where the rootfs comes from) or `Compose`
+  (**multi-container**: needs an orchestrator). A single `Image` takes the
+  *same direct-bundle runtime* as `Binary` — never the compose path.
+
+`resolve(class, packaging)` is **total** — every cell maps to a concrete
+`Runtime`; whether a cell is *wired* in the supervisor is separate:
+
+| | `Binary` | `Image` (single) | `Compose` (multi) |
 | --- | --- | --- | --- |
-| `gvisor` *(default)* | `runsc run` + generated OCI bundle (see spike) | userspace kernel (Sentry) | **everything, unless granted otherwise** |
-| `bwrap` | `build_bwrap_argv` + `bwrap` (today's process path) | shared host kernel | admin-granted, for compat/perf |
-| `compose` | `podman unshare -- bwrap …` (today's compose path) | shared host kernel + host net | admin-granted; compose can't run under gVisor at all |
+| **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ⏳ | `PodmanCrun` ✅ |
+| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ⏳ | `PodmanRunsc` ⏳ |
 
-`bwrap` and `compose` are both **privileged**: they hand the package the
-host kernel (and, for compose, host networking — the existing residual).
-They are gated by the *same* admin grant. The package's `RuntimeSpec`
-(`Command` vs `Compose`, in `crates/platformd/src/manifest.rs`) already
-determines bwrap-vs-podman; the grant only authorizes "this package may use
-its host-kernel runtime instead of gVisor." A granted `Command` package
-runs under bwrap; a granted `Compose` package runs under podman; an
-*ungranted* `Compose` package does not run (compose has no gVisor path —
-fail safe, loud).
+✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
+wired" error (single-image launch and compose-under-gVisor are follow-ups).
+
+The key properties: **nothing an author controls picks the trust class, and
+nothing the admin controls picks the packaging** — the admin grants
+`HostKernel`, the author declares the shape, and the *platform* derives
+which of bwrap / crun / runsc / podman actually runs. "bwrap" is therefore
+not a thing anyone selects; it's just the `(HostKernel, Binary)` cell — the
+lightweight fast path for a trusted single binary. An ungranted `Compose`
+resolves to `PodmanRunsc` (its intended gVisor runtime), which is refused
+until wired — fail safe, loud, never silently host-kernel.
 
 ## Identity: grant the digest, never the name
 
@@ -88,35 +108,40 @@ Grant and revoke each emit an `audit_events` row (it's a security-relevant
 admin action — the same stream caretaker calls and egress connections write
 to), so "who downgraded what, when, and why" is in the log.
 
-## Supervisor: tier selection
+## Supervisor: resolving the cell
 
-One pure function, defaulting to gVisor, consulted at spawn. Plugs in at
-`supervisor.rs` where the launcher is chosen today (the `build_bwrap_argv` /
-`podman unshare -- bwrap` / `bwrap` fork around lines 520–565):
+At spawn the supervisor derives the two axes and calls the pure
+`resolve(class, packaging)` (implemented in `crates/sandbox/src/lib.rs`),
+then dispatches on the concrete `Runtime`:
 
 ```rust
-enum Tier { Gvisor, Bwrap, Compose }
+// Author axis (manifest): compose => multi-container, else a single binary.
+let packaging = if is_compose { Packaging::Compose } else { Packaging::Binary };
 
-fn select_tier(broker: &Broker, pkg: &AppPackage, runtime: &RuntimeSpec) -> Tier {
-    // Fail safe: no grant (or unparsable / revoked) => gVisor.
-    let granted = broker.privileged_grant_for(&pkg.content_digest); // None if absent/revoked
-    match (runtime, granted) {
-        (RuntimeSpec::Compose { .. }, Some(Tier::Compose)) => Tier::Compose,
-        (RuntimeSpec::Compose { .. }, _)                   => /* refuse to launch:
-            compose has no gVisor path and isn't granted — loud error, not a downgrade */,
-        (_, Some(Tier::Bwrap))                             => Tier::Bwrap,
-        _                                                  => Tier::Gvisor,   // the default
-    }
+// Admin axis: default gVisor when the rollout gate is on, else legacy
+// HostKernel for everything (byte-for-byte unchanged). Fail safe:
+// absent/unknown grant => Gvisor.
+let class = if default_isolation_gvisor {
+    let digest  = broker.content_digest_for_package(&pkg)?;
+    let granted = broker.privileged_tier_for_digest(digest.as_deref())?;
+    TrustClass::from_grant(granted.as_deref())
+} else {
+    TrustClass::HostKernel
+};
+
+match resolve(class, packaging) {
+    Runtime::Bwrap       => /* build_bwrap_argv + bwrap          (wired) */,
+    Runtime::PodmanCrun  => /* build_bwrap_argv + podman unshare (wired) */,
+    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired) */,
+    Runtime::Crun        => /* refuse: single-image host-kernel not yet wired */,
+    Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired   */,
 }
 ```
 
-Then dispatch:
-
-- `Tier::Gvisor` → new `darude_sandbox::build_oci_bundle(&SandboxSpec) ->
-  Bundle` sibling (lifted from the spike: readonly rootfs + bind-mounted run
-  dir, `--network=none`, `--host-uds`), launched via `runsc run`.
-- `Tier::Bwrap` → today's `build_bwrap_argv` + `bwrap`.
-- `Tier::Compose` → today's `podman unshare -- bwrap …`.
+`resolve` is total and pure (unit-tested); the supervisor owns which cells
+are *implemented*. Today's behavior is preserved exactly: with the gate off,
+`class = HostKernel` for all, so binary→`Bwrap` and compose→`PodmanCrun` —
+identical to the pre-resolver code.
 
 `SandboxSpec` (the existing `crates/sandbox` input — state dir, run dir,
 egress, unshare_net) is **tier-agnostic**: the same spec drives either
@@ -173,7 +198,7 @@ e2e-proven inside platformd (only the standalone spikes are). So:
 
 - **`DARUDE_DEFAULT_ISOLATION`** (default `bwrap`) — until set to `gvisor`,
   the supervisor keeps the exact legacy bwrap/compose behavior and never
-  touches runsc. With `gvisor`, `select_tier` + the whitelist govern.
+  touches runsc. With `gvisor`, `resolve(class, packaging)` + the whitelist govern.
 - **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
   **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
   cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
@@ -194,11 +219,11 @@ wrong.
 3. ✅ `darude_sandbox::build_oci_config` + `runsc_global_flags` — done in
    `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
    `crates/gvisor-session-spike`).
-4. ✅ `select_tier` + dispatch at the launcher fork in `supervisor.rs`
+4. ✅ `resolve(class,packaging)` + dispatch at the launcher fork in `supervisor.rs`
    (`build_gvisor_command` + `stage_binary_rootfs`), behind the
    `DARUDE_DEFAULT_ISOLATION` gate. **Proven inside a running platformd** by
    `scripts/e2e-gvisor-rs.sh` (launches the real llm-fake grain under
-   `tier=Gvisor`, asserts the real `session_bootstrap` completes). runsc is
+   `runtime=Runsc`, asserts the real `session_bootstrap` completes). runsc is
    provisioned by `scripts/setup-ubuntu.sh`. Remaining: flip the *default*
    once the catalog runs under gVisor (needs the step-6 items).
 5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`

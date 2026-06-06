@@ -2,7 +2,7 @@
 # gVisor isolation-tier e2e — proves the SUPERVISOR's gVisor launch path,
 # not just the standalone spike. Boots platformd with
 # DARUDE_DEFAULT_ISOLATION=gvisor, launches the real llm-fake grain, and
-# asserts it reaches 'ready' under tier=Gvisor with the real
+# asserts it reaches 'ready' under runtime=Runsc with the real
 # session_bootstrap handshake completing (provides llm.chat.v1).
 #
 # Self-skips (exit 0) when runsc isn't installed, so it's safe in the main
@@ -92,12 +92,12 @@ done
 echo "PASS: llm-fake reached ready under the gVisor tier"
 
 # tracing colorizes even when writing to a file, so strip ANSI before
-# matching structured fields like `tier=Gvisor`.
+# matching structured fields like `runtime=Runsc`.
 loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
 
 # Assert it really went through the gVisor launcher + handshook.
-loggrep 'tier=Gvisor' || { echo "FAIL: not launched under tier=Gvisor"; exit 1; }
-echo "PASS: supervisor selected tier=Gvisor"
+loggrep 'runtime=Runsc' || { echo "FAIL: not launched under runtime=Runsc"; exit 1; }
+echo "PASS: supervisor selected runtime=Runsc"
 
 loggrep 'session opened.*llm\.chat\.v1' \
   || { echo "FAIL: session_bootstrap handshake didn't complete (no provides llm.chat.v1)"; tail -20 "$LOG"; exit 1; }

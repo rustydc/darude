@@ -31,8 +31,8 @@ use crate::manifest::{
 };
 use crate::rpc::{InstanceStarter, SessionPool};
 use darude_sandbox::{
-    build_bwrap_argv, build_oci_config, runsc_global_flags, select_tier, OciBind, OciGrainSpec,
-    OciResourceLimits, SandboxSpec, Tier,
+    build_bwrap_argv, build_oci_config, resolve, runsc_global_flags, OciBind, OciGrainSpec,
+    OciResourceLimits, Packaging, Runtime, SandboxSpec, TrustClass,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -371,27 +371,38 @@ impl Supervisor {
         let host_egress = egress && is_compose;
         let unshare_net = !host_egress;
 
-        // Isolation tier. Target policy is gVisor by default for untrusted
-        // grains, with bwrap/compose granted per package content-digest by an
-        // admin (docs/isolation-tiers.md). Rollout gate: until runsc is a
-        // provisioned dependency and the in-supervisor gVisor launch is
-        // e2e-proven, the default keeps the legacy bwrap/compose behavior
-        // unchanged; set DARUDE_DEFAULT_ISOLATION=gvisor to activate the
-        // whitelist-governed gVisor tier. Either way nothing an app author
-        // controls picks the tier — only the admin grant and runtime type do.
-        let tier = if std::env::var("DARUDE_DEFAULT_ISOLATION")
+        // Isolation = (trust class × packaging) → concrete runtime
+        // (docs/isolation-tiers.md). The admin owns the *trust class* (default
+        // gVisor; HostKernel by digest-keyed grant); the author owns the
+        // *packaging* (binary/image = single container, compose = multi); the
+        // platform combines them here. Nothing an app author controls picks
+        // the class, and nothing the admin controls picks the packaging.
+        //
+        // Rollout gate: until runsc is a provisioned dependency and the
+        // in-supervisor gVisor launch is e2e-proven, the default trust class
+        // stays HostKernel so legacy bwrap/compose behavior is byte-for-byte
+        // unchanged; DARUDE_DEFAULT_ISOLATION=gvisor flips the default to the
+        // whitelist-governed gVisor class.
+        let packaging = if is_compose {
+            Packaging::Compose
+        } else {
+            // No single-image packaging is produced from manifests yet; a
+            // Node/Command grain is a single binary. (Image would route to the
+            // same direct-bundle runtime as Binary, never compose.)
+            Packaging::Binary
+        };
+        let class = if std::env::var("DARUDE_DEFAULT_ISOLATION")
             .map(|v| v.eq_ignore_ascii_case("gvisor"))
             .unwrap_or(false)
         {
             let digest = self.broker.content_digest_for_package(&row.package_id)?;
             let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
-            select_tier(granted.as_deref(), is_compose)
-                .map_err(|e| anyhow!("instance {}: {e}", row.id))?
-        } else if is_compose {
-            Tier::Compose
+            TrustClass::from_grant(granted.as_deref())
         } else {
-            Tier::Bwrap
+            // Legacy: every grain runs host-kernel (bwrap / podman), unchanged.
+            TrustClass::HostKernel
         };
+        let runtime = resolve(class, packaging);
         // Compose grains bind state/run at their real host paths (see the
         // sandbox builder) so podman's recorded paths are consistent
         // across the podman-unshare/bwrap boundary, and podman rejects
@@ -546,15 +557,34 @@ impl Supervisor {
             instance = %manifest.id,
             id = %&row.id[..8],
             egress,
-            tier = ?tier,
+            ?runtime,
             "supervisor: starting"
         );
 
-        // Launcher per tier. Bwrap/Compose are today's host-kernel paths;
-        // Gvisor is the untrusted-grain tier (experimental — only reachable
-        // when DARUDE_DEFAULT_ISOLATION=gvisor, see the tier computation).
-        let mut cmd = match tier {
-            Tier::Gvisor => self.build_gvisor_command(
+        // Launcher per concrete runtime. Bwrap (host-kernel binary) and
+        // PodmanCrun (host-kernel compose) are today's paths; Runsc is the
+        // gVisor single-container tier (reachable under
+        // DARUDE_DEFAULT_ISOLATION=gvisor). Crun (single-image host-kernel)
+        // and PodmanRunsc (compose under gVisor) are valid cells of the
+        // resolver but not yet wired — refuse loudly rather than run wrong.
+        let build_bwrap = |compose: bool| -> Result<Vec<String>> {
+            build_bwrap_argv(&SandboxSpec {
+                command: command.clone(),
+                workspace_root: self.workspace_root.clone(),
+                app_dir: app_dir_rel.clone(),
+                state_dir: state_dir_spec.clone(),
+                run_dir: run_dir_spec.clone(),
+                egress,
+                unshare_net,
+                env: env.clone(),
+                extra_readonly_binds: grain.runtime.binds().iter().map(PathBuf::from).collect(),
+                compose,
+            })
+            .map_err(Into::into)
+        };
+        let mut cmd = match runtime {
+            // gVisor, single container — staged rootfs + runsc.
+            Runtime::Runsc => self.build_gvisor_command(
                 &row,
                 &command,
                 &env,
@@ -562,52 +592,47 @@ impl Supervisor {
                 &state_dir_spec,
                 proxied_egress,
             )?,
-            // Process grains: exec bwrap directly; it --clearenv's, so the
-            // supervisor's host env doesn't reach the grain. Compose grains:
-            // wrap in `podman unshare` so podman owns a range-mapped rootless
-            // userns (bwrap, nested inside without its own userns, still does
+            // Host-kernel single binary: exec bwrap directly; it --clearenv's,
+            // so the supervisor's host env doesn't reach the grain.
+            Runtime::Bwrap => {
+                let mut c = tokio::process::Command::new("bwrap");
+                c.args(&build_bwrap(false)?);
+                c
+            }
+            // Host-kernel compose: wrap in `podman unshare` so podman owns a
+            // range-mapped rootless userns (the nested bwrap still does
             // mount/pid confinement). bwrap doesn't --clearenv in that mode —
             // the inner podman must inherit podman-unshare's rootless markers
             // — so we clear the env here and hand the wrapper only what it
-            // needs (HOME for podman config, PATH to find bwrap/podman, a
-            // runtime dir). The grain's own vars are pinned by bwrap --setenv.
-            Tier::Bwrap | Tier::Compose => {
-                let argv = build_bwrap_argv(&SandboxSpec {
-                    command,
-                    workspace_root: self.workspace_root.clone(),
-                    app_dir: app_dir_rel.clone(),
-                    state_dir: state_dir_spec.clone(),
-                    run_dir: run_dir_spec.clone(),
-                    egress,
-                    unshare_net,
-                    env,
-                    extra_readonly_binds: grain
-                        .runtime
-                        .binds()
-                        .iter()
-                        .map(PathBuf::from)
-                        .collect(),
-                    compose: is_compose,
-                })?;
-                if is_compose {
-                    let mut c = tokio::process::Command::new("podman");
-                    c.arg("unshare").arg("--").arg("bwrap").args(&argv);
-                    c.env_clear()
-                        .env("HOME", &state_base)
-                        .env("PATH", "/usr/bin:/bin")
-                        .env("XDG_RUNTIME_DIR", &run_base);
-                    c
-                } else {
-                    let mut c = tokio::process::Command::new("bwrap");
-                    c.args(&argv);
-                    c
-                }
+            // needs (HOME, PATH to find bwrap/podman, a runtime dir). The
+            // grain's own vars are pinned by bwrap --setenv.
+            Runtime::PodmanCrun => {
+                let mut c = tokio::process::Command::new("podman");
+                c.arg("unshare").arg("--").arg("bwrap").args(&build_bwrap(true)?);
+                c.env_clear()
+                    .env("HOME", &state_base)
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("XDG_RUNTIME_DIR", &run_base);
+                c
+            }
+            Runtime::Crun => {
+                return Err(anyhow!(
+                    "instance {}: single-image host-kernel runtime (crun) is not yet wired",
+                    row.id
+                ));
+            }
+            Runtime::PodmanRunsc => {
+                return Err(anyhow!(
+                    "instance {}: compose under gVisor (podman --runtime=runsc) is not yet wired",
+                    row.id
+                ));
             }
         };
-        let spawn_what = match tier {
-            Tier::Gvisor => "spawn runsc",
-            Tier::Compose => "spawn podman unshare",
-            Tier::Bwrap => "spawn bwrap",
+        let spawn_what = match runtime {
+            Runtime::Runsc => "spawn runsc",
+            Runtime::PodmanCrun => "spawn podman unshare",
+            Runtime::Bwrap => "spawn bwrap",
+            Runtime::Crun | Runtime::PodmanRunsc => unreachable!("refused above"),
         };
         let mut child = cmd
             .stdin(Stdio::null())
