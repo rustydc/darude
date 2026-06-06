@@ -108,7 +108,7 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
 # with sha512 verification. Skipped if already present.
 step "gVisor (runsc)"
 if have runsc; then
-  note "$(runsc --version | head -1) already installed; skipping."
+  note "$(runsc --version | sed -n 1p) already installed; skipping."
 else
   GVISOR_ARCH="$(uname -m)"
   GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/latest/${GVISOR_ARCH}"
@@ -118,7 +118,7 @@ else
   ( cd "$TMP_RUNSC" && sha512sum -c runsc.sha512 )
   need_sudo install -m 0755 "$TMP_RUNSC/runsc" /usr/local/bin/runsc
   rm -rf "$TMP_RUNSC"
-  note "$(runsc --version | head -1)"
+  note "$(runsc --version | sed -n 1p)"
 fi
 
 # Node 24.x from NodeSource (memos web build requires >= 24,

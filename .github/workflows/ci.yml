@@ -70,7 +70,7 @@ jobs:
           curl -fsSL "${URL}/runsc.sha512" -o "$tmp/runsc.sha512"
           ( cd "$tmp" && sha512sum -c runsc.sha512 )
           sudo install -m 0755 "$tmp/runsc" /usr/local/bin/runsc
-          runsc --version | head -1
+          runsc --version | sed -n 1p
 
       # Ubuntu 24.04 runners restrict unprivileged user namespaces via
       # AppArmor, which bubblewrap and runsc both need. Best-effort relax.
