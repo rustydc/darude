@@ -414,6 +414,47 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     })
 }
 
+/// Which launcher a grain runs under. `Gvisor` is the default for
+/// untrusted grains; `Bwrap`/`Compose` are the privileged (host-kernel)
+/// tiers an admin opts a package into. See `select_tier` and
+/// `docs/isolation-tiers.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Gvisor,
+    Bwrap,
+    Compose,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TierError {
+    /// A compose grain with no admin grant. Compose has no gVisor path
+    /// (rootless podman owns the netns), so rather than silently downgrade
+    /// we refuse — a loud, safe failure.
+    #[error("compose grain requires an admin privileged-isolation grant ('compose'); refusing to launch")]
+    ComposeNotGranted,
+}
+
+/// Decide a grain's launcher under the *target* policy (gVisor by default).
+///
+/// `granted` is the live privileged tier from the admin whitelist (the
+/// broker's `privileged_tier_for_digest`), `"bwrap"` / `"compose"` or
+/// `None`. `is_compose` is whether the package's runtime is compose.
+///
+/// Fail-safe: anything unrecognized or ungranted resolves to gVisor, except
+/// an ungranted compose grain (no gVisor path) which is refused outright.
+/// Nothing an app author controls reaches this — only the admin grant and
+/// the runtime type do.
+pub fn select_tier(granted: Option<&str>, is_compose: bool) -> Result<Tier, TierError> {
+    match (is_compose, granted) {
+        (true, Some("compose")) => Ok(Tier::Compose),
+        (true, _) => Err(TierError::ComposeNotGranted),
+        (false, Some("bwrap")) => Ok(Tier::Bwrap),
+        // Ungranted, granted-but-unrecognized, or a bwrap grant on a
+        // would-be compose package (mismatch): default to the strong sandbox.
+        (false, _) => Ok(Tier::Gvisor),
+    }
+}
+
 /// runsc global flags (before the subcommand) that realize the grain
 /// isolation model. `--host-uds=all` is the crux: it lets the sandbox
 /// *create* a host-visible `session.sock` the host dials (Darude grains
@@ -624,6 +665,29 @@ mod tests {
         assert_eq!(c["linux"]["resources"]["pids"]["limit"], serde_json::json!(128));
         assert_eq!(c["linux"]["resources"]["cpu"]["quota"], serde_json::json!(50000));
         assert_eq!(c["linux"]["resources"]["cpu"]["period"], serde_json::json!(100000));
+    }
+
+    #[test]
+    fn select_tier_defaults_to_gvisor() {
+        // No grant → gVisor (the fail-safe default).
+        assert_eq!(select_tier(None, false).unwrap(), Tier::Gvisor);
+        // Unrecognized grant string also → gVisor, never silently privileged.
+        assert_eq!(select_tier(Some("nonsense"), false).unwrap(), Tier::Gvisor);
+    }
+
+    #[test]
+    fn select_tier_honors_bwrap_grant() {
+        assert_eq!(select_tier(Some("bwrap"), false).unwrap(), Tier::Bwrap);
+    }
+
+    #[test]
+    fn select_tier_compose_requires_grant() {
+        // Granted compose → Compose.
+        assert_eq!(select_tier(Some("compose"), true).unwrap(), Tier::Compose);
+        // Ungranted compose → refused (no gVisor path), not downgraded.
+        assert!(matches!(select_tier(None, true), Err(TierError::ComposeNotGranted)));
+        // A bwrap grant doesn't authorize a compose package either.
+        assert!(matches!(select_tier(Some("bwrap"), true), Err(TierError::ComposeNotGranted)));
     }
 
     #[test]

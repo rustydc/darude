@@ -165,19 +165,41 @@ A new admin-only panel (`user.is_admin`, as the existing admin routes in
   ran. This note is only about the isolation primitive underneath the cap
   socket.
 
+## Rollout gate
+
+Flipping the default to gVisor is itself gated, because runsc isn't yet a
+provisioned dependency in dev/CI and the in-supervisor launch path isn't
+e2e-proven inside platformd (only the standalone spikes are). So:
+
+- **`DARUDE_DEFAULT_ISOLATION`** (default `bwrap`) — until set to `gvisor`,
+  the supervisor keeps the exact legacy bwrap/compose behavior and never
+  touches runsc. With `gvisor`, `select_tier` + the whitelist govern.
+- **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
+  **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
+  cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
+
+The gVisor launch path is intentionally narrow today: a single
+self-contained binary grain, no egress. Egress (the bind-mounted proxy UDS
+under `--network=none`) and node/multi-file runtimes are refused, not run
+wrong.
+
 ## Build order
 
-1. `content_digest` on `app_packages` (migration + backfill + compute on
-   install).
-2. `privileged_isolation` table + broker grant/revoke/query methods
-   (+ audit emission), mirroring the capabilities-grant code.
+1. ✅ `content_digest` on `app_packages` — migration 0022 + broker
+   `set_package_content_digest` / `content_digest_for_package`
+   (`crates/broker`). Remaining: actually compute it at install time.
+2. ✅ `privileged_isolation` table (migration 0023) + broker
+   `grant_/revoke_/privileged_tier_for_digest` with audit emission, mirroring
+   the capabilities-grant code (unit-tested).
 3. ✅ `darude_sandbox::build_oci_config` + `runsc_global_flags` — done in
    `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
-   `crates/gvisor-session-spike`). Remaining: the `runsc` launch path in the
-   supervisor.
-4. `select_tier` + dispatch at the existing launcher fork in
-   `supervisor.rs`; flip the default to gVisor.
-5. Admin shell panel (list / grant / revoke / count).
-6. Rootless runsc, OCI resource limits (memory/pids/cpu), egress-UDS parity
-   under `--network=none` — the spike's listed follow-ups.
+   `crates/gvisor-session-spike`).
+4. ✅ `select_tier` + dispatch at the launcher fork in `supervisor.rs`
+   (`build_gvisor_command` + `stage_binary_rootfs`), behind the
+   `DARUDE_DEFAULT_ISOLATION` gate. Remaining: prove it inside a running
+   platformd and flip the default once runsc is provisioned.
+5. Admin shell panel (list / grant / revoke / count) + compute the digest
+   at install.
+6. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host,
+   egress-UDS parity under `--network=none`, node/multi-file runtimes.
 ```

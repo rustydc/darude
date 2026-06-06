@@ -30,7 +30,10 @@ use crate::manifest::{
     parse as parse_manifest, GrainConfig, Manifest,
 };
 use crate::rpc::{InstanceStarter, SessionPool};
-use darude_sandbox::{build_bwrap_argv, SandboxSpec};
+use darude_sandbox::{
+    build_bwrap_argv, build_oci_config, runsc_global_flags, select_tier, OciBind, OciGrainSpec,
+    OciResourceLimits, SandboxSpec, Tier,
+};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -367,6 +370,28 @@ impl Supervisor {
         let proxied_egress = egress && !is_compose;
         let host_egress = egress && is_compose;
         let unshare_net = !host_egress;
+
+        // Isolation tier. Target policy is gVisor by default for untrusted
+        // grains, with bwrap/compose granted per package content-digest by an
+        // admin (docs/isolation-tiers.md). Rollout gate: until runsc is a
+        // provisioned dependency and the in-supervisor gVisor launch is
+        // e2e-proven, the default keeps the legacy bwrap/compose behavior
+        // unchanged; set DARUDE_DEFAULT_ISOLATION=gvisor to activate the
+        // whitelist-governed gVisor tier. Either way nothing an app author
+        // controls picks the tier — only the admin grant and runtime type do.
+        let tier = if std::env::var("DARUDE_DEFAULT_ISOLATION")
+            .map(|v| v.eq_ignore_ascii_case("gvisor"))
+            .unwrap_or(false)
+        {
+            let digest = self.broker.content_digest_for_package(&row.package_id)?;
+            let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
+            select_tier(granted.as_deref(), is_compose)
+                .map_err(|e| anyhow!("instance {}: {e}", row.id))?
+        } else if is_compose {
+            Tier::Compose
+        } else {
+            Tier::Bwrap
+        };
         // Compose grains bind state/run at their real host paths (see the
         // sandbox builder) so podman's recorded paths are consistent
         // across the podman-unshare/bwrap boundary, and podman rejects
@@ -517,59 +542,79 @@ impl Supervisor {
             }
         }
 
-        let argv = build_bwrap_argv(&SandboxSpec {
-            command,
-            workspace_root: self.workspace_root.clone(),
-            app_dir: app_dir_rel.clone(),
-            state_dir: state_dir_spec.clone(),
-            run_dir: run_dir_spec.clone(),
-            egress,
-            unshare_net,
-            env,
-            extra_readonly_binds: grain
-                .runtime
-                .binds()
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
-            compose: is_compose,
-        })?;
-
         tracing::info!(
             instance = %manifest.id,
             id = %&row.id[..8],
             egress,
+            tier = ?tier,
             "supervisor: starting"
         );
 
-        // Process grains: exec bwrap directly; it --clearenv's, so the
-        // supervisor's host env doesn't reach the grain. Compose grains:
-        // wrap in `podman unshare` so podman owns a range-mapped rootless
-        // userns (bwrap, nested inside without its own userns, still does
-        // mount/pid confinement). bwrap doesn't --clearenv in that mode —
-        // the inner podman must inherit podman-unshare's rootless markers
-        // — so we clear the env here and hand the wrapper only what it
-        // needs (HOME for podman config, PATH to find bwrap/podman, a
-        // runtime dir). The grain's own vars are pinned by bwrap --setenv.
-        let mut cmd = if is_compose {
-            let mut c = tokio::process::Command::new("podman");
-            c.arg("unshare").arg("--").arg("bwrap").args(&argv);
-            c.env_clear()
-                .env("HOME", &state_base)
-                .env("PATH", "/usr/bin:/bin")
-                .env("XDG_RUNTIME_DIR", &run_base);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("bwrap");
-            c.args(&argv);
-            c
+        // Launcher per tier. Bwrap/Compose are today's host-kernel paths;
+        // Gvisor is the untrusted-grain tier (experimental — only reachable
+        // when DARUDE_DEFAULT_ISOLATION=gvisor, see the tier computation).
+        let mut cmd = match tier {
+            Tier::Gvisor => self.build_gvisor_command(
+                &row,
+                &command,
+                &env,
+                &run_dir_spec,
+                &state_dir_spec,
+                proxied_egress,
+            )?,
+            // Process grains: exec bwrap directly; it --clearenv's, so the
+            // supervisor's host env doesn't reach the grain. Compose grains:
+            // wrap in `podman unshare` so podman owns a range-mapped rootless
+            // userns (bwrap, nested inside without its own userns, still does
+            // mount/pid confinement). bwrap doesn't --clearenv in that mode —
+            // the inner podman must inherit podman-unshare's rootless markers
+            // — so we clear the env here and hand the wrapper only what it
+            // needs (HOME for podman config, PATH to find bwrap/podman, a
+            // runtime dir). The grain's own vars are pinned by bwrap --setenv.
+            Tier::Bwrap | Tier::Compose => {
+                let argv = build_bwrap_argv(&SandboxSpec {
+                    command,
+                    workspace_root: self.workspace_root.clone(),
+                    app_dir: app_dir_rel.clone(),
+                    state_dir: state_dir_spec.clone(),
+                    run_dir: run_dir_spec.clone(),
+                    egress,
+                    unshare_net,
+                    env,
+                    extra_readonly_binds: grain
+                        .runtime
+                        .binds()
+                        .iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                    compose: is_compose,
+                })?;
+                if is_compose {
+                    let mut c = tokio::process::Command::new("podman");
+                    c.arg("unshare").arg("--").arg("bwrap").args(&argv);
+                    c.env_clear()
+                        .env("HOME", &state_base)
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("XDG_RUNTIME_DIR", &run_base);
+                    c
+                } else {
+                    let mut c = tokio::process::Command::new("bwrap");
+                    c.args(&argv);
+                    c
+                }
+            }
+        };
+        let spawn_what = match tier {
+            Tier::Gvisor => "spawn runsc",
+            Tier::Compose => "spawn podman unshare",
+            Tier::Bwrap => "spawn bwrap",
         };
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| if is_compose { "spawn podman unshare" } else { "spawn bwrap" })?;
+            .with_context(|| spawn_what)?;
         // Record the pid so the hibernation sweep can SIGTERM it.
         *state.pid.borrow_mut() = child.id();
         let stdout = child.stdout.take();
@@ -652,6 +697,106 @@ impl Supervisor {
         });
 
         Ok(())
+    }
+
+    /// Build the `runsc` command for a grain's gVisor sandbox (the untrusted
+    /// tier). Stages a readonly rootfs (the grain binary + its shared libs),
+    /// writes the OCI bundle via `darude_sandbox::build_oci_config`, and
+    /// returns the `runsc run` Command. The grain ABI is identical to bwrap
+    /// (same `/darude/run/session.sock` listener), proven in
+    /// `crates/gvisor-session-spike`.
+    ///
+    /// Experimental and intentionally narrow today: supports a single
+    /// self-contained binary grain with no egress. Egress under
+    /// `--network=none` (the bind-mounted proxy UDS) and node/multi-file
+    /// runtimes (which need the workspace staged into the rootfs) are
+    /// follow-ups (docs/isolation-tiers.md); they're refused here rather than
+    /// run wrong.
+    fn build_gvisor_command(
+        &self,
+        row: &AppInstanceRow,
+        command: &[String],
+        env: &[(String, String)],
+        run_dir: &std::path::Path,
+        state_dir: &std::path::Path,
+        proxied_egress: bool,
+    ) -> Result<tokio::process::Command> {
+        if proxied_egress {
+            return Err(anyhow!(
+                "instance {}: egress grains under the gVisor tier are not yet wired \
+                 (the bind-mounted proxy UDS under --network=none is a follow-up)",
+                row.id
+            ));
+        }
+        let bin = command.first().ok_or_else(|| anyhow!("instance {}: empty command", row.id))?;
+        if command.len() != 1 || !bin.starts_with('/') {
+            return Err(anyhow!(
+                "instance {}: the gVisor tier currently supports a single self-contained \
+                 binary grain; `{:?}` is unsupported (node/multi-arg is a follow-up)",
+                row.id,
+                command
+            ));
+        }
+        let bin_name = std::path::Path::new(bin)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| anyhow!("instance {}: bad grain binary path {bin}", row.id))?;
+        let in_bin = format!("/darude/bin/{bin_name}");
+
+        // Stage the bundle under the instance run dir.
+        let bundle = run_dir.join("oci-bundle");
+        let rootfs = bundle.join("rootfs");
+        let _ = std::fs::remove_dir_all(&bundle);
+        std::fs::create_dir_all(&bundle)?;
+        stage_binary_rootfs(&rootfs, std::path::Path::new(bin), &in_bin)
+            .with_context(|| format!("instance {}: stage gVisor rootfs", row.id))?;
+
+        let spec = OciGrainSpec {
+            rootfs: rootfs.clone(),
+            command: vec![in_bin],
+            env: env.to_vec(),
+            // The state/run dirs writable, mirroring bwrap. The run dir is
+            // where the grain binds session.sock, which the host dials via
+            // --host-uds.
+            binds: vec![
+                OciBind {
+                    source: run_dir.to_path_buf(),
+                    destination: "/darude/run".into(),
+                    readonly: false,
+                },
+                OciBind {
+                    source: state_dir.to_path_buf(),
+                    destination: "/darude/state".into(),
+                    readonly: false,
+                },
+            ],
+            cwd: "/".into(),
+            limits: OciResourceLimits {
+                memory_bytes: Some(512 * 1024 * 1024),
+                pids: Some(512),
+                ..Default::default()
+            },
+        };
+        let cfg = build_oci_config(&spec);
+        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+
+        let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
+        let state_root = self.data_dir.join("runsc").to_string_lossy().into_owned();
+        let platform = std::env::var("DARUDE_RUNSC_PLATFORM").unwrap_or_else(|_| "systrap".into());
+        let ignore_cgroups = std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+
+        let mut c = tokio::process::Command::new(&runsc);
+        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups));
+        c.arg("run")
+            .arg(format!("--bundle={}", bundle.display()))
+            .arg(format!("grain-{}", row.id));
+        // runsc doesn't --clearenv the guest the way bwrap does; the guest's
+        // env is exactly the OCI spec's process.env. Clear the host env on
+        // the runsc process itself for hygiene.
+        c.env_clear();
+        Ok(c)
     }
 
     /// User-initiated stop: SIGTERM the running child so the reap task
@@ -1136,6 +1281,41 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Stage a minimal readonly rootfs for a gVisor grain: copy the grain
+/// binary to `dest` inside `rootfs`, plus its shared libraries (resolved
+/// with `ldd`) at their absolute paths. The same recipe the
+/// gvisor-session-spike harness uses, lifted into the supervisor.
+fn stage_binary_rootfs(rootfs: &std::path::Path, host_bin: &std::path::Path, dest: &str) -> Result<()> {
+    let dest_rel = dest.trim_start_matches('/');
+    let dest_path = rootfs.join(dest_rel);
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(host_bin, &dest_path)
+        .with_context(|| format!("copy grain binary {} → {}", host_bin.display(), dest_path.display()))?;
+
+    // Resolve and stage shared libs + the dynamic loader via ldd. A static
+    // binary yields "not a dynamic executable" / no matches — fine, nothing
+    // to stage.
+    let out = std::process::Command::new("ldd").arg(host_bin).output();
+    if let Ok(out) = out {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for token in text.split_whitespace() {
+            // ldd lines look like "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)"
+            // and "/lib64/ld-linux-x86-64.so.2 (0x...)". Copy any absolute path.
+            if token.starts_with('/') && std::path::Path::new(token).is_file() {
+                let lib_rel = token.trim_start_matches('/');
+                let lib_dest = rootfs.join(lib_rel);
+                if let Some(parent) = lib_dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::copy(token, &lib_dest);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode a scheduled trigger's stored payload (a serialized
 /// TriggerValue message) into the neutral `Value` the deliver path
 /// builds from. A missing or unreadable payload fires as `Null` rather
@@ -1173,6 +1353,47 @@ mod tests {
     use crate::snapshot::SupervisorSnapshot;
     use darude_broker::{Broker, Db};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn stage_binary_rootfs_copies_binary_and_libs() {
+        // Use a real dynamic binary on the host (/bin/cat) and verify it +
+        // at least one of its shared libs land in the staged rootfs.
+        let dir = std::env::temp_dir().join(format!("darude-stage-{}", uuid::Uuid::new_v4()));
+        let rootfs = dir.join("rootfs");
+        let host_bin = std::path::Path::new("/bin/cat");
+        if !host_bin.exists() {
+            return; // unusual host; nothing to assert
+        }
+        stage_binary_rootfs(&rootfs, host_bin, "/darude/bin/cat").unwrap();
+        assert!(rootfs.join("darude/bin/cat").is_file(), "binary staged");
+        // /bin/cat is dynamically linked on Linux; libc should be staged at
+        // its absolute path under the rootfs.
+        let staged_any_lib = walk_files(&rootfs).any(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(".so"))
+                .unwrap_or(false)
+        });
+        assert!(staged_any_lib, "at least one shared lib staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn walk_files(root: &std::path::Path) -> impl Iterator<Item = PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.into_iter()
+    }
 
     fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         GrainConfig {
