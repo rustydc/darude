@@ -57,10 +57,13 @@ uid mapping).
 
 ## What this does NOT yet cover (next steps)
 
-- **The real session bootstrap.** This uses a minimal `SpikeBootstrap`
-  interface, not `session_bootstrap` (Principal + rights + requires/
-  provides exchange). Next: run an actual Darude grain binary under runsc
-  and complete the real handshake.
+- **The real session bootstrap.** ✅ *Done* — see
+  `crates/gvisor-session-spike/`, which runs the unmodified `llm-fake` grain
+  (via `darude_runtime::serve_sessions`) under runsc and completes the real
+  `session_bootstrap` handshake + an `llm.chat.v1` call, with the bundle
+  built by the real `darude_sandbox::build_oci_config`. This spike (minimal
+  `SpikeBootstrap`) remains as the standalone, dependency-free proof of the
+  raw mechanics.
 - **Egress parity.** Prove a bind-mounted egress-proxy UDS works from
   inside `--network=none` (should be the same `--host-uds` mechanism).
 - **Rootless runsc.** Run unprivileged (no `sudo`) to match the

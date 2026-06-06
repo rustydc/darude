@@ -1,7 +1,12 @@
 # Isolation tiers: gVisor by default, bwrap by admin grant
 
-**Status:** design note (no code yet). De-risking spike for the gVisor
-launcher lives in `platformd-rs/spikes/gvisor-bootstrap/`.
+**Status:** design note. The gVisor launcher is de-risked by two spikes:
+`platformd-rs/spikes/gvisor-bootstrap/` (raw `--host-uds` + capnp-rpc
+mechanics) and `platformd-rs/crates/gvisor-session-spike/` (the **real**
+`session_bootstrap` + `llm.chat.v1` through an unmodified `llm-fake` grain
+under runsc). Step 3 below — `darude_sandbox::build_oci_config` — is
+**implemented** (`crates/sandbox/src/lib.rs`) and exercised by that spike;
+the rest is still a plan.
 
 ## Motivation
 
@@ -166,8 +171,10 @@ A new admin-only panel (`user.is_admin`, as the existing admin routes in
    install).
 2. `privileged_isolation` table + broker grant/revoke/query methods
    (+ audit emission), mirroring the capabilities-grant code.
-3. `darude_sandbox::build_oci_bundle` — promote the spike's bundle
-   generation into the crate; `runsc` launch path in the supervisor.
+3. ✅ `darude_sandbox::build_oci_config` + `runsc_global_flags` — done in
+   `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
+   `crates/gvisor-session-spike`). Remaining: the `runsc` launch path in the
+   supervisor.
 4. `select_tier` + dispatch at the existing launcher fork in
    `supervisor.rs`; flip the default to gVisor.
 5. Admin shell panel (list / grant / revoke / count).

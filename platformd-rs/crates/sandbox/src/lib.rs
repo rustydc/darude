@@ -265,6 +265,179 @@ fn resolve_from_host_path(name: &str) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// gVisor / runsc launcher (the untrusted-grain isolation tier).
+//
+// bwrap shares the host kernel; for untrusted, third-party grains we run
+// under gVisor/runsc, an intercepting userspace kernel. runsc is an OCI
+// runtime: it runs a bundle (config.json + a rootfs), not a bare argv. So
+// the analogue of `build_bwrap_argv` here is `build_oci_config`, which emits
+// the config.json. The grain ABI is identical across tiers — same
+// `/darude/run/session.sock` listener, same bootstrap — so the supervisor
+// maps the same grain facts onto either launcher.
+//
+// The shape mirrors a grain's bwrap view: a readonly rootfs (the grain
+// binary + its libs, staged), the state/run dirs bind-mounted writable
+// (the run dir is where `session.sock` lands), no network (the empty-netns
+// analogue — egress would ride a bind-mounted proxy UDS exactly like a
+// process grain), and OCI resource limits (load-bearing once grains are
+// hostile). Proven end-to-end in spikes/gvisor-bootstrap.
+// ---------------------------------------------------------------------------
+
+/// One bind mount in the grain's OCI sandbox (the writable state/run dirs;
+/// later, the egress-proxy UDS dir).
+#[derive(Debug, Clone)]
+pub struct OciBind {
+    pub source: PathBuf,
+    pub destination: String,
+    pub readonly: bool,
+}
+
+/// Per-grain resource caps. Optional, but the whole point of the untrusted
+/// tier — a hostile grain will fork-bomb / eat memory / spin CPU, so these
+/// stop being optional once grains aren't first-party. They land in the OCI
+/// spec's `linux.resources`; enforcement needs a cgroup-v2 host.
+#[derive(Debug, Clone, Default)]
+pub struct OciResourceLimits {
+    pub memory_bytes: Option<i64>,
+    pub pids: Option<i64>,
+    /// CPU bandwidth: `cpu_quota_us` microseconds per `cpu_period_us`.
+    pub cpu_quota_us: Option<i64>,
+    pub cpu_period_us: Option<u64>,
+}
+
+/// Inputs to the OCI bundle for one grain — the gVisor-tier counterpart of
+/// `SandboxSpec`. Deliberately launcher-shaped (rootfs/binds/limits) rather
+/// than reusing the bwrap-shaped `SandboxSpec`; the supervisor derives one
+/// or the other from the same grain facts.
+#[derive(Debug, Clone)]
+pub struct OciGrainSpec {
+    /// Readonly root filesystem: the staged grain binary (+ its shared
+    /// libs) and nothing of the host's `/usr`.
+    pub rootfs: PathBuf,
+    /// argv inside the sandbox, e.g. `["/darude/bin/llm-fake"]`.
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Writable bind mounts — at minimum the state and run dirs; the run
+    /// dir is where the grain binds `session.sock`, which the host then
+    /// dials (the `--host-uds` channel; see `runsc_global_flags`).
+    pub binds: Vec<OciBind>,
+    pub cwd: String,
+    pub limits: OciResourceLimits,
+}
+
+/// Build the OCI runtime spec (`config.json`) for a grain's gVisor sandbox.
+/// Pure: returns the JSON value; the caller writes it into the bundle dir.
+/// The fixed parts (mounts for /proc,/dev,/sys; the namespace set; hostname)
+/// match what `runsc spec` emits, so runsc accepts it as-is.
+pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
+    use serde_json::json;
+
+    let env: Vec<String> = spec
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+
+    // /proc,/dev,/sys as runsc's default template, then the grain's binds.
+    let mut mounts = vec![
+        json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
+        json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs" }),
+        json!({
+            "destination": "/sys", "type": "sysfs", "source": "sysfs",
+            "options": ["nosuid", "noexec", "nodev", "ro"]
+        }),
+    ];
+    for b in &spec.binds {
+        let mut opts = vec!["bind".to_string()];
+        opts.push(if b.readonly { "ro" } else { "rw" }.to_string());
+        mounts.push(json!({
+            "destination": b.destination,
+            "type": "bind",
+            "source": b.source.to_string_lossy(),
+            "options": opts,
+        }));
+    }
+
+    // Least privilege: a grain that binds a UDS and serves RPC needs no
+    // Linux capabilities. Drop them all (runsc's template grants a few).
+    let empty_caps = json!([]);
+
+    let mut resources = serde_json::Map::new();
+    if let Some(m) = spec.limits.memory_bytes {
+        resources.insert("memory".into(), json!({ "limit": m }));
+    }
+    if let Some(p) = spec.limits.pids {
+        resources.insert("pids".into(), json!({ "limit": p }));
+    }
+    if spec.limits.cpu_quota_us.is_some() || spec.limits.cpu_period_us.is_some() {
+        let mut cpu = serde_json::Map::new();
+        if let Some(q) = spec.limits.cpu_quota_us {
+            cpu.insert("quota".into(), json!(q));
+        }
+        if let Some(p) = spec.limits.cpu_period_us {
+            cpu.insert("period".into(), json!(p));
+        }
+        resources.insert("cpu".into(), json!(cpu));
+    }
+
+    let mut linux = json!({
+        "namespaces": [
+            { "type": "pid" }, { "type": "network" }, { "type": "ipc" },
+            { "type": "uts" }, { "type": "mount" }
+        ]
+    });
+    if !resources.is_empty() {
+        linux["resources"] = json!(resources);
+    }
+
+    json!({
+        "ociVersion": "1.0.0",
+        "process": {
+            "user": { "uid": 0, "gid": 0 },
+            "args": spec.command,
+            "env": env,
+            "cwd": spec.cwd,
+            "terminal": false,
+            "capabilities": {
+                "bounding": empty_caps, "effective": empty_caps,
+                "inheritable": empty_caps, "permitted": empty_caps
+            },
+            "rlimits": [
+                { "type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024 }
+            ]
+        },
+        "root": { "path": spec.rootfs.to_string_lossy(), "readonly": true },
+        "hostname": "runsc",
+        "mounts": mounts,
+        "linux": linux,
+    })
+}
+
+/// runsc global flags (before the subcommand) that realize the grain
+/// isolation model. `--host-uds=all` is the crux: it lets the sandbox
+/// *create* a host-visible `session.sock` the host dials (Darude grains
+/// listen). `--network=none` is the empty-netns analogue. `--overlay2=none`
+/// makes gofer writes pass through the bound run dir.
+///
+/// `platform` is host policy: `systrap` is fully unprivileged (no
+/// `/dev/kvm`); `kvm` is faster where available. `ignore_cgroups` tolerates
+/// hosts without a full cgroup-v2 hierarchy — a real host with cgroup-v2
+/// (where the resource limits are enforced) should pass `false`.
+pub fn runsc_global_flags(state_root: &str, platform: &str, ignore_cgroups: bool) -> Vec<String> {
+    let mut f = vec![
+        format!("--root={state_root}"),
+        format!("--platform={platform}"),
+        "--network=none".to_string(),
+        "--host-uds=all".to_string(),
+        "--overlay2=none".to_string(),
+    ];
+    if ignore_cgroups {
+        f.push("--ignore-cgroups".to_string());
+    }
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +556,89 @@ mod tests {
         assert!(joined.contains("--setenv FOO bar"));
         assert!(joined.contains("--setenv PATH /darude/bin:/usr/bin:/bin"));
         assert!(joined.contains("--setenv HOME /darude/state"));
+    }
+
+    // ---- gVisor / OCI bundle ------------------------------------------
+
+    fn base_oci() -> OciGrainSpec {
+        OciGrainSpec {
+            rootfs: PathBuf::from("/bundle/rootfs"),
+            command: vec!["/darude/bin/llm-fake".into()],
+            env: vec![("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
+            binds: vec![
+                OciBind { source: "/state".into(), destination: "/darude/state".into(), readonly: false },
+                OciBind { source: "/run".into(), destination: "/darude/run".into(), readonly: false },
+            ],
+            cwd: "/".into(),
+            limits: OciResourceLimits::default(),
+        }
+    }
+
+    #[test]
+    fn oci_config_has_darude_grain_shape() {
+        let c = build_oci_config(&base_oci());
+        // Readonly rootfs, no terminal, the grain argv + env.
+        assert_eq!(c["root"]["readonly"], serde_json::json!(true));
+        assert_eq!(c["root"]["path"], serde_json::json!("/bundle/rootfs"));
+        assert_eq!(c["process"]["terminal"], serde_json::json!(false));
+        assert_eq!(c["process"]["args"], serde_json::json!(["/darude/bin/llm-fake"]));
+        let env = c["process"]["env"].as_array().unwrap();
+        assert!(env.iter().any(|e| e == "DARUDE_SESSION_SOCKET=/darude/run/session.sock"));
+        // Least privilege: all capability sets empty.
+        for set in ["bounding", "effective", "inheritable", "permitted"] {
+            assert_eq!(c["process"]["capabilities"][set], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn oci_config_binds_run_dir_writable() {
+        // The run dir (where session.sock lands) must be a writable bind —
+        // that's the host-visible socket the platform dials.
+        let c = build_oci_config(&base_oci());
+        let mounts = c["mounts"].as_array().unwrap();
+        let run = mounts
+            .iter()
+            .find(|m| m["destination"] == serde_json::json!("/darude/run"))
+            .expect("run dir bind present");
+        assert_eq!(run["type"], serde_json::json!("bind"));
+        assert_eq!(run["source"], serde_json::json!("/run"));
+        let opts = run["options"].as_array().unwrap();
+        assert!(opts.iter().any(|o| o == "rw"));
+    }
+
+    #[test]
+    fn oci_resource_limits_emitted_only_when_set() {
+        // Default: no resources key at all.
+        let c = build_oci_config(&base_oci());
+        assert!(c["linux"].get("resources").is_none());
+        // Set: memory + pids + cpu land under linux.resources.
+        let mut s = base_oci();
+        s.limits = OciResourceLimits {
+            memory_bytes: Some(256 * 1024 * 1024),
+            pids: Some(128),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+        };
+        let c = build_oci_config(&s);
+        assert_eq!(c["linux"]["resources"]["memory"]["limit"], serde_json::json!(268435456));
+        assert_eq!(c["linux"]["resources"]["pids"]["limit"], serde_json::json!(128));
+        assert_eq!(c["linux"]["resources"]["cpu"]["quota"], serde_json::json!(50000));
+        assert_eq!(c["linux"]["resources"]["cpu"]["period"], serde_json::json!(100000));
+    }
+
+    #[test]
+    fn runsc_flags_realize_the_isolation_model() {
+        // No network, the host-uds channel, pass-through writes; and the
+        // platform/ignore-cgroups host knobs.
+        let f = runsc_global_flags("/var/run/runsc", "systrap", true);
+        assert!(f.iter().any(|a| a == "--network=none"));
+        assert!(f.iter().any(|a| a == "--host-uds=all"));
+        assert!(f.iter().any(|a| a == "--overlay2=none"));
+        assert!(f.iter().any(|a| a == "--platform=systrap"));
+        assert!(f.iter().any(|a| a == "--ignore-cgroups"));
+        // A real cgroup-v2 host omits --ignore-cgroups (limits enforced).
+        let f = runsc_global_flags("/var/run/runsc", "kvm", false);
+        assert!(!f.iter().any(|a| a == "--ignore-cgroups"));
+        assert!(f.iter().any(|a| a == "--platform=kvm"));
     }
 }
