@@ -92,8 +92,10 @@ echo "PASS: all three instances ready"
 REPLY=$(api -X POST -H 'content-type: application/json' \
   --data '{"content":"hello"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+# basic-chat is multi-user: each user turn is prefixed with the sender's
+# display name (here "Alice") so the model — and the fake echo — see it.
 echo "chat reply: $REPLY"
-echo "$REPLY" | grep -q 'fake-echo: hello' \
+echo "$REPLY" | grep -q 'fake-echo: Alice: hello' \
   || { echo "FAIL: chat reply unexpected"; exit 1; }
 echo "PASS: chat → enforcer → provider chain delivered a reply"
 
