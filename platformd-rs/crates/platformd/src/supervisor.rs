@@ -1735,15 +1735,30 @@ mod tests {
             // and applies to the whole process.
             let mut sigterm_ignorer = tokio::process::Command::new("python3")
                 .arg("-c")
-                .arg("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)")
+                .arg("import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(30)")
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             let pid = sigterm_ignorer.id();
-            // Give Python time to install the SIGTERM handler
-            // before we deliver the signal. Without this delay the
-            // SIGTERM races Python startup and lands while the
-            // default action (terminate) is still in effect.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Wait for the child to confirm the SIGTERM handler is installed
+            // — it prints READY *after* signal.SIG_IGN — instead of a fixed
+            // sleep that races Python startup on a cold/loaded CI runner (the
+            // race would let SIGTERM land while the default terminate action
+            // is still in effect, killing the process and flaking the test).
+            {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let stdout = sigterm_ignorer.stdout.take().unwrap();
+                let mut lines = BufReader::new(stdout).lines();
+                let ready = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    lines.next_line(),
+                )
+                .await;
+                assert!(
+                    matches!(&ready, Ok(Ok(Some(l))) if l == "READY"),
+                    "python helper didn't signal readiness: {ready:?}"
+                );
+            }
             sup.state.borrow_mut().insert(
                 "wedged".into(),
                 dummy_state(
