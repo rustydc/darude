@@ -98,6 +98,11 @@ by a small Rust `*-bridge`):
 - **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
 - **grist** — spreadsheet grain.
 - **memos** — markdown notes / micro-blog.
+- **miniflux** — self-hosted RSS reader; the catalog's **egress demo**.
+  Its Go feed fetcher honors the injected `HTTPS_PROXY`, so every feed
+  poll, discovery, and favicon fetch rides the per-grain forward proxy
+  (host allowlist, SSRF block, `net.egress` audit) — `egress: true` is
+  the whole wiring. Bundles its own Postgres inside the grain.
 - **collab-notes** — a small Java app demonstrating the bare
   `runtime: command` shape and per-user attribution.
 

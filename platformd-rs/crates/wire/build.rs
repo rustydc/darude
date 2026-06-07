@@ -25,6 +25,7 @@ fn main() {
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "memos-v1.capnp",
+        "miniflux-v1.capnp",
         "persistent.capnp",
         "principal.capnp",
         "restorable.capnp",

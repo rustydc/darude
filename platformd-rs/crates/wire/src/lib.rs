@@ -38,6 +38,9 @@ pub mod introspectable_capnp {
 pub mod memos_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/memos_v1_capnp.rs"));
 }
+pub mod miniflux_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/miniflux_v1_capnp.rs"));
+}
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
 }
@@ -114,6 +117,8 @@ pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
 pub const MEMOS_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
+pub const MINIFLUX_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/miniflux-v1.schema.bin"));
 pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SAVER_SCHEMA: &[u8] =
@@ -187,6 +192,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("hedgedoc.v1", hedgedoc_v1_capnp::hedgedoc_v1::Client, HEDGEDOC_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
         compiled!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
+        compiled!("miniflux.v1", miniflux_v1_capnp::miniflux_v1::Client, MINIFLUX_V1_SCHEMA);
         compiled!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
@@ -223,6 +229,7 @@ const PLATFORM_SEEDED: &[&str] = &[
     "grist.v1",
     "llm.chat.v1",
     "memos.v1",
+    "miniflux.v1",
     "saver.v1",
     "deliver.v1",
     "schedule.v1",

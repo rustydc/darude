@@ -438,6 +438,10 @@ fn maybe_seed_defaults(
         // Grist — spreadsheet grain. apps/grist/fetch.sh clones
         // and builds grist-core.
         "apps/grist",
+        // Miniflux — self-hosted RSS reader; the catalog's egress
+        // demo (feed fetches ride the per-grain forward proxy).
+        // apps/miniflux/fetch.sh builds the upstream tree on the host.
+        "apps/miniflux",
     ];
     let mut added: Vec<String> = Vec::new();
     for rel in seeds {

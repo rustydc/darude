@@ -1,0 +1,62 @@
+id: miniflux
+name: Miniflux
+version: 2.2.7
+
+# Miniflux (miniflux/v2) — a minimalist, self-hosted RSS/Atom reader
+# (https://miniflux.app). Packaged as a darude grain: the upstream Go
+# binary (with one trust-header patch) + a bundled PostgreSQL + a Rust
+# bridge that exposes miniflux.v1 over capnp.
+#
+# Why it's in the catalog — egress as a held capability:
+#   Miniflux exists to fetch arbitrary, user-supplied feed URLs from the
+#   open web. Its Go fetcher uses http.ProxyFromEnvironment, so the
+#   HTTPS_PROXY the supervisor injects into every proxied-egress grain
+#   routes EVERY feed poll, discovery probe, and favicon fetch through
+#   the darude per-grain forward proxy — host allowlist, SSRF/metadata-
+#   target blocking, and a `net.egress` audit row per connection. The
+#   grain is in an empty netns; the proxy UDS is its only way out. No
+#   Miniflux config wires this: `requires.net.egress: true` below is the
+#   whole story. (This is the first catalog app whose reason to exist is
+#   outbound network — every other grain runs egress:false.)
+#
+# Auth: our patched build trusts X-Darude-Username as a forward-auth
+# header on BOTH the web UI (Miniflux's native AUTH_PROXY_HEADER) and the
+# /v1 API (the darude-trust patch extends it there too), auto-creating a
+# Miniflux user on first sight. No sign-in page, no API keys, no cookies.
+# The two trust entry points are the same as every darude bridge:
+#   - the bridge (capnp side) sets the header from the session principal;
+#   - platformd's reverse proxy (HTTP UI side) already injects it,
+#     scrubbing any client-supplied X-Darude-* first.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+  binds:
+    # Miniflux speaks TLS to feed origins through the proxy; needs the
+    # host trust store to verify them.
+    - /etc/ssl/certs
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: miniflux.v1
+    rights: [read, write]
+
+requires:
+  net:
+    # Fetches arbitrary user/agent-supplied feed URLs by design, so it
+    # can't be pinned to a host list — stays `true` (any host). Still
+    # proxied: SSRF/metadata targets are blocked and every fetch is a
+    # net.egress audit row. THIS is the demo.
+    egress: true
+
+# Shared grain: one bundled Postgres hosts every principal that touches
+# it; Miniflux scopes all reads/writes per-user, so principals never see
+# each other's feeds. State (Postgres data dir + the seed-admin marker)
+# lives under /darude/state.
+permissions:
+  - owner
+  - edit
+  - view

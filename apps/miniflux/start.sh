@@ -1,0 +1,145 @@
+#!/bin/bash
+# Miniflux launcher inside the darude sandbox.
+#
+# Architecture (post darude-trust patch):
+#
+#   1. PostgreSQL runs bundled inside the grain, on a Unix socket under
+#      /darude/state — Miniflux is Postgres-only, so the datastore is
+#      part of the grain (Sandstorm-style). initdb on first launch; the
+#      data dir persists in the grain's state across hibernation.
+#   2. miniflux runs on 127.0.0.1:8080. Our patched build trusts the
+#      X-Darude-Username header (AUTH_PROXY_HEADER) on BOTH the web UI
+#      and the /v1 API, auto-provisioning matching users on first sight.
+#      No sign-in / token / cookie dance.
+#   3. miniflux-bridge serves session.sock for capnp miniflux.v1, just
+#      stamping X-Darude-Username on every outbound REST call from the
+#      session's principal.
+#   4. socat bridges http.sock <-> 127.0.0.1:8080 for the HTTP UI.
+#      platformd's reverse proxy already injects X-Darude-Username on UI
+#      traffic; miniflux sees it directly.
+#
+# Authority: no secrets. EGRESS is the point — miniflux's Go fetcher
+# honors the HTTPS_PROXY the supervisor injects, so every feed poll /
+# discovery / favicon fetch rides the per-grain forward proxy (allowlist
+# + SSRF block + audit). Postgres and the bridge talk only loopback.
+
+set -e
+
+APP=/darude/workspace/apps/miniflux
+MINIFLUX_BIN="$APP/dist/miniflux"
+MINIFLUX_BRIDGE=/darude/workspace/platformd-rs/target/release/miniflux-bridge
+PORT=8080
+
+STATE=/darude/state
+PGDATA="$STATE/pgdata"
+PGSOCK="$STATE/pg-run"
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "miniflux: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -x "$MINIFLUX_BIN" ]; then
+  echo "miniflux: binary missing at $MINIFLUX_BIN. Run 'apps/miniflux/fetch.sh'." >&2
+  exit 1
+fi
+if [ ! -x "$MINIFLUX_BRIDGE" ]; then
+  echo "miniflux: bridge binary missing at $MINIFLUX_BRIDGE." >&2
+  echo "miniflux: (run 'cd platformd-rs && cargo build --release -p darude-miniflux-bridge')" >&2
+  exit 1
+fi
+
+# Postgres server binaries live under /usr/lib/postgresql/<ver>/bin,
+# reachable via the sandbox's default /usr bind. Pick the highest.
+PGBIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+if [ -z "$PGBIN" ] || [ ! -x "$PGBIN/initdb" ]; then
+  echo "miniflux: PostgreSQL server binaries not found under /usr/lib/postgresql/*/bin." >&2
+  echo "miniflux: install the 'postgresql' package on the host (scripts/setup-ubuntu.sh does)." >&2
+  exit 1
+fi
+
+# initdb refuses to run as root; darude grains run under a non-root
+# mapped uid, so this should never trip — but fail loudly if it does.
+if [ "$(id -u)" = "0" ]; then
+  echo "miniflux: refusing to run Postgres as root (grain should be uid-mapped non-root)." >&2
+  exit 1
+fi
+
+# --- 1. lo up ---
+/sbin/ip link set lo up
+
+# --- 2. bring up bundled Postgres ---
+mkdir -p "$STATE" "$PGSOCK"
+if [ ! -s "$PGDATA/PG_VERSION" ]; then
+  echo "miniflux: initializing Postgres data dir at $PGDATA ..."
+  "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust -E UTF8 >/dev/null
+fi
+
+# Listen on the Unix socket only — no TCP, the grain is in an empty
+# netns anyway.
+"$PGBIN/postgres" -D "$PGDATA" -k "$PGSOCK" -c listen_addresses='' &
+PG_PID=$!
+
+for i in $(seq 1 60); do
+  if "$PGBIN/pg_isready" -h "$PGSOCK" -U postgres >/dev/null 2>&1; then
+    break
+  fi
+  if ! kill -0 $PG_PID 2>/dev/null; then
+    echo "miniflux: Postgres exited before becoming ready" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# Create the miniflux database once (idempotent). We connect Miniflux as
+# the postgres superuser so its migrations can CREATE EXTENSION hstore.
+"$PGBIN/createdb" -h "$PGSOCK" -U postgres miniflux 2>/dev/null || true
+
+export DATABASE_URL="user=postgres host=$PGSOCK dbname=miniflux sslmode=disable"
+
+# --- 3. launch miniflux (migrations run on start) ---
+#  - RUN_MIGRATIONS: apply schema migrations idempotently at boot.
+#  - AUTH_PROXY_*: trust X-Darude-Username (UI + patched /v1 API),
+#    auto-creating the principal's user on first sight.
+#  - DISABLE_LOCAL_AUTH: there's no password login here — the shell owns
+#    auth; lock the local login form out entirely.
+RUN_MIGRATIONS=1 \
+LISTEN_ADDR="127.0.0.1:$PORT" \
+AUTH_PROXY_HEADER="X-Darude-Username" \
+AUTH_PROXY_USER_CREATION=1 \
+DISABLE_LOCAL_AUTH=1 \
+LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
+  "$MINIFLUX_BIN" &
+MINIFLUX_PID=$!
+
+for i in $(seq 1 120); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $MINIFLUX_PID 2>/dev/null; then
+    echo "miniflux: process exited before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# --- 4. launch miniflux-bridge ---
+"$MINIFLUX_BRIDGE" &
+BRIDGE_PID=$!
+
+# --- 5. socat UDS<->TCP for the HTTP UI ---
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+# On any child death, stop Postgres cleanly (fast mode flushes + a clean
+# shutdown record) so the next launch skips WAL recovery, then take the
+# rest down.
+cleanup() {
+  "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  kill $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID 2>/dev/null || true
+}
+trap cleanup EXIT
+
+wait -n $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID

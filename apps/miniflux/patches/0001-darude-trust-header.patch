@@ -1,0 +1,104 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index c717e6c..c18d81e 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -29,6 +29,7 @@ func Serve(router *mux.Router, store *storage.Storage, pool *worker.Pool) {
+ 	middleware := newMiddleware(store)
+ 	sr.Use(middleware.handleCORS)
+ 	sr.Use(middleware.apiKeyAuth)
++	sr.Use(middleware.darudeProxyAuth)
+ 	sr.Use(middleware.basicAuth)
+ 	sr.Methods(http.MethodOptions)
+ 	sr.HandleFunc("/users", handler.createUser).Methods(http.MethodPost)
+diff --git a/internal/api/middleware.go b/internal/api/middleware.go
+index eeadc3a..9ac4bbd 100644
+--- a/internal/api/middleware.go
++++ b/internal/api/middleware.go
+@@ -8,8 +8,10 @@ import (
+ 	"log/slog"
+ 	"net/http"
+ 
++	"miniflux.app/v2/internal/config"
+ 	"miniflux.app/v2/internal/http/request"
+ 	"miniflux.app/v2/internal/http/response/json"
++	"miniflux.app/v2/internal/model"
+ 	"miniflux.app/v2/internal/storage"
+ )
+ 
+@@ -20,6 +22,76 @@ type middleware struct {
+ func newMiddleware(s *storage.Storage) *middleware {
+ 	return &middleware{s}
+ }
++
++// darudeProxyAuth authenticates API requests that carry the darude
++// forward-auth header — the SAME AUTH_PROXY_HEADER the web UI already
++// trusts (internal/ui/middleware.go:handleAuthProxy) — auto-provisioning
++// the user when AUTH_PROXY_USER_CREATION is set.
++//
++// This is the whole darude integration: inside a darude grain the only
++// client that can reach this loopback API is the per-session bridge,
++// which stamps `X-Darude-Username: <principal>` on every call. So the
++// bridge acts AS the session principal over /v1 by setting one header —
++// no per-user API tokens, no shared admin secret, no password. It mirrors
++// what apps/memos does with its own trust-header patch.
++//
++// Registered BEFORE basicAuth so an authenticated proxy request never
++// trips the Basic challenge; if the header is absent we fall through and
++// the normal apiKeyAuth/basicAuth chain still applies.
++func (m *middleware) darudeProxyAuth(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if request.IsAuthenticated(r) || config.Opts.AuthProxyHeader() == "" {
++			next.ServeHTTP(w, r)
++			return
++		}
++
++		username := r.Header.Get(config.Opts.AuthProxyHeader())
++		if username == "" {
++			next.ServeHTTP(w, r)
++			return
++		}
++
++		clientIP := request.ClientIP(r)
++		user, err := m.store.UserByUsername(username)
++		if err != nil {
++			json.ServerError(w, r, err)
++			return
++		}
++
++		if user == nil {
++			if !config.Opts.IsAuthProxyUserCreationAllowed() {
++				slog.Warn("[API] [DarudeProxy] User doesn't exist and AUTH_PROXY_USER_CREATION is disabled",
++					slog.Bool("authentication_failed", true),
++					slog.String("client_ip", clientIP),
++					slog.String("username", username),
++				)
++				json.Unauthorized(w, r)
++				return
++			}
++
++			if user, err = m.store.CreateUser(&model.UserCreationRequest{Username: username}); err != nil {
++				json.ServerError(w, r, err)
++				return
++			}
++		}
++
++		slog.Info("[API] [DarudeProxy] User authenticated successfully",
++			slog.Bool("authentication_successful", true),
++			slog.String("client_ip", clientIP),
++			slog.String("username", user.Username),
++		)
++
++		m.store.SetLastLogin(user.ID)
++
++		ctx := r.Context()
++		ctx = context.WithValue(ctx, request.UserIDContextKey, user.ID)
++		ctx = context.WithValue(ctx, request.UserTimezoneContextKey, user.Timezone)
++		ctx = context.WithValue(ctx, request.IsAdminUserContextKey, user.IsAdmin)
++		ctx = context.WithValue(ctx, request.IsAuthenticatedContextKey, true)
++
++		next.ServeHTTP(w, r.WithContext(ctx))
++	})
++}
+ func (m *middleware) handleCORS(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		w.Header().Set("Access-Control-Allow-Origin", "*")
