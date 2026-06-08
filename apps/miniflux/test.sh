@@ -2,10 +2,10 @@
 # Verify the darude miniflux patch against a real miniflux/v2 checkout.
 #
 # Clones a pinned miniflux/v2, applies apps/miniflux/patches/*.patch, and
-# builds the affected package (internal/api) plus `go vet` over it — the
-# trust-header patch lives entirely in internal/api, so this proves it
-# applies and compiles against upstream without a full binary build,
-# database, or Node step. (Same spirit as apps/grist/test.sh.)
+# builds the affected packages (internal/api + internal/ui) plus `go vet`
+# over them — the trust-header patch lives entirely in those two, so this
+# proves it applies and compiles against upstream without a full binary
+# build, database, or Node step. (Same spirit as apps/grist/test.sh.)
 #
 # Uses a dedicated checkout at dist/miniflux-src-test, separate from the
 # build checkout dist/miniflux-src, which it never touches. CI clones
@@ -40,15 +40,15 @@ for p in "$PWD"/patches/*.patch; do
   fi
 done
 
-# 3. build + vet the patched package. No DB, no full binary needed.
-echo "miniflux-test: building + vetting internal/api ..."
+# 3. build + vet the patched packages. No DB, no full binary needed.
+echo "miniflux-test: building + vetting internal/api + internal/ui ..."
 mkdir -p "$SRC/.gocache" "$SRC/.gomodcache"
 (
   cd "$SRC"
   export GOFLAGS=-mod=mod
   export GOCACHE="$PWD/.gocache" GOMODCACHE="$PWD/.gomodcache"
-  go build ./internal/api/...
-  go vet ./internal/api/...
+  go build ./internal/api/... ./internal/ui/...
+  go vet ./internal/api/... ./internal/ui/...
 )
 
 echo "miniflux-test: OK"

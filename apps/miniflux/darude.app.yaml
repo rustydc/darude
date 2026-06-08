@@ -23,9 +23,13 @@ version: 2.2.7
 # account, the grain owner's — the direct analog of grist's grain-per-doc
 # (Miniflux has no "one subscription set, many readers" primitive; feeds
 # belong to an account). start.sh pre-creates that account under the
-# owner's handle. Sharing is a darude cap, not a Miniflux ACL: hand
-# someone the miniflux.v1 cap and they operate on the owner's list, with
-# read vs write taken from the grant's rights (enforced in the bridge).
+# owner's handle. Sharing is a darude concern, not a Miniflux ACL — two
+# ways:
+#   - share the grain (route + access): the recipient opens the web UI
+#     and co-views + co-edits the same feed list;
+#   - offer the miniflux.v1 cap: an agent operates on the list with read
+#     vs write taken from the grant's rights (enforced in the bridge).
+# Read/star state is shared across everyone (it's one account).
 #
 # Auth: our patched build trusts X-Darude-Username as a forward-auth
 # header on BOTH the web UI (Miniflux's native AUTH_PROXY_HEADER) and the
@@ -33,8 +37,10 @@ version: 2.2.7
 # API keys, no cookies. Two trust entry points, same as every bridge:
 #   - the bridge (capnp side) stamps the owner's handle;
 #   - platformd's reverse proxy (HTTP UI side) injects the accessor's
-#     handle, scrubbing any client-supplied X-Darude-* first — and for
-#     the owner that handle IS the account, so the UI just works.
+#     handle, scrubbing any client-supplied X-Darude-* first.
+# DARUDE_PROXY_USER then pins every authenticated session to the one
+# account, so all collaborators resolve to the same feed list (the proxy
+# still gates WHO may reach the grain).
 
 runtime:
   type: command

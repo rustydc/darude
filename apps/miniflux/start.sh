@@ -10,12 +10,13 @@
 #   2. miniflux runs on 127.0.0.1:8080. grain-per-feed-list: the grain
 #      is ONE Miniflux account — the owner's — pre-created at boot. Our
 #      patched build trusts X-Darude-Username (AUTH_PROXY_HEADER) on BOTH
-#      the web UI and the /v1 API; the owner's UI handle matches the
-#      pre-created account, so no sign-in / token / cookie dance. User
-#      creation is OFF — a non-owner can't spawn a second feed list.
+#      the web UI and the /v1 API, and DARUDE_PROXY_USER pins every
+#      authenticated session to that one account. So any principal the
+#      grain is shared with co-views + co-edits the same feed list — no
+#      sign-in / token / cookie dance.
 #   3. miniflux-bridge serves session.sock for capnp miniflux.v1,
-#      stamping the OWNER's handle on every REST call (sharing the cap
-#      operates on the owner's list); read vs write comes from the
+#      stamping the OWNER's handle on every REST call (cap-holders
+#      operate on the owner's list); read vs write comes from the
 #      grant's rights, enforced in the bridge.
 #   4. socat bridges http.sock <-> 127.0.0.1:8080 for the HTTP UI.
 #      platformd's reverse proxy already injects X-Darude-Username on UI
@@ -110,10 +111,14 @@ export DATABASE_URL="user=postgres host=$PGSOCK dbname=miniflux sslmode=disable"
 #    never used (proxy-only auth); a throwaway random value satisfies the
 #    length check.
 #  - AUTH_PROXY_HEADER: trust X-Darude-Username (UI + patched /v1 API).
-#  - AUTH_PROXY_USER_CREATION=0: only the pre-created owner authenticates;
-#    a different principal opening the UI is forbidden rather than
-#    spawning a second, empty feed list. Cap-sharing goes through the
-#    bridge as the owner.
+#  - DARUDE_PROXY_USER: pin every darude-authenticated session (UI *and*
+#    the bridge's /v1 calls) to the single owner account, regardless of
+#    which principal it is. That's what makes co-viewing + co-editing
+#    real: Alice and Bob both open the UI and land on the same feed list.
+#    The platformd proxy still gates WHO may reach the grain; this only
+#    fixes the identity inside it.
+#  - AUTH_PROXY_USER_CREATION=0: with the pin there's never a second
+#    account to create — only the pre-created owner is ever resolved.
 #  - DISABLE_LOCAL_AUTH: no password login — the shell owns auth.
 OWNER="${DARUDE_GRAIN_OWNER:-owner}"
 ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
@@ -124,6 +129,7 @@ ADMIN_PASSWORD="$ADMIN_PW" \
 LISTEN_ADDR="127.0.0.1:$PORT" \
 AUTH_PROXY_HEADER="X-Darude-Username" \
 AUTH_PROXY_USER_CREATION=0 \
+DARUDE_PROXY_USER="$OWNER" \
 DISABLE_LOCAL_AUTH=1 \
 LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
   "$MINIFLUX_BIN" &

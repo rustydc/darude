@@ -11,12 +11,14 @@ index c717e6c..c18d81e 100644
  	sr.Methods(http.MethodOptions)
  	sr.HandleFunc("/users", handler.createUser).Methods(http.MethodPost)
 diff --git a/internal/api/middleware.go b/internal/api/middleware.go
-index eeadc3a..9ac4bbd 100644
+index eeadc3a..e91e689 100644
 --- a/internal/api/middleware.go
 +++ b/internal/api/middleware.go
-@@ -8,8 +8,10 @@ import (
+@@ -7,9 +7,12 @@ import (
+ 	"context"
  	"log/slog"
  	"net/http"
++	"os"
  
 +	"miniflux.app/v2/internal/config"
  	"miniflux.app/v2/internal/http/request"
@@ -25,7 +27,7 @@ index eeadc3a..9ac4bbd 100644
  	"miniflux.app/v2/internal/storage"
  )
  
-@@ -20,6 +22,76 @@ type middleware struct {
+@@ -20,6 +23,85 @@ type middleware struct {
  func newMiddleware(s *storage.Storage) *middleware {
  	return &middleware{s}
  }
@@ -42,6 +44,12 @@ index eeadc3a..9ac4bbd 100644
 +// no per-user API tokens, no shared admin secret, no password. It mirrors
 +// what apps/memos does with its own trust-header patch.
 +//
++// DARUDE_PROXY_USER pins authentication to a single account (used for
++// grain-per-feed-list: the grain is ONE Miniflux account, so any darude-
++// authenticated request — bridge or web UI — resolves to the grain
++// owner's handle regardless of the header value, giving real co-editing).
++// When it's empty the header value is used verbatim.
++//
 +// Registered BEFORE basicAuth so an authenticated proxy request never
 +// trips the Basic challenge; if the header is absent we fall through and
 +// the normal apiKeyAuth/basicAuth chain still applies.
@@ -56,6 +64,9 @@ index eeadc3a..9ac4bbd 100644
 +		if username == "" {
 +			next.ServeHTTP(w, r)
 +			return
++		}
++		if pinned := os.Getenv("DARUDE_PROXY_USER"); pinned != "" {
++			username = pinned
 +		}
 +
 +		clientIP := request.ClientIP(r)
@@ -102,3 +113,31 @@ index eeadc3a..9ac4bbd 100644
  func (m *middleware) handleCORS(next http.Handler) http.Handler {
  	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
  		w.Header().Set("Access-Control-Allow-Origin", "*")
+diff --git a/internal/ui/middleware.go b/internal/ui/middleware.go
+index 17f6f16..3334172 100644
+--- a/internal/ui/middleware.go
++++ b/internal/ui/middleware.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"log/slog"
+ 	"net/http"
++	"os"
+ 
+ 	"miniflux.app/v2/internal/config"
+ 	"miniflux.app/v2/internal/crypto"
+@@ -207,6 +208,15 @@ func (m *middleware) handleAuthProxy(next http.Handler) http.Handler {
+ 			next.ServeHTTP(w, r)
+ 			return
+ 		}
++		// darude: pin every authenticated UI session to one account so a
++		// grain-per-feed-list grain (one Miniflux account) supports real
++		// co-viewing + co-editing — Alice and Bob both resolve to the
++		// grain owner and share the same feeds. Empty = upstream behavior
++		// (the header value is the user). The platformd proxy still gates
++		// WHO may reach the grain; this only fixes the identity inside it.
++		if pinned := os.Getenv("DARUDE_PROXY_USER"); pinned != "" {
++			username = pinned
++		}
+ 
+ 		clientIP := request.ClientIP(r)
+ 		slog.Debug("[AuthProxy] Received authenticated requested",

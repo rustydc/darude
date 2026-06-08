@@ -72,16 +72,27 @@ Each grain is **one feed list** — one Miniflux account, the grain
 owner's — the direct analog of [grist's grain-per-doc](../grist/README.md).
 Miniflux has no "one subscription set, many readers" primitive (feeds
 belong to an account), so rather than fake multi-tenancy inside one
-instance, the grain *is* the account and **sharing is a darude cap**:
+instance, the grain *is* the account. Sharing happens at the darude
+layer, two ways:
 
-* `read` cap → list/get feeds, entries, categories; discover.
-* `write` cap → also subscribe/unsubscribe, refresh, mark read/unread,
-  star.
+* **Share the grain** (a route + access) → the recipient opens the web
+  UI and **co-views + co-edits** the same feed list. Every UI session is
+  pinned to the one account (see Auth model), so collaborators work on
+  the same subscriptions and the same read/star state.
+* **Offer the `miniflux.v1` cap** → an agent/other grain operates on the
+  list programmatically, with authority from the grant's rights:
+  * `read` cap → list/get feeds, entries, categories; discover.
+  * `write` cap → also subscribe/unsubscribe, refresh, mark read/unread,
+    star.
 
-The bridge enforces that split from the grant's rights. Sever the cap
-from the shell's capabilities tab and the next call fails — same broker
-machinery as any app-to-app cap. `start.sh` pre-creates the one account
-under the owner's handle (`DARUDE_GRAIN_OWNER`) at boot.
+  The bridge enforces that split. Sever the cap from the shell's
+  capabilities tab and the next call fails — same broker machinery as any
+  app-to-app cap.
+
+`start.sh` pre-creates the one account under the owner's handle
+(`DARUDE_GRAIN_OWNER`) at boot. Read/star state is shared across everyone
+(it's one account); a read-only *browser* view isn't possible (the
+read/write split is a cap-layer concept, not a UI one).
 
 ## Auth model
 
@@ -95,17 +106,24 @@ cookies.**
 
 * The **bridge** (capnp side) stamps the owner's handle.
 * The **platformd proxy** (HTTP UI side) injects the *accessor's* handle,
-  scrubbing any client-supplied `X-Darude-*` first. For the owner, that
-  handle is the account, so the UI just works.
+  scrubbing any client-supplied `X-Darude-*` first.
 
-`AUTH_PROXY_USER_CREATION=0` keeps it single-account: a non-owner who
-opens the web UI is forbidden rather than spawning a second, empty feed
-list. (Human co-*viewing* of the list in the UI isn't a v1 feature —
-Miniflux can't show one list under two identities; share via the
-`miniflux.v1` cap, which acts as the owner account. Pinning all UI
-identities to the owner would be a small additional patch if wanted.)
-`DISABLE_LOCAL_AUTH=1` locks the password login form out entirely — the
-shell owns auth, the grain never sees a credential.
+`DARUDE_PROXY_USER` then **pins every authenticated session — UI and
+`/v1` alike — to the single owner account**, regardless of which
+principal it is. That's what makes co-viewing + co-editing real: anyone
+the grain is shared with opens the web UI and lands on the *same* feed
+list, editing it together. The platformd proxy still controls *who* may
+reach the grain (grain-sharing); the pin only fixes the identity inside
+it. `AUTH_PROXY_USER_CREATION=0` is then moot — there's never a second
+account to create. `DISABLE_LOCAL_AUTH=1` locks the password login form
+out entirely — the shell owns auth, the grain never sees a credential.
+
+Because it's one account, read/star state is **shared** (one reader
+marking an item read marks it read for everyone) — inherent to a single
+Miniflux account, and the natural behavior for a shared reader. Anyone
+with *UI* access can edit; a read-only *browser* view isn't possible
+(Miniflux's UI is full-account). Read-only is enforced only on the
+`miniflux.v1` **cap** (see below), for agents/other grains.
 
 ## Setup
 
