@@ -24,14 +24,15 @@ being a footnote and becomes the whole point.
                             (Go http.ProxyFromEnvironment)    (allowlist · SSRF block · audit)
 ```
 
-* **miniflux** — upstream Go binary, listens on `127.0.0.1:8080`.
-  Single-tenant per-user inside one shared DB.
+* **miniflux** — upstream Go binary, listens on `127.0.0.1:8080`. One
+  account per grain (the owner's); this grain *is* one feed list.
 * **postgres** — bundled in the grain (Miniflux is Postgres-only), on a
   Unix socket under `/darude/state`. initdb on first launch; the data
   dir persists across hibernation.
 * **miniflux-bridge** — capnp ↔ REST. Serves `miniflux.v1` on
-  `session.sock`. Per session it freezes the principal handle and sets
-  `X-Darude-Username` on every outbound REST call.
+  `session.sock`. Stamps the **owner's** handle on `X-Darude-Username`
+  for every call (cap-holders act on the owner's list) and enforces
+  read-vs-write from the grant's rights.
 * **socat** — UDS↔TCP bridge for the HTTP UI route. Same trick `memos`,
   `wave`, `rustpad`, and `hedgedoc` use.
 
@@ -65,35 +66,46 @@ A blocked or unreachable host surfaces to the caller as a feed error
 exposes on `Feed`) and as a denied audit row — never as a silent
 connection. Subscribe to an internal address and watch it get refused.
 
+## Grain-per-feed-list
+
+Each grain is **one feed list** — one Miniflux account, the grain
+owner's — the direct analog of [grist's grain-per-doc](../grist/README.md).
+Miniflux has no "one subscription set, many readers" primitive (feeds
+belong to an account), so rather than fake multi-tenancy inside one
+instance, the grain *is* the account and **sharing is a darude cap**:
+
+* `read` cap → list/get feeds, entries, categories; discover.
+* `write` cap → also subscribe/unsubscribe, refresh, mark read/unread,
+  star.
+
+The bridge enforces that split from the grant's rights. Sever the cap
+from the shell's capabilities tab and the next call fails — same broker
+machinery as any app-to-app cap. `start.sh` pre-creates the one account
+under the owner's handle (`DARUDE_GRAIN_OWNER`) at boot.
+
 ## Auth model
 
 Miniflux natively supports forward-proxy auth on its **web UI** via
-`AUTH_PROXY_HEADER` + `AUTH_PROXY_USER_CREATION`. A one-file patch
+`AUTH_PROXY_HEADER`. A one-file patch
 (`patches/0001-darude-trust-header.patch`) extends the *same* trust to
-the **`/v1` API** the bridge calls — adding a `darudeProxyAuth`
-middleware that reuses Miniflux's own config knobs and user-provisioning
-helper. So both faces honor `X-Darude-Username` and auto-create the
-matching user on first sight. **No API keys, no admin token, no
-password, no cookies** — cleaner than `memos`, which needed a deeper
-patch and a seed token.
+the **`/v1` API** the bridge calls — a `darudeProxyAuth` middleware that
+reuses Miniflux's own config knobs. So both faces honor
+`X-Darude-Username`. **No API keys, no admin token, no password, no
+cookies.**
 
-The two trust entry points are the same as every darude bridge:
+* The **bridge** (capnp side) stamps the owner's handle.
+* The **platformd proxy** (HTTP UI side) injects the *accessor's* handle,
+  scrubbing any client-supplied `X-Darude-*` first. For the owner, that
+  handle is the account, so the UI just works.
 
-* The **bridge** (capnp side) sets the header from the session principal.
-* The **platformd proxy** (HTTP UI side) already injects it on every
-  request, scrubbing any client-supplied `X-Darude-*` first.
-
+`AUTH_PROXY_USER_CREATION=0` keeps it single-account: a non-owner who
+opens the web UI is forbidden rather than spawning a second, empty feed
+list. (Human co-*viewing* of the list in the UI isn't a v1 feature —
+Miniflux can't show one list under two identities; share via the
+`miniflux.v1` cap, which acts as the owner account. Pinning all UI
+identities to the owner would be a small additional patch if wanted.)
 `DISABLE_LOCAL_AUTH=1` locks the password login form out entirely — the
 shell owns auth, the grain never sees a credential.
-
-## Multi-user model
-
-This is a **shared** grain — one bundled Postgres hosts every principal
-that touches it. Miniflux scopes every read and write to the
-authenticated user, so principals never see each other's feeds;
-isolation is Miniflux's own per-user model, not a darude overlay.
-Sharing the grain's cap (read / write) hands a recipient their *own*
-feed list inside it, attributed to them.
 
 ## Setup
 

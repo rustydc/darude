@@ -49,15 +49,33 @@ impl Inner {
     }
 }
 
-/// One miniflux.v1 capability. `principal` is the value stamped on the
-/// X-Darude-Username header for every call this cap makes; it's frozen
-/// at session-handshake time, so each cap acts as exactly one user.
+/// One miniflux.v1 capability. `account` is the value stamped on the
+/// X-Darude-Username header for every call — the grain OWNER's handle,
+/// NOT the calling session's principal. This grain is one feed list (one
+/// Miniflux account, grain-per-feed-list, the grist-per-doc analog), so
+/// every cap-holder operates on the owner's subscriptions. `can_write`
+/// is derived from the grant's rights: a read-only cap can list/read but
+/// not subscribe, refresh, mark-read, or star. Both are frozen at
+/// session-handshake time.
 struct MinifluxBridge {
     inner: Rc<Inner>,
-    principal: String,
+    account: String,
+    can_write: bool,
 }
 
 impl MinifluxBridge {
+    /// Reject a mutating call made through a read-only cap. Returns the
+    /// guard error to hand straight back as the method's Promise.
+    fn deny_if_readonly(&self) -> Option<capnp::Error> {
+        if self.can_write {
+            None
+        } else {
+            Some(capnp::Error::failed(
+                "miniflux: read-only cap — this method needs the `write` right".into(),
+            ))
+        }
+    }
+
     /// A GET with the principal header attached, decoded as JSON.
     async fn get_json<T: for<'de> Deserialize<'de>>(
         inner: &Inner,
@@ -86,7 +104,7 @@ impl miniflux_v1::Server for MinifluxBridge {
         mut results: miniflux_v1::ListFeedsResults,
     ) -> Promise<(), capnp::Error> {
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             let feeds: Vec<WireFeed> = MinifluxBridge::get_json(
                 &inner,
@@ -108,12 +126,15 @@ impl miniflux_v1::Server for MinifluxBridge {
         params: miniflux_v1::CreateFeedParams,
         mut results: miniflux_v1::CreateFeedResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let feed_url = pry!(pry!(req.get_feed_url()).to_str()).to_string();
         let category_id = req.get_category_id();
         let crawler = req.get_crawler();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             let mut body = serde_json::Map::new();
             body.insert("feed_url".into(), feed_url.into());
@@ -143,9 +164,12 @@ impl miniflux_v1::Server for MinifluxBridge {
         params: miniflux_v1::RefreshFeedParams,
         _results: miniflux_v1::RefreshFeedResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let feed_id = pry!(params.get()).get_feed_id();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             empty_put(
                 &inner,
@@ -162,8 +186,11 @@ impl miniflux_v1::Server for MinifluxBridge {
         _params: miniflux_v1::RefreshAllFeedsParams,
         _results: miniflux_v1::RefreshAllFeedsResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             empty_put(
                 &inner,
@@ -180,9 +207,12 @@ impl miniflux_v1::Server for MinifluxBridge {
         params: miniflux_v1::RemoveFeedParams,
         _results: miniflux_v1::RemoveFeedResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let feed_id = pry!(params.get()).get_feed_id();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             inner
                 .http
@@ -203,7 +233,7 @@ impl miniflux_v1::Server for MinifluxBridge {
     ) -> Promise<(), capnp::Error> {
         let url = pry!(pry!(pry!(params.get()).get_url()).to_str()).to_string();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             let subs: Vec<WireSubscription> = inner
                 .http
@@ -234,7 +264,7 @@ impl miniflux_v1::Server for MinifluxBridge {
         mut results: miniflux_v1::ListCategoriesResults,
     ) -> Promise<(), capnp::Error> {
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             let cats: Vec<WireCategory> = MinifluxBridge::get_json(
                 &inner,
@@ -271,7 +301,7 @@ impl miniflux_v1::Server for MinifluxBridge {
         let order = pry!(pry!(req.get_order()).to_str()).to_string();
         let direction = pry!(pry!(req.get_direction()).to_str()).to_string();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             // Feed/category scoping is a path choice in Miniflux; the
             // remaining filters are query params. feed_id wins over
@@ -316,7 +346,7 @@ impl miniflux_v1::Server for MinifluxBridge {
     ) -> Promise<(), capnp::Error> {
         let id = pry!(params.get()).get_id();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             let entry: WireEntry = MinifluxBridge::get_json(
                 &inner,
@@ -335,6 +365,9 @@ impl miniflux_v1::Server for MinifluxBridge {
         params: miniflux_v1::UpdateEntryStatusParams,
         _results: miniflux_v1::UpdateEntryStatusResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let p = pry!(params.get());
         let ids_reader = pry!(p.get_ids());
         let mut ids = Vec::with_capacity(ids_reader.len() as usize);
@@ -343,7 +376,7 @@ impl miniflux_v1::Server for MinifluxBridge {
         }
         let status = pry!(pry!(p.get_status()).to_str()).to_string();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             inner
                 .http
@@ -363,9 +396,12 @@ impl miniflux_v1::Server for MinifluxBridge {
         params: miniflux_v1::ToggleBookmarkParams,
         _results: miniflux_v1::ToggleBookmarkResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let id = pry!(params.get()).get_id();
         let inner = self.inner.clone();
-        let principal = self.principal.clone();
+        let principal = self.account.clone();
         Promise::from_future(async move {
             empty_put(
                 &inner,
@@ -568,24 +604,39 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
+        // Grain-per-feed-list: this grain is ONE Miniflux account, the
+        // owner's. start.sh pre-creates it under this same handle. Every
+        // session — owner or a shared cap-holder — acts on the owner's
+        // feed list; per-cap authority is the read/write distinction
+        // below, not a separate identity.
+        let owner: Rc<str> = Rc::from(
+            std::env::var("DARUDE_GRAIN_OWNER")
+                .ok()
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| ANON_USER.to_string()),
+        );
+        tracing::info!(owner = %owner, "miniflux-bridge: ready");
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
                 let inner = inner.clone();
+                let owner = owner.clone();
                 Box::pin(async move {
-                    let principal = if !ctx.principal.username.is_empty() {
-                        ctx.principal.username.clone()
-                    } else {
-                        ANON_USER.to_string()
-                    };
+                    // Mutating methods require an explicit `write` right;
+                    // a `read`-only cap gets a read-only view. "owner"
+                    // (the supervisor's owner-session grant) implies write.
+                    let can_write = ctx
+                        .rights
+                        .iter()
+                        .any(|r| r == "write" || r == "owner");
                     let bridge = MinifluxBridge {
                         inner: inner.clone(),
-                        principal,
+                        account: owner.to_string(),
+                        can_write,
                     };
                     let cap: miniflux_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add("miniflux.v1", cap.into_client_hook()))
                 })
             });
-        tracing::info!("miniflux-bridge: ready");
         serve_sessions(factory)
             .await
             .map_err(|e| anyhow!("serve_sessions: {e}"))?;

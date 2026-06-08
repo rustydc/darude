@@ -1,20 +1,21 @@
 @0xb7e3a1c95d28f640;
 # miniflux.v1 — capnp wrapper around the Miniflux REST API.
 #
-# Wire model: each cap is principal-bound at session-handshake time.
-# The bridge translates calls to Miniflux's /v1 endpoints, acting as
-# the session's principal — it stamps `X-Darude-Username: <principal>`
-# on every outbound REST call, and our trust-header patch
+# Wire model: this grain is ONE feed list (grain-per-feed-list, the
+# grist-per-doc analog) — one Miniflux account, the grain owner's, in one
+# bundled Postgres. The bridge stamps the OWNER's handle on
+# `X-Darude-Username` for every /v1 call, and our trust-header patch
 # (apps/miniflux/patches/0001-darude-trust-header.patch) makes the API
-# honor it, auto-provisioning a matching Miniflux user on first sight.
-# Per-user attribution is baked into the cap: every feed subscribed and
-# every entry read through it belongs to the principal.
+# honor it. Miniflux has no "one subscription set, many readers"
+# primitive, so sharing is a darude cap over the one account, not a
+# per-reader split.
 #
-# Multi-user model: this is a SHARED grain — one Miniflux database (one
-# bundled Postgres) hosts all principals. Miniflux scopes every read and
-# write to the authenticated user, so principals never see each other's
-# feeds; isolation is Miniflux's own per-user model, not a darude
-# overlay.
+# Authority model: every cap-holder operates on the owner's list. The
+# read/write distinction is the cap's: a `read` grant can list and read;
+# a `write` grant can also subscribe, refresh, mark read, and star. The
+# bridge enforces it from the grant's rights (see MinifluxBridge in the
+# bridge crate). Severing the cap from the shell's capabilities tab cuts
+# access at the next call — the same broker machinery as any other grain.
 #
 # Why this app earns its place in the catalog: Miniflux exists to fetch
 # arbitrary, user-supplied feed URLs from the open web. Its Go fetcher

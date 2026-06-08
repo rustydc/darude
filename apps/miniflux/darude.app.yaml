@@ -19,14 +19,22 @@ version: 2.2.7
 #   whole story. (This is the first catalog app whose reason to exist is
 #   outbound network — every other grain runs egress:false.)
 #
+# Grain-per-feed-list: each grain IS one feed list — one Miniflux
+# account, the grain owner's — the direct analog of grist's grain-per-doc
+# (Miniflux has no "one subscription set, many readers" primitive; feeds
+# belong to an account). start.sh pre-creates that account under the
+# owner's handle. Sharing is a darude cap, not a Miniflux ACL: hand
+# someone the miniflux.v1 cap and they operate on the owner's list, with
+# read vs write taken from the grant's rights (enforced in the bridge).
+#
 # Auth: our patched build trusts X-Darude-Username as a forward-auth
 # header on BOTH the web UI (Miniflux's native AUTH_PROXY_HEADER) and the
-# /v1 API (the darude-trust patch extends it there too), auto-creating a
-# Miniflux user on first sight. No sign-in page, no API keys, no cookies.
-# The two trust entry points are the same as every darude bridge:
-#   - the bridge (capnp side) sets the header from the session principal;
-#   - platformd's reverse proxy (HTTP UI side) already injects it,
-#     scrubbing any client-supplied X-Darude-* first.
+# /v1 API (the darude-trust patch extends it there). No sign-in page, no
+# API keys, no cookies. Two trust entry points, same as every bridge:
+#   - the bridge (capnp side) stamps the owner's handle;
+#   - platformd's reverse proxy (HTTP UI side) injects the accessor's
+#     handle, scrubbing any client-supplied X-Darude-* first — and for
+#     the owner that handle IS the account, so the UI just works.
 
 runtime:
   type: command
@@ -42,6 +50,9 @@ routes:
 
 provides:
   - interface: miniflux.v1
+    # read  → list/get feeds, entries, categories; discover.
+    # write → subscribe/unsubscribe, refresh, mark read/unread, star.
+    # The bridge enforces this split; the grant's rights select it.
     rights: [read, write]
 
 requires:
@@ -52,10 +63,9 @@ requires:
     # net.egress audit row. THIS is the demo.
     egress: true
 
-# Shared grain: one bundled Postgres hosts every principal that touches
-# it; Miniflux scopes all reads/writes per-user, so principals never see
-# each other's feeds. State (Postgres data dir + the seed-admin marker)
-# lives under /darude/state.
+# Single-account grain: one bundled Postgres holds the owner's feed
+# list. State (the Postgres data dir) lives under /darude/state;
+# hibernation evicts the whole reader cleanly.
 permissions:
   - owner
   - edit

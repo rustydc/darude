@@ -7,13 +7,16 @@
 #      /darude/state — Miniflux is Postgres-only, so the datastore is
 #      part of the grain (Sandstorm-style). initdb on first launch; the
 #      data dir persists in the grain's state across hibernation.
-#   2. miniflux runs on 127.0.0.1:8080. Our patched build trusts the
-#      X-Darude-Username header (AUTH_PROXY_HEADER) on BOTH the web UI
-#      and the /v1 API, auto-provisioning matching users on first sight.
-#      No sign-in / token / cookie dance.
-#   3. miniflux-bridge serves session.sock for capnp miniflux.v1, just
-#      stamping X-Darude-Username on every outbound REST call from the
-#      session's principal.
+#   2. miniflux runs on 127.0.0.1:8080. grain-per-feed-list: the grain
+#      is ONE Miniflux account — the owner's — pre-created at boot. Our
+#      patched build trusts X-Darude-Username (AUTH_PROXY_HEADER) on BOTH
+#      the web UI and the /v1 API; the owner's UI handle matches the
+#      pre-created account, so no sign-in / token / cookie dance. User
+#      creation is OFF — a non-owner can't spawn a second feed list.
+#   3. miniflux-bridge serves session.sock for capnp miniflux.v1,
+#      stamping the OWNER's handle on every REST call (sharing the cap
+#      operates on the owner's list); read vs write comes from the
+#      grant's rights, enforced in the bridge.
 #   4. socat bridges http.sock <-> 127.0.0.1:8080 for the HTTP UI.
 #      platformd's reverse proxy already injects X-Darude-Username on UI
 #      traffic; miniflux sees it directly.
@@ -96,16 +99,31 @@ done
 
 export DATABASE_URL="user=postgres host=$PGSOCK dbname=miniflux sslmode=disable"
 
-# --- 3. launch miniflux (migrations run on start) ---
-#  - RUN_MIGRATIONS: apply schema migrations idempotently at boot.
-#  - AUTH_PROXY_*: trust X-Darude-Username (UI + patched /v1 API),
-#    auto-creating the principal's user on first sight.
-#  - DISABLE_LOCAL_AUTH: there's no password login here — the shell owns
-#    auth; lock the local login form out entirely.
+# --- 3. launch miniflux (migrations + owner account, both on start) ---
+# Miniflux's boot path runs migrations, then creates the env-defined
+# admin (idempotent — skips if it exists), then serves. So one launch
+# bootstraps everything:
+#  - RUN_MIGRATIONS: apply schema migrations idempotently.
+#  - CREATE_ADMIN + ADMIN_USERNAME=<owner>: pre-create the single account
+#    this grain is, under the owner's handle, so the bridge can act as it
+#    from its first call. ADMIN_PASSWORD is required by CREATE_ADMIN but
+#    never used (proxy-only auth); a throwaway random value satisfies the
+#    length check.
+#  - AUTH_PROXY_HEADER: trust X-Darude-Username (UI + patched /v1 API).
+#  - AUTH_PROXY_USER_CREATION=0: only the pre-created owner authenticates;
+#    a different principal opening the UI is forbidden rather than
+#    spawning a second, empty feed list. Cap-sharing goes through the
+#    bridge as the owner.
+#  - DISABLE_LOCAL_AUTH: no password login — the shell owns auth.
+OWNER="${DARUDE_GRAIN_OWNER:-owner}"
+ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
 RUN_MIGRATIONS=1 \
+CREATE_ADMIN=1 \
+ADMIN_USERNAME="$OWNER" \
+ADMIN_PASSWORD="$ADMIN_PW" \
 LISTEN_ADDR="127.0.0.1:$PORT" \
 AUTH_PROXY_HEADER="X-Darude-Username" \
-AUTH_PROXY_USER_CREATION=1 \
+AUTH_PROXY_USER_CREATION=0 \
 DISABLE_LOCAL_AUTH=1 \
 LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
   "$MINIFLUX_BIN" &
