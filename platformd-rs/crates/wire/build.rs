@@ -27,6 +27,7 @@ fn main() {
         "introspectable.capnp",
         "memos-v1.capnp",
         "miniflux-v1.capnp",
+        "nodered-v1.capnp",
         "persistent.capnp",
         "principal.capnp",
         "restorable.capnp",
