@@ -20,6 +20,7 @@ fn main() {
         "cap-echo-v1.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
+        "forgejo-v1.capnp",
         "grist-v1.capnp",
         "hedgedoc-v1.capnp",
         "llm-chat-v1.capnp",

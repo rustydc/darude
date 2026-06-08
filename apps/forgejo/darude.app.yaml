@@ -1,0 +1,71 @@
+id: forgejo
+name: Forgejo
+version: 11.0.0
+
+# Forgejo (https://forgejo.org) — a self-hosted Git forge, the community
+# hard-fork of Gitea. Packaged as a darude grain: the upstream Go binary
+# (with one authorization patch) backed by SQLite + a Rust bridge that
+# exposes forgejo.v1 over capnp.
+#
+# Grain-per-repo: each grain IS one git repository — the grain owner's,
+# pre-created at boot — the direct analog of grist's grain-per-doc and
+# miniflux's grain-per-feed-list. Unlike miniflux (one pinned account,
+# everyone co-edits AS the owner), a forge wants real authorship, so this
+# runs PER-ACCESSOR real users: every principal the grain reaches is their
+# own Forgejo user, and commits / issues / comments are attributed to
+# them.
+#
+# Sharing is a darude concern, not a Forgejo ACL — two ways:
+#   - share the grain (route + access): the recipient opens the web UI (or
+#     clones over HTTP) as themselves; the authz patch reconciles their
+#     repo collaborator role from the grant — read grant → read
+#     collaborator (clone/browse, no push), write grant → write
+#     collaborator;
+#   - offer the forgejo.v1 cap: an agent / other grain operates on the
+#     repo programmatically as its own user, read vs write taken from the
+#     grant's rights (Forgejo's ACL enforces it; the bridge rejects
+#     mutating calls through a read-only cap up front).
+#
+# Auth: our patched build needs NO patch for authentication — Forgejo
+# natively trusts X-Darude-Username as a forward-auth header on the web UI
+# AND the API (start.sh wires REVERSE_PROXY_AUTHENTICATION_USER +
+# ENABLE_REVERSE_PROXY_AUTHENTICATION_API + auto-registration). The one
+# patch (patches/0001-darude-grain-authz.patch) handles AUTHORIZATION:
+# it maps the trusted X-Darude-Permissions header onto the repo
+# collaborator role. No sign-in page (registration disabled, sign-in
+# requires the proxy identity), no API tokens, no passwords. Two trust
+# entry points, same as every bridge:
+#   - the bridge (capnp side) stamps the calling session's handle + rights;
+#   - platformd's reverse proxy (HTTP UI side) injects the accessor's
+#     handle + rights, scrubbing any client-supplied X-Darude-* first.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+  # git, and Forgejo's runtime helpers are picked up from the host via the
+  # default /usr bind; the bridge binary is staged from target/release.
+  binds:
+    - /etc/ssl/certs
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: forgejo.v1
+    # read  → getRepo, list/get branches, get/list file contents, list
+    #         commits, list/get issues, list/get pull requests.
+    # write → put/delete file (commit), create issue, comment, set issue
+    #         state, create pull request, merge pull request.
+    # The grant's rights select the split; Forgejo's ACL enforces it (the
+    # bridge also rejects mutations through a read-only cap up front).
+    rights: [read, write]
+
+# egress:false (the default — no `requires.net`). A forge holds code, not
+# arbitrary outbound fetches; SQLite + git + the bridge are all loopback.
+# State (SQLite DB + the repository + app.ini) lives under /darude/state;
+# hibernation evicts the whole forge cleanly.
+permissions:
+  - owner
+  - edit
+  - view

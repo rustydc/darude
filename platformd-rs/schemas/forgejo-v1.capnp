@@ -1,0 +1,250 @@
+@0xe7d9c4b3a2f15608;
+# forgejo.v1 — capnp wrapper around the Forgejo REST API, scoped to ONE
+# repository.
+#
+# Wire model: this grain is ONE git repository (grain-per-repo, the
+# grist-per-doc / miniflux-per-feed-list analog) — the grain owner's repo,
+# pre-created at boot. Unlike miniflux (single pinned account), Forgejo
+# runs with PER-ACCESSOR REAL USERS: the bridge stamps the *calling
+# session's* handle on `X-Darude-Username` for every /api/v1 call, and
+# Forgejo's native reverse-proxy auth (REVERSE_PROXY_AUTHENTICATION_USER,
+# + ENABLE_REVERSE_PROXY_AUTHENTICATION_API + auto-registration) resolves
+# / creates that real user. So commits, issues, and comments are
+# attributed to whoever actually holds the cap.
+#
+# Authority model: the bridge also stamps `X-Darude-Permissions` from the
+# grant's rights, which our darude authorization patch
+# (apps/forgejo/patches/0001-darude-grain-authz.patch) reconciles into the
+# accessor's repo *collaborator* role — read grant → read collaborator
+# (clone/browse, no push), write grant → write collaborator. Forgejo's own
+# ACL then enforces it; the bridge additionally rejects mutating calls made
+# through a read-only cap up front, for a clean error. Severing the cap
+# from the shell's capabilities tab cuts access at the next call.
+#
+# Egress: a forge holds code, not arbitrary outbound fetches, so this
+# grain runs egress:false — the bridge's loopback calls to Forgejo never
+# touch the forward proxy. (Contrast miniflux, whose reason to exist IS
+# egress.)
+#
+# Timestamps are passed through as upstream RFC3339 text (e.g.
+# "2026-06-08T12:00:00Z"); empty when Forgejo omits them.
+
+interface ForgejoV1 {
+  # === Repository ===
+
+  # Metadata for the one grain repo.
+  getRepo @0 () -> (repo :Repo);
+
+  # === Branches ===
+
+  listBranches @1 () -> (branches :List(Branch));
+  getBranch @2 (name :Text) -> (branch :Branch);
+
+  # === Files / contents ===
+
+  # One file's decoded bytes at `ref` (branch/tag/sha; empty = default
+  # branch). Errors "not found" for a missing path or a directory — use
+  # listContents for directories.
+  getFile @3 (path :Text, ref :Text) -> (file :FileContent);
+
+  # Directory listing at `path` (empty = repo root) and `ref`.
+  listContents @4 (path :Text, ref :Text) -> (entries :List(ContentEntry));
+
+  # Create or update a file in one commit. Empty `sha` creates; a non-empty
+  # `sha` (the blob sha being replaced) updates. `branch` empty = default;
+  # `newBranch` non-empty commits onto a new branch off `branch`.
+  putFile @5 (req :PutFileRequest) -> (commit :CommitInfo);
+
+  # Delete a file in one commit. `sha` (the blob sha) is required.
+  deleteFile @6 (req :DeleteFileRequest) -> (commit :CommitInfo);
+
+  # === Commits ===
+
+  listCommits @7 (req :ListCommitsRequest) -> (commits :List(CommitInfo));
+
+  # === Issues ===
+
+  listIssues @8 (req :ListIssuesRequest) -> (issues :List(Issue));
+  getIssue @9 (number :Int64) -> (issue :Issue);
+  createIssue @10 (req :CreateIssueRequest) -> (issue :Issue);
+  commentIssue @11 (number :Int64, body :Text) -> (comment :Comment);
+
+  # Set an issue's state: "open" or "closed".
+  setIssueState @12 (number :Int64, state :Text) -> (issue :Issue);
+
+  # === Pull requests ===
+
+  listPullRequests @13 (req :ListPullRequestsRequest) -> (pulls :List(PullRequest));
+  getPullRequest @14 (number :Int64) -> (pull :PullRequest);
+  createPullRequest @15 (req :CreatePullRequestRequest) -> (pull :PullRequest);
+
+  # Merge a PR. `method` is "merge" | "rebase" | "rebase-merge" |
+  # "squash" (empty = "merge"). Errors if the PR isn't mergeable.
+  mergePullRequest @16 (req :MergePullRequestRequest) -> ();
+
+  # === Types ===
+
+  struct Repo {
+    id @0 :Int64;
+    name @1 :Text;
+    fullName @2 :Text;       # "owner/repo"
+    description @3 :Text;
+    private @4 :Bool;
+    empty @5 :Bool;          # no commits yet
+    defaultBranch @6 :Text;
+    htmlUrl @7 :Text;        # web UI URL
+    cloneUrl @8 :Text;       # https clone URL (grain-host-relative)
+    sshUrl @9 :Text;
+    stars @10 :Int64;
+    forks @11 :Int64;
+  }
+
+  struct Branch {
+    name @0 :Text;
+    commitId @1 :Text;       # head commit sha
+    commitMessage @2 :Text;
+    protected @3 :Bool;
+  }
+
+  struct FileContent {
+    path @0 :Text;
+    name @1 :Text;
+    sha @2 :Text;            # blob sha (pass back to putFile/deleteFile)
+    size @3 :Int64;
+    # Decoded file bytes. Forgejo returns base64; the bridge decodes it
+    # here so callers get the raw content directly.
+    content @4 :Data;
+    htmlUrl @5 :Text;
+    downloadUrl @6 :Text;
+  }
+
+  struct ContentEntry {
+    path @0 :Text;
+    name @1 :Text;
+    # "file" | "dir" | "symlink" | "submodule".
+    type @2 :Text;
+    sha @3 :Text;
+    size @4 :Int64;
+  }
+
+  struct CommitInfo {
+    sha @0 :Text;
+    message @1 :Text;
+    authorName @2 :Text;
+    authorEmail @3 :Text;
+    authorDate @4 :Text;     # RFC3339
+    htmlUrl @5 :Text;
+  }
+
+  struct PutFileRequest {
+    path @0 :Text;
+    content @1 :Data;        # raw bytes; the bridge base64-encodes them
+    message @2 :Text;        # commit message
+    # Empty = create a new file; the replaced blob's sha = update it.
+    sha @3 :Text;
+    # Target branch. Empty = repo default branch.
+    branch @4 :Text;
+    # When non-empty, commit onto this NEW branch created off `branch`.
+    newBranch @5 :Text;
+  }
+
+  struct DeleteFileRequest {
+    path @0 :Text;
+    sha @1 :Text;            # required: blob sha being removed
+    message @2 :Text;
+    branch @3 :Text;         # empty = default
+  }
+
+  struct ListCommitsRequest {
+    # Branch/tag/sha to start from. Empty = default branch.
+    sha @0 :Text;
+    # Limit to commits touching this path. Empty = whole repo.
+    path @1 :Text;
+    # 1-based page; 0 → 1. Page size capped server-side.
+    page @2 :UInt32;
+    limit @3 :UInt32;
+  }
+
+  struct Issue {
+    number @0 :Int64;        # per-repo index (the #N in the UI)
+    title @1 :Text;
+    body @2 :Text;
+    # "open" | "closed".
+    state @3 :Text;
+    author @4 :Text;         # creator's handle
+    assignees @5 :List(Text);
+    labels @6 :List(Text);
+    comments @7 :Int64;      # comment count
+    createdAt @8 :Text;
+    updatedAt @9 :Text;
+    htmlUrl @10 :Text;
+  }
+
+  struct Comment {
+    id @0 :Int64;
+    body @1 :Text;
+    author @2 :Text;
+    createdAt @3 :Text;
+    htmlUrl @4 :Text;
+  }
+
+  struct ListIssuesRequest {
+    # "open" | "closed" | "all". Empty = "open".
+    state @0 :Text;
+    # Comma-separated label names to filter by. Empty = any.
+    labels @1 :Text;
+    # Full-text query over title/body. Empty = no text filter.
+    query @2 :Text;
+    page @3 :UInt32;
+    limit @4 :UInt32;
+  }
+
+  struct CreateIssueRequest {
+    title @0 :Text;
+    body @1 :Text;
+    # Handles to assign. Empty list = unassigned.
+    assignees @2 :List(Text);
+  }
+
+  struct PullRequest {
+    number @0 :Int64;
+    title @1 :Text;
+    body @2 :Text;
+    # "open" | "closed".
+    state @3 :Text;
+    author @4 :Text;
+    headBranch @5 :Text;
+    baseBranch @6 :Text;
+    merged @7 :Bool;
+    # Forgejo's mergeability check (false while still computing or in
+    # conflict).
+    mergeable @8 :Bool;
+    createdAt @9 :Text;
+    htmlUrl @10 :Text;
+  }
+
+  struct ListPullRequestsRequest {
+    # "open" | "closed" | "all". Empty = "open".
+    state @0 :Text;
+    page @1 :UInt32;
+    limit @2 :UInt32;
+  }
+
+  struct CreatePullRequestRequest {
+    title @0 :Text;
+    body @1 :Text;
+    # Source branch (in this same repo — the grain is one repo).
+    head @2 :Text;
+    # Target branch. Empty = default branch.
+    base @3 :Text;
+  }
+
+  struct MergePullRequestRequest {
+    number @0 :Int64;
+    # "merge" | "rebase" | "rebase-merge" | "squash". Empty = "merge".
+    method @1 :Text;
+    # Optional override of the merge commit title/message.
+    title @2 :Text;
+    message @3 :Text;
+  }
+}
