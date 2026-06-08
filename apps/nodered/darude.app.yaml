@@ -51,6 +51,14 @@ provides:
     #         callEndpoint (invoke a flow's HTTP-in route).
     # The bridge enforces this split from the grant's rights.
     rights: [read, write]
+  # Tool inlet (the grist accept_cap.v1 analog). The owner powerbox-offers
+  # a cap — e.g. web.fetch — into this grain; it arrives at the bridge as
+  # an OpaqueCap (interface id + schema bytes) and becomes callable from a
+  # flow's "darude call" node, dispatched generically by introspection. No
+  # tool interface is named at compile or manifest time — offer whatever
+  # you want a flow to be able to call, no stored secret.
+  - interface: accept_cap.v1
+    rights: []
 
 requires:
   net:

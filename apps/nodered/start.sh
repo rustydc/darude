@@ -59,6 +59,15 @@ fi
 export NODERED_CREDENTIAL_SECRET="$(cat "$SECRET_FILE")"
 export NODERED_LOG_LEVEL="${NODERED_LOG_LEVEL:-info}"
 
+# --- 2b. tool inlet: socket + custom node ---
+# The bridge binds this socket; the "darude call" flow node connects to it
+# to invoke powerboxed caps. Both read the same env var.
+export DARUDE_NODERED_TOOL_SOCK="$NODERED_USER_DIR/darude-tool.sock"
+# Make the "darude call" node discoverable as an installed module (the
+# standard userDir/node_modules mechanism).
+mkdir -p "$NODERED_USER_DIR/node_modules"
+ln -sfn "$APP/darude-node" "$NODERED_USER_DIR/node_modules/node-red-contrib-darude"
+
 # --- 3. launch Node-RED ---
 # --settings points at the darude integration; --userDir keeps all state
 # in the grain. node-red reads HTTPS_PROXY from the environment for its

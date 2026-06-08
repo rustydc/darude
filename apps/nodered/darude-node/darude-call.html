@@ -1,0 +1,94 @@
+<!--
+  "darude call" node editor UI. The Cap + Method fields are populated from
+  the live set of caps offered into this grain (GET admin /darude/caps);
+  both fall back to free text so a flow can also drive them from a message.
+-->
+<script type="text/javascript">
+  RED.nodes.registerType("darude call", {
+    category: "function",
+    color: "#87CEEB",
+    defaults: {
+      name: { value: "" },
+      cap: { value: "" },
+      method: { value: "" },
+    },
+    inputs: 1,
+    outputs: 1,
+    icon: "font-awesome/fa-plug",
+    label: function () {
+      return this.name || ("darude: " + (this.cap || "?") + "." + (this.method || "?"));
+    },
+    oneditprepare: function () {
+      var node = this;
+      var $cap = $("#node-input-cap");
+      var $method = $("#node-input-method");
+      var tools = [];
+
+      function refreshMethods() {
+        var sel = $cap.val();
+        var entry = tools.find(function (t) { return t.handle === sel; });
+        var methods = entry ? entry.methods.map(function (m) { return m.name; }) : [];
+        // Rebuild the method datalist.
+        var $dl = $("#darude-method-list");
+        $dl.empty();
+        methods.forEach(function (m) { $dl.append($("<option>").val(m)); });
+      }
+
+      $.getJSON("darude/caps", function (data) {
+        tools = data || [];
+        var $dl = $("#darude-cap-list");
+        $dl.empty();
+        tools.forEach(function (t) {
+          $dl.append($("<option>").val(t.handle).text(t.handle + " (" + t.iface + ")"));
+        });
+        refreshMethods();
+      });
+
+      $cap.on("input change", refreshMethods);
+    },
+  });
+</script>
+
+<script type="text/html" data-template-name="darude call">
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-cap"><i class="fa fa-plug"></i> Cap</label>
+    <input type="text" id="node-input-cap" list="darude-cap-list" placeholder="offered cap handle" />
+    <datalist id="darude-cap-list"></datalist>
+  </div>
+  <div class="form-row">
+    <label for="node-input-method"><i class="fa fa-cog"></i> Method</label>
+    <input type="text" id="node-input-method" list="darude-method-list" placeholder="method name" />
+    <datalist id="darude-method-list"></datalist>
+  </div>
+  <div class="form-tips">
+    Leave Cap/Method blank to drive them from <code>msg.cap</code> /
+    <code>msg.method</code>. Method arguments come from <code>msg.args</code>
+    (or <code>msg.payload</code> if it's an object). The result is placed on
+    <code>msg.payload</code>.
+  </div>
+</script>
+
+<script type="text/html" data-help-name="darude call">
+  <p>Calls a darude capability that the grain owner has powerboxed into this
+  Node-RED grain — no API key, URL, or stored secret. The capability is
+  dispatched by the <code>nodered-bridge</code>, so every call flows through
+  the broker membrane (audited, revocable).</p>
+  <h3>Inputs</h3>
+  <dl class="message-properties">
+    <dt class="optional">payload <span class="property-type">object</span></dt>
+    <dd>Method arguments (when <code>msg.args</code> is unset).</dd>
+    <dt class="optional">cap / method <span class="property-type">string</span></dt>
+    <dd>Override the configured cap handle / method per message.</dd>
+  </dl>
+  <h3>Outputs</h3>
+  <dl class="message-properties">
+    <dt>payload</dt>
+    <dd>The call result as a JSON value.</dd>
+  </dl>
+  <p>Pick from the caps currently offered into this grain, or type a handle
+  to bind one a message will supply.</p>
+</script>

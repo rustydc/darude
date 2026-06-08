@@ -1,0 +1,13 @@
+{
+  "name": "node-red-contrib-darude",
+  "version": "0.1.0",
+  "type": "commonjs",
+  "description": "Call darude capabilities offered into this grain from a flow — no stored secrets.",
+  "keywords": ["node-red", "darude"],
+  "license": "Apache-2.0",
+  "node-red": {
+    "nodes": {
+      "darude-call": "darude-call.js"
+    }
+  }
+}

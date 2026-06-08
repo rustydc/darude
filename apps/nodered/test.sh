@@ -12,8 +12,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "nodered-test: syntax-checking settings.cjs ..."
+echo "nodered-test: syntax-checking settings.cjs + the darude-call node ..."
 node --check settings.cjs
+node --check darude-node/darude-call.js
+node -e 'JSON.parse(require("fs").readFileSync("darude-node/package.json","utf8"))' \
+  && echo "nodered-test: darude-node/package.json is valid JSON"
 
 echo "nodered-test: exercising DarudeStrategy auth mapping ..."
 node -e '
