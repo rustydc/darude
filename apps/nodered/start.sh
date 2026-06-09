@@ -68,6 +68,19 @@ export DARUDE_NODERED_TOOL_SOCK="$NODERED_USER_DIR/darude-tool.sock"
 mkdir -p "$NODERED_USER_DIR/node_modules"
 ln -sfn "$APP/darude-node" "$NODERED_USER_DIR/node_modules/node-red-contrib-darude"
 
+# Per-cap palette nodes. The bridge persists the offered-cap catalog to this
+# file when caps arrive (accept_cap); we regenerate one Node-RED node per cap
+# from the LAST-known catalog before Node-RED loads. Node-RED registers
+# palette types at load, so this refreshes on grain restart: powerbox a cap,
+# restart the grain, and its node appears (on restart the bridge re-persists
+# the catalog, and platformd replays the offers, before this runs next time).
+# The generic "darude call" node above stays as a catch-all. Non-fatal: a
+# generation hiccup just means no per-cap nodes this launch.
+export DARUDE_NODERED_CAPS_FILE="$NODERED_USER_DIR/.darude-caps.json"
+node "$APP/gen-cap-nodes.cjs" "$DARUDE_NODERED_CAPS_FILE" \
+  "$NODERED_USER_DIR/node_modules/node-red-contrib-darude-caps" \
+  || echo "nodered: per-cap node generation failed; continuing" >&2
+
 # --- 3. launch Node-RED ---
 # --settings points at the darude integration; --userDir keeps all state
 # in the grain. node-red reads HTTPS_PROXY from the environment for its

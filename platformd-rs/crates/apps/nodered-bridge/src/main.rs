@@ -169,7 +169,27 @@ impl Inner {
             tools = ?by_handle.keys().collect::<Vec<_>>(),
             "nodered-bridge: tool registry rebuilt"
         );
-        *self.registry.borrow_mut() = Some(Rc::new(ToolRegistry { cache, by_handle }));
+        let registry = Rc::new(ToolRegistry { cache, by_handle });
+        // Persist the cap catalog so the grain's start.sh can (re)generate
+        // one Node-RED palette node per offered cap on the next launch. Same
+        // {handle,iface,label,methods:[{name,params}]} shape `describe`
+        // serves; gen-cap-nodes.js turns it into a node module. Written
+        // atomically (tmp + rename) so a reader never sees a partial file.
+        if let Ok(path) = std::env::var("DARUDE_NODERED_CAPS_FILE") {
+            let catalog = describe_tools(&registry);
+            match serde_json::to_vec_pretty(&catalog) {
+                Ok(bytes) => {
+                    let tmp = format!("{path}.tmp");
+                    if let Err(e) = std::fs::write(&tmp, &bytes)
+                        .and_then(|_| std::fs::rename(&tmp, &path))
+                    {
+                        tracing::warn!("nodered-bridge: write caps file {path}: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("nodered-bridge: serialize caps catalog: {e}"),
+            }
+        }
+        *self.registry.borrow_mut() = Some(registry);
     }
 }
 
