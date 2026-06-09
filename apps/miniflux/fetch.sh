@@ -20,7 +20,8 @@
 # MINIFLUX_VERSION or editing the patch).
 
 set -euo pipefail
-cd "$(dirname "$0")"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
 
 VERSION="${MINIFLUX_VERSION:-2.2.7}"
 REPO="https://github.com/miniflux/v2.git"
@@ -66,7 +67,7 @@ fi
 echo "miniflux: building Go binary..."
 mkdir -p .gocache .gomodcache
 GOFLAGS=-mod=mod GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache" \
-  go build -o ../miniflux .
+  go build -o "$ROOT/dist/miniflux" .
 
-cd "$(dirname "$0")"
+cd "$ROOT"
 echo "miniflux: dist/miniflux ready ($(file -b dist/miniflux | cut -d, -f1))"
