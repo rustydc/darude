@@ -1,0 +1,78 @@
+id: miniflux
+name: Miniflux
+version: 2.2.7
+
+# Miniflux (miniflux/v2) — a minimalist, self-hosted RSS/Atom reader
+# (https://miniflux.app). Packaged as a darude grain: the upstream Go
+# binary (with one trust-header patch) + a bundled PostgreSQL + a Rust
+# bridge that exposes miniflux.v1 over capnp.
+#
+# Why it's in the catalog — egress as a held capability:
+#   Miniflux exists to fetch arbitrary, user-supplied feed URLs from the
+#   open web. Its Go fetcher uses http.ProxyFromEnvironment, so the
+#   HTTPS_PROXY the supervisor injects into every proxied-egress grain
+#   routes EVERY feed poll, discovery probe, and favicon fetch through
+#   the darude per-grain forward proxy — host allowlist, SSRF/metadata-
+#   target blocking, and a `net.egress` audit row per connection. The
+#   grain is in an empty netns; the proxy UDS is its only way out. No
+#   Miniflux config wires this: `requires.net.egress: true` below is the
+#   whole story. (This is the first catalog app whose reason to exist is
+#   outbound network — every other grain runs egress:false.)
+#
+# Grain-per-feed-list: each grain IS one feed list — one Miniflux
+# account, the grain owner's — the direct analog of grist's grain-per-doc
+# (Miniflux has no "one subscription set, many readers" primitive; feeds
+# belong to an account). start.sh pre-creates that account under the
+# owner's handle. Sharing is a darude concern, not a Miniflux ACL — two
+# ways:
+#   - share the grain (route + access): the recipient opens the web UI
+#     and co-views + co-edits the same feed list;
+#   - offer the miniflux.v1 cap: an agent operates on the list with read
+#     vs write taken from the grant's rights (enforced in the bridge).
+# Read/star state is shared across everyone (it's one account).
+#
+# Auth: our patched build trusts X-Darude-Username as a forward-auth
+# header on BOTH the web UI (Miniflux's native AUTH_PROXY_HEADER) and the
+# /v1 API (the darude-trust patch extends it there). No sign-in page, no
+# API keys, no cookies. Two trust entry points, same as every bridge:
+#   - the bridge (capnp side) stamps the owner's handle;
+#   - platformd's reverse proxy (HTTP UI side) injects the accessor's
+#     handle, scrubbing any client-supplied X-Darude-* first.
+# DARUDE_PROXY_USER then pins every authenticated session to the one
+# account, so all collaborators resolve to the same feed list (the proxy
+# still gates WHO may reach the grain).
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+  binds:
+    # Miniflux speaks TLS to feed origins through the proxy; needs the
+    # host trust store to verify them.
+    - /etc/ssl/certs
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: miniflux.v1
+    # read  → list/get feeds, entries, categories; discover.
+    # write → subscribe/unsubscribe, refresh, mark read/unread, star.
+    # The bridge enforces this split; the grant's rights select it.
+    rights: [read, write]
+
+requires:
+  net:
+    # Fetches arbitrary user/agent-supplied feed URLs by design, so it
+    # can't be pinned to a host list — stays `true` (any host). Still
+    # proxied: SSRF/metadata targets are blocked and every fetch is a
+    # net.egress audit row. THIS is the demo.
+    egress: true
+
+# Single-account grain: one bundled Postgres holds the owner's feed
+# list. State (the Postgres data dir) lives under /darude/state;
+# hibernation evicts the whole reader cleanly.
+permissions:
+  - owner
+  - edit
+  - view

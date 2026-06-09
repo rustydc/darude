@@ -4,8 +4,9 @@
 #
 # What this installs:
 #   - System packages: build toolchain, libs, sandboxing tools,
-#     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist), curl /
-#     git / unzip / xxd / socat / bubblewrap / capnp.
+#     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist),
+#     PostgreSQL (miniflux's bundled datastore), curl / git / unzip /
+#     xxd / socat / bubblewrap / capnp.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
 #     gVisor release bucket (sha512-verified), into /usr/local/bin.
 #   - Rust via rustup, then `rustup show` to pin whatever the
@@ -56,7 +57,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc socat java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc socat postgres java python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -98,6 +99,7 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   socat \
   bubblewrap \
   capnproto \
+  postgresql \
   openjdk-8-jre-headless \
   python3 \
   python3-pip \

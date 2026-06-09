@@ -1,0 +1,197 @@
+#!/bin/bash
+# Forgejo launcher inside the darude sandbox.
+#
+# Architecture:
+#
+#   1. Forgejo runs on 127.0.0.1:3000 backed by SQLite (one file under
+#      /darude/state) — grain-per-repo is small, so no separate DB
+#      process is needed (contrast miniflux's bundled Postgres). The DB,
+#      repositories, and app.ini all live in the grain's persistent state.
+#   2. grain-per-repo: the grain is ONE repository, the owner's,
+#      pre-created at boot. PER-ACCESSOR real users: Forgejo's native
+#      reverse-proxy auth trusts X-Darude-Username on BOTH the web UI and
+#      the API (REVERSE_PROXY_AUTHENTICATION_USER +
+#      ENABLE_REVERSE_PROXY_AUTHENTICATION_API + auto-registration), so
+#      every accessor is their own real Forgejo user. Our authz patch then
+#      reconciles their repo collaborator role from the trusted
+#      X-Darude-Permissions header (read grant → read collaborator, write
+#      → write), so a darude grain-share becomes a real repo grant.
+#   3. forgejo-bridge serves session.sock for capnp forgejo.v1, stamping
+#      the CALLING session's handle + rights on every API call (real
+#      authorship; read/write from the grant, enforced by Forgejo's ACL +
+#      a read-only guard in the bridge).
+#   4. socat bridges http.sock <-> 127.0.0.1:3000 for the HTTP UI;
+#      platformd's reverse proxy injects X-Darude-Username +
+#      X-Darude-Permissions on UI traffic, which Forgejo sees directly.
+#
+# Authority: no secrets, no password login (the registration form is
+# disabled and sign-in requires the proxy identity). egress:false — a
+# forge holds code, not outbound fetches; everything here is loopback.
+
+set -e
+
+APP=/darude/workspace/apps/forgejo
+FORGEJO_BIN="$APP/dist/forgejo"
+FORGEJO_BRIDGE=/darude/workspace/platformd-rs/target/release/forgejo-bridge
+PORT=3000
+
+OWNER="${DARUDE_GRAIN_OWNER:-owner}"
+REPO="${DARUDE_GRAIN_REPO:-repo}"
+export DARUDE_GRAIN_OWNER="$OWNER" DARUDE_GRAIN_REPO="$REPO"
+
+STATE=/darude/state
+WORK_DIR="$STATE/forgejo"
+APPINI="$WORK_DIR/app.ini"
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "forgejo: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -x "$FORGEJO_BIN" ]; then
+  echo "forgejo: binary missing at $FORGEJO_BIN. Run 'apps/forgejo/fetch.sh'." >&2
+  exit 1
+fi
+if [ ! -x "$FORGEJO_BRIDGE" ]; then
+  echo "forgejo: bridge binary missing at $FORGEJO_BRIDGE." >&2
+  echo "forgejo: (run 'cd platformd-rs && cargo build --release -p darude-forgejo-bridge')" >&2
+  exit 1
+fi
+
+# --- 1. lo up ---
+/sbin/ip link set lo up
+
+mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
+
+FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
+
+# --- 2. generate app.ini on first boot ---
+# INSTALL_LOCK skips the web installer. SECRET_KEY / INTERNAL_TOKEN are
+# generated once and persisted. The reverse-proxy auth block is the whole
+# darude trust wiring; DISABLE_REGISTRATION + REQUIRE_SIGNIN_VIEW mean the
+# only way in is the platform-injected identity header.
+if [ ! -f "$APPINI" ]; then
+  echo "forgejo: writing app.ini (first boot) ..."
+  SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY)"
+  INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN)"
+  ROOT_URL="http://localhost:$PORT/"
+  if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
+    ROOT_URL="https://$DARUDE_GRAIN_HOST/"
+  fi
+  cat > "$APPINI" <<EOF
+APP_NAME = darude forge
+RUN_USER = $(id -un)
+RUN_MODE = prod
+WORK_PATH = $WORK_DIR
+
+[server]
+PROTOCOL = http
+HTTP_ADDR = 127.0.0.1
+HTTP_PORT = $PORT
+ROOT_URL = $ROOT_URL
+APP_DATA_PATH = $WORK_DIR/data
+DISABLE_SSH = true
+START_SSH_SERVER = false
+OFFLINE_MODE = true
+LFS_START_SERVER = false
+
+[database]
+DB_TYPE = sqlite3
+PATH = $WORK_DIR/data/forgejo.db
+SQLITE_JOURNAL_MODE = WAL
+
+[repository]
+ROOT = $WORK_DIR/repositories
+DEFAULT_BRANCH = main
+
+[security]
+INSTALL_LOCK = true
+SECRET_KEY = $SECRET_KEY
+INTERNAL_TOKEN = $INTERNAL_TOKEN
+REVERSE_PROXY_AUTHENTICATION_USER = X-Darude-Username
+REVERSE_PROXY_TRUSTED_PROXIES = 127.0.0.0/8,::1/128
+
+[service]
+DISABLE_REGISTRATION = true
+SHOW_REGISTRATION_BUTTON = false
+REQUIRE_SIGNIN_VIEW = true
+ENABLE_REVERSE_PROXY_AUTHENTICATION = true
+ENABLE_REVERSE_PROXY_AUTHENTICATION_API = true
+ENABLE_REVERSE_PROXY_AUTO_REGISTRATION = true
+ENABLE_BASIC_AUTHENTICATION = false
+
+[openid]
+ENABLE_OPENID_SIGNIN = false
+ENABLE_OPENID_SIGNUP = false
+
+[session]
+PROVIDER = file
+
+[mailer]
+ENABLED = false
+
+[log]
+MODE = console
+LEVEL = ${FORGEJO_LOG_LEVEL:-info}
+ROOT_PATH = $WORK_DIR/log
+EOF
+fi
+
+# --- 3. migrate DB (idempotent) ---
+FORGEJO migrate >/dev/null
+
+# --- 4. pre-create the owner admin (idempotent) ---
+# Password is required by the command but never used (proxy-only auth);
+# a throwaway random value satisfies the length check.
+ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
+FORGEJO admin user create \
+  --admin --username "$OWNER" --password "$ADMIN_PW" \
+  --email "$OWNER@darude.local" --must-change-password=false \
+  >/dev/null 2>&1 || true
+
+# --- 5. launch forgejo web ---
+FORGEJO web &
+FORGEJO_PID=$!
+
+for i in $(seq 1 120); do
+  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $FORGEJO_PID 2>/dev/null; then
+    echo "forgejo: process exited before binding :$PORT" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# --- 6. pre-create the grain repo (idempotent) ---
+# Authenticated as the owner via the same trust header the API honors.
+# auto_init gives it an initial commit + default branch so the bridge's
+# read methods work immediately. A 201 creates; a 409 (already exists) is
+# fine.
+if ! curl -fsS -H "X-Darude-Username: $OWNER" \
+      "http://127.0.0.1:$PORT/api/v1/repos/$OWNER/$REPO" >/dev/null 2>&1; then
+  echo "forgejo: creating grain repo $OWNER/$REPO ..."
+  curl -fsS -X POST \
+    -H "X-Darude-Username: $OWNER" -H "Content-Type: application/json" \
+    "http://127.0.0.1:$PORT/api/v1/user/repos" \
+    -d "{\"name\":\"$REPO\",\"private\":true,\"auto_init\":true,\"default_branch\":\"main\"}" \
+    >/dev/null 2>&1 || echo "forgejo: repo create returned non-2xx (may already exist)" >&2
+fi
+
+# --- 7. launch forgejo-bridge ---
+"$FORGEJO_BRIDGE" &
+BRIDGE_PID=$!
+
+# --- 8. socat UDS<->TCP for the HTTP UI ---
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+cleanup() {
+  kill $FORGEJO_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
+}
+trap cleanup EXIT
+
+wait -n $FORGEJO_PID $BRIDGE_PID $SOCAT_PID

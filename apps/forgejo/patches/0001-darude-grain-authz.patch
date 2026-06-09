@@ -1,0 +1,122 @@
+diff --git a/services/auth/method/darude_grain.go b/services/auth/method/darude_grain.go
+new file mode 100644
+index 0000000..5c16354
+--- /dev/null
++++ b/services/auth/method/darude_grain.go
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: MIT
++//
++// darude grain-per-repo authorization.
++//
++// In darude, a Forgejo grain is ONE repository — the grain owner's. The
++// platform's reverse proxy authenticates every accessor (their handle
++// arrives in setting.ReverseProxyAuthUser, which Forgejo's native
++// reverse-proxy auth already trusts and auto-registers) AND hands us the
++// accessor's grant rights in a trusted `X-Darude-Permissions` header:
++// "owner", "read", "write", or "read,write".
++//
++// Authentication alone isn't enough: a freshly auto-registered accessor
++// is not a collaborator on the owner's private repo, so they'd 404. This
++// reconciles their repo collaborator role from that trusted header on
++// every authenticated request, turning a darude grain-share into a real
++// Forgejo repo grant — read grant → read collaborator (can clone/browse,
++// can't push), write grant → write collaborator. The platform proxy
++// scrubs any client-supplied X-Darude-* first, so the header is
++// authoritative; it still gates WHO may reach the grain at all, this only
++// fixes WHAT they may do inside it.
++//
++// Gated entirely on DARUDE_GRAIN_OWNER + DARUDE_GRAIN_REPO: unset (a
++// normal Forgejo deployment) makes this a no-op, preserving upstream
++// behavior exactly.
++
++package method
++
++import (
++	"net/http"
++	"os"
++	"strings"
++
++	"forgejo.org/models/perm"
++	repo_model "forgejo.org/models/repo"
++	user_model "forgejo.org/models/user"
++	"forgejo.org/modules/log"
++	repo_module "forgejo.org/modules/repository"
++)
++
++// DarudePermissionsHeader is the trusted header the platformd reverse
++// proxy stamps with the accessor's grant rights (comma-joined).
++const DarudePermissionsHeader = "X-Darude-Permissions"
++
++// darudeGrainAccessMode maps the comma-joined X-Darude-Permissions value
++// onto a Forgejo repo access mode. write/owner → Write, read → Read,
++// anything else (including empty) → None (no reconciliation performed).
++func darudeGrainAccessMode(perms string) perm.AccessMode {
++	has := func(want string) bool {
++		for _, p := range strings.Split(perms, ",") {
++			if strings.EqualFold(strings.TrimSpace(p), want) {
++				return true
++			}
++		}
++		return false
++	}
++	switch {
++	case has("write") || has("owner"):
++		return perm.AccessModeWrite
++	case has("read"):
++		return perm.AccessModeRead
++	default:
++		return perm.AccessModeNone
++	}
++}
++
++// reconcileDarudeGrainAccess ensures the authenticated accessor holds the
++// collaborator role on the grain repo that matches their grant rights.
++// No-op outside a darude grain (env unset) or for the owner (who already
++// owns the repo). Best-effort: failures are logged, never block auth.
++func reconcileDarudeGrainAccess(req *http.Request, user *user_model.User) {
++	owner := os.Getenv("DARUDE_GRAIN_OWNER")
++	repoName := os.Getenv("DARUDE_GRAIN_REPO")
++	if owner == "" || repoName == "" || user == nil {
++		return // not a darude grain-per-repo deployment
++	}
++	if strings.EqualFold(user.Name, owner) {
++		return // the owner already owns the repo; nothing to grant
++	}
++
++	mode := darudeGrainAccessMode(req.Header.Get(DarudePermissionsHeader))
++	if mode == perm.AccessModeNone {
++		return // no read/write granted — leave them without repo access
++	}
++
++	ctx := req.Context()
++	repo, err := repo_model.GetRepositoryByOwnerAndName(ctx, owner, repoName)
++	if err != nil {
++		log.Error("darude grain: lookup %s/%s: %v", owner, repoName, err)
++		return
++	}
++	// AddCollaborator is idempotent (no-op if already present) and seeds
++	// at Write; ChangeCollaborationAccessMode then pins the exact mode and
++	// no-ops when it already matches, so steady state is read-only checks.
++	if err := repo_module.AddCollaborator(ctx, repo, user); err != nil {
++		log.Error("darude grain: add collaborator %s on %s/%s: %v", user.Name, owner, repoName, err)
++		return
++	}
++	if err := repo_model.ChangeCollaborationAccessMode(ctx, repo, user.ID, mode); err != nil {
++		log.Error("darude grain: set access mode for %s on %s/%s: %v", user.Name, owner, repoName, err)
++	}
++}
+diff --git a/services/auth/method/reverseproxy.go b/services/auth/method/reverseproxy.go
+index 483f7ed..c5da4a4 100644
+--- a/services/auth/method/reverseproxy.go
++++ b/services/auth/method/reverseproxy.go
+@@ -128,6 +128,10 @@ func (r *ReverseProxy) Verify(req *http.Request, w http.ResponseWriter, sess aut
+ 		}
+ 	}
+ 
++	// darude: reconcile the accessor's grain-repo collaborator role from
++	// the trusted X-Darude-Permissions header (no-op outside a grain).
++	reconcileDarudeGrainAccess(req, user)
++
+ 	log.Trace("ReverseProxy Authorization: Logged in user %-v", user)
+ 	return &auth.AuthenticationSuccess{Result: &reverseProxyAuthenticationResult{user: user}}
+ }

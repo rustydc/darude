@@ -1,0 +1,865 @@
+// Node-RED bridge — capnp-rpc <-> Node-RED Admin API.
+//
+// Trust posture (per-accessor real users, NO core patch):
+// Node-RED's settings.js configures header-token auth — a `tokens` +
+// `tokenHeader` ("x-darude-username") pair on the Admin API, and a
+// header Passport strategy for the editor. So this bridge's whole job is:
+//
+//   serve session.sock for capnp nodered.v1, and stamp
+//   `X-Darude-Username: <session principal>` on every Admin API call.
+//
+// Node-RED's `tokens` function grants those API calls full runtime
+// permission; read-vs-write is enforced HERE, in the bridge
+// (can_write, from the grant's rights), exactly like the miniflux and
+// forgejo bridges. The editor (HTTP UI) doesn't pass through here:
+// start.sh socats http.sock <-> nodered:1880 and the platformd proxy
+// injects the identity + permission headers, which the editor strategy
+// reads.
+//
+// Flow data is Node-RED's own JSON, passed through verbatim as Text.
+//
+// Egress: the bridge's loopback calls to Node-RED use a `.no_proxy()`
+// client. Node-RED's OWN outbound (HTTP Request nodes) ride the
+// HTTPS_PROXY the supervisor injects — that's the egress demo, and it
+// happens on the Node-RED side, not here.
+
+use anyhow::{anyhow, Context as _, Result};
+use capnp::capability::{FromClientHook, Promise};
+use capnp::introspect::TypeVariant;
+use capnp::private::capability::ClientHook;
+use capnp::schema::StructSchema;
+use capnp_rpc::pry;
+use darude_runtime::accept_cap;
+use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
+use darude_runtime::json_value::{json_to_value, value_to_json};
+use darude_runtime::nodered_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::tool_names::{interface_label, HandleAllocator};
+use serde::Deserialize;
+use serde_json::{json, Value as Json};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+const NODERED_BASE: &str = "http://127.0.0.1:1880";
+const USER_HEADER: &str = "X-Darude-Username";
+const ANON_USER: &str = "anonymous";
+
+struct Inner {
+    http: reqwest::Client,
+    /// Caps a "darude call" flow node may reach, offered into this grain
+    /// over `accept_cap.v1` (the same tool-inlet channel grist uses for
+    /// `=CALL(...)` formulas). Each accepted cap is an `OpaqueCap`
+    /// carrying its interface id + CGR schema bytes, so the bridge
+    /// introspects + dispatches it generically — nothing about the offered
+    /// interface is known at compile or manifest time.
+    ///
+    /// `stash` is the source of truth (deduped on (interface_id, label));
+    /// `registry` is the introspected view the dispatcher reads, rebuilt
+    /// on every accept. The dispatcher clones an `Rc` snapshot before any
+    /// await so it never holds the `RefCell` borrow across one.
+    stash: RefCell<Vec<StashedTool>>,
+    registry: RefCell<Option<Rc<ToolRegistry>>>,
+}
+
+impl Inner {
+    fn new() -> Result<Self> {
+        // no_proxy(): the bridge talks to Node-RED on loopback. Only
+        // Node-RED's own HTTP Request nodes should see HTTPS_PROXY.
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        Ok(Self {
+            http,
+            stash: RefCell::new(Vec::new()),
+            registry: RefCell::new(None),
+        })
+    }
+
+    /// Record a cap offered over `accept_cap.v1`, then rebuild the
+    /// registry. Dedups on (interface_id, label): the platform replays
+    /// every auto-offer grant on each Ready transition, so the freshest
+    /// hook wins.
+    fn accept_tool(
+        &self,
+        interface_id: u64,
+        label: String,
+        schema: Vec<u8>,
+        hook: Box<dyn ClientHook>,
+    ) {
+        {
+            let mut stash = self.stash.borrow_mut();
+            let entry = StashedTool { interface_id, label, schema, hook };
+            match stash
+                .iter()
+                .position(|s| s.interface_id == entry.interface_id && s.label == entry.label)
+            {
+                Some(i) => stash[i] = entry,
+                None => stash.push(entry),
+            }
+        }
+        self.rebuild_tools();
+    }
+
+    /// Rebuild the introspected `ToolRegistry` from the current stash,
+    /// keyed by **handle** (a safe form of the offer label, qualified by
+    /// interface when several caps share a base name). Mirrors the grist
+    /// bridge's rebuild_tools.
+    fn rebuild_tools(&self) {
+        let cache = SchemaCache::new();
+        struct Resolved {
+            interface_id: u64,
+            interface_name: String,
+            label: String,
+            iface: InterfaceInfo,
+            hook: Box<dyn ClientHook>,
+        }
+        let mut resolved: Vec<Resolved> = Vec::new();
+        for t in self.stash.borrow().iter() {
+            // Prefer the inline CGR; fall back to the wire registry for
+            // built-in interfaces (sender may omit schema on re-send).
+            let loaded = if !t.schema.is_empty() {
+                cache.load(&t.schema)
+            } else if let Some(bytes) = darude_wire::schema_for_interface_id(t.interface_id) {
+                cache.load(bytes)
+            } else {
+                Err(anyhow!("no schema for interface {:#x}", t.interface_id))
+            };
+            if let Err(e) = loaded {
+                tracing::warn!(iface = format!("{:#x}", t.interface_id), "nodered-bridge: load tool schema: {e}");
+                continue;
+            }
+            let iface = match cache.interface(t.interface_id) {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::warn!(iface = format!("{:#x}", t.interface_id), "nodered-bridge: introspect tool: {e}");
+                    continue;
+                }
+            };
+            let interface_name = interface_label(&cache, t.interface_id);
+            resolved.push(Resolved {
+                interface_id: t.interface_id,
+                interface_name,
+                label: t.label.clone(),
+                iface,
+                hook: t.hook.add_ref(),
+            });
+        }
+
+        let items: Vec<(Option<&str>, u64)> = resolved
+            .iter()
+            .map(|r| ((!r.label.is_empty()).then_some(r.label.as_str()), r.interface_id))
+            .collect();
+        let (_alloc, handles) = HandleAllocator::from_batch(&items, &cache);
+
+        let mut by_handle: HashMap<String, ToolEntry> = HashMap::new();
+        for (r, handle) in resolved.into_iter().zip(handles) {
+            by_handle.insert(
+                handle.clone(),
+                ToolEntry {
+                    handle,
+                    interface_id: r.interface_id,
+                    interface_name: r.interface_name,
+                    label: r.label,
+                    iface: r.iface,
+                    hook: r.hook,
+                },
+            );
+        }
+        tracing::info!(
+            tools = ?by_handle.keys().collect::<Vec<_>>(),
+            "nodered-bridge: tool registry rebuilt"
+        );
+        *self.registry.borrow_mut() = Some(Rc::new(ToolRegistry { cache, by_handle }));
+    }
+}
+
+/// One offered cap, as it arrived on `accept_cap.v1.accept`.
+struct StashedTool {
+    interface_id: u64,
+    label: String,
+    schema: Vec<u8>,
+    hook: Box<dyn ClientHook>,
+}
+
+/// The caps a flow node can reach, keyed by handle. One `SchemaCache`
+/// backs every entry's introspected schemas.
+struct ToolRegistry {
+    cache: SchemaCache,
+    by_handle: HashMap<String, ToolEntry>,
+}
+
+struct ToolEntry {
+    handle: String,
+    interface_id: u64,
+    interface_name: String,
+    label: String,
+    iface: InterfaceInfo,
+    hook: Box<dyn ClientHook>,
+}
+
+/// `accept_cap.v1` server: the grain's tool inlet. Each `accept` stashes
+/// one offered cap and rebuilds the registry.
+struct AcceptToolsImpl {
+    inner: Rc<Inner>,
+}
+
+impl accept_cap::Server for AcceptToolsImpl {
+    fn accept(
+        &mut self,
+        params: accept_cap::AcceptParams,
+        _: accept_cap::AcceptResults,
+    ) -> Promise<(), capnp::Error> {
+        let oc = pry!(pry!(params.get()).get_cap());
+        let interface_id = oc.get_interface_id();
+        let label = pry!(pry!(oc.get_label()).to_str()).to_string();
+        let schema = pry!(oc.get_schema()).to_vec();
+        let carrier: accept_cap::Client = pry!(oc.get_cap().get_as_capability());
+        let hook = carrier.into_client_hook();
+        tracing::info!(
+            iface = format!("{interface_id:#x}"), %label, schema_len = schema.len(),
+            "nodered-bridge: accepted tool cap"
+        );
+        self.inner.accept_tool(interface_id, label, schema, hook);
+        Promise::ok(())
+    }
+}
+
+/// One nodered.v1 capability. `principal` is stamped on X-Darude-Username
+/// (the calling session's handle); `can_write` is the grant's read/write
+/// split, frozen at handshake.
+struct NoderedBridge {
+    inner: Rc<Inner>,
+    principal: String,
+    can_write: bool,
+}
+
+impl NoderedBridge {
+    fn deny_if_readonly(&self) -> Option<capnp::Error> {
+        if self.can_write {
+            None
+        } else {
+            Some(capnp::Error::failed(
+                "nodered: read-only cap — this method needs the `write` right".into(),
+            ))
+        }
+    }
+
+    /// GET `url`, returning the response body text.
+    async fn get_text(
+        inner: &Inner,
+        principal: &str,
+        url: String,
+        ctx: &str,
+    ) -> Result<String, capnp::Error> {
+        inner
+            .http
+            .get(&url)
+            .header(USER_HEADER, principal)
+            .header("Node-RED-API-Version", "v1")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| capnp::Error::failed(format!("nodered {ctx}: {e}")))?
+            .text()
+            .await
+            .map_err(|e| capnp::Error::failed(format!("nodered {ctx} read: {e}")))
+    }
+}
+
+/// Build a Node-RED context URL from a scope ("global" | "flow:<id>" |
+/// "node:<id>") and an optional key.
+fn context_url(scope: &str, key: &str) -> String {
+    let path = if scope == "global" {
+        "global".to_string()
+    } else if let Some(id) = scope.strip_prefix("flow:") {
+        format!("flow/{id}")
+    } else if let Some(id) = scope.strip_prefix("node:") {
+        format!("node/{id}")
+    } else {
+        scope.to_string()
+    };
+    let mut url = format!("{NODERED_BASE}/context/{path}");
+    if !key.is_empty() {
+        url.push('/');
+        url.push_str(key);
+    }
+    url
+}
+
+impl nodered_v1::Server for NoderedBridge {
+    // === Flows ===
+
+    fn get_flows(
+        &mut self,
+        _params: nodered_v1::GetFlowsParams,
+        mut results: nodered_v1::GetFlowsResults,
+    ) -> Promise<(), capnp::Error> {
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body = NoderedBridge::get_text(
+                &inner,
+                &principal,
+                format!("{NODERED_BASE}/flows"),
+                "getFlows",
+            )
+            .await?;
+            results.get().set_flows_json(&body);
+            Ok(())
+        })
+    }
+
+    fn deploy_flows(
+        &mut self,
+        params: nodered_v1::DeployFlowsParams,
+        _results: nodered_v1::DeployFlowsResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let p = pry!(params.get());
+        let flows_json = pry!(pry!(p.get_flows_json()).to_str()).to_string();
+        let deployment_type = match pry!(pry!(p.get_deployment_type()).to_str()) {
+            "" => "full".to_string(),
+            d => d.to_string(),
+        };
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .post(format!("{NODERED_BASE}/flows"))
+                .header(USER_HEADER, &principal)
+                .header("Node-RED-API-Version", "v1")
+                .header("Node-RED-Deployment-Type", deployment_type)
+                .header("content-type", "application/json")
+                .body(flows_json)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("nodered deployFlows: {e}")))?;
+            Ok(())
+        })
+    }
+
+    fn get_flow(
+        &mut self,
+        params: nodered_v1::GetFlowParams,
+        mut results: nodered_v1::GetFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body = NoderedBridge::get_text(
+                &inner,
+                &principal,
+                format!("{NODERED_BASE}/flow/{id}"),
+                "getFlow",
+            )
+            .await?;
+            results.get().set_flow_json(&body);
+            Ok(())
+        })
+    }
+
+    fn create_flow(
+        &mut self,
+        params: nodered_v1::CreateFlowParams,
+        mut results: nodered_v1::CreateFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let flow_json = pry!(pry!(pry!(params.get()).get_flow_json()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body = inner
+                .http
+                .post(format!("{NODERED_BASE}/flow"))
+                .header(USER_HEADER, &principal)
+                .header("content-type", "application/json")
+                .body(flow_json)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("nodered createFlow: {e}")))?
+                .text()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("nodered createFlow read: {e}")))?;
+            // Response is { id, ... } — pull out the new flow's id.
+            let id = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|i| i.as_str().map(String::from)))
+                .unwrap_or_default();
+            results.get().set_id(&id);
+            Ok(())
+        })
+    }
+
+    fn update_flow(
+        &mut self,
+        params: nodered_v1::UpdateFlowParams,
+        _results: nodered_v1::UpdateFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_id()).to_str()).to_string();
+        let flow_json = pry!(pry!(p.get_flow_json()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .put(format!("{NODERED_BASE}/flow/{id}"))
+                .header(USER_HEADER, &principal)
+                .header("content-type", "application/json")
+                .body(flow_json)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("nodered updateFlow: {e}")))?;
+            Ok(())
+        })
+    }
+
+    fn delete_flow(
+        &mut self,
+        params: nodered_v1::DeleteFlowParams,
+        _results: nodered_v1::DeleteFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .delete(format!("{NODERED_BASE}/flow/{id}"))
+                .header(USER_HEADER, &principal)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("nodered deleteFlow: {e}")))?;
+            Ok(())
+        })
+    }
+
+    // === Runtime introspection ===
+
+    fn list_nodes(
+        &mut self,
+        _params: nodered_v1::ListNodesParams,
+        mut results: nodered_v1::ListNodesResults,
+    ) -> Promise<(), capnp::Error> {
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body = NoderedBridge::get_text(
+                &inner,
+                &principal,
+                format!("{NODERED_BASE}/nodes"),
+                "listNodes",
+            )
+            .await?;
+            results.get().set_nodes_json(&body);
+            Ok(())
+        })
+    }
+
+    fn get_settings(
+        &mut self,
+        _params: nodered_v1::GetSettingsParams,
+        mut results: nodered_v1::GetSettingsResults,
+    ) -> Promise<(), capnp::Error> {
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body = NoderedBridge::get_text(
+                &inner,
+                &principal,
+                format!("{NODERED_BASE}/settings"),
+                "getSettings",
+            )
+            .await?;
+            results.get().set_settings_json(&body);
+            Ok(())
+        })
+    }
+
+    // === Context ===
+
+    fn get_context(
+        &mut self,
+        params: nodered_v1::GetContextParams,
+        mut results: nodered_v1::GetContextResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let scope = pry!(pry!(p.get_scope()).to_str()).to_string();
+        let key = pry!(pry!(p.get_key()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let body =
+                NoderedBridge::get_text(&inner, &principal, context_url(&scope, &key), "getContext")
+                    .await?;
+            results.get().set_value_json(&body);
+            Ok(())
+        })
+    }
+
+    fn delete_context(
+        &mut self,
+        params: nodered_v1::DeleteContextParams,
+        _results: nodered_v1::DeleteContextResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let p = pry!(params.get());
+        let scope = pry!(pry!(p.get_scope()).to_str()).to_string();
+        let key = pry!(pry!(p.get_key()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .delete(context_url(&scope, &key))
+                .header(USER_HEADER, &principal)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("nodered deleteContext: {e}")))?;
+            Ok(())
+        })
+    }
+
+    // === Invoking flows ===
+
+    fn call_endpoint(
+        &mut self,
+        params: nodered_v1::CallEndpointParams,
+        mut results: nodered_v1::CallEndpointResults,
+    ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
+        let req = pry!(pry!(params.get()).get_req());
+        let method = match pry!(pry!(req.get_method()).to_str()) {
+            "" => "GET".to_string(),
+            m => m.to_uppercase(),
+        };
+        let path = pry!(pry!(req.get_path()).to_str()).to_string();
+        let body = pry!(pry!(req.get_body()).to_str()).to_string();
+        let content_type = match pry!(pry!(req.get_content_type()).to_str()) {
+            "" => "application/json".to_string(),
+            c => c.to_string(),
+        };
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        Promise::from_future(async move {
+            let m = reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|e| capnp::Error::failed(format!("nodered callEndpoint method: {e}")))?;
+            let url = if path.starts_with('/') {
+                format!("{NODERED_BASE}{path}")
+            } else {
+                format!("{NODERED_BASE}/{path}")
+            };
+            let mut rb = inner.http.request(m, url).header(USER_HEADER, &principal);
+            if !body.is_empty() {
+                rb = rb.header("content-type", content_type).body(body);
+            }
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("nodered callEndpoint: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("nodered callEndpoint read: {e}")))?;
+            let mut out = results.get().init_resp();
+            out.set_status(status);
+            out.set_body(&text);
+            Ok(())
+        })
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let inner = Rc::new(Inner::new()?);
+
+        // Tool inlet socket (optional; start.sh sets the path). The
+        // "darude call" Node-RED node connects here and speaks
+        // newline-JSON: `{"op":"describe"}` lists offered caps + methods,
+        // `{"handle","method","args"}` dispatches one call. Spawned on the
+        // LocalSet so cap dispatch (!Send) shares the bridge's thread with
+        // serve_sessions.
+        if let Ok(sock) = std::env::var("DARUDE_NODERED_TOOL_SOCK") {
+            let inner = inner.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = serve_tool_socket(inner, PathBuf::from(sock)).await {
+                    tracing::error!("nodered-bridge: tool socket failed: {e}");
+                }
+            });
+        }
+
+        tracing::info!("nodered-bridge: ready");
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |ctx: SessionContext| {
+                let inner = inner.clone();
+                Box::pin(async move {
+                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    // Stamp the caller's real handle; Node-RED's header-token
+                    // auth resolves it. Read/write is enforced here from the
+                    // grant (Node-RED grants the API call full perms).
+                    let principal = if ctx.principal.username.is_empty() {
+                        ANON_USER.to_string()
+                    } else {
+                        ctx.principal.username.clone()
+                    };
+                    let bridge = NoderedBridge {
+                        inner: inner.clone(),
+                        principal,
+                        can_write,
+                    };
+                    let cap: nodered_v1::Client = capnp_rpc::new_client(bridge);
+                    // Tool inlet: caps offered into this grain arrive here as
+                    // OpaqueCaps and become callable from a flow's "darude
+                    // call" node. Nothing tool-specific is named — whatever
+                    // the user offers is dispatched generically by
+                    // introspecting the schema it carries.
+                    let accept: accept_cap::Client =
+                        capnp_rpc::new_client(AcceptToolsImpl { inner: inner.clone() });
+                    Ok(SessionProvides::new()
+                        .add("nodered.v1", cap.into_client_hook())
+                        .add("accept_cap.v1", accept.into_client_hook()))
+                })
+            });
+        serve_sessions(factory)
+            .await
+            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Tool inlet: generic dispatch against offered caps
+// ---------------------------------------------------------------------
+
+/// One request line on the tool socket: which cap (by handle), which
+/// method, and the args as a JSON object. Schema-directed coercion
+/// happens in `json_to_value` against the method's param schema.
+#[derive(Deserialize)]
+struct ToolCall {
+    handle: String,
+    method: String,
+    #[serde(default)]
+    args: Json,
+}
+
+/// Dispatch one tool call against the registry and return the result as
+/// JSON. Generic over the interface: looks the method up in the
+/// introspected schema, marshals args in, calls through the live cap
+/// (which traverses the broker membrane), marshals the result back.
+async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
+    let entry = reg
+        .by_handle
+        .get(&call.handle)
+        .ok_or_else(|| anyhow!("cap `{}` not offered into this grain", call.handle))?;
+    let method = entry
+        .iface
+        .method(&call.method)
+        .ok_or_else(|| anyhow!("`{}` has no method `{}`", call.handle, call.method))?
+        .clone();
+    let param_schema = reg
+        .cache
+        .struct_schema(method.param_type_id)
+        .ok_or_else(|| anyhow!("param schema for `{}` not loaded", call.method))?;
+    let result_schema = reg
+        .cache
+        .struct_schema(method.result_type_id)
+        .ok_or_else(|| anyhow!("result schema for `{}` not loaded", call.method))?;
+
+    let args = if call.args.is_null() { json!({}) } else { call.args.clone() };
+    let arg_value = build_args(param_schema, &args)?;
+    let hook = entry.hook.add_ref();
+    let result = introspect::dynamic_call(
+        &*hook,
+        entry.interface_id,
+        &method,
+        param_schema,
+        result_schema,
+        &arg_value,
+    )
+    .await?;
+    Ok(value_to_json(&unwrap_result(result_schema, result)))
+}
+
+/// Catalog of offered caps + their methods, for the `describe` op the
+/// "darude call" node uses to populate its cap/method dropdowns.
+fn describe_tools(reg: &ToolRegistry) -> Vec<Json> {
+    let mut out: Vec<Json> = reg
+        .by_handle
+        .values()
+        .map(|entry| {
+            let methods: Vec<Json> = entry
+                .iface
+                .methods
+                .iter()
+                .map(|m| json!({ "name": m.name, "params": method_param_names(reg, m) }))
+                .collect();
+            json!({
+                "handle": entry.handle,
+                "iface": entry.interface_name,
+                "label": entry.label,
+                "methods": methods,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a["handle"].as_str().cmp(&b["handle"].as_str()));
+    out
+}
+
+/// The kwarg names for `method`, matching `build_args`: for the
+/// `method (req :T)` shape the names are `T`'s fields; otherwise the param
+/// struct's own fields.
+fn method_param_names(reg: &ToolRegistry, method: &introspect::MethodInfo) -> Vec<String> {
+    let Some(param_schema) = reg.cache.struct_schema(method.param_type_id) else {
+        return Vec::new();
+    };
+    let schema = match single_struct_field(param_schema) {
+        Some((_, inner)) => inner,
+        None => param_schema,
+    };
+    let Ok(fields) = schema.get_non_union_fields() else {
+        return Vec::new();
+    };
+    (0..fields.len())
+        .filter_map(|i| {
+            fields
+                .get(i)
+                .get_proto()
+                .get_name()
+                .ok()
+                .and_then(|n| n.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .collect()
+}
+
+/// Build the param `Value` from a JSON args object. When the method takes
+/// a single inner struct (`method (req :T)`), the args fill that inner
+/// struct; otherwise they map onto the param struct's own fields.
+fn build_args(param_schema: StructSchema, args: &Json) -> Result<Value> {
+    if let Some((field, inner)) = single_struct_field(param_schema) {
+        Ok(Value::struct_of([(field, json_to_value(args, inner)?)]))
+    } else {
+        json_to_value(args, param_schema)
+    }
+}
+
+/// If `schema` is a struct with exactly one field that is itself a struct
+/// (`method (req :T)` / `-> (resp :T)`), return that field's name + inner
+/// schema.
+fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
+    let fields = schema.get_fields().ok()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let f = fields.get(0);
+    if let TypeVariant::Struct(inner) = f.get_type().which() {
+        let name = f.get_proto().get_name().ok()?.to_str().ok()?.to_string();
+        Some((name, inner.into()))
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single-struct-field result (`-> (resp :T)`) to its inner
+/// struct, so callers read result fields directly.
+fn unwrap_result(result_schema: StructSchema, value: Value) -> Value {
+    match single_struct_field(result_schema) {
+        Some((field, _)) => value.get(&field).cloned().unwrap_or(Value::Null),
+        None => value,
+    }
+}
+
+/// Serve the tool socket: newline-delimited JSON, one request per line,
+/// one `{"result":…}` / `{"tools":…}` / `{"error":…}` reply per line.
+/// Lives on the LocalSet alongside serve_sessions so cap calls (!Send)
+/// dispatch on the same thread that owns them.
+async fn serve_tool_socket(inner: Rc<Inner>, path: PathBuf) -> Result<()> {
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path)
+        .with_context(|| format!("bind tool socket at {}", path.display()))?;
+    tracing::info!("nodered-bridge: tool socket listening at {}", path.display());
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let inner = inner.clone();
+        tokio::task::spawn_local(async move {
+            if let Err(e) = handle_tool_conn(inner, stream).await {
+                tracing::warn!("nodered-bridge: tool connection ended: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_tool_conn(inner: Rc<Inner>, stream: tokio::net::UnixStream) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read_half, mut write_half) = stream.into_split();
+    let mut lines = BufReader::new(read_half).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = process_tool_line(&inner, &line).await;
+        let mut buf = serde_json::to_vec(&reply)?;
+        buf.push(b'\n');
+        write_half.write_all(&buf).await?;
+        write_half.flush().await?;
+    }
+    Ok(())
+}
+
+async fn process_tool_line(inner: &Inner, line: &str) -> Json {
+    let v: Json = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": format!("malformed tool line: {e}") }),
+    };
+    // Snapshot the registry (an Rc clone) and drop the borrow before any
+    // await. `describe` is answered even with an empty registry.
+    let reg = inner.registry.borrow().as_ref().cloned();
+    if v.get("op").and_then(Json::as_str) == Some("describe") {
+        let tools = reg.as_deref().map(describe_tools).unwrap_or_default();
+        return json!({ "tools": tools });
+    }
+    let Some(reg) = reg else {
+        return json!({ "error": "no caps offered into this grain yet" });
+    };
+    let call: ToolCall = match serde_json::from_value(v) {
+        Ok(c) => c,
+        Err(e) => return json!({ "error": format!("malformed tool call: {e}") }),
+    };
+    match dispatch_tool(&reg, &call).await {
+        Ok(result) => json!({ "result": result }),
+        Err(e) => json!({ "error": e.to_string() }),
+    }
+}

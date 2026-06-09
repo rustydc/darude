@@ -10,12 +10,18 @@
 # instance's provides registry.
 #
 # Authorization: which packages a Spawn cap can instantiate is
-# determined per-cap, not by the interface. The platform records
-# an allowlist of package ids on each issued Spawn cap; spawn()
-# fails if the requested package isn't on it. Today the allowlist
-# is "any registered package" (manifest doesn't constrain it yet);
-# a future tweak lets manifests scope spawners to specific
-# packages.
+# determined per-cap, not by the interface. Each issued Spawn cap
+# carries an allowlist of package ids, encoded in the broker grant's
+# rights_json as `spawn:<package_id>` entries (parsed by
+# parse_spawn_allowlist); spawn() is default-deny — it fails if the
+# requested package isn't on the list, and an empty allowlist spawns
+# nothing (fail-safe, never fail-open).
+#
+# A spawner requested from a manifest (`requires: { spawner:
+# { interface: spawn.v1 } }`) is granted SIBLING-ONLY: the platform
+# scopes it to the grain's own package id (install.rs grant_spawn_caps),
+# so a package can only spawn copies of itself. Wider, cross-package
+# scopes are minted out-of-band (admin / UI), never from the manifest.
 #
 # Ownership of spawned instances: the new instance's broker cap is
 # parented to the calling grain's Spawn-cap grant, so revoking the

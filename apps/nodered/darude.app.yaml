@@ -1,0 +1,79 @@
+id: nodered
+name: Node-RED
+version: 4.1.11
+
+# Node-RED (https://nodered.org) — flow-based, low-code automation, the
+# Apache-2.0 community workhorse for wiring together APIs, devices, and
+# services. Packaged as a darude grain: the upstream npm package (NO source
+# patch) + a Rust bridge that exposes nodered.v1 over capnp.
+#
+# Grain-per-flow-workspace: each grain IS one Node-RED instance — one flow
+# workspace, one userDir — the direct analog of grist's grain-per-doc.
+# Per-accessor real identity: every principal the grain reaches is their
+# own Node-RED user.
+#
+# Auth is the whole trick, and it needs NO patch — it's pure config in
+# settings.cjs:
+#   - the web EDITOR authenticates via a header Passport strategy
+#     (adminAuth type "strategy" + autoLogin) that reads X-Darude-Username
+#     + X-Darude-Permissions → passwordless, and per-accessor read-only vs
+#     read/write;
+#   - the capnp BRIDGE's Admin API calls authenticate via header-token auth
+#     (tokens + tokenHeader = x-darude-username); the bridge enforces
+#     read/write from the grant.
+# Two trust entry points, same as every bridge: the bridge stamps the
+# calling session's handle; platformd's reverse proxy injects the
+# accessor's handle + permissions on UI traffic, scrubbing client-supplied
+# X-Darude-* first.
+#
+# Sharing is a darude concern: share the grain → co-edit flows in the
+# editor with the grant's read/write; offer the nodered.v1 cap → an agent
+# manages flows (get/deploy/create/update/delete), reads runtime
+# context/settings, and invokes flow HTTP endpoints, read vs write from the
+# grant.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+  binds:
+    # Node-RED speaks TLS to external services (through the forward proxy);
+    # needs the host trust store to verify them.
+    - /etc/ssl/certs
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: nodered.v1
+    # read  → getFlows, getFlow, listNodes, getSettings, getContext.
+    # write → deployFlows, create/update/deleteFlow, deleteContext,
+    #         callEndpoint (invoke a flow's HTTP-in route).
+    # The bridge enforces this split from the grant's rights.
+    rights: [read, write]
+  # Tool inlet (the grist accept_cap.v1 analog). The owner powerbox-offers
+  # a cap — e.g. web.fetch — into this grain; it arrives at the bridge as
+  # an OpaqueCap (interface id + schema bytes) and becomes callable from a
+  # flow's "darude call" node, dispatched generically by introspection. No
+  # tool interface is named at compile or manifest time — offer whatever
+  # you want a flow to be able to call, no stored secret.
+  - interface: accept_cap.v1
+    rights: []
+
+requires:
+  net:
+    # Node-RED exists to reach other systems. Its HTTP Request nodes honor
+    # http_proxy/https_proxy, so the HTTPS_PROXY the supervisor injects
+    # routes those calls through the per-grain forward proxy — host
+    # allowlist, SSRF/metadata block, and a net.egress audit row per
+    # connection. Can't be pinned to a host list (flows target arbitrary
+    # user-defined URLs), so it stays `true` (any host, still mediated).
+    # Non-HTTP egress (raw TCP/MQTT nodes) is blocked by the empty netns.
+    egress: true
+
+# Single-instance grain: userDir (flows.json, credentials, installed
+# nodes) lives under /darude/state; hibernation evicts it cleanly.
+permissions:
+  - owner
+  - edit
+  - view
