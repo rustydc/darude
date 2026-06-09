@@ -152,6 +152,12 @@ export GRIST_HOST=127.0.0.1
 export GRIST_PORT=$PORT
 export NODE_ENV=production
 
+# DIAGNOSTIC (temporary): the grain is launched with --clearenv, so a
+# DEBUG set on platformd or in your shell never reaches Grist — it has to
+# be exported here. Turns off quiet mode so Grist logs why its server
+# process exits after "up and serving". Remove once the crash is pinned.
+export DEBUG=1
+
 # --- 3. launch grist ---
 cd "$GRIST_DIR"
 # fetch.sh stages a python venv under .venv/ with grist's
