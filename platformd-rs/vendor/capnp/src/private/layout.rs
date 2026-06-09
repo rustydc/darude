@@ -1990,8 +1990,19 @@ mod wire_helpers {
         reff: *mut WirePointer,
         cap: alloc::boxed::Box<dyn ClientHook>,
     ) {
-        // TODO if ref is not null, zero object.
         unsafe {
+            // If the slot already holds a capability, release its cap-table
+            // entry before overwriting. Otherwise the previous cap is left
+            // orphaned in the table (no pointer references it, but it's still
+            // present), and serialization — which walks the whole cap table —
+            // would export it. This mirrors `PointerBuilder::clear`, which
+            // drops the cap for the same reason. Without it, re-`set`-ting a
+            // capability field (e.g. a membrane re-wrapping a copied cap in
+            // place) silently leaks the original.
+            #[cfg(feature = "alloc")]
+            if (*reff).is_capability() {
+                cap_table.drop_cap((*reff).cap_index() as usize);
+            }
             (*reff).set_cap(cap_table.inject_cap(cap) as u32);
         }
     }

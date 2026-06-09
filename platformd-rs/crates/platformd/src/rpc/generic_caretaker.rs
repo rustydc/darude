@@ -830,6 +830,66 @@ mod tests {
         imported.client.hook
     }
 
+    static LEAK_COUNT: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    fn install_leak_counter() {
+        capnp_rpc::set_membrane_auditor(|_| {
+            LEAK_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    // Reproduce the reported leak EXACTLY: an agentStream forward over a real
+    // connection carrying a List(OpaqueCap) of FOREIGN tool caps AND a foreign
+    // sink — the shape the diagnostics showed (wrapped_caps=5, all
+    // has_caretaker=false). A counting auditor asserts the rewrap doesn't leak
+    // a raw cap into the upstream.
+    #[test]
+    fn cross_connection_agent_stream_tools_and_sink_no_leak() {
+        use core::sync::atomic::Ordering;
+        install_leak_counter();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(StreamToolCaller);
+            let provider_import = connect_vat(provider_srv.into_client_hook());
+            let caretaker =
+                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let chat_import = connect_vat(caretaker);
+            let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
+
+            let before = LEAK_COUNT.load(Ordering::SeqCst);
+            let appended = Rc::new(RefCell::new(Vec::<String>::new()));
+            let raw_sink: darude_wire::text_writer_capnp::text_writer::Client =
+                capnp_rpc::new_client(RecordingSink { log: appended.clone() });
+            // Four distinct foreign tool caps, like the real agent's tools.
+            let mut req = agent.agent_stream_request();
+            {
+                let mut rb = req.get().init_req();
+                let mut tools = rb.reborrow().init_tools(4);
+                for i in 0..4 {
+                    let t: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                    let mut oc = tools.reborrow().get(i);
+                    oc.set_interface_id(
+                        <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                    );
+                    oc.reborrow().init_cap().set_as_capability(t.into_client_hook());
+                }
+            }
+            req.get().set_sink(raw_sink);
+            req.send().promise.await.expect("agentStream must not fail");
+            assert_eq!(
+                LEAK_COUNT.load(Ordering::SeqCst) - before,
+                0,
+                "agentStream with foreign tools + sink must not leak a raw cap"
+            );
+        });
+    }
+
     // The decisive cross-connection repro. The provider grain lives across a
     // REAL connection (brand != 0), wrapped in a caretaker; that caretaker is
     // exported across a SECOND real connection to a "chat" caller that calls
@@ -863,7 +923,7 @@ mod tests {
             let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
             let mut req = agent.agent_request();
             {
-                let mut tools = req.get().init_req().init_tools(1);
+                let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
                 oc.set_interface_id(
                     <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
@@ -1102,7 +1162,7 @@ mod tests {
             let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
             let mut req = agent.agent_request();
             {
-                let mut tools = req.get().init_req().init_tools(1);
+                let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
                 oc.set_interface_id(
                     <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
@@ -1197,7 +1257,7 @@ mod tests {
             let mut req = agent.agent_stream_request();
             {
                 let mut rb = req.get().init_req();
-                let mut tools = rb.reborrow().init_tools(1);
+                let mut tools = rb.reborrow().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
                 oc.set_interface_id(
                     <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
@@ -1385,7 +1445,7 @@ mod tests {
             let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
             let mut req = agent.agent_request();
             {
-                let mut tools = req.get().init_req().init_tools(1);
+                let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
                 oc.set_interface_id(
                     <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
