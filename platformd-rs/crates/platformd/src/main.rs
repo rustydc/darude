@@ -451,6 +451,12 @@ fn maybe_seed_defaults(
         // demo (feed fetches ride the per-grain forward proxy).
         // apps/miniflux/fetch.sh builds the upstream tree on the host.
         "apps/miniflux",
+        // Node-RED — flow-based automation. apps/nodered/fetch.sh
+        // stages the upstream runtime on the host.
+        "apps/nodered",
+        // Forgejo — self-hosted Git forge (Gitea fork).
+        // apps/forgejo/fetch.sh builds the upstream binary on the host.
+        "apps/forgejo",
     ];
     let mut added: Vec<String> = Vec::new();
     for rel in seeds {

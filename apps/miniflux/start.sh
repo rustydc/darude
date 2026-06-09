@@ -61,41 +61,97 @@ if [ -z "$PGBIN" ] || [ ! -x "$PGBIN/initdb" ]; then
   exit 1
 fi
 
-# Postgres' server binaries (initdb, postgres, pg_ctl) hard-refuse to run
-# as euid 0. A process grain, though, runs AS uid 0: the sandbox maps the
-# caller to 0 inside its user namespace so `ip link set lo up` below is
-# permitted on kernel 6.8 (RTM_NEWLINK only works for the userns owner-
-# uid 0). So the earlier assumption that "the grain runs non-root" was
-# wrong — it can't, and we must drop privilege for Postgres specifically.
+# Postgres' server binaries (initdb, postgres, pg_ctl) hard-refuse euid 0.
+# A process grain runs AS uid 0 (the sandbox maps the caller to 0 so
+# `ip link set lo up` below is permitted on kernel 6.8 — RTM_NEWLINK only
+# works for the userns owner-uid 0), so we must drop privilege for Postgres.
 #
-# We can't plain setuid() to a non-root uid here: bwrap's user namespace
-# maps only uid 0, so every other uid is unmapped and setuid() -> EINVAL.
-# Instead, enter a NESTED user namespace that maps this uid (0) -> a non-
-# root uid; inside it initdb/postgres/pg_ctl see a non-root euid and run.
-# The nested ns shares the grain's net/IPC/mount namespaces, so the UDS,
-# shared memory, and $PGDATA are unchanged; on disk the data files stay
-# owned by the grain's real uid (they're just uid PG_UID *inside* the ns),
-# which is self-consistent across launches. Clients (createdb, pg_isready)
-# don't refuse root, so they keep running as-is over the socket.
+# bwrap's userns maps ONLY uid 0, so a plain setuid()/setpriv to a non-root
+# uid is EINVAL (the target is unmapped), and `unshare --map-user` needs
+# util-linux >= 2.38 — absent on e.g. Ubuntu 22.04, which is why the
+# previous attempt failed with "no nested userns, no setpriv".
 #
-# PG_DROP is the wrapper used for the root-refusing binaries. We resolve
-# it once: nested-userns for the bwrap (host-kernel) tier; a direct
-# setpriv for any tier with a virtualized uid space (e.g. gVisor) where
-# nesting a userns may be unavailable but setuid to PG_UID works; and an
-# empty wrapper if we somehow already run non-root.
+# Portable approach: enter a NESTED user namespace and write its id maps
+# from the PARENT — the only side the kernel lets write a child's maps
+# without CAP_SETUID in the parent userns — mapping this uid 0 -> a
+# non-root PG_UID. That's exactly what `--map-user` automates, done by hand
+# so it works on ANY util-linux that has userns support. Inside, initdb/
+# postgres/pg_ctl see euid PG_UID and run; the nested ns shares the grain's
+# net/IPC/mount namespaces so the UDS, shared memory and $PGDATA are
+# unchanged, and on disk the files stay owned by the grain's real uid (just
+# PG_UID *inside* the ns) — consistent across launches. Clients (createdb,
+# pg_isready) don't refuse root and run as-is over the socket.
 PG_UID="${MINIFLUX_PG_UID:-999}"
-PG_DROP=()
+PG_GID="$PG_UID"
+
+# Launch a Postgres server binary as non-root, in the background; sets
+# PG_LAST_PID to the supervising process (which dies with its child).
+# PG_METHOD (resolved once below) picks how we drop:
+#   userns  — nested userns, parent-written maps (bwrap host-kernel tier).
+#   setpriv — direct setuid (a virtualized-uid tier like gVisor, where the
+#             nested userns may be unavailable but setuid to PG_UID works).
+#   direct  — already non-root; just run.
+pg_spawn() {
+  case "${PG_METHOD:-direct}" in
+    userns)
+      local sync; sync="$(mktemp -u)"; mkfifo "$sync"
+      unshare --user --fork --kill-child \
+        bash -c 'read -r _ < "'"$sync"'"; exec "$@"' pg "$@" &
+      PG_LAST_PID=$!
+      # The userns process is unshare's forked child; wait for it to appear,
+      # then write its maps from here (the parent). Tolerate write errors —
+      # the caller validates the drop by other means (the probe checks the
+      # resulting euid; a real server failure surfaces via pg_isready).
+      local ns="" i=0
+      while [ "$i" -lt 100 ]; do
+        ns="$(pgrep -P "$PG_LAST_PID" 2>/dev/null | head -1 || true)"
+        [ -n "$ns" ] && break
+        i=$((i + 1)); sleep 0.02
+      done
+      ns="${ns:-$PG_LAST_PID}"
+      printf '%s 0 1\n' "$PG_UID" > "/proc/$ns/uid_map" 2>/dev/null || true
+      echo deny > "/proc/$ns/setgroups" 2>/dev/null || true
+      printf '%s 0 1\n' "$PG_GID" > "/proc/$ns/gid_map" 2>/dev/null || true
+      echo go > "$sync" 2>/dev/null || true
+      rm -f "$sync"
+      ;;
+    setpriv)
+      setpriv --reuid "$PG_UID" --regid "$PG_GID" --clear-groups "$@" &
+      PG_LAST_PID=$!
+      ;;
+    *)
+      "$@" &
+      PG_LAST_PID=$!
+      ;;
+  esac
+}
+# Synchronous variant for one-shot commands (initdb, pg_ctl stop).
+pg_run() { pg_spawn "$@"; wait "$PG_LAST_PID"; }
+
+# Resolve PG_METHOD once by actually dropping and checking the euid. The
+# probe runs `id -u` through each candidate; the method counts only if the
+# child really lands on a non-root uid (a no-op `unshare` that left us at 0,
+# or a setpriv that couldn't reach PG_UID, both fail the check).
+PG_METHOD=direct
 if [ "$(id -u)" = "0" ]; then
-  if unshare --user --map-user="$PG_UID" --map-group="$PG_UID" -- true 2>/dev/null; then
-    PG_DROP=(unshare --user --map-user="$PG_UID" --map-group="$PG_UID" --)
-  elif setpriv --reuid "$PG_UID" --regid "$PG_UID" --clear-groups true 2>/dev/null; then
-    PG_DROP=(setpriv --reuid "$PG_UID" --regid "$PG_UID" --clear-groups)
-  else
-    echo "miniflux: running as uid 0 but cannot drop to a non-root uid for" >&2
-    echo "miniflux: Postgres (no nested userns, no setpriv). Cannot continue." >&2
+  PG_METHOD=""
+  for m in userns setpriv; do
+    PG_METHOD="$m"
+    if [ "$(pg_run sh -c 'id -u' 2>/dev/null)" != "0" ]; then
+      break
+    fi
+    PG_METHOD=""
+  done
+  if [ -z "$PG_METHOD" ]; then
+    echo "miniflux: running as uid 0 and cannot drop to a non-root uid for" >&2
+    echo "miniflux: Postgres. Tried a nested user namespace and setpriv;" >&2
+    echo "miniflux: neither yields a non-root euid in this sandbox." >&2
+    echo "miniflux:   kernel=$(uname -r)  $(unshare --version 2>/dev/null || echo 'unshare: ?')" >&2
+    echo "miniflux: (the grain likely lacks unprivileged userns nesting)." >&2
     exit 1
   fi
 fi
+echo "miniflux: Postgres privilege-drop method: $PG_METHOD (uid $PG_UID)"
 
 # --- 1. lo up ---
 /sbin/ip link set lo up
@@ -104,13 +160,13 @@ fi
 mkdir -p "$STATE" "$PGSOCK"
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
   echo "miniflux: initializing Postgres data dir at $PGDATA ..."
-  "${PG_DROP[@]}" "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust -E UTF8 >/dev/null
+  pg_run "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust -E UTF8 >/dev/null
 fi
 
 # Listen on the Unix socket only — no TCP, the grain is in an empty
 # netns anyway.
-"${PG_DROP[@]}" "$PGBIN/postgres" -D "$PGDATA" -k "$PGSOCK" -c listen_addresses='' &
-PG_PID=$!
+pg_spawn "$PGBIN/postgres" -D "$PGDATA" -k "$PGSOCK" -c listen_addresses=''
+PG_PID=$PG_LAST_PID
 
 for i in $(seq 1 60); do
   if "$PGBIN/pg_isready" -h "$PGSOCK" -U postgres >/dev/null 2>&1; then
@@ -190,7 +246,7 @@ SOCAT_PID=$!
 # shutdown record) so the next launch skips WAL recovery, then take the
 # rest down.
 cleanup() {
-  "${PG_DROP[@]}" "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   kill $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID 2>/dev/null || true
 }
 trap cleanup EXIT
