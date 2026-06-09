@@ -102,6 +102,16 @@ module.exports = {
     editorTheme: {
         projects: { enabled: false },
         tours: false,
+        // Disable the palette manager. The grain sits in an empty netns
+        // (no egress), so the editor's "check for updates" probe to the
+        // flow-library catalogue / npm can never succeed — it only
+        // produces the update-check prompt. editable:false turns the
+        // manager off and catalogues:[] stops any catalogue fetch, so the
+        // editor never reaches out. Installed nodes still work.
+        palette: {
+            editable: false,
+            catalogues: [],
+        },
     },
 
     functionGlobalContext: {},
