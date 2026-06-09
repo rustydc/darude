@@ -98,6 +98,21 @@ thread_local! {
     /// is loaded at most once. !Send (RefCell inside), which suits the
     /// LocalSet world.
     static SCHEMA_CACHE: SchemaCache = SchemaCache::new();
+
+    /// Count of caps wrapped by the in-progress `rewrap_pointer` walk, for
+    /// the forward diagnostic. Reset at the start of each walk; the walk is
+    /// synchronous so a thread-local needs no nesting guard.
+    static WRAP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Field name for diagnostics; empty on any error.
+fn field_label(field: Field) -> String {
+    field
+        .get_proto()
+        .get_name()
+        .ok()
+        .and_then(|n| n.to_str().ok().map(|s| s.to_string()))
+        .unwrap_or_default()
 }
 
 /// Which side of a method's signature to introspect.
@@ -347,13 +362,17 @@ impl GenericCaretakerHook {
     /// a child caretaker, so caps that cross the membrane in either
     /// direction stay inside it. Caps already inside the membrane are
     /// left untouched (see rewrap_field).
+    /// Re-wrap every cap in `builder` (laid out per `schema`). Returns the
+    /// number of caps actually wrapped (for the forward diagnostic).
     fn rewrap_pointer(
         &self,
         builder: capnp::any_pointer::Builder,
         schema: StructSchema,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
+        WRAP_COUNT.with(|c| c.set(0));
         let mut dyn_builder = builder.get_dynamic(schema)?;
-        self.rewrap_struct(&mut dyn_builder)
+        self.rewrap_struct(&mut dyn_builder)?;
+        Ok(WRAP_COUNT.with(|c| c.get()))
     }
 
     /// Recursively re-wrap caps in a dynamic struct: cap fields get a
@@ -382,10 +401,17 @@ impl GenericCaretakerHook {
         match field.get_type().which() {
             TypeVariant::Capability => {
                 let hook = builder.reborrow_as_reader().get_capability(field)?;
+                let has_ct = hook.darude_caretaker_id().is_some();
+                tracing::debug!(
+                    target: "darude::membrane",
+                    field = %field_label(field), kind = "Capability",
+                    brand = hook.get_brand(), has_caretaker = has_ct,
+                    "rewrap: cap field"
+                );
                 // Already inside the membrane (e.g. a delegated cap a
                 // caller passed back, or a platform cap a provider
                 // returned): leave it as-is, don't double-wrap.
-                if hook.darude_caretaker_id().is_some() {
+                if has_ct {
                     return Ok(());
                 }
                 let wrapped = self.wrap_cap(hook, field_interface_id(field).unwrap_or(0))?;
@@ -396,7 +422,14 @@ impl GenericCaretakerHook {
             // reading it as a cap; if the pointer isn't one, leave it.
             TypeVariant::AnyPointer => {
                 if let Ok(hook) = builder.reborrow_as_reader().get_capability(field) {
-                    if hook.darude_caretaker_id().is_some() {
+                    let has_ct = hook.darude_caretaker_id().is_some();
+                    tracing::debug!(
+                        target: "darude::membrane",
+                        field = %field_label(field), kind = "AnyPointer",
+                        brand = hook.get_brand(), has_caretaker = has_ct,
+                        "rewrap: cap field"
+                    );
+                    if has_ct {
                         return Ok(());
                     }
                     let wrapped = self.wrap_cap(hook, 0)?;
@@ -446,8 +479,15 @@ impl GenericCaretakerHook {
             TypeVariant::Capability => {
                 for i in 0..list.len() {
                     let hook = list.get_capability(i)?;
+                    let has_ct = hook.darude_caretaker_id().is_some();
+                    tracing::debug!(
+                        target: "darude::membrane",
+                        elem = i, kind = "List(Capability)",
+                        brand = hook.get_brand(), has_caretaker = has_ct,
+                        "rewrap: cap list element"
+                    );
                     // Already inside the membrane: don't double-wrap.
-                    if hook.darude_caretaker_id().is_some() {
+                    if has_ct {
                         continue;
                     }
                     let wrapped = self.wrap_cap(hook, 0)?;
@@ -485,6 +525,7 @@ impl GenericCaretakerHook {
         // the same child caretaker — one broker row, coherent audit/sever —
         // rather than a fresh mint per crossing. The cached child pins the
         // raw cap alive, so `get_ptr` stays a unique, non-recycled key.
+        WRAP_COUNT.with(|c| c.set(c.get() + 1));
         let key = raw.get_ptr();
         if let Some(existing) = self.inner.wrap_cache.borrow().get(&key) {
             return Ok(existing.add_ref());
@@ -623,7 +664,22 @@ impl ClientHook for GenericCaretakerHook {
             // and re-wrap its caps too.
             let mut req = upstream.new_call(interface_id, method_id, None);
             req.get().set_as(params.get()?)?;
-            me.rewrap_pointer(req.get(), param_schema)?;
+            let wrapped = me.rewrap_pointer(req.get(), param_schema)?;
+            // Diagnostic: name the forward and how many caps the rewrap
+            // actually wrapped, right before the export. If a leak fires in
+            // write_descriptors for this send, this line (immediately prior,
+            // same target) identifies the interface/method and whether the
+            // wrap count matches the caps the schema says are present —
+            // pinning a missed wrapping site. Debug so it's off by default;
+            // enable with RUST_LOG=darude::membrane=debug.
+            tracing::debug!(
+                target: "darude::membrane",
+                iface = %me.inner.interface,
+                interface_id,
+                method_id,
+                wrapped_caps = wrapped,
+                "caretaker: forwarding call (about to export params to upstream)"
+            );
             let response = match req.send().promise.await {
                 Ok(r) => {
                     me.audit(method_id, AuditStatus::Ok, None);
@@ -901,6 +957,66 @@ mod tests {
                 Ok(())
             })
         }
+
+        // Mirror llm-enforcer::agent_stream exactly: forward req (carrying the
+        // tools) AND the sink, by structural copy, to the upstream caretaker.
+        fn agent_stream(
+            &mut self,
+            params: llm_chat_v1::AgentStreamParams,
+            mut results: llm_chat_v1::AgentStreamResults,
+        ) -> Promise<(), Error> {
+            let upstream = self.upstream.borrow().clone().expect("upstream bound");
+            let mut req = upstream.agent_stream_request();
+            let p = capnp_rpc::pry!(params.get());
+            let in_req = capnp_rpc::pry!(p.get_req());
+            let sink = capnp_rpc::pry!(p.get_sink());
+            capnp_rpc::pry!(req.get().set_req(in_req));
+            req.get().set_sink(sink);
+            Promise::from_future(async move {
+                let resp = req.send().promise.await?;
+                results.get().set_resp(resp.get()?.get_resp()?)?;
+                Ok(())
+            })
+        }
+    }
+
+    // A provider whose agent_stream reads BOTH the sink and the first tool:
+    // appends to the sink, calls the tool, and returns — the real provider's
+    // streaming loop in miniature. Proves the full agentStream payload (tools
+    // list + sink, in one message) survives the chain.
+    struct StreamToolCaller;
+    impl persistent::Server for StreamToolCaller {}
+    impl llm_chat_v1::Server for StreamToolCaller {
+        fn agent_stream(
+            &mut self,
+            params: llm_chat_v1::AgentStreamParams,
+            mut results: llm_chat_v1::AgentStreamResults,
+        ) -> Promise<(), Error> {
+            let (sink, tool): (
+                darude_wire::text_writer_capnp::text_writer::Client,
+                llm_chat_v1::Client,
+            ) = capnp_rpc::pry!((|| {
+                let p = params.get()?;
+                let sink = p.get_sink()?;
+                let tool = p
+                    .get_req()?
+                    .get_tools()?
+                    .get(0)
+                    .get_cap()
+                    .get_as_capability::<llm_chat_v1::Client>()?;
+                Ok::<_, Error>((sink, tool))
+            })());
+            Promise::from_future(async move {
+                let mut ar = sink.append_request();
+                ar.get().set_text("chunk");
+                ar.send().promise.await?;
+                let mut cr = tool.chat_request();
+                cr.get().init_req().set_model("");
+                cr.send().promise.await?;
+                results.get().init_resp().set_text("streamed+tooled");
+                Ok(())
+            })
+        }
     }
 
     // The full chat -> enforcer -> provider chain across real connections:
@@ -999,6 +1115,102 @@ mod tests {
                 "tool-called",
                 "provider must have called the tool cap through the full chain"
             );
+        });
+    }
+
+    // The FULL streaming chain: chat -> enforcer -> provider via agentStream,
+    // carrying BOTH a chat-hosted sink AND a tool in one message, with the
+    // enforcer copying via set_req + set_sink. This is the exact shape that
+    // delivers the agent's tools to the provider; if any cap in that payload
+    // crosses unwrapped, the provider gets broken tool caps and every later
+    // dispatch fails — the reported "it's all tools" symptom.
+    #[test]
+    fn chat_enforcer_provider_stream_chain_does_not_leak() {
+        use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root_enf = root_cap(&broker);
+            let root_prov = root_cap(&broker);
+
+            let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(StreamToolCaller);
+            let provider_import = connect_vat(provider_srv.into_client_hook());
+            let c_provider =
+                caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
+            let c_provider_client: llm_chat_v1::Client = FromClientHook::new(c_provider);
+
+            let upstream_slot: Rc<RefCell<Option<llm_chat_v1::Client>>> =
+                Rc::new(RefCell::new(None));
+            let enforcer_srv: llm_chat_v1::Client = capnp_rpc::new_client(ForwardingEnforcer {
+                upstream: upstream_slot.clone(),
+            });
+            let (pf_io, enf_io) = tokio::io::duplex(1 << 16);
+            let (pr, pw) = tokio::io::split(pf_io);
+            let pf_net = twoparty::VatNetwork::new(
+                pr.compat(),
+                pw.compat_write(),
+                rpc_twoparty_capnp::Side::Server,
+                Default::default(),
+            );
+            let mut pf_rpc = RpcSystem::new(
+                Box::new(pf_net),
+                Some(capnp::capability::Client { hook: c_provider_client.into_client_hook() }),
+            );
+            let enforcer_import: llm_chat_v1::Client =
+                pf_rpc.bootstrap(rpc_twoparty_capnp::Side::Client);
+            tokio::task::spawn_local(pf_rpc);
+            let (er, ew) = tokio::io::split(enf_io);
+            let enf_net = twoparty::VatNetwork::new(
+                er.compat(),
+                ew.compat_write(),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut enf_rpc = RpcSystem::new(
+                Box::new(enf_net),
+                Some(capnp::capability::Client { hook: enforcer_srv.into_client_hook() }),
+            );
+            let prov_for_enf: llm_chat_v1::Client =
+                enf_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            *upstream_slot.borrow_mut() = Some(prov_for_enf);
+            tokio::task::spawn_local(enf_rpc);
+
+            let c_enforcer = caretaker_over(
+                &broker,
+                &root_enf,
+                "llm.chat.v1",
+                enforcer_import.into_client_hook(),
+            );
+            let chat_import = connect_vat(c_enforcer);
+            let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
+
+            // chat calls agentStream with a chat-hosted sink AND a tool.
+            let appended = Rc::new(RefCell::new(Vec::<String>::new()));
+            let raw_sink: darude_wire::text_writer_capnp::text_writer::Client =
+                capnp_rpc::new_client(RecordingSink { log: appended.clone() });
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let mut req = agent.agent_stream_request();
+            {
+                let mut rb = req.get().init_req();
+                let mut tools = rb.reborrow().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(
+                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                );
+                oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
+            }
+            req.get().set_sink(raw_sink);
+            let resp = req.send().promise.await.expect("stream chain must not fail");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "streamed+tooled"
+            );
+            assert_eq!(&*appended.borrow(), &["chunk".to_string()]);
         });
     }
 
