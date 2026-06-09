@@ -414,44 +414,78 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     })
 }
 
-/// Which launcher a grain runs under. `Gvisor` is the default for
-/// untrusted grains; `Bwrap`/`Compose` are the privileged (host-kernel)
-/// tiers an admin opts a package into. See `select_tier` and
-/// `docs/isolation-tiers.md`.
+/// The **trust class** — the isolation axis, the *admin's* choice. The
+/// fail-safe default is `Gvisor` (userspace kernel); an admin opts a package
+/// into `HostKernel` (shared kernel) by granting it, keyed on content digest.
+/// See `docs/isolation-tiers.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
+pub enum TrustClass {
     Gvisor,
-    Bwrap,
+    HostKernel,
+}
+
+impl TrustClass {
+    /// Map a stored privileged-isolation grant to a trust class. Any
+    /// host-kernel grant means `HostKernel` — `"host-kernel"`, or the legacy
+    /// `"bwrap"`/`"compose"` values that predate this split (those mixed the
+    /// class with the packaging; both just meant "host kernel"). Absent or
+    /// unknown means the default `Gvisor` (fail safe).
+    pub fn from_grant(granted: Option<&str>) -> TrustClass {
+        match granted {
+            Some("host-kernel") | Some("bwrap") | Some("compose") => TrustClass::HostKernel,
+            _ => TrustClass::Gvisor,
+        }
+    }
+}
+
+/// The **packaging shape** — how a grain ships, the *author's* choice.
+/// `Binary` and `Image` are both single-container (one OCI bundle, run
+/// directly); they differ only in where the rootfs comes from (the platform
+/// stages a minimal one from a binary, or it's an image's rootfs) and take
+/// the *same* direct-bundle runtime — never the compose path. `Compose` is
+/// multi-container and genuinely needs an orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packaging {
+    Binary,
+    Image,
     Compose,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum TierError {
-    /// A compose grain with no admin grant. Compose has no gVisor path
-    /// (rootless podman owns the netns), so rather than silently downgrade
-    /// we refuse — a loud, safe failure.
-    #[error("compose grain requires an admin privileged-isolation grant ('compose'); refusing to launch")]
-    ComposeNotGranted,
+/// The concrete launcher, derived from (trust class × packaging) by
+/// [`resolve`]. Single-container packaging resolves to a direct OCI bundle
+/// (`Bwrap`/`Crun`/`Runsc`); multi-container (compose) to an orchestrated
+/// podman run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    /// Direct, host-kernel, single static binary — `bwrap` exec (fast path).
+    Bwrap,
+    /// Direct, host-kernel, single OCI image rootfs — `crun` on a bundle.
+    Crun,
+    /// Direct, gVisor, single container (binary-staged or image) — `runsc`.
+    Runsc,
+    /// Orchestrated (compose), host-kernel — `podman` with crun/runc.
+    PodmanCrun,
+    /// Orchestrated (compose), gVisor — `podman --runtime=runsc`.
+    PodmanRunsc,
 }
 
-/// Decide a grain's launcher under the *target* policy (gVisor by default).
-///
-/// `granted` is the live privileged tier from the admin whitelist (the
-/// broker's `privileged_tier_for_digest`), `"bwrap"` / `"compose"` or
-/// `None`. `is_compose` is whether the package's runtime is compose.
-///
-/// Fail-safe: anything unrecognized or ungranted resolves to gVisor, except
-/// an ungranted compose grain (no gVisor path) which is refused outright.
-/// Nothing an app author controls reaches this — only the admin grant and
-/// the runtime type do.
-pub fn select_tier(granted: Option<&str>, is_compose: bool) -> Result<Tier, TierError> {
-    match (is_compose, granted) {
-        (true, Some("compose")) => Ok(Tier::Compose),
-        (true, _) => Err(TierError::ComposeNotGranted),
-        (false, Some("bwrap")) => Ok(Tier::Bwrap),
-        // Ungranted, granted-but-unrecognized, or a bwrap grant on a
-        // would-be compose package (mismatch): default to the strong sandbox.
-        (false, _) => Ok(Tier::Gvisor),
+/// Resolve the concrete runtime from the trust class (admin) and packaging
+/// (author). **Total** — every cell maps to a runtime; whether a given
+/// runtime is *wired* in the supervisor is a separate concern (the dispatch
+/// returns a clear error for unimplemented cells). Nothing an app author
+/// controls picks the trust class, and nothing the admin controls picks the
+/// packaging — the platform combines them here. Note a single `Image` routes
+/// to the direct-bundle runtime (`Crun`/`Runsc`), *never* through compose.
+pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
+    use Packaging::*;
+    use TrustClass::*;
+    match (class, packaging) {
+        (HostKernel, Binary) => Runtime::Bwrap,
+        (HostKernel, Image) => Runtime::Crun,
+        (HostKernel, Compose) => Runtime::PodmanCrun,
+        (Gvisor, Binary) => Runtime::Runsc,
+        (Gvisor, Image) => Runtime::Runsc,
+        (Gvisor, Compose) => Runtime::PodmanRunsc,
     }
 }
 
@@ -668,26 +702,39 @@ mod tests {
     }
 
     #[test]
-    fn select_tier_defaults_to_gvisor() {
-        // No grant → gVisor (the fail-safe default).
-        assert_eq!(select_tier(None, false).unwrap(), Tier::Gvisor);
-        // Unrecognized grant string also → gVisor, never silently privileged.
-        assert_eq!(select_tier(Some("nonsense"), false).unwrap(), Tier::Gvisor);
+    fn trust_class_defaults_to_gvisor() {
+        // No grant → gVisor (fail-safe default).
+        assert_eq!(TrustClass::from_grant(None), TrustClass::Gvisor);
+        // Unknown grant string also → gVisor, never silently host-kernel.
+        assert_eq!(TrustClass::from_grant(Some("nonsense")), TrustClass::Gvisor);
+        // Host-kernel grant (and the legacy bwrap/compose aliases) → HostKernel.
+        assert_eq!(TrustClass::from_grant(Some("host-kernel")), TrustClass::HostKernel);
+        assert_eq!(TrustClass::from_grant(Some("bwrap")), TrustClass::HostKernel);
+        assert_eq!(TrustClass::from_grant(Some("compose")), TrustClass::HostKernel);
     }
 
     #[test]
-    fn select_tier_honors_bwrap_grant() {
-        assert_eq!(select_tier(Some("bwrap"), false).unwrap(), Tier::Bwrap);
+    fn resolve_single_container_takes_direct_bundle() {
+        use Packaging::*;
+        use TrustClass::*;
+        // Host-kernel: binary → bwrap fast path; a single image → crun on a
+        // bundle (NOT compose).
+        assert_eq!(resolve(HostKernel, Binary), Runtime::Bwrap);
+        assert_eq!(resolve(HostKernel, Image), Runtime::Crun);
+        // gVisor: binary and image both → runsc (same direct-bundle runtime,
+        // different rootfs source).
+        assert_eq!(resolve(Gvisor, Binary), Runtime::Runsc);
+        assert_eq!(resolve(Gvisor, Image), Runtime::Runsc);
     }
 
     #[test]
-    fn select_tier_compose_requires_grant() {
-        // Granted compose → Compose.
-        assert_eq!(select_tier(Some("compose"), true).unwrap(), Tier::Compose);
-        // Ungranted compose → refused (no gVisor path), not downgraded.
-        assert!(matches!(select_tier(None, true), Err(TierError::ComposeNotGranted)));
-        // A bwrap grant doesn't authorize a compose package either.
-        assert!(matches!(select_tier(Some("bwrap"), true), Err(TierError::ComposeNotGranted)));
+    fn resolve_compose_is_orchestrated() {
+        use Packaging::Compose;
+        use TrustClass::*;
+        assert_eq!(resolve(HostKernel, Compose), Runtime::PodmanCrun);
+        // Ungranted/default compose resolves to podman --runtime=runsc — the
+        // intended gVisor-compose runtime (wiring is the supervisor's concern).
+        assert_eq!(resolve(Gvisor, Compose), Runtime::PodmanRunsc);
     }
 
     #[test]
