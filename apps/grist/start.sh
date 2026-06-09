@@ -152,12 +152,6 @@ export GRIST_HOST=127.0.0.1
 export GRIST_PORT=$PORT
 export NODE_ENV=production
 
-# DIAGNOSTIC (temporary): the grain is launched with --clearenv, so a
-# DEBUG set on platformd or in your shell never reaches Grist — it has to
-# be exported here. Turns off quiet mode so Grist logs why its server
-# process exits after "up and serving". Remove once the crash is pinned.
-export DEBUG=1
-
 # --- 3. launch grist ---
 cd "$GRIST_DIR"
 # fetch.sh stages a python venv under .venv/ with grist's
@@ -188,13 +182,18 @@ GRIST_PID=$!
 #
 # socat's UNIX-LISTEN binds instantly and is independent of the TCP target:
 # the connect to 127.0.0.1:$PORT happens per-connection, at accept time. So
-# bind http.sock NOW to satisfy readiness; requests that arrive before Grist
-# is listening get a clean connection-refused (briefly) instead of the whole
-# grain being reaped. Grist then has all the time it needs to migrate.
+# bind http.sock NOW to satisfy readiness. Because the socket exists before
+# Grist is accepting on :$PORT, an early request (the first browser load, or
+# the proxy's wake-on-call after hibernation) would otherwise hit socat,
+# fail to connect upstream, and surface as a BAD_GATEWAY "upstream". So have
+# socat RETRY the connect to Grist (retry/interval) instead of failing: an
+# early request just waits the ~second or two until Grist is listening, then
+# proceeds — no spurious "upstream" during startup/wake. After the window it
+# degrades to the old connection-refused (a genuinely dead Grist).
 rm -f "$DARUDE_HTTP_SOCKET"
 /usr/bin/socat -T 86400 \
   UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
+  TCP:127.0.0.1:$PORT,retry=120,interval=0.25 &
 SOCAT_PID=$!
 
 # Now wait for Grist to actually bind :$PORT before the doc bootstrap below
