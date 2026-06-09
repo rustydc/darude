@@ -704,6 +704,495 @@ mod tests {
     use darude_wire::persistent_capnp::persistent;
     use std::path::PathBuf;
 
+    // An llm.chat.v1 grain whose agent() pulls the FIRST tool's cap out of
+    // the `tools :List(OpaqueCap)` param and calls chat() on it. The tool
+    // cap is a bare `:Capability` inside an OpaqueCap struct inside a list —
+    // exactly the shape the real agent uses, and the one the membrane must
+    // re-wrap. If the inbound rewrap misses it, the provider here calls a
+    // RAW cap (no child caretaker, no audit).
+    struct ToolCaller;
+    impl persistent::Server for ToolCaller {}
+    impl llm_chat_v1::Server for ToolCaller {
+        fn agent(
+            &mut self,
+            params: llm_chat_v1::AgentParams,
+            mut results: llm_chat_v1::AgentResults,
+        ) -> Promise<(), Error> {
+            let tool: llm_chat_v1::Client = capnp_rpc::pry!((|| {
+                let req = params.get()?.get_req()?;
+                let tools = req.get_tools()?;
+                let oc = tools.get(0);
+                oc.get_cap().get_as_capability::<llm_chat_v1::Client>()
+            })());
+            Promise::from_future(async move {
+                let mut creq = tool.chat_request();
+                creq.get().init_req().set_model("");
+                let _ = creq.send().promise.await?;
+                results.get().init_resp().set_text("tool-called");
+                Ok(())
+            })
+        }
+    }
+
+    // Spin up a real twoparty RPC connection: a server vat hosting
+    // `bootstrap`, and a client vat that imports it. Returns the client-side
+    // import hook (brand != 0 — a genuine cross-connection cap, unlike the
+    // brand-0 locals `new_client` produces). Both RpcSystems are spawned on
+    // the current LocalSet.
+    fn connect_vat(bootstrap: Box<dyn ClientHook>) -> Box<dyn ClientHook> {
+        use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        let (server_io, client_io) = tokio::io::duplex(1 << 16);
+
+        let (sr, sw) = tokio::io::split(server_io);
+        let server_net = twoparty::VatNetwork::new(
+            sr.compat(),
+            sw.compat_write(),
+            rpc_twoparty_capnp::Side::Server,
+            Default::default(),
+        );
+        let server_rpc = RpcSystem::new(
+            Box::new(server_net),
+            Some(capnp::capability::Client { hook: bootstrap }),
+        );
+        tokio::task::spawn_local(server_rpc);
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let client_net = twoparty::VatNetwork::new(
+            cr.compat(),
+            cw.compat_write(),
+            rpc_twoparty_capnp::Side::Client,
+            Default::default(),
+        );
+        let mut client_rpc = RpcSystem::new(Box::new(client_net), None);
+        // Both bootstraps in this test are llm.chat.v1-shaped (the provider
+        // grain, and the caretaker that wraps it), so import as that type and
+        // peel off the hook.
+        let imported: llm_chat_v1::Client =
+            client_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+        tokio::task::spawn_local(client_rpc);
+        imported.client.hook
+    }
+
+    // The decisive cross-connection repro. The provider grain lives across a
+    // REAL connection (brand != 0), wrapped in a caretaker; that caretaker is
+    // exported across a SECOND real connection to a "chat" caller that calls
+    // agent() with a caller-hosted tool cap. This is the chat -> platformd ->
+    // provider handoff with genuine cross-vat brands — the shape the
+    // in-process tests can't model. If any cap crosses unwrapped, the
+    // membrane tripwire substitutes a broken cap and agent() fails.
+    #[test]
+    fn cross_connection_agent_tool_does_not_leak() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+
+            // Provider grain across a real connection -> platformd import.
+            let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(ToolCaller);
+            let provider_import = connect_vat(provider_srv.into_client_hook());
+
+            // Caretaker over the remote provider, exported across a 2nd
+            // real connection to the "chat" caller.
+            let caretaker =
+                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let chat_import = connect_vat(caretaker);
+            let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
+
+            // chat calls agent() with a chat-hosted tool cap.
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let mut req = agent.agent_request();
+            {
+                let mut tools = req.get().init_req().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(
+                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                );
+                oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
+            }
+            let resp = req.send().promise.await;
+            let resp = resp.expect("agent() across the membrane must not fail");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "tool-called",
+                "provider must have called the (wrapped) tool cap"
+            );
+        });
+    }
+
+    // Repro for a caretaker-wrapped cap that the caller RECEIVED from the
+    // membrane (like a tool offered via offer_to), then passes back in as a
+    // param — across real connections. chat first calls passthru() to obtain a
+    // membrane-wrapped cap, then feeds that very cap into echo(), which calls
+    // it. The looped-back cap must be recognized as already-membraned (not
+    // re-wrapped, not leaked).
+    #[test]
+    fn cross_connection_looped_back_caretaker_param() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+
+            // echo grain across a real connection, behind a caretaker,
+            // exported to the "chat" caller across a 2nd connection.
+            let echo_srv: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let echo_import = connect_vat(echo_srv.into_client_hook());
+            let caretaker = caretaker_over(&broker, &root, "cap_echo.v1", echo_import);
+            // connect_vat extracts the remote bootstrap hook (the typed
+            // wrapper it uses is irrelevant to the actual cap), so cast the
+            // returned hook to the interface we actually speak.
+            let chat_import = connect_vat(caretaker);
+            let echo: cap_echo::Client = FromClientHook::new(chat_import);
+
+            // 1. Obtain a membrane-wrapped cap from the caretaker.
+            let raw_llm: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let mut p = echo.passthru_request();
+            p.get().set_llm(raw_llm);
+            let returned: llm_chat_v1::Client =
+                p.send().promise.await.unwrap().get().unwrap().get_llm().unwrap();
+
+            // 2. Feed that wrapped cap back into echo(), which calls chat() on
+            //    it. Must not fail (no raw cap crosses the membrane).
+            let mut e = echo.echo_request();
+            {
+                let mut b = e.get();
+                b.set_prompt("hi");
+                b.set_llm(returned);
+            }
+            let resp = e.send().promise.await.expect("looped-back caretaker param must not leak");
+            assert_eq!(
+                resp.get().unwrap().get_text().unwrap().to_str().unwrap(),
+                "cap-echo[fake-llm-reply]"
+            );
+        });
+    }
+
+    // A middle grain (like llm-enforcer) that forwards agent() to an upstream
+    // by structurally copying the request (set_req) — preserving the tool
+    // caps. Upstream is late-bound (set after we bootstrap it over the same
+    // connection), matching how the real enforcer gets its `from: provider`
+    // cap as a session requires.
+    struct ForwardingEnforcer {
+        upstream: Rc<RefCell<Option<llm_chat_v1::Client>>>,
+    }
+    impl persistent::Server for ForwardingEnforcer {}
+    impl llm_chat_v1::Server for ForwardingEnforcer {
+        fn agent(
+            &mut self,
+            params: llm_chat_v1::AgentParams,
+            mut results: llm_chat_v1::AgentResults,
+        ) -> Promise<(), Error> {
+            let upstream = self.upstream.borrow().clone().expect("upstream bound");
+            let mut req = upstream.agent_request();
+            let in_req = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_req());
+            capnp_rpc::pry!(req.get().set_req(in_req));
+            Promise::from_future(async move {
+                let resp = req.send().promise.await?;
+                results.get().set_resp(resp.get()?.get_resp()?)?;
+                Ok(())
+            })
+        }
+    }
+
+    // The full chat -> enforcer -> provider chain across real connections:
+    // the tool cap is wrapped at the enforcer caretaker (hop 1), exported to
+    // the enforcer grain, copied via set_req, then re-crosses the provider
+    // caretaker (hop 2) before reaching the provider — which calls it. This
+    // is the double-caretaker loopback the single-hop tests don't exercise.
+    #[test]
+    fn chat_enforcer_provider_chain_does_not_leak() {
+        use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root_enf = root_cap(&broker);
+            let root_prov = root_cap(&broker);
+
+            // Provider grain -> platformd import -> provider caretaker.
+            let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(ToolCaller);
+            let provider_import = connect_vat(provider_srv.into_client_hook());
+            let c_provider =
+                caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
+            let c_provider_client: llm_chat_v1::Client =
+                FromClientHook::new(c_provider);
+
+            // Enforcer grain on a bidirectional connection: platformd serves
+            // c_provider to it (its `from: provider` requires); it serves its
+            // forwarding llm.chat.v1 back to platformd.
+            let upstream_slot: Rc<RefCell<Option<llm_chat_v1::Client>>> =
+                Rc::new(RefCell::new(None));
+            let enforcer_srv: llm_chat_v1::Client = capnp_rpc::new_client(ForwardingEnforcer {
+                upstream: upstream_slot.clone(),
+            });
+            let (pf_io, enf_io) = tokio::io::duplex(1 << 16);
+            // platformd side: serves c_provider, imports the enforcer.
+            let (pr, pw) = tokio::io::split(pf_io);
+            let pf_net = twoparty::VatNetwork::new(
+                pr.compat(),
+                pw.compat_write(),
+                rpc_twoparty_capnp::Side::Server,
+                Default::default(),
+            );
+            let mut pf_rpc = RpcSystem::new(
+                Box::new(pf_net),
+                Some(capnp::capability::Client { hook: c_provider_client.into_client_hook() }),
+            );
+            let enforcer_import: llm_chat_v1::Client =
+                pf_rpc.bootstrap(rpc_twoparty_capnp::Side::Client);
+            tokio::task::spawn_local(pf_rpc);
+            // enforcer side: serves the forwarder, imports c_provider, binds it.
+            let (er, ew) = tokio::io::split(enf_io);
+            let enf_net = twoparty::VatNetwork::new(
+                er.compat(),
+                ew.compat_write(),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut enf_rpc = RpcSystem::new(
+                Box::new(enf_net),
+                Some(capnp::capability::Client { hook: enforcer_srv.into_client_hook() }),
+            );
+            let prov_for_enf: llm_chat_v1::Client =
+                enf_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            *upstream_slot.borrow_mut() = Some(prov_for_enf);
+            tokio::task::spawn_local(enf_rpc);
+
+            // Enforcer caretaker over the imported enforcer grain, exported to
+            // the chat caller across a 3rd connection.
+            let c_enforcer = caretaker_over(
+                &broker,
+                &root_enf,
+                "llm.chat.v1",
+                enforcer_import.into_client_hook(),
+            );
+            let chat_import = connect_vat(c_enforcer);
+            let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
+
+            // chat calls agent() with a chat-hosted tool cap.
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let mut req = agent.agent_request();
+            {
+                let mut tools = req.get().init_req().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(
+                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                );
+                oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
+            }
+            let resp = req.send().promise.await.expect("chain agent() must not fail");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "tool-called",
+                "provider must have called the tool cap through the full chain"
+            );
+        });
+    }
+
+    // Cross-connection streaming repro: the provider grain (across a real
+    // connection, behind a caretaker) reads the caller-hosted `sink` and
+    // calls back into it (append) WHILE agent_stream() is still in flight —
+    // the real chat UI's SSE path. The sink is a genuine cross-vat cap
+    // (brand != 0) flowing caller -> caretaker -> provider, then a reverse
+    // call provider -> caretaker -> caller. If the sink crosses unwrapped in
+    // either direction the membrane substitutes a broken cap and the
+    // provider's append() fails.
+    #[test]
+    fn cross_connection_agent_stream_sink_does_not_leak() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+
+            let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(SinkCaller);
+            let provider_import = connect_vat(provider_srv.into_client_hook());
+            let caretaker =
+                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let chat_import = connect_vat(caretaker);
+            let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
+
+            let appended = Rc::new(RefCell::new(Vec::<String>::new()));
+            let raw_sink: darude_wire::text_writer_capnp::text_writer::Client =
+                capnp_rpc::new_client(RecordingSink { log: appended.clone() });
+            let mut req = agent.agent_stream_request();
+            req.get().init_req();
+            req.get().set_sink(raw_sink);
+            let resp = req.send().promise.await.expect("agentStream must not fail");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "streamed"
+            );
+            assert_eq!(
+                &*appended.borrow(),
+                &["hi".to_string()],
+                "provider's reverse append() through the wrapped sink must land"
+            );
+        });
+    }
+
+    // A TextWriter that records appended text (chat-side sink).
+    struct RecordingSink {
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl darude_wire::persistent_capnp::persistent::Server for RecordingSink {}
+    impl darude_wire::text_writer_capnp::text_writer::Server for RecordingSink {
+        fn append(
+            &mut self,
+            params: darude_wire::text_writer_capnp::text_writer::AppendParams,
+            _: darude_wire::text_writer_capnp::text_writer::AppendResults,
+        ) -> Promise<(), Error> {
+            let t = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_text())
+                .to_str()
+                .unwrap_or("")
+                .to_string();
+            self.log.borrow_mut().push(t);
+            Promise::ok(())
+        }
+    }
+
+    // Streaming sibling of ToolCaller: agent_stream() reads `sink`
+    // (TextWriter, a typed cap param alongside the tools) and appends to it.
+    // Mirrors the real chat UI's streaming path. Used to prove the sink cap
+    // is re-wrapped when agentStream() crosses the membrane.
+    struct SinkCaller;
+    impl persistent::Server for SinkCaller {}
+    impl llm_chat_v1::Server for SinkCaller {
+        fn agent_stream(
+            &mut self,
+            params: llm_chat_v1::AgentStreamParams,
+            mut results: llm_chat_v1::AgentStreamResults,
+        ) -> Promise<(), Error> {
+            let sink: darude_wire::text_writer_capnp::text_writer::Client =
+                capnp_rpc::pry!((|| { params.get()?.get_sink() })());
+            Promise::from_future(async move {
+                let mut areq = sink.append_request();
+                areq.get().set_text("hi");
+                let _ = areq.send().promise.await?;
+                results.get().init_resp().set_text("streamed");
+                Ok(())
+            })
+        }
+    }
+
+    // The chat UI uses agentStream(req, sink) where `sink` is a chat-hosted
+    // TextWriter. Forward it through a caretaker and assert the sink is
+    // re-wrapped (child broker row minted). This is the streaming-path
+    // analogue of the tool-cap test; method 2 (not 1) and a typed cap param
+    // sitting next to the tools list.
+    #[test]
+    fn agent_stream_sink_param_is_wrapped() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let provider_client: llm_chat_v1::Client = capnp_rpc::new_client(SinkCaller);
+            let agent: llm_chat_v1::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "llm.chat.v1",
+                provider_client.into_client_hook(),
+            ));
+
+            // Raw, caller-hosted TextWriter sink.
+            let raw_sink: darude_wire::text_writer_capnp::text_writer::Client =
+                capnp_rpc::new_client(FakeSink);
+            let mut req = agent.agent_stream_request();
+            req.get().init_req();
+            req.get().set_sink(raw_sink);
+            req.send().promise.await.unwrap();
+
+            assert!(
+                child_of(&broker, &root).is_some(),
+                "agentStream sink param must be wrapped in a child caretaker"
+            );
+        });
+    }
+
+    // A no-op TextWriter for the sink tests.
+    struct FakeSink;
+    impl darude_wire::persistent_capnp::persistent::Server for FakeSink {}
+    impl darude_wire::text_writer_capnp::text_writer::Server for FakeSink {
+        fn append(
+            &mut self,
+            _: darude_wire::text_writer_capnp::text_writer::AppendParams,
+            _: darude_wire::text_writer_capnp::text_writer::AppendResults,
+        ) -> Promise<(), Error> {
+            Promise::ok(())
+        }
+    }
+
+    // Ground-truth repro for the multi-grain tool-cap leak: a raw cap rides
+    // in `tools[0].cap` (a bare `:Capability` slot, which capnp introspect
+    // reports as AnyPointer). Forward agent() through a caretaker and assert
+    // the inbound tool cap is re-wrapped: a child broker row is minted and
+    // the provider's call through it audits under that child. If the
+    // AnyPointer-in-List(Struct) path misses it, no child row appears — the
+    // raw cap would cross the membrane unwrapped.
+    #[test]
+    fn opaque_cap_tool_param_is_wrapped() {
+        // llm.chat.v1 is platform-seeded, so its CGR (incl. OpaqueCap) is
+        // introspectable without an explicit register.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let provider_client: llm_chat_v1::Client = capnp_rpc::new_client(ToolCaller);
+            let agent: llm_chat_v1::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "llm.chat.v1",
+                provider_client.into_client_hook(),
+            ));
+
+            // Call agent() with one tool: a raw llm cap in tools[0].cap.
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let mut req = agent.agent_request();
+            {
+                let mut tools = req.get().init_req().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(
+                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                );
+                oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
+            }
+            req.send().promise.await.unwrap();
+
+            // The inbound tool cap was wrapped: a child row under `root`,
+            // and the provider's chat() through it audited under it.
+            let child = child_of(&broker, &root)
+                .expect("inbound OpaqueCap tool cap should mint a child broker row");
+            assert!(
+                audit_count(&broker, &child.id, "llm.chat.v1") >= 1,
+                "provider's call through the tool cap must audit under the child"
+            );
+        });
+    }
+
     // A minimal llm.chat.v1 grain whose chat() returns fixed text. It's
     // the cap cap-echo hands back, so we can prove the RETURNED cap is
     // itself a caretaker (audited + transitively severable).
