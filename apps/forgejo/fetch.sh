@@ -23,7 +23,8 @@
 # wipe and rebuild (after bumping FORGEJO_REF or editing the patch).
 
 set -euo pipefail
-cd "$(dirname "$0")"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
 
 REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
 # A release tag (e.g. v11.0.3) is preferred for production; the rolling
@@ -72,9 +73,11 @@ echo "forgejo: building (TAGS=\"$TAGS\") — frontend + backend, this is slow...
 mkdir -p .gocache .gomodcache
 export GOFLAGS=-mod=mod
 export GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache"
-# Forgejo's Makefile builds web assets then the cgo backend into `forgejo`.
-TAGS="$TAGS" make build
+# Forgejo's Makefile builds web assets then the cgo backend into the
+# binary named by EXECUTABLE (defaults to `gitea`); pin it to `forgejo`
+# so the output path matches the name we copy into dist/.
+TAGS="$TAGS" make build EXECUTABLE=forgejo
 
-cp -f forgejo ../forgejo
-cd "$(dirname "$0")"
+cp -f forgejo "$ROOT/dist/forgejo"
+cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
