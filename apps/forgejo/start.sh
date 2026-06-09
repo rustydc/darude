@@ -62,6 +62,15 @@ fi
 
 mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 
+# The grain runs as a uid with no /etc/passwd entry, so `id -un` fails
+# ("cannot find name for user ID 0"). Forgejo's RUN_USER check doesn't use
+# getpwuid — it compares RUN_USER (app.ini) to $USER / $USERNAME / $LOGNAME
+# (gitea's user.CurrentUsername). Pick a stable name and export it so both
+# sides agree without any passwd entry; fall back to a literal if the
+# environment ever does have a name.
+RUN_USER_NAME="$(id -un 2>/dev/null || echo git)"
+export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
+
 FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 
 # --- 2. generate app.ini on first boot ---
@@ -77,9 +86,12 @@ if [ ! -f "$APPINI" ]; then
   if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
     ROOT_URL="https://$DARUDE_GRAIN_HOST/"
   fi
-  cat > "$APPINI" <<EOF
+  # Write to a temp file and rename, so an interrupted/failed first boot
+  # never leaves a half-written app.ini that the `[ -f ]` guard would then
+  # treat as "already configured" on the next launch.
+  cat > "$APPINI.tmp" <<EOF
 APP_NAME = darude forge
-RUN_USER = $(id -un)
+RUN_USER = $RUN_USER_NAME
 RUN_MODE = prod
 WORK_PATH = $WORK_DIR
 
@@ -134,6 +146,7 @@ MODE = console
 LEVEL = ${FORGEJO_LOG_LEVEL:-info}
 ROOT_PATH = $WORK_DIR/log
 EOF
+  mv "$APPINI.tmp" "$APPINI"
 fi
 
 # --- 3. migrate DB (idempotent) ---
