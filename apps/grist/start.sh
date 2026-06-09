@@ -170,8 +170,33 @@ export NODE_PATH="_build:_build/stubs:_build/ext:_build/core"
 node ./_build/stubs/app/server/server.js &
 GRIST_PID=$!
 
-# Wait for grist to bind :$PORT.
-for i in $(seq 1 120); do
+# --- 3b. socat UDS<->TCP, bound IMMEDIATELY (before Grist is even up) ---
+#
+# The platform marks the grain Ready when http.sock appears, under a hard
+# deadline (~30s). On a COLD first boot Grist runs home-db migrations +
+# ActivationManager + API warmup BEFORE it binds :$PORT, which can itself
+# exceed that deadline — so if we wait for the port before bringing socat
+# up, the supervisor kills the grain mid-migration, it restarts, and we
+# crash-loop ("restarting" -> "no such grain") with no Grist error, because
+# Grist never finished starting, it was just slow.
+#
+# socat's UNIX-LISTEN binds instantly and is independent of the TCP target:
+# the connect to 127.0.0.1:$PORT happens per-connection, at accept time. So
+# bind http.sock NOW to satisfy readiness; requests that arrive before Grist
+# is listening get a clean connection-refused (briefly) instead of the whole
+# grain being reaped. Grist then has all the time it needs to migrate.
+rm -f "$DARUDE_HTTP_SOCKET"
+/usr/bin/socat -T 86400 \
+  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+  TCP:127.0.0.1:$PORT &
+SOCAT_PID=$!
+
+# Now wait for Grist to actually bind :$PORT before the doc bootstrap below
+# needs the REST API. The grain is already Ready (socat is up), so this no
+# longer races the readiness deadline — only the bootstrap does, and that's
+# gated on the API poll in section 4. Allow a generous window for cold-boot
+# migrations; if Grist dies outright, bail so the grain restarts cleanly.
+for i in $(seq 1 240); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi
@@ -181,21 +206,6 @@ for i in $(seq 1 120); do
   fi
   sleep 0.5
 done
-
-# --- 3b. socat UDS<->TCP, brought up as soon as the port binds ---
-#
-# The platform marks the grain Ready when http.sock appears (30s
-# deadline). Bring socat up NOW — right after Grist binds :$PORT —
-# rather than after the workspace/doc bootstrap below, which on a cold
-# first boot (home-db migrations + API warmup + workspace + doc create)
-# can easily exceed 30s and trip "readiness timed out". The HTTP UI is
-# serveable the moment the port is up; the bootstrap only needs to
-# finish before the bridge starts.
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
 
 # --- 4. ensure the doc exists, resolve its id ---
 # Same path the home-page redirect patch reads (exported above), so the
@@ -211,7 +221,10 @@ DOC_NAME="${DARUDE_GRAIN_NAME:-Default}"
 # body, which we keep for diagnostics.)
 ORG_WS_URL="http://127.0.0.1:$PORT/api/orgs/current/workspaces"
 api_ready=
-for i in $(seq 1 60); do
+# Generous window: the grain is already Ready (socat is up), so a slow
+# cold-boot API warmup here doesn't risk the readiness deadline — only this
+# bootstrap waits, and timing out would needlessly restart a Ready grain.
+for i in $(seq 1 240); do
   code=$(curl -sS -o /tmp/grist-ws.json -w '%{http_code}' \
     -H "X-Darude-Username: $OWNER_HANDLE" "$ORG_WS_URL" 2>/dev/null || echo 000)
   if [ "$code" = "200" ]; then
@@ -225,7 +238,7 @@ for i in $(seq 1 60); do
   sleep 0.5
 done
 if [ -z "$api_ready" ]; then
-  echo "grist: API not ready after 30s (last status $code):" >&2
+  echo "grist: API not ready after 120s (last status $code):" >&2
   cat /tmp/grist-ws.json >&2 2>/dev/null || true
   exit 1
 fi
@@ -294,12 +307,24 @@ else
 fi
 
 # socat (section 3b) and the bridge are now both up.
+echo "grist: up and serving (grist=$GRIST_PID socat=$SOCAT_PID bridge=${BRIDGE_PID:-none}) on :$PORT" >&2
 
-# Take everyone down together if any child dies.
+# Take everyone down together if any child dies. Name which one exited and
+# with what status first — a silent crash-loop here (the grain flips to
+# "restarting" then "no such grain") otherwise gives no clue which of the
+# three processes died. `wait -n` returns the exited child's status; we map
+# the surviving set to figure out who it was.
 if [ -n "$BRIDGE_PID" ]; then
   wait -n $GRIST_PID $SOCAT_PID $BRIDGE_PID
+  rc=$?
+  kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
+  kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
+  kill -0 $BRIDGE_PID 2>/dev/null || echo "grist: grist-bridge exited (status $rc)" >&2
   kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
 else
   wait -n $GRIST_PID $SOCAT_PID
+  rc=$?
+  kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
+  kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
   kill $GRIST_PID $SOCAT_PID 2>/dev/null || true
 fi
