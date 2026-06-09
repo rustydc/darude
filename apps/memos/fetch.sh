@@ -16,7 +16,8 @@
 # bumping MEMOS_VERSION or editing the patch).
 
 set -euo pipefail
-cd "$(dirname "$0")"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
 
 VERSION="${MEMOS_VERSION:-v0.29.0}"
 REPO="https://github.com/usememos/memos.git"
@@ -70,7 +71,7 @@ popd >/dev/null
 echo "memos: building Go binary..."
 mkdir -p .gocache .gomodcache
 GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache" \
-  go build -o ../memos ./cmd/memos
+  go build -o "$ROOT/dist/memos" ./cmd/memos
 
-cd "$(dirname "$0")"
+cd "$ROOT"
 echo "memos: dist/memos ready ($(file -b dist/memos | cut -d, -f1))"
