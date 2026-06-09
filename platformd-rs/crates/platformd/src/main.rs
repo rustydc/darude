@@ -37,14 +37,23 @@ async fn run() -> Result<()> {
     // missed wrapping site is loud and located. See
     // `capnp_rpc::set_membrane_auditor`.
     capnp_rpc::set_membrane_auditor(|ev| {
+        // Capture the stack at the export site. The leaked cap is a raw,
+        // foreign import, so it carries no interface/caretaker id we can name
+        // — but the backtrace does: it runs while the offending future (a
+        // caretaker forward, an offer/handshake delivery, a returned-cap
+        // write, …) is being polled, so its frames point straight at the
+        // missed wrapping site that the brand+ptr alone can't. force_capture
+        // ignores RUST_BACKTRACE so this is always actionable in prod logs.
+        let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(
             target: "darude::membrane",
             brand = ev.brand,
             ptr = ev.ptr,
+            %backtrace,
             "MEMBRANE LEAK BLOCKED: a raw (non-caretaker) capability was about \
              to be exported into app space — refused at the wire (the grain \
              receives a broken cap). This is a missed wrapping site; see \
-             generic_caretaker.rs."
+             generic_caretaker.rs. The backtrace above locates the export."
         );
     });
 

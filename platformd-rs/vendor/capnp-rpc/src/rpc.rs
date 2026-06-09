@@ -95,11 +95,25 @@ static MEMBRANE_AUDITOR: OnceLock<fn(&MembraneAuditEvent)> = OnceLock::new();
 
 /// Install the Darude membrane export auditor. Called once by the
 /// platform process at startup; grains never call it, so the tripwire is
-/// platformd-only. The auditor is notified when a leak is detected; the
-/// export itself is refused regardless (fail-closed) at the call site in
-/// `write_descriptor`. Idempotent — a second call is ignored.
+/// platformd-only. Installing the auditor ALSO arms the fail-closed
+/// blocking (see `membrane_blocking_enabled`): the membrane invariant —
+/// "no raw, non-caretaker cap is exported" — only holds in the platform
+/// process, which is the one wrapping caps in caretakers. Grains hold no
+/// caretakers and legitimately PROXY foreign caps (a cap A->B->C handoff
+/// re-exports a brand!=0 cap with no caretaker), so blocking there would
+/// break ordinary capnp proxying. Idempotent — a second call is ignored.
 pub fn set_membrane_auditor(f: fn(&MembraneAuditEvent)) {
     let _ = MEMBRANE_AUDITOR.set(f);
+}
+
+/// Whether fail-closed membrane blocking is active in THIS process. Tied
+/// to auditor installation so the tripwire — both the notification and the
+/// broken-cap substitution — runs only where the membrane invariant is
+/// enforced (platformd), never in grains that merely proxy caps. Without
+/// this gate, a grain forwarding a third party's cap would refuse the
+/// export and hand its peer a broken cap.
+fn membrane_blocking_enabled() -> bool {
+    MEMBRANE_AUDITOR.get().is_some()
 }
 
 /// The leak decision, factored out so it can be tested without a live
@@ -1525,7 +1539,11 @@ impl<VatId> ConnectionState<VatId> {
             let has_caretaker = inner.darude_caretaker_id().is_some();
             let brand = inner.get_brand();
             audit_membrane_export(brand, has_caretaker, inner.get_ptr());
-            if membrane_export_is_leak(brand, has_caretaker) {
+            // Block only where the membrane is enforced (platformd). In a
+            // grain — which installs no auditor — this same code path runs
+            // for ordinary cap proxying, and refusing there would hand the
+            // peer a broken cap. See `membrane_blocking_enabled`.
+            if membrane_blocking_enabled() && membrane_export_is_leak(brand, has_caretaker) {
                 let blocked = crate::broken::new_cap(Error::failed(format!(
                     "membrane: refused to export a non-membraned capability \
                      (brand {brand:#x}) — a raw cap crossed the membrane \

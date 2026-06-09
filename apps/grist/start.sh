@@ -72,13 +72,31 @@ export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
 # authenticating "/" directly with no login redirect or cookie.
 export GRIST_IGNORE_SESSION=true
 
-# Single-org mode: all docs in this grain live in one org named
-# after the grain owner. The owner handle comes from
-# DARUDE_GRAIN_OWNER (set by the supervisor); falls back to a
-# sentinel.
+# Single-org mode: all docs in this grain live in one org. The owner
+# handle comes from DARUDE_GRAIN_OWNER (set by the supervisor); falls
+# back to a sentinel. It keys the Grist user/login (GRIST_DEFAULT_EMAIL)
+# and matches the X-Darude-Username forward-auth header below, so the
+# org-creating user and every authenticated request resolve to the same
+# owner.
 OWNER_HANDLE="${DARUDE_GRAIN_OWNER:-darude-owner}"
 export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
-export GRIST_SINGLE_ORG="$OWNER_HANDLE"
+
+# The single org's *domain* must NOT be the raw owner handle. On first
+# boot setUpSingleOrg() creates the org via addOrg(), which runs the
+# value through checkSubdomainValidity(): it requires ^[a-z0-9][-a-z0-9]*$
+# (no underscores), length 3-63, no reserved prefix (o-, v1-, docs-, _,
+# doc-worker-), and rejects a blacklist of reserved words (admin, dev,
+# test, api, mail, git, www, ...). Darude handles are [a-z0-9_-], length
+# 2-32, and may legitimately be any of those -- so a handle like "admin"
+# (blacklisted), "ci_bot" (underscore), or "ab" (too short) crashes Grist
+# at startup with "Domain is not permitted: ...".
+#
+# This grain is single-org/single-doc with its own isolated home DB and
+# GRIST_ORG_IN_PATH=false, so the domain is an internal, non-user-facing
+# key with no per-owner meaning (addOrg is called with setUserAsOwner:
+# false; ownership is established by GRIST_DEFAULT_EMAIL + forward auth).
+# Pin it to a constant that's guaranteed to satisfy the rules above.
+export GRIST_SINGLE_ORG="${DARUDE_GRIST_SINGLE_ORG:-darude}"
 export GRIST_ORG_IN_PATH=false
 
 # Disable Grist's first-run "setup gate". On first boot Grist's
