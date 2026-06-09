@@ -182,8 +182,15 @@ See `platformd-rs/schemas/miniflux-v1.capnp`. Methods:
   Miniflux's RFC3339 timestamps as civil-UTC (ignoring the zone offset),
   the same approximation `memos-bridge` makes — fine for ordering and
   display.
-* **Postgres** runs unprivileged inside the grain. The grain's non-root
-  uid mapping is required (initdb refuses to run as root); `start.sh`
-  fails loudly if it ever finds itself uid 0. On clean shutdown it stops
-  Postgres in fast mode so the next launch skips WAL recovery;
-  hibernation SIGKILL is survivable via normal crash recovery.
+* **Postgres** runs unprivileged inside the grain. A process grain runs
+  as uid 0 (the sandbox maps the caller to 0 so `ip link set lo up`
+  works on kernel 6.8), but Postgres' server binaries (`initdb`,
+  `postgres`, `pg_ctl`) refuse euid 0 — and we can't plain `setuid()`
+  off it, since bwrap's userns maps only uid 0. So `start.sh` runs those
+  binaries inside a **nested user namespace** that maps 0 → a non-root
+  uid (`MINIFLUX_PG_UID`, default 999); the clients (`createdb`,
+  `pg_isready`) don't refuse root and keep talking to the socket as-is.
+  On disk the data dir stays owned by the grain's real uid, consistent
+  across launches. On clean shutdown it stops Postgres in fast mode so
+  the next launch skips WAL recovery; hibernation SIGKILL is survivable
+  via normal crash recovery.
