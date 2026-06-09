@@ -202,8 +202,13 @@ export DATABASE_URL="user=postgres host=$PGSOCK dbname=miniflux sslmode=disable"
 #    real: Alice and Bob both open the UI and land on the same feed list.
 #    The platformd proxy still gates WHO may reach the grain; this only
 #    fixes the identity inside it.
-#  - AUTH_PROXY_USER_CREATION=0: with the pin there's never a second
-#    account to create — only the pre-created owner is ever resolved.
+#  - AUTH_PROXY_USER_CREATION=1: required by Miniflux's own config check —
+#    it refuses to boot with DISABLE_LOCAL_AUTH + AUTH_PROXY_HEADER unless
+#    proxy user-creation is on (otherwise nobody could ever sign in: local
+#    auth off, proxy auth unable to mint the account). The DARUDE_PROXY_USER
+#    pin still collapses every session onto the one pre-created owner, so in
+#    practice no *second* account is ever created — but the flag must be 1
+#    for Miniflux to start at all.
 #  - DISABLE_LOCAL_AUTH: no password login — the shell owns auth.
 OWNER="${DARUDE_GRAIN_OWNER:-owner}"
 ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
@@ -213,7 +218,7 @@ ADMIN_USERNAME="$OWNER" \
 ADMIN_PASSWORD="$ADMIN_PW" \
 LISTEN_ADDR="127.0.0.1:$PORT" \
 AUTH_PROXY_HEADER="X-Darude-Username" \
-AUTH_PROXY_USER_CREATION=0 \
+AUTH_PROXY_USER_CREATION=1 \
 DARUDE_PROXY_USER="$OWNER" \
 DISABLE_LOCAL_AUTH=1 \
 LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
