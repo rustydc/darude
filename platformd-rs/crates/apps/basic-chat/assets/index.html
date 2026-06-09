@@ -163,11 +163,18 @@
   const settingsMsg = document.getElementById("settingsMsg");
   const modelSelect = document.getElementById("modelSelect");
   let conversationId = null;
+  // This browser tab's identity for the live stream: the server tags
+  // each broadcast with the sender's clientId and skips echoing a
+  // message back to the tab that sent it (so we don't double-render).
+  const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let myDisplayName = "you";
+  let evtSource = null;
 
   async function loadWhoami() {
     try {
       const r = await fetch("/api/whoami");
       const u = await r.json();
+      myDisplayName = u.displayName || "you";
       who.textContent = `${u.displayName} (@${u.username}) · perms: ${u.permissions.join(",") || "—"}`;
       // Read-only viewers should know they can't post.
       if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
@@ -191,10 +198,18 @@
       conversationId = arr[0].id;
     }
     await refreshLog();
+    subscribeEvents();
   }
 
   function escapeHtml(s) {
     return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  }
+
+  // The label shown above a message: a user message is attributed to
+  // its author's display name (this is a shared, multi-user chat);
+  // assistant/system keep their role.
+  function roleLabel(role, author) {
+    return role === "user" ? (author || "user") : role;
   }
 
   async function refreshLog() {
@@ -205,11 +220,37 @@
     for (const m of c.messages) {
       const div = document.createElement("div");
       div.className = "msg " + m.role;
-      div.innerHTML = `<div class="role">${m.role}</div>${escapeHtml(m.content)}`;
+      div.innerHTML = `<div class="role">${escapeHtml(roleLabel(m.role, m.author))}</div>${escapeHtml(m.content)}`;
       log.appendChild(div);
     }
     const dbg = renderDebug(c.summaries || [], c.steps || []);
     if (dbg) log.appendChild(dbg);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  // Subscribe to the conversation's live message stream so messages
+  // from collaborators (other users / tabs) appear without a reload.
+  // The server skips echoing our own messages back (matched by
+  // clientId), so this only delivers other people's turns.
+  function subscribeEvents() {
+    if (evtSource) evtSource.close();
+    evtSource = new EventSource(
+      `/api/conversations/${conversationId}/events?clientId=${encodeURIComponent(clientId)}`
+    );
+    evtSource.addEventListener("message", (e) => {
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
+      appendLiveMessage(m);
+    });
+  }
+
+  // Append a live message from a collaborator, keeping it above the
+  // debug panel (which always renders last).
+  function appendLiveMessage(m) {
+    const el = makeMsgEl(m.role, m.content, m.author);
+    const dbg = log.querySelector(".debug");
+    if (dbg) log.insertBefore(el, dbg);
+    else log.appendChild(el);
     log.scrollTop = log.scrollHeight;
   }
 
@@ -264,12 +305,12 @@
     return det;
   }
 
-  function makeMsgEl(role, text) {
+  function makeMsgEl(role, text, author) {
     const div = document.createElement("div");
     div.className = "msg " + role;
     const roleEl = document.createElement("div");
     roleEl.className = "role";
-    roleEl.textContent = role;
+    roleEl.textContent = roleLabel(role, author);
     div.appendChild(roleEl);
     const textEl = document.createElement("span");
     textEl.textContent = text;
@@ -326,7 +367,7 @@
       // Append the user message + a placeholder assistant message
       // up-front; we'll mutate the assistant message's text in
       // place as SSE chunks arrive.
-      log.appendChild(makeMsgEl("user", content));
+      log.appendChild(makeMsgEl("user", content, myDisplayName));
       const assistantEl = makeMsgEl("assistant", "");
       log.appendChild(assistantEl);
       log.scrollTop = log.scrollHeight;
@@ -336,7 +377,7 @@
           "content-type": "application/json",
           "accept": "text/event-stream",
         },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, clientId }),
       });
       if (!r.ok) {
         const e = await r.json().catch(() => ({}));

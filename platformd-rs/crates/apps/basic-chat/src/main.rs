@@ -9,9 +9,17 @@
 //   X-Darude-Permissions   comma-separated rights, e.g. "owner,edit,view"
 //   X-Darude-Share-Tag     present iff via a tagged share
 //
-// This app does no auth of its own. Keys conversations by the opaque
-// per-instance user id (unlinkable across grains). Never persists
-// names — the platform owns identity.
+// This app does no auth of its own. It is multi-user: every
+// collaborator on a grain shares one conversation space (stored under a
+// single ROOM_KEY), so a thread reads as a group chat. Each user
+// message records the sender's display name for attribution — in the
+// UI, in the model context (the wire Message has no name field, so the
+// name is prefixed into the content), and in compaction summaries. New
+// collaborator messages are pushed to connected clients over SSE so the
+// view live-updates without a reload. Per-user settings (personality,
+// model choice) stay keyed by the opaque per-instance user id. The
+// platform owns identity; display names are only labels, not persisted
+// as identity.
 //
 // Difference from the TS: the `withTag` server method (used by basic-
 // chat to attribute calls per-user) isn't in the capnp schema port
@@ -69,6 +77,14 @@ struct StashedCap {
 struct Message {
     role: String,
     content: String,
+    /// Display name of the author for a user message (empty for
+    /// assistant/system). basic-chat is multi-user: a single shared
+    /// conversation can carry messages from several collaborators, so
+    /// each user message records who sent it. The platform owns
+    /// identity — this is the display name as seen at send time, kept
+    /// only to label the message in the UI and to the model.
+    #[serde(default)]
+    author: String,
 }
 
 /// One model the upstream `llm.chat.v1` advertises (from listModels).
@@ -123,20 +139,18 @@ struct Conversation {
     summary: Option<SummaryState>,
 }
 
+/// The grain-wide shared conversation space. basic-chat is multi-user:
+/// every collaborator on a grain reads and writes the *same*
+/// conversations (keyed under [`ROOM_KEY`] in the store), so this state
+/// is shared rather than per-user. Per-user settings live in
+/// [`UserPrefs`].
 #[derive(Default)]
-struct UserState {
+struct RoomState {
     conversations: Vec<Conversation>,
     next_id: u32,
-    /// User-configurable personality prompt, sent as a leading system
-    /// message on every turn. Empty = none.
-    personality: String,
-    /// The user's selected model id (empty = upstream default).
-    selected_model: String,
-    /// Recently-used model ids, most recent first.
-    recent_models: Vec<String>,
 }
 
-impl UserState {
+impl RoomState {
     fn fresh(&mut self, title: &str) -> Conversation {
         let id = format!("c{}", self.next_id);
         self.next_id += 1;
@@ -150,9 +164,47 @@ impl UserState {
     }
 }
 
+/// Per-user settings, keyed by the opaque `X-Darude-User-Id`. Unlike
+/// conversations (shared grain-wide), these stay private to each user.
+#[derive(Default)]
+struct UserPrefs {
+    /// User-configurable personality prompt, sent as a leading system
+    /// message on every turn. Empty = none.
+    personality: String,
+    /// The user's selected model id (empty = upstream default).
+    selected_model: String,
+    /// Recently-used model ids, most recent first.
+    recent_models: Vec<String>,
+}
+
+/// Store key for the shared conversation space. All conversations,
+/// messages, summaries, and steps are stored under this single key so
+/// every collaborator on the grain sees the same thread. (Personality
+/// and model prefs are still keyed by the real per-user id.)
+const ROOM_KEY: &str = "__room__";
+
+/// One live SSE subscriber to a conversation's message stream. Used to
+/// push collaborator messages to every connected client so the view
+/// live-updates without a reload.
+struct Subscriber {
+    /// The conversation the client is watching.
+    conv_id: String,
+    /// The originating browser tab's id. Broadcasts carry the sender's
+    /// client id; we skip delivering a message back to the tab that
+    /// produced it (it already rendered it optimistically / via its own
+    /// send response), which also keeps multi-tab dedup correct.
+    client_id: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+}
+
 #[derive(Clone)]
 struct AppCtx {
-    users: Rc<RefCell<HashMap<String, UserState>>>,
+    /// The shared conversation space (grain-wide; see [`RoomState`]).
+    room: Rc<RefCell<RoomState>>,
+    /// Per-user settings (personality, model prefs), keyed by user id.
+    prefs: Rc<RefCell<HashMap<String, UserPrefs>>>,
+    /// Live message-stream subscribers, for collaborator live updates.
+    subscribers: Rc<RefCell<Vec<Subscriber>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
     /// Cache of per-user-tagged caretakers. Stored as raw hooks
     /// because `capnp::capability::Client` isn't Clone; we
@@ -178,61 +230,120 @@ struct AppCtx {
 }
 
 impl AppCtx {
-    /// Ensure a user's conversations are in the in-memory cache,
-    /// loading from the store on first access, and that the user has
-    /// at least one conversation (minting + persisting one if not).
-    fn ensure_user_loaded(&self, user_id: &str) {
-        if !self.users.borrow().contains_key(user_id) {
-            let (conversations, next_id) = self.store.load_user(user_id).unwrap_or_else(|e| {
-                tracing::warn!("chat store: load_user({user_id}) failed: {e}");
+    /// Ensure the shared conversation space is in the in-memory cache,
+    /// loading from the store on first access, and that there's at
+    /// least one conversation (minting + persisting one if not). Shared
+    /// across every collaborator on the grain.
+    fn ensure_room_loaded(&self) {
+        // Load once: an empty room with next_id 0 means "not yet
+        // loaded" (load_user returns next_id >= 1 for a real user).
+        if self.room.borrow().next_id == 0 {
+            let (conversations, next_id) = self.store.load_user(ROOM_KEY).unwrap_or_else(|e| {
+                tracing::warn!("chat store: load_user(room) failed: {e}");
                 (Vec::new(), 1)
             });
-            let personality = self.store.get_personality(user_id).unwrap_or_default();
-            let (selected_model, recent_models) =
-                self.store.get_model_prefs(user_id).unwrap_or_default();
-            self.users.borrow_mut().insert(
-                user_id.to_string(),
-                UserState {
-                    conversations,
-                    next_id,
-                    personality,
-                    selected_model,
-                    recent_models,
-                },
-            );
+            let mut room = self.room.borrow_mut();
+            room.conversations = conversations;
+            room.next_id = next_id;
         }
-        // Mint an initial conversation if the user has none. Done
-        // outside the borrow so the store write doesn't nest.
+        // Mint an initial conversation if there are none. Done outside
+        // the borrow so the store write doesn't nest.
         let created = {
-            let mut users = self.users.borrow_mut();
-            let state = users.get_mut(user_id).unwrap();
-            if state.conversations.is_empty() {
-                let c = state.fresh("new chat");
-                state.conversations.push(c.clone());
+            let mut room = self.room.borrow_mut();
+            if room.conversations.is_empty() {
+                let c = room.fresh("new chat");
+                room.conversations.push(c.clone());
                 Some(c)
             } else {
                 None
             }
         };
         if let Some(c) = created {
-            if let Err(e) = self.store.insert_conversation(user_id, &c) {
+            if let Err(e) = self.store.insert_conversation(ROOM_KEY, &c) {
                 tracing::warn!("chat store: insert initial conversation failed: {e}");
             }
         }
     }
 
-    /// Append a message to a conversation in both the in-memory cache
-    /// and the store. Returns the message's index in the conversation.
-    /// Assumes the user is loaded.
-    fn push_message(&self, user_id: &str, idx: usize, role: &str, content: &str) -> usize {
-        let m = Message { role: role.into(), content: content.into() };
+    /// Ensure a user's private settings are loaded into the cache.
+    fn ensure_prefs_loaded(&self, user_id: &str) {
+        if self.prefs.borrow().contains_key(user_id) {
+            return;
+        }
+        let personality = self.store.get_personality(user_id).unwrap_or_default();
+        let (selected_model, recent_models) =
+            self.store.get_model_prefs(user_id).unwrap_or_default();
+        self.prefs.borrow_mut().insert(
+            user_id.to_string(),
+            UserPrefs { personality, selected_model, recent_models },
+        );
+    }
+
+    /// Fan a server-sent event out to every client watching `conv_id`,
+    /// except the originating tab (`origin_client`). Dead subscribers
+    /// (closed receivers) for this conversation are pruned in passing.
+    fn broadcast(&self, conv_id: &str, origin_client: &str, event: &str, data: &str) {
+        let frame = sse_event(event, data);
+        self.subscribers.borrow_mut().retain(|s| {
+            if s.conv_id != conv_id {
+                return true;
+            }
+            if s.client_id == origin_client {
+                return true; // don't echo a message back to its sender
+            }
+            s.tx.send(frame.clone()).is_ok()
+        });
+    }
+
+    /// Broadcast one message to a conversation's live watchers.
+    fn broadcast_message(&self, conv_id: &str, origin_client: &str, m: &Message) {
+        let data = serde_json::json!({
+            "role": m.role, "author": m.author, "content": m.content,
+        });
+        self.broadcast(conv_id, origin_client, "message", &data.to_string());
+    }
+
+    /// Open a long-lived SSE stream for a conversation: register a
+    /// subscriber and return a streaming response whose body drains the
+    /// subscriber's channel. Each collaborator message broadcast to
+    /// `conv_id` arrives as a `message` event. The subscriber is pruned
+    /// when the client disconnects (the next broadcast finds a closed
+    /// channel).
+    fn subscribe_events(&self, conv_id: &str, client_id: &str) -> Response<ChatBody> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        // A leading comment opens the stream so the browser's
+        // EventSource fires `onopen` promptly.
+        let _ = tx.send(Bytes::from_static(b": connected\n\n"));
+        self.subscribers.borrow_mut().push(Subscriber {
+            conv_id: conv_id.to_string(),
+            client_id: client_id.to_string(),
+            tx,
+        });
+        let rx_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+            .map(|b| Ok::<_, std::convert::Infallible>(Frame::data(b)));
+        let body: ChatBody = BodyExt::boxed(StreamBody::new(rx_stream));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("x-accel-buffering", "no")
+            .body(body)
+            .unwrap()
+    }
+
+    /// Append a message to a shared conversation in both the in-memory
+    /// cache and the store. Returns the message's index in the
+    /// conversation. `author` is the display name for user messages
+    /// (empty for assistant/system). Assumes the room is loaded.
+    fn push_message(&self, idx: usize, role: &str, author: &str, content: &str) -> usize {
+        let m = Message { role: role.into(), content: content.into(), author: author.into() };
         let (conv_id, mi) = {
-            let mut users = self.users.borrow_mut();
-            let conv = &mut users.get_mut(user_id).unwrap().conversations[idx];
+            let mut room = self.room.borrow_mut();
+            let conv = &mut room.conversations[idx];
             conv.messages.push(m.clone());
             (conv.id.clone(), conv.messages.len() - 1)
         };
-        if let Err(e) = self.store.append_message(user_id, &conv_id, mi, &m) {
+        if let Err(e) = self.store.append_message(ROOM_KEY, &conv_id, mi, &m) {
             tracing::warn!("chat store: append_message failed: {e}");
         }
         mi
@@ -241,22 +352,19 @@ impl AppCtx {
     /// Persist an agent turn's step trace, attached to the assistant
     /// message at `message_idx`. Best-effort: a store error is logged,
     /// not surfaced (the reply still went out).
-    fn record_steps(&self, user_id: &str, idx: usize, message_idx: usize, steps: &[Step]) {
+    fn record_steps(&self, idx: usize, message_idx: usize, steps: &[Step]) {
         if steps.is_empty() {
             return;
         }
-        let conv_id = {
-            let users = self.users.borrow();
-            users.get(user_id).unwrap().conversations[idx].id.clone()
-        };
-        if let Err(e) = self.store.insert_steps(user_id, &conv_id, message_idx, steps) {
+        let conv_id = self.room.borrow().conversations[idx].id.clone();
+        if let Err(e) = self.store.insert_steps(ROOM_KEY, &conv_id, message_idx, steps) {
             tracing::warn!("chat store: insert_steps failed: {e}");
         }
     }
 
     /// The user's personality prompt (empty if unset).
     fn personality(&self, user_id: &str) -> String {
-        self.users
+        self.prefs
             .borrow()
             .get(user_id)
             .map(|s| s.personality.clone())
@@ -265,7 +373,7 @@ impl AppCtx {
 
     /// Persist a new personality prompt and update the in-memory cache.
     fn set_personality(&self, user_id: &str, personality: &str) {
-        if let Some(state) = self.users.borrow_mut().get_mut(user_id) {
+        if let Some(state) = self.prefs.borrow_mut().get_mut(user_id) {
             state.personality = personality.to_string();
         }
         if let Err(e) = self.store.set_personality(user_id, personality) {
@@ -279,20 +387,20 @@ impl AppCtx {
     fn prepend_personality(&self, user_id: &str, msgs: &mut Vec<Message>) {
         let p = self.personality(user_id);
         if !p.trim().is_empty() {
-            msgs.insert(0, Message { role: "system".into(), content: p });
+            msgs.insert(0, Message { role: "system".into(), content: p, author: String::new() });
         }
     }
 
     /// The user's selected model id (empty = upstream default).
     fn selected_model(&self, user_id: &str) -> String {
-        self.users.borrow().get(user_id).map(|s| s.selected_model.clone()).unwrap_or_default()
+        self.prefs.borrow().get(user_id).map(|s| s.selected_model.clone()).unwrap_or_default()
     }
 
     /// Set the user's selected model, persisting alongside its recents.
     fn set_selected_model(&self, user_id: &str, model: &str) {
         let recents = {
-            let mut users = self.users.borrow_mut();
-            let Some(s) = users.get_mut(user_id) else { return };
+            let mut prefs = self.prefs.borrow_mut();
+            let Some(s) = prefs.get_mut(user_id) else { return };
             s.selected_model = model.to_string();
             s.recent_models.clone()
         };
@@ -308,8 +416,8 @@ impl AppCtx {
             return;
         }
         let (selected, recents) = {
-            let mut users = self.users.borrow_mut();
-            let Some(s) = users.get_mut(user_id) else { return };
+            let mut prefs = self.prefs.borrow_mut();
+            let Some(s) = prefs.get_mut(user_id) else { return };
             s.recent_models.retain(|m| m != model);
             s.recent_models.insert(0, model.to_string());
             s.recent_models.truncate(6);
@@ -366,16 +474,11 @@ impl AppCtx {
     /// new summary version, and updates the live summary. If that call
     /// fails it logs and falls back to sending the full tail — never
     /// drops content.
-    async fn build_context(
-        &self,
-        llm: &llm_chat_v1::Client,
-        user_id: &str,
-        idx: usize,
-    ) -> Vec<Message> {
+    async fn build_context(&self, llm: &llm_chat_v1::Client, idx: usize) -> Vec<Message> {
         // Snapshot the conversation, dropping the borrow before any await.
         let (mut covered, mut summary_text, messages, conv_id) = {
-            let users = self.users.borrow();
-            let conv = &users.get(user_id).unwrap().conversations[idx];
+            let room = self.room.borrow();
+            let conv = &room.conversations[idx];
             let (cov, txt) = match &conv.summary {
                 Some(s) => (s.covered.min(conv.messages.len()), s.content.clone()),
                 None => (0, String::new()),
@@ -396,16 +499,11 @@ impl AppCtx {
                         covered = fold_end;
                         summary_text = new_summary;
                         if let Err(e) =
-                            self.store.insert_summary(user_id, &conv_id, covered, &summary_text)
+                            self.store.insert_summary(ROOM_KEY, &conv_id, covered, &summary_text)
                         {
                             tracing::warn!("chat store: insert_summary failed: {e}");
                         }
-                        if let Some(conv) = self
-                            .users
-                            .borrow_mut()
-                            .get_mut(user_id)
-                            .and_then(|s| s.conversations.get_mut(idx))
-                        {
+                        if let Some(conv) = self.room.borrow_mut().conversations.get_mut(idx) {
                             conv.summary =
                                 Some(SummaryState { covered, content: summary_text.clone() });
                         }
@@ -421,24 +519,41 @@ impl AppCtx {
             }
         }
 
+        let tail = &messages[covered.min(messages.len())..];
+
         let mut out = Vec::new();
-        if !summary_text.is_empty() {
-            out.push(Message {
-                role: "system".into(),
-                content: format!("Summary of earlier conversation:\n{summary_text}"),
-            });
+        // Tell the model how to read the shared, multi-user transcript:
+        // user turns are prefixed with the sender's display name (the
+        // wire Message carries no name field), so it can attribute and
+        // address people correctly.
+        if tail.iter().any(|m| m.role == "user" && !m.author.trim().is_empty()) {
+            out.push(sys_msg(
+                "You are the assistant in a shared, multi-user chat. Each user \
+                 message is prefixed with the sender's display name as \"Name: \
+                 message\". Use the names to tell participants apart and address \
+                 them directly when it helps. Your replies are visible to everyone.",
+            ));
         }
-        out.extend_from_slice(&messages[covered.min(messages.len())..]);
+        if !summary_text.is_empty() {
+            out.push(sys_msg(&format!("Summary of earlier conversation:\n{summary_text}")));
+        }
+        // Bake the author prefix into the content the model sees; the
+        // stored transcript (and the `author` field) stay untouched.
+        out.extend(tail.iter().map(|m| Message {
+            role: m.role.clone(),
+            content: wire_content(m),
+            author: m.author.clone(),
+        }));
         out
     }
 
     /// Replace a conversation's "new chat" placeholder title with the
     /// first user message (truncated), in both cache and store. No-op
     /// if the title was already set.
-    fn maybe_title(&self, user_id: &str, idx: usize, first_user_msg: &str) {
+    fn maybe_title(&self, idx: usize, first_user_msg: &str) {
         let set = {
-            let mut users = self.users.borrow_mut();
-            let conv = &mut users.get_mut(user_id).unwrap().conversations[idx];
+            let mut room = self.room.borrow_mut();
+            let conv = &mut room.conversations[idx];
             if conv.title == "new chat" {
                 conv.title = first_user_msg.chars().take(40).collect();
                 Some((conv.id.clone(), conv.title.clone()))
@@ -447,7 +562,7 @@ impl AppCtx {
             }
         };
         if let Some((conv_id, title)) = set {
-            if let Err(e) = self.store.update_title(user_id, &conv_id, &title) {
+            if let Err(e) = self.store.update_title(ROOM_KEY, &conv_id, &title) {
                 tracing::warn!("chat store: update_title failed: {e}");
             }
         }
@@ -616,6 +731,24 @@ fn est_tokens(s: &str) -> usize {
     s.len() / 4 + 1
 }
 
+/// A system message (no author).
+fn sys_msg(content: &str) -> Message {
+    Message { role: "system".into(), content: content.into(), author: String::new() }
+}
+
+/// The content as the model should see it. In the shared, multi-user
+/// thread a user turn is prefixed with its author's display name — the
+/// wire `Message` has no name field, so this is how the model learns
+/// who said what. Assistant/system turns and unattributed user turns
+/// pass through unchanged.
+fn wire_content(m: &Message) -> String {
+    if m.role == "user" && !m.author.trim().is_empty() {
+        format!("{}: {}", m.author, m.content)
+    } else {
+        m.content.clone()
+    }
+}
+
 /// Fold a prior summary plus a chunk of messages into one updated
 /// summary via a plain `chat()` call. Used by `build_context` when a
 /// conversation outgrows the token budget.
@@ -626,7 +759,13 @@ async fn summarize(
 ) -> Result<String, String> {
     let mut rendered = String::new();
     for m in chunk {
-        rendered.push_str(&m.role);
+        // Label user turns by display name (assistant/system by role)
+        // so multi-user attribution survives into the summary.
+        if m.role == "user" && !m.author.trim().is_empty() {
+            rendered.push_str(&m.author);
+        } else {
+            rendered.push_str(&m.role);
+        }
         rendered.push_str(": ");
         rendered.push_str(&m.content);
         rendered.push('\n');
@@ -638,10 +777,7 @@ async fn summarize(
                assistant can continue the conversation seamlessly. Output only \
                the summary, no preamble.";
     let user = format!("Prior summary:\n{prior_disp}\n\nNew messages:\n{rendered}");
-    let msgs = vec![
-        Message { role: "system".into(), content: sys.into() },
-        Message { role: "user".into(), content: user },
-    ];
+    let msgs = vec![sys_msg(sys), Message { role: "user".into(), content: user, author: String::new() }];
     // Summarization uses the upstream default model (cheap, and
     // independent of the user's chat model choice).
     let (text, _model, _inp, _out) = send_chat(llm, &msgs, "").await?;
@@ -683,6 +819,43 @@ fn sse_chunk(data: &str) -> Bytes {
     Bytes::from(s)
 }
 
+/// Parse a URL query string into (key, value) pairs, percent-decoding
+/// each. Just enough for reading `?clientId=...` — no external dep.
+fn url_decode_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+/// Minimal percent-decoder (`%XX` and `+` → space) for query values.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    None => out.push(bytes[i]),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn sse_event(event: &str, data: &str) -> Bytes {
     let mut s = String::new();
     s.push_str("event: ");
@@ -701,10 +874,13 @@ fn sse_event(event: &str, data: &str) -> Bytes {
 /// streaming body that drains the chunk channel. The agent_stream
 /// call runs on the LocalSet; chunks land in `rx`; we map each
 /// chunk to a Frame::data and pipe into a StreamBody.
+#[allow(clippy::too_many_arguments)]
 fn start_streaming_send(
     ctx: AppCtx,
     user_id: String,
     idx: usize,
+    conv_id: String,
+    client_id: String,
     user_content: String,
     llm: llm_chat_v1::Client,
     stash: Rc<RefCell<Vec<StashedCap>>>,
@@ -736,6 +912,8 @@ fn start_streaming_send(
     let ctx_done = ctx.clone();
     let user_id_done = user_id.clone();
     let user_content_done = user_content.clone();
+    let conv_id_done = conv_id.clone();
+    let client_id_done = client_id.clone();
     tokio::task::spawn_local(async move {
         let sink_impl = StreamSink { tx: chunk_sink_tx };
         let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
@@ -808,10 +986,21 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let mi = ctx_done.push_message(&user_id_done, idx, "assistant", &text);
-                    ctx_done.maybe_title(&user_id_done, idx, &user_content_done);
-                    ctx_done.record_steps(&user_id_done, idx, mi, &steps);
+                    let mi = ctx_done.push_message(idx, "assistant", "", &text);
+                    ctx_done.maybe_title(idx, &user_content_done);
+                    ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.note_model_used(&user_id_done, &model);
+                    // Fan the completed reply out to other watchers
+                    // (the sender already streamed it to its own tab).
+                    ctx_done.broadcast_message(
+                        &conv_id_done,
+                        &client_id_done,
+                        &Message {
+                            role: "assistant".into(),
+                            content: text.clone(),
+                            author: String::new(),
+                        },
+                    );
                     let meta = serde_json::json!({
                         "reply": text,
                         "inputTokens": in_tok,
@@ -966,11 +1155,12 @@ async fn handle(
         })));
     }
 
-    ctx.ensure_user_loaded(&u.user_id);
+    ctx.ensure_room_loaded();
+    ctx.ensure_prefs_loaded(&u.user_id);
 
     // User-configurable personality prompt. GET is open; PUT needs
     // write access (it's a per-user setting, but viewers can't chat
-    // anyway). Handled before the `users` borrow since the AppCtx
+    // anyway). Handled before the `room` borrow since the AppCtx
     // helpers take their own borrows.
     if method == Method::GET && path == "/api/settings" {
         return Ok(json_resp(
@@ -1010,8 +1200,8 @@ async fn handle(
             None => Vec::new(),
         };
         let (selected, recents) = {
-            let users = ctx.users.borrow();
-            let s = users.get(&u.user_id).unwrap();
+            let prefs = ctx.prefs.borrow();
+            let s = prefs.get(&u.user_id).unwrap();
             (s.selected_model.clone(), s.recent_models.clone())
         };
         return Ok(json_resp(
@@ -1039,11 +1229,30 @@ async fn handle(
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "selected": model })));
     }
 
-    let mut users = ctx.users.borrow_mut();
-    let state = users.get_mut(&u.user_id).unwrap();
+    // Live message stream: a client subscribes to a conversation and
+    // receives `message` SSE events for every collaborator turn, so the
+    // view updates without a reload. `clientId` (query param) is the
+    // sender's browser tab; we use it to avoid echoing a message back
+    // to the tab that produced it.
+    if method == Method::GET {
+        if let Some(rest) = path.strip_prefix("/api/conversations/") {
+            if let Some(conv_id) = rest.strip_suffix("/events") {
+                let client_id = req
+                    .uri()
+                    .query()
+                    .and_then(|q| {
+                        url_decode_query(q).into_iter().find(|(k, _)| k == "clientId").map(|(_, v)| v)
+                    })
+                    .unwrap_or_default();
+                return Ok(ctx.subscribe_events(conv_id, &client_id));
+            }
+        }
+    }
+
+    let mut room = ctx.room.borrow_mut();
 
     if method == Method::GET && path == "/api/conversations" {
-        let summary: Vec<_> = state
+        let summary: Vec<_> = room
             .conversations
             .iter()
             .map(|c| {
@@ -1062,11 +1271,11 @@ async fn handle(
     if method == Method::GET {
         if let Some(id) = path.strip_prefix("/api/conversations/") {
             if !id.is_empty() && !id.contains('/') {
-                return Ok(match state.conversations.iter().find(|c| c.id == id) {
+                return Ok(match room.conversations.iter().find(|c| c.id == id) {
                     Some(c) => {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
-                        let summaries = ctx.store.all_summaries(&u.user_id, id).unwrap_or_default();
-                        let steps = ctx.store.all_steps(&u.user_id, id).unwrap_or_default();
+                        let summaries = ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default();
+                        let steps = ctx.store.all_steps(ROOM_KEY, id).unwrap_or_default();
                         if let serde_json::Value::Object(ref mut m) = v {
                             m.insert(
                                 "summaries".into(),
@@ -1093,11 +1302,11 @@ async fn handle(
                     return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
                 }
                 // Get the conversation, drop the borrow before awaiting.
-                let conv_idx = state.conversations.iter().position(|c| c.id == id);
+                let conv_idx = room.conversations.iter().position(|c| c.id == id);
                 let Some(idx) = conv_idx else {
                     return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
                 };
-                drop(users);
+                drop(room);
 
                 // Read Accept header before consuming req for the
                 // body — controls whether we'll stream via SSE or
@@ -1114,17 +1323,33 @@ async fn handle(
                     Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
                 };
                 #[derive(Deserialize)]
-                struct SendBody { content: Option<String> }
-                let content = serde_json::from_slice::<SendBody>(&body_bytes)
-                    .ok()
-                    .and_then(|s| s.content)
+                struct SendBody {
+                    content: Option<String>,
+                    #[serde(rename = "clientId")]
+                    client_id: Option<String>,
+                }
+                let body = serde_json::from_slice::<SendBody>(&body_bytes).ok();
+                let content = body
+                    .as_ref()
+                    .and_then(|s| s.content.clone())
+                    .unwrap_or_default();
+                // Originating browser tab, so we don't echo its own
+                // message back to it over the live stream.
+                let client_id = body
+                    .as_ref()
+                    .and_then(|s| s.client_id.clone())
                     .unwrap_or_default();
                 if content.trim().is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
 
-                // Push user message (cache + store).
-                ctx.push_message(&u.user_id, idx, "user", &content);
+                // Push user message (cache + store), attributed to the
+                // sender's display name, and fan it out to the other
+                // collaborators watching this conversation.
+                let user_msg =
+                    Message { role: "user".into(), content: content.clone(), author: u.display_name.clone() };
+                ctx.push_message(idx, "user", &u.display_name, &content);
+                ctx.broadcast_message(id, &client_id, &user_msg);
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
                 };
@@ -1138,7 +1363,7 @@ async fn handle(
                 // then build the (possibly summarized) message list the
                 // model actually sees. The stored transcript is
                 // untouched — this only chooses context.
-                let mut context_msgs = ctx.build_context(&llm, &u.user_id, idx).await;
+                let mut context_msgs = ctx.build_context(&llm, idx).await;
                 // Lead with the user's personality prompt, if any.
                 ctx.prepend_personality(&u.user_id, &mut context_msgs);
                 // The user's chosen model (empty = upstream default);
@@ -1153,6 +1378,8 @@ async fn handle(
                         ctx.clone(),
                         u.user_id.clone(),
                         idx,
+                        id.to_string(),
+                        client_id.clone(),
                         content.clone(),
                         llm,
                         ctx.stash.clone(),
@@ -1170,13 +1397,13 @@ async fn handle(
                     match send_agent(&llm, &ctx.stash, &context_msgs, &req_model).await {
                         Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
                         Err(msg) => {
-                            let mut users = ctx.users.borrow_mut();
-                            let conv =
-                                &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
-                            conv.messages.push(Message {
-                                role: "assistant".into(),
-                                content: format!("[error] {msg}"),
-                            });
+                            if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
+                                conv.messages.push(Message {
+                                    role: "assistant".into(),
+                                    content: format!("[error] {msg}"),
+                                    author: String::new(),
+                                });
+                            }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     }
@@ -1184,21 +1411,27 @@ async fn handle(
                     match send_chat(&llm, &context_msgs, &req_model).await {
                         Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
                         Err(msg) => {
-                            let mut users = ctx.users.borrow_mut();
-                            let conv =
-                                &mut users.get_mut(&u.user_id).unwrap().conversations[idx];
-                            conv.messages.push(Message {
-                                role: "assistant".into(),
-                                content: format!("[error] {msg}"),
-                            });
+                            if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
+                                conv.messages.push(Message {
+                                    role: "assistant".into(),
+                                    content: format!("[error] {msg}"),
+                                    author: String::new(),
+                                });
+                            }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     }
                 };
-                let mi = ctx.push_message(&u.user_id, idx, "assistant", &text);
-                ctx.maybe_title(&u.user_id, idx, &content);
-                ctx.record_steps(&u.user_id, idx, mi, &steps);
+                let mi = ctx.push_message(idx, "assistant", "", &text);
+                ctx.maybe_title(idx, &content);
+                ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
+                // Fan the assistant reply out to the other watchers.
+                ctx.broadcast_message(
+                    id,
+                    &client_id,
+                    &Message { role: "assistant".into(), content: text.clone(), author: String::new() },
+                );
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -1214,12 +1447,12 @@ async fn handle(
         if !u.has_write() {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
         }
-        let new = state.fresh("new chat");
+        let new = room.fresh("new chat");
         let id = new.id.clone();
-        if let Err(e) = ctx.store.insert_conversation(&u.user_id, &new) {
+        if let Err(e) = ctx.store.insert_conversation(ROOM_KEY, &new) {
             tracing::warn!("chat store: insert conversation failed: {e}");
         }
-        state.conversations.insert(0, new);
+        room.conversations.insert(0, new);
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "id": id })));
     }
 
@@ -1263,7 +1496,9 @@ fn main() -> Result<()> {
 
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
         let ctx = AppCtx {
-            users: Rc::new(RefCell::new(HashMap::new())),
+            room: Rc::new(RefCell::new(RoomState::default())),
+            prefs: Rc::new(RefCell::new(HashMap::new())),
+            subscribers: Rc::new(RefCell::new(Vec::new())),
             llm: Rc::new(RefCell::new(None)),
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: stash.clone(),

@@ -73,7 +73,9 @@ echo "PASS: identity headers reach app (alice via $ACHAT_URL, app-uid=${ALICE_AP
 REPLY=$(curl -s -b "$ACOOK" -X POST -H 'content-type: application/json' \
   --data '{"content":"hi"}' \
   "${ACHAT_URL}api/conversations/c1/send")
-echo "$REPLY" | grep -q "fake-echo: hi" || { echo "FAIL: chain"; echo "$REPLY"; exit 1; }
+# Multi-user: alice's turn is prefixed with her display name ("Alice")
+# before it reaches the model (and the fake echo).
+echo "$REPLY" | grep -q "fake-echo: Alice: hi" || { echo "FAIL: chain"; echo "$REPLY"; exit 1; }
 echo "PASS: chain chat → enforcer → provider delivered a reply"
 
 # alice creates bob.
