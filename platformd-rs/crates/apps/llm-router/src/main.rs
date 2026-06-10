@@ -141,6 +141,8 @@ impl llm_chat_v1::Server for Router {
         let p = pry!(params.get());
         let in_req = pry!(p.get_req());
         let sink = pry!(p.get_sink());
+        // Forward the optional live tool-event sink alongside.
+        let events = if p.has_events() { Some(pry!(p.get_events())) } else { None };
         let model = pry!(pry!(in_req.get_model()).to_str()).to_string();
         let Some(upstream) = self.pick(&model) else {
             return Promise::err(capnp::Error::failed("router: no upstream providers".into()));
@@ -148,6 +150,9 @@ impl llm_chat_v1::Server for Router {
         let mut req = upstream.agent_stream_request();
         pry!(req.get().set_req(in_req));
         req.get().set_sink(sink);
+        if let Some(events) = events {
+            req.get().set_events(events);
+        }
         Promise::from_future(async move {
             let resp = req.send().promise.await?;
             results.get().set_resp(resp.get()?.get_resp()?)?;

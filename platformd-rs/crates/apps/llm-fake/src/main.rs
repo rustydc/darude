@@ -98,9 +98,35 @@ impl llm_chat_v1::Server for FakeLlm {
         }
         let sink: darude_wire::text_writer_capnp::text_writer::Client =
             pry!(pry!(params.get()).get_sink());
+        // Optional live tool-event sink: replay a fixed started →
+        // finished pair for a pretend tool so the chat UI's badge
+        // rendering can be exercised without a real provider.
+        let events = if pry!(params.get()).has_events() {
+            Some(pry!(pry!(params.get()).get_events()))
+        } else {
+            None
+        };
         let full = format!("fake-stream: {last_user}");
         let chunks: Vec<String> = split_for_streaming(&full);
         Promise::from_future(async move {
+            if let Some(events) = &events {
+                let send = |phase, result: &str| {
+                    let mut req = events.tool_event_request();
+                    {
+                        let mut e = req.get().init_ev();
+                        e.set_call_id("call_fake_1");
+                        e.set_tool_name("fake_tool");
+                        e.set_phase(phase);
+                        e.set_args("{\"query\":\"fake\"}");
+                        e.set_result(result);
+                        e.set_is_error(false);
+                    }
+                    req.send().promise
+                };
+                let _ = send(llm_chat_v1::ToolEventPhase::Started, "").await;
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let _ = send(llm_chat_v1::ToolEventPhase::Finished, "{\"ok\":true}").await;
+            }
             for chunk in &chunks {
                 let mut req = sink.append_request();
                 req.get().set_text(chunk);
