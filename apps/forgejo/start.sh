@@ -68,7 +68,14 @@ mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 # (gitea's user.CurrentUsername). Pick a stable name and export it so both
 # sides agree without any passwd entry; fall back to a literal if the
 # environment ever does have a name.
-RUN_USER_NAME="$(id -un 2>/dev/null || echo git)"
+# Resolve a clean run-user name. `id -un` fails here (no passwd entry yet)
+# and on this libc emits a blank line to stdout before failing, so the old
+# `$(id -un || echo git)` produced "\ngit" — a leading newline that turned
+# the app.ini line into `RUN_USER = ` + a bare `git` line, which Forgejo's
+# INI parser rejected ("key-value delimiter not found: git"). Strip all
+# whitespace and fall back to a literal so the value is always a clean token.
+RUN_USER_NAME="$(id -un 2>/dev/null | tr -d '[:space:]')"
+[ -n "$RUN_USER_NAME" ] || RUN_USER_NAME="git"
 export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
 
 # Beyond the env-based RUN_USER check, Forgejo/git internals resolve the
