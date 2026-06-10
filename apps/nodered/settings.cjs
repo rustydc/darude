@@ -114,6 +114,23 @@ module.exports = {
         },
     },
 
+    // Modern Node-RED governs palette install/update via `externalModules`,
+    // not `editorTheme.palette.editable` (which only hides the manager UI in
+    // older versions). With egress blocked, the editor's update check just
+    // fails and nags. Turn the whole thing off here so no install/update/
+    // catalogue request is ever attempted.
+    externalModules: {
+        autoInstall: false,
+        palette: {
+            allowInstall: false,
+            allowUpdate: false,
+            allowUpload: false,
+        },
+        modules: {
+            allowInstall: false,
+        },
+    },
+
     functionGlobalContext: {},
 
     logging: {
