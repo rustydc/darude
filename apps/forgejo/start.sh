@@ -78,6 +78,16 @@ RUN_USER_NAME="$(id -un 2>/dev/null | tr -d '[:space:]')"
 [ -n "$RUN_USER_NAME" ] || RUN_USER_NAME="git"
 export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
 
+# The grain runs as uid 0 (the sandbox maps the caller to 0 so `ip link set
+# lo up` is permitted on kernel 6.8), and Forgejo hard-refuses to run as root
+# ("not supposed to be run as root") unless this opt-out is set. The grain's
+# bwrap + empty netns IS the isolation boundary here, and we bind a high
+# port (not a privileged one), so running as root inside the grain is fine.
+# Use the env form (read fresh each boot, independent of the already-written
+# app.ini) and set both upstream branding prefixes to be build-agnostic.
+export GITEA_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
+export FORGEJO_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
+
 # Beyond the env-based RUN_USER check, Forgejo/git internals resolve the
 # current user via getpwuid() (e.g. git's config/home discovery), which the
 # $USER env does NOT satisfy. The sandbox ships a minimal /etc with no passwd
@@ -122,6 +132,7 @@ APP_NAME = darude forge
 RUN_USER = $RUN_USER_NAME
 RUN_MODE = prod
 WORK_PATH = $WORK_DIR
+I_AM_BEING_UNSAFE_RUNNING_AS_ROOT = true
 
 [server]
 PROTOCOL = http
