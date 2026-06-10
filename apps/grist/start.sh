@@ -97,7 +97,16 @@ export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
 # false; ownership is established by GRIST_DEFAULT_EMAIL + forward auth).
 # Pin it to a constant that's guaranteed to satisfy the rules above.
 export GRIST_SINGLE_ORG="${DARUDE_GRIST_SINGLE_ORG:-darude}"
-export GRIST_ORG_IN_PATH=false
+# Org routing must be PATH-based, not subdomain-based. The grain is served
+# at a single host (grist-<id>.<shell>), and platformd routes by the first
+# host label only. With subdomain org routing Grist sends the browser to
+# org-prefixed hosts — e.g. the home redirect's getMergedOrgUrl() targets
+# the "docs" merged org as `docsgrist-<id>.<shell>` — which matches no
+# grain's route_host, so the shell shows "no such grain". GRIST_ORG_IN_PATH
+# keeps every org URL on the same host (`.../o/<org>/...`), so the grain
+# stays routable. (Observed: host=docsgrist-…, slug=docsgrist-… vs
+# route_host=grist-….)
+export GRIST_ORG_IN_PATH=true
 
 # Disable Grist's first-run "setup gate". On first boot Grist's
 # ActivationsManager writes GRIST_IN_SERVICE="false" (plus a random
