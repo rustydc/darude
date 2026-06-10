@@ -131,6 +131,10 @@ module.exports = {
         },
     },
 
+    // Opt out of usage telemetry / the phone-home that drives the
+    // update/usage prompt — the grain has no egress anyway.
+    telemetryEnabled: false,
+
     functionGlobalContext: {},
 
     logging: {
