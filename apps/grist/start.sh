@@ -97,16 +97,17 @@ export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
 # false; ownership is established by GRIST_DEFAULT_EMAIL + forward auth).
 # Pin it to a constant that's guaranteed to satisfy the rules above.
 export GRIST_SINGLE_ORG="${DARUDE_GRIST_SINGLE_ORG:-darude}"
-# Org routing must be PATH-based, not subdomain-based. The grain is served
-# at a single host (grist-<id>.<shell>), and platformd routes by the first
-# host label only. With subdomain org routing Grist sends the browser to
-# org-prefixed hosts — e.g. the home redirect's getMergedOrgUrl() targets
-# the "docs" merged org as `docsgrist-<id>.<shell>` — which matches no
-# grain's route_host, so the shell shows "no such grain". GRIST_ORG_IN_PATH
-# keeps every org URL on the same host (`.../o/<org>/...`), so the grain
-# stays routable. (Observed: host=docsgrist-…, slug=docsgrist-… vs
-# route_host=grist-….)
-export GRIST_ORG_IN_PATH=true
+# Keep subdomain org routing OFF (the single org is resolved from
+# GRIST_SINGLE_ORG, so the bare grain host serves it). We must NOT set
+# GRIST_ORG_IN_PATH=true: that makes Grist REQUIRE `/o/<org>/` in every URL,
+# and our single-org bare-host URLs have no such prefix, so the client dies
+# with "Cannot figure out what organization the URL is for". The grain is
+# served on one host and the proxy routes by its first label, so the thing
+# that has to stay same-host is our home redirect — handled in
+# 01-darude-single-document.patch by redirecting RELATIVELY to /doc/<urlId>
+# instead of via getMergedOrgUrl() (which built an org-prefixed host the
+# proxy couldn't route -> "no such grain").
+export GRIST_ORG_IN_PATH=false
 
 # Disable Grist's first-run "setup gate". On first boot Grist's
 # ActivationsManager writes GRIST_IN_SERVICE="false" (plus a random
