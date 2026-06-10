@@ -2,7 +2,7 @@ diff --git a/app/server/lib/FlexServer.ts b/app/server/lib/FlexServer.ts
 index bb1424b..6a431fd 100644
 --- a/app/server/lib/FlexServer.ts
 +++ b/app/server/lib/FlexServer.ts
-@@ -1257,6 +1257,23 @@ export class FlexServer implements GristServer {
+@@ -1257,6 +1257,26 @@ export class FlexServer implements GristServer {
        expressWrap(async (req, res, next) => {
          const mreq = req as RequestWithLogin;
          const user = getUser(req);
@@ -15,13 +15,16 @@ index bb1424b..6a431fd 100644
 +        // marker's existence -- it is written last, after the urlId is
 +        // live -- so /doc/<urlId> never 404s, and we stat rather than
 +        // read per request. Doc pages arrive under /doc/..., never "/",
-+        // so this fires only on the home page and cannot loop.
++        // so this fires only on the home page and cannot loop. Redirect
++        // RELATIVELY (same host) rather than via getMergedOrgUrl(), whose
++        // org-prefixed host (e.g. "docs"+base) the darude proxy can't route
++        // -- the grain is served on one host and routed by its first label.
 +        const darudeDocIdFile = process.env.DARUDE_GRIST_DOC_ID_FILE;
 +        const darudeDocUrlId = process.env.DARUDE_GRIST_DOC_URLID;
 +        if (darudeDocIdFile && darudeDocUrlId &&
 +            (mreq.path === "/" || mreq.path === "") &&
 +            fse.existsSync(darudeDocIdFile)) {
-+          return res.redirect(this.getMergedOrgUrl(mreq, `/doc/${darudeDocUrlId}`));
++          return res.redirect(`/doc/${darudeDocUrlId}`);
 +        }
          if (user?.isFirstTimeUser) {
            log.debug(`welcoming user: ${user.name}`);
