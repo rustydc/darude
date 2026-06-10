@@ -73,10 +73,26 @@ echo "forgejo: building (TAGS=\"$TAGS\") — frontend + backend, this is slow...
 mkdir -p .gocache .gomodcache
 export GOFLAGS=-mod=mod
 export GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache"
+# Derive a CLEAN semver for the build. A `--depth 1 --branch <branch>` clone
+# carries no tags, so the Makefile's `git describe --tags` falls back to a
+# bare commit SHA and produces a version like "bb5919e+gitea-1.22.0". The
+# main component there isn't semver, and Forgejo's migration version parser
+# rejects it at first boot ("migrate: SetVersionStringWithEngine: Malformed
+# version"). Fetch tags (deepening enough for `describe` to find the nearest
+# one) and use it; fall back to a literal if none is reachable. The grain DB
+# is always provisioned fresh, so the exact value only needs to parse — it
+# doesn't gate which migrations run.
+git fetch --tags --depth 200 origin "$REF" >/dev/null 2>&1 || git fetch --tags origin >/dev/null 2>&1 || true
+FJ_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
+[ -n "$FJ_VER" ] || FJ_VER="11.0.0"
+echo "forgejo: building version $FJ_VER"
 # Forgejo's Makefile builds web assets then the cgo backend into the
 # binary named by EXECUTABLE (defaults to `gitea`); pin it to `forgejo`
-# so the output path matches the name we copy into dist/.
-TAGS="$TAGS" make build EXECUTABLE=forgejo
+# so the output path matches the name we copy into dist/. Override the
+# version vars (both branding prefixes) so the clean semver above is what
+# gets compiled into the binary.
+TAGS="$TAGS" make build EXECUTABLE=forgejo \
+  FORGEJO_VERSION="$FJ_VER" GITEA_VERSION="$FJ_VER"
 
 cp -f forgejo "$ROOT/dist/forgejo"
 cd "$ROOT"
