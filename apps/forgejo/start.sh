@@ -93,8 +93,16 @@ FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 # only way in is the platform-injected identity header.
 if [ ! -f "$APPINI" ]; then
   echo "forgejo: writing app.ini (first boot) ..."
-  SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY)"
-  INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN)"
+  # Diagnostics: confirm the uid resolves (did the passwd synthesis take?)
+  # and capture stderr from each forgejo invocation so a silent first-boot
+  # exit names the failing command instead of vanishing.
+  echo "forgejo: uid=$(id -u) gid=$(id -g) name=$(id -un 2>&1) etc_writable=$([ -w /etc ] && echo yes || echo no)" >&2
+  if ! SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY 2>/tmp/fj-err)"; then
+    echo "forgejo: 'generate secret SECRET_KEY' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
+  if ! INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN 2>/tmp/fj-err)"; then
+    echo "forgejo: 'generate secret INTERNAL_TOKEN' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
   ROOT_URL="http://localhost:$PORT/"
   if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
     ROOT_URL="https://$DARUDE_GRAIN_HOST/"
@@ -163,7 +171,10 @@ EOF
 fi
 
 # --- 3. migrate DB (idempotent) ---
-FORGEJO migrate >/dev/null
+echo "forgejo: running migrate ..." >&2
+if ! FORGEJO migrate >/tmp/fj-err 2>&1; then
+  echo "forgejo: 'migrate' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+fi
 
 # --- 4. pre-create the owner admin (idempotent) ---
 # Password is required by the command but never used (proxy-only auth);
