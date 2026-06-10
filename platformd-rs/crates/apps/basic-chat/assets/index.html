@@ -67,8 +67,9 @@
   .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
   /* Per-tool-call status badges inside an assistant message: a pill
      per call (running / ok / err), click to expand args + result.
-     Several can run at once, so they flow in a wrapping row. */
-  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; white-space: normal; }
+     Badge rows interleave with the text at the point the calls
+     happened; several concurrent calls share one row. */
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; white-space: normal; }
   .toolcall { font-size: 11px; }
   .toolcall > summary {
     list-style: none; display: inline-flex; align-items: center; gap: 6px;
@@ -246,23 +247,33 @@
     const r = await fetch(`/api/conversations/${conversationId}`);
     if (!r.ok) return;
     const c = await r.json();
-    // Persisted tool steps attach to the assistant message they ran
-    // under, so each message can show its (completed) tool badges.
+    // The step trace attaches to the assistant message it ran under;
+    // it's ordered, so the streamed layout (turn text, that turn's
+    // tool badges, next turn's text, ...) can be rebuilt from it.
     const stepsByMsg = {};
     for (const s of c.steps || []) {
-      if (s.kind !== "toolResult") continue;
       (stepsByMsg[s.messageIdx] = stepsByMsg[s.messageIdx] || []).push(s);
     }
     log.innerHTML = "";
     c.messages.forEach((m, i) => {
-      const div = makeMsgEl(m.role, m.content, m.author);
-      for (const s of stepsByMsg[i] || []) {
-        const badge = makeToolBadge(s.toolName);
-        if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
-        badgeSection(badge, "result", s.content || "(empty)");
-        setBadgeStatus(badge, !stepLooksLikeError(s.content));
-        toolsRowOf(div).appendChild(badge);
+      const steps = stepsByMsg[i] || [];
+      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author);
+      let sawText = false;
+      for (const s of steps) {
+        if (s.kind === "toolResult") {
+          const badge = makeToolBadge(s.toolName);
+          if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
+          badgeSection(badge, "result", s.content || "(empty)");
+          setBadgeStatus(badge, !stepLooksLikeError(s.content));
+          appendBadge(div, badge);
+        } else if (s.content) {
+          appendText(div, s.content);
+          sawText = true;
+        }
       }
+      // Steps whose model turns carried no text (shouldn't happen on
+      // a clean run) — fall back to the stored message content.
+      if (steps.length && !sawText && m.content) appendText(div, m.content);
       log.appendChild(div);
     });
     const dbg = renderDebug(c.summaries || [], c.steps || []);
@@ -314,29 +325,44 @@
     badge.classList.add(ok ? "ok" : "err");
   }
 
-  // The message's badge row, created on first use (between the role
-  // label and the message text).
-  function toolsRowOf(msgEl) {
-    if (!msgEl._toolsEl) {
+  // The message body is a sequence of segments — text spans and tool
+  // badge rows — in the order they happened, so badges sit inline at
+  // the point of the call. Badges that start back-to-back share one
+  // row (concurrent calls); any text in between pushes later badges
+  // to a fresh row, keeping tools and text on separate lines.
+  function appendBadge(msgEl, badge) {
+    if (msgEl._lastSeg !== "tools") {
       const row = document.createElement("div");
       row.className = "tools";
-      msgEl.insertBefore(row, msgEl._textEl);
-      msgEl._toolsEl = row;
+      msgEl.appendChild(row);
+      msgEl._curTools = row;
+      msgEl._lastSeg = "tools";
     }
-    return msgEl._toolsEl;
+    msgEl._curTools.appendChild(badge);
+  }
+
+  function appendText(msgEl, text) {
+    if (msgEl._lastSeg === "tools") {
+      const span = document.createElement("span");
+      msgEl.appendChild(span);
+      msgEl._textEl = span;
+      msgEl._lastSeg = "text";
+    }
+    msgEl._textEl.textContent += text;
   }
 
   // Apply one live tool event from the send stream to the assistant
-  // message: `started` adds a running badge, `finished` resolves it.
-  // Calls can run concurrently, so events from different calls may
-  // interleave — badges are keyed by callId.
+  // message: `started` adds a running badge after the text streamed
+  // so far, `finished` resolves the badge wherever it sits. Calls can
+  // run concurrently, so events from different calls may interleave —
+  // badges are keyed by callId.
   function applyToolEvent(msgEl, ev) {
     msgEl._badges = msgEl._badges || {};
     let badge = msgEl._badges[ev.callId];
     if (!badge) {
       badge = makeToolBadge(ev.toolName);
       msgEl._badges[ev.callId] = badge;
-      toolsRowOf(msgEl).appendChild(badge);
+      appendBadge(msgEl, badge);
     }
     if (ev.phase === "started") {
       if (ev.args) badgeSection(badge, "args", ev.args);
@@ -435,6 +461,7 @@
     textEl.textContent = text;
     div.appendChild(textEl);
     div._textEl = textEl;
+    div._lastSeg = "text";
     return div;
   }
 
@@ -476,9 +503,9 @@
           continue;
         }
         if (eventName === "error") {
-          assistantEl._textEl.textContent += `\n[error: ${data}]`;
+          appendText(assistantEl, `\n[error: ${data}]`);
         } else {
-          assistantEl._textEl.textContent += data;
+          appendText(assistantEl, data);
         }
         log.scrollTop = log.scrollHeight;
       }
