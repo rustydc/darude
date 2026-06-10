@@ -539,12 +539,47 @@ async fn route_app_proxy(
         proxy_to_uds(&sock, &path_and_query, req, out_headers).await
     };
     match result {
-        Ok(r) => rewrite_grain_set_cookies(r, &state),
+        Ok(r) => rewrite_grain_set_cookies(strip_frame_headers(r), &state),
         Err(e) => {
             tracing::warn!("app proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
         }
     }
+}
+
+// Grains always run inside the shell's iframe, whose origin differs from the
+// grain's. An app that sends `X-Frame-Options: DENY`/`SAMEORIGIN` or a CSP
+// `frame-ancestors` directive makes the browser refuse to render it in the
+// frame ("refused to connect") — even though it loads fine in a first-party
+// new tab. Miniflux is the motivating case (it hardcodes
+// `X-Frame-Options: DENY`). The shell is the platform-controlled parent and
+// access is already gated by the session auth above, so normalize framing
+// here: drop X-Frame-Options and strip only the frame-ancestors directive
+// from any CSP, leaving the rest of the policy intact.
+fn strip_frame_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.remove("x-frame-options");
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(csp) = csp {
+        if csp.to_ascii_lowercase().contains("frame-ancestors") {
+            let rebuilt = csp
+                .split(';')
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty() && !d.to_ascii_lowercase().starts_with("frame-ancestors"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            headers.remove("content-security-policy");
+            if !rebuilt.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&rebuilt) {
+                    headers.insert("content-security-policy", hv);
+                }
+            }
+        }
+    }
+    resp
 }
 
 /// True iff the request is a WebSocket protocol-upgrade. Both header

@@ -71,6 +71,19 @@ mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 RUN_USER_NAME="$(id -un 2>/dev/null || echo git)"
 export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
 
+# Beyond the env-based RUN_USER check, Forgejo/git internals resolve the
+# current user via getpwuid() (e.g. git's config/home discovery), which the
+# $USER env does NOT satisfy. The sandbox ships a minimal /etc with no passwd
+# entry for our uid, so those lookups fail and abort first boot. Synthesize a
+# passwd (and group) entry. /etc is a writable tmpfs in the sandbox (only
+# specific paths are read-only binds); tolerate failure in case it isn't.
+if ! id -un >/dev/null 2>&1; then
+  printf '%s:x:%s:%s::%s:/bin/sh\n' \
+    "$RUN_USER_NAME" "$(id -u)" "$(id -g)" "${HOME:-/darude/state}" >> /etc/passwd 2>/dev/null || true
+  getent group "$(id -g)" >/dev/null 2>&1 || \
+    printf '%s:x:%s:\n' "$RUN_USER_NAME" "$(id -g)" >> /etc/group 2>/dev/null || true
+fi
+
 FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 
 # --- 2. generate app.ini on first boot ---
