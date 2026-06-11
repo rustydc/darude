@@ -317,24 +317,36 @@ if [ ! -s "$DOC_ID_FILE" ]; then
     cat /tmp/grist-urlid.json >&2 2>/dev/null || true
     exit 1
   fi
-  # Open the org to every authenticated grist user. The org (and so the
-  # workspace + doc) is owned by the constant BOOT_USER; accessors are
-  # distinct forward-auth users, so without this grant nobody — the
-  # platform owner included — could see the doc. everyone@getgrist.com
-  # is grist's built-in "all logged-in users" principal; granting it
-  # editor cascades to the workspace/doc. This does NOT open the grain
-  # to the world: WHO can reach it at all is the darude layer's call
-  # (caps + the shell proxy), so "everyone grist-side" is exactly "every
-  # principal the grain was shared with". Per-accessor attribution in
-  # the user-action log is preserved. Fail loud: without the grant the
-  # grain is unusable.
+  # Open this grain's docs to every authenticated grist user. The
+  # workspace (and so the doc) is owned by the constant BOOT_USER;
+  # accessors are distinct forward-auth users, so without this grant
+  # nobody — the platform owner included — could see the doc.
+  # everyone@getgrist.com is grist's built-in "all logged-in users"
+  # principal; granting it editor on the WORKSPACE cascades to the doc
+  # and makes accessors implicit guests of the org (enough to resolve
+  # and open the doc).
+  #
+  # The grant MUST be at the workspace level, not the org: Grist's
+  # UsersManager.verifyAndLookupDeltaEmails() forbids sharing with
+  # everyone@ at the top (org) level for any non-support user —
+  # `throw new ApiError("This user cannot share with everyone at top
+  # level", 403)` — which is exactly the 403 the org-level PATCH used
+  # to die on. Workspace/doc-level everyone@ sharing is permitted (it
+  # is the standard "public workspace" pattern), so we scope the grant
+  # to the one workspace this grain owns.
+  #
+  # This does NOT open the grain to the world: WHO can reach it at all
+  # is the darude layer's call (caps + the shell proxy), so "everyone
+  # grist-side" is exactly "every principal the grain was shared with".
+  # Per-accessor attribution in the user-action log is preserved. Fail
+  # loud: without the grant the grain is unusable.
   ACCESS_RESP=$(curl -sS -o /tmp/grist-access.json -w '%{http_code}' -X PATCH \
-    "http://127.0.0.1:$PORT/api/orgs/current/access" \
+    "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/access" \
     -H "Content-Type: application/json" \
     -H "X-Darude-Username: $BOOT_USER" \
     -d '{"delta":{"users":{"everyone@getgrist.com":"editors"}}}' || echo 000)
   if [ "$ACCESS_RESP" != "200" ]; then
-    echo "grist: failed to grant org access to everyone@ (status $ACCESS_RESP):" >&2
+    echo "grist: failed to grant workspace access to everyone@ (status $ACCESS_RESP):" >&2
     cat /tmp/grist-access.json >&2 2>/dev/null || true
     exit 1
   fi
