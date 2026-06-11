@@ -102,7 +102,38 @@ module.exports = {
     editorTheme: {
         projects: { enabled: false },
         tours: false,
+        // Disable the palette manager. The grain sits in an empty netns
+        // (no egress), so the editor's "check for updates" probe to the
+        // flow-library catalogue / npm can never succeed — it only
+        // produces the update-check prompt. editable:false turns the
+        // manager off and catalogues:[] stops any catalogue fetch, so the
+        // editor never reaches out. Installed nodes still work.
+        palette: {
+            editable: false,
+            catalogues: [],
+        },
     },
+
+    // Modern Node-RED governs palette install/update via `externalModules`,
+    // not `editorTheme.palette.editable` (which only hides the manager UI in
+    // older versions). With egress blocked, the editor's update check just
+    // fails and nags. Turn the whole thing off here so no install/update/
+    // catalogue request is ever attempted.
+    externalModules: {
+        autoInstall: false,
+        palette: {
+            allowInstall: false,
+            allowUpdate: false,
+            allowUpload: false,
+        },
+        modules: {
+            allowInstall: false,
+        },
+    },
+
+    // Opt out of usage telemetry / the phone-home that drives the
+    // update/usage prompt — the grain has no egress anyway.
+    telemetryEnabled: false,
 
     functionGlobalContext: {},
 

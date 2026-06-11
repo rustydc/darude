@@ -62,6 +62,45 @@ fi
 
 mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 
+# The grain runs as a uid with no /etc/passwd entry, so `id -un` fails
+# ("cannot find name for user ID 0"). Forgejo's RUN_USER check doesn't use
+# getpwuid — it compares RUN_USER (app.ini) to $USER / $USERNAME / $LOGNAME
+# (gitea's user.CurrentUsername). Pick a stable name and export it so both
+# sides agree without any passwd entry; fall back to a literal if the
+# environment ever does have a name.
+# Resolve a clean run-user name. `id -un` fails here (no passwd entry yet)
+# and on this libc emits a blank line to stdout before failing, so the old
+# `$(id -un || echo git)` produced "\ngit" — a leading newline that turned
+# the app.ini line into `RUN_USER = ` + a bare `git` line, which Forgejo's
+# INI parser rejected ("key-value delimiter not found: git"). Strip all
+# whitespace and fall back to a literal so the value is always a clean token.
+RUN_USER_NAME="$(id -un 2>/dev/null | tr -d '[:space:]')"
+[ -n "$RUN_USER_NAME" ] || RUN_USER_NAME="git"
+export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
+
+# The grain runs as uid 0 (the sandbox maps the caller to 0 so `ip link set
+# lo up` is permitted on kernel 6.8), and Forgejo hard-refuses to run as root
+# ("not supposed to be run as root") unless this opt-out is set. The grain's
+# bwrap + empty netns IS the isolation boundary here, and we bind a high
+# port (not a privileged one), so running as root inside the grain is fine.
+# Use the env form (read fresh each boot, independent of the already-written
+# app.ini) and set both upstream branding prefixes to be build-agnostic.
+export GITEA_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
+export FORGEJO_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
+
+# Beyond the env-based RUN_USER check, Forgejo/git internals resolve the
+# current user via getpwuid() (e.g. git's config/home discovery), which the
+# $USER env does NOT satisfy. The sandbox ships a minimal /etc with no passwd
+# entry for our uid, so those lookups fail and abort first boot. Synthesize a
+# passwd (and group) entry. /etc is a writable tmpfs in the sandbox (only
+# specific paths are read-only binds); tolerate failure in case it isn't.
+if ! id -un >/dev/null 2>&1; then
+  printf '%s:x:%s:%s::%s:/bin/sh\n' \
+    "$RUN_USER_NAME" "$(id -u)" "$(id -g)" "${HOME:-/darude/state}" >> /etc/passwd 2>/dev/null || true
+  getent group "$(id -g)" >/dev/null 2>&1 || \
+    printf '%s:x:%s:\n' "$RUN_USER_NAME" "$(id -g)" >> /etc/group 2>/dev/null || true
+fi
+
 FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 
 # --- 2. generate app.ini on first boot ---
@@ -71,17 +110,29 @@ FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 # only way in is the platform-injected identity header.
 if [ ! -f "$APPINI" ]; then
   echo "forgejo: writing app.ini (first boot) ..."
-  SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY)"
-  INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN)"
+  # Diagnostics: confirm the uid resolves (did the passwd synthesis take?)
+  # and capture stderr from each forgejo invocation so a silent first-boot
+  # exit names the failing command instead of vanishing.
+  echo "forgejo: uid=$(id -u) gid=$(id -g) name=$(id -un 2>&1) etc_writable=$([ -w /etc ] && echo yes || echo no)" >&2
+  if ! SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY 2>/tmp/fj-err)"; then
+    echo "forgejo: 'generate secret SECRET_KEY' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
+  if ! INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN 2>/tmp/fj-err)"; then
+    echo "forgejo: 'generate secret INTERNAL_TOKEN' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
   ROOT_URL="http://localhost:$PORT/"
   if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
     ROOT_URL="https://$DARUDE_GRAIN_HOST/"
   fi
-  cat > "$APPINI" <<EOF
+  # Write to a temp file and rename, so an interrupted/failed first boot
+  # never leaves a half-written app.ini that the `[ -f ]` guard would then
+  # treat as "already configured" on the next launch.
+  cat > "$APPINI.tmp" <<EOF
 APP_NAME = darude forge
-RUN_USER = $(id -un)
+RUN_USER = $RUN_USER_NAME
 RUN_MODE = prod
 WORK_PATH = $WORK_DIR
+I_AM_BEING_UNSAFE_RUNNING_AS_ROOT = true
 
 [server]
 PROTOCOL = http
@@ -134,10 +185,14 @@ MODE = console
 LEVEL = ${FORGEJO_LOG_LEVEL:-info}
 ROOT_PATH = $WORK_DIR/log
 EOF
+  mv "$APPINI.tmp" "$APPINI"
 fi
 
 # --- 3. migrate DB (idempotent) ---
-FORGEJO migrate >/dev/null
+echo "forgejo: running migrate ..." >&2
+if ! FORGEJO migrate >/tmp/fj-err 2>&1; then
+  echo "forgejo: 'migrate' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+fi
 
 # --- 4. pre-create the owner admin (idempotent) ---
 # Password is required by the command but never used (proxy-only auth);
