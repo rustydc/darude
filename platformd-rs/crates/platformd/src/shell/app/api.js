@@ -67,6 +67,28 @@ export async function send(method, path, body) {
 export const post = (path, body) => send("POST", path, body ?? {});
 export const del = (path) => send("DELETE", path);
 
+// Upload the current user's avatar. The body is the raw image; the server
+// sniffs the bytes and rejects anything that isn't png/jpeg/webp/gif. On
+// success the returned user carries a fresh avatar_updated_at, which we fold
+// into the `me` cache so the URL's cache-buster updates.
+export async function uploadAvatar(file) {
+  const r = await fetch("/api/me/avatar", {
+    method: "PUT",
+    headers: { "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  const data = await readJson(r);
+  if (r.ok && caches.me) caches.me = { ...caches.me, ...data };
+  return { ok: r.ok, status: r.status, data, error: data.error };
+}
+
+export async function removeAvatar() {
+  const r = await fetch("/api/me/avatar", { method: "DELETE" });
+  const data = await readJson(r);
+  if (r.ok && caches.me) caches.me = { ...caches.me, avatar_updated_at: null };
+  return { ok: r.ok, status: r.status, data };
+}
+
 // --- cache-populating loaders -----------------------------------------
 
 // Current user. On 401 the shell bounces to /login (same as the old

@@ -86,6 +86,14 @@
   .pill.starting { background: rgba(37, 99, 235, 0.15); color: var(--accent); }
   .pill.shared { background: rgba(120, 60, 180, 0.15); color: #9333ea; }
   .pill.admin, .pill.platform { background: rgba(37, 99, 235, 0.15); color: var(--accent); }
+  .avatar { display: inline-flex; align-items: center; justify-content: center; flex: none; border-radius: 50%; object-fit: cover; vertical-align: middle; background: var(--border); }
+  .avatar.initials { color: #fff; font-weight: 600; line-height: 1; text-transform: uppercase; user-select: none; }
+  .avatar-btn { padding: 0; border: none; background: none; cursor: pointer; border-radius: 50%; line-height: 0; }
+  .avatar-btn:hover { box-shadow: 0 0 0 2px var(--accent); }
+  .user-cell { display: flex; align-items: center; gap: 8px; }
+  .acct-wrap { position: relative; display: flex; }
+  .acct-menu { min-width: 150px; }
+  .acct-menu .acct-who { padding: 6px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); margin-bottom: 4px; white-space: nowrap; }
   button { border: 1px solid var(--border); background: var(--card); color: var(--fg); padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px; }
   button:hover { background: var(--bg); }
   button.primary { background: var(--accent); color: white; border-color: var(--accent); }

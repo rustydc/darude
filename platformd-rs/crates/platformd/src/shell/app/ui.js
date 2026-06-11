@@ -8,6 +8,35 @@ export function Pill({ kind, children }) {
   return html`<span class="pill ${kind}">${children ?? kind}</span>`;
 }
 
+// Up to two uppercase initials (first + last word) of a display name.
+export function initialsOf(name) {
+  const w = (name || "").trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return "?";
+  const s = w[0][0] + (w.length > 1 ? w[w.length - 1][0] : "");
+  return s.toUpperCase();
+}
+
+// Deterministic background for the initials fallback, keyed on the user id so
+// it's stable across renders (mirrors the server's generated SVG).
+function avatarColor(seed) {
+  let h = 0;
+  for (const ch of String(seed || "")) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360}, 52%, 45%)`;
+}
+
+// A round user avatar: the uploaded image when the user has one, else colored
+// initials. `avatar_updated_at` (null when none) both gates the image and
+// busts its cache. Reads /api/users/:id/avatar, which any session may fetch.
+export function Avatar({ user, size = 28 }) {
+  const base = `width:${size}px;height:${size}px`;
+  if (user && user.avatar_updated_at) {
+    const src = `/api/users/${encodeURIComponent(user.id)}/avatar?v=${user.avatar_updated_at}`;
+    return html`<img class="avatar" style=${base} src=${src} alt="" />`;
+  }
+  const style = `${base};font-size:${Math.round(size * 0.42)}px;background:${avatarColor(user && user.id)}`;
+  return html`<span class="avatar initials" style=${style}>${initialsOf(user && user.display_name)}</span>`;
+}
+
 // Walk parent_id up from `cap` to its oldest ancestor, returning the
 // list root → leaf. Mirrors the old chainOf over the capsById cache.
 export function chainOf(cap) {

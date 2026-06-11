@@ -13,8 +13,10 @@ import {
   post,
   del,
   short,
+  uploadAvatar,
+  removeAvatar,
 } from "@app/api.js";
-import { useInterval } from "@app/ui.js";
+import { useInterval, Avatar } from "@app/ui.js";
 import { AppCtx } from "@app/ctx.js";
 import {
   InstancesTab,
@@ -268,6 +270,7 @@ function App() {
       <main>
         <${Topbar}
           me=${me}
+          onMe=${setMe}
           grain=${route.type === "grain" ? currentGrain : null}
           onHome=${goHome}
           onRename=${rename}
@@ -573,12 +576,42 @@ function AppRow({ app, onLaunch }) {
 
 // --- top bar ----------------------------------------------------------
 
-function Topbar({ me, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
+function Topbar({ me, onMe, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
   const [renaming, setRenaming] = useState(false);
   const [value, setValue] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrap = useRef(null);
+  const [acctOpen, setAcctOpen] = useState(false);
+  const acctWrap = useRef(null);
+  const fileRef = useRef(null);
+
+  // Dismiss the account menu on any outside click.
+  useEffect(() => {
+    if (!acctOpen) return;
+    const ondoc = (e) => {
+      if (acctWrap.current && !acctWrap.current.contains(e.target)) setAcctOpen(false);
+    };
+    document.addEventListener("click", ondoc);
+    return () => document.removeEventListener("click", ondoc);
+  }, [acctOpen]);
+
+  async function onPickAvatar(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = ""; // allow re-picking the same file later
+    if (!file) return;
+    const res = await uploadAvatar(file);
+    if (!res.ok) {
+      alert(res.error || "avatar upload failed");
+      return;
+    }
+    onMe && onMe(res.data); // refresh the cached `me` so the new image shows
+  }
+  async function onRemoveAvatar() {
+    setAcctOpen(false);
+    const res = await removeAvatar();
+    if (res.ok) onMe && onMe({ ...me, avatar_updated_at: null });
+  }
 
   // Dismiss the actions menu on any outside click.
   useEffect(() => {
@@ -674,7 +707,36 @@ function Topbar({ me, grain, onHome, onRename, onShare, onRestart, onStop, onDel
               : null}
           </div>`
         : null}
-      <span>${who}</span>
+      <div class="acct-wrap" ref=${acctWrap}>
+        <button
+          class="avatar-btn"
+          title=${who}
+          aria-haspopup="true"
+          onClick=${(e) => {
+            e.stopPropagation();
+            setAcctOpen((o) => !o);
+          }}
+        ><${Avatar} user=${me} size=${26} /></button>
+        ${acctOpen
+          ? html`<div class="grain-menu acct-menu">
+              <div class="acct-who">${who}</div>
+              <button onClick=${() => {
+                setAcctOpen(false);
+                fileRef.current && fileRef.current.click();
+              }}>change avatar…</button>
+              ${me.avatar_updated_at
+                ? html`<button onClick=${onRemoveAvatar}>remove avatar</button>`
+                : null}
+            </div>`
+          : null}
+      </div>
+      <input
+        ref=${fileRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        style="display:none"
+        onChange=${onPickAvatar}
+      />
       <button onClick=${logout}>logout</button>
     </div>
   </header>`;
