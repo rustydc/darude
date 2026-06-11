@@ -187,6 +187,7 @@ impl llm_chat_v1::Server for AnthropicProvider {
                 temperature,
                 max_steps,
                 None,
+                None,
             )
             .await;
             write_agent_response(results.get().init_resp(), out);
@@ -201,6 +202,9 @@ impl llm_chat_v1::Server for AnthropicProvider {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let sink = pry!(p.get_sink());
+        // Optional live tool-event sink — absent callers just get no
+        // per-call events.
+        let events = if p.has_events() { Some(pry!(p.get_events())) } else { None };
         let (messages, tools, model, temperature, max_steps) =
             pry!(read_agent_request(pry!(p.get_req())));
         let model = self.resolve_model(model);
@@ -214,6 +218,7 @@ impl llm_chat_v1::Server for AnthropicProvider {
                 temperature,
                 max_steps,
                 Some(sink),
+                events,
             )
             .await;
             write_agent_response(results.get().init_resp(), out);

@@ -57,7 +57,14 @@ interface LlmChatV1 extends(Persistent) {
   # sink, but in principle could be a wave's blip writer (LLM
   # output streams straight into a wave blip) or a pad writer
   # (output streams into a pad). No new schema needed for those.
-  agentStream @2 (req :AgentRequest, sink :TextWriter) -> (resp :AgentResponse);
+  #
+  # `events` is optional. When the caller passes it, the provider
+  # emits one `started` ToolEvent as each tool call is dispatched
+  # and one `finished` ToolEvent when that call completes, so a UI
+  # can show live per-call status while the loop runs. Tool calls
+  # within one model turn may be dispatched concurrently, so events
+  # from different calls can interleave — correlate on callId.
+  agentStream @2 (req :AgentRequest, sink :TextWriter, events :AgentEventSink) -> (resp :AgentResponse);
 
   # List the models this endpoint can serve. A leaf provider returns
   # its own catalog; an enforcer forwards its upstream's; a router
@@ -153,5 +160,32 @@ interface LlmChatV1 extends(Persistent) {
   enum StepKind {
     modelTurn  @0;
     toolResult @1;
+  }
+
+  # Live tool-call event stream for agentStream (see the `events`
+  # param there). One `started` per dispatched tool call, one
+  # `finished` when it completes. Purely advisory: the canonical
+  # record is still AgentResponse.steps.
+  interface AgentEventSink {
+    toolEvent @0 (ev :ToolEvent) -> ();
+  }
+
+  enum ToolEventPhase {
+    started  @0;
+    finished @1;
+  }
+
+  struct ToolEvent {
+    # The model's stable tool_call id — the key a UI correlates the
+    # started/finished pair on (calls can run concurrently).
+    callId   @0 :Text;
+    toolName @1 :Text;
+    phase    @2 :ToolEventPhase;
+    # JSON-serialized arguments (set on `started`).
+    args     @3 :Text;
+    # JSON-serialized result or error payload (set on `finished`).
+    result   @4 :Text;
+    # On `finished`: the result is an error payload.
+    isError  @5 :Bool;
   }
 }

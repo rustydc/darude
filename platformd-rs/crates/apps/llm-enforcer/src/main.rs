@@ -113,8 +113,13 @@ impl llm_chat_v1::Server for Enforcer {
         let p = pry!(params.get());
         let in_req = pry!(p.get_req());
         let sink = pry!(p.get_sink());
+        // Forward the optional live tool-event sink alongside.
+        let events = if p.has_events() { Some(pry!(p.get_events())) } else { None };
         pry!(req.get().set_req(in_req));
         req.get().set_sink(sink);
+        if let Some(events) = events {
+            req.get().set_events(events);
+        }
         let ledger = self.ledger.clone();
         Promise::from_future(async move {
             let resp = req.send().promise.await?;

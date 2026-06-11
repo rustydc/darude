@@ -806,6 +806,41 @@ impl text_writer::Server for StreamSink {
     }
 }
 
+/// AgentEventSink::Server bound to the SSE byte channel. The provider's
+/// agent loop calls toolEvent() as each tool call starts/finishes; we
+/// relay each as an `event: tool` SSE frame so the chat UI can show a
+/// live status badge per call (multiple may be in flight at once —
+/// the UI correlates on callId).
+struct ToolEventSink {
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+}
+
+impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
+    fn tool_event(
+        &mut self,
+        params: llm_chat_v1::agent_event_sink::ToolEventParams,
+        _results: llm_chat_v1::agent_event_sink::ToolEventResults,
+    ) -> Promise<(), capnp::Error> {
+        let ev = pry!(pry!(params.get()).get_ev());
+        let phase = match ev.get_phase() {
+            Ok(llm_chat_v1::ToolEventPhase::Started) => "started",
+            Ok(llm_chat_v1::ToolEventPhase::Finished) => "finished",
+            Err(_) => "unknown",
+        };
+        let data = serde_json::json!({
+            "callId": text_of(ev.get_call_id()),
+            "toolName": text_of(ev.get_tool_name()),
+            "phase": phase,
+            "args": text_of(ev.get_args()),
+            "result": text_of(ev.get_result()),
+            "isError": ev.get_is_error(),
+        });
+        // Closed receiver (client disconnected) is fine — drop the event.
+        let _ = self.tx.send(sse_event("tool", &data.to_string()));
+        Promise::ok(())
+    }
+}
+
 /// Encode an SSE event with no event name. The chat HTML's reader
 /// splits on "\n\n" and reads `data:` lines.
 fn sse_chunk(data: &str) -> Bytes {
@@ -914,9 +949,14 @@ fn start_streaming_send(
     let user_content_done = user_content.clone();
     let conv_id_done = conv_id.clone();
     let client_id_done = client_id.clone();
+    let tool_event_tx = tx.clone();
     tokio::task::spawn_local(async move {
         let sink_impl = StreamSink { tx: chunk_sink_tx };
         let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
+        // Live per-tool-call status events, relayed as `event: tool`
+        // SSE frames for the badge UI.
+        let events: llm_chat_v1::agent_event_sink::Client =
+            capnp_rpc::new_client(ToolEventSink { tx: tool_event_tx });
 
         // Build the agent_stream request.
         let mut req = llm.agent_stream_request();
@@ -942,6 +982,7 @@ fn start_streaming_send(
             req_b.set_temperature(f32::NAN);
         }
         req.get().set_sink(sink);
+        req.get().set_events(events);
 
         match req.send().promise.await {
             Ok(resp) => {

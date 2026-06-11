@@ -31,11 +31,13 @@ use capnp::schema::StructSchema;
 use capnp::traits::HasTypeId;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::llm_chat_v1::agent_event_sink;
 use darude_runtime::opaque_cap;
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::tool_schema as lower;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
+use futures::StreamExt;
 use serde_json::{json, Value};
 
 const DEFAULT_MAX_STEPS: u32 = 8;
@@ -271,7 +273,9 @@ impl AgentState {
 
 /// Run the agent loop against `client` and return its outcome. `model`
 /// is passed through to the client (which applies its own default if
-/// empty). `sink`, if set, receives streamed text deltas.
+/// empty). `sink`, if set, receives streamed text deltas. `events`, if
+/// set, receives a started/finished ToolEvent pair per dispatched tool
+/// call (best-effort: a failing sink never fails the loop).
 pub async fn run_agent(
     client: &dyn ModelClient,
     messages: Vec<(String, String)>,
@@ -280,6 +284,7 @@ pub async fn run_agent(
     temperature: Option<f32>,
     max_steps: u32,
     sink: Option<text_writer::Client>,
+    events: Option<agent_event_sink::Client>,
 ) -> AgentOutput {
     let mut st = AgentState::new();
     st.max_steps = if max_steps > 0 { max_steps } else { DEFAULT_MAX_STEPS };
@@ -326,11 +331,16 @@ pub async fn run_agent(
         });
     }
 
-    run_loop(&mut st, client, sink.as_ref()).await;
+    run_loop(&mut st, client, sink.as_ref(), events.as_ref()).await;
     st.into_output()
 }
 
-async fn run_loop(st: &mut AgentState, client: &dyn ModelClient, sink: Option<&text_writer::Client>) {
+async fn run_loop(
+    st: &mut AgentState,
+    client: &dyn ModelClient,
+    sink: Option<&text_writer::Client>,
+    events: Option<&agent_event_sink::Client>,
+) {
     let mut step = 1u32;
     while step <= st.max_steps {
         // Borrows of `st` here end at the `.await`, before we mutate it.
@@ -361,10 +371,68 @@ async fn run_loop(st: &mut AgentState, client: &dyn ModelClient, sink: Option<&t
             return;
         }
 
-        for call in &turn.tool_calls {
+        // Dispatch every tool call from this turn concurrently:
+        // prepare each against the current state (so registry/schema
+        // lookups see the same snapshot the model did), launch the
+        // cap calls together, then marshal each result back as it
+        // completes. The prepared futures own everything they touch,
+        // which is what lets us keep mutating `st` between
+        // completions (result marshaling can register new caps).
+        let mut futs = futures::stream::FuturesUnordered::new();
+        for (i, call) in turn.tool_calls.iter().enumerate() {
             let args_json: Value =
                 serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
-            let result_json = dispatch_one(st, &call.name, &args_json).await;
+            let prepared = prepare_dispatch(st, &call.name, &args_json);
+            let ev = events.cloned();
+            let call_id = call.id.clone();
+            let name = call.name.clone();
+            let args_str = call.args_json.clone();
+            futs.push(async move {
+                send_tool_event(
+                    ev.as_ref(),
+                    &call_id,
+                    &name,
+                    llm_chat_v1::ToolEventPhase::Started,
+                    &args_str,
+                    "",
+                    false,
+                )
+                .await;
+                let outcome = match prepared {
+                    Err(e) => Err(e),
+                    Ok(p) => execute_dispatch(p).await,
+                };
+                (i, outcome)
+            });
+        }
+        let mut results: Vec<Option<Value>> = (0..turn.tool_calls.len()).map(|_| None).collect();
+        while let Some((i, outcome)) = futs.next().await {
+            let call = &turn.tool_calls[i];
+            let result_json = match outcome {
+                Ok(v) => result_to_json(v, st),
+                Err(e) => e,
+            };
+            let is_error = result_json.get("error").is_some();
+            send_tool_event(
+                events,
+                &call.id,
+                &call.name,
+                llm_chat_v1::ToolEventPhase::Finished,
+                "",
+                &result_json.to_string(),
+                is_error,
+            )
+            .await;
+            results[i] = Some(result_json);
+        }
+        drop(futs);
+
+        // Record steps + feed results back in the model's call order,
+        // regardless of completion order.
+        for (i, call) in turn.tool_calls.iter().enumerate() {
+            let result_json = results[i]
+                .take()
+                .unwrap_or_else(|| json!({ "error": "dispatch produced no result" }));
             st.steps.push(StepRecord {
                 kind: StepKind::ToolResult,
                 text: result_json.to_string(),
@@ -385,56 +453,117 @@ async fn run_loop(st: &mut AgentState, client: &dyn ModelClient, sink: Option<&t
     }
 }
 
-/// Dispatch one tool call: marshal JSON args into the method's parameter
-/// struct (resolving cap-ref params), send, marshal the result back to
-/// JSON (registering any caps that surfaced).
-async fn dispatch_one(st: &mut AgentState, name: &str, args_json: &Value) -> Value {
+/// Emit one ToolEvent to the (optional) event sink. Best-effort: a
+/// missing sink is a no-op and a failing one is ignored — live status
+/// is advisory, the step trace stays canonical.
+async fn send_tool_event(
+    events: Option<&agent_event_sink::Client>,
+    call_id: &str,
+    tool_name: &str,
+    phase: llm_chat_v1::ToolEventPhase,
+    args: &str,
+    result: &str,
+    is_error: bool,
+) {
+    let Some(ev) = events else { return };
+    let mut req = ev.tool_event_request();
+    {
+        let mut e = req.get().init_ev();
+        e.set_call_id(call_id);
+        e.set_tool_name(tool_name);
+        e.set_phase(phase);
+        e.set_args(args);
+        e.set_result(result);
+        e.set_is_error(is_error);
+    }
+    let _ = req.send().promise.await;
+}
+
+/// Everything one tool dispatch needs, resolved up-front against the
+/// state so the actual cap call owns its inputs (and can run
+/// concurrently with other calls from the same turn).
+struct PreparedDispatch {
+    name: String,
+    cap_id: String,
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+    method: MethodInfo,
+    param_schema: StructSchema,
+    result_schema: StructSchema,
+    args_json: Value,
+    args_value: IValue,
+}
+
+/// Resolve one tool call's dispatch inputs: registry lookup, schemas,
+/// and JSON args marshaled into the method's parameter struct
+/// (resolving cap-ref params). Returns the error payload to feed the
+/// model on any lookup failure.
+fn prepare_dispatch(
+    st: &AgentState,
+    name: &str,
+    args_json: &Value,
+) -> Result<PreparedDispatch, Value> {
     let (cap_id, method) = match st.registry.get(name) {
         Some((c, m)) => (c.clone(), m.clone()),
-        None => return json!({ "error": format!("no such tool: {name}") }),
+        None => return Err(json!({ "error": format!("no such tool: {name}") })),
     };
     let (hook, interface_id) = match st.cap_registry.get(&cap_id) {
         Some(e) => (e.add_ref(), e.interface_id),
-        None => return json!({ "error": format!("cap {cap_id} not registered") }),
+        None => return Err(json!({ "error": format!("cap {cap_id} not registered") })),
     };
     let Some(param_schema) = st.cache.struct_schema(method.param_type_id) else {
-        return json!({ "error": format!("param schema for {name} not loaded") });
+        return Err(json!({ "error": format!("param schema for {name} not loaded") }));
     };
     let Some(result_schema) = st.cache.struct_schema(method.result_type_id) else {
-        return json!({ "error": format!("result schema for {name} not loaded") });
+        return Err(json!({ "error": format!("result schema for {name} not loaded") }));
     };
-
     let args_value = json_to_struct_value(args_json, param_schema, st);
-
-    let started = std::time::Instant::now();
-    tracing::info!(tool = %name, cap = %cap_id, args = %args_json, "agent dispatch: start");
-    let result = match introspect::dynamic_call(
-        &*hook,
+    Ok(PreparedDispatch {
+        name: name.to_string(),
+        cap_id,
+        hook,
         interface_id,
-        &method,
+        method,
         param_schema,
         result_schema,
-        &args_value,
+        args_json: args_json.clone(),
+        args_value,
+    })
+}
+
+/// Perform one prepared dispatch. Returns the raw result `Value` for
+/// marshaling (which may register caps, so it happens back on the
+/// state), or the error payload to feed the model.
+async fn execute_dispatch(p: PreparedDispatch) -> Result<IValue, Value> {
+    let started = std::time::Instant::now();
+    tracing::info!(tool = %p.name, cap = %p.cap_id, args = %p.args_json, "agent dispatch: start");
+    match introspect::dynamic_call(
+        &*p.hook,
+        p.interface_id,
+        &p.method,
+        p.param_schema,
+        p.result_schema,
+        &p.args_value,
     )
     .await
     {
-        Ok(v) => v,
+        Ok(v) => {
+            tracing::info!(
+                tool = %p.name, cap = %p.cap_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "agent dispatch: done"
+            );
+            Ok(v)
+        }
         Err(e) => {
             tracing::warn!(
-                tool = %name, cap = %cap_id,
+                tool = %p.name, cap = %p.cap_id,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "agent dispatch: failed: {e}"
             );
-            return json!({ "error": e.to_string() });
+            Err(json!({ "error": e.to_string() }))
         }
-    };
-    tracing::info!(
-        tool = %name, cap = %cap_id,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "agent dispatch: done"
-    );
-
-    result_to_json(result, st)
+    }
 }
 
 // -- cap registry --------------------------------------------------
@@ -790,6 +919,7 @@ mod tests {
             None,
             4,
             None,
+            None,
         ));
         assert_eq!(out.text, "fake-agent: done");
         assert!(out.error.is_empty());
@@ -815,7 +945,94 @@ mod tests {
             None,
             4,
             None,
+            None,
         ));
         assert_eq!(out.text, "first");
+    }
+
+    /// One recorded ToolEvent: (callId, toolName, phase, isError).
+    type RecordedEvent = (String, String, llm_chat_v1::ToolEventPhase, bool);
+
+    struct RecordingEvents {
+        log: std::rc::Rc<std::cell::RefCell<Vec<RecordedEvent>>>,
+    }
+
+    impl agent_event_sink::Server for RecordingEvents {
+        fn tool_event(
+            &mut self,
+            params: agent_event_sink::ToolEventParams,
+            _results: agent_event_sink::ToolEventResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let ev = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_ev());
+            let text = |r: capnp::Result<capnp::text::Reader<'_>>| {
+                r.ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string()
+            };
+            self.log.borrow_mut().push((
+                text(ev.get_call_id()),
+                text(ev.get_tool_name()),
+                capnp_rpc::pry!(ev.get_phase()),
+                ev.get_is_error(),
+            ));
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn tool_events_fire_started_then_finished_per_call() {
+        use llm_chat_v1::ToolEventPhase::{Finished, Started};
+
+        // A turn with two tool calls (to tools that don't exist, so
+        // each dispatch resolves to an error payload — no live caps
+        // needed), then a closing text turn.
+        let client = FakeClient {
+            script: vec![
+                ModelTurn {
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "call_a".into(),
+                            name: "missing_one".into(),
+                            args_json: "{}".into(),
+                        },
+                        ToolCall {
+                            id: "call_b".into(),
+                            name: "missing_two".into(),
+                            args_json: "{}".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                ModelTurn { text: "done".into(), ..Default::default() },
+            ],
+        };
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events: agent_event_sink::Client =
+            capnp_rpc::new_client(RecordingEvents { log: log.clone() });
+
+        let out = futures::executor::block_on(run_agent(
+            &client,
+            vec![("user".into(), "go".into())],
+            vec![],
+            String::new(),
+            None,
+            4,
+            None,
+            Some(events),
+        ));
+        assert_eq!(out.text, "done");
+        assert_eq!(out.steps.iter().filter(|s| s.kind == StepKind::ToolResult).count(), 2);
+
+        let log = log.borrow();
+        assert_eq!(log.len(), 4, "two started + two finished, got {log:?}");
+        // Each call gets a started before its finished; both finished
+        // events flag the missing-tool error.
+        for id in ["call_a", "call_b"] {
+            let started = log.iter().position(|(c, _, p, _)| c == id && *p == Started);
+            let finished = log.iter().position(|(c, _, p, _)| c == id && *p == Finished);
+            let (Some(s), Some(f)) = (started, finished) else {
+                panic!("missing event pair for {id}: {log:?}");
+            };
+            assert!(s < f, "started must precede finished for {id}");
+            assert!(log[f].3, "missing tool must surface as an error event");
+        }
     }
 }
