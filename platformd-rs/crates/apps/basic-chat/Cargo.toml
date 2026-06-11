@@ -10,6 +10,7 @@ name = "basic-chat"
 path = "src/main.rs"
 
 [dependencies]
+darude-agent-core = { path = "../../agent-core" }
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
 capnp.workspace = true
