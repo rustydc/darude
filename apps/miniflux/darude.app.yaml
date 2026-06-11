@@ -20,11 +20,12 @@ version: 2.2.7
 #   outbound network — every other grain runs egress:false.)
 #
 # Grain-per-feed-list: each grain IS one feed list — one Miniflux
-# account, the grain owner's — the direct analog of grist's grain-per-doc
-# (Miniflux has no "one subscription set, many readers" primitive; feeds
-# belong to an account). start.sh pre-creates that account under the
-# owner's handle. Sharing is a darude concern, not a Miniflux ACL — two
-# ways:
+# account, the constant app-local "miniflux" account — the direct analog
+# of grist's grain-per-doc (Miniflux has no "one subscription set, many
+# readers" primitive; feeds belong to an account). start.sh pre-creates
+# that account at boot; grains are owner-agnostic, so no platform
+# identity is involved. Sharing is a darude concern, not a Miniflux ACL
+# — two ways:
 #   - share the grain (route + access): the recipient opens the web UI
 #     and co-views + co-edits the same feed list;
 #   - offer the miniflux.v1 cap: an agent operates on the list with read
@@ -35,12 +36,19 @@ version: 2.2.7
 # header on BOTH the web UI (Miniflux's native AUTH_PROXY_HEADER) and the
 # /v1 API (the darude-trust patch extends it there). No sign-in page, no
 # API keys, no cookies. Two trust entry points, same as every bridge:
-#   - the bridge (capnp side) stamps the owner's handle;
+#   - the bridge (capnp side) stamps the pinned account;
 #   - platformd's reverse proxy (HTTP UI side) injects the accessor's
 #     handle, scrubbing any client-supplied X-Darude-* first.
 # DARUDE_PROXY_USER then pins every authenticated session to the one
 # account, so all collaborators resolve to the same feed list (the proxy
 # still gates WHO may reach the grain).
+
+# First boot is package-generic end to end (initdb + migrations + the
+# constant account), reaches readiness via http.sock, and the cleanup
+# trap stops Postgres cleanly on SIGTERM — so it is template-safe: the
+# platform builds the state once per package version and clones it into
+# new grains, skipping initdb/migrations (docs/grain-templates.md).
+state_template: true
 
 runtime:
   type: command
@@ -69,7 +77,7 @@ requires:
     # net.egress audit row. THIS is the demo.
     egress: true
 
-# Single-account grain: one bundled Postgres holds the owner's feed
+# Single-account grain: one bundled Postgres holds the grain's feed
 # list. State (the Postgres data dir) lives under /darude/state;
 # hibernation evicts the whole reader cleanly.
 permissions:

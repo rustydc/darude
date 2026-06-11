@@ -33,7 +33,10 @@ use std::rc::Rc;
 
 const MINIFLUX_BASE: &str = "http://127.0.0.1:8080";
 const AUTH_HEADER: &str = "X-Darude-Username";
-const ANON_USER: &str = "anonymous";
+// The grain's single Miniflux account — a constant app-local name,
+// pre-created by start.sh (CREATE_ADMIN) and pinned for every session
+// by DARUDE_PROXY_USER. Carries no platform identity.
+const PINNED_ACCOUNT: &str = "miniflux";
 const DEFAULT_LIMIT: u32 = 100;
 
 struct Inner {
@@ -605,21 +608,15 @@ fn main() -> Result<()> {
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
         // Grain-per-feed-list: this grain is ONE Miniflux account, the
-        // owner's. start.sh pre-creates it under this same handle. Every
-        // session — owner or a shared cap-holder — acts on the owner's
-        // feed list; per-cap authority is the read/write distinction
-        // below, not a separate identity.
-        let owner: Rc<str> = Rc::from(
-            std::env::var("DARUDE_GRAIN_OWNER")
-                .ok()
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| ANON_USER.to_string()),
-        );
-        tracing::info!(owner = %owner, "miniflux-bridge: ready");
+        // constant app-local "miniflux" account start.sh pre-creates.
+        // Grains are owner-agnostic — no platform identity reaches the
+        // grain; every session acts on the grain's one feed list, and
+        // per-cap authority is the read/write distinction below, not a
+        // separate identity.
+        tracing::info!(account = PINNED_ACCOUNT, "miniflux-bridge: ready");
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
                 let inner = inner.clone();
-                let owner = owner.clone();
                 Box::pin(async move {
                     // Mutating methods require an explicit `write` right;
                     // a `read`-only cap gets a read-only view. "owner"
@@ -630,7 +627,7 @@ fn main() -> Result<()> {
                         .any(|r| r == "write" || r == "owner");
                     let bridge = MinifluxBridge {
                         inner: inner.clone(),
-                        account: owner.to_string(),
+                        account: PINNED_ACCOUNT.to_string(),
                         can_write,
                     };
                     let cap: miniflux_v1::Client = capnp_rpc::new_client(bridge);

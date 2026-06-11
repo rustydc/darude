@@ -1025,15 +1025,17 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // Grain-per-repo: this grain is ONE repo, owner/repo below.
-        // start.sh pre-creates it. Unlike miniflux we DON'T pin identity —
-        // each session acts as its own real Forgejo user (per-accessor),
-        // with the grant's rights driving the collaborator role (via the
-        // authz patch) and the read-only guard here.
-        let owner = std::env::var("DARUDE_GRAIN_OWNER")
+        // Grain-per-repo: this grain is ONE repo, owner/repo below, where
+        // "owner" is the constant namespace account start.sh pre-creates
+        // (FORGEJO_NS_USER; dotted so it can never collide with a platform
+        // handle). Unlike miniflux we DON'T pin identity — each session
+        // acts as its own real Forgejo user (per-accessor), with the
+        // grant's rights driving the collaborator role (via the authz
+        // patch) and the read-only guard here.
+        let owner = std::env::var("FORGEJO_NS_USER")
             .ok()
             .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| ANON_USER.to_string());
+            .unwrap_or_else(|| "forgejo.grain".to_string());
         let repo = std::env::var("DARUDE_GRAIN_REPO")
             .ok()
             .filter(|r| !r.is_empty())

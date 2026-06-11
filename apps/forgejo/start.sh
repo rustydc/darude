@@ -7,8 +7,10 @@
 #      /darude/state) — grain-per-repo is small, so no separate DB
 #      process is needed (contrast miniflux's bundled Postgres). The DB,
 #      repositories, and app.ini all live in the grain's persistent state.
-#   2. grain-per-repo: the grain is ONE repository, the owner's,
-#      pre-created at boot. PER-ACCESSOR real users: Forgejo's native
+#   2. grain-per-repo: the grain is ONE repository, pre-created at boot
+#      under a constant namespace account (grains are owner-agnostic —
+#      who owns the grain is the darude layer's business, not the
+#      app's). PER-ACCESSOR real users: Forgejo's native
 #      reverse-proxy auth trusts X-Darude-Username on BOTH the web UI and
 #      the API (REVERSE_PROXY_AUTHENTICATION_USER +
 #      ENABLE_REVERSE_PROXY_AUTHENTICATION_API + auto-registration), so
@@ -35,9 +37,14 @@ FORGEJO_BIN="$APP/dist/forgejo"
 FORGEJO_BRIDGE=/darude/workspace/platformd-rs/target/release/forgejo-bridge
 PORT=3000
 
-OWNER="${DARUDE_GRAIN_OWNER:-owner}"
+# The repo's namespace account. The dot is load-bearing: darude handles
+# are [a-z0-9_-] (users.rs), so no platform user can ever register this
+# name — without it, a user whose handle happened to equal the namespace
+# would be auto-logged-in as this in-grain admin by the reverse-proxy
+# auth below. Forgejo usernames allow dots, darude handles don't.
+NS_USER="forgejo.grain"
 REPO="${DARUDE_GRAIN_REPO:-repo}"
-export DARUDE_GRAIN_OWNER="$OWNER" DARUDE_GRAIN_REPO="$REPO"
+export FORGEJO_NS_USER="$NS_USER" DARUDE_GRAIN_REPO="$REPO"
 
 STATE=/darude/state
 WORK_DIR="$STATE/forgejo"
@@ -194,13 +201,13 @@ if ! FORGEJO migrate >/tmp/fj-err 2>&1; then
   echo "forgejo: 'migrate' failed:" >&2; cat /tmp/fj-err >&2; exit 1
 fi
 
-# --- 4. pre-create the owner admin (idempotent) ---
+# --- 4. pre-create the namespace admin (idempotent) ---
 # Password is required by the command but never used (proxy-only auth);
 # a throwaway random value satisfies the length check.
 ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
 FORGEJO admin user create \
-  --admin --username "$OWNER" --password "$ADMIN_PW" \
-  --email "$OWNER@darude.local" --must-change-password=false \
+  --admin --username "$NS_USER" --password "$ADMIN_PW" \
+  --email "$NS_USER@darude.local" --must-change-password=false \
   >/dev/null 2>&1 || true
 
 # --- 5. launch forgejo web ---
@@ -219,15 +226,16 @@ for i in $(seq 1 120); do
 done
 
 # --- 6. pre-create the grain repo (idempotent) ---
-# Authenticated as the owner via the same trust header the API honors.
+# Authenticated as the namespace account via the same trust header the
+# API honors.
 # auto_init gives it an initial commit + default branch so the bridge's
 # read methods work immediately. A 201 creates; a 409 (already exists) is
 # fine.
-if ! curl -fsS -H "X-Darude-Username: $OWNER" \
-      "http://127.0.0.1:$PORT/api/v1/repos/$OWNER/$REPO" >/dev/null 2>&1; then
-  echo "forgejo: creating grain repo $OWNER/$REPO ..."
+if ! curl -fsS -H "X-Darude-Username: $NS_USER" \
+      "http://127.0.0.1:$PORT/api/v1/repos/$NS_USER/$REPO" >/dev/null 2>&1; then
+  echo "forgejo: creating grain repo $NS_USER/$REPO ..."
   curl -fsS -X POST \
-    -H "X-Darude-Username: $OWNER" -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $NS_USER" -H "Content-Type: application/json" \
     "http://127.0.0.1:$PORT/api/v1/user/repos" \
     -d "{\"name\":\"$REPO\",\"private\":true,\"auto_init\":true,\"default_branch\":\"main\"}" \
     >/dev/null 2>&1 || echo "forgejo: repo create returned non-2xx (may already exist)" >&2
@@ -247,6 +255,29 @@ SOCAT_PID=$!
 cleanup() {
   kill $FORGEJO_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
 }
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0 — the platform reads a signal death as an unclean stop,
+# and a state-template build refuses to seal one. Wait for Forgejo so
+# its SQLite store is flushed before we exit.
+#
+# Template-build scrub: app.ini carries entropy secrets generated at
+# first boot (SECRET_KEY, INTERNAL_TOKEN, the oauth2 JWT secret Forgejo
+# self-writes). Baked into a template they'd be SHARED across every
+# clone — a cross-grain impersonation primitive. Delete the file from
+# the build's state: each instance's first boot regenerates it (cheap),
+# and nothing in the build-time DB is derived from those secrets (no
+# 2FA rows, no oauth2 grants — only the namespace admin + the repo).
+# ROOT_URL is per-instance anyway, so regeneration is also *correct*.
+on_term() {
+  cleanup
+  wait $FORGEJO_PID 2>/dev/null || true
+  if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+    rm -f "$APPINI"
+  fi
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
 trap cleanup EXIT
 
 wait -n $FORGEJO_PID $BRIDGE_PID $SOCAT_PID

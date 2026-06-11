@@ -44,9 +44,19 @@ export TMPDIR="$STATE_DIR/tmp"   # HedgeDoc's tmpPath defaults to os.tmpdir()
 # Session secret: generate once and persist, so cookies survive a
 # restart (an unset secret defaults to a random one each boot, logging
 # everyone out).
+#
+# Template-build mode uses a THROWAWAY secret and never persists it: a
+# session-signing key baked into the state template would be shared by
+# every clone — a cross-grain cookie-forging primitive. Each instance
+# generates its own on first boot instead (docs/grain-templates.md).
 SECRET_FILE="$STATE_DIR/session.secret"
-if [ ! -s "$SECRET_FILE" ]; then
-  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
+if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+  SESSION_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+else
+  if [ ! -s "$SECRET_FILE" ]; then
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
+  fi
+  SESSION_SECRET="$(cat "$SECRET_FILE")"
 fi
 
 # HedgeDoc config (merged after defaults, before env vars). We set the
@@ -103,7 +113,7 @@ export CMD_USECDN=false
 # front the grain with a fixed CMD_DOMAIN, CSP can be re-enabled.)
 export CMD_CSP_ENABLE=false
 export CMD_IMAGE_UPLOAD_TYPE=filesystem
-export CMD_SESSION_SECRET="$(cat "$SECRET_FILE")"
+export CMD_SESSION_SECRET="$SESSION_SECRET"
 
 # HedgeDoc runs pending umzug migrations against the SQLite store itself
 # during boot (app.js -> models.runMigrations), so there's no separate
@@ -143,6 +153,22 @@ rm -f "$DARUDE_HTTP_SOCKET"
   UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
+
+cleanup() {
+  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+}
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0 — the platform reads a signal death as an unclean stop,
+# and a state-template build refuses to seal one. Wait for the server
+# so its SQLite store is flushed before we exit.
+on_term() {
+  cleanup
+  wait $SERVER_PID 2>/dev/null || true
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
+trap cleanup EXIT
 
 if [ -n "$BRIDGE_PID" ]; then
   wait -n $SERVER_PID $SOCAT_PID $BRIDGE_PID

@@ -3,7 +3,7 @@
 // Per-user chat grains are auto-provisioned at user-creation time
 // (see owners::provision_user_chat).
 
-use darude_platformd_lib::{http, install, rpc, snapshot, state, supervisor};
+use darude_platformd_lib::{http, install, rpc, snapshot, state, state_templates, supervisor};
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};
@@ -85,6 +85,14 @@ async fn run() -> Result<()> {
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
     let db = Db::open(&data_dir)?;
     let broker = Arc::new(Broker::new(db.clone())?);
+    // Any state-template build still 'building' belongs to a previous
+    // platformd process that died mid-build — fail it (sticky) so the
+    // single-flight claim isn't held forever. Instances just cold-boot.
+    match broker.fail_stale_state_template_builds() {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(n, "state templates: failed stale builds from a previous run"),
+        Err(e) => tracing::warn!("state templates: stale-build sweep: {e:#}"),
+    }
     // Rehydrate the wire schema registry from grain-declared interface
     // schemas persisted in prior sessions, so a grain's interfaces are
     // introspectable/offerable right after boot — without contacting the
@@ -285,6 +293,19 @@ async fn run() -> Result<()> {
                                 .ensure_running(&instance_id)
                                 .await
                                 .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
+                    state::SupervisorCmd::EnsureStateTemplates { package_id, respond } => {
+                        // Spawned so a long build (up to minutes for a
+                        // heavy first boot) doesn't block the command
+                        // loop; concurrent launches of the same package
+                        // coalesce on the DB single-flight claim.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = state_templates::ensure_for_package(&sup, &package_id)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
                             let _ = respond.send(r);
                         });
                     }

@@ -19,6 +19,14 @@ version: 1.7.14
 # can't reach the network; bwrap mount-confines them; SECCOMP via
 # the sandbox spec covers syscall surface.
 
+# Grist's first boot is the catalog's slowest (home-db migrations + API
+# warmup + workspace/doc create + the everyone@ org grant, easily 30s+)
+# and is package-generic end to end: the org/doc are provisioned by the
+# constant grist.grain boot user. In template-build mode start.sh
+# defers http.sock until provisioning completes, so the sealed state is
+# never mid-bootstrap (docs/grain-templates.md).
+state_template: true
+
 runtime:
   type: command
   command: [/bin/bash, ./start.sh]

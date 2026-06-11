@@ -31,6 +31,17 @@ pub enum SupervisorCmd {
         instance_id: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Ensure a sealed state template exists for every
+    /// `state_template` grain of a package, building them now if
+    /// needed. The install/launch handlers fire this BEFORE
+    /// create_instance and await the result: the launch request waits
+    /// for the build, and a failed build fails the launch loudly —
+    /// there is no cold-boot fallback (a silent fallback would hide
+    /// template breakage as a mere slowdown).
+    EnsureStateTemplates {
+        package_id: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     /// Wake-on-call for HTTP grains: ensure the instance is Ready
     /// (start it if hibernated/never-started, await readiness),
     /// then report back. The HTTP proxy fires this when a request

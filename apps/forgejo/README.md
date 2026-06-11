@@ -26,7 +26,7 @@ user, with read-vs-write decided by the darude grant.
 
 * **forgejo** — upstream Go binary (with one authz patch), listens on
   `127.0.0.1:3000`, backed by **SQLite** (no separate DB process —
-  grain-per-repo is small). One repository per grain (the owner's); this
+  grain-per-repo is small). One repository per grain; this
   grain *is* one repo.
 * **forgejo-bridge** — capnp ↔ REST. Serves `forgejo.v1` on
   `session.sock`. Stamps the **calling session's** handle + grant rights
@@ -37,7 +37,8 @@ user, with read-vs-write decided by the darude grant.
 
 ## Grain-per-repo
 
-Each grain is **one repository** — the grain owner's, pre-created at boot
+Each grain is **one repository**, pre-created at boot under the constant
+`forgejo.grain` namespace account
 — the direct analog of [grist's grain-per-doc](../grist/README.md) and
 [miniflux's grain-per-feed-list](../miniflux/README.md). A forge has no
 "one repo, many independent identities" knob worth faking inside one
@@ -77,7 +78,7 @@ as every bridge:
   scrubbing any client-supplied `X-Darude-*` first.
 
 **Authorization (one patch).** Authentication alone isn't enough: a
-freshly auto-registered accessor is *not* a collaborator on the owner's
+freshly auto-registered accessor is *not* a collaborator on the grain
 private repo, so they'd 404. The platform already hands the app each
 accessor's grant rights in a trusted `X-Darude-Permissions` header
 (`owner`, `read`, or `read,write` — see `crates/platformd/src/http.rs`).
@@ -90,11 +91,14 @@ repo collaborator role** to match:
 |-------|-----------|--------|
 | `read`  | read collaborator  | clone, browse, read issues/PRs — **no push** |
 | `write` | write collaborator | also push, open/merge PRs, edit issues |
-| `owner` | (owns the repo)    | everything |
+| `owner` | write collaborator | also push, open/merge PRs, edit issues |
 
 That turns a darude **grain-share into a real repo grant**, and gives a
 genuine **read-only** view — the thing miniflux structurally couldn't do.
-The patch is gated entirely on `DARUDE_GRAIN_OWNER` + `DARUDE_GRAIN_REPO`:
+The repo lives under a constant namespace account (`forgejo.grain` —
+dotted, so it can never collide with a platform handle; grains are
+owner-agnostic and no platform identity reaches them at spawn). The
+patch is gated entirely on `FORGEJO_NS_USER` + `DARUDE_GRAIN_REPO`:
 unset (a normal Forgejo deployment) and it's a no-op, so upstream behavior
 is preserved exactly.
 

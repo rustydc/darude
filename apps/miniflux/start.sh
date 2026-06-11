@@ -8,16 +8,19 @@
 #      part of the grain (Sandstorm-style). initdb on first launch; the
 #      data dir persists in the grain's state across hibernation.
 #   2. miniflux runs on 127.0.0.1:8080. grain-per-feed-list: the grain
-#      is ONE Miniflux account — the owner's — pre-created at boot. Our
+#      is ONE Miniflux account — a constant app-local account named
+#      "miniflux" — pre-created at boot. Grains are owner-agnostic: who
+#      owns/reaches the grain is entirely the darude layer's business
+#      (caps + the shell), so the account name carries no identity. Our
 #      patched build trusts X-Darude-Username (AUTH_PROXY_HEADER) on BOTH
 #      the web UI and the /v1 API, and DARUDE_PROXY_USER pins every
 #      authenticated session to that one account. So any principal the
 #      grain is shared with co-views + co-edits the same feed list — no
 #      sign-in / token / cookie dance.
 #   3. miniflux-bridge serves session.sock for capnp miniflux.v1,
-#      stamping the OWNER's handle on every REST call (cap-holders
-#      operate on the owner's list); read vs write comes from the
-#      grant's rights, enforced in the bridge.
+#      stamping the pinned account on every REST call (cap-holders
+#      operate on the grain's one feed list); read vs write comes from
+#      the grant's rights, enforced in the bridge.
 #   4. socat bridges http.sock <-> 127.0.0.1:8080 for the HTTP UI.
 #      platformd's reverse proxy already injects X-Darude-Username on UI
 #      traffic; miniflux sees it directly.
@@ -185,41 +188,44 @@ done
 
 export DATABASE_URL="user=postgres host=$PGSOCK dbname=miniflux sslmode=disable"
 
-# --- 3. launch miniflux (migrations + owner account, both on start) ---
+# --- 3. launch miniflux (migrations + the pinned account, both on start) ---
 # Miniflux's boot path runs migrations, then creates the env-defined
 # admin (idempotent — skips if it exists), then serves. So one launch
 # bootstraps everything:
 #  - RUN_MIGRATIONS: apply schema migrations idempotently.
-#  - CREATE_ADMIN + ADMIN_USERNAME=<owner>: pre-create the single account
-#    this grain is, under the owner's handle, so the bridge can act as it
-#    from its first call. ADMIN_PASSWORD is required by CREATE_ADMIN but
-#    never used (proxy-only auth); a throwaway random value satisfies the
+#  - CREATE_ADMIN + ADMIN_USERNAME=miniflux: pre-create the single
+#    account this grain is, under a constant app-local name (no platform
+#    identity reaches the grain), so the bridge can act as it from its
+#    first call. ADMIN_PASSWORD is required by CREATE_ADMIN but never
+#    used (proxy-only auth); a throwaway random value satisfies the
 #    length check.
 #  - AUTH_PROXY_HEADER: trust X-Darude-Username (UI + patched /v1 API).
 #  - DARUDE_PROXY_USER: pin every darude-authenticated session (UI *and*
-#    the bridge's /v1 calls) to the single owner account, regardless of
-#    which principal it is. That's what makes co-viewing + co-editing
+#    the bridge's /v1 calls) to the single "miniflux" account, regardless
+#    of which principal it is. That's what makes co-viewing + co-editing
 #    real: Alice and Bob both open the UI and land on the same feed list.
 #    The platformd proxy still gates WHO may reach the grain; this only
-#    fixes the identity inside it.
+#    fixes the identity inside it. (The pin also makes a platform user
+#    who happens to be named "miniflux" a non-event: every session lands
+#    on the one account no matter what the header says.)
 #  - AUTH_PROXY_USER_CREATION=1: required by Miniflux's own config check —
 #    it refuses to boot with DISABLE_LOCAL_AUTH + AUTH_PROXY_HEADER unless
 #    proxy user-creation is on (otherwise nobody could ever sign in: local
 #    auth off, proxy auth unable to mint the account). The DARUDE_PROXY_USER
-#    pin still collapses every session onto the one pre-created owner, so in
-#    practice no *second* account is ever created — but the flag must be 1
-#    for Miniflux to start at all.
+#    pin still collapses every session onto the one pre-created account, so
+#    in practice no *second* account is ever created — but the flag must be
+#    1 for Miniflux to start at all.
 #  - DISABLE_LOCAL_AUTH: no password login — the shell owns auth.
-OWNER="${DARUDE_GRAIN_OWNER:-owner}"
+MINIFLUX_USER="miniflux"
 ADMIN_PW="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')xQ9"
 RUN_MIGRATIONS=1 \
 CREATE_ADMIN=1 \
-ADMIN_USERNAME="$OWNER" \
+ADMIN_USERNAME="$MINIFLUX_USER" \
 ADMIN_PASSWORD="$ADMIN_PW" \
 LISTEN_ADDR="127.0.0.1:$PORT" \
 AUTH_PROXY_HEADER="X-Darude-Username" \
 AUTH_PROXY_USER_CREATION=1 \
-DARUDE_PROXY_USER="$OWNER" \
+DARUDE_PROXY_USER="$MINIFLUX_USER" \
 DISABLE_LOCAL_AUTH=1 \
 LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
   "$MINIFLUX_BIN" &
@@ -254,6 +260,16 @@ cleanup() {
   pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   kill $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID 2>/dev/null || true
 }
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0: bash exits 143 on an untrapped TERM even though the
+# EXIT trap ran, and the platform reads a signal death as an unclean
+# stop — a state-template build refuses to seal one.
+on_term() {
+  cleanup
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
 trap cleanup EXIT
 
 wait -n $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID

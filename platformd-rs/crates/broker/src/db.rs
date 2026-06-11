@@ -80,6 +80,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (21, "0021_audit_coalesce.sql", include_str!("../migrations/0021_audit_coalesce.sql")),
     (22, "0022_package_content_digest.sql", include_str!("../migrations/0022_package_content_digest.sql")),
     (23, "0023_privileged_isolation.sql", include_str!("../migrations/0023_privileged_isolation.sql")),
+    (24, "0024_state_templates.sql", include_str!("../migrations/0024_state_templates.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

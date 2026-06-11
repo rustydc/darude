@@ -168,6 +168,24 @@ pub fn create_instance(
     std::fs::create_dir_all(&state_dir)?;
     std::fs::create_dir_all(&run_dir)?;
 
+    // State template: a grain that opted in REQUIRES a sealed template
+    // — instance creation clones it or fails loudly; there is no
+    // cold-boot fallback (docs/grain-templates.md). The launch path
+    // runs EnsureStateTemplates before getting here; this hard check
+    // also covers the Spawn path, where a state_template grain spawned
+    // before any launch fails with a clear error.
+    if grain.state_template {
+        if let Err(e) = crate::state_templates::clone_into_new_instance(
+            db,
+            &pkg.package_id,
+            grain_id,
+            &state_dir,
+        ) {
+            let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
+            return Err(e);
+        }
+    }
+
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
     let route_path = format!("/app/{instance_id}/");
     let route_host = if grain_has_http(grain) {
