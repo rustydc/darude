@@ -39,9 +39,11 @@ use std::time::Duration;
 use crate::supervisor::{AppInstanceRow, InstanceStatus, Supervisor};
 
 /// How long the build may take to reach readiness. Matches the
-/// supervisor's own 30s readiness deadline plus margin — if the
-/// readiness probe gave up, we will too.
-const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(45);
+/// supervisor's extended template-build readiness deadline (180s —
+/// build-mode entrypoints may defer their readiness socket until
+/// provisioning completes) plus margin — if the readiness probe gave
+/// up, we will too.
+const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(190);
 
 /// How long a SIGTERM'd build grain gets to exit cleanly. The
 /// hibernation sweep escalates to SIGKILL after its own grace; a build

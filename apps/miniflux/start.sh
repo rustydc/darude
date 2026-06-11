@@ -260,6 +260,16 @@ cleanup() {
   pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   kill $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID 2>/dev/null || true
 }
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0: bash exits 143 on an untrapped TERM even though the
+# EXIT trap ran, and the platform reads a signal death as an unclean
+# stop — a state-template build refuses to seal one.
+on_term() {
+  cleanup
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
 trap cleanup EXIT
 
 wait -n $MINIFLUX_PID $BRIDGE_PID $SOCAT_PID $PG_PID

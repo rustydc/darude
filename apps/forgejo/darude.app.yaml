@@ -39,6 +39,14 @@ version: 11.0.0
 #   - platformd's reverse proxy (HTTP UI side) injects the accessor's
 #     handle + rights, scrubbing any client-supplied X-Darude-* first.
 
+# First boot (migrate + namespace admin + repo with its auto_init
+# commit) is package-generic; readiness (socat binds http.sock) comes
+# only after it. The one entropy residual — app.ini's generated
+# SECRET_KEY / INTERNAL_TOKEN — is scrubbed by the build's TERM trap
+# and regenerated per instance, so no clone shares a secret
+# (docs/grain-templates.md).
+state_template: true
+
 runtime:
   type: command
   command: [/bin/bash, ./start.sh]

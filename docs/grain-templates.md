@@ -344,14 +344,34 @@ Lifecycle — capture is at **first spawn, in the background**:
    the grain entrypoint (procfs walk past bwrap), not the bwrap
    monitor — benefiting hibernation platform-wide.
 4. ✅ create_instance: consult state_templates, clone-or-coldboot.
-5. ✅ miniflux opted in (zero script changes — its whole boot is
-   package-generic). Verified live: build sealed after a clean
-   trap-handled SIGTERM; a second instance cloned (identical state
-   marker, no re-init); an unclean-stop build refused to seal and the
-   instance cold-booted. Remaining: a checked-in e2e script asserting
-   the same.
-6. ports for forgejo (must move SECRET_KEY/host-key generation to the
-   instance phase — the checklist case), grist, hedgedoc.
+5. ✅ miniflux opted in (one trap-shape fix: bash exits 143 on an
+   untrapped TERM even when the EXIT trap ran, and sealing requires
+   exit 0 — so the script now traps TERM explicitly and exits 0 after
+   cleanup). Verified live: build sealed after a clean trap-handled
+   SIGTERM; a second instance cloned (identical state marker, no
+   re-init); an unclean-stop build refused to seal and the instance
+   cold-booted. Remaining: a checked-in e2e script asserting the same.
+6. ✅ ports for forgejo, grist, hedgedoc — each demonstrates one
+   pattern, all share the trap-TERM-exit-0 shape from (5):
+   - forgejo: the **build-trap scrub** for self-written secrets —
+     app.ini (generated SECRET_KEY / INTERNAL_TOKEN / oauth2 JWT) is
+     deleted by the build's TERM trap and regenerated per instance;
+     nothing in the build-time DB derives from those secrets, and
+     ROOT_URL is per-instance so regeneration is also correct.
+   - grist: **deferred readiness** — normally it binds http.sock the
+     moment the port is up (to dodge the 30s readiness deadline on a
+     30s+ first boot), but in build mode that would seal a
+     mid-bootstrap home DB, so the build defers the socket until
+     provisioning completes; the supervisor gives template builds a
+     180s readiness budget for exactly this.
+   - hedgedoc: the **throwaway secret** — build mode uses an
+     unpersisted session-signing secret, so each instance generates
+     its own on first boot (no shared cookie-forging key).
+   All three patterns verified live through a synthetic app combining
+   them (template sealed with secrets absent/scrubbed; clone
+   re-generated unique per-instance secrets; 35s-deferred readiness
+   sealed fine). The real apps' builds are exercised by dev usage —
+   their dists aren't built in CI.
 7. GC sweep for superseded digests + admin surface (list / clear-
    failed / privileged count, like the isolation panel).
 ```

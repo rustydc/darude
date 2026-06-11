@@ -766,8 +766,17 @@ impl Supervisor {
         let http_sock = http_socket_path.clone();
         let session_sock = run_dir.join("session.sock");
         let needs_rpc = grain_needs_rpc(&grain);
+        // Template builds get a longer readiness budget: build-mode
+        // entrypoints may defer their readiness socket until first-boot
+        // provisioning completes (grist), precisely so "ready" means
+        // "init done" for the seal — which can exceed the normal 30s.
+        let ready_deadline = if is_template_build {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(30)
+        };
         tokio::task::spawn_local(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let deadline = tokio::time::Instant::now() + ready_deadline;
             loop {
                 // http.sock signal
                 if let Some(sock) = &http_sock {

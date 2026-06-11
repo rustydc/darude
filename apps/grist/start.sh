@@ -200,11 +200,23 @@ GRIST_PID=$!
 # early request just waits the ~second or two until Grist is listening, then
 # proceeds — no spurious "upstream" during startup/wake. After the window it
 # degrades to the old connection-refused (a genuinely dead Grist).
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT,retry=120,interval=0.25 &
-SOCAT_PID=$!
+#
+# EXCEPT in template-build mode: there, "ready" is the platform's
+# "first-boot init is done" signal — sealing a template mid-bootstrap
+# would clone a half-provisioned home DB. So the build defers http.sock
+# until after section 4 (the platform gives template builds a 180s
+# readiness budget for exactly this).
+start_http_sock() {
+  rm -f "$DARUDE_HTTP_SOCKET"
+  /usr/bin/socat -T 86400 \
+    UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
+    TCP:127.0.0.1:$PORT,retry=120,interval=0.25 &
+  SOCAT_PID=$!
+}
+SOCAT_PID=
+if [ -z "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+  start_http_sock
+fi
 
 # Now wait for Grist to actually bind :$PORT before the doc bootstrap below
 # needs the REST API. The grain is already Ready (socat is up), so this no
@@ -331,6 +343,11 @@ if [ ! -s "$DOC_ID_FILE" ]; then
 fi
 DOC_ID="$(cat "$DOC_ID_FILE")"
 
+# Template build: provisioning is complete — NOW signal readiness.
+if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+  start_http_sock
+fi
+
 # --- 5. launch grist-bridge ---
 if [ -x "$GRIST_BRIDGE" ]; then
   DARUDE_GRIST_DOC_ID="$DOC_ID" \
@@ -344,6 +361,22 @@ fi
 
 # socat (section 3b) and the bridge are now both up.
 echo "grist: up and serving (grist=$GRIST_PID socat=$SOCAT_PID bridge=${BRIDGE_PID:-none}) on :$PORT" >&2
+
+cleanup() {
+  kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+}
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0 — the platform reads a signal death as an unclean stop,
+# and a state-template build refuses to seal one. Wait for the Grist
+# server so its SQLite stores are flushed before we exit.
+on_term() {
+  cleanup
+  wait $GRIST_PID 2>/dev/null || true
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
+trap cleanup EXIT
 
 # Take everyone down together if any child dies. Name which one exited and
 # with what status first — a silent crash-loop here (the grain flips to

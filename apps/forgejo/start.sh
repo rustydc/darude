@@ -255,6 +255,29 @@ SOCAT_PID=$!
 cleanup() {
   kill $FORGEJO_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
 }
+# A platform-delivered SIGTERM (hibernation, template-build stop) must
+# end in exit 0 — the platform reads a signal death as an unclean stop,
+# and a state-template build refuses to seal one. Wait for Forgejo so
+# its SQLite store is flushed before we exit.
+#
+# Template-build scrub: app.ini carries entropy secrets generated at
+# first boot (SECRET_KEY, INTERNAL_TOKEN, the oauth2 JWT secret Forgejo
+# self-writes). Baked into a template they'd be SHARED across every
+# clone — a cross-grain impersonation primitive. Delete the file from
+# the build's state: each instance's first boot regenerates it (cheap),
+# and nothing in the build-time DB is derived from those secrets (no
+# 2FA rows, no oauth2 grants — only the namespace admin + the repo).
+# ROOT_URL is per-instance anyway, so regeneration is also *correct*.
+on_term() {
+  cleanup
+  wait $FORGEJO_PID 2>/dev/null || true
+  if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+    rm -f "$APPINI"
+  fi
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
 trap cleanup EXIT
 
 wait -n $FORGEJO_PID $BRIDGE_PID $SOCAT_PID
