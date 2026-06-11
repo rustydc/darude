@@ -903,9 +903,19 @@ impl Supervisor {
         let ignore_cgroups = std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
             .map(|v| v == "1")
             .unwrap_or(false);
+        // Rootless unless we're root: runsc must remap into an unprivileged
+        // userns whenever platformd is non-root (otherwise it reaches for the
+        // newuidmap setuid helper and fails). Default off for root (today's
+        // behavior), on for non-root; `DARUDE_RUNSC_ROOTLESS` overrides either
+        // way. So an escape lands as the unprivileged host uid, not root.
+        let rootless = match std::env::var("DARUDE_RUNSC_ROOTLESS") {
+            Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Err(_) => unsafe { libc::geteuid() != 0 },
+        };
+        tracing::info!(instance = %row.id, %platform, ignore_cgroups, rootless, "gvisor: runsc launch");
 
         let mut c = tokio::process::Command::new(&runsc);
-        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups));
+        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless));
         c.arg("run")
             .arg(format!("--bundle={}", bundle.display()))
             .arg(format!("grain-{}", row.id));

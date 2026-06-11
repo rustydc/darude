@@ -122,6 +122,12 @@ else
   rm -rf "$TMP_RUNSC"
   note "$(runsc --version | sed -n 1p)"
 fi
+# Rootless runsc needs no extra packages: the supervisor runs it with
+# --rootless whenever platformd is non-root, which uses a single-uid
+# /proc/self/uid_map — so no /etc/subuid ranges and no uidmap/newuidmap
+# setuid helpers. The one host prerequisite is unprivileged user namespaces
+# (user.max_user_namespaces > 0), the same thing the bwrap tier already needs.
+note "rootless runsc: requires unprivileged userns (user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo '?')); no subuid/newuidmap needed."
 
 # Node 24.x from NodeSource (memos web build requires >= 24,
 # grist works fine on 24 too). Skip if a recent enough node is

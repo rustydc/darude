@@ -10,6 +10,9 @@
 # proxied egress works under gVisor (the darude-egress-bridge listens on
 # netstack lo and splices to the host forward-proxy UDS via --host-uds).
 #
+# Runs platformd as a non-root user when possible, so runsc goes through its
+# --rootless userns remap (a gofer/sentry escape lands unprivileged, not root).
+#
 # Self-skips (exit 0) when runsc isn't installed, so it's safe in the main
 # e2e chain on hosts without gVisor. See docs/isolation-tiers.md.
 
@@ -62,15 +65,52 @@ pkill -9 -f "$RUNSC" 2>/dev/null || true
 pkill -9 -f /darude/bin/ 2>/dev/null || true
 sleep 1
 
+# Rootless: the whole point is that platformd (hence runsc) need not be root.
+# When we're root, drop platformd to a non-root user so runsc actually goes
+# through its --rootless userns remap (the supervisor auto-enables --rootless
+# off the effective uid). On a host where we can't drop, run as-is and skip
+# the rootless assertion rather than fail the gate.
+RUN_AS=""; EXPECT_ROOTLESS=0
+if [ "$(id -u)" = "0" ]; then
+  for u in "${DARUDE_E2E_USER:-}" ubuntu nobody; do
+    [ -n "$u" ] && id "$u" >/dev/null 2>&1 && { RUN_AS="$u"; break; }
+  done
+  if [ -n "$RUN_AS" ] && command -v runuser >/dev/null 2>&1; then
+    EXPECT_ROOTLESS=1
+    echo "running platformd as non-root '$RUN_AS' (exercises rootless runsc)"
+  else
+    RUN_AS=""
+    echo "NOTE: no non-root user/runuser available; platformd stays root, rootless path not exercised"
+  fi
+else
+  EXPECT_ROOTLESS=1  # already non-root → supervisor auto-enables --rootless
+fi
+
+mkdir -p "$DATA_DIR"
+[ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$DATA_DIR"
+
 echo "runsc: $("$RUNSC" --version | head -1)"
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" \
-  DARUDE_DEFAULT_ISOLATION=gvisor \
-  DARUDE_RUNSC="$RUNSC" \
-  DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}" \
-  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
-  "$BIN" > "$LOG" 2>&1 &
+# Parent shell expands these into literal env assignments (the values must be
+# baked in: a runuser child won't inherit the parent's shell variables).
+ENVV=(
+  DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
+  DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC="$RUNSC"
+  DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}"
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}"
+)
+if [ -n "$RUN_AS" ]; then
+  runuser -u "$RUN_AS" -- env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
+else
+  env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
+fi
 PLATFORMD_PID=$!
-cleanup() { set +e; kill "$PLATFORMD_PID" 2>/dev/null; pkill -9 -f "$RUNSC" 2>/dev/null; return 0; }
+cleanup() {
+  set +e
+  kill "$PLATFORMD_PID" 2>/dev/null
+  pkill -9 -f "$BIN" 2>/dev/null      # platformd may be a runuser grandchild
+  pkill -9 -f "$RUNSC" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 for i in $(seq 1 30); do
@@ -113,6 +153,17 @@ echo "PASS: real session_bootstrap completed across the gVisor boundary (provide
 
 # And that runsc actually ran (defense against a silent fallback).
 pgrep -f "$RUNSC" >/dev/null && echo "PASS: runsc sandbox process is live" || true
+
+# Rootless: when platformd runs non-root, the supervisor must have launched
+# runsc with --rootless (else the gofer fails on newuidmap). The log records
+# the decision; the live runsc cmdline carries the flag.
+if [ "$EXPECT_ROOTLESS" = 1 ]; then
+  loggrep 'gvisor: runsc launch.*rootless=true' \
+    || { echo "FAIL: platformd is non-root but runsc wasn't launched --rootless"; tail -20 "$LOG"; exit 1; }
+  pgrep -af "$RUNSC" | grep -q -- '--rootless' \
+    || { echo "FAIL: live runsc process missing --rootless"; exit 1; }
+  echo "PASS: grain runs rootless (platformd as '${RUN_AS:-$(id -un)}', runsc --rootless)"
+fi
 
 # The generated OCI bundle proves the bwrap-parity launcher ran: the host
 # /usr is bound read-only (so interpreters + shared libs resolve), the

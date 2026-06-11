@@ -6,10 +6,10 @@ launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
 + `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). The
 control plane (steps 1–2), the launcher and resolver (steps 3–4), the admin
-panel (step 5), multi-arg / workspace-binary runtime support (step 6), and
-proxied egress (step 7) are all wired and tested; what remains (step 8) is
-rootless runsc and cgroup-v2 limit enforcement — the last hardening before
-flipping the default.
+panel (step 5), multi-arg / workspace-binary runtime support (step 6), proxied
+egress (step 7), and rootless runsc (step 8) are all wired and tested; the only
+thing left before flipping the default is enforcing the OCI resource limits on
+a delegated cgroup-v2 subtree (step 9).
 
 ## Motivation
 
@@ -205,6 +205,11 @@ e2e-proven inside platformd (only the standalone spikes are). So:
 - **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
   **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
   cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
+- **`DARUDE_RUNSC_ROOTLESS`** — force runsc's unprivileged-userns mode on/off.
+  Unset, the supervisor derives it from platformd's effective uid (non-root →
+  rootless), so the *normal* deployment — platformd as a service user — is
+  rootless without any knob. A gofer/sentry escape then lands as that
+  unprivileged uid, not root.
 
 The gVisor launch path now mirrors bwrap's view of a grain: the host `/usr`
 is bound read-only behind the merged-usr symlinks (so interpreters and shared
@@ -215,9 +220,13 @@ grain's `command`, single-binary or multi-arg (e.g. `[java, -cp, dist, Main]`,
 `darude-egress-bridge` listens on `127.0.0.1` (gVisor's netstack `lo`, up under
 `--network=none`) and splices to the host forward-proxy UDS via
 `--host-uds=all`, so an egress grain reaches the network only through the same
-mediated, audited proxy it does under bwrap. What remains before the default
-can flip is hardening, not function: rootless runsc and enforced cgroup-v2
-limits.
+mediated, audited proxy it does under bwrap. And it runs rootless: when
+platformd is non-root the supervisor passes `--rootless`, so runsc remaps into
+an unprivileged userns (host uid → root inside) — proven end-to-end with
+platformd dropped to a service user. The last item before the default can flip
+is enforcing the OCI resource limits, which needs a delegated cgroup-v2 subtree
+(rootless can't write the cgroup root, so today it pairs with
+`--ignore-cgroups`).
 
 ## Build order
 
@@ -255,6 +264,15 @@ limits.
    and proven end-to-end by `scripts/e2e-gvisor-rs.sh` (the real web-fetch grain
    reaches ready under runsc inside its bridge, handshakes, and its bundle wires
    bridge → egress.sock → `/etc/ssl`).
-8. Rootless runsc and enforced OCI resource limits on a cgroup-v2 host — the
-   last hardening before flipping the default.
+8. ✅ Rootless runsc — the supervisor derives `--rootless` from platformd's
+   effective uid (non-root → on; `DARUDE_RUNSC_ROOTLESS` overrides), so runsc
+   remaps into an unprivileged userns via a single-uid `/proc/self/uid_map` (no
+   `/etc/subuid` ranges, no `newuidmap` helper). Unit-tested
+   (`runsc_flags_realize_the_isolation_model`) and proven end-to-end by
+   `scripts/e2e-gvisor-rs.sh`, which drops platformd to a service user and
+   asserts the grain (incl. egress) runs `--rootless`.
+9. Enforced OCI resource limits — the mem/pid/cpu caps `build_oci_config`
+   already emits need a writable cgroup, which rootless lacks. Wire a delegated
+   cgroup-v2 subtree (a systemd user slice with `Delegate=yes`) and drop
+   `--ignore-cgroups`. Last item before flipping the default.
 ```

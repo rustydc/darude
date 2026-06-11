@@ -507,7 +507,21 @@ pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
 /// `/dev/kvm`); `kvm` is faster where available. `ignore_cgroups` tolerates
 /// hosts without a full cgroup-v2 hierarchy — a real host with cgroup-v2
 /// (where the resource limits are enforced) should pass `false`.
-pub fn runsc_global_flags(state_root: &str, platform: &str, ignore_cgroups: bool) -> Vec<String> {
+///
+/// `rootless` runs runsc under an unprivileged user namespace (the invoking
+/// uid maps to root *inside* the sandbox via a single-uid `/proc/self/uid_map`
+/// — no `/etc/subuid` ranges, no `newuidmap` helper), so a gofer/sentry escape
+/// lands as the unprivileged host uid rather than root. Required whenever
+/// platformd itself runs non-root; the supervisor derives it from the
+/// effective uid (overridable via `DARUDE_RUNSC_ROOTLESS`). Note rootless
+/// can't write the host cgroup root, so it pairs with `ignore_cgroups` until a
+/// delegated cgroup-v2 subtree is wired (docs/isolation-tiers.md).
+pub fn runsc_global_flags(
+    state_root: &str,
+    platform: &str,
+    ignore_cgroups: bool,
+    rootless: bool,
+) -> Vec<String> {
     let mut f = vec![
         format!("--root={state_root}"),
         format!("--platform={platform}"),
@@ -517,6 +531,9 @@ pub fn runsc_global_flags(state_root: &str, platform: &str, ignore_cgroups: bool
     ];
     if ignore_cgroups {
         f.push("--ignore-cgroups".to_string());
+    }
+    if rootless {
+        f.push("--rootless".to_string());
     }
     f
 }
@@ -748,16 +765,19 @@ mod tests {
     #[test]
     fn runsc_flags_realize_the_isolation_model() {
         // No network, the host-uds channel, pass-through writes; and the
-        // platform/ignore-cgroups host knobs.
-        let f = runsc_global_flags("/var/run/runsc", "systrap", true);
+        // platform/ignore-cgroups/rootless host knobs.
+        let f = runsc_global_flags("/var/run/runsc", "systrap", true, true);
         assert!(f.iter().any(|a| a == "--network=none"));
         assert!(f.iter().any(|a| a == "--host-uds=all"));
         assert!(f.iter().any(|a| a == "--overlay2=none"));
         assert!(f.iter().any(|a| a == "--platform=systrap"));
         assert!(f.iter().any(|a| a == "--ignore-cgroups"));
-        // A real cgroup-v2 host omits --ignore-cgroups (limits enforced).
-        let f = runsc_global_flags("/var/run/runsc", "kvm", false);
+        assert!(f.iter().any(|a| a == "--rootless"));
+        // A real cgroup-v2 host running as root omits both knobs (limits
+        // enforced, no userns remap needed).
+        let f = runsc_global_flags("/var/run/runsc", "kvm", false, false);
         assert!(!f.iter().any(|a| a == "--ignore-cgroups"));
+        assert!(!f.iter().any(|a| a == "--rootless"));
         assert!(f.iter().any(|a| a == "--platform=kvm"));
     }
 }
