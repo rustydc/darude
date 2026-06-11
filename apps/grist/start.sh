@@ -72,30 +72,30 @@ export GRIST_FORWARD_AUTH_LOGOUT_PATH=/auth/logout
 # authenticating "/" directly with no login redirect or cookie.
 export GRIST_IGNORE_SESSION=true
 
-# Single-org mode: all docs in this grain live in one org. The owner
-# handle comes from DARUDE_GRAIN_OWNER (set by the supervisor); falls
-# back to a sentinel. It keys the Grist user/login (GRIST_DEFAULT_EMAIL)
-# and matches the X-Darude-Username forward-auth header below, so the
-# org-creating user and every authenticated request resolve to the same
-# owner.
-OWNER_HANDLE="${DARUDE_GRAIN_OWNER:-darude-owner}"
-export GRIST_DEFAULT_EMAIL="$OWNER_HANDLE"
+# Single-org mode: all docs in this grain live in one org, provisioned
+# at boot by a constant app-local user (grains are owner-agnostic — no
+# platform identity reaches the grain). GRIST_DEFAULT_EMAIL keys that
+# boot user; the doc-create curls below authenticate as it via the same
+# forward-auth header. Accessors get in via the everyone@ org grant
+# after doc creation (section 4) — reachability is gated by the darude
+# cap layer, so "everyone grist-side" means "everyone the grain was
+# shared with". The dot is load-bearing: darude handles are [a-z0-9_-]
+# (users.rs), so no platform user can register this name and be
+# forward-auth'd into the org-owning grist user.
+BOOT_USER="grist.grain"
+export GRIST_DEFAULT_EMAIL="$BOOT_USER"
 
-# The single org's *domain* must NOT be the raw owner handle. On first
-# boot setUpSingleOrg() creates the org via addOrg(), which runs the
-# value through checkSubdomainValidity(): it requires ^[a-z0-9][-a-z0-9]*$
-# (no underscores), length 3-63, no reserved prefix (o-, v1-, docs-, _,
-# doc-worker-), and rejects a blacklist of reserved words (admin, dev,
-# test, api, mail, git, www, ...). Darude handles are [a-z0-9_-], length
-# 2-32, and may legitimately be any of those -- so a handle like "admin"
-# (blacklisted), "ci_bot" (underscore), or "ab" (too short) crashes Grist
-# at startup with "Domain is not permitted: ...".
-#
-# This grain is single-org/single-doc with its own isolated home DB and
-# GRIST_ORG_IN_PATH=false, so the domain is an internal, non-user-facing
-# key with no per-owner meaning (addOrg is called with setUserAsOwner:
-# false; ownership is established by GRIST_DEFAULT_EMAIL + forward auth).
-# Pin it to a constant that's guaranteed to satisfy the rules above.
+# The single org's *domain* is likewise a constant. On first boot
+# setUpSingleOrg() creates the org via addOrg(), which runs the value
+# through checkSubdomainValidity(): ^[a-z0-9][-a-z0-9]*$ (no
+# underscores), length 3-63, no reserved prefix (o-, v1-, docs-, _,
+# doc-worker-), and a blacklist of reserved words (admin, dev, test,
+# api, mail, git, www, ...). This grain is single-org/single-doc with
+# its own isolated home DB and GRIST_ORG_IN_PATH=false, so the domain
+# is an internal, non-user-facing key (addOrg is called with
+# setUserAsOwner: false; ownership is established by
+# GRIST_DEFAULT_EMAIL + forward auth). Pin it to a constant that's
+# guaranteed to satisfy the rules above.
 export GRIST_SINGLE_ORG="${DARUDE_GRIST_SINGLE_ORG:-darude}"
 # Keep subdomain org routing OFF (the single org is resolved from
 # GRIST_SINGLE_ORG, so the bare grain host serves it). We must NOT set
@@ -241,7 +241,7 @@ api_ready=
 # bootstrap waits, and timing out would needlessly restart a Ready grain.
 for i in $(seq 1 240); do
   code=$(curl -sS -o /tmp/grist-ws.json -w '%{http_code}' \
-    -H "X-Darude-Username: $OWNER_HANDLE" "$ORG_WS_URL" 2>/dev/null || echo 000)
+    -H "X-Darude-Username: $BOOT_USER" "$ORG_WS_URL" 2>/dev/null || echo 000)
   if [ "$code" = "200" ]; then
     api_ready=1
     break
@@ -261,14 +261,14 @@ fi
 if [ ! -s "$DOC_ID_FILE" ]; then
   # The readiness poll above already fetched the workspace list; an
   # existing workspace (idempotent restart) is reused. Otherwise create
-  # one. Forward-auth resolves the call to OWNER_HANDLE (set on the
+  # one. Forward-auth resolves the call to BOOT_USER (set on the
   # X-Darude-Username header), so the workspace/doc is owned by them.
   WORKSPACE_ID=$(grep -o '"id":[0-9]*' /tmp/grist-ws.json | head -1 | sed 's/"id"://')
   if [ -z "$WORKSPACE_ID" ]; then
     WS_RESP=$(curl -sS -o /tmp/grist-ws-create.json -w '%{http_code}' -X POST \
       "$ORG_WS_URL" \
       -H "Content-Type: application/json" \
-      -H "X-Darude-Username: $OWNER_HANDLE" \
+      -H "X-Darude-Username: $BOOT_USER" \
       -d "{\"name\":\"main\"}" || echo 000)
     WORKSPACE_ID=$(grep -o '"id":[0-9]*' /tmp/grist-ws-create.json | head -1 | sed 's/"id"://')
     if [ -z "$WORKSPACE_ID" ]; then
@@ -280,7 +280,7 @@ if [ ! -s "$DOC_ID_FILE" ]; then
   DOC_RESP=$(curl -sS -X POST \
     "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/docs" \
     -H "Content-Type: application/json" \
-    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -H "X-Darude-Username: $BOOT_USER" \
     -d "{\"name\":\"$DOC_NAME\"}")
   # The docs endpoint returns the doc id as a bare quoted string.
   DOC_ID=$(echo "$DOC_RESP" | tr -d '"' | tr -d '[:space:]')
@@ -298,11 +298,32 @@ if [ ! -s "$DOC_ID_FILE" ]; then
   URLID_RESP=$(curl -sS -o /tmp/grist-urlid.json -w '%{http_code}' -X PATCH \
     "http://127.0.0.1:$PORT/api/docs/$DOC_ID" \
     -H "Content-Type: application/json" \
-    -H "X-Darude-Username: $OWNER_HANDLE" \
+    -H "X-Darude-Username: $BOOT_USER" \
     -d "{\"urlId\":\"$DARUDE_GRIST_DOC_URLID\"}" || echo 000)
   if [ "$URLID_RESP" != "200" ]; then
     echo "grist: failed to set urlId=$DARUDE_GRIST_DOC_URLID (status $URLID_RESP):" >&2
     cat /tmp/grist-urlid.json >&2 2>/dev/null || true
+    exit 1
+  fi
+  # Open the org to every authenticated grist user. The org (and so the
+  # workspace + doc) is owned by the constant BOOT_USER; accessors are
+  # distinct forward-auth users, so without this grant nobody — the
+  # platform owner included — could see the doc. everyone@getgrist.com
+  # is grist's built-in "all logged-in users" principal; granting it
+  # editor cascades to the workspace/doc. This does NOT open the grain
+  # to the world: WHO can reach it at all is the darude layer's call
+  # (caps + the shell proxy), so "everyone grist-side" is exactly "every
+  # principal the grain was shared with". Per-accessor attribution in
+  # the user-action log is preserved. Fail loud: without the grant the
+  # grain is unusable.
+  ACCESS_RESP=$(curl -sS -o /tmp/grist-access.json -w '%{http_code}' -X PATCH \
+    "http://127.0.0.1:$PORT/api/orgs/current/access" \
+    -H "Content-Type: application/json" \
+    -H "X-Darude-Username: $BOOT_USER" \
+    -d '{"delta":{"users":{"everyone@getgrist.com":"editors"}}}' || echo 000)
+  if [ "$ACCESS_RESP" != "200" ]; then
+    echo "grist: failed to grant org access to everyone@ (status $ACCESS_RESP):" >&2
+    cat /tmp/grist-access.json >&2 2>/dev/null || true
     exit 1
   fi
   echo -n "$DOC_ID" > "$DOC_ID_FILE"

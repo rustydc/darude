@@ -36,65 +36,53 @@ out of scope.
 
 ## The two-phase boot split
 
-The design hinges on one observation about the catalog's boot scripts:
-the expensive part of first boot is **owner-independent** and the
-per-instance part is **cheap**. In miniflux's case:
-
-```text
-template phase (expensive, identical per package version)
-  initdb; start postgres; createdb; miniflux migrations
-instance phase (cheap, per-instance)
-  CREATE_ADMIN with ADMIN_USERNAME=$DARUDE_GRAIN_OWNER
-```
-
-So boot splits into two phases, and the split is the entire security
+Boot splits into two phases, and the split is the entire security
 story (below):
 
 - **Template phase** — everything keyed only to the package: datastore
-  init, schema migrations, cache warming. Runs once, into the template.
-- **Instance phase** — everything keyed to the instance or its owner:
-  account creation, generated keys, anything derived from
-  `DARUDE_GRAIN_OWNER`. Runs on every instance's first boot, against a
-  cloned copy of the template.
+  init, schema migrations, app-local constant accounts (miniflux's
+  pinned `miniflux` account, forgejo's `forgejo.grain` namespace),
+  cache warming. Runs once, into the template.
+- **Instance phase** — everything keyed to the instance: per-instance
+  generated secrets, and nothing else for most of the catalog. Runs on
+  every instance's first boot, against a cloned copy of the template.
 
-Most start scripts are already idempotent first-boot-or-not (miniflux
-gates on `PG_VERSION` existing), so the instance phase is usually just
-"the existing boot script, which now finds the expensive work
-pre-done." The template phase is the new artifact.
+Since the generic-ownership change, grains are **owner-agnostic by
+platform rule**: no platform identity reaches a grain's environment at
+spawn (identity is per-request headers and the per-session handshake
+`Principal`, rights come from the grant). That makes the catalog's
+boot scripts package-generic end to end — miniflux's entire first boot
+(initdb, migrations, the constant account) is template phase. And the
+scripts are already idempotent first-boot-or-not (miniflux gates on
+`PG_VERSION` existing), so the instance phase is usually just "the
+existing boot script, which finds the expensive work pre-done." The
+template phase is the new artifact.
 
-## The trap: per-instance identity baked into the template
+## The trap: per-instance state baked into the template
 
-A naive "boot one instance fully, copy its state dir" is a security
-bug, and `start.sh` shows it concretely: a full miniflux boot writes
-the **owner's handle** into the database (`CREATE_ADMIN` +
-`ADMIN_USERNAME="$DARUDE_GRAIN_OWNER"`). A template captured after full
-boot would stamp one user's identity into every clone. forgejo is
-worse: its first config write generates `SECRET_KEY`, an internal API
-token, and SSH host keys — secrets that, shared across clones, become a
-cross-grain impersonation primitive on a platform whose entire point is
-that grains do not share authority.
+A naive "boot one instance fully, copy its state dir" risks stamping
+one instance's private material into every clone. The platform closes
+the *identity* half of this structurally: grains are owner-agnostic
+(the generic-ownership rule — no platform identity in a grain's
+environment, ever), and the template build additionally runs **capless
+and egressless**: **no** session bootstrap (no `requires` caps
+delivered) and **no** egress proxy socket, regardless of the manifest.
+Per-instance authority is then not merely "supposed to be" absent from
+templates — it is *unavailable* to the build by construction, the same
+way a no-egress grain doesn't "promise" not to use the network.
 
-The defense is structural, not procedural:
-
-> **The template build runs ownerless, capless, and egressless.**
-
-The supervisor launches the template build in the normal sandbox shape
-for the grain but with **no** `DARUDE_GRAIN_OWNER`, **no** session
-bootstrap (no `requires` caps delivered), and **no** egress proxy
-socket, regardless of the manifest. Per-instance identity is then not
-merely "supposed to be" absent from templates — it is *unavailable* to
-the build by construction, the same way a no-egress grain doesn't
-"promise" not to use the network.
-
-One residual is procedural and must stay on a checklist: an app that
-spontaneously generates entropy-derived secrets during package-generic
-init (forgejo's `SECRET_KEY` is exactly this) bakes a *shared* secret
-into the template even though no platform identity leaked. Such apps
-must move secret generation to the instance phase, or the instance
-phase must regenerate them post-clone. This is per-app porting work,
-declared by the app author and reviewable in the start script — it
-cannot be automated away, which is one reason templates are **opt-in
-per grain** (below), never inferred.
+The residual is *secrets*, and it is procedural — it must stay on a
+checklist: an app that spontaneously generates entropy-derived secrets
+during package-generic init bakes a **shared** secret into the
+template. forgejo is the concrete case: its first config write
+generates `SECRET_KEY` and an internal API token — shared across
+clones, those become a cross-grain impersonation primitive on a
+platform whose entire point is that grains do not share authority.
+Such apps must move secret generation to the instance phase, or the
+instance phase must regenerate them post-clone. This is per-app
+porting work, declared by the app author and reviewable in the start
+script — it cannot be automated away, which is one reason templates
+are **opt-in per grain** (below), never inferred.
 
 (Benign residual, for honesty: non-secret entropy captured at template
 time — Postgres' `system_identifier`, for instance — is shared across
@@ -190,9 +178,11 @@ grains:
 The build needs **no special entrypoint mode**. It is a normal boot
 with the per-instance inputs withheld, stopped cleanly:
 
-1. Spawn the grain exactly as a normal start would, except:
-   `DARUDE_GRAIN_OWNER` withheld, every `requires` cap withheld, no
-   egress socket, and `DARUDE_TEMPLATE_BUILD=1` set (advisory, below).
+1. Spawn the grain exactly as a normal start would, except: every
+   `requires` cap withheld, no egress socket, and
+   `DARUDE_TEMPLATE_BUILD=1` set (advisory, below). (Nothing
+   identity-shaped needs withholding — grains never receive platform
+   identity at spawn.)
 2. Wait for the grain's normal **readiness** signal — the supervisor's
    existing socket-appearance check (`http.sock` / `session.sock`),
    which conveniently requires no caps to have been delivered.
@@ -205,9 +195,9 @@ honor: consistent state after SIGTERM (miniflux's cleanup trap runs
 `pg_ctl -m fast stop`, so clones boot without WAL recovery). So
 `template: true` asserts a *behavior*, not a code path:
 
-> Booted with no owner and no caps, this grain performs only
-> package-generic init — no fallback-identity writes — reaches
-> readiness, and shuts down clean on SIGTERM.
+> Booted with no caps, this grain performs only package-generic init,
+> reaches readiness, and shuts down clean on SIGTERM — and nothing it
+> writes unprompted is a per-instance secret.
 
 `DARUDE_TEMPLATE_BUILD=1` is advisory: a script MAY branch on it to
 skip work that is pointless in a build (serving HTTP, starting
@@ -221,38 +211,39 @@ today's behavior, byte-for-byte, for every existing package.
 
 The zero-contract version of this idea — start the grain normally and
 capture state just before the session handshake, on the theory that
-per-instance authority arrives only with the handshake — fails on two
+everything per-instance arrives only with the handshake — fails on two
 facts:
 
-- **Identity arrives at spawn, not at the handshake.** The owner's
-  handle is injected as *environment* (`DARUDE_GRAIN_OWNER`,
-  `supervisor.rs`), and miniflux writes the owner's account into
-  Postgres during boot, long before readiness. The handshake boundary
-  excludes only caps — not identity, not app-generated secrets.
+- **The handshake boundary excludes only caps.** App-generated secrets
+  (forgejo's `SECRET_KEY`) land in state during boot, before readiness,
+  with no platform involvement at all. (Historically the owner's handle
+  also arrived at spawn as `DARUDE_GRAIN_OWNER` env — that hole was
+  closed platform-wide by the generic-ownership change, which is what
+  shrank the leak surface to secrets alone.)
 - **There is no clean capture point inside a running boot.** The
   platform observes exactly two moments — spawn and ready (and ready
-  is just socket appearance, *after* the entire boot, instance phase
-  included). Capturing between them means copying a live Postgres
-  data dir: torn pages, WAL recovery baked into every clone, and no
-  guarantee generic init has even finished.
+  is just socket appearance, *after* the entire boot). Capturing
+  between them means copying a live Postgres data dir: torn pages, WAL
+  recovery baked into every clone, and no guarantee generic init has
+  even finished.
 
 The build above is the repaired form of the same instinct: it keeps
 "no special build mode" but fixes both holes by **withholding** the
-instance inputs instead of trying to outrace them, and by capturing
-only after a clean stop.
+caps instead of trying to outrace them, capturing only after a clean
+stop, and making the secrets residual an explicit author assertion.
 
 ### Worked example: miniflux
 
-One behavioral change to `start.sh`: run `CREATE_ADMIN` only when
-`DARUDE_GRAIN_OWNER` is set — today it falls back to a literal
-`owner` account, which a build would bake into every clone. The
-template build is then the ordinary script: `initdb`, Postgres up,
-`createdb`, miniflux migrations — no admin created — socat binds
-`http.sock` (readiness), SIGTERM, the cleanup trap stops Postgres
-cleanly, seal. An instance's first boot finds `PG_VERSION` and skips
+Zero script changes. Since the generic-ownership change, miniflux's
+entire boot is package-generic: `initdb`, Postgres up, `createdb`,
+miniflux migrations, and `CREATE_ADMIN` for the constant app-local
+`miniflux` account (no platform identity involved). The template build
+is the ordinary script run to readiness (socat binds `http.sock`),
+SIGTERM, the cleanup trap stops Postgres cleanly, seal — account
+included. An instance's first boot finds `PG_VERSION` and skips
 `initdb`, Postgres starts without recovery, migrations are a version
-check, and `CREATE_ADMIN` creates the real owner's account. The saved
-work is exactly the expensive half.
+check, and `CREATE_ADMIN` no-ops (the account is in the template). The
+saved work is the entire init sequence.
 
 ## Control plane
 
@@ -293,9 +284,10 @@ Lifecycle:
 
 ## Security invariants (summary)
 
-1. Template builds run **ownerless, capless, egressless** — platform
-   identity and authority are structurally absent, not policy-absent —
-   and seal only after a clean, SIGTERM-initiated stop.
+1. Template builds run **capless and egressless** (and ownerless for
+   free — grains never receive platform identity at spawn): authority
+   is structurally absent, not policy-absent. Seal only after a clean,
+   SIGTERM-initiated stop.
 2. Templates are **immutable after seal** and **platform-owned**;
    grains receive copies, never shared writable state — cloning
    introduces no new cross-grain channel.
@@ -319,9 +311,10 @@ Lifecycle:
    egress, ready → SIGTERM → seal, abort on grace-kill escalation,
    single-flight per digest).
 4. create_instance: consult grain_templates, clone-or-coldboot.
-5. miniflux as the proving app (the one-line CREATE_ADMIN owner
-   gate); e2e: second instance of the same package boots without
-   running initdb (assert on the supervisor log + boot latency).
+5. miniflux as the proving app (zero script changes — its whole boot
+   is package-generic); e2e: second instance of the same package boots
+   without running initdb (assert on the supervisor log + boot
+   latency).
 6. ports for forgejo (must move SECRET_KEY/host-key generation to the
    instance phase — the checklist case), grist, hedgedoc.
 7. GC sweep for superseded digests.

@@ -205,10 +205,10 @@ the same rows that show up in the capabilities UI as
 empty network namespace by default (`egress:false`) or full network
 for grains marked `egress:true` (provider, fetch, search). The grain
 sees `/darude/run/cap.sock` (bound to platformd) and
-`/darude/state/` (its private RW dir). `DARUDE_GRAIN_OWNER` is in the
-env so apps can self-bind cap types they understand (today: none —
-the platform sets identity by scoping each grain session to a
-`Principal` at handshake instead).
+`/darude/state/` (its private RW dir). No platform identity is in the
+env — grains are owner-agnostic; the platform sets identity by scoping
+each grain session to a `Principal` at handshake, and per-request
+identity arrives as proxy headers.
 
 **[3] Auto-offer at launch.** The agent app manifest declares
 `offer_to: chat` on the search/fetch/code grains. The launch handler,

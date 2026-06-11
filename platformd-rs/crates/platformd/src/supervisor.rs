@@ -191,7 +191,7 @@ impl Supervisor {
     }
 
     /// Open the grain's "owner session" — a session keyed by
-    /// `(grain, DARUDE_GRAIN_OWNER, [])` that the supervisor warms
+    /// `(grain, owner handle, [])` that the supervisor warms
     /// at mark_ready so the grain's requires (HTTP-side LLM cap,
     /// etc) are populated before any HTTP request lands. No-op for
     /// grains with no recorded owner.
@@ -467,16 +467,12 @@ impl Supervisor {
                 format!("{}://{grain_host}", self.public_scheme),
             ));
         }
-        // Owner identity (the username, not the opaque id) so an app
-        // can bind incoming caps to its owner where the cap's
-        // interface attributes per user (e.g. wave.v1 binds the
-        // participant at session handshake). Absent for grains with
-        // no owner row.
-        if let Ok(Some(owner_id)) = crate::owners::get_owner(&self.db, &row.id) {
-            if let Ok(Some(user)) = crate::users::get_user_by_id(&self.db, &owner_id) {
-                env.push(("DARUDE_GRAIN_OWNER".into(), user.handle));
-            }
-        }
+        // Owner identity deliberately does NOT reach the grain's
+        // environment. Grains are owner-agnostic: per-request identity
+        // arrives as proxy headers, per-session identity as the
+        // handshake Principal, and rights come from the grant. The
+        // owner is a control-plane fact (instance_owners) the platform
+        // uses (grain lists, open_owner_session) — never the app.
 
         // Proxied-egress grains: point standard proxy env vars at the
         // in-netns bridge listener (127.0.0.1:<EGRESS_PROXY_PORT>).

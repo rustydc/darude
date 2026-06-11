@@ -25,14 +25,15 @@ being a footnote and becomes the whole point.
 ```
 
 * **miniflux** — upstream Go binary, listens on `127.0.0.1:8080`. One
-  account per grain (the owner's); this grain *is* one feed list.
+  account per grain (the constant app-local `miniflux` account); this
+  grain *is* one feed list.
 * **postgres** — bundled in the grain (Miniflux is Postgres-only), on a
   Unix socket under `/darude/state`. initdb on first launch; the data
   dir persists across hibernation.
 * **miniflux-bridge** — capnp ↔ REST. Serves `miniflux.v1` on
-  `session.sock`. Stamps the **owner's** handle on `X-Darude-Username`
-  for every call (cap-holders act on the owner's list) and enforces
-  read-vs-write from the grant's rights.
+  `session.sock`. Stamps the pinned `miniflux` account on `X-Darude-Username`
+  for every call (cap-holders act on the grain's one feed list) and
+  enforces read-vs-write from the grant's rights.
 * **socat** — UDS↔TCP bridge for the HTTP UI route. Same trick `memos`,
   `wave`, `rustpad`, and `hedgedoc` use.
 
@@ -68,8 +69,10 @@ connection. Subscribe to an internal address and watch it get refused.
 
 ## Grain-per-feed-list
 
-Each grain is **one feed list** — one Miniflux account, the grain
-owner's — the direct analog of [grist's grain-per-doc](../grist/README.md).
+Each grain is **one feed list** — one Miniflux account, a constant
+app-local name (grains are owner-agnostic; who owns the grain lives at
+the darude layer) — the direct analog of
+[grist's grain-per-doc](../grist/README.md).
 Miniflux has no "one subscription set, many readers" primitive (feeds
 belong to an account), so rather than fake multi-tenancy inside one
 instance, the grain *is* the account. Sharing happens at the darude
@@ -89,10 +92,12 @@ layer, two ways:
   capabilities tab and the next call fails — same broker machinery as any
   app-to-app cap.
 
-`start.sh` pre-creates the one account under the owner's handle
-(`DARUDE_GRAIN_OWNER`) at boot. Read/star state is shared across everyone
-(it's one account); a read-only *browser* view isn't possible (the
-read/write split is a cap-layer concept, not a UI one).
+`start.sh` pre-creates the one account under a constant app-local name
+(`miniflux`) at boot — grains are owner-agnostic; who owns and who may
+reach the grain is entirely the darude layer's business. Read/star
+state is shared across everyone (it's one account); a read-only
+*browser* view isn't possible (the read/write split is a cap-layer
+concept, not a UI one).
 
 ## Auth model
 
@@ -104,12 +109,12 @@ reuses Miniflux's own config knobs. So both faces honor
 `X-Darude-Username`. **No API keys, no admin token, no password, no
 cookies.**
 
-* The **bridge** (capnp side) stamps the owner's handle.
+* The **bridge** (capnp side) stamps the pinned `miniflux` account.
 * The **platformd proxy** (HTTP UI side) injects the *accessor's* handle,
   scrubbing any client-supplied `X-Darude-*` first.
 
 `DARUDE_PROXY_USER` then **pins every authenticated session — UI and
-`/v1` alike — to the single owner account**, regardless of which
+`/v1` alike — to the single pinned account**, regardless of which
 principal it is. That's what makes co-viewing + co-editing real: anyone
 the grain is shared with opens the web UI and lands on the *same* feed
 list, editing it together. The platformd proxy still controls *who* may

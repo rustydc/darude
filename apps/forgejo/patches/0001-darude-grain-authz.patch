@@ -25,7 +25,7 @@ index 0000000..5c16354
 +// authoritative; it still gates WHO may reach the grain at all, this only
 +// fixes WHAT they may do inside it.
 +//
-+// Gated entirely on DARUDE_GRAIN_OWNER + DARUDE_GRAIN_REPO: unset (a
++// Gated entirely on FORGEJO_NS_USER + DARUDE_GRAIN_REPO: unset (a
 +// normal Forgejo deployment) makes this a no-op, preserving upstream
 +// behavior exactly.
 +
@@ -74,7 +74,7 @@ index 0000000..5c16354
 +// No-op outside a darude grain (env unset) or for the owner (who already
 +// owns the repo). Best-effort: failures are logged, never block auth.
 +func reconcileDarudeGrainAccess(req *http.Request, user *user_model.User) {
-+	owner := os.Getenv("DARUDE_GRAIN_OWNER")
++	owner := os.Getenv("FORGEJO_NS_USER")
 +	repoName := os.Getenv("DARUDE_GRAIN_REPO")
 +	if owner == "" || repoName == "" || user == nil {
 +		return // not a darude grain-per-repo deployment
