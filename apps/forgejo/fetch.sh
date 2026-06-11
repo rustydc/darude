@@ -90,14 +90,24 @@ git fetch --tags --depth 200 origin "$REF" >/dev/null 2>&1 || git fetch --tags o
 FJ_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
 [ -n "$FJ_VER" ] || FJ_VER="11.0.0"
 echo "forgejo: building version $FJ_VER"
-# Forgejo's Makefile builds web assets then the cgo backend into the
-# binary named by EXECUTABLE (defaults to `gitea`); pin it to `forgejo`
-# so the output path matches the name we copy into dist/. Override the
+# Build with the Makefile's default executable name. Do NOT pass
+# EXECUTABLE=forgejo: on current refs the Makefile already defines a
+# `forgejo` output, so forcing the gitea binary to that name collapses into
+# a circular `ln -f forgejo forgejo` rule ("Circular forgejo <- forgejo
+# dependency dropped" / "ln: failed to access 'forgejo'"). Only override the
 # version vars (both branding prefixes) so the clean semver above is what
-# gets compiled into the binary.
-TAGS="$TAGS" make build EXECUTABLE=forgejo \
-  FORGEJO_VERSION="$FJ_VER" GITEA_VERSION="$FJ_VER"
+# gets compiled in.
+TAGS="$TAGS" make build FORGEJO_VERSION="$FJ_VER" GITEA_VERSION="$FJ_VER"
 
-cp -f forgejo "$ROOT/dist/forgejo"
+# The build leaves the binary under `forgejo` and/or `gitea` depending on the
+# ref. Copy whichever it produced into dist/forgejo.
+if [ -x forgejo ]; then
+  cp -f forgejo "$ROOT/dist/forgejo"
+elif [ -x gitea ]; then
+  cp -f gitea "$ROOT/dist/forgejo"
+else
+  echo "forgejo: build produced no forgejo/gitea binary in $SRC" >&2
+  exit 1
+fi
 cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
