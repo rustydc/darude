@@ -2,10 +2,11 @@
 # Verify the darude Forgejo patch against a real Forgejo checkout.
 #
 # Clones Forgejo, applies apps/forgejo/patches/*.patch, and builds the
-# affected package (services/auth/method) plus `go vet` over it — the
-# grain-authz patch lives entirely there, so this proves it applies and
-# compiles against upstream without the full make build (frontend + cgo
-# binary). (Same spirit as apps/miniflux/test.sh.)
+# affected packages (services/auth/method for the grain-authz patch,
+# models/user for the avatar patch) plus `go vet` over them — the patches
+# live entirely in those two packages, so this proves they apply and compile
+# against upstream without the full make build (frontend + cgo binary).
+# (Same spirit as apps/miniflux/test.sh.)
 #
 # Source: defaults to Forgejo's home on Codeberg. In environments that
 # can't reach Codeberg, set FORGEJO_REPO to a mirror, e.g.:
@@ -43,16 +44,16 @@ for p in "$PWD"/patches/*.patch; do
   fi
 done
 
-# 3. build + vet the patched package. No DB, no frontend, no binary.
-echo "forgejo-test: building + vetting services/auth/method ..."
+# 3. build + vet the patched packages. No DB, no frontend, no binary.
+echo "forgejo-test: building + vetting services/auth/method + models/user ..."
 mkdir -p "$SRC/.gocache"
 (
   cd "$SRC"
   export GOFLAGS=-mod=mod
   export GOCACHE="$PWD/.gocache"
   export GOMODCACHE="${FORGEJO_TEST_GOMODCACHE:-$PWD/.gomodcache}"
-  go build ./services/auth/method/
-  go vet ./services/auth/method/
+  go build ./services/auth/method/ ./models/user/
+  go vet ./services/auth/method/ ./models/user/
 )
 
 echo "forgejo-test: OK"
