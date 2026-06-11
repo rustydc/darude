@@ -138,8 +138,21 @@ rejected:
 - **A loopback btrfs/XFS image for the instances dir** (contain the
   filesystem choice inside a file). Rejected: loop-device attach and
   mount need `CAP_SYS_ADMIN` in the initial namespace, and platformd
-  runs unprivileged by design. A FUSE workaround inverts the
-  performance goal.
+  runs unprivileged by design. FUSE does make unprivileged mounting
+  possible (userns-root FUSE mounts, kernel ≥ 4.18 — how rootless
+  podman does storage), but it doesn't rescue this option: **no
+  reflink-capable filesystem has a production FUSE driver** (btrfs-fuse
+  is experimental/read-only, XFS and ZFS have none worth using, and
+  `fuse2fs` is ext4 — no reflink), so a FUSE-mounted image can't
+  provide the one primitive it exists to provide. The FUSE tool that
+  *is* production-grade, `fuse-overlayfs`, only re-creates overlay
+  semantics for kernels too old for unprivileged kernel overlayfs —
+  on our kernels it's a strictly slower version of the bwrap-native
+  overlay rejected below, inheriting all of those objections. And any
+  FUSE mount puts a userspace daemon in the data path of every grain's
+  database I/O for the life of the grain — paying steady-state latency
+  and fsync-fidelity risk under Postgres to save a few seconds once at
+  boot inverts the trade.
 - **overlayfs, mounted by the sandbox** (contain the CoW inside the
   grain's mount namespace). This one genuinely works unprivileged —
   bubblewrap ≥ 0.9 has native `--overlay-src`/`--overlay`, and
