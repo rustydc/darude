@@ -853,9 +853,12 @@ impl Supervisor {
     /// multi-arg (`[java, -cp, dist, Main]`, `[/bin/bash, ./start.sh]`).
     /// Proven in `crates/gvisor-session-spike` and `scripts/e2e-gvisor-rs.sh`.
     ///
-    /// Egress under `--network=none` (the bind-mounted proxy UDS) is the one
-    /// remaining follow-up (docs/isolation-tiers.md) and is refused here
-    /// rather than run wrong.
+    /// Proxied egress works the same as under bwrap: the supervisor binds the
+    /// per-grain forward-proxy UDS in the run dir (already bound at
+    /// `/darude/run`) and wraps the command in `darude-egress-bridge`, which
+    /// listens on `127.0.0.1` (gVisor's netstack `lo`, up under
+    /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
+    /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
     #[allow(clippy::too_many_arguments)]
     fn build_gvisor_command(
         &self,
@@ -868,13 +871,6 @@ impl Supervisor {
         extra_readonly_binds: &[PathBuf],
         proxied_egress: bool,
     ) -> Result<tokio::process::Command> {
-        if proxied_egress {
-            return Err(anyhow!(
-                "instance {}: egress grains under the gVisor tier are not yet wired \
-                 (the bind-mounted proxy UDS under --network=none is a follow-up)",
-                row.id
-            ));
-        }
         // Stage the bundle under the instance run dir: an (almost) empty
         // readonly rootfs carrying only the merged-usr symlinks; everything
         // else arrives as a bind mount (mirroring bwrap, which binds host
@@ -895,6 +891,7 @@ impl Supervisor {
             state_dir,
             app_dir_rel,
             extra_readonly_binds,
+            proxied_egress,
         )
         .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
         let cfg = build_oci_config(&spec);
@@ -1466,6 +1463,7 @@ fn gvisor_oci_spec(
     state_dir: &std::path::Path,
     app_dir_rel: &str,
     extra_readonly_binds: &[PathBuf],
+    proxied_egress: bool,
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err("empty command".into());
@@ -1521,13 +1519,33 @@ fn gvisor_oci_spec(
     // Manifest `binds` (extra host paths the grain declares it needs) — bound
     // read-only at their real path, skipping any that don't exist (bwrap uses
     // --ro-bind-try; an OCI bind of a missing source fails the launch).
-    for p in extra_readonly_binds {
+    let mut ro_bind_try = |binds: &mut Vec<OciBind>, p: &std::path::Path| {
         if p.is_absolute() && p.exists() {
             binds.push(OciBind {
-                source: p.clone(),
+                source: p.to_path_buf(),
                 destination: p.to_string_lossy().into_owned(),
                 readonly: true,
             });
+        }
+    };
+    for p in extra_readonly_binds {
+        ro_bind_try(&mut binds, p);
+    }
+
+    // Proxied-egress grains tunnel HTTPS end-to-end through the local proxy
+    // (HTTP CONNECT), so the grain still does TLS itself and needs the host
+    // trust store + resolver config — the same /etc paths bwrap binds for an
+    // egress grain. (These live under /etc, not the bound /usr.)
+    if proxied_egress {
+        for p in [
+            "/etc/resolv.conf",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/pki",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+        ] {
+            ro_bind_try(&mut binds, std::path::Path::new(p));
         }
     }
 
@@ -1655,6 +1673,10 @@ mod tests {
     // ---- gVisor OCI spec derivation (bwrap parity) --------------------
 
     fn gspec(command: &[&str], binds: &[&str]) -> OciGrainSpec {
+        gspec_egress(command, binds, false)
+    }
+
+    fn gspec_egress(command: &[&str], binds: &[&str], egress: bool) -> OciGrainSpec {
         gvisor_oci_spec(
             PathBuf::from("/bundle/rootfs"),
             &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -1664,6 +1686,7 @@ mod tests {
             std::path::Path::new("/data/state"),
             "apps/demo",
             &binds.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            egress,
         )
         .unwrap()
     }
@@ -1722,6 +1745,7 @@ mod tests {
             std::path::Path::new("/data/state"),
             "apps/demo",
             &[],
+            false,
         )
         .unwrap();
         // argv[0] became an absolute, existing path (canonicalized, so `sh`
@@ -1744,6 +1768,25 @@ mod tests {
     }
 
     #[test]
+    fn gvisor_spec_egress_binds_host_trust_store() {
+        // A proxied-egress grain tunnels HTTPS through the local proxy and
+        // verifies TLS itself, so the host cert store (under /etc, not the
+        // bound /usr) comes along — only the paths that exist on this host.
+        let plain = gspec_egress(&["/usr/bin/node", "x.js"], &[], false);
+        assert!(bind_to(&plain, "/etc/ssl").is_none(), "no egress → no /etc/ssl bind");
+        let eg = gspec_egress(&["/usr/bin/node", "x.js"], &[], true);
+        // /etc/ssl exists on essentially every host; assert it's bound ro.
+        if std::path::Path::new("/etc/ssl").exists() {
+            assert!(bind_to(&eg, "/etc/ssl").unwrap().readonly, "host trust store bound ro");
+        }
+        // Every /etc/* egress bind that landed corresponds to a real host
+        // path (the existence filter ran); a missing one is never fabricated.
+        for b in eg.binds.iter().filter(|b| b.destination.starts_with("/etc/")) {
+            assert!(std::path::Path::new(&b.source).exists(), "fabricated bind {}", b.destination);
+        }
+    }
+
+    #[test]
     fn gvisor_spec_rejects_empty_command() {
         let err = gvisor_oci_spec(
             PathBuf::from("/r"),
@@ -1754,6 +1797,7 @@ mod tests {
             std::path::Path::new("/state"),
             "apps/demo",
             &[],
+            false,
         )
         .unwrap_err();
         assert!(err.contains("empty command"), "got: {err}");

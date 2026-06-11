@@ -285,13 +285,15 @@ pub fn resolve_from_host_path(name: &str) -> Option<String> {
 // The shape mirrors a grain's bwrap view: a readonly rootfs (the grain
 // binary + its libs, staged), the state/run dirs bind-mounted writable
 // (the run dir is where `session.sock` lands), no network (the empty-netns
-// analogue — egress would ride a bind-mounted proxy UDS exactly like a
-// process grain), and OCI resource limits (load-bearing once grains are
-// hostile). Proven end-to-end in spikes/gvisor-bootstrap.
+// analogue — proxied egress rides the bind-mounted proxy UDS in that run dir,
+// reached via `--host-uds`, exactly like a process grain), and OCI resource
+// limits (load-bearing once grains are hostile). Proven end-to-end in
+// spikes/gvisor-bootstrap.
 // ---------------------------------------------------------------------------
 
-/// One bind mount in the grain's OCI sandbox (the writable state/run dirs;
-/// later, the egress-proxy UDS dir).
+/// One bind mount in the grain's OCI sandbox (the writable state/run dirs —
+/// the run dir also carries the egress-proxy UDS — and the readonly /usr,
+/// workspace, grain binary, and cert binds).
 #[derive(Debug, Clone)]
 pub struct OciBind {
     pub source: PathBuf,

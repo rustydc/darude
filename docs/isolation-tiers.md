@@ -6,9 +6,10 @@ launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
 + `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). The
 control plane (steps 1–2), the launcher and resolver (steps 3–4), the admin
-panel (step 5), and multi-arg / workspace-binary runtime support (step 6) are all wired and
-tested; what remains (step 7) is rootless runsc, cgroup-v2 limit enforcement,
-and egress parity under gVisor — the last gate before flipping the default.
+panel (step 5), multi-arg / workspace-binary runtime support (step 6), and
+proxied egress (step 7) are all wired and tested; what remains (step 8) is
+rootless runsc and cgroup-v2 limit enforcement — the last hardening before
+flipping the default.
 
 ## Motivation
 
@@ -210,9 +211,13 @@ is bound read-only behind the merged-usr symlinks (so interpreters and shared
 libs resolve), the workspace is bound read-only at `/darude/workspace`, the
 cwd is the grain's app dir, and the manifest's extra `binds` come along — so a
 grain's `command`, single-binary or multi-arg (e.g. `[java, -cp, dist, Main]`,
-`[/bin/bash, ./start.sh]`), runs unmodified. The one remaining narrowing is
-egress: a proxied-egress grain under `--network=none` (the bind-mounted proxy
-UDS) is still refused, not run wrong.
+`[/bin/bash, ./start.sh]`), runs unmodified. Proxied egress works too: the
+`darude-egress-bridge` listens on `127.0.0.1` (gVisor's netstack `lo`, up under
+`--network=none`) and splices to the host forward-proxy UDS via
+`--host-uds=all`, so an egress grain reaches the network only through the same
+mediated, audited proxy it does under bwrap. What remains before the default
+can flip is hardening, not function: rootless runsc and enforced cgroup-v2
+limits.
 
 ## Build order
 
@@ -230,8 +235,8 @@ UDS) is still refused, not run wrong.
    **Proven inside a running platformd** by `scripts/e2e-gvisor-rs.sh`
    (launches the real llm-fake grain under `runtime=Runsc`, asserts the real
    `session_bootstrap` completes). runsc is provisioned by
-   `scripts/setup-ubuntu.sh`. Remaining: flip the *default* once the catalog
-   runs under gVisor (needs the egress item below).
+   `scripts/setup-ubuntu.sh`. Remaining: flip the *default* once the gVisor
+   path is hardened (step 7).
 5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`
    + the dashboard "isolation" tab (list / grant / revoke / count).
 6. ✅ Multi-arg / workspace-binary runtimes — `build_gvisor_command` +
@@ -242,7 +247,14 @@ UDS) is still refused, not run wrong.
    unmodified. Unit-tested (`gvisor_oci_spec`, `stage_usr_rootfs`) and asserted
    end-to-end by `scripts/e2e-gvisor-rs.sh` (the generated OCI bundle carries
    the bwrap-parity binds).
-7. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host, and
-   egress-UDS parity under `--network=none` (the last gate before flipping the
-   default).
+7. ✅ Egress parity under gVisor — `build_gvisor_command` no longer refuses a
+   proxied-egress grain; the `darude-egress-bridge` listens on netstack `lo`
+   (`--network=none`) and splices to the host forward-proxy UDS
+   (`--host-uds=all`), and `gvisor_oci_spec` binds the host trust store for the
+   grain's end-to-end TLS. Unit-tested (`gvisor_spec_egress_binds_host_trust_store`)
+   and proven end-to-end by `scripts/e2e-gvisor-rs.sh` (the real web-fetch grain
+   reaches ready under runsc inside its bridge, handshakes, and its bundle wires
+   bridge → egress.sock → `/etc/ssl`).
+8. Rootless runsc and enforced OCI resource limits on a cgroup-v2 host — the
+   last hardening before flipping the default.
 ```

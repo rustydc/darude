@@ -14,6 +14,23 @@ find_instance_by_app() {
     | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['id'] for i in a if i.get('app_id')=='$app_id'][0])"
 }
 
+# Launch an installed package by its manifest app_id, with no requires
+# bindings (for self-contained grains like web-fetch). Echoes the new
+# instance id.
+launch_app() {
+  local cookies="$1" port="$2" app_id="$3" name="${4:-$3}"
+  local pkg
+  pkg=$(find_package "$cookies" "$port" "$app_id")
+  if [ -z "$pkg" ]; then
+    echo "launch_app: $app_id package not in /api/apps" >&2
+    return 1
+  fi
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"name\":\"$name\"}" \
+    "http://localhost:$port/api/apps/$pkg/launch" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+}
+
 # Launch the fake LLM grain. Wire-compatible with the real provider
 # (provides llm.chat.v1) but hardcoded fake-echo responses. No
 # secrets, no admin gate, no network — pure stand-in for tests.

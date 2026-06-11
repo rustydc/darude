@@ -6,7 +6,9 @@
 # session_bootstrap handshake completing (provides llm.chat.v1). Also
 # asserts the generated OCI bundle carries the bwrap-parity view (host /usr
 # bound, workspace at /darude/workspace, app-dir cwd) the multi-arg/workspace-binary
-# runtimes depend on.
+# runtimes depend on. Then launches the real web-fetch egress grain to prove
+# proxied egress works under gVisor (the darude-egress-bridge listens on
+# netstack lo and splices to the host forward-proxy UDS via --host-uds).
 #
 # Self-skips (exit 0) when runsc isn't installed, so it's safe in the main
 # e2e chain on hosts without gVisor. See docs/isolation-tiers.md.
@@ -50,6 +52,9 @@ fi
 # llm-fake's manifest runs the release binary; make sure it exists.
 [ -x platformd-rs/target/release/llm-fake ] || \
   (cd platformd-rs && cargo build --release -p darude-llm-fake)
+# The egress scenario launches web-fetch under its forward-proxy bridge.
+[ -x platformd-rs/target/release/web-fetch ] && [ -x platformd-rs/target/release/darude-egress-bridge ] || \
+  (cd platformd-rs && cargo build --release -p darude-web-fetch -p darude-egress-bridge)
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
@@ -124,6 +129,49 @@ assert "/darude/workspace" in dests, "workspace not bound at /darude/workspace"
 assert c["process"]["cwd"].startswith("/darude/workspace/"), "cwd not in the app dir"
 PY
 echo "PASS: OCI bundle binds /usr + workspace with app-dir cwd (multi-arg/workspace-binary plumbing)"
+
+# ---- Egress under gVisor ---------------------------------------------------
+# Launch the real web-fetch grain (requires: net.egress). Under gVisor it
+# runs inside its darude-egress-bridge: the bridge listens on 127.0.0.1
+# (gVisor's netstack lo, up under --network=none) and splices to the host
+# forward-proxy UDS through --host-uds=all. Reaching 'ready' means the
+# bridge launched under runsc, spawned the inner grain, and the inner grain
+# completed session_bootstrap (provides web.fetch.v1) across the boundary.
+WF_INSTANCE=$(launch_app "$COOKIES" "$PORT" web-fetch)
+echo "launched web-fetch instance: $WF_INSTANCE"
+WF_READY=0
+for i in $(seq 1 40); do
+  sleep 1
+  ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+  if echo "$ST" | grep -q 'web-fetch=ready'; then WF_READY=1; echo "statuses: $ST"; break; fi
+done
+[ "$WF_READY" = 1 ] || { echo "FAIL: web-fetch never reached ready under gVisor egress"; tail -40 "$LOG"; exit 1; }
+echo "PASS: egress grain reached ready under gVisor (bridge launched + handshook)"
+
+loggrep 'session opened.*web\.fetch\.v1' \
+  || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
+echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
+
+# Its OCI bundle proves the egress wiring: argv[0] is the bridge, the host
+# forward-proxy UDS is reachable (the run dir carrying egress.sock is bound
+# rw at /darude/run), and the host trust store is bound so the grain can
+# verify TLS through the proxy tunnel.
+WF_BUNDLE="$DATA_DIR/instances/$WF_INSTANCE/run/oci-bundle/config.json"
+[ -f "$WF_BUNDLE" ] || { echo "FAIL: no OCI bundle for web-fetch"; exit 1; }
+python3 - "$WF_BUNDLE" <<'PY' || { echo "FAIL: web-fetch bundle missing egress wiring"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+args = c["process"]["args"]
+assert args and args[0].endswith("darude-egress-bridge"), f"argv0 not the egress bridge: {args[:1]}"
+assert "--uds" in args and any(a.endswith("egress.sock") for a in args), "bridge not pointed at egress.sock"
+m = {x["destination"]: x for x in c["mounts"]}
+run = m.get("/darude/run"); assert run and "rw" in run["options"], "run dir (egress.sock) not bound rw"
+env = dict(e.split("=", 1) for e in c["process"]["env"] if "=" in e)
+assert env.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), f"HTTPS_PROXY not at the bridge: {env.get('HTTPS_PROXY')}"
+assert "/etc/ssl" in m, "host trust store not bound (TLS verification would fail)"
+PY
+echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true
