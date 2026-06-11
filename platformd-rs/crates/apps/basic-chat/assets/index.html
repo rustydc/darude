@@ -48,6 +48,47 @@
   }
   .msg .role { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
   .msg.user { background: rgba(37, 99, 235, 0.07); border-color: rgba(37, 99, 235, 0.2); }
+  /* Markdown-rendered message bodies (assistant turns). The parser
+     owns paragraph/line breaks, so undo the .msg pre-wrap. */
+  .msg .md { white-space: normal; }
+  .msg .md > :first-child { margin-top: 0; }
+  .msg .md > :last-child { margin-bottom: 0; }
+  .msg .md p, .msg .md ul, .msg .md ol, .msg .md blockquote { margin: 8px 0; }
+  .msg .md pre {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; overflow-x: auto; white-space: pre;
+    font: 12px/1.5 ui-monospace, monospace;
+  }
+  .msg .md code {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+    padding: 1px 4px; font: 12px ui-monospace, monospace;
+  }
+  .msg .md pre code { background: none; border: none; padding: 0; font: inherit; }
+  .msg .md blockquote { padding-left: 10px; border-left: 3px solid var(--border); color: var(--muted); }
+  .msg .md table { border-collapse: collapse; margin: 8px 0; }
+  .msg .md th, .msg .md td { border: 1px solid var(--border); padding: 4px 8px; }
+  .msg .md img { max-width: 100%; }
+  .msg .md a { color: var(--accent); }
+  /* Live "available tools" panel: the caps offered into this chat,
+     lowered to the tool names the model actually sees. */
+  #tools {
+    border-bottom: 1px solid var(--border); background: var(--card);
+    padding: 12px 16px;
+  }
+  #tools .inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  #tools .cap { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; background: var(--bg); }
+  #tools .caphead { font-size: 12px; font-weight: 600; }
+  #tools .caphead .iface { font-weight: 400; color: var(--muted); }
+  #tools .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  #tools .chip {
+    font: 11px ui-monospace, monospace; color: var(--fg);
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 1px 8px; cursor: default;
+  }
+  #tools .empty { color: var(--muted); font-size: 12px; }
+  #toolsBtn .count {
+    font-size: 11px; font-weight: 600; vertical-align: middle;
+  }
   footer {
     padding: 12px 16px; border-top: 1px solid var(--border); background: var(--card);
   }
@@ -156,8 +197,12 @@
 <header>
   <h1>Basic Chat</h1>
   <span class="muted" id="who">…</span>
-  <button id="settingsBtn" class="ghost" title="personality &amp; instructions">⚙</button>
+  <button id="toolsBtn" class="ghost" title="available tools">🧰 <span class="count" id="toolsCount">0</span></button>
+  <button id="settingsBtn" class="ghost" title="personality &amp; instructions" style="margin-left:0">⚙</button>
 </header>
+<div id="tools" hidden>
+  <div class="inner" id="toolsList"></div>
+</div>
 <div id="settings" hidden>
   <div class="inner">
     <label for="personalityInput">Personality &amp; custom instructions</label>
@@ -181,6 +226,8 @@
   <div class="err" id="err"></div>
 </footer>
 
+<script src="/assets/marked.min.js"></script>
+<script src="/assets/purify.min.js"></script>
 <script>
   const log = document.getElementById("log");
   const input = document.getElementById("input");
@@ -193,6 +240,10 @@
   const savePersonality = document.getElementById("savePersonality");
   const settingsMsg = document.getElementById("settingsMsg");
   const modelSelect = document.getElementById("modelSelect");
+  const toolsBtn = document.getElementById("toolsBtn");
+  const toolsPanel = document.getElementById("tools");
+  const toolsList = document.getElementById("toolsList");
+  const toolsCount = document.getElementById("toolsCount");
   let conversationId = null;
   // This browser tab's identity for the live stream: the server tags
   // each broadcast with the sender's clientId and skips echoing a
@@ -234,6 +285,30 @@
 
   function escapeHtml(s) {
     return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  }
+
+  // Markdown rendering for assistant turns: marked parses, DOMPurify
+  // sanitizes (model output is untrusted — never let raw parser HTML
+  // reach innerHTML). User messages stay literal plain text so a
+  // typed `*` or `#` isn't reinterpreted. If either vendored lib
+  // failed to load, fall back to the old plain-text path.
+  const canMarkdown = typeof marked !== "undefined" && typeof DOMPurify !== "undefined";
+  if (canMarkdown) {
+    marked.setOptions({ gfm: true, breaks: true });
+    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+      if (node.tagName === "A") {
+        node.setAttribute("target", "_blank");
+        node.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+  }
+  function renderBody(el, role, text) {
+    if (role === "assistant" && canMarkdown) {
+      el.classList.add("md");
+      el.innerHTML = DOMPurify.sanitize(marked.parse(text));
+    } else {
+      el.textContent = text;
+    }
   }
 
   // The label shown above a message: a user message is attributed to
@@ -341,14 +416,28 @@
     msgEl._curTools.appendChild(badge);
   }
 
+  // Append text to the current text segment and re-render the
+  // segment's markdown from its full accumulated text — constructs
+  // can span chunk boundaries (a code fence may open in one chunk and
+  // close three later), so incremental append can't work. Re-parses
+  // are throttled to one per animation frame.
   function appendText(msgEl, text) {
     if (msgEl._lastSeg === "tools") {
-      const span = document.createElement("span");
-      msgEl.appendChild(span);
-      msgEl._textEl = span;
+      const seg = document.createElement("div");
+      seg._raw = "";
+      msgEl.appendChild(seg);
+      msgEl._textEl = seg;
       msgEl._lastSeg = "text";
     }
-    msgEl._textEl.textContent += text;
+    const seg = msgEl._textEl;
+    seg._raw += text;
+    if (seg._rafPending) return;
+    seg._rafPending = true;
+    requestAnimationFrame(() => {
+      seg._rafPending = false;
+      renderBody(seg, msgEl._role, seg._raw);
+      log.scrollTop = log.scrollHeight;
+    });
   }
 
   // Apply one live tool event from the send stream to the assistant
@@ -386,6 +475,13 @@
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
       appendLiveMessage(m);
+    });
+    // The server pushes the full tool set whenever a cap is offered
+    // into the grain, so the tools panel live-updates.
+    evtSource.addEventListener("tools", (e) => {
+      let t;
+      try { t = JSON.parse(e.data); } catch { return; }
+      renderTools(t.caps || []);
     });
   }
 
@@ -457,10 +553,12 @@
     roleEl.className = "role";
     roleEl.textContent = roleLabel(role, author);
     div.appendChild(roleEl);
-    const textEl = document.createElement("span");
-    textEl.textContent = text;
+    const textEl = document.createElement("div");
+    textEl._raw = text;
+    renderBody(textEl, role, text);
     div.appendChild(textEl);
     div._textEl = textEl;
+    div._role = role;
     div._lastSeg = "text";
     return div;
   }
@@ -503,11 +601,10 @@
           continue;
         }
         if (eventName === "error") {
-          appendText(assistantEl, `\n[error: ${data}]`);
+          appendText(assistantEl, `\n\n[error: ${data}]`);
         } else {
           appendText(assistantEl, data);
         }
-        log.scrollTop = log.scrollHeight;
       }
     }
   }
@@ -628,6 +725,55 @@
     } catch {}
   });
 
+  // Available tools: the caps offered into this chat, lowered to the
+  // exact tool names the model sees. Fetched once on load; the SSE
+  // `tools` event keeps it current as caps are granted.
+  async function loadTools() {
+    try {
+      const data = await (await fetch("/api/tools")).json();
+      renderTools(data.caps || []);
+    } catch {}
+  }
+
+  function renderTools(caps) {
+    toolsCount.textContent = caps.reduce((n, c) => n + (c.tools || []).length, 0);
+    toolsList.innerHTML = "";
+    if (caps.length === 0) {
+      const p = document.createElement("div");
+      p.className = "empty";
+      p.textContent = "No tools yet — grant capabilities to this chat via the powerbox.";
+      toolsList.appendChild(p);
+      return;
+    }
+    for (const c of caps) {
+      const box = document.createElement("div");
+      box.className = "cap";
+      const head = document.createElement("div");
+      head.className = "caphead";
+      head.textContent = c.label || c.handle;
+      const iface = document.createElement("span");
+      iface.className = "iface";
+      iface.textContent = ` · ${c.interface}`;
+      head.appendChild(iface);
+      box.appendChild(head);
+      const chips = document.createElement("div");
+      chips.className = "chips";
+      for (const t of c.tools || []) {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.textContent = t.name;
+        chip.title = t.description || "";
+        chips.appendChild(chip);
+      }
+      box.appendChild(chips);
+      toolsList.appendChild(box);
+    }
+  }
+
+  toolsBtn.addEventListener("click", () => {
+    toolsPanel.hidden = !toolsPanel.hidden;
+  });
+
   settingsBtn.addEventListener("click", () => {
     settingsPanel.hidden = !settingsPanel.hidden;
     if (!settingsPanel.hidden) personalityInput.focus();
@@ -661,6 +807,7 @@
   loadWhoami();
   loadSettings();
   loadModels();
+  loadTools();
   listConvs();
 </script>
 </body>

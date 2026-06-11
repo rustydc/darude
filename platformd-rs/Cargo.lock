@@ -456,6 +456,7 @@ dependencies = [
  "anyhow",
  "capnp",
  "capnp-rpc",
+ "darude-agent-core",
  "darude-runtime",
  "darude-wire",
  "futures",

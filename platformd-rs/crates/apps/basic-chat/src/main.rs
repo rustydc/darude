@@ -33,7 +33,9 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
+use darude_runtime::introspect::SchemaCache;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::{accept_cap, llm_chat_v1, taggable};
 use darude_wire::text_writer_capnp::text_writer;
 use futures::StreamExt;
@@ -569,11 +571,70 @@ impl AppCtx {
     }
 }
 
+/// Lower the stashed caps to the flat tool list the agent provider
+/// will mint from them, for the UI's "available tools" panel. This
+/// mirrors agent-core's `register_cap` exactly — same handle
+/// allocation (`HandleAllocator::assign` in stash order), same
+/// per-method lowering (`lower_method`, which skips methods the
+/// JSON-Schema lowering can't express) — so the panel shows precisely
+/// the tool names the model will see on the next turn.
+fn stash_tools_json(stash: &Rc<RefCell<Vec<StashedCap>>>) -> serde_json::Value {
+    let cache = SchemaCache::new();
+    let mut handles = HandleAllocator::new();
+    let mut caps = Vec::new();
+    for sc in stash.borrow().iter() {
+        if let Err(e) = cache.load(&sc.schema) {
+            tracing::warn!("tools panel: load schema for {} failed: {e}", sc.label);
+            continue;
+        }
+        let prefix =
+            handles.assign((!sc.label.is_empty()).then_some(sc.label.as_str()), &cache, sc.iface_id);
+        let mut tools = Vec::new();
+        if let Ok(info) = cache.interface(sc.iface_id) {
+            for m in &info.methods {
+                let (Some(param), Some(result)) = (
+                    cache.struct_schema(m.param_type_id),
+                    cache.struct_schema(m.result_type_id),
+                ) else {
+                    continue;
+                };
+                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, &m.name, param, result)
+                {
+                    tools.push(serde_json::json!({
+                        "name": def.name,
+                        "description": def.description,
+                    }));
+                }
+            }
+        }
+        caps.push(serde_json::json!({
+            "label": sc.label,
+            "interface": interface_label(&cache, sc.iface_id),
+            "handle": prefix,
+            "tools": tools,
+        }));
+    }
+    serde_json::json!({ "caps": caps })
+}
+
+/// Fan an SSE event out to every live subscriber, regardless of which
+/// conversation it watches or which tab it is. Used for grain-wide
+/// state (the available-tools set), which isn't scoped to a
+/// conversation and has no originating tab to skip.
+fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: &str) {
+    let frame = sse_event(event, data);
+    subscribers.borrow_mut().retain(|s| s.tx.send(frame.clone()).is_ok());
+}
+
 /// AcceptCap server. Each accept() call pushes one StashedCap onto
 /// the shared stash. The chat's send-message handler reads the
 /// stash on every turn and forwards it as the agent() tools list.
 struct AcceptCapImpl {
     stash: Rc<RefCell<Vec<StashedCap>>>,
+    /// Live SSE subscribers — every stash change is pushed to all
+    /// connected clients as a `tools` event so the UI's tools panel
+    /// live-updates.
+    subscribers: Rc<RefCell<Vec<Subscriber>>>,
 }
 
 impl accept_cap::Server for AcceptCapImpl {
@@ -596,15 +657,22 @@ impl accept_cap::Server for AcceptCapImpl {
         // overlaps the launch-handler's one-shot offer. The label is
         // the source grain id, stable across redeliveries; replace the
         // existing entry so the freshest hook wins.
-        let mut stash = self.stash.borrow_mut();
-        let dup = stash
-            .iter()
-            .position(|s| s.iface_id == iface_id && s.label == label);
-        let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
-        match dup {
-            Some(i) => stash[i] = entry,
-            None => stash.push(entry),
+        {
+            let mut stash = self.stash.borrow_mut();
+            let dup = stash
+                .iter()
+                .position(|s| s.iface_id == iface_id && s.label == label);
+            let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
+            match dup {
+                Some(i) => stash[i] = entry,
+                None => stash.push(entry),
+            }
         }
+        // Push the new tool set to every connected client so the UI's
+        // tools panel live-updates. (The borrow_mut above must be
+        // dropped first: lowering re-borrows the stash.)
+        let tools = stash_tools_json(&self.stash);
+        broadcast_all(&self.subscribers, "tools", &tools.to_string());
         Promise::ok(())
     }
 }
@@ -1171,6 +1239,11 @@ fn err_resp(status: StatusCode, msg: &str) -> Response<ChatBody> {
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
+// Vendored, dependency-free UMD builds (no frontend build step):
+// marked renders markdown, DOMPurify sanitizes the resulting HTML
+// before it touches innerHTML (model output is untrusted).
+const MARKED_JS: &str = include_str!("../assets/marked.min.js");
+const PURIFY_JS: &str = include_str!("../assets/purify.min.js");
 
 async fn handle(
     ctx: AppCtx,
@@ -1185,6 +1258,20 @@ async fn handle(
             .header("content-type", "text/html; charset=utf-8")
             .body(full_body(INDEX_HTML))
             .unwrap());
+    }
+    if method == Method::GET {
+        let js = match path.as_str() {
+            "/assets/marked.min.js" => Some(MARKED_JS),
+            "/assets/purify.min.js" => Some(PURIFY_JS),
+            _ => None,
+        };
+        if let Some(js) = js {
+            return Ok(Response::builder()
+                .status(200)
+                .header("content-type", "text/javascript; charset=utf-8")
+                .body(full_body(js))
+                .unwrap());
+        }
     }
 
     let u = HeaderUser::from_headers(&req);
@@ -1230,6 +1317,14 @@ async fn handle(
             StatusCode::OK,
             &serde_json::json!({ "personality": personality }),
         ));
+    }
+
+    // Snapshot of the agent's available tools: the stashed caps,
+    // lowered to the exact tool names the model will see (same rule as
+    // the provider's agent loop). The UI fetches this on load; changes
+    // are pushed live as `tools` SSE events.
+    if method == Method::GET && path == "/api/tools" {
+        return Ok(json_resp(StatusCode::OK, &stash_tools_json(&ctx.stash)));
     }
 
     // Model catalog (from the upstream's listModels) + the user's
@@ -1569,7 +1664,10 @@ fn main() -> Result<()> {
                         // this single holder.
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
-                    let accept = AcceptCapImpl { stash: stash_for_factory };
+                    let accept = AcceptCapImpl {
+                        stash: stash_for_factory,
+                        subscribers: ctx_for_factory.subscribers.clone(),
+                    };
                     let cap: accept_cap::Client = capnp_rpc::new_client(accept);
                     Ok(SessionProvides::new()
                         .add("accept_cap.v1", cap.into_client_hook()))
