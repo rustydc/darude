@@ -131,12 +131,47 @@ Cap surface:
 | method            | status                                                          |
 | ----------------- | --------------------------------------------------------------- |
 | `search`          | implemented (proxies to Wave's `/search/` JSON endpoint)        |
-| `getWave`         | wired (proxies to `/fetch/`); response parsing is a stub        |
-| `getBlip`         | `unimplemented` — walk `getWave`'s blip list as a workaround    |
+| `getWave`         | implemented (POSTs `/_darude/wave/fetchWave` — title, participants, blip refs) |
+| `getBlip`         | implemented (same endpoint; returns text + rich-text annotations) |
 | `createWave`      | implemented (POSTs `/_darude/wave/createWave` → `DarudeWaveServlet`) |
 | `appendBlip`      | implemented (POSTs `/_darude/wave/appendBlip` → `DarudeWaveServlet`) |
+| `annotate`        | implemented (POSTs `/_darude/wave/annotate` — set styling/link annotation over a range) |
+| `clearAnnotation` | implemented (POSTs `/_darude/wave/clearAnnotation`)             |
+| `appendMarkup`    | implemented (POSTs `/_darude/wave/appendMarkup` — XML-fragment append) |
 | `subscribe`       | implemented (SSE stream from `/_darude/wave/events` → fans into `Subscriber.event`) |
 | `openBlipWriter`  | implemented (returns a `BlipWriter` cap; `append` POSTs `/_darude/wave/appendText`) |
+
+### Rich text
+
+Wave's rich text is plain text plus annotation ranges — the same
+model the GWT editor uses. Styling keys live under `style/*`
+(`style/fontWeight=bold`, `style/fontStyle=italic`,
+`style/textDecoration=underline`, `style/color=#ff0000`, ...) and
+`link/manual=<url>` makes a range a hyperlink.
+
+- **View** — `getBlip` returns the blip's text together with its
+  annotation list (key, value, `[start, end)` offsets into that
+  text). The view comes from running `robot.fetchWave`
+  (`FetchWaveService`) in-process via `/_darude/wave/fetchWave`; the
+  event-data converter emits per-blip text in API coordinates and
+  the annotations in those same coordinates. `getWave` rides the
+  same endpoint for the wave-level view (title, participants, blip
+  refs).
+- **Edit** — `annotate` / `clearAnnotation` set or remove one
+  annotation over a range (`document.modify` with
+  `ModifyHow.ANNOTATE` / `CLEAR_ANNOTATION` and an explicit
+  `RANGE`). The browser renders the styling live, and concurrent
+  user edits OT against the annotation ops like any other client
+  edit. `appendMarkup` (`document.appendMarkup`) appends a
+  pre-parsed XML fragment as a new line — note Wave-in-a-Box only
+  accepts vocabulary valid in its conversation document schema, so
+  styling tags like `<b>` are rejected; style with `annotate`
+  instead.
+
+Offsets: annotation ranges are in the same coordinates as the
+returned blip text. A blip's first character is the implicit leading
+newline of its first line, so visible text usually starts at
+offset 1.
 
 Mutation goes through the same robot-operation infrastructure the
 OAuth-secured Data API uses, just without the OAuth step:
@@ -185,9 +220,6 @@ count.
   WebSocket upgrades for the user-facing path now; verify it's the
   same UDS upgrade dance for the grain-subdomain path the GWT client
   actually uses.
-- **`getBlip` and `getWave` body parsing.** The `/fetch/` JSON shape
-  is verbose — surface participants + blip refs cleanly so callers
-  don't have to walk the doc tree.
 - **End-to-end test for `wave.v1`.** The mutation path runs the same
   in-process operation machinery the OAuth Data API uses, but we
   haven't exercised it under a live grain yet. An `e2e-wave-mutation`
