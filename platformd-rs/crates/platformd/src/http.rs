@@ -819,6 +819,19 @@ async fn route_api_instances(
                         .map(|g| g.provides.iter().map(|p| p.interface.clone()).collect())
                 })
                 .unwrap_or_default();
+            // interface -> declared rights, so the powerbox UI can render a
+            // checkbox per right for the chosen source interface.
+            let provides_rights: serde_json::Map<String, serde_json::Value> = mani
+                .as_ref()
+                .and_then(|(m, grain_id)| {
+                    m.grain(grain_id).map(|g| {
+                        g.provides
+                            .iter()
+                            .map(|p| (p.interface.clone(), serde_json::json!(p.rights)))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -833,6 +846,7 @@ async fn route_api_instances(
                     "{}://{}.{}/", state.public_scheme, h, state.public_host
                 )),
                 "provides": provides,
+                "provides_rights": provides_rights,
             })
         })
         .collect();
@@ -1239,6 +1253,9 @@ async fn route_api_apps_launch(
                 // bind. Sentinel-on-the-bridge attribution is fine
                 // for tool grains the agent uses on its own behalf.
                 offerer_username: None,
+                // None → grant the interface's full declared rights, so a
+                // bundled tool (search/fetch/code) comes up fully usable.
+                rights: None,
                 respond: {
                     let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
                     tx_r
@@ -2499,6 +2516,12 @@ struct PowerboxOfferPayload {
     /// or missing falls back to the source grain's display name.
     #[serde(default)]
     label: Option<String>,
+    /// Rights to grant, a subset of the chosen interface's declared
+    /// `provides[].rights` (the shell shows them as checkboxes). Missing
+    /// = grant the interface's full declared set. offer_cap filters this
+    /// to what the interface actually declares.
+    #[serde(default)]
+    rights: Option<Vec<String>>,
 }
 
 async fn route_api_powerbox_offer(
@@ -2551,6 +2574,10 @@ async fn route_api_powerbox_offer(
             // (e.g. wave's X-Darude-Username) without a per-interface
             // shim on the platform side.
             offerer_username: Some(user.handle.clone()),
+            // The rights the user picked (subset of the interface's
+            // declared rights); offer_cap filters + records them so the
+            // grain's bridge enforces read vs write.
+            rights: body.rights,
             respond: resp_tx,
         })
         .is_err()

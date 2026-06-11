@@ -58,6 +58,16 @@ pub struct OfferParams {
     /// non-user-initiated offers (auto-offer at launch, system-
     /// driven shares).
     pub offerer_username: Option<String>,
+    /// Rights to grant on the offered cap, a subset of the source
+    /// interface's declared `provides[].rights`. `None` grants the
+    /// interface's full declared rights (the "offer the whole grain"
+    /// default, used by auto-offers); `Some` is the explicit subset the
+    /// user picked in the powerbox. offer_cap filters whatever it gets to
+    /// the rights the interface actually declares. These rights flow into
+    /// both the broker grant (audit/sever) and the source-side session, so
+    /// the grain's bridge sees them as `X-Darude-Permissions` / `ctx.rights`
+    /// and enforces read vs write accordingly.
+    pub rights: Option<Vec<String>>,
 }
 
 /// Execute an offer on the LocalSet. Looks up the source's primary
@@ -119,6 +129,29 @@ pub async fn offer_cap(
             .to_string(),
     };
 
+    // Effective rights for this offer. The source interface declares a set
+    // of rights (manifest `provides[].rights`); we grant a subset of those.
+    // `params.rights = None` -> the full declared set (auto-offers, and the
+    // "share everything" default); `Some` -> the user's pick, filtered to
+    // what the interface actually declares (so the UI can't smuggle a right
+    // the grain doesn't understand). Empty result is a legitimate read-only
+    // grant.
+    let declared_rights: Vec<String> = source_grain
+        .provides
+        .iter()
+        .find(|p| p.interface == primary_iface)
+        .map(|p| p.rights.clone())
+        .unwrap_or_default();
+    let effective_rights: Vec<String> = match &params.rights {
+        None => declared_rights.clone(),
+        Some(picked) => declared_rights
+            .iter()
+            .filter(|r| picked.iter().any(|p| p == *r))
+            .cloned()
+            .collect(),
+    };
+    let rights_json = serde_json::to_string(&effective_rights).unwrap_or_else(|_| "[]".into());
+
     // 2. Target's accept_cap (the receiver). The source cap is NOT
     // pulled raw — we wrap it in a caretaker below so all the
     // standard broker plumbing (audit, sever, save) applies.
@@ -146,7 +179,7 @@ pub async fn offer_cap(
     let intro_cap_id = broker.grant_capability(&GrantParams {
         subject_id: target.clone(),
         object_id: source.clone(),
-        rights: vec![],
+        rights: effective_rights.clone(),
         parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
@@ -170,7 +203,7 @@ pub async fn offer_cap(
         id: intro_cap_id.clone(),
         subject_id: target.clone(),
         object_id: source.clone(),
-        rights_json: "[]".into(),
+        rights_json: rights_json.clone(),
         parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
@@ -183,9 +216,6 @@ pub async fn offer_cap(
     // The source-side dial uses the offerer's principal when known
     // (so calls land already attributed to that user); anonymous
     // otherwise (auto-offer, system-driven shares).
-    // TODO: thread share-grant rights through OfferParams. Empty
-    // rights matches today's "offer the whole grain" semantics; the
-    // grain factory ignores rights for now.
     let source_principal = match params.offerer_username.as_deref() {
         Some(u) if !u.is_empty() => PrincipalKey {
             username: u.to_string(),
@@ -199,7 +229,7 @@ pub async fn offer_cap(
         starter,
         sessions.clone(),
         source_principal,
-        Vec::new(),
+        effective_rights.clone(),
     );
     let offered_hook = super::generic_caretaker::mint_caretaker(
         broker,
@@ -366,13 +396,18 @@ pub async fn replay_auto_offers_for_target(
                 continue;
             }
         };
+        // Re-grant the same rights the original offer recorded, so a
+        // restart/hibernation replay restores write access rather than
+        // silently downgrading the cap to read-only.
+        let row_rights: Vec<String> =
+            serde_json::from_str(&row.rights_json).unwrap_or_default();
         let lp = super::lazy_provider::LazyProvider::direct(
             source.clone(),
             iface.clone(),
             starter.clone(),
             sessions.clone(),
             source_principal,
-            Vec::new(),
+            row_rights,
         );
         let Some(offered_hook) = super::generic_caretaker::mint_caretaker(
             broker,
