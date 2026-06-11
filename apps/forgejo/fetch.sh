@@ -83,7 +83,11 @@ export GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache"
 # is always provisioned fresh, so the exact value only needs to parse — it
 # doesn't gate which migrations run.
 git fetch --tags --depth 200 origin "$REF" >/dev/null 2>&1 || git fetch --tags origin >/dev/null 2>&1 || true
-FJ_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
+# `|| true` INSIDE the substitution: under `set -euo pipefail`, a failing
+# `git describe` (no reachable tag on a shallow clone) makes the pipe fail,
+# which would otherwise abort the whole script here — before the fallback
+# below — leaving no binary built.
+FJ_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
 [ -n "$FJ_VER" ] || FJ_VER="11.0.0"
 echo "forgejo: building version $FJ_VER"
 # Forgejo's Makefile builds web assets then the cgo backend into the
