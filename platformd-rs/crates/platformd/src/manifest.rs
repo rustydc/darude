@@ -114,11 +114,6 @@ pub struct HibernatePolicy {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum RuntimeSpec {
-    Node {
-        entrypoint: String,
-        #[serde(default)]
-        binds: Vec<String>,
-    },
     Command {
         command: Vec<String>,
         #[serde(default)]
@@ -152,7 +147,6 @@ pub struct ComposeIngress {
 impl RuntimeSpec {
     pub fn binds(&self) -> &[String] {
         match self {
-            RuntimeSpec::Node { binds, .. } => binds,
             RuntimeSpec::Command { binds, .. } => binds,
             RuntimeSpec::Compose { binds, .. } => binds,
         }
@@ -446,9 +440,8 @@ pub fn grain_has_http(g: &GrainConfig) -> bool {
     g.routes.iter().any(|r| r.kind == "http")
 }
 
-pub fn grain_command(g: &GrainConfig, node_path: &str) -> Vec<String> {
+pub fn grain_command(g: &GrainConfig) -> Vec<String> {
     match &g.runtime {
-        RuntimeSpec::Node { entrypoint, .. } => vec![node_path.to_string(), entrypoint.clone()],
         RuntimeSpec::Command { command, .. } => command.clone(),
         // Compose grains run the platform's compose-runner, which
         // orchestrates the project and bridges http.sock. The
@@ -489,8 +482,8 @@ id: basic-chat
 name: Basic Chat
 version: 0.1.0
 runtime:
-  type: node
-  entrypoint: dist/server.js
+  type: command
+  command: ["{{workspace}}/apps/basic-chat/dist/server"]
 routes:
   - path: /
     type: http
@@ -510,8 +503,10 @@ requires:
         assert_eq!(g.id, DEFAULT_GRAIN_ID);
         assert!(g.auto_start);
         match &g.runtime {
-            RuntimeSpec::Node { entrypoint, .. } => assert_eq!(entrypoint, "dist/server.js"),
-            _ => panic!("expected node"),
+            RuntimeSpec::Command { command, .. } => {
+                assert_eq!(command, &["{{workspace}}/apps/basic-chat/dist/server"]);
+            }
+            _ => panic!("expected command"),
         }
         assert!(grain_has_http(g));
         assert!(grain_needs_rpc(g));
@@ -756,7 +751,7 @@ grains:
         // Compose grains don't speak capnp.
         assert!(!grain_needs_rpc(g));
         // The command runs the platform's compose-runner.
-        let cmd = grain_command(g, "/usr/bin/node");
+        let cmd = grain_command(g);
         assert!(cmd[0].ends_with("compose-runner"));
         assert!(cmd.contains(&"immich-server".to_string()));
         assert!(cmd.contains(&"2283".to_string()));

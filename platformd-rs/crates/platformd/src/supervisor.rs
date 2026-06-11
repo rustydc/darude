@@ -486,7 +486,7 @@ impl Supervisor {
             Packaging::Compose
         } else {
             // No single-image packaging is produced from manifests yet; a
-            // Node/Command grain is a single binary. (Image would route to the
+            // `command` grain is a single binary. (Image would route to the
             // same direct-bundle runtime as Binary, never compose.)
             Packaging::Binary
         };
@@ -597,8 +597,7 @@ impl Supervisor {
         // placeholder so the manifest is checked in without an
         // absolute host path baked in.
         let workspace_str = self.workspace_root.to_string_lossy().into_owned();
-        let node_path = std::env::var("DARUDE_NODE_PATH").unwrap_or_else(|_| "/usr/bin/node".into());
-        let raw_command = grain_command(&grain, &node_path);
+        let raw_command = grain_command(&grain);
         let mut command: Vec<String> = raw_command
             .into_iter()
             .map(|s| s.replace("{{workspace}}", &workspace_str))
@@ -845,16 +844,16 @@ impl Supervisor {
     /// Build the `runsc` command for a grain's gVisor sandbox (the untrusted
     /// tier). Stages a readonly rootfs that mirrors a grain's bwrap view —
     /// the host `/usr` bound read-only behind the merged-usr symlinks (so
-    /// `node`, interpreters, and shared libs resolve), the workspace bound
-    /// read-only at `/darude/workspace`, the state/run dirs bound writable —
-    /// then writes the OCI bundle via `darude_sandbox::build_oci_config` and
-    /// returns the `runsc run` Command. The grain ABI is identical to bwrap
-    /// (same `/darude/run/session.sock` listener, same `/darude/workspace`
-    /// layout, same cwd), so a Node/Command grain runs unmodified, proven in
-    /// `crates/gvisor-session-spike` and `scripts/e2e-gvisor-rs.sh`.
+    /// interpreters and shared libs resolve), the workspace bound read-only at
+    /// `/darude/workspace`, the state/run dirs bound writable — then writes
+    /// the OCI bundle via `darude_sandbox::build_oci_config` and returns the
+    /// `runsc run` Command. The grain ABI is identical to bwrap (same
+    /// `/darude/run/session.sock` listener, same `/darude/workspace` layout,
+    /// same cwd), so a grain's `command` runs unmodified — single binary or
+    /// multi-arg (`[java, -cp, dist, Main]`, `[/bin/bash, ./start.sh]`).
+    /// Proven in `crates/gvisor-session-spike` and `scripts/e2e-gvisor-rs.sh`.
     ///
-    /// Supports single-binary (`Command`) and multi-file (`Node`) grains;
-    /// egress under `--network=none` (the bind-mounted proxy UDS) is the one
+    /// Egress under `--network=none` (the bind-mounted proxy UDS) is the one
     /// remaining follow-up (docs/isolation-tiers.md) and is refused here
     /// rather than run wrong.
     #[allow(clippy::too_many_arguments)]
@@ -1473,8 +1472,8 @@ fn gvisor_oci_spec(
     }
     // Resolve argv[0] to an absolute host path, mirroring bwrap: a bare name
     // (e.g. collab-notes' `java`) is looked up on $PATH; an absolute path is
-    // used as-is. A Node grain's `[node_path, entrypoint]` and a Command
-    // grain's `{{workspace}}/...`-substituted argv[0] are already absolute.
+    // used as-is (a `{{workspace}}/...`-substituted release binary, /bin/bash,
+    // …).
     let mut argv = command.to_vec();
     let bin = if argv[0].starts_with('/') {
         argv[0].clone()
@@ -1533,7 +1532,8 @@ fn gvisor_oci_spec(
     }
 
     // Env defaults mirror bwrap's: PATH/HOME so the grain's interpreter and
-    // tooling resolve, NODE_PATH so a Node grain finds its modules.
+    // tooling resolve, NODE_PATH so a grain that shells out to `node` (e.g.
+    // nodered's start.sh) finds the workspace's modules.
     let mut env = env.to_vec();
     if !env.iter().any(|(k, _)| k == "PATH") {
         env.push(("PATH".into(), "/darude/bin:/usr/bin:/bin".into()));
@@ -1554,7 +1554,8 @@ fn gvisor_oci_spec(
         env,
         binds,
         // Same cwd as bwrap (--chdir): the grain's app dir under the
-        // workspace, so a Node grain's relative entrypoint resolves.
+        // workspace, so a command's relative paths (`-cp dist`, `./start.sh`)
+        // resolve.
         cwd: format!("/darude/workspace/{app_dir_rel}"),
         limits: OciResourceLimits {
             memory_bytes: Some(512 * 1024 * 1024),
@@ -1569,8 +1570,8 @@ fn gvisor_oci_spec(
 /// → `usr/…`) and the `/usr` mount point. The host `/usr` is bound over that
 /// mount point read-only by the OCI config, so every shared library, dynamic
 /// loader, and interpreter resolves through the symlinks — the same layout
-/// bwrap gives a grain (`--ro-bind /usr /usr` + the four symlinks), so a Node
-/// or Command grain runs unmodified. runsc creates the remaining bind-mount
+/// bwrap gives a grain (`--ro-bind /usr /usr` + the four symlinks), so a
+/// grain's `command` runs unmodified. runsc creates the remaining bind-mount
 /// points (`/darude/*`, `/proc`, `/dev`) itself.
 fn stage_usr_rootfs(rootfs: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::symlink;

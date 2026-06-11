@@ -5,7 +5,7 @@
 # asserts it reaches 'ready' under runtime=Runsc with the real
 # session_bootstrap handshake completing (provides llm.chat.v1). Also
 # asserts the generated OCI bundle carries the bwrap-parity view (host /usr
-# bound, workspace at /darude/workspace, app-dir cwd) the Node/multi-file
+# bound, workspace at /darude/workspace, app-dir cwd) the multi-arg/workspace-binary
 # runtimes depend on.
 #
 # Self-skips (exit 0) when runsc isn't installed, so it's safe in the main
@@ -112,7 +112,7 @@ pgrep -f "$RUNSC" >/dev/null && echo "PASS: runsc sandbox process is live" || tr
 # The generated OCI bundle proves the bwrap-parity launcher ran: the host
 # /usr is bound read-only (so interpreters + shared libs resolve), the
 # workspace is bound at /darude/workspace, and the cwd is the grain's app
-# dir — the plumbing a Node/multi-file grain depends on. (docs/isolation-tiers.md)
+# dir — the plumbing a multi-arg / workspace-binary grain depends on. (docs/isolation-tiers.md)
 BUNDLE=$(find "$DATA_DIR/instances" -name config.json -path '*/oci-bundle/*' 2>/dev/null | head -1)
 [ -n "$BUNDLE" ] || { echo "FAIL: no OCI bundle config.json written"; exit 1; }
 python3 - "$BUNDLE" <<'PY' || { echo "FAIL: OCI bundle missing bwrap-parity binds"; exit 1; }
@@ -123,7 +123,7 @@ assert "/usr" in dests, "host /usr not bound (interpreters/libs would be missing
 assert "/darude/workspace" in dests, "workspace not bound at /darude/workspace"
 assert c["process"]["cwd"].startswith("/darude/workspace/"), "cwd not in the app dir"
 PY
-echo "PASS: OCI bundle binds /usr + workspace with app-dir cwd (Node/multi-file plumbing)"
+echo "PASS: OCI bundle binds /usr + workspace with app-dir cwd (multi-arg/workspace-binary plumbing)"
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true
