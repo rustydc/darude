@@ -31,8 +31,8 @@ use crate::manifest::{
 };
 use crate::rpc::{InstanceStarter, SessionPool};
 use darude_sandbox::{
-    build_bwrap_argv, build_oci_config, resolve, runsc_global_flags, OciBind, OciGrainSpec,
-    OciResourceLimits, Packaging, Runtime, SandboxSpec, TrustClass,
+    build_bwrap_argv, build_oci_config, resolve, resolve_from_host_path, runsc_global_flags,
+    OciBind, OciGrainSpec, OciResourceLimits, Packaging, Runtime, SandboxSpec, TrustClass,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -692,6 +692,8 @@ impl Supervisor {
                 &env,
                 &run_dir_spec,
                 &state_dir_spec,
+                &app_dir_rel,
+                &grain.runtime.binds().iter().map(PathBuf::from).collect::<Vec<_>>(),
                 proxied_egress,
             )?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
@@ -841,18 +843,21 @@ impl Supervisor {
     }
 
     /// Build the `runsc` command for a grain's gVisor sandbox (the untrusted
-    /// tier). Stages a readonly rootfs (the grain binary + its shared libs),
-    /// writes the OCI bundle via `darude_sandbox::build_oci_config`, and
+    /// tier). Stages a readonly rootfs that mirrors a grain's bwrap view —
+    /// the host `/usr` bound read-only behind the merged-usr symlinks (so
+    /// `node`, interpreters, and shared libs resolve), the workspace bound
+    /// read-only at `/darude/workspace`, the state/run dirs bound writable —
+    /// then writes the OCI bundle via `darude_sandbox::build_oci_config` and
     /// returns the `runsc run` Command. The grain ABI is identical to bwrap
-    /// (same `/darude/run/session.sock` listener), proven in
-    /// `crates/gvisor-session-spike`.
+    /// (same `/darude/run/session.sock` listener, same `/darude/workspace`
+    /// layout, same cwd), so a Node/Command grain runs unmodified, proven in
+    /// `crates/gvisor-session-spike` and `scripts/e2e-gvisor-rs.sh`.
     ///
-    /// Experimental and intentionally narrow today: supports a single
-    /// self-contained binary grain with no egress. Egress under
-    /// `--network=none` (the bind-mounted proxy UDS) and node/multi-file
-    /// runtimes (which need the workspace staged into the rootfs) are
-    /// follow-ups (docs/isolation-tiers.md); they're refused here rather than
-    /// run wrong.
+    /// Supports single-binary (`Command`) and multi-file (`Node`) grains;
+    /// egress under `--network=none` (the bind-mounted proxy UDS) is the one
+    /// remaining follow-up (docs/isolation-tiers.md) and is refused here
+    /// rather than run wrong.
+    #[allow(clippy::too_many_arguments)]
     fn build_gvisor_command(
         &self,
         row: &AppInstanceRow,
@@ -860,6 +865,8 @@ impl Supervisor {
         env: &[(String, String)],
         run_dir: &std::path::Path,
         state_dir: &std::path::Path,
+        app_dir_rel: &str,
+        extra_readonly_binds: &[PathBuf],
         proxied_egress: bool,
     ) -> Result<tokio::process::Command> {
         if proxied_egress {
@@ -869,55 +876,28 @@ impl Supervisor {
                 row.id
             ));
         }
-        let bin = command.first().ok_or_else(|| anyhow!("instance {}: empty command", row.id))?;
-        if command.len() != 1 || !bin.starts_with('/') {
-            return Err(anyhow!(
-                "instance {}: the gVisor tier currently supports a single self-contained \
-                 binary grain; `{:?}` is unsupported (node/multi-arg is a follow-up)",
-                row.id,
-                command
-            ));
-        }
-        let bin_name = std::path::Path::new(bin)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .ok_or_else(|| anyhow!("instance {}: bad grain binary path {bin}", row.id))?;
-        let in_bin = format!("/darude/bin/{bin_name}");
-
-        // Stage the bundle under the instance run dir.
+        // Stage the bundle under the instance run dir: an (almost) empty
+        // readonly rootfs carrying only the merged-usr symlinks; everything
+        // else arrives as a bind mount (mirroring bwrap, which binds host
+        // /usr rather than staging a private copy).
         let bundle = run_dir.join("oci-bundle");
         let rootfs = bundle.join("rootfs");
         let _ = std::fs::remove_dir_all(&bundle);
         std::fs::create_dir_all(&bundle)?;
-        stage_binary_rootfs(&rootfs, std::path::Path::new(bin), &in_bin)
+        stage_usr_rootfs(&rootfs)
             .with_context(|| format!("instance {}: stage gVisor rootfs", row.id))?;
 
-        let spec = OciGrainSpec {
-            rootfs: rootfs.clone(),
-            command: vec![in_bin],
-            env: env.to_vec(),
-            // The state/run dirs writable, mirroring bwrap. The run dir is
-            // where the grain binds session.sock, which the host dials via
-            // --host-uds.
-            binds: vec![
-                OciBind {
-                    source: run_dir.to_path_buf(),
-                    destination: "/darude/run".into(),
-                    readonly: false,
-                },
-                OciBind {
-                    source: state_dir.to_path_buf(),
-                    destination: "/darude/state".into(),
-                    readonly: false,
-                },
-            ],
-            cwd: "/".into(),
-            limits: OciResourceLimits {
-                memory_bytes: Some(512 * 1024 * 1024),
-                pids: Some(512),
-                ..Default::default()
-            },
-        };
+        let spec = gvisor_oci_spec(
+            rootfs,
+            command,
+            env,
+            &self.workspace_root,
+            run_dir,
+            state_dir,
+            app_dir_rel,
+            extra_readonly_binds,
+        )
+        .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
         let cfg = build_oci_config(&spec);
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
@@ -1467,36 +1447,147 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Stage a minimal readonly rootfs for a gVisor grain: copy the grain
-/// binary to `dest` inside `rootfs`, plus its shared libraries (resolved
-/// with `ldd`) at their absolute paths. The same recipe the
-/// gvisor-session-spike harness uses, lifted into the supervisor.
-fn stage_binary_rootfs(rootfs: &std::path::Path, host_bin: &std::path::Path, dest: &str) -> Result<()> {
-    let dest_rel = dest.trim_start_matches('/');
-    let dest_path = rootfs.join(dest_rel);
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Derive the OCI grain spec for the gVisor launcher — the bwrap-parity
+/// rules, separated from the file-staging + `runsc` Command building so they
+/// can be unit-tested. Resolves argv[0] (a bare name via `$PATH`, an absolute
+/// path as-is), assembles the bind set so the grain's view matches bwrap's
+/// (`/usr` ro behind the merged-usr symlinks, the workspace ro at
+/// `/darude/workspace`, the run/state dirs writable, the grain binary at
+/// `/darude/bin/<name>` unless it's already under the bound `/usr`, the
+/// manifest's extra `binds` ro at their real path), sets the app-dir cwd, and
+/// fills the PATH/HOME/NODE_PATH env defaults. Pure but for `$PATH` lookup and
+/// the bind-source existence check.
+#[allow(clippy::too_many_arguments)]
+fn gvisor_oci_spec(
+    rootfs: PathBuf,
+    command: &[String],
+    env: &[(String, String)],
+    workspace_root: &std::path::Path,
+    run_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    app_dir_rel: &str,
+    extra_readonly_binds: &[PathBuf],
+) -> std::result::Result<OciGrainSpec, String> {
+    if command.is_empty() {
+        return Err("empty command".into());
     }
-    std::fs::copy(host_bin, &dest_path)
-        .with_context(|| format!("copy grain binary {} → {}", host_bin.display(), dest_path.display()))?;
+    // Resolve argv[0] to an absolute host path, mirroring bwrap: a bare name
+    // (e.g. collab-notes' `java`) is looked up on $PATH; an absolute path is
+    // used as-is. A Node grain's `[node_path, entrypoint]` and a Command
+    // grain's `{{workspace}}/...`-substituted argv[0] are already absolute.
+    let mut argv = command.to_vec();
+    let bin = if argv[0].starts_with('/') {
+        argv[0].clone()
+    } else {
+        let resolved = resolve_from_host_path(&argv[0])
+            .ok_or_else(|| format!("gVisor tier can't resolve command `{}` on $PATH", argv[0]))?;
+        argv[0] = resolved.clone();
+        resolved
+    };
 
-    // Resolve and stage shared libs + the dynamic loader via ldd. A static
-    // binary yields "not a dynamic executable" / no matches — fine, nothing
-    // to stage.
-    let out = std::process::Command::new("ldd").arg(host_bin).output();
-    if let Ok(out) = out {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for token in text.split_whitespace() {
-            // ldd lines look like "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)"
-            // and "/lib64/ld-linux-x86-64.so.2 (0x...)". Copy any absolute path.
-            if token.starts_with('/') && std::path::Path::new(token).is_file() {
-                let lib_rel = token.trim_start_matches('/');
-                let lib_dest = rootfs.join(lib_rel);
-                if let Some(parent) = lib_dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let _ = std::fs::copy(token, &lib_dest);
-            }
+    // Binds mirror bwrap: host /usr read-only (libs + interpreters), the
+    // workspace read-only at /darude/workspace, the state/run dirs writable.
+    // The run dir is where the grain binds session.sock, which the host dials
+    // via --host-uds.
+    let mut binds = vec![
+        OciBind { source: "/usr".into(), destination: "/usr".into(), readonly: true },
+        OciBind {
+            source: workspace_root.to_path_buf(),
+            destination: "/darude/workspace".into(),
+            readonly: true,
+        },
+        OciBind { source: run_dir.to_path_buf(), destination: "/darude/run".into(), readonly: false },
+        OciBind {
+            source: state_dir.to_path_buf(),
+            destination: "/darude/state".into(),
+            readonly: false,
+        },
+    ];
+
+    // argv[0]: an executable under /usr (e.g. /usr/bin/node, or a
+    // canonicalized /usr/lib/jvm/.../java) is already reachable via the /usr
+    // bind; anything else (a workspace-staged release binary, /opt/node,
+    // /bin/bash, …) is bound read-only at /darude/bin/<name> and argv[0]
+    // rewritten — exactly bwrap's rule, so the grain never sees a host path.
+    if !bin.starts_with("/usr/") {
+        let name = std::path::Path::new(&bin)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("bad grain binary path {bin}"))?;
+        let in_bin = format!("/darude/bin/{name}");
+        binds.push(OciBind { source: PathBuf::from(&bin), destination: in_bin.clone(), readonly: true });
+        argv[0] = in_bin;
+    }
+
+    // Manifest `binds` (extra host paths the grain declares it needs) — bound
+    // read-only at their real path, skipping any that don't exist (bwrap uses
+    // --ro-bind-try; an OCI bind of a missing source fails the launch).
+    for p in extra_readonly_binds {
+        if p.is_absolute() && p.exists() {
+            binds.push(OciBind {
+                source: p.clone(),
+                destination: p.to_string_lossy().into_owned(),
+                readonly: true,
+            });
+        }
+    }
+
+    // Env defaults mirror bwrap's: PATH/HOME so the grain's interpreter and
+    // tooling resolve, NODE_PATH so a Node grain finds its modules.
+    let mut env = env.to_vec();
+    if !env.iter().any(|(k, _)| k == "PATH") {
+        env.push(("PATH".into(), "/darude/bin:/usr/bin:/bin".into()));
+    }
+    if !env.iter().any(|(k, _)| k == "HOME") {
+        env.push(("HOME".into(), "/darude/state".into()));
+    }
+    if !env.iter().any(|(k, _)| k == "NODE_PATH") {
+        env.push((
+            "NODE_PATH".into(),
+            format!("/darude/workspace/node_modules:/darude/workspace/{app_dir_rel}/node_modules"),
+        ));
+    }
+
+    Ok(OciGrainSpec {
+        rootfs,
+        command: argv,
+        env,
+        binds,
+        // Same cwd as bwrap (--chdir): the grain's app dir under the
+        // workspace, so a Node grain's relative entrypoint resolves.
+        cwd: format!("/darude/workspace/{app_dir_rel}"),
+        limits: OciResourceLimits {
+            memory_bytes: Some(512 * 1024 * 1024),
+            pids: Some(512),
+            ..Default::default()
+        },
+    })
+}
+
+/// Stage the readonly rootfs skeleton for a gVisor grain: an (almost) empty
+/// directory carrying only the merged-usr symlinks (`lib`/`lib64`/`bin`/`sbin`
+/// → `usr/…`) and the `/usr` mount point. The host `/usr` is bound over that
+/// mount point read-only by the OCI config, so every shared library, dynamic
+/// loader, and interpreter resolves through the symlinks — the same layout
+/// bwrap gives a grain (`--ro-bind /usr /usr` + the four symlinks), so a Node
+/// or Command grain runs unmodified. runsc creates the remaining bind-mount
+/// points (`/darude/*`, `/proc`, `/dev`) itself.
+fn stage_usr_rootfs(rootfs: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    std::fs::create_dir_all(rootfs.join("usr"))?;
+    for (link, target) in [
+        ("lib", "usr/lib"),
+        ("lib64", "usr/lib64"),
+        ("bin", "usr/bin"),
+        ("sbin", "usr/sbin"),
+    ] {
+        let link_path = rootfs.join(link);
+        // symlink_metadata, not exists(): the link points into the (empty)
+        // /usr mount point, so exists() follows the dangling link and reports
+        // false, making a re-stage fail with EEXIST.
+        if std::fs::symlink_metadata(&link_path).is_err() {
+            symlink(target, &link_path)
+                .with_context(|| format!("symlink {} → {target}", link_path.display()))?;
         }
     }
     Ok(())
@@ -1541,44 +1632,130 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn stage_binary_rootfs_copies_binary_and_libs() {
-        // Use a real dynamic binary on the host (/bin/cat) and verify it +
-        // at least one of its shared libs land in the staged rootfs.
+    fn stage_usr_rootfs_lays_merged_usr_symlinks() {
         let dir = std::env::temp_dir().join(format!("darude-stage-{}", uuid::Uuid::new_v4()));
         let rootfs = dir.join("rootfs");
-        let host_bin = std::path::Path::new("/bin/cat");
-        if !host_bin.exists() {
-            return; // unusual host; nothing to assert
+        stage_usr_rootfs(&rootfs).unwrap();
+        // The /usr mount point exists (host /usr binds over it) and is a real
+        // directory, not a symlink.
+        assert!(rootfs.join("usr").is_dir(), "usr mount point staged");
+        // The four merged-usr links point into usr/ so libs/interpreters
+        // resolve through the bound /usr.
+        for (link, target) in [("lib", "usr/lib"), ("lib64", "usr/lib64"), ("bin", "usr/bin"), ("sbin", "usr/sbin")] {
+            let meta = std::fs::symlink_metadata(rootfs.join(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{link} is a symlink");
+            assert_eq!(std::fs::read_link(rootfs.join(link)).unwrap(), std::path::Path::new(target));
         }
-        stage_binary_rootfs(&rootfs, host_bin, "/darude/bin/cat").unwrap();
-        assert!(rootfs.join("darude/bin/cat").is_file(), "binary staged");
-        // /bin/cat is dynamically linked on Linux; libc should be staged at
-        // its absolute path under the rootfs.
-        let staged_any_lib = walk_files(&rootfs).any(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().contains(".so"))
-                .unwrap_or(false)
-        });
-        assert!(staged_any_lib, "at least one shared lib staged");
+        // Idempotent: a second call over the same rootfs is fine.
+        stage_usr_rootfs(&rootfs).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn walk_files(root: &std::path::Path) -> impl Iterator<Item = PathBuf> {
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out.into_iter()
+    // ---- gVisor OCI spec derivation (bwrap parity) --------------------
+
+    fn gspec(command: &[&str], binds: &[&str]) -> OciGrainSpec {
+        gvisor_oci_spec(
+            PathBuf::from("/bundle/rootfs"),
+            &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/data/run"),
+            std::path::Path::new("/data/state"),
+            "apps/demo",
+            &binds.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn bind_to<'a>(spec: &'a OciGrainSpec, dest: &str) -> Option<&'a OciBind> {
+        spec.binds.iter().find(|b| b.destination == dest)
+    }
+
+    #[test]
+    fn gvisor_spec_mirrors_bwrap_view() {
+        // A workspace-staged release binary (the catalog's common shape).
+        let spec = gspec(&["/ws/platformd-rs/target/release/llm-fake"], &[]);
+        // /usr ro + workspace ro + run/state writable, the bwrap layout.
+        assert!(bind_to(&spec, "/usr").unwrap().readonly);
+        let ws = bind_to(&spec, "/darude/workspace").unwrap();
+        assert_eq!(ws.source, PathBuf::from("/ws"));
+        assert!(ws.readonly);
+        assert!(!bind_to(&spec, "/darude/run").unwrap().readonly);
+        assert!(!bind_to(&spec, "/darude/state").unwrap().readonly);
+        // The grain binary (not under /usr) is bound at /darude/bin/<name> and
+        // argv[0] rewritten so the grain never sees a host path.
+        let staged = bind_to(&spec, "/darude/bin/llm-fake").unwrap();
+        assert_eq!(staged.source, PathBuf::from("/ws/platformd-rs/target/release/llm-fake"));
+        assert!(staged.readonly);
+        assert_eq!(spec.command, vec!["/darude/bin/llm-fake".to_string()]);
+        // cwd is the app dir under the workspace (bwrap's --chdir).
+        assert_eq!(spec.cwd, "/darude/workspace/apps/demo");
+        // Untrusted-tier resource caps are always present.
+        assert_eq!(spec.limits.memory_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(spec.limits.pids, Some(512));
+    }
+
+    #[test]
+    fn gvisor_spec_keeps_usr_argv0_unbound() {
+        // An interpreter under the bound /usr (e.g. /usr/bin/node) needs no
+        // separate bind and argv[0] is left intact.
+        let spec = gspec(&["/usr/bin/node", "dist/server.js"], &[]);
+        assert!(bind_to(&spec, "/darude/bin/node").is_none(), "no redundant bind for /usr argv0");
+        assert_eq!(spec.command, vec!["/usr/bin/node".to_string(), "dist/server.js".to_string()]);
+        // NODE_PATH default points at the workspace module dirs.
+        let np = spec.env.iter().find(|(k, _)| k == "NODE_PATH").unwrap();
+        assert_eq!(np.1, "/darude/workspace/node_modules:/darude/workspace/apps/demo/node_modules");
+    }
+
+    #[test]
+    fn gvisor_spec_resolves_bare_argv0_on_path() {
+        // collab-notes' `[java, -cp, dist, Main]` shape: a bare command name
+        // resolves on $PATH (use /bin/sh which is on every host's PATH), the
+        // rest of argv is preserved, and cwd makes `-cp dist` resolvable.
+        let spec = gvisor_oci_spec(
+            PathBuf::from("/bundle/rootfs"),
+            &["sh".into(), "-c".into(), "true".into()],
+            &[],
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/data/run"),
+            std::path::Path::new("/data/state"),
+            "apps/demo",
+            &[],
+        )
+        .unwrap();
+        // argv[0] became an absolute, existing path (canonicalized, so `sh`
+        // may resolve through its symlink to e.g. dash — that's fine); the
+        // trailing args are untouched.
+        assert!(spec.command[0].starts_with('/'), "argv0 resolved to abs path: {}", spec.command[0]);
+        assert!(std::path::Path::new(&spec.command[0]).is_file(), "argv0 is a real binary");
+        assert_eq!(&spec.command[1..], &["-c".to_string(), "true".to_string()]);
+    }
+
+    #[test]
+    fn gvisor_spec_binds_existing_manifest_binds_only() {
+        // Manifest binds that exist are mounted ro at their real path; a
+        // missing one is skipped (an OCI bind of a missing source would fail
+        // the whole launch — bwrap uses --ro-bind-try for the same reason).
+        let spec = gspec(&["/usr/bin/node", "x.js"], &["/etc", "/no/such/path/xyz"]);
+        let etc = bind_to(&spec, "/etc").expect("existing manifest bind mounted");
+        assert!(etc.readonly);
+        assert!(bind_to(&spec, "/no/such/path/xyz").is_none(), "missing bind skipped");
+    }
+
+    #[test]
+    fn gvisor_spec_rejects_empty_command() {
+        let err = gvisor_oci_spec(
+            PathBuf::from("/r"),
+            &[],
+            &[],
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/run"),
+            std::path::Path::new("/state"),
+            "apps/demo",
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("empty command"), "got: {err}");
     }
 
     fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {

@@ -1,12 +1,14 @@
 # Isolation tiers: gVisor by default, bwrap by admin grant
 
-**Status:** design note. The gVisor launcher is de-risked by two spikes:
-`platformd-rs/spikes/gvisor-bootstrap/` (raw `--host-uds` + capnp-rpc
-mechanics) and `platformd-rs/crates/gvisor-session-spike/` (the **real**
-`session_bootstrap` + `llm.chat.v1` through an unmodified `llm-fake` grain
-under runsc). Step 3 below — `darude_sandbox::build_oci_config` — is
-**implemented** (`crates/sandbox/src/lib.rs`) and exercised by that spike;
-the rest is still a plan.
+**Status:** mostly implemented (see the build order at the end). The gVisor
+launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
+(raw `--host-uds` + capnp-rpc mechanics) and
+`platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). The
+control plane (steps 1–2), the launcher and resolver (steps 3–4), the admin
+panel (step 5), and Node/multi-file runtime support (step 6) are all wired and
+tested; what remains (step 7) is rootless runsc, cgroup-v2 limit enforcement,
+and egress parity under gVisor — the last gate before flipping the default.
 
 ## Motivation
 
@@ -203,10 +205,14 @@ e2e-proven inside platformd (only the standalone spikes are). So:
   **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
   cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
 
-The gVisor launch path is intentionally narrow today: a single
-self-contained binary grain, no egress. Egress (the bind-mounted proxy UDS
-under `--network=none`) and node/multi-file runtimes are refused, not run
-wrong.
+The gVisor launch path now mirrors bwrap's view of a grain: the host `/usr`
+is bound read-only behind the merged-usr symlinks (so interpreters and shared
+libs resolve), the workspace is bound read-only at `/darude/workspace`, the
+cwd is the grain's app dir, and the manifest's extra `binds` come along — so a
+single-binary `Command`, a multi-arg `Command` (e.g. `[java, -cp, dist,
+Main]`), and a `Node` grain all run unmodified. The one remaining narrowing is
+egress: a proxied-egress grain under `--network=none` (the bind-mounted proxy
+UDS) is still refused, not run wrong.
 
 ## Build order
 
@@ -220,14 +226,23 @@ wrong.
    `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
    `crates/gvisor-session-spike`).
 4. ✅ `resolve(class,packaging)` + dispatch at the launcher fork in `supervisor.rs`
-   (`build_gvisor_command` + `stage_binary_rootfs`), behind the
-   `DARUDE_DEFAULT_ISOLATION` gate. **Proven inside a running platformd** by
-   `scripts/e2e-gvisor-rs.sh` (launches the real llm-fake grain under
-   `runtime=Runsc`, asserts the real `session_bootstrap` completes). runsc is
-   provisioned by `scripts/setup-ubuntu.sh`. Remaining: flip the *default*
-   once the catalog runs under gVisor (needs the step-6 items).
+   (`build_gvisor_command`), behind the `DARUDE_DEFAULT_ISOLATION` gate.
+   **Proven inside a running platformd** by `scripts/e2e-gvisor-rs.sh`
+   (launches the real llm-fake grain under `runtime=Runsc`, asserts the real
+   `session_bootstrap` completes). runsc is provisioned by
+   `scripts/setup-ubuntu.sh`. Remaining: flip the *default* once the catalog
+   runs under gVisor (needs the egress item below).
 5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`
    + the dashboard "isolation" tab (list / grant / revoke / count).
-6. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host,
-   egress-UDS parity under `--network=none`, node/multi-file runtimes.
+6. ✅ Node/multi-file runtimes — `build_gvisor_command` + `gvisor_oci_spec`
+   give a grain the same view bwrap does (host `/usr` ro behind the merged-usr
+   symlinks, workspace ro at `/darude/workspace`, app-dir cwd, `$PATH`-resolved
+   argv[0], manifest `binds`, PATH/HOME/NODE_PATH defaults), so `Command`
+   (single- or multi-arg) and `Node` grains run unmodified. Unit-tested
+   (`gvisor_oci_spec`, `stage_usr_rootfs`) and asserted end-to-end by
+   `scripts/e2e-gvisor-rs.sh` (the generated OCI bundle carries the
+   bwrap-parity binds).
+7. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host, and
+   egress-UDS parity under `--network=none` (the last gate before flipping the
+   default).
 ```

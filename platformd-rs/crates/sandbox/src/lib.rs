@@ -247,7 +247,13 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     Ok(args)
 }
 
-fn resolve_from_host_path(name: &str) -> Option<String> {
+/// Resolve a bare command name (e.g. `java`, `node`) to an absolute host
+/// path via `$PATH`, canonicalizing symlinks (so `/usr/bin/java` →
+/// `/etc/alternatives/java` → the real JVM path is pinned up front, since
+/// `/etc/alternatives` isn't in the sandbox view). Shared by both launchers
+/// so a manifest's relative `command[0]` resolves identically under bwrap and
+/// gVisor.
+pub fn resolve_from_host_path(name: &str) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
     for dir in path.split(':') {
         if dir.is_empty() {
