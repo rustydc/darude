@@ -87,6 +87,15 @@ struct Message {
     /// only to label the message in the UI and to the model.
     #[serde(default)]
     author: String,
+    /// Opaque per-instance `X-Darude-User-Id` of a user message's author,
+    /// empty for assistant/system. Kept purely so the UI can show the
+    /// author's avatar via `/_darude/avatar/{author_id}.webp` (the platform
+    /// resolves that id and serves the image; see the README). Like
+    /// `author`, this is display-only attribution — the platform owns
+    /// identity. It's the per-instance id, so it's safe to persist and hand
+    /// to the client.
+    #[serde(rename = "authorId", default, skip_serializing_if = "String::is_empty")]
+    author_id: String,
 }
 
 /// One model the upstream `llm.chat.v1` advertises (from listModels).
@@ -300,7 +309,7 @@ impl AppCtx {
     /// Broadcast one message to a conversation's live watchers.
     fn broadcast_message(&self, conv_id: &str, origin_client: &str, m: &Message) {
         let data = serde_json::json!({
-            "role": m.role, "author": m.author, "content": m.content,
+            "role": m.role, "author": m.author, "authorId": m.author_id, "content": m.content,
         });
         self.broadcast(conv_id, origin_client, "message", &data.to_string());
     }
@@ -337,8 +346,20 @@ impl AppCtx {
     /// cache and the store. Returns the message's index in the
     /// conversation. `author` is the display name for user messages
     /// (empty for assistant/system). Assumes the room is loaded.
-    fn push_message(&self, idx: usize, role: &str, author: &str, content: &str) -> usize {
-        let m = Message { role: role.into(), content: content.into(), author: author.into() };
+    fn push_message(
+        &self,
+        idx: usize,
+        role: &str,
+        author: &str,
+        author_id: &str,
+        content: &str,
+    ) -> usize {
+        let m = Message {
+            role: role.into(),
+            content: content.into(),
+            author: author.into(),
+            author_id: author_id.into(),
+        };
         let (conv_id, mi) = {
             let mut room = self.room.borrow_mut();
             let conv = &mut room.conversations[idx];
@@ -389,7 +410,15 @@ impl AppCtx {
     fn prepend_personality(&self, user_id: &str, msgs: &mut Vec<Message>) {
         let p = self.personality(user_id);
         if !p.trim().is_empty() {
-            msgs.insert(0, Message { role: "system".into(), content: p, author: String::new() });
+            msgs.insert(
+                0,
+                Message {
+                    role: "system".into(),
+                    content: p,
+                    author: String::new(),
+                    author_id: String::new(),
+                },
+            );
         }
     }
 
@@ -545,6 +574,7 @@ impl AppCtx {
             role: m.role.clone(),
             content: wire_content(m),
             author: m.author.clone(),
+            author_id: m.author_id.clone(),
         }));
         out
     }
@@ -801,7 +831,12 @@ fn est_tokens(s: &str) -> usize {
 
 /// A system message (no author).
 fn sys_msg(content: &str) -> Message {
-    Message { role: "system".into(), content: content.into(), author: String::new() }
+    Message {
+        role: "system".into(),
+        content: content.into(),
+        author: String::new(),
+        author_id: String::new(),
+    }
 }
 
 /// The content as the model should see it. In the shared, multi-user
@@ -845,7 +880,15 @@ async fn summarize(
                assistant can continue the conversation seamlessly. Output only \
                the summary, no preamble.";
     let user = format!("Prior summary:\n{prior_disp}\n\nNew messages:\n{rendered}");
-    let msgs = vec![sys_msg(sys), Message { role: "user".into(), content: user, author: String::new() }];
+    let msgs = vec![
+        sys_msg(sys),
+        Message {
+            role: "user".into(),
+            content: user,
+            author: String::new(),
+            author_id: String::new(),
+        },
+    ];
     // Summarization uses the upstream default model (cheap, and
     // independent of the user's chat model choice).
     let (text, _model, _inp, _out) = send_chat(llm, &msgs, "").await?;
@@ -1095,7 +1138,7 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let mi = ctx_done.push_message(idx, "assistant", "", &text);
+                    let mi = ctx_done.push_message(idx, "assistant", "", "", &text);
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.note_model_used(&user_id_done, &model);
@@ -1108,6 +1151,7 @@ fn start_streaming_send(
                             role: "assistant".into(),
                             content: text.clone(),
                             author: String::new(),
+                            author_id: String::new(),
                         },
                     );
                     let meta = serde_json::json!({
@@ -1482,9 +1526,13 @@ async fn handle(
                 // Push user message (cache + store), attributed to the
                 // sender's display name, and fan it out to the other
                 // collaborators watching this conversation.
-                let user_msg =
-                    Message { role: "user".into(), content: content.clone(), author: u.display_name.clone() };
-                ctx.push_message(idx, "user", &u.display_name, &content);
+                let user_msg = Message {
+                    role: "user".into(),
+                    content: content.clone(),
+                    author: u.display_name.clone(),
+                    author_id: u.user_id.clone(),
+                };
+                ctx.push_message(idx, "user", &u.display_name, &u.user_id, &content);
                 ctx.broadcast_message(id, &client_id, &user_msg);
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
@@ -1538,6 +1586,7 @@ async fn handle(
                                     role: "assistant".into(),
                                     content: format!("[error] {msg}"),
                                     author: String::new(),
+                                    author_id: String::new(),
                                 });
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
@@ -1552,13 +1601,14 @@ async fn handle(
                                     role: "assistant".into(),
                                     content: format!("[error] {msg}"),
                                     author: String::new(),
+                                    author_id: String::new(),
                                 });
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     }
                 };
-                let mi = ctx.push_message(idx, "assistant", "", &text);
+                let mi = ctx.push_message(idx, "assistant", "", "", &text);
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
@@ -1566,7 +1616,12 @@ async fn handle(
                 ctx.broadcast_message(
                     id,
                     &client_id,
-                    &Message { role: "assistant".into(), content: text.clone(), author: String::new() },
+                    &Message {
+                        role: "assistant".into(),
+                        content: text.clone(),
+                        author: String::new(),
+                        author_id: String::new(),
+                    },
                 );
                 return Ok(json_resp(
                     StatusCode::OK,
