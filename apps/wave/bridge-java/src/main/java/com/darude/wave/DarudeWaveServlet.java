@@ -5,11 +5,14 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.inject.name.Named;
+import com.google.wave.api.Annotation;
 import com.google.wave.api.Blip;
 import com.google.wave.api.BlipData;
+import com.google.wave.api.Range;
 import com.google.wave.api.JsonRpcConstant.ParamsProperty;
 import com.google.wave.api.JsonRpcResponse;
 import com.google.wave.api.OperationQueue;
@@ -21,6 +24,7 @@ import com.google.wave.api.Wavelet;
 import com.google.wave.api.data.converter.EventDataConverterManager;
 import com.google.wave.api.impl.DocumentModifyAction;
 import com.google.wave.api.impl.DocumentModifyAction.ModifyHow;
+import com.google.wave.api.impl.WaveletData;
 
 import org.waveprotocol.box.common.DeltaSequence;
 import org.waveprotocol.box.server.CoreSettingsNames;
@@ -54,6 +58,7 @@ import java.io.PrintWriter;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -87,6 +92,20 @@ import java.util.concurrent.atomic.AtomicLong;
  *   POST /_darude/wave/appendBlip
  *     in:  {"waveId":"...","parentBlipId":"" or "b+...","text":"reply"}
  *     out: {"blipId":"b+..."}
+ *
+ *   POST /_darude/wave/fetchWave
+ *     in:  {"waveId":"..."}
+ *     out: wavelet view + per-blip text and rich-text annotations
+ *          (see handleFetchWave)
+ *
+ *   POST /_darude/wave/annotate  (and /clearAnnotation, sans value)
+ *     in:  {"waveId":"...","blipId":"...","start":1,"end":5,
+ *           "key":"style/fontWeight","value":"bold"}
+ *     out: {}
+ *
+ *   POST /_darude/wave/appendMarkup
+ *     in:  {"waveId":"...","blipId":"...","markup":"<line/>more"}
+ *     out: {}
  *
  * Defense-in-depth: even with the proxy block, every request goes
  * through {@link #ensureLoopback} which 403s anything that didn't
@@ -166,6 +185,14 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
         handleAppendBlip(req, resp, author);
       } else if (path.equals("/appendText")) {
         handleAppendText(req, resp, author);
+      } else if (path.equals("/fetchWave")) {
+        handleFetchWave(req, resp, author);
+      } else if (path.equals("/annotate")) {
+        handleAnnotate(req, resp, author, /* clear */ false);
+      } else if (path.equals("/clearAnnotation")) {
+        handleAnnotate(req, resp, author, /* clear */ true);
+      } else if (path.equals("/appendMarkup")) {
+        handleAppendMarkup(req, resp, author);
       } else if (path.equals("/events")) {
         // SSE stream — POST so the filter list rides in the body. The
         // handler blocks for the lifetime of the subscription;
@@ -553,6 +580,214 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
     writeJson(resp, new JsonObject());
   }
 
+  /**
+   * fetchWave — read the conversation wavelet through the same
+   * machinery the robot Data API uses ({@code robot.fetchWave} →
+   * {@link org.waveprotocol.box.server.robots.operations.FetchWaveService}).
+   * The event-data converter walks the conversation and produces a
+   * {@link BlipData} per blip whose content is the API text view of
+   * the document and whose annotation list carries the rich-text
+   * ranges (style/*, link/*, ...) in those same text coordinates.
+   *
+   *   in:  {"waveId":"local.net!w+..."}
+   *   out: {"title":"...","rootBlipId":"b+...","participants":[...],
+   *         "lastModified":123,
+   *         "blips":[{"blipId":"b+...","parentBlipId":"","creator":"...",
+   *                   "contributors":[...],"lastModified":123,
+   *                   "text":"\nhello",
+   *                   "annotations":[{"key":"style/fontWeight",
+   *                                   "value":"bold","start":1,"end":3}]}]}
+   *
+   * One endpoint serves both wave.v1.getWave (wave-level view) and
+   * wave.v1.getBlip (single blip + annotations) — the bridge filters.
+   */
+  private void handleFetchWave(
+      HttpServletRequest req, HttpServletResponse resp, ParticipantId author) throws IOException {
+    JsonObject body = readJsonBody(req);
+    String waveId = stringField(body, "waveId", "");
+    if (waveId.isEmpty()) {
+      resp.sendError(HttpServletResponse.SC_BAD_REQUEST, "darude-wave: waveId required");
+      return;
+    }
+    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+
+    OperationRequest op = new OperationRequest(
+        OperationType.ROBOT_FETCH_WAVE.method(), "fetchOp", waveId, waveletId);
+
+    OperationContextImpl ctx = new OperationContextImpl(
+        waveletProvider, converterManager.getEventDataConverter(ProtocolVersion.DEFAULT),
+        conversationUtil);
+    OperationUtil.executeOperation(op, operationRegistry, ctx, author);
+    // Read-only — nothing to submit.
+
+    JsonRpcResponse opResp = ctx.getResponses().get("fetchOp");
+    if (opResp == null || opResp.isError()) {
+      resp.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "darude-wave: fetchWave failed: "
+              + (opResp == null ? "no response" : opResp.getErrorMessage()));
+      return;
+    }
+    Object waveletObj = opResp.getData().get(ParamsProperty.WAVELET_DATA);
+    Object blipsObj = opResp.getData().get(ParamsProperty.BLIPS);
+
+    JsonObject out = new JsonObject();
+    if (waveletObj instanceof WaveletData) {
+      WaveletData wd = (WaveletData) waveletObj;
+      out.addProperty("title", wd.getTitle() == null ? "" : wd.getTitle());
+      out.addProperty("rootBlipId", wd.getRootBlipId() == null ? "" : wd.getRootBlipId());
+      out.addProperty("lastModified", wd.getLastModifiedTime());
+      JsonArray ps = new JsonArray();
+      if (wd.getParticipants() != null) {
+        // Gson bundled in the Wave jar predates JsonArray.add(String).
+        for (String p : wd.getParticipants()) ps.add(new JsonPrimitive(p));
+      }
+      out.add("participants", ps);
+    }
+    JsonArray blips = new JsonArray();
+    if (blipsObj instanceof Map) {
+      for (Object v : ((Map<?, ?>) blipsObj).values()) {
+        if (!(v instanceof BlipData)) continue;
+        BlipData bd = (BlipData) v;
+        JsonObject b = new JsonObject();
+        b.addProperty("blipId", bd.getBlipId() == null ? "" : bd.getBlipId());
+        b.addProperty("parentBlipId", bd.getParentBlipId() == null ? "" : bd.getParentBlipId());
+        b.addProperty("creator", bd.getCreator() == null ? "" : bd.getCreator());
+        b.addProperty("lastModified", bd.getLastModifiedTime());
+        b.addProperty("text", bd.getContent() == null ? "" : bd.getContent());
+        JsonArray contributors = new JsonArray();
+        if (bd.getContributors() != null) {
+          for (String c : bd.getContributors()) contributors.add(new JsonPrimitive(c));
+        }
+        b.add("contributors", contributors);
+        JsonArray annotations = new JsonArray();
+        if (bd.getAnnotations() != null) {
+          for (Annotation a : bd.getAnnotations()) {
+            if (a == null || a.getRange() == null) continue;
+            JsonObject aj = new JsonObject();
+            aj.addProperty("key", a.getName() == null ? "" : a.getName());
+            aj.addProperty("value", a.getValue() == null ? "" : a.getValue());
+            aj.addProperty("start", a.getRange().getStart());
+            aj.addProperty("end", a.getRange().getEnd());
+            annotations.add(aj);
+          }
+        }
+        b.add("annotations", annotations);
+        blips.add(b);
+      }
+    }
+    out.add("blips", blips);
+    writeJson(resp, out);
+  }
+
+  /**
+   * annotate / clearAnnotation — set or remove one annotation over a
+   * [start, end) range of a blip's API text. document.modify with
+   * ModifyHow.ANNOTATE (or CLEAR_ANNOTATION) plus an explicit RANGE
+   * parameter; {@code DocumentModifyService} transforms the API text
+   * offsets to XML offsets and calls {@code doc.setAnnotation}.
+   * Styling keys the Wave client renders live under style/*
+   * (style/fontWeight, style/fontStyle, style/textDecoration,
+   * style/color, ...); link/manual makes the range a hyperlink.
+   */
+  private void handleAnnotate(
+      HttpServletRequest req, HttpServletResponse resp, ParticipantId author, boolean clear)
+      throws IOException {
+    JsonObject body = readJsonBody(req);
+    String waveId = stringField(body, "waveId", "");
+    String blipId = stringField(body, "blipId", "");
+    String key = stringField(body, "key", "");
+    String value = stringField(body, "value", "");
+    int start = intField(body, "start", -1);
+    int end = intField(body, "end", -1);
+    if (waveId.isEmpty() || blipId.isEmpty() || key.isEmpty()) {
+      resp.sendError(HttpServletResponse.SC_BAD_REQUEST,
+          "darude-wave: waveId + blipId + key required");
+      return;
+    }
+    if (start < 0 || end <= start) {
+      resp.sendError(HttpServletResponse.SC_BAD_REQUEST,
+          "darude-wave: need 0 <= start < end");
+      return;
+    }
+    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+
+    DocumentModifyAction action = new DocumentModifyAction(
+        clear ? ModifyHow.CLEAR_ANNOTATION : ModifyHow.ANNOTATE,
+        Collections.singletonList(value),
+        key,
+        /* elements */ null,
+        /* bundledAnnotations */ null,
+        /* useMarkup */ false);
+
+    OperationRequest op = new OperationRequest(
+        OperationType.DOCUMENT_MODIFY.method(),
+        "annotateOp",
+        waveId, waveletId, blipId,
+        Parameter.of(ParamsProperty.MODIFY_ACTION, action),
+        Parameter.of(ParamsProperty.RANGE, new Range(start, end)));
+
+    OperationContextImpl ctx = new OperationContextImpl(
+        waveletProvider, converterManager.getEventDataConverter(ProtocolVersion.DEFAULT),
+        conversationUtil);
+    OperationUtil.executeOperation(op, operationRegistry, ctx, author);
+    OperationUtil.submitDeltas(ctx, waveletProvider, LOGGING_LISTENER);
+
+    JsonRpcResponse opResp = ctx.getResponses().get("annotateOp");
+    if (opResp != null && opResp.isError()) {
+      resp.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "darude-wave: annotate failed: " + opResp.getErrorMessage());
+      return;
+    }
+    writeJson(resp, new JsonObject());
+  }
+
+  /**
+   * appendMarkup — document.appendMarkup, handled by
+   * {@code BlipOperationServices}: the markup string is parsed as an
+   * XML fragment ({@code XmlStringBuilder.createFromXmlString}) and
+   * appended as a new line. Only vocabulary valid in Wave's
+   * conversation document schema is accepted; arbitrary HTML styling
+   * tags are not — styling goes through /annotate. A parse or schema
+   * failure errors the operation without touching the blip.
+   */
+  private void handleAppendMarkup(
+      HttpServletRequest req, HttpServletResponse resp, ParticipantId author) throws IOException {
+    JsonObject body = readJsonBody(req);
+    String waveId = stringField(body, "waveId", "");
+    String blipId = stringField(body, "blipId", "");
+    String markup = stringField(body, "markup", "");
+    if (waveId.isEmpty() || blipId.isEmpty()) {
+      resp.sendError(HttpServletResponse.SC_BAD_REQUEST,
+          "darude-wave: waveId + blipId required");
+      return;
+    }
+    if (markup.isEmpty()) {
+      writeJson(resp, new JsonObject());
+      return;
+    }
+    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+
+    OperationRequest op = new OperationRequest(
+        OperationType.DOCUMENT_APPEND_MARKUP.method(),
+        "markupOp",
+        waveId, waveletId, blipId,
+        Parameter.of(ParamsProperty.CONTENT, markup));
+
+    OperationContextImpl ctx = new OperationContextImpl(
+        waveletProvider, converterManager.getEventDataConverter(ProtocolVersion.DEFAULT),
+        conversationUtil);
+    OperationUtil.executeOperation(op, operationRegistry, ctx, author);
+    OperationUtil.submitDeltas(ctx, waveletProvider, LOGGING_LISTENER);
+
+    JsonRpcResponse opResp = ctx.getResponses().get("markupOp");
+    if (opResp != null && opResp.isError()) {
+      resp.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "darude-wave: appendMarkup failed: " + opResp.getErrorMessage());
+      return;
+    }
+    writeJson(resp, new JsonObject());
+  }
+
   // --- helpers ---------------------------------------------------------
 
   /** True if the request can proceed; false (and a 403) if it can't. */
@@ -607,6 +842,17 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
     JsonElement el = obj.get(key);
     if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) return dflt;
     return el.getAsString();
+  }
+
+  private static int intField(JsonObject obj, String key, int dflt) {
+    if (!obj.has(key)) return dflt;
+    JsonElement el = obj.get(key);
+    if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) return dflt;
+    try {
+      return el.getAsInt();
+    } catch (NumberFormatException e) {
+      return dflt;
+    }
   }
 
   private static void writeJson(HttpServletResponse resp, JsonObject body) throws IOException {

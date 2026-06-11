@@ -71,6 +71,72 @@ interface WaveV1 {
   # the close.
   openBlipWriter @6 (req :OpenBlipWriterRequest) -> (writer :TextWriter);
 
+  # --- Rich text ----------------------------------------------------
+  #
+  # Wave's rich text is plain text plus annotation ranges (the same
+  # model the GWT editor uses): styling is expressed as key/value
+  # annotations over [start, end) character ranges of the blip's
+  # text, e.g. style/fontWeight=bold, style/fontStyle=italic,
+  # style/textDecoration=underline, style/color=#ff0000,
+  # link/manual=https://example.com. Offsets are in the same text
+  # coordinates as GetBlipResponse.text (the first character of a
+  # blip is the implicit leading newline of its first line, so
+  # visible text usually starts at offset 1).
+  #
+  # View: getBlip returns the annotation list alongside the text.
+  # Edit: annotate/clearAnnotation set or remove one annotation over
+  # a range; appendMarkup appends pre-styled content in one call.
+
+  # Set annotation `key` to `value` over [start, end) of the blip's
+  # text. Styling keys the Wave client renders live under style/*
+  # (see above); link/manual makes the range a hyperlink. Runs as a
+  # document.modify ANNOTATE op — concurrent user edits OT against
+  # it like any other client edit.
+  annotate @8 (req :AnnotateRequest) -> ();
+
+  # Remove annotation `key` from [start, end) of the blip's text.
+  clearAnnotation @9 (req :ClearAnnotationRequest) -> ();
+
+  # Append markup to the end of a blip. The markup is parsed as an
+  # XML fragment and appended as a new line. Wave-in-a-Box only
+  # accepts vocabulary that is valid in its conversation document
+  # schema (e.g. <line/> for line breaks); arbitrary HTML styling
+  # tags like <b> are NOT supported — use annotate() for styling.
+  # Invalid markup fails the call without modifying the blip.
+  appendMarkup @10 (req :AppendMarkupRequest) -> ();
+
+  # One annotation over a range of the blip's text. Half-open range
+  # [start, end) in the same coordinates as GetBlipResponse.text.
+  struct Annotation {
+    key   @0 :Text;
+    value @1 :Text;
+    start @2 :UInt32;
+    end   @3 :UInt32;
+  }
+
+  struct AnnotateRequest {
+    waveId @0 :Text;
+    blipId @1 :Text;
+    start  @2 :UInt32;
+    end    @3 :UInt32;
+    key    @4 :Text;
+    value  @5 :Text;
+  }
+
+  struct ClearAnnotationRequest {
+    waveId @0 :Text;
+    blipId @1 :Text;
+    start  @2 :UInt32;
+    end    @3 :UInt32;
+    key    @4 :Text;
+  }
+
+  struct AppendMarkupRequest {
+    waveId @0 :Text;
+    blipId @1 :Text;
+    markup @2 :Text;
+  }
+
   struct OpenBlipWriterRequest {
     waveId @0 :Text;
     # The blip to append into. Must already exist (use createWave
@@ -179,6 +245,9 @@ interface WaveV1 {
     text         @0 :Text;
     author       @1 :Text;
     lastModified @2 :UInt64;
+    # Rich-text styling/link annotations over `text` (see the
+    # rich-text section above for the key vocabulary).
+    annotations  @3 :List(Annotation);
   }
 
   struct CreateWaveRequest {

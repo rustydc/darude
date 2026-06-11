@@ -62,6 +62,31 @@ struct WaveBridge {
     participant: String,
 }
 
+impl WaveBridge {
+    /// Fire-and-check POST to one of DarudeWaveServlet's flat-JSON
+    /// mutation endpoints (the ones that respond `{}` on success).
+    fn post_mutation(
+        &self,
+        endpoint: &'static str,
+        body: serde_json::Value,
+    ) -> Promise<(), capnp::Error> {
+        let inner = self.inner.clone();
+        let participant = self.participant.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .post(format!("{WAVE_BASE}/_darude/wave/{endpoint}"))
+                .header("X-Darude-Username", &participant)
+                .json(&body)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("wave {endpoint}: {e}")))?;
+            Ok(())
+        })
+    }
+}
+
 impl wave_v1::Server for WaveBridge {
     fn search(
         &mut self,
@@ -110,38 +135,109 @@ impl wave_v1::Server for WaveBridge {
         let inner = self.inner.clone();
         let participant = self.participant.clone();
         Promise::from_future(async move {
-            // Wave's /fetch/<waveId> returns the wave view as JSON.
-            // The full conversation structure is nested; we surface
-            // a flat list of blip refs to keep the wire compact.
-            let url = format!("{WAVE_BASE}/fetch/{}", urlencoding::encode(&wave_id));
-            let json: serde_json::Value = inner
-                .http
-                .get(&url)
-                .header("X-Darude-Username", &participant)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("wave fetch: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("wave fetch parse: {e}")))?;
-            write_wave_view(&json, results.get())?;
+            let view = fetch_wave_view(&inner, &participant, &wave_id).await?;
+            let mut resp = results.get().init_resp();
+            resp.set_title(&view.title);
+            {
+                let mut ps = resp.reborrow().init_participants(view.participants.len() as u32);
+                for (i, p) in view.participants.iter().enumerate() {
+                    ps.set(i as u32, p);
+                }
+            }
+            let mut blips = resp.init_blips(view.blips.len() as u32);
+            for (i, b) in view.blips.iter().enumerate() {
+                let mut dest = blips.reborrow().get(i as u32);
+                dest.set_blip_id(&b.blipId);
+                dest.set_author(&b.creator);
+                dest.set_parent_id(&b.parentBlipId);
+            }
             Ok(())
         })
     }
 
     fn get_blip(
         &mut self,
-        _params: wave_v1::GetBlipParams,
-        _results: wave_v1::GetBlipResults,
+        params: wave_v1::GetBlipParams,
+        mut results: wave_v1::GetBlipResults,
     ) -> Promise<(), capnp::Error> {
-        // Wave's /fetch/ path returns wavelet documents, not single
-        // blips. Surfacing a single blip's text means walking the
-        // wavelet's document tree by blip id. Doable but mechanical;
-        // deferred until the surface area sees actual use.
-        Promise::err(capnp::Error::unimplemented(
-            "wave.v1 getBlip: not implemented in MVP (use getWave + walk blips)".into(),
-        ))
+        let req = pry!(pry!(params.get()).get_req());
+        let wave_id = pry!(pry!(req.get_wave_id()).to_str()).to_string();
+        let blip_id = pry!(pry!(req.get_blip_id()).to_str()).to_string();
+        let inner = self.inner.clone();
+        let participant = self.participant.clone();
+        Promise::from_future(async move {
+            // No single-blip endpoint on the Wave side — fetch the
+            // wavelet view and pick the blip out. The view is one
+            // in-process robot.fetchWave; fine at bridge call rates.
+            let view = fetch_wave_view(&inner, &participant, &wave_id).await?;
+            let blip = view
+                .blips
+                .iter()
+                .find(|b| b.blipId == blip_id)
+                .ok_or_else(|| {
+                    capnp::Error::failed(format!("wave getBlip: no blip {blip_id} in {wave_id}"))
+                })?;
+            let mut resp = results.get().init_resp();
+            resp.set_text(&blip.text);
+            resp.set_author(&blip.creator);
+            resp.set_last_modified(blip.lastModified);
+            let mut anns = resp.init_annotations(blip.annotations.len() as u32);
+            for (i, a) in blip.annotations.iter().enumerate() {
+                let mut dest = anns.reborrow().get(i as u32);
+                dest.set_key(&a.key);
+                dest.set_value(&a.value);
+                dest.set_start(a.start);
+                dest.set_end(a.end);
+            }
+            Ok(())
+        })
+    }
+
+    fn annotate(
+        &mut self,
+        params: wave_v1::AnnotateParams,
+        _results: wave_v1::AnnotateResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let body = serde_json::json!({
+            "waveId": pry!(pry!(req.get_wave_id()).to_str()),
+            "blipId": pry!(pry!(req.get_blip_id()).to_str()),
+            "start": req.get_start(),
+            "end": req.get_end(),
+            "key": pry!(pry!(req.get_key()).to_str()),
+            "value": pry!(pry!(req.get_value()).to_str()),
+        });
+        self.post_mutation("annotate", body)
+    }
+
+    fn clear_annotation(
+        &mut self,
+        params: wave_v1::ClearAnnotationParams,
+        _results: wave_v1::ClearAnnotationResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let body = serde_json::json!({
+            "waveId": pry!(pry!(req.get_wave_id()).to_str()),
+            "blipId": pry!(pry!(req.get_blip_id()).to_str()),
+            "start": req.get_start(),
+            "end": req.get_end(),
+            "key": pry!(pry!(req.get_key()).to_str()),
+        });
+        self.post_mutation("clearAnnotation", body)
+    }
+
+    fn append_markup(
+        &mut self,
+        params: wave_v1::AppendMarkupParams,
+        _results: wave_v1::AppendMarkupResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let body = serde_json::json!({
+            "waveId": pry!(pry!(req.get_wave_id()).to_str()),
+            "blipId": pry!(pry!(req.get_blip_id()).to_str()),
+            "markup": pry!(pry!(req.get_markup()).to_str()),
+        });
+        self.post_mutation("appendMarkup", body)
     }
 
     fn create_wave(
@@ -380,20 +476,66 @@ fn write_search_results(
     Ok(())
 }
 
-fn write_wave_view(
-    _json: &serde_json::Value,
-    out: wave_v1::get_wave_results::Builder,
-) -> Result<(), capnp::Error> {
-    // The /fetch/ JSON shape is verbose — wavelets, documents, ops.
-    // Surfacing a clean list of blip refs requires walking the doc
-    // tree. Out of scope for the MVP wire; we return an empty view
-    // here so a caller can verify the round-trip without crashing.
-    // TODO(wave-bridge): parse and surface participants + blip list.
-    let mut resp = out.init_resp();
-    resp.set_title("");
-    let _ = resp.reborrow().init_participants(0);
-    let _ = resp.init_blips(0);
-    Ok(())
+// /_darude/wave/fetchWave response — the servlet runs robot.fetchWave
+// in-process and flattens the wavelet + per-blip view (text in API
+// coordinates, rich-text annotations over that text) into this shape.
+#[derive(Deserialize, Default)]
+#[allow(non_snake_case)]
+struct WireWaveView {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    participants: Vec<String>,
+    #[serde(default)]
+    blips: Vec<WireBlip>,
+}
+
+#[derive(Deserialize, Default)]
+#[allow(non_snake_case)]
+struct WireBlip {
+    #[serde(default)]
+    blipId: String,
+    #[serde(default)]
+    parentBlipId: String,
+    #[serde(default)]
+    creator: String,
+    #[serde(default)]
+    lastModified: u64,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    annotations: Vec<WireAnnotation>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireAnnotation {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    start: u32,
+    #[serde(default)]
+    end: u32,
+}
+
+async fn fetch_wave_view(
+    inner: &Inner,
+    participant: &str,
+    wave_id: &str,
+) -> Result<WireWaveView, capnp::Error> {
+    inner
+        .http
+        .post(format!("{WAVE_BASE}/_darude/wave/fetchWave"))
+        .header("X-Darude-Username", participant)
+        .json(&serde_json::json!({ "waveId": wave_id }))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| capnp::Error::failed(format!("wave fetchWave: {e}")))?
+        .json()
+        .await
+        .map_err(|e| capnp::Error::failed(format!("wave fetchWave parse: {e}")))
 }
 
 mod urlencoding {
