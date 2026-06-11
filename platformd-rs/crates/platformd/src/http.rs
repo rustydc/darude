@@ -569,30 +569,60 @@ async fn route_api_user_avatar_get(
     }
 }
 
-/// Serve a grain-embedded avatar (`_darude/avatar/{opaque}.ext`). The proxy
-/// calls this instead of forwarding to the grain, so the grain never sees the
-/// bytes. `opaque_seg` is the last path segment (may carry an extension).
-fn serve_grain_avatar(state: &AppState, instance_id: &str, opaque_seg: &str) -> Response {
-    let opaque = opaque_seg.split('.').next().unwrap_or("");
+/// Serve a grain-embedded avatar, called by the proxy instead of forwarding
+/// to the grain (so the grain never sees the bytes). Two keying schemes share
+/// the `_darude/avatar/` prefix:
+///
+///   * `{opaque}.ext` — the per-instance `X-Darude-User-Id`. Used by isolated
+///     grains (e.g. basic-chat); the URL is per-instance, so it doesn't
+///     correlate the same user across grains.
+///   * `by-handle/{handle}.ext` — keyed on the global login handle. Used by
+///     identity-bearing bridge apps (forgejo, memos, …) whose upstream only
+///     knows users by the handle it auto-provisioned from `X-Darude-Username`,
+///     and which already operate on that global handle — so a stable, globally
+///     correlatable avatar URL is consistent with how those apps work. Don't
+///     emit this from an isolated grain: any grain can request it, so it
+///     trades away the per-instance unlinkability the opaque form gives.
+fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Response {
+    if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
+        let handle = handle_seg.split('.').next().unwrap_or("");
+        return match crate::users::get_user_by_handle(&state.db, handle) {
+            Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name, handle),
+            // Unknown handle → neutral generated avatar (no name leak), so a
+            // stale reference still renders rather than breaking the image.
+            _ => avatar_svg_response(initials_avatar_svg("?", handle)),
+        };
+    }
+    let opaque = seg.split('.').next().unwrap_or("");
     match crate::users::resolve_app_user_id(&state.db, &state.server_salt, instance_id, opaque) {
         Ok(Some(user_id)) => {
-            if let Ok(Some((ct, bytes))) = crate::users::get_user_avatar(&state.db, &user_id) {
-                return avatar_bytes_response(&ct, bytes);
-            }
-            // Resolves to a real user with no uploaded avatar → generated
-            // initials, so the grain always renders something. Seed the color
-            // with the opaque (per-instance) id, never the real user id.
             let name = crate::users::get_user_by_id(&state.db, &user_id)
                 .ok()
                 .flatten()
                 .map(|u| u.display_name)
                 .unwrap_or_else(|| "?".to_string());
-            avatar_svg_response(initials_avatar_svg(&name, opaque))
+            // Seed initials color with the opaque (per-instance) id, never the
+            // real user id.
+            serve_user_avatar_or_initials(state, &user_id, &name, opaque)
         }
         // Unknown/foreign id: a neutral generated avatar (reveals no name) so
         // a stale embed still renders rather than 404-ing into a broken image.
         _ => avatar_svg_response(initials_avatar_svg("?", opaque)),
     }
+}
+
+/// The uploaded avatar for `user_id`, else a generated initials SVG from
+/// `name`. `seed` drives the initials background color.
+fn serve_user_avatar_or_initials(
+    state: &AppState,
+    user_id: &str,
+    name: &str,
+    seed: &str,
+) -> Response {
+    if let Ok(Some((ct, bytes))) = crate::users::get_user_avatar(&state.db, user_id) {
+        return avatar_bytes_response(&ct, bytes);
+    }
+    avatar_svg_response(initials_avatar_svg(name, seed))
 }
 
 // --- App construction --------------------------------------------------------
@@ -3622,6 +3652,24 @@ mod tests {
             resp.headers().get("content-type").unwrap(),
             "image/svg+xml; charset=utf-8"
         );
+
+        // The handle-keyed form (used by identity-bearing bridge apps like
+        // forgejo) resolves by global login handle, independent of instance.
+        let resp = serve_grain_avatar(&state, "any-instance", "by-handle/alice.webp");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
+        let got = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&got[..], PNG);
+        // Unknown handle → generated initials, not a 404.
+        let resp = serve_grain_avatar(&state, "any-instance", "by-handle/nobody.webp");
+        assert_eq!(resp.status(), 200);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("image/svg+xml"));
 
         // DELETE removes it; afterwards a resolvable user with no upload also
         // gets generated initials.
