@@ -81,6 +81,12 @@ pub enum SupervisorCmd {
         /// system-driven offers (auto-offer at launch, etc.) where
         /// there's no per-user identity to bind to.
         offerer_username: Option<String>,
+        /// Rights to grant, a subset of the source interface's declared
+        /// rights. `None` = the interface's full declared set (auto-offers
+        /// at launch); `Some` = the explicit subset the user picked in the
+        /// powerbox. Threaded into the broker grant and the source-side
+        /// session so the grain's bridge enforces read vs write.
+        rights: Option<Vec<String>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
     /// Console: list the introspectable methods (with param JSON

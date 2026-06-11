@@ -336,20 +336,35 @@ export function PowerboxTab() {
       ...provides.filter((p) => p === "accept_cap.v1"),
     ];
     for (const iface of ordered) {
-      sources.push({ value: `${i.id}|${iface}`, label: `${i.name} (${short(i.id)}) — ${iface}` });
+      const rights = (i.provides_rights && i.provides_rights[iface]) || [];
+      sources.push({ value: `${i.id}|${iface}`, label: `${i.name} (${short(i.id)}) — ${iface}`, rights });
     }
   }
 
   const [target, setTarget] = useState("");
   const [source, setSource] = useState("");
   const [label, setLabel] = useState("");
+  const [rights, setRights] = useState([]);
   const [result, setResult] = useState("");
+
+  // The rights declared by the currently-selected source interface.
+  const selectedSource = sources.find((s) => s.value === source);
+  const availRights = selectedSource ? selectedSource.rights : [];
 
   // Default the selects to the first option once data arrives.
   useEffect(() => {
     if (targets.length && !target) setTarget(targets[0].id);
     if (sources.length && !source) setSource(sources[0].value);
   }, [arr.length]);
+
+  // When the source changes, default to granting all of its rights (the
+  // "share everything" default); the user can uncheck to narrow.
+  useEffect(() => {
+    setRights(selectedSource ? selectedSource.rights.slice() : []);
+  }, [source]);
+
+  const toggleRight = (r, on) =>
+    setRights(on ? [...rights, r] : rights.filter((x) => x !== r));
 
   let hint = "";
   if (targets.length === 0 && sources.length === 0) hint = "no acceptCap targets and no offerable sources yet";
@@ -363,7 +378,7 @@ export function PowerboxTab() {
     }
     const [src, iface] = source.split("|");
     setResult("...");
-    const body = { target, source: src, interface: iface };
+    const body = { target, source: src, interface: iface, rights };
     if (label.trim()) body.label = label.trim();
     const r = await fetch("/api/powerbox/offer", {
       method: "POST",
@@ -371,7 +386,8 @@ export function PowerboxTab() {
       body: JSON.stringify(body),
     });
     if (r.ok) {
-      setResult(`offered ${short(src)}'s ${iface} → ${short(target)}` + (label.trim() ? ` as "${label.trim()}"` : ""));
+      const rdesc = rights.length ? ` [${rights.join(", ")}]` : " [read-only]";
+      setResult(`offered ${short(src)}'s ${iface}${rdesc} → ${short(target)}` + (label.trim() ? ` as "${label.trim()}"` : ""));
       setLabel("");
     } else {
       setResult(`failed: ${await r.text()}`);
@@ -396,6 +412,20 @@ export function PowerboxTab() {
       <select value=${source} onChange=${(e) => setSource(e.target.value)}>
         ${sources.map((s) => html`<option key=${s.value} value=${s.value}>${s.label}</option>`)}
       </select>
+      ${availRights.length
+        ? html`<label>rights to grant <span class="status">(this interface's rights — uncheck to narrow)</span></label>
+            <div class="powerbox-rights">
+              ${availRights.map(
+                (r) => html`<label class="checkbox" key=${r}>
+                  <input
+                    type="checkbox"
+                    checked=${rights.includes(r)}
+                    onChange=${(e) => toggleRight(r, e.target.checked)} />
+                  ${r}
+                </label>`,
+              )}
+            </div>`
+        : html`<div class="status">this interface declares no rights — offered as-is</div>`}
       <label>label <span class="status">(optional — appears as the LLM's tool-name prefix)</span></label>
       <input value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="e.g. lunch plans" />
       <button onClick=${offer}>offer</button>

@@ -249,6 +249,7 @@ async fn run() -> Result<()> {
                         label,
                         parent_id,
                         offerer_username,
+                        rights,
                         respond,
                     } => {
                         // SessionPool is !Send so the offer has to
@@ -268,6 +269,7 @@ async fn run() -> Result<()> {
                                 label,
                                 parent_id,
                                 offerer_username,
+                                rights,
                             },
                             &db,
                             &broker,
