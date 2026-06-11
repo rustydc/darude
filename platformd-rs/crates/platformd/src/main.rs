@@ -85,6 +85,14 @@ async fn run() -> Result<()> {
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
     let db = Db::open(&data_dir)?;
     let broker = Arc::new(Broker::new(db.clone())?);
+    // Any state-template build still 'building' belongs to a previous
+    // platformd process that died mid-build — fail it (sticky) so the
+    // single-flight claim isn't held forever. Instances just cold-boot.
+    match broker.fail_stale_state_template_builds() {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(n, "state templates: failed stale builds from a previous run"),
+        Err(e) => tracing::warn!("state templates: stale-build sweep: {e:#}"),
+    }
     // Rehydrate the wire schema registry from grain-declared interface
     // schemas persisted in prior sessions, so a grain's interfaces are
     // introspectable/offerable right after boot — without contacting the

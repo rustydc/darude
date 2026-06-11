@@ -410,6 +410,85 @@ impl Broker {
         })
     }
 
+    /// Claim the (single-flight) state-template build for a digest+grain.
+    /// Returns the row id if this caller won the claim — no row existed —
+    /// or None if a build is already underway, sealed, or failed (failed
+    /// is sticky: retry happens only after the row is cleared, so a
+    /// chronically failing app doesn't burn a doomed boot per instance).
+    pub fn begin_state_template_build(
+        &self,
+        content_digest: &str,
+        grain_id: &str,
+    ) -> Result<Option<String>> {
+        let id = Uuid::new_v4().to_string();
+        let now = (self.now)();
+        let inserted = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute(
+                "INSERT INTO state_templates
+                   (id, content_digest, grain_id, state_path, status, created_at)
+                 VALUES (?1, ?2, ?3, '', 'building', ?4)
+                 ON CONFLICT (content_digest, grain_id) DO NOTHING",
+                params![id, content_digest, grain_id, now],
+            )?)
+        })?;
+        Ok(if inserted == 1 { Some(id) } else { None })
+    }
+
+    /// Seal a claimed build: the template dir is final and immutable at
+    /// `state_path`; instance creation may clone it from now on.
+    pub fn seal_state_template(&self, id: &str, state_path: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE state_templates SET status = 'ready', state_path = ?1
+                 WHERE id = ?2 AND status = 'building'",
+                params![state_path, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Mark a claimed build failed (sticky — see begin_state_template_build).
+    pub fn fail_state_template(&self, id: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE state_templates SET status = 'failed'
+                 WHERE id = ?1 AND status = 'building'",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The sealed template dir for a digest+grain, if one exists.
+    pub fn state_template_ready(
+        &self,
+        content_digest: &str,
+        grain_id: &str,
+    ) -> Result<Option<String>> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT state_path FROM state_templates
+                 WHERE content_digest = ?1 AND grain_id = ?2 AND status = 'ready'",
+                params![content_digest, grain_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    /// Startup sweep: any build still 'building' belongs to a previous
+    /// platformd process that died mid-build — fail it so the claim isn't
+    /// held forever. Returns the number of rows failed.
+    pub fn fail_stale_state_template_builds(&self) -> Result<usize> {
+        self.db.with(|c| -> Result<usize> {
+            Ok(c.execute(
+                "UPDATE state_templates SET status = 'failed' WHERE status = 'building'",
+                [],
+            )?)
+        })
+    }
+
     /// Record an audited call. Stamps id + timestamp and buffers the row
     /// in memory; the durable SQLite write happens later in a batched
     /// `flush_audit`. The live `BrokerEvent::Audit` fires synchronously
@@ -1425,6 +1504,62 @@ mod tests {
         );
         // A different digest is unaffected — grants are per content digest.
         assert_eq!(b.privileged_tier_for_digest(Some("sha256:other")).unwrap(), None);
+    }
+
+    // --- state templates ------------------------------------------------
+
+    #[test]
+    fn state_template_build_is_single_flight() {
+        let b = fresh();
+        // First claim wins; second is refused while the build runs.
+        let id = b.begin_state_template_build("sha256:abc", "main").unwrap();
+        assert!(id.is_some());
+        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
+        // Same digest, different grain — independent claim.
+        assert!(b.begin_state_template_build("sha256:abc", "db").unwrap().is_some());
+        // Different digest — independent claim.
+        assert!(b.begin_state_template_build("sha256:other", "main").unwrap().is_some());
+    }
+
+    #[test]
+    fn state_template_seal_then_ready() {
+        let b = fresh();
+        // Not ready while building.
+        let id = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
+        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
+        b.seal_state_template(&id, "/data/templates/abc/main").unwrap();
+        assert_eq!(
+            b.state_template_ready("sha256:abc", "main").unwrap().as_deref(),
+            Some("/data/templates/abc/main")
+        );
+        // A sealed row keeps the claim — no rebuild for the same digest.
+        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
+    }
+
+    #[test]
+    fn state_template_failed_is_sticky_and_never_ready() {
+        let b = fresh();
+        let id = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
+        b.fail_state_template(&id).unwrap();
+        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
+        // Sticky: no automatic retry claim.
+        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
+        // fail/seal only act on a 'building' row — a failed row can't be
+        // sealed afterwards.
+        b.seal_state_template(&id, "/nope").unwrap();
+        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
+    }
+
+    #[test]
+    fn state_template_stale_builds_failed_on_sweep() {
+        let b = fresh();
+        let _claimed = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
+        let sealed = b.begin_state_template_build("sha256:def", "main").unwrap().unwrap();
+        b.seal_state_template(&sealed, "/t/def").unwrap();
+        // The sweep fails only in-flight builds; sealed rows survive.
+        assert_eq!(b.fail_stale_state_template_builds().unwrap(), 1);
+        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
+        assert!(b.state_template_ready("sha256:def", "main").unwrap().is_some());
     }
 
     #[test]

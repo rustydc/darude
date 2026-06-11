@@ -1,14 +1,20 @@
 # Grain state templates: skip first-boot init by cloning
 
-**Status:** design note. Nothing here is implemented. The closest
-existing machinery is the package `content_digest` (migration 0022,
-`install::manifest_content_digest`) and the supervisor's
-readiness/hibernation lifecycle, both of which this design reuses.
+**Status:** implemented (capture + clone + the miniflux opt-in):
+migration `0024_state_templates`, broker accessors, the clone
+primitive + build orchestration in `platformd/src/state_templates.rs`,
+the supervisor build mode + trigger, and the clone hook in
+`install::create_instance`. Remaining: the GC sweep for superseded
+digests, an admin surface, and the forgejo/grist/hedgedoc ports
+(build-order list at the bottom).
 
 (Vocabulary: this note says **template**, not "snapshot" —
 `platformd/src/snapshot.rs` already uses that word for the axum-facing
 mirror of supervisor state, and "snapshot" also suggests process
-checkpointing, which is explicitly out of scope here.)
+checkpointing, which is explicitly out of scope here. In code the
+feature is **state template** — manifest key `state_template`, table
+`state_templates` — because "template grain" already means a
+non-`auto_start` grain instantiated via the Spawn cap.)
 
 ## Motivation
 
@@ -172,28 +178,43 @@ Opt-in, per grain, declared by the author:
 grains:
   - id: main
     runtime: ...
-    template: true
+    state_template: true   # top-level key on a flat manifest
 ```
 
 The build needs **no special entrypoint mode**. It is a normal boot
-with the per-instance inputs withheld, stopped cleanly:
+with the per-instance inputs withheld, stopped cleanly
+(`state_templates.rs::run_build`, through the ordinary
+`start_instance`):
 
-1. Spawn the grain exactly as a normal start would, except: every
-   `requires` cap withheld, no egress socket, and
-   `DARUDE_TEMPLATE_BUILD=1` set (advisory, below). (Nothing
+1. Spawn the grain exactly as a normal start would — a synthetic,
+   never-persisted instance row — except: every `requires` cap
+   withheld (no grant rows exist for the synthetic id), egress forced
+   off, and `DARUDE_TEMPLATE_BUILD=1` set (advisory, below). (Nothing
    identity-shaped needs withholding — grains never receive platform
    identity at spawn.)
 2. Wait for the grain's normal **readiness** signal — the supervisor's
    existing socket-appearance check (`http.sock` / `session.sock`),
    which conveniently requires no caps to have been delivered.
 3. Stop it through the **hibernation path** (SIGTERM + grace). A
-   SIGKILL escalation aborts the build — never seal an unclean stop.
-4. Seal the state dir as the template.
+   SIGKILL escalation aborts the build, and sealing additionally
+   requires the entrypoint to have **exited 0** — death by signal
+   means whatever was mid-write is on disk. Never seal an unclean
+   stop.
+4. Seal: move the state dir to
+   `data/templates/<digest>/<grain>/` and flip the row to `ready`.
 
-The shutdown half of this contract is one hibernating grains already
-honor: consistent state after SIGTERM (miniflux's cleanup trap runs
+One mechanical discovery made this real: **bwrap does not forward
+signals.** A SIGTERM to the recorded pid (the bwrap monitor) just tore
+the pidns down, SIGKILLing the entrypoint before any trap ran — so no
+bwrap grain had ever actually seen the hibernation SIGTERM. The
+supervisor now delivers graceful stops to the grain entrypoint itself
+(descending the procfs child chain past bwrap's monitor and its pid-1
+init, `supervisor::sigterm_grain`), which fixes clean shutdown for
+hibernation generally, not just for builds. With that, the shutdown
+half of this contract is one hibernating grains already honor:
+consistent state after SIGTERM (miniflux's cleanup trap runs
 `pg_ctl -m fast stop`, so clones boot without WAL recovery). So
-`template: true` asserts a *behavior*, not a code path:
+`state_template: true` asserts a *behavior*, not a code path:
 
 > Booted with no caps, this grain performs only package-generic init,
 > reaches readiness, and shuts down clean on SIGTERM — and nothing it
@@ -204,7 +225,7 @@ skip work that is pointless in a build (serving HTTP, starting
 bridges) or to exit 0 on its own once init lands — an optimization,
 never required.
 
-No `template:` declaration → no template, cold boot every time —
+No `state_template:` declaration → no template, cold boot every time —
 today's behavior, byte-for-byte, for every existing package.
 
 ### Why not snapshot an ordinary start "before the handshake"?
@@ -247,14 +268,15 @@ saved work is the entire init sequence.
 
 ## Control plane
 
-Mirror the established grant-table pattern (migration 0024):
+Mirror of the established grant-table pattern
+(`0024_state_templates.sql`):
 
 ```sql
-CREATE TABLE grain_templates (
+CREATE TABLE state_templates (
   id              TEXT PRIMARY KEY,
   content_digest  TEXT NOT NULL,        -- package version this template is of
   grain_id        TEXT NOT NULL,        -- which grain within the package
-  state_path      TEXT NOT NULL,        -- sealed template dir (platform-owned)
+  state_path      TEXT NOT NULL,        -- sealed template dir ('' until sealed)
   status          TEXT NOT NULL,        -- 'building' | 'ready' | 'failed'
   created_at      INTEGER NOT NULL,
   UNIQUE (content_digest, grain_id)
@@ -262,25 +284,33 @@ CREATE TABLE grain_templates (
 ```
 
 Template dirs live under `data/templates/<digest>/<grain_id>/`,
-owned by platformd, **read-only after seal**, never bind-mounted into
+owned by platformd, **immutable after seal**, never bind-mounted into
 any grain — grains only ever receive clones. (A template is platform
 state derived from running app code; it is not the app's private state
 and no app may reach it.)
 
-Lifecycle:
+Lifecycle — capture is at **first spawn, in the background**:
 
-- **Built lazily**, on the first instance creation that wants one
-  (install stays fast; the first launcher pays the build, exactly like
-  today's cold boot). One in-flight build per `(digest, grain_id)`;
-  concurrent creations wait on it.
-- **Build failure → cold boot, loudly.** A failed or timed-out build
-  marks the row `failed`, logs at `warn`, and instance creation
-  proceeds with today's empty-dir path. Templates are an optimization;
-  they are never load-bearing for correctness, and a failure mode must
-  not block grain creation.
-- **GC**: rows whose digest no longer matches any installed package
-  are deletable along with their dirs at any time (clones don't
-  reference them). A sweep alongside the hibernation sweep suffices.
+- **Not at install ("seed") time** — install would pay a full app boot
+  per catalog package (dev-setup installs the whole catalog), and an
+  eager build for a never-instantiated package is pure waste.
+- **Not blocking the first launcher** — the first instance cold-boots
+  exactly as today; `start_instance` kicks the build as a separate,
+  concurrent boot into a scratch dir. From the second instance on,
+  `create_instance` clones. The single-flight claim is the
+  `UNIQUE (content_digest, grain_id)` insert, so wakes and later
+  instances no-op cheaply.
+- **Build failure → cold boot, loudly, sticky.** A failed or timed-out
+  build marks the row `failed`, logs at `warn`, and instance creation
+  proceeds with today's empty-dir path. Failed is sticky — no
+  automatic retry, so a chronically failing app doesn't burn a doomed
+  background boot per instance. (Clearing the row re-arms the build;
+  an admin surface for that is follow-up work.) A platformd crash
+  mid-build leaves a `building` row, failed by a startup sweep.
+- **GC** (not yet wired): rows whose digest no longer matches any
+  installed package are deletable along with their dirs at any time
+  (clones don't reference them). A sweep alongside the hibernation
+  sweep suffices.
 
 ## Security invariants (summary)
 
@@ -298,24 +328,30 @@ Lifecycle:
    stdout/stderr land in the normal supervisor logs for review.
 5. App-generated secrets during package-generic init are the named
    residual: moving them to the instance phase is part of declaring
-   `template: true`, reviewable in the start script.
+   `state_template: true`, reviewable in the start script.
 
 ## Build order
 
 ```text
-1. migration 0024 + broker accessors (template_for / begin_build /
-   seal / fail), unit-tested against the grant-table pattern.
-2. clone primitive in platformd: reflink-per-file with byte-copy
-   fallback, unit-tested on tmpfs (copy path) at minimum.
-3. supervisor: template-build launch mode (withheld owner / caps /
-   egress, ready → SIGTERM → seal, abort on grace-kill escalation,
-   single-flight per digest).
-4. create_instance: consult grain_templates, clone-or-coldboot.
-5. miniflux as the proving app (zero script changes — its whole boot
-   is package-generic); e2e: second instance of the same package boots
-   without running initdb (assert on the supervisor log + boot
-   latency).
+1. ✅ migration 0024 + broker accessors (begin/seal/fail/ready +
+   stale-build sweep), unit-tested against the grant-table pattern.
+2. ✅ clone primitive (state_templates::clone_dir): FICLONE-per-file
+   with byte-copy fallback, symlinks + modes preserved; unit-tested.
+3. ✅ supervisor build mode: synthetic row through start_instance
+   (withheld caps / egress, DARUDE_TEMPLATE_BUILD=1), ready → SIGTERM
+   → seal, refuse on SIGKILL escalation or nonzero exit, single-flight
+   per digest. Includes the graceful-stop fix: SIGTERM is delivered to
+   the grain entrypoint (procfs walk past bwrap), not the bwrap
+   monitor — benefiting hibernation platform-wide.
+4. ✅ create_instance: consult state_templates, clone-or-coldboot.
+5. ✅ miniflux opted in (zero script changes — its whole boot is
+   package-generic). Verified live: build sealed after a clean
+   trap-handled SIGTERM; a second instance cloned (identical state
+   marker, no re-init); an unclean-stop build refused to seal and the
+   instance cold-booted. Remaining: a checked-in e2e script asserting
+   the same.
 6. ports for forgejo (must move SECRET_KEY/host-key generation to the
    instance phase — the checklist case), grist, hedgedoc.
-7. GC sweep for superseded digests.
+7. GC sweep for superseded digests + admin surface (list / clear-
+   failed / privileged count, like the isolation panel).
 ```

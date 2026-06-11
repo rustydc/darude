@@ -17,5 +17,6 @@ pub mod rpc;
 pub mod share_links;
 pub mod snapshot;
 pub mod state;
+pub mod state_templates;
 pub mod supervisor;
 pub mod users;

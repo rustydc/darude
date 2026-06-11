@@ -168,6 +168,19 @@ pub fn create_instance(
     std::fs::create_dir_all(&state_dir)?;
     std::fs::create_dir_all(&run_dir)?;
 
+    // State template: if this grain opted in and a sealed template
+    // exists for this package version, clone it into the fresh state
+    // dir so the instance skips cold first-boot init
+    // (docs/grain-templates.md). Fail-open — any miss is a cold boot.
+    if grain.state_template {
+        crate::state_templates::clone_into_new_instance(
+            db,
+            &pkg.package_id,
+            grain_id,
+            &state_dir,
+        );
+    }
+
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
     let route_path = format!("/app/{instance_id}/");
     let route_host = if grain_has_http(grain) {

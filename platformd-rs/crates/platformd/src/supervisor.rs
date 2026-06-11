@@ -101,6 +101,12 @@ pub struct Supervisor {
     /// supervisor pushes here on every transition; HTTP handlers
     /// read from it.
     pub snapshot: crate::snapshot::SupervisorSnapshot,
+    /// Instance ids currently running as state-template builds
+    /// (state_templates.rs). start_instance consults this to force
+    /// egress off and set DARUDE_TEMPLATE_BUILD=1 — the build is an
+    /// ordinary boot denied its instance inputs, never a code path of
+    /// its own.
+    template_builds: RefCell<std::collections::HashSet<String>>,
 }
 
 pub struct InstanceState {
@@ -136,6 +142,22 @@ pub struct InstanceState {
     /// instance with a nonzero count so long-running streams (e.g.
     /// agent_stream) don't get their provider killed mid-call.
     pub active_calls: RefCell<u32>,
+    /// Set when the sweep escalated a SIGTERM to SIGKILL. A state-
+    /// template build reads this after the stop: a force-killed grain's
+    /// datastore is not cleanly shut down, so its state is not sealable.
+    pub sigkilled: std::cell::Cell<bool>,
+    /// Graceful stops signal the sandbox's *inner* process (bwrap's
+    /// direct child — the grain entrypoint, pid 1 in its pidns) rather
+    /// than the recorded bwrap pid. bwrap does not forward signals: a
+    /// SIGTERM to the monitor just tears the pidns down, SIGKILLing the
+    /// grain — its traps/cleanup never run. True for the plain Bwrap
+    /// runtime; other runtimes keep the legacy direct signal. (Cell:
+    /// the runtime is resolved after this state is registered.)
+    pub signal_inner: std::cell::Cell<bool>,
+    /// Exit status from the reap task. A state-template build requires
+    /// a successful exit (the entrypoint handled SIGTERM and flushed) —
+    /// death by signal means the state was not cleanly shut down.
+    pub last_exit: RefCell<Option<std::process::ExitStatus>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +189,74 @@ impl Supervisor {
             public_host,
             state: RefCell::new(HashMap::new()),
             snapshot,
+            template_builds: RefCell::new(std::collections::HashSet::new()),
         }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+
+    /// Mark / unmark an instance id as a state-template build (see the
+    /// `template_builds` field). Called only by state_templates.rs.
+    pub fn register_template_build(&self, instance_id: &str) {
+        self.template_builds.borrow_mut().insert(instance_id.to_string());
+    }
+
+    pub fn unregister_template_build(&self, instance_id: &str) {
+        self.template_builds.borrow_mut().remove(instance_id);
+    }
+
+    /// Await a status condition on an instance, bounded by `timeout`.
+    /// Returns whether the predicate was satisfied. Used by the
+    /// state-template build to wait for Ready and then Stopped.
+    pub async fn await_status(
+        &self,
+        instance_id: &str,
+        timeout: Duration,
+        pred: impl Fn(InstanceStatus) -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let Some(s) = self.state.borrow().get(instance_id).cloned() else {
+                return false;
+            };
+            if pred(*s.status.borrow()) {
+                return true;
+            }
+            let notified = s.status_change.notified();
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// Whether the sweep had to SIGKILL this instance (SIGTERM ignored).
+    pub fn was_sigkilled(&self, instance_id: &str) -> bool {
+        self.state
+            .borrow()
+            .get(instance_id)
+            .map(|s| s.sigkilled.get())
+            .unwrap_or(false)
+    }
+
+    /// Whether the instance's last child exit was a clean success
+    /// (exit 0 — the entrypoint handled SIGTERM and flushed). None if
+    /// unknown / never exited. State-template builds require Some(true).
+    pub fn last_exit_success(&self, instance_id: &str) -> Option<bool> {
+        self.state
+            .borrow()
+            .get(instance_id)
+            .and_then(|s| s.last_exit.borrow().map(|e| e.success()))
+    }
+
+    /// Drop a (stopped) instance from the in-memory map + the read
+    /// snapshot. Used by the state-template build to retire its
+    /// synthetic instance — there is no DB row to tombstone.
+    pub fn discard_instance_state(&self, instance_id: &str) {
+        self.sessions.evict_grain(instance_id);
+        self.state.borrow_mut().remove(instance_id);
+        self.snapshot.remove(instance_id);
     }
 
     pub fn db(&self) -> Db {
@@ -325,7 +414,12 @@ impl Supervisor {
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
-        let egress = grain_egress(&grain);
+        // State-template builds are ordinary boots denied their instance
+        // inputs (docs/grain-templates.md): egress is forced off (and the
+        // synthetic build id has no grant rows, so requires resolve to
+        // nothing) — the build can only do package-generic init.
+        let is_template_build = self.template_builds.borrow().contains(&row.id);
+        let egress = grain_egress(&grain) && !is_template_build;
         // The per-grain egress UDS: bound on the host by the forward
         // proxy (below), bind-mounted into the grain's run dir, reached
         // from inside the netns via the injected egress bridge.
@@ -346,6 +440,11 @@ impl Supervisor {
             pid: RefCell::new(None),
             kill_deadline: RefCell::new(None),
             active_calls: RefCell::new(0),
+            sigkilled: std::cell::Cell::new(false),
+            // Resolved after the runtime is picked (below); plain-bwrap
+            // grains get inner-process signalling for graceful stops.
+            signal_inner: std::cell::Cell::new(false),
+            last_exit: RefCell::new(None),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -403,6 +502,7 @@ impl Supervisor {
             TrustClass::HostKernel
         };
         let runtime = resolve(class, packaging);
+        state.signal_inner.set(matches!(runtime, Runtime::Bwrap));
         // Compose grains bind state/run at their real host paths (see the
         // sandbox builder) so podman's recorded paths are consistent
         // across the podman-unshare/bwrap boundary, and podman rejects
@@ -473,6 +573,12 @@ impl Supervisor {
         // handshake Principal, and rights come from the grant. The
         // owner is a control-plane fact (instance_owners) the platform
         // uses (grain lists, open_owner_session) — never the app.
+
+        // Advisory flag for state-template builds: a script MAY branch
+        // on it (skip serving, exit early) — never required.
+        if is_template_build {
+            env.push(("DARUDE_TEMPLATE_BUILD".into(), "1".into()));
+        }
 
         // Proxied-egress grains: point standard proxy env vars at the
         // in-netns bridge listener (127.0.0.1:<EGRESS_PROXY_PORT>).
@@ -695,17 +801,22 @@ impl Supervisor {
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
         tokio::task::spawn_local(async move {
-            match child.wait().await {
+            let exit = match child.wait().await {
                 Ok(status) => {
                     tracing::info!(instance = %manifest_id, ?status, "supervisor: child exited");
+                    Some(status)
                 }
-                Err(e) => tracing::warn!("supervisor: wait failed: {e}"),
-            }
+                Err(e) => {
+                    tracing::warn!("supervisor: wait failed: {e}");
+                    None
+                }
+            };
             // Evict any cached SessionPool entries — the hooks they
             // hold reference the now-dead RpcSystem driver task, and
             // the next caretaker resolve must open a fresh session.
             sup.sessions.evict_grain(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                *s.last_exit.borrow_mut() = exit;
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
                 *s.kill_deadline.borrow_mut() = None;
@@ -716,6 +827,14 @@ impl Supervisor {
                 sup.push_snapshot(&id);
             }
         });
+
+        // First spawn of a state_template grain kicks the one-time
+        // background template build (state_templates.rs). Single-flight
+        // is the DB claim, so wakes and later instances no-op cheaply;
+        // the build instance itself must not recurse.
+        if grain.state_template && !is_template_build {
+            crate::state_templates::maybe_build(self, &row, &row.grain_id);
+        }
 
         Ok(())
     }
@@ -834,11 +953,7 @@ impl Supervisor {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(std::time::Instant::now() + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            // SAFETY: kill(2) on a known pid; a benign failure (already
-            // exited) is fine — the reap task is authoritative.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+            sigterm_grain(&s, pid);
         } else {
             *s.status.borrow_mut() = InstanceStatus::Stopped;
             s.status_change.notify_waiters();
@@ -1058,6 +1173,10 @@ impl Supervisor {
                         unsafe {
                             libc::kill(pid as libc::pid_t, libc::SIGKILL);
                         }
+                        // A force-killed grain's state is not cleanly
+                        // shut down — state-template builds check this
+                        // and refuse to seal.
+                        s.sigkilled.set(true);
                         // Bump the deadline so we don't spam SIGKILL
                         // every tick if the kernel takes a moment.
                         *s.kill_deadline.borrow_mut() =
@@ -1103,12 +1222,7 @@ impl Supervisor {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(now + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            unsafe {
-                if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
-                    let err = std::io::Error::last_os_error();
-                    tracing::warn!(pid, "hibernation: SIGTERM failed: {err}");
-                }
-            }
+            sigterm_grain(&s, pid);
         }
     }
 
@@ -1292,6 +1406,57 @@ impl Supervisor {
     }
 }
 
+/// Graceful-stop signal for a grain. bwrap does not forward signals: a
+/// SIGTERM to the monitor process just tears the pidns down, SIGKILLing
+/// the grain entrypoint before any trap/cleanup runs — so for the plain
+/// Bwrap runtime we signal bwrap's direct child (the entrypoint, pid 1
+/// in its pidns) instead. When the entrypoint exits, bwrap follows and
+/// the reap task observes its exit status. Falls back to the recorded
+/// pid if the child can't be resolved (already exiting, or a non-bwrap
+/// runtime). The sweep's SIGKILL escalation still targets the recorded
+/// pid — hard teardown is exactly what it's for.
+fn sigterm_grain(s: &InstanceState, pid: u32) {
+    let target = if s.signal_inner.get() {
+        inner_child_pid(pid).unwrap_or(pid)
+    } else {
+        pid
+    };
+    // SAFETY: kill(2) on a known pid; a benign failure (already exited)
+    // is fine — the reap task is authoritative.
+    unsafe {
+        if libc::kill(target as libc::pid_t, libc::SIGTERM) != 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(pid = target, "graceful stop: SIGTERM failed: {err}");
+        }
+    }
+}
+
+/// The sandboxed entrypoint under a bwrap monitor, via procfs: descend
+/// through first-children while they are still `bwrap` (the monitor's
+/// child is bwrap's own pid-1 init, which ignores SIGTERM as any
+/// handler-less pid 1 does) and return the first non-bwrap descendant —
+/// the grain entrypoint. Bounded depth; None if the tree is already
+/// tearing down.
+fn inner_child_pid(pid: u32) -> Option<u32> {
+    let first_child = |p: u32| -> Option<u32> {
+        let s = std::fs::read_to_string(format!("/proc/{p}/task/{p}/children")).ok()?;
+        s.split_whitespace().next()?.parse().ok()
+    };
+    let comm = |p: u32| -> String {
+        std::fs::read_to_string(format!("/proc/{p}/comm"))
+            .map(|c| c.trim().to_string())
+            .unwrap_or_default()
+    };
+    let mut p = first_child(pid)?;
+    for _ in 0..4 {
+        if comm(p) != "bwrap" {
+            return Some(p);
+        }
+        p = first_child(p)?;
+    }
+    None
+}
+
 /// Wall-clock millis since the epoch. Matches the convention used
 /// elsewhere in platformd (auth, install, main) — no chrono dep.
 fn now_millis() -> i64 {
@@ -1431,6 +1596,7 @@ mod tests {
             permissions: vec![],
             hibernate,
             offer_to: None,
+            state_template: false,
         }
     }
 
@@ -1480,6 +1646,9 @@ mod tests {
             pid: RefCell::new(pid),
             kill_deadline: RefCell::new(None),
             active_calls: RefCell::new(0),
+            sigkilled: std::cell::Cell::new(false),
+            signal_inner: std::cell::Cell::new(false),
+            last_exit: RefCell::new(None),
         })
     }
 

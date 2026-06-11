@@ -66,6 +66,13 @@ pub struct GrainConfig {
     /// wired automatically so a bundled agent comes up with its tools
     /// already in hand. None = not auto-offered.
     pub offer_to: Option<String>,
+    /// Author's assertion that this grain's first boot is package-generic
+    /// (docs/grain-templates.md): booted with no caps it performs only
+    /// package-keyed init, reaches readiness, shuts down clean on SIGTERM,
+    /// and writes no per-instance secrets. The platform then builds a
+    /// state template once per package digest and clones it into new
+    /// instances, skipping cold init. Opt-in; default false (cold boot).
+    pub state_template: bool,
 }
 
 impl Manifest {
@@ -208,6 +215,8 @@ struct RawManifest {
     #[serde(default)]
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
+    #[serde(default)]
+    state_template: bool,
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
@@ -230,6 +239,8 @@ struct RawGrain {
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
     offer_to: Option<String>,
+    #[serde(default)]
+    state_template: bool,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -262,6 +273,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     permissions: rg.permissions.clone(),
                     hibernate: rg.hibernate.clone(),
                     offer_to: rg.offer_to.clone(),
+                    state_template: rg.state_template,
                 });
             }
             if out.is_empty() {
@@ -294,6 +306,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 permissions: raw_m.permissions.clone(),
                 hibernate: raw_m.hibernate.clone(),
                 offer_to: None,
+                state_template: raw_m.state_template,
             }]
         }
     };
@@ -609,6 +622,43 @@ grains:
         // The chat grain is the only one with an HTTP route.
         assert!(grain_has_http(m.grain("chat").unwrap()));
         assert!(!grain_has_http(m.grain("provider").unwrap()));
+    }
+
+    #[test]
+    fn state_template_parses_flat_and_per_grain_default_false() {
+        // Flat manifest: top-level key reaches the auto-promoted grain.
+        let flat = parse(
+            r#"
+id: reader
+name: Reader
+version: 1.0.0
+state_template: true
+runtime: { type: command, command: ["./start.sh"] }
+"#,
+        )
+        .unwrap();
+        assert!(flat.primary_grain().state_template);
+
+        // Multi-grain: per-grain key, absent defaults to false.
+        let multi = parse(
+            r#"
+id: stack
+name: Stack
+version: 1.0.0
+default_grain: face
+grains:
+  - id: face
+    auto_start: true
+    state_template: true
+    runtime: { type: command, command: ["./face"] }
+  - id: db
+    auto_start: true
+    runtime: { type: command, command: ["./db"] }
+"#,
+        )
+        .unwrap();
+        assert!(multi.grain("face").unwrap().state_template);
+        assert!(!multi.grain("db").unwrap().state_template);
     }
 
     #[test]
