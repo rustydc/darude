@@ -1046,6 +1046,32 @@ fn launched_response(
 }
 
 /// POST /api/apps/:package_id/launch — bring up an installed package.
+/// Build any required state templates for the package's grains before
+/// instances are created (docs/grain-templates.md). The request waits
+/// for the build; a failed build fails the launch loudly — there is no
+/// cold-boot fallback, so template breakage surfaces as an error
+/// instead of hiding as a slowdown. No-op for packages without
+/// `state_template` grains (the supervisor checks the manifest).
+async fn ensure_state_templates(state: &AppState, package_id: &str) -> Result<(), String> {
+    let Some(tx) = &state.supervisor_tx else {
+        return Ok(()); // no supervisor loop (tests) — create_instance still enforces
+    };
+    let (respond, rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::EnsureStateTemplates {
+            package_id: package_id.to_string(),
+            respond,
+        })
+        .is_err()
+    {
+        return Err("supervisor command channel closed".into());
+    }
+    match rx.await {
+        Ok(r) => r,
+        Err(_) => Err("supervisor dropped the state-template request".into()),
+    }
+}
+
 /// Launches every auto_start grain and enacts its `from:` sibling
 /// wiring (so a multi-grain package like chat-stack comes up as a
 /// wired cluster in one call). Single-grain packages additionally
@@ -1072,6 +1098,14 @@ async fn route_api_apps_launch(
         app_dir_rel: String::new(),
     };
     let bindings = body.requires_bindings;
+
+    // State templates first: instance creation for a state_template
+    // grain requires a sealed template (no fallback), so build any
+    // missing ones now — the first launch pays the build, like the
+    // cold boot it replaces.
+    if let Err(e) = ensure_state_templates(&state, &package_id).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
+    }
 
     // Launch all auto_start grains + from: wiring + sibling-scoped
     // spawn caps. Owner = caller.
@@ -1237,6 +1271,10 @@ async fn route_install_app(
     };
     // Ownership: explicit ownerId or the admin who installed it.
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
+    // State templates first — see route_api_apps_launch.
+    if let Err(e) = ensure_state_templates(&state, &pkg.package_id).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
+    }
     // Multi-grain orchestration: create + wire every auto_start
     // grain. Single-grain (auto-promoted) packages launch exactly
     // one instance, same as before. Templates (auto_start: false)

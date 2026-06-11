@@ -168,17 +168,22 @@ pub fn create_instance(
     std::fs::create_dir_all(&state_dir)?;
     std::fs::create_dir_all(&run_dir)?;
 
-    // State template: if this grain opted in and a sealed template
-    // exists for this package version, clone it into the fresh state
-    // dir so the instance skips cold first-boot init
-    // (docs/grain-templates.md). Fail-open — any miss is a cold boot.
+    // State template: a grain that opted in REQUIRES a sealed template
+    // — instance creation clones it or fails loudly; there is no
+    // cold-boot fallback (docs/grain-templates.md). The launch path
+    // runs EnsureStateTemplates before getting here; this hard check
+    // also covers the Spawn path, where a state_template grain spawned
+    // before any launch fails with a clear error.
     if grain.state_template {
-        crate::state_templates::clone_into_new_instance(
+        if let Err(e) = crate::state_templates::clone_into_new_instance(
             db,
             &pkg.package_id,
             grain_id,
             &state_dir,
-        );
+        ) {
+            let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
+            return Err(e);
+        }
     }
 
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();

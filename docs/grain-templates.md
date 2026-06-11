@@ -289,24 +289,30 @@ any grain — grains only ever receive clones. (A template is platform
 state derived from running app code; it is not the app's private state
 and no app may reach it.)
 
-Lifecycle — capture is at **first spawn, in the background**:
+Lifecycle — capture is at **first launch, synchronously, and it is
+REQUIRED** (decided: no cold-boot fallback):
 
 - **Not at install ("seed") time** — install would pay a full app boot
   per catalog package (dev-setup installs the whole catalog), and an
   eager build for a never-instantiated package is pure waste.
-- **Not blocking the first launcher** — the first instance cold-boots
-  exactly as today; `start_instance` kicks the build as a separate,
-  concurrent boot into a scratch dir. From the second instance on,
-  `create_instance` clones. The single-flight claim is the
-  `UNIQUE (content_digest, grain_id)` insert, so wakes and later
-  instances no-op cheaply.
-- **Build failure → cold boot, loudly, sticky.** A failed or timed-out
-  build marks the row `failed`, logs at `warn`, and instance creation
-  proceeds with today's empty-dir path. Failed is sticky — no
-  automatic retry, so a chronically failing app doesn't burn a doomed
-  background boot per instance. (Clearing the row re-arms the build;
-  an admin surface for that is follow-up work.) A platformd crash
-  mid-build leaves a `building` row, failed by a startup sweep.
+- **The first launch builds and waits.** The install/launch handlers
+  dispatch `EnsureStateTemplates` to the supervisor and await it
+  before `create_instance`; the first launcher pays roughly the cold
+  boot it replaces, and **every instance — the first included — is a
+  clone**. Concurrent launches coalesce on the single-flight claim
+  (the `UNIQUE (content_digest, grain_id)` insert) and await the
+  in-flight build.
+- **Build failure → the launch fails, loudly.** A failed build (never
+  ready, nonzero exit, SIGKILL escalation) marks the row `failed` and
+  the launch returns the build error; **no instance is created**. A
+  silent cold-boot fallback would hide template breakage as a mere
+  slowdown — and a cold boot is state-equivalent, so loudness is the
+  entire point of refusing it. Failed rows are **reclaimable**: the
+  next launch attempt re-claims and retries, so recovery is
+  user-driven (fix the app, launch again) with no doomed background
+  boots. A platformd crash mid-build leaves a `building` row, failed
+  by a startup sweep. (Spawn-path creation of a `state_template`
+  grain likewise hard-fails if no sealed template exists yet.)
 - **GC** (not yet wired): rows whose digest no longer matches any
   installed package are deletable along with their dirs at any time
   (clones don't reference them). A sweep alongside the hibernation
@@ -323,9 +329,11 @@ Lifecycle — capture is at **first spawn, in the background**:
    introduces no new cross-grain channel.
 3. Templates key on **`content_digest`**, never on author-controlled
    names; package update = automatic invalidation.
-4. Template failure **fails open to cold boot** (an availability
-   optimization may not become a launch denial), and the build's
-   stdout/stderr land in the normal supervisor logs for review.
+4. Template failure **fails the launch loudly** — no silent cold-boot
+   fallback (decided: a fallback hides breakage as a slowdown; cold
+   boot is state-equivalent, so the refusal buys pure visibility). The
+   build's stdout/stderr land in the normal supervisor logs, the
+   launch error names the cause, and the next launch attempt retries.
 5. App-generated secrets during package-generic init are the named
    residual: moving them to the instance phase is part of declaring
    `state_template: true`, reviewable in the start script.
@@ -348,9 +356,11 @@ Lifecycle — capture is at **first spawn, in the background**:
    untrapped TERM even when the EXIT trap ran, and sealing requires
    exit 0 — so the script now traps TERM explicitly and exits 0 after
    cleanup). Verified live: build sealed after a clean trap-handled
-   SIGTERM; a second instance cloned (identical state marker, no
-   re-init); an unclean-stop build refused to seal and the instance
-   cold-booted. Remaining: a checked-in e2e script asserting the same.
+   SIGTERM; instances clone (identical state marker, no re-init); an
+   unclean-stop build refused to seal and the LAUNCH failed with the
+   build error (zero instances created), and a retry after fixing the
+   app reclaimed the failed row and sealed. Remaining: a checked-in
+   e2e script asserting the same.
 6. ✅ ports for forgejo, grist, hedgedoc — each demonstrates one
    pattern, all share the trap-TERM-exit-0 shape from (5):
    - forgejo: the **build-trap scrub** for self-written secrets —

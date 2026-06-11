@@ -3,16 +3,19 @@
 // ONCE per package content digest, sealing the resulting state dir as
 // an immutable template, and cloning the template into new instances.
 //
-// Capture point — first spawn, in the background, never blocking:
+// Capture point — first launch, synchronously, REQUIRED:
 //   - NOT at install ("seed") time: install would pay a full app boot
 //     per catalog package, and eager builds for never-instantiated
 //     packages are pure waste.
-//   - NOT blocking the first launcher: the first instance cold-boots
-//     exactly as today; the build is a separate, concurrent boot into a
-//     scratch dir. From the second instance on, creation clones.
-//   - Fail-open everywhere: a failed build marks its row 'failed'
-//     (sticky) and every instance cold-boots — templates are an
-//     optimization, never load-bearing for grain creation.
+//   - The first launch builds the template and waits for it (it was
+//     going to pay cold-boot time anyway), then clones — so EVERY
+//     instance is a clone, including the first.
+//   - There is NO cold-boot fallback. A grain that declares
+//     state_template either clones a sealed template or its launch
+//     fails loudly with the build error: a silent fallback would hide
+//     template breakage as a mere slowdown. A failed row is reclaimed
+//     by the next launch attempt (retries are user-driven, so a
+//     chronically failing app can't burn doomed background boots).
 //
 // The build is an ordinary boot, denied its instance inputs: a synthetic
 // (never persisted) instance row spawned through the normal supervisor
@@ -50,6 +53,11 @@ const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(190);
 /// that needed the escalation is NOT sealable (unclean datastore), so
 /// this just bounds our wait before declaring failure.
 const BUILD_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long ensure_ready waits on ANOTHER launcher's in-flight build
+/// before giving up. Covers a full build (ready timeout + stop timeout)
+/// with margin.
+const ENSURE_WAIT_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// `sha256:abc...` → `sha256-abc...` (a clean directory name).
 fn digest_dirname(digest: &str) -> String {
@@ -108,18 +116,18 @@ fn clone_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// If a sealed template exists for this package's digest + grain, clone
-/// it into the freshly created (empty) `state_dir`. Fail-open: no
-/// digest, no template, or a clone error all leave an empty dir — a
-/// cold boot, never a half-cloned state. Returns whether the clone
-/// happened. (Takes the raw Db because instance creation in install.rs
-/// runs below the Broker.)
+/// Clone the sealed template for this package's digest + grain into the
+/// freshly created (empty) `state_dir`. REQUIRED: a missing template,
+/// missing dir, or clone error is a hard error that fails instance
+/// creation — the launch path must have run `ensure_for_package` first.
+/// (Takes the raw Db because instance creation in install.rs runs below
+/// the Broker.)
 pub fn clone_into_new_instance(
     db: &darude_broker::Db,
     package_id: &str,
     grain_id: &str,
     state_dir: &Path,
-) -> bool {
+) -> Result<()> {
     use rusqlite::OptionalExtension;
     let tpl: Option<String> = db.with(|c| {
         c.query_row(
@@ -132,55 +140,86 @@ pub fn clone_into_new_instance(
         .optional()
         .unwrap_or(None)
     });
-    let Some(tpl) = tpl.map(PathBuf::from) else { return false };
+    let tpl = tpl.map(PathBuf::from).ok_or_else(|| {
+        anyhow!(
+            "grain `{grain_id}` declares state_template but no sealed template exists for \
+             this package version (a failed build? launch again to retry it)"
+        )
+    })?;
     if !tpl.is_dir() {
-        tracing::warn!(template = %tpl.display(), "state template row is ready but dir is missing");
-        return false;
+        return Err(anyhow!(
+            "state template row is ready but {} is missing on disk",
+            tpl.display()
+        ));
     }
-    match clone_dir(&tpl, state_dir) {
-        Ok(()) => {
-            tracing::info!(grain = grain_id, template = %tpl.display(), "state template: cloned");
-            true
-        }
-        Err(e) => {
-            tracing::warn!("state template clone failed (cold boot instead): {e:#}");
-            let _ = fs::remove_dir_all(state_dir);
-            let _ = fs::create_dir_all(state_dir);
-            false
-        }
-    }
+    clone_dir(&tpl, state_dir)
+        .with_context(|| format!("clone state template {}", tpl.display()))?;
+    tracing::info!(grain = grain_id, template = %tpl.display(), "state template: cloned");
+    Ok(())
 }
 
-/// Fire-and-forget: ensure a template build is underway for this
-/// package+grain if none exists yet. Single-flight is the DB claim
-/// (`begin_state_template_build`); losing the claim is the normal case
-/// for every instance after the first.
-pub fn maybe_build(sup: &Rc<Supervisor>, row: &AppInstanceRow, grain_id: &str) {
-    let Ok(Some(digest)) = sup.broker().content_digest_for_package(&row.package_id) else {
-        return;
-    };
-    let claim = match sup.broker().begin_state_template_build(&digest, grain_id) {
-        Ok(Some(id)) => id,
-        _ => return, // already building / sealed / failed (sticky)
-    };
-    let sup = sup.clone();
-    let package_id = row.package_id.clone();
-    let grain_id = grain_id.to_string();
-    tokio::task::spawn_local(async move {
-        match run_build(&sup, &package_id, &digest, &grain_id).await {
-            Ok(sealed) => {
-                if let Err(e) = sup.broker().seal_state_template(&claim, &sealed.to_string_lossy())
-                {
-                    tracing::warn!("state template: seal row: {e:#}");
-                }
-                tracing::info!(grain = %grain_id, dir = %sealed.display(), "state template: sealed");
+/// Ensure a sealed template exists for every `state_template` grain of
+/// a package, building any missing ones now. The launch path awaits
+/// this BEFORE create_instance; a build failure propagates and fails
+/// the launch loudly.
+pub async fn ensure_for_package(sup: &Rc<Supervisor>, package_id: &str) -> Result<()> {
+    let manifest = sup.manifest_for_package(package_id)?;
+    for grain in manifest.grains.iter().filter(|g| g.state_template) {
+        ensure_ready(sup, package_id, &grain.id)
+            .await
+            .with_context(|| format!("state template for grain `{}`", grain.id))?;
+    }
+    Ok(())
+}
+
+/// Ensure one (digest, grain) template is sealed, building it here if
+/// this caller wins the single-flight claim, or awaiting an in-flight
+/// build from a concurrent launcher. A failed build errors out; the
+/// failed row stays reclaimable, so the next launch attempt retries.
+pub async fn ensure_ready(
+    sup: &Rc<Supervisor>,
+    package_id: &str,
+    grain_id: &str,
+) -> Result<PathBuf> {
+    let digest = sup
+        .broker()
+        .content_digest_for_package(package_id)?
+        .ok_or_else(|| anyhow!("package {package_id} has no content digest"))?;
+    let deadline = tokio::time::Instant::now() + ENSURE_WAIT_TIMEOUT;
+    loop {
+        if let Some(p) = sup.broker().state_template_ready(&digest, grain_id)? {
+            let p = PathBuf::from(p);
+            if !p.is_dir() {
+                return Err(anyhow!(
+                    "state template row is ready but {} is missing on disk",
+                    p.display()
+                ));
             }
-            Err(e) => {
-                tracing::warn!(grain = %grain_id, "state template build failed (instances will cold-boot): {e:#}");
-                let _ = sup.broker().fail_state_template(&claim);
+            return Ok(p);
+        }
+        if let Some(claim) = sup.broker().begin_state_template_build(&digest, grain_id)? {
+            match run_build(sup, package_id, &digest, grain_id).await {
+                Ok(sealed) => {
+                    sup.broker()
+                        .seal_state_template(&claim, &sealed.to_string_lossy())?;
+                    tracing::info!(grain = %grain_id, dir = %sealed.display(), "state template: sealed");
+                    return Ok(sealed);
+                }
+                Err(e) => {
+                    let _ = sup.broker().fail_state_template(&claim);
+                    return Err(e.context("state template build failed"));
+                }
             }
         }
-    });
+        // A concurrent launcher's build is in flight — await its
+        // outcome (a sealed row, or a failed row we then reclaim).
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "timed out waiting for an in-flight state template build"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// The build itself: boot a synthetic instance to readiness, stop it

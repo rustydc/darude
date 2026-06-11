@@ -837,14 +837,6 @@ impl Supervisor {
             }
         });
 
-        // First spawn of a state_template grain kicks the one-time
-        // background template build (state_templates.rs). Single-flight
-        // is the DB claim, so wakes and later instances no-op cheaply;
-        // the build instance itself must not recurse.
-        if grain.state_template && !is_template_build {
-            crate::state_templates::maybe_build(self, &row, &row.grain_id);
-        }
-
         Ok(())
     }
 
@@ -1370,19 +1362,19 @@ impl Supervisor {
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
-        let raw: String = self.db.with(|c| {
-            c.query_row(
-                "SELECT manifest_json FROM app_packages WHERE id = ?1",
-                params![row.package_id],
-                |r| r.get::<_, String>(0),
-            )
-        })?;
-        // We stored a JSON summary at install time, but the real manifest
-        // lives on disk under app_dir. Locate via source_url.
+        self.manifest_for_package(&row.package_id)
+            .with_context(|| format!("read manifest for {}", row.name))
+    }
+
+    /// The package's real manifest, re-read from disk (the DB's
+    /// manifest_json is a summary; the source of truth is the yaml
+    /// under the package's source_url). Public for state_templates.rs,
+    /// which needs the grain list before any instance row exists.
+    pub fn manifest_for_package(&self, package_id: &str) -> Result<Manifest> {
         let source_url: String = self.db.with(|c| {
             c.query_row(
                 "SELECT source_url FROM app_packages WHERE id = ?1",
-                params![row.package_id],
+                params![package_id],
                 |r| r.get(0),
             )
         })?;
@@ -1391,8 +1383,7 @@ impl Supervisor {
             .map(PathBuf::from)
             .ok_or_else(|| anyhow!("unrecognized source_url {source_url}"))?;
         let manifest_yaml = std::fs::read_to_string(path.join("darude.app.yaml"))
-            .with_context(|| format!("read manifest for {}", row.name))?;
-        let _ = raw; // unused; manifest_json is a summary, real source is the yaml
+            .with_context(|| format!("read manifest for package {package_id}"))?;
         parse_manifest(&manifest_yaml)
     }
 

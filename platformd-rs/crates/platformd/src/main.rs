@@ -3,7 +3,7 @@
 // Per-user chat grains are auto-provisioned at user-creation time
 // (see owners::provision_user_chat).
 
-use darude_platformd_lib::{http, install, rpc, snapshot, state, supervisor};
+use darude_platformd_lib::{http, install, rpc, snapshot, state, state_templates, supervisor};
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};
@@ -293,6 +293,19 @@ async fn run() -> Result<()> {
                                 .ensure_running(&instance_id)
                                 .await
                                 .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
+                    state::SupervisorCmd::EnsureStateTemplates { package_id, respond } => {
+                        // Spawned so a long build (up to minutes for a
+                        // heavy first boot) doesn't block the command
+                        // loop; concurrent launches of the same package
+                        // coalesce on the DB single-flight claim.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = state_templates::ensure_for_package(&sup, &package_id)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
                             let _ = respond.send(r);
                         });
                     }

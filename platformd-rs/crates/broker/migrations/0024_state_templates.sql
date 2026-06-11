@@ -3,9 +3,11 @@
 -- digest + grain id, cloned into new instances so they skip cold init
 -- (initdb, migration chains). Status machine: 'building' (single-flight
 -- claim) -> 'ready' (sealed; state_path is the immutable template dir) |
--- 'failed' (sticky; instance creation falls back to cold boot). Rows for
--- superseded digests are GC-able at any time — clones never reference the
--- template after creation (copy, not overlay).
+-- 'failed' (reclaimable: the next launch attempt re-claims and retries —
+-- launches block on builds and fail loudly on a build failure, so there
+-- is no cold-boot fallback). Rows for superseded digests are GC-able at
+-- any time — clones never reference the template after creation (copy,
+-- not overlay).
 CREATE TABLE state_templates (
   id              TEXT PRIMARY KEY,
   content_digest  TEXT NOT NULL,        -- package version this template is of
