@@ -176,42 +176,83 @@ sandbox layers (bwrap argv, OCI config, runsc) are untouched, which
 also means the mechanism is identical across isolation tiers.
 Compose grains (immich) are out of scope: podman owns their storage.
 
-## Manifest surface
+## The template build: an ordinary boot, denied its instance inputs
 
-Opt-in, per grain, declared by the author — because the
-template/instance split is a property of the app's boot script that
-only the author can assert:
+Opt-in, per grain, declared by the author:
 
 ```yaml
 grains:
   - id: main
     runtime: ...
-    template: true   # entrypoint understands DARUDE_TEMPLATE_BUILD=1
+    template: true
 ```
 
-Contract for a `template: true` grain's entrypoint:
+The build needs **no special entrypoint mode**. It is a normal boot
+with the per-instance inputs withheld, stopped cleanly:
 
-- Invoked with `DARUDE_TEMPLATE_BUILD=1` (and no owner env, no caps, no
-  egress): perform package-generic init into `/darude/state`, shut
-  down datastores **cleanly** (miniflux's `pg_ctl -m fast stop`
-  already does this, so clones skip WAL recovery), and **exit 0**.
-  Nonzero exit = failed build.
-- Invoked normally: existing behavior. The script's own first-boot
-  gates (`[ ! -s "$PGDATA/PG_VERSION" ]`) see initialized state and
-  skip to the instance phase.
+1. Spawn the grain exactly as a normal start would, except:
+   `DARUDE_GRAIN_OWNER` withheld, every `requires` cap withheld, no
+   egress socket, and `DARUDE_TEMPLATE_BUILD=1` set (advisory, below).
+2. Wait for the grain's normal **readiness** signal — the supervisor's
+   existing socket-appearance check (`http.sock` / `session.sock`),
+   which conveniently requires no caps to have been delivered.
+3. Stop it through the **hibernation path** (SIGTERM + grace). A
+   SIGKILL escalation aborts the build — never seal an unclean stop.
+4. Seal the state dir as the template.
+
+The shutdown half of this contract is one hibernating grains already
+honor: consistent state after SIGTERM (miniflux's cleanup trap runs
+`pg_ctl -m fast stop`, so clones boot without WAL recovery). So
+`template: true` asserts a *behavior*, not a code path:
+
+> Booted with no owner and no caps, this grain performs only
+> package-generic init — no fallback-identity writes — reaches
+> readiness, and shuts down clean on SIGTERM.
+
+`DARUDE_TEMPLATE_BUILD=1` is advisory: a script MAY branch on it to
+skip work that is pointless in a build (serving HTTP, starting
+bridges) or to exit 0 on its own once init lands — an optimization,
+never required.
 
 No `template:` declaration → no template, cold boot every time —
 today's behavior, byte-for-byte, for every existing package.
 
+### Why not snapshot an ordinary start "before the handshake"?
+
+The zero-contract version of this idea — start the grain normally and
+capture state just before the session handshake, on the theory that
+per-instance authority arrives only with the handshake — fails on two
+facts:
+
+- **Identity arrives at spawn, not at the handshake.** The owner's
+  handle is injected as *environment* (`DARUDE_GRAIN_OWNER`,
+  `supervisor.rs`), and miniflux writes the owner's account into
+  Postgres during boot, long before readiness. The handshake boundary
+  excludes only caps — not identity, not app-generated secrets.
+- **There is no clean capture point inside a running boot.** The
+  platform observes exactly two moments — spawn and ready (and ready
+  is just socket appearance, *after* the entire boot, instance phase
+  included). Capturing between them means copying a live Postgres
+  data dir: torn pages, WAL recovery baked into every clone, and no
+  guarantee generic init has even finished.
+
+The build above is the repaired form of the same instinct: it keeps
+"no special build mode" but fixes both holes by **withholding** the
+instance inputs instead of trying to outrace them, and by capturing
+only after a clean stop.
+
 ### Worked example: miniflux
 
-Template phase (`DARUDE_TEMPLATE_BUILD=1` branch in `start.sh`):
-`initdb`; start Postgres on the state-dir socket; `createdb miniflux`;
-`miniflux -migrate` (runs the migration chain and exits — no server,
-no admin); `pg_ctl -m fast stop`; exit 0. Instance phase: the existing
-script unchanged — `initdb` gate is false, Postgres starts without
-recovery, migrations are a no-op version check, `CREATE_ADMIN` creates
-the owner's account. The saved work is exactly the expensive half.
+One behavioral change to `start.sh`: run `CREATE_ADMIN` only when
+`DARUDE_GRAIN_OWNER` is set — today it falls back to a literal
+`owner` account, which a build would bake into every clone. The
+template build is then the ordinary script: `initdb`, Postgres up,
+`createdb`, miniflux migrations — no admin created — socat binds
+`http.sock` (readiness), SIGTERM, the cleanup trap stops Postgres
+cleanly, seal. An instance's first boot finds `PG_VERSION` and skips
+`initdb`, Postgres starts without recovery, migrations are a version
+check, and `CREATE_ADMIN` creates the real owner's account. The saved
+work is exactly the expensive half.
 
 ## Control plane
 
@@ -253,7 +294,8 @@ Lifecycle:
 ## Security invariants (summary)
 
 1. Template builds run **ownerless, capless, egressless** — platform
-   identity and authority are structurally absent, not policy-absent.
+   identity and authority are structurally absent, not policy-absent —
+   and seal only after a clean, SIGTERM-initiated stop.
 2. Templates are **immutable after seal** and **platform-owned**;
    grains receive copies, never shared writable state — cloning
    introduces no new cross-grain channel.
@@ -273,12 +315,13 @@ Lifecycle:
    seal / fail), unit-tested against the grant-table pattern.
 2. clone primitive in platformd: reflink-per-file with byte-copy
    fallback, unit-tested on tmpfs (copy path) at minimum.
-3. supervisor: template-build launch mode (env injection, no owner /
-   caps / egress, exit-status sealing, single-flight per digest).
+3. supervisor: template-build launch mode (withheld owner / caps /
+   egress, ready → SIGTERM → seal, abort on grace-kill escalation,
+   single-flight per digest).
 4. create_instance: consult grain_templates, clone-or-coldboot.
-5. port miniflux's start.sh as the proving app; e2e: second instance
-   of the same package boots without running initdb (assert on the
-   supervisor log + boot latency).
+5. miniflux as the proving app (the one-line CREATE_ADMIN owner
+   gate); e2e: second instance of the same package boots without
+   running initdb (assert on the supervisor log + boot latency).
 6. ports for forgejo (must move SECRET_KEY/host-key generation to the
    instance phase — the checklist case), grist, hedgedoc.
 7. GC sweep for superseded digests.
