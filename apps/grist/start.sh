@@ -162,6 +162,22 @@ export GRIST_HOST=127.0.0.1
 export GRIST_PORT=$PORT
 export NODE_ENV=production
 
+# No RestartShell. Since grist-core 1.7.13 the server defaults (on
+# Linux) to running under app/server/lib/RestartShell.ts: a tiny shell
+# that owns :$PORT from instant zero and answers 503
+# {"error":"starting"|"restarting"} itself until its forked worker is
+# up. That breaks the load-bearing assumption behind socat's
+# retry/interval below — "early requests block until Grist accepts on
+# :$PORT" — because the shell accepts immediately, so the first browser
+# load after a launch (or a wake-on-call) gets the shell's raw 503 JSON
+# instead of waiting out the boot. The shell exists to serve
+# admin-panel-triggered restarts without dropping the socket; this
+# grain pins all config via env and platformd is the supervisor, so it
+# buys nothing here. Disabling it also keeps the process model the
+# template build's clean-SIGTERM-stop logic was written for: one node
+# process, no forked worker.
+export GRIST_RESTART_SHELL=false
+
 # --- 3. launch grist ---
 cd "$GRIST_DIR"
 # fetch.sh stages a python venv under .venv/ with grist's
