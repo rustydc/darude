@@ -743,11 +743,15 @@ function useDialog(open) {
   return ref;
 }
 
+// The grain sharing panel: quick share forms plus the live state of
+// everything already shared to or wired through this grain — who has
+// access (direct shares + links), what the grain holds, and what's
+// been offered out of it — each row severable in place. Opened from
+// the top bar and the instances tab.
 export function ShareDialog({ open, instanceId, instanceName, onClose, onShared }) {
   const ref = useDialog(open);
-  const [mode, setMode] = useState("direct");
+  const [tab, setTab] = useState("user"); // user | link | access | connections
   const [handle, setHandle] = useState("");
-  const [agents, setAgents] = useState([]);
   const [tag, setTag] = useState("");
   const [view, setView] = useState(true);
   const [edit, setEdit] = useState(false);
@@ -756,13 +760,29 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
   const [maxUses, setMaxUses] = useState(0);
   const [ttl, setTtl] = useState(0);
   const [linkUrl, setLinkUrl] = useState("");
+  const [shareMsg, setShareMsg] = useState("");
+  // access + connections data
+  const [panel, setPanel] = useState({ caps: [], instances: [], links: [], agents: [] });
+  // quick-offer state (connections tab)
+  const [offerTarget, setOfferTarget] = useState("");
+  const [offerSource, setOfferSource] = useState("");
+  const [offerMsg, setOfferMsg] = useState("");
 
-  // Reset the form each time the dialog opens, and fetch the caller's
-  // agents for the quick-pick row (sharing to an agent is the same
-  // operation as sharing to a person — by handle).
+  async function refreshPanel() {
+    const [caps, instances, links, agents] = await Promise.all([
+      loadCaps().catch(() => []),
+      loadInstances().catch(() => []),
+      getJson("/api/share-links").catch(() => []),
+      loadAgents().catch(() => []),
+    ]);
+    setPanel({ caps, instances, links, agents: agents.filter((a) => !a.suspended) });
+  }
+
+  // Reset the form and load the live sharing state each time the
+  // dialog opens.
   useEffect(() => {
     if (open) {
-      setMode("direct");
+      setTab("user");
       setHandle("");
       setTag("");
       setView(true);
@@ -772,18 +792,31 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
       setMaxUses(0);
       setTtl(0);
       setLinkUrl("");
-      loadAgents().then(
-        (arr) => setAgents(arr.filter((a) => !a.suspended)),
-        () => setAgents([]),
-      );
+      setShareMsg("");
+      setOfferTarget("");
+      setOfferSource("");
+      setOfferMsg("");
+      refreshPanel();
     }
   }, [open, instanceId]);
 
-  async function submit() {
+  function changed() {
+    refreshPanel();
+    onShared && onShared();
+  }
+
+  async function sever(capId, msg) {
+    if (!confirm(msg)) return;
+    const r = await post(`/api/capabilities/${capId}/sever`);
+    if (!r.ok) alert(r.data.error || "error");
+    changed();
+  }
+
+  async function submitShare() {
     const permissions = [];
     if (view) permissions.push("view");
     if (edit) permissions.push("edit");
-    if (mode === "direct") {
+    if (tab === "user") {
       const r = await post(`/api/instances/${instanceId}/share`, {
         handle,
         permissions,
@@ -793,8 +826,9 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
         alert(r.data.error || "error");
         return;
       }
-      onClose();
-      onShared && onShared();
+      setShareMsg(`shared with @${handle}`);
+      setHandle("");
+      changed();
     } else {
       const r = await post(`/api/instances/${instanceId}/share-link`, {
         permissions,
@@ -809,24 +843,73 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
         return;
       }
       setLinkUrl(location.origin + r.data.url);
+      changed();
     }
   }
 
-  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
-    <h3>share ${instanceName}</h3>
+  // --- derivations over the loaded cap graph ---------------------------
+  const isGrain = (id) => caches.instanceNames.has(id);
+  const linkCapIds = new Set(panel.links.map((l) => l.capability_id));
+  // Principals with access: caps on this instance whose subject is a
+  // user/agent. Link token caps render under their link instead.
+  const accessCaps = panel.caps.filter(
+    (c) =>
+      c.object_id === instanceId &&
+      !isGrain(c.subject_id) &&
+      c.logical !== "user-root" &&
+      !linkCapIds.has(c.id),
+  );
+  const myLinks = panel.links.filter((l) => l.instance_id === instanceId);
+  // Grain connections: caps this grain holds (bindings, received
+  // offers), and caps other grains hold on this one.
+  const held = panel.caps.filter((c) => c.subject_id === instanceId);
+  const offeredOut = panel.caps.filter(
+    (c) => c.object_id === instanceId && isGrain(c.subject_id),
+  );
+
+  const meGrain = panel.instances.find((i) => i.id === instanceId);
+  const offerable = (meGrain?.provides || []).some((p) => p !== "accept_cap.v1");
+  const accepts = (meGrain?.provides || []).includes("accept_cap.v1");
+  const offerTargets = panel.instances.filter(
+    (i) => !i.deleted && i.id !== instanceId && (i.provides || []).includes("accept_cap.v1"),
+  );
+  const offerSources = panel.instances.filter(
+    (i) => !i.deleted && i.id !== instanceId && (i.provides || []).some((p) => p !== "accept_cap.v1"),
+  );
+
+  async function quickOffer(target, source) {
+    setOfferMsg("…");
+    const r = await post("/api/powerbox/offer", { target, source });
+    if (r.ok) {
+      setOfferMsg("offered ✓");
+      changed();
+    } else {
+      setOfferMsg(`failed: ${r.data.error || r.status}`);
+    }
+  }
+
+  const aliveCount = (arr) => arr.filter((c) => !c.revoked_at).length;
+  const liveLinks = myLinks.filter((l) => l.status === "ok").length;
+  const statusPill = (revoked) =>
+    revoked ? html`<${Pill} kind="revoked" />` : html`<${Pill} kind="alive" />`;
+
+  return html`<dialog ref=${ref} class="wide" onClose=${onClose}><div class="body">
+    <h3>share — ${instanceName}</h3>
     <div class="tabs">
-      <button class=${"tab-btn" + (mode === "direct" ? " active" : "")} onClick=${() => setMode("direct")}>to user or agent</button>
-      <button class=${"tab-btn" + (mode === "link" ? " active" : "")} onClick=${() => setMode("link")}>by URL</button>
+      <button class=${"tab-btn" + (tab === "user" ? " active" : "")} onClick=${() => setTab("user")}>to user or agent</button>
+      <button class=${"tab-btn" + (tab === "link" ? " active" : "")} onClick=${() => setTab("link")}>by URL</button>
+      <button class=${"tab-btn" + (tab === "access" ? " active" : "")} onClick=${() => setTab("access")}>access (${aliveCount(accessCaps) + liveLinks})</button>
+      <button class=${"tab-btn" + (tab === "connections" ? " active" : "")} onClick=${() => setTab("connections")}>connections (${aliveCount(held) + aliveCount(offeredOut)})</button>
     </div>
 
-    ${mode === "direct"
+    ${tab === "user"
       ? html`<div>
           <label>handle to share with (a person or one of your agents)</label>
           <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} />
-          ${agents.length
+          ${panel.agents.length
             ? html`<div class="chip-row">
                 <span class="status">my agents:</span>
-                ${agents.map(
+                ${panel.agents.map(
                   (a) => html`<button
                     key=${a.id}
                     class=${"chip" + (handle === a.handle ? " active" : "")}
@@ -836,8 +919,10 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
               </div>`
             : null}
         </div>`
-      : html`<div>
-          <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+      : null}
+    ${tab === "link"
+      ? html`<div>
+          <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the access tab; the URL — and every redemption beneath it — dies instantly.</p>
           <div class="perm-row">
             <label><input type="checkbox" checked=${anon} onChange=${(e) => setAnon(e.target.checked)} /> allow anonymous (logged-out viewers get an ephemeral session)</label>
           </div>
@@ -848,27 +933,176 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
           <input type="number" min="0" value=${maxUses} onInput=${(e) => setMaxUses(e.target.value)} />
           <label>expires in hours (optional, 0 = never)</label>
           <input type="number" min="0" value=${ttl} onInput=${(e) => setTtl(e.target.value)} />
-        </div>`}
-
-    <label>permissions</label>
-    <div class="perm-row">
-      <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
-      <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
-    </div>
-    <label>tag (optional) — labels this delegation in the audit log and tag chains, e.g. "review", "automation"</label>
-    <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="review" />
-
-    ${linkUrl
-      ? html`<div>
-          <label>link (copy and send)</label>
-          <input readonly value=${linkUrl} onClick=${(e) => e.target.select()} />
         </div>`
       : null}
 
-    <div class="row">
-      <button onClick=${onClose}>close</button>
-      <button class="primary" onClick=${submit}>${mode === "link" ? "create link" : "share"}</button>
-    </div>
+    ${tab === "user" || tab === "link"
+      ? html`<${Fragment}>
+          <label>permissions</label>
+          <div class="perm-row">
+            <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
+            <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
+          </div>
+          <label>tag (optional) — labels this delegation in the audit log and tag chains, e.g. "review", "automation"</label>
+          <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="review" />
+          ${linkUrl && tab === "link"
+            ? html`<div>
+                <label>link (copy and send)</label>
+                <input readonly value=${linkUrl} onClick=${(e) => e.target.select()} />
+              </div>`
+            : null}
+          ${shareMsg && tab === "user" ? html`<div class="status" style="margin-top:8px">${shareMsg}</div>` : null}
+          <div class="row">
+            <button onClick=${onClose}>close</button>
+            <button class="primary" onClick=${submitShare}>${tab === "link" ? "create link" : "share"}</button>
+          </div>
+        <//>`
+      : null}
+
+    ${tab === "access"
+      ? html`<div>
+          <label>people & agents</label>
+          ${accessCaps.length === 0
+            ? html`<p class="status">no direct shares yet.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>who</th><th>via</th><th>rights</th><th>tag</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${accessCaps.map((c) => {
+                    const isOwner = c.logical === "owner";
+                    const parent = c.parent_id ? caches.capsById.get(c.parent_id) : null;
+                    return html`<tr key=${c.id}>
+                      <td>${nameFor(c.subject_id)}${caches.agents.has(c.subject_id) ? html` <${Pill} kind="agent" />` : ""}</td>
+                      <td>${isOwner
+                        ? html`<${Pill} kind="owner" />`
+                        : html`<span class="status">shared by ${parent ? nameFor(parent.subject_id) : "?"}</span>`}</td>
+                      <td class="mono">${c.rights_json}</td>
+                      <td>${c.display_tag ? html`<span class="tag">${c.display_tag}</span>` : html`<span class="status">—</span>`}</td>
+                      <td>${statusPill(c.revoked_at)}</td>
+                      <td>${c.revoked_at
+                        ? null
+                        : html`<button
+                            class="danger"
+                            onClick=${() =>
+                              sever(
+                                c.id,
+                                isOwner
+                                  ? `Sever ${nameFor(c.subject_id)}'s OWNERSHIP of ${instanceName}? Everything they delegated beneath it dies transitively.`
+                                  : `Revoke ${nameFor(c.subject_id)}'s access to ${instanceName}? Anything they passed on beneath it dies too.`,
+                              )}
+                          >sever</button>`}</td>
+                    </tr>`;
+                  })}
+                </tbody>
+              </table>`}
+          <label>share links</label>
+          ${myLinks.length === 0
+            ? html`<p class="status">no links for this grain. create one from the "by URL" tab.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>link</th><th>rights</th><th>uses</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${myLinks.map((l) => html`<tr key=${l.token}>
+                    <td><code class="mono" style="font-size:11px">/shared/${l.token.slice(0, 10)}…</code>
+                      <button onClick=${() => navigator.clipboard && navigator.clipboard.writeText(location.origin + "/shared/" + l.token)}>copy</button></td>
+                    <td class="mono">${l.rights_json}</td>
+                    <td class="mono">${l.max_uses != null ? `${l.uses} / ${l.max_uses}` : l.uses}</td>
+                    <td><${Pill} kind=${l.status === "ok" ? "alive" : "revoked"}>${l.status}<//></td>
+                    <td>${l.status === "ok"
+                      ? html`<button
+                          class="danger"
+                          onClick=${async () => {
+                            if (!confirm("Revoke this link? Every redemption beneath it dies transitively.")) return;
+                            const r = await del("/api/share-links/" + l.token);
+                            if (!r.ok) alert(r.data.error || "error");
+                            changed();
+                          }}
+                        >revoke</button>`
+                      : null}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+        </div>`
+      : null}
+
+    ${tab === "connections"
+      ? html`<div>
+          <label>this grain holds (bindings + received offers)</label>
+          ${held.length === 0
+            ? html`<p class="status">holds no capabilities.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>cap on</th><th>as</th><th>rights</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${held.map((c) => html`<tr key=${c.id}>
+                    <td>${nameFor(c.object_id)}</td>
+                    <td>${c.logical
+                      ? html`<code>${c.logical}</code>`
+                      : c.display_tag
+                        ? html`<span class="tag">${c.display_tag}</span>`
+                        : html`<span class="status">—</span>`}</td>
+                    <td class="mono">${c.rights_json}</td>
+                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${c.revoked_at
+                      ? null
+                      : html`<button
+                          class="danger"
+                          onClick=${() => sever(c.id, `Sever ${instanceName}'s cap on ${nameFor(c.object_id)}? The grain's next call on it fails with CapabilityRevoked.`)}
+                        >sever</button>`}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+          <label>offered out (other grains holding caps on this one)</label>
+          ${offeredOut.length === 0
+            ? html`<p class="status">no other grain holds a cap on this one.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>held by</th><th>as</th><th>rights</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${offeredOut.map((c) => html`<tr key=${c.id}>
+                    <td>${nameFor(c.subject_id)}</td>
+                    <td>${c.logical
+                      ? html`<code>${c.logical}</code>`
+                      : c.display_tag
+                        ? html`<span class="tag">${c.display_tag}</span>`
+                        : html`<span class="status">—</span>`}</td>
+                    <td class="mono">${c.rights_json}</td>
+                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${c.revoked_at
+                      ? null
+                      : html`<button
+                          class="danger"
+                          onClick=${() => sever(c.id, `Cut ${nameFor(c.subject_id)}'s cap on ${instanceName}? Its next call fails with CapabilityRevoked; anything delegated beneath dies too.`)}
+                        >sever</button>`}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+          ${offerable && offerTargets.length
+            ? html`<label>quick offer — hand this grain's interface to another grain</label>
+                <div class="offer-row">
+                  <select value=${offerTarget} onChange=${(e) => setOfferTarget(e.target.value)}>
+                    <option value="">pick a target…</option>
+                    ${offerTargets.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton} busy="offering…" onClick=${() => offerTarget && quickOffer(offerTarget, instanceId)}>offer<//>
+                </div>`
+            : null}
+          ${accepts && offerSources.length
+            ? html`<label>quick offer — hand another grain's interface into this one</label>
+                <div class="offer-row">
+                  <select value=${offerSource} onChange=${(e) => setOfferSource(e.target.value)}>
+                    <option value="">pick a source…</option>
+                    ${offerSources.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton} busy="offering…" onClick=${() => offerSource && quickOffer(instanceId, offerSource)}>offer<//>
+                </div>`
+            : null}
+          ${offerMsg ? html`<div class="status" style="margin-top:8px">${offerMsg}</div>` : null}
+          <p class="status" style="margin-top:8px">
+            need to pick an interface or narrow rights? use the powerbox tab.
+          </p>
+        </div>`
+      : null}
+
+    ${tab === "access" || tab === "connections"
+      ? html`<div class="row"><button onClick=${onClose}>close</button></div>`
+      : null}
   </div></dialog>`;
 }
 

@@ -2304,18 +2304,33 @@ async fn route_api_capabilities(
             .map(|(u, _)| u.id)
             .collect()
     };
+    let handle_by_id: std::collections::HashMap<String, String> =
+        crate::users::list_users(&state.db)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.id, u.handle))
+            .collect();
     let rows: Vec<_> = caps
         .into_iter()
         .filter(|c| {
             user.is_admin
                 || c.subject_id == user.id
                 || owned.contains(&c.object_id)
+                // Caps HELD by a grain they own (bindings, received
+                // offers) — the grain sharing panel lists these.
+                || owned.contains(&c.subject_id)
                 || my_agents.contains(&c.subject_id)
         })
         .map(|c| {
+            // Resolve principal subjects to handles so the shell can
+            // render "@bob" in access lists without /api/users (which
+            // is admin-only). Grain subjects resolve client-side from
+            // the instances list; this is None for them.
+            let subject_handle = handle_by_id.get(&c.subject_id);
             serde_json::json!({
                 "id": c.id,
                 "subject_id": c.subject_id,
+                "subject_handle": subject_handle,
                 "object_id": c.object_id,
                 "rights_json": c.rights_json,
                 "parent_id": c.parent_id,

@@ -131,6 +131,11 @@ export async function loadInstances() {
 export async function loadCaps() {
   const arr = await getJson("/api/capabilities");
   caches.capsById = new Map(arr.map((c) => [c.id, c]));
+  // Caps carry resolved handles for principal subjects (the users API
+  // is admin-only) — fold them into the name cache.
+  for (const c of arr) {
+    if (c.subject_handle) caches.userNames.set(c.subject_id, c.subject_handle);
+  }
   return arr;
 }
 
