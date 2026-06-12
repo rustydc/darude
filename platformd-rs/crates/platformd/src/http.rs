@@ -587,7 +587,7 @@ fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Respons
     if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
         let handle = handle_seg.split('.').next().unwrap_or("");
         return match crate::users::get_user_by_handle(&state.db, handle) {
-            Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name, handle),
+            Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name),
             // Unknown handle → neutral generated avatar (no name leak), so a
             // stale reference still renders rather than breaking the image.
             _ => avatar_svg_response(initials_avatar_svg("?", handle)),
@@ -601,9 +601,7 @@ fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Respons
                 .flatten()
                 .map(|u| u.display_name)
                 .unwrap_or_else(|| "?".to_string());
-            // Seed initials color with the opaque (per-instance) id, never the
-            // real user id.
-            serve_user_avatar_or_initials(state, &user_id, &name, opaque)
+            serve_user_avatar_or_initials(state, &user_id, &name)
         }
         // Unknown/foreign id: a neutral generated avatar (reveals no name) so
         // a stale embed still renders rather than 404-ing into a broken image.
@@ -612,17 +610,15 @@ fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Respons
 }
 
 /// The uploaded avatar for `user_id`, else a generated initials SVG from
-/// `name`. `seed` drives the initials background color.
-fn serve_user_avatar_or_initials(
-    state: &AppState,
-    user_id: &str,
-    name: &str,
-    seed: &str,
-) -> Response {
+/// `name`. The initials background color is seeded on the real `user_id` so a
+/// user has one consistent color across every grain and the shell (the shell's
+/// `avatarColor` hashes the same id with the same algorithm). The seed only
+/// drives a hue — it never reaches the grain, which receives just the pixels.
+fn serve_user_avatar_or_initials(state: &AppState, user_id: &str, name: &str) -> Response {
     if let Ok(Some((ct, bytes))) = crate::users::get_user_avatar(&state.db, user_id) {
         return avatar_bytes_response(&ct, bytes);
     }
-    avatar_svg_response(initials_avatar_svg(name, seed))
+    avatar_svg_response(initials_avatar_svg(name, user_id))
 }
 
 // --- App construction --------------------------------------------------------
