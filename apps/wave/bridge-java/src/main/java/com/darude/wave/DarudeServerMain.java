@@ -54,23 +54,26 @@ public final class DarudeServerMain {
         bind(Key.get(String.class, Names.named(CoreSettingsNames.WAVE_SERVER_DOMAIN)))
             .toInstance(config.getString("core.wave_server_domain"));
 
-        // Explicit Singleton bindings — belt-and-braces. The classes
-        // are already @Singleton-annotated, which IS enough for a
-        // plain JIT binding in the parent injector. But Wave's
-        // servlet pipeline lives in a CHILD injector
-        // (createChildInjector(servletModule) in
-        // ServerRpcProvider.startWebSocketServer), and Guice 3's
-        // child-injector JIT binding for a class-level-only scope
-        // doesn't reliably surface as singleton-scoped when
-        // FilterDefinition.init() runs Scopes.isSingleton(binding)
-        // on it — we hit
-        //   "Filters must be bound as singletons. Key[type=...] was
-        //    not bound in singleton scope."
-        // An explicit bind().in(Singleton.class) in the parent
-        // creates an explicit-scope binding the child resolves
-        // through, and the singleton check passes.
+        // Explicit Singleton binding for the FILTER only. Wave's
+        // ServletModule registers filters via filter(url).through(cls)
+        // without binding them, and guice-servlet's FilterDefinition
+        // refuses any filter that isn't singleton-scoped at injection
+        // time ("Filters must be bound as singletons") — a class-level
+        // @Singleton on a child-injector JIT binding doesn't reliably
+        // pass that check, an explicit parent binding does. Safe here
+        // because DarudeAuthFilter has no injected dependencies.
+        //
+        // Do NOT bind DarudeWaveServlet here. Its dependencies
+        // (WaveletProvider, WaveBus, the ActiveApiRegistry, ...) are
+        // bound in ServerMain's CHILD injector; an explicit binding in
+        // this root module makes Guice eagerly validate them at
+        // Guice.createInjector(coreSettings) and the whole server
+        // fails to boot with "No implementation for ... was bound".
+        // Servlets don't need the parent binding anyway:
+        // ServerRpcProvider.getServletModule() does
+        // serve(url).with(clazz) AND bind(clazz).in(Singleton.class)
+        // itself, inside the child injector where the deps resolve.
         bind(DarudeAuthFilter.class).in(Singleton.class);
-        bind(DarudeWaveServlet.class).in(Singleton.class);
 
         // Guice 3 has TypeListener, not Guice 4's ProvisionListener.
         // The TypeListener fires once per matching type; the inner

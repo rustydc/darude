@@ -102,13 +102,22 @@ FJ_VER="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
 [ -n "$FJ_VER" ] || FJ_VER="11.0.0"
 echo "forgejo: building version $FJ_VER"
 # Forgejo's Makefile builds web assets then the cgo backend into the
-# binary named by EXECUTABLE (defaults to `gitea`); pin it to `forgejo`
-# so the output path matches the name we copy into dist/. Override the
-# version vars (both branding prefixes) so the clean semver above is what
-# gets compiled into the binary.
-TAGS="$TAGS" make build EXECUTABLE=forgejo \
+# binary named by EXECUTABLE (still `gitea` upstream). Do NOT override
+# EXECUTABLE=forgejo: newer Makefiles ship a `forgejo` alias target
+# (`forgejo: $(EXECUTABLE)` + `ln -f $(EXECUTABLE) forgejo`), and with
+# EXECUTABLE=forgejo that alias goes circular — make drops the
+# dependency, the alias's ln recipe shadows the real build recipe, and
+# the build dies with "ln: failed to access 'forgejo'". Build under the
+# default name and copy whichever binary the ref produced into dist/.
+# Override the version vars (both branding prefixes) so the clean
+# semver above is what gets compiled into the binary.
+TAGS="$TAGS" make build \
   FORGEJO_VERSION="$FJ_VER" GITEA_VERSION="$FJ_VER"
 
-cp -f forgejo "$ROOT/dist/forgejo"
+if [ -f forgejo ]; then
+  cp -f forgejo "$ROOT/dist/forgejo"
+else
+  cp -f gitea "$ROOT/dist/forgejo"
+fi
 cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
