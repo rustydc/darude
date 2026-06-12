@@ -126,6 +126,15 @@ async fn run() -> Result<()> {
         tracing::warn!("seed: {e}");
     }
 
+    // Re-stamp content digests for already-installed packages whose
+    // bits changed since the last run (rebuilt binary, completed
+    // fetch.sh, v1→v2 digest migration). A changed digest falls off
+    // any privileged-isolation grant until re-approved — the safe
+    // direction by construction.
+    if let Err(e) = refresh_package_digests(&db, &broker, &workspace_root) {
+        tracing::warn!("digest refresh: {e}");
+    }
+
     // Command channel: HTTP handlers ask for "please start the
     // instance I just installed" without holding a direct ref to the
     // !Send supervisor.
@@ -427,6 +436,51 @@ async fn shutdown_signal() {
 /// disturbing whatever the admin already had. Pure catalog: no
 /// instances created, no grants minted, no platform-owned
 /// resources.
+/// Recompute every installed package's content digest from the bits on
+/// disk and re-stamp rows that drifted. Keeps the recorded identity (the
+/// thing privileged-isolation grants and state templates key on) in sync
+/// with reality across rebuilds and post-install fetches; the supervisor
+/// additionally re-verifies at spawn before honoring a grant, so this
+/// sweep is bookkeeping, not the enforcement point. Packages whose app
+/// dir is gone (sparse checkout) are skipped, not failed.
+fn refresh_package_digests(
+    db: &Db,
+    broker: &Broker,
+    workspace_root: &std::path::Path,
+) -> Result<()> {
+    let rows: Vec<(String, Option<String>, String)> = db.with(|c| -> Result<_> {
+        let mut stmt =
+            c.prepare("SELECT id, content_digest, source_url FROM app_packages")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })?;
+    for (package_id, recorded, source_url) in rows {
+        let Some(path) = source_url.strip_prefix("file://") else {
+            continue;
+        };
+        let app_dir = PathBuf::from(path);
+        if !app_dir.join("darude.app.yaml").is_file() {
+            continue;
+        }
+        match install::package_content_digest(workspace_root, &app_dir) {
+            Ok(actual) if recorded.as_deref() != Some(actual.as_str()) => {
+                broker.set_package_content_digest(&package_id, &actual)?;
+                tracing::info!(
+                    package = %package_id,
+                    old = recorded.as_deref().unwrap_or("<none>"),
+                    new = %actual,
+                    "content digest re-stamped"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(package = %package_id, "digest refresh: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
 fn maybe_seed_defaults(
     db: &Db,
     _broker: &Broker,

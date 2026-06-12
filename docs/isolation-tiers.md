@@ -87,6 +87,39 @@ A privileged grant references `content_digest`, not `app_packages.id` and
 not the manifest `id`. When a package updates, its digest changes, so it
 **falls off** the grant until re-approved (see ops trade-offs).
 
+### What the digest covers (v2, `dckv2:` prefix)
+
+`install::package_content_digest` hashes the manifest bytes **and** the
+resolved artifacts the manifest executes: `{{workspace}}`-substituted
+argv elements, app-dir-relative entry scripts (`./start.sh`), and a
+compose grain's compose file. (The v1 digest hashed only the manifest
+text, so a binary swapped at the same path kept its digest — and its
+grant.) Absolute host paths (`/bin/bash`, `binds:`) are platform trust,
+not package content: hashing them would make digests machine-specific,
+and their declaration is already inside the manifest bytes. A declared
+workspace artifact that doesn't exist yet (bridges install before their
+`fetch.sh` runs) digests as an explicit `missing` entry; when the bits
+arrive the digest changes.
+
+Three enforcement points keep the identity honest:
+
+- **Install** stamps the digest from the bits on disk.
+- **Startup** re-stamps every package whose bits drifted (rebuilt
+  binary, completed fetch, v1→v2 migration) — `refresh_package_digests`
+  in `main.rs`. A re-stamp silently invalidates any grant keyed on the
+  old digest: the safe direction.
+- **Spawn** is the enforcement point: before honoring a privileged
+  grant the supervisor recomputes the digest and requires it to match
+  the recorded value the grant keys on. Mismatch (bits swapped after
+  install/startup) → the grain runs under gVisor and a
+  `privileged_isolation.digest_mismatch` audit row is written.
+  Ungranted packages skip the hashing entirely.
+
+Residuals, deliberate: compose **image contents** are outside the
+digest (pin images by digest in the compose file to fold them in), and
+whatever a bridge's start script execs from its host-fetched upstream
+tree is host trust, same as before.
+
 ## Control plane: a privileged-isolation grant table
 
 Mirror the `capabilities` pattern (grant row + `revoked_at` soft-revoke +

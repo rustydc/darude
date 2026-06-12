@@ -52,13 +52,125 @@ pub struct InstalledInstance {
     pub route_host: Option<String>,
 }
 
-/// v1 package content digest: sha256 of the raw manifest. Stable and
-/// forgery-resistant for the privileged-isolation grant (an author can't
-/// claim a whitelisted digest without producing the same manifest bytes).
+/// v1 package content digest: sha256 of the raw manifest. Kept as the
+/// manifest-entry hash inside the v2 digest; no longer a package
+/// identity on its own (it never covered the bits that run).
 pub fn manifest_content_digest(raw_manifest: &str) -> String {
     let mut h = Sha256::new();
     h.update(raw_manifest.as_bytes());
     format!("sha256:{:x}", h.finalize())
+}
+
+/// v2 package content digest: sha256 over the manifest bytes AND the
+/// resolved artifacts the manifest executes — the identity a
+/// privileged-isolation grant keys on (docs/isolation-tiers.md). v1
+/// hashed only the manifest text, so a binary swapped at the same path
+/// kept its digest (and any host-kernel grant). v2 closes that: the
+/// grant binds to the bits, and the supervisor re-verifies the bits
+/// against the recorded digest before honoring a grant at spawn.
+///
+/// What's covered, per grain:
+///   - the raw manifest bytes (requires/provides/egress/permissions);
+///   - every `command` argv element that resolves to a regular file
+///     under the workspace: `{{workspace}}`-substituted paths, and
+///     relative paths resolved against the app dir (`./start.sh`);
+///   - a `compose` grain's compose file.
+///
+/// Deliberately NOT covered:
+///   - absolute host paths (`/bin/bash`, `binds:` like /etc/ssl/certs):
+///     platform trust, not package content — hashing them would make
+///     digests machine-specific. Their *declaration* is still covered
+///     via the manifest bytes.
+///   - compose image contents (pin images by digest in the compose
+///     file to fold them into this identity) and whatever a start
+///     script execs from a host-fetched upstream tree — documented
+///     residuals, the bridge/compose trust boundary.
+///
+/// A `{{workspace}}` artifact that doesn't exist yet (bridges install
+/// before their fetch.sh has run) digests as an explicit `missing`
+/// entry: install succeeds, and when the artifact appears the digest
+/// changes — re-stamped at the next startup sweep, re-reviewed for any
+/// grant. Identical bytes → identical digest, on any machine.
+pub fn package_content_digest(workspace_root: &Path, app_dir: &Path) -> Result<String> {
+    let workspace_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let app_dir = std::fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+    let manifest_path = app_dir.join("darude.app.yaml");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("read {}", manifest_path.display()))?;
+    let manifest = parse_manifest(&raw)?;
+
+    // Sorted, deduped artifact lines (grains often share a binary).
+    let mut artifacts = std::collections::BTreeSet::new();
+    for grain in &manifest.grains {
+        match &grain.runtime {
+            crate::manifest::RuntimeSpec::Command { command, .. } => {
+                for el in command {
+                    if let Some(line) = artifact_line(&workspace_root, &app_dir, el)? {
+                        artifacts.insert(line);
+                    }
+                }
+            }
+            crate::manifest::RuntimeSpec::Compose { file, .. } => {
+                // The compose file is a declared artifact: missing is
+                // recorded, not skipped.
+                if let Some(line) = file_line(&workspace_root, &app_dir.join(file), file)? {
+                    artifacts.insert(line);
+                } else {
+                    artifacts.insert(format!("artifact {file} missing"));
+                }
+            }
+        }
+    }
+
+    let mut h = Sha256::new();
+    h.update(format!("manifest {}\n", manifest_content_digest(&raw)));
+    for line in &artifacts {
+        h.update(line);
+        h.update(b"\n");
+    }
+    Ok(format!("dckv2:{:x}", h.finalize()))
+}
+
+/// One argv element's digest line, or None if it isn't package content.
+/// `{{workspace}}` elements are *declared* workspace artifacts — absent
+/// resolves to an explicit `missing` line. Bare relative elements are
+/// only hashed if they resolve to a real file under the workspace via
+/// the app dir (a flag like `-cp` simply doesn't); bare absolute paths
+/// are host/platform trust and never hashed.
+fn artifact_line(workspace_root: &Path, app_dir: &Path, element: &str) -> Result<Option<String>> {
+    let declared = element.contains("{{workspace}}");
+    let candidate = if declared {
+        PathBuf::from(element.replace("{{workspace}}", &workspace_root.to_string_lossy()))
+    } else if !element.starts_with('/') {
+        app_dir.join(element)
+    } else {
+        return Ok(None);
+    };
+    match file_line(workspace_root, &candidate, element)? {
+        Some(line) => Ok(Some(line)),
+        None if declared => Ok(Some(format!("artifact {element} missing"))),
+        None => Ok(None),
+    }
+}
+
+/// Hash one resolved candidate path if it's a regular file under the
+/// workspace (post-canonicalize, so a symlink can't smuggle bits in
+/// from outside). `label` keeps the line stable across machines: the
+/// manifest's own spelling, not the absolute host path.
+fn file_line(workspace_root: &Path, candidate: &Path, label: &str) -> Result<Option<String>> {
+    let Ok(real) = std::fs::canonicalize(candidate) else {
+        return Ok(None);
+    };
+    if !real.is_file() || !real.starts_with(workspace_root) {
+        return Ok(None);
+    }
+    let mut f = std::fs::File::open(&real)
+        .with_context(|| format!("open artifact {}", real.display()))?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)
+        .with_context(|| format!("hash artifact {}", real.display()))?;
+    Ok(Some(format!("artifact {label} sha256:{:x}", h.finalize())))
 }
 
 pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<InstalledPackage> {
@@ -88,11 +200,11 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
     }))?;
     let source_url = format!("file://{}", app_dir_abs.display());
     // Content digest: the forgery-resistant identity an admin
-    // privileged-isolation grant keys on (docs/isolation-tiers.md). v1 is
-    // the sha256 of the raw manifest, so re-installing a changed manifest
-    // produces a new digest that falls off any existing grant (re-review on
-    // change). Hashing the built grain artifacts is a stronger follow-up.
-    let content_digest = manifest_content_digest(&raw);
+    // privileged-isolation grant keys on (docs/isolation-tiers.md).
+    // v2 covers manifest + resolved artifacts, so a changed manifest OR
+    // a changed binary produces a new digest that falls off any
+    // existing grant (re-review on change).
+    let content_digest = package_content_digest(workspace_root, &app_dir_abs)?;
     db.with(|c| -> Result<()> {
         c.execute(
             "INSERT INTO app_packages (
@@ -538,6 +650,81 @@ mod tests {
         assert!(a.starts_with("sha256:"));
         // Any change yields a different digest → falls off existing grants.
         assert_ne!(a, manifest_content_digest("id: foo\nversion: 2\n"));
+    }
+
+    /// Build a throwaway workspace: ws/app/darude.app.yaml with the
+    /// given runtime block, plus any extra files. Returns the
+    /// workspace root (app dir is `<root>/app`).
+    fn digest_fixture(runtime_yaml: &str, files: &[(&str, &str)]) -> PathBuf {
+        let ws = std::env::temp_dir().join(format!("darude-digest-{}", Uuid::new_v4()));
+        let app = ws.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("darude.app.yaml"),
+            format!("id: dig\nname: Dig\nversion: 0.0.0\n{runtime_yaml}"),
+        )
+        .unwrap();
+        for (rel, content) in files {
+            let p = ws.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        ws
+    }
+
+    /// The v2 digest covers the resolved binary: same manifest, swapped
+    /// bits → different digest (the v1 hole this closes).
+    #[test]
+    fn package_digest_covers_workspace_binary() {
+        let runtime = "runtime: { type: command, command: [\"{{workspace}}/bin/app\"] }\n";
+        let ws = digest_fixture(runtime, &[("bin/app", "binary v1")]);
+        let app = ws.join("app");
+        let a = package_content_digest(&ws, &app).unwrap();
+        assert!(a.starts_with("dckv2:"));
+        // Identical bytes → identical digest.
+        assert_eq!(a, package_content_digest(&ws, &app).unwrap());
+        // Swap the binary, manifest unchanged → digest moves.
+        std::fs::write(ws.join("bin/app"), "binary v2 (evil)").unwrap();
+        assert_ne!(a, package_content_digest(&ws, &app).unwrap());
+    }
+
+    /// App-dir-relative argv elements (`./start.sh`, the bridge shape)
+    /// are covered; absolute host paths (`/bin/bash`) are not hashed,
+    /// so the digest is machine-independent.
+    #[test]
+    fn package_digest_covers_relative_entry_script() {
+        let runtime = "runtime: { type: command, command: [/bin/bash, ./start.sh] }\n";
+        let ws = digest_fixture(runtime, &[("app/start.sh", "echo v1")]);
+        let app = ws.join("app");
+        let a = package_content_digest(&ws, &app).unwrap();
+        std::fs::write(app.join("start.sh"), "echo v2").unwrap();
+        assert_ne!(a, package_content_digest(&ws, &app).unwrap());
+    }
+
+    /// A declared `{{workspace}}` artifact that doesn't exist yet
+    /// (bridges install before fetch.sh runs) digests as `missing`
+    /// rather than failing install — and the digest changes when the
+    /// artifact appears, so a grant can't predate the bits.
+    #[test]
+    fn package_digest_records_missing_declared_artifact() {
+        let runtime = "runtime: { type: command, command: [\"{{workspace}}/bin/notyet\"] }\n";
+        let ws = digest_fixture(runtime, &[]);
+        let app = ws.join("app");
+        let a = package_content_digest(&ws, &app).unwrap();
+        std::fs::create_dir_all(ws.join("bin")).unwrap();
+        std::fs::write(ws.join("bin/notyet"), "fetched").unwrap();
+        assert_ne!(a, package_content_digest(&ws, &app).unwrap());
+    }
+
+    /// Compose grains: the compose file is the covered artifact.
+    #[test]
+    fn package_digest_covers_compose_file() {
+        let runtime = "runtime:\n  type: compose\n  file: ./docker-compose.yml\n  ingress: { service: web, port: 80 }\n";
+        let ws = digest_fixture(runtime, &[("app/docker-compose.yml", "services: {}")]);
+        let app = ws.join("app");
+        let a = package_content_digest(&ws, &app).unwrap();
+        std::fs::write(app.join("docker-compose.yml"), "services: { web: {} }").unwrap();
+        assert_ne!(a, package_content_digest(&ws, &app).unwrap());
     }
 
     #[test]

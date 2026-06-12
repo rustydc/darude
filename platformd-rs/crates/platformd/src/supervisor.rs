@@ -496,6 +496,47 @@ impl Supervisor {
         {
             let digest = self.broker.content_digest_for_package(&row.package_id)?;
             let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
+            // A grant binds to the BITS, not the package row: before
+            // honoring one, recompute the digest from disk and require
+            // it to match the recorded value the grant keys on. An
+            // artifact swapped after install (or a digest that can't
+            // be recomputed at all) drops the grain to gVisor — the
+            // fail-safe class — and leaves an audit row. Ungranted
+            // packages skip the hashing entirely.
+            let granted = match (granted, digest.as_deref()) {
+                (Some(tier), Some(recorded)) => {
+                    let app_dir_abs = self.workspace_root.join(&app_dir_rel);
+                    match crate::install::package_content_digest(&self.workspace_root, &app_dir_abs)
+                    {
+                        Ok(actual) if actual == recorded => Some(tier),
+                        outcome => {
+                            let error = match outcome {
+                                Ok(actual) => format!(
+                                    "package bits changed since install: recorded {recorded}, on disk {actual}"
+                                ),
+                                Err(e) => format!("digest recompute failed: {e:#}"),
+                            };
+                            tracing::warn!(
+                                instance = %row.id,
+                                package = %row.package_id,
+                                %error,
+                                "privileged grant not honored; running under gVisor"
+                            );
+                            let _ = self.broker.audit(&darude_broker::AuditInput {
+                                caretaker_id: row.package_id.clone(),
+                                subject_id: recorded.to_string(),
+                                session_id: None,
+                                interface: Some(tier),
+                                operation: "privileged_isolation.digest_mismatch".to_string(),
+                                status: darude_broker::AuditStatus::Error,
+                                error: Some(error),
+                            });
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
             TrustClass::from_grant(granted.as_deref())
         } else {
             // Legacy: every grain runs host-kernel (bwrap / podman), unchanged.
