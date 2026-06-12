@@ -1,0 +1,77 @@
+diff --git a/models/user/avatar.go b/models/user/avatar.go
+index 5180e4e..27d8a83 100644
+--- a/models/user/avatar.go
++++ b/models/user/avatar.go
+@@ -67,31 +67,12 @@ func (u *User) AvatarLinkWithSize(ctx context.Context, size int) string {
+ 		return avatars.DefaultAvatarLink()
+ 	}
+ 
+-	useLocalAvatar := false
+-	autoGenerateAvatar := false
+-
+-	disableGravatar := setting.Config().Picture.DisableGravatar.Value(ctx)
+-
+-	switch {
+-	case u.UseCustomAvatar:
+-		useLocalAvatar = true
+-	case disableGravatar, setting.OfflineMode:
+-		useLocalAvatar = true
+-		autoGenerateAvatar = true
+-	}
+-
+-	if useLocalAvatar {
+-		if u.Avatar == "" && autoGenerateAvatar {
+-			if err := GenerateRandomAvatar(ctx, u); err != nil {
+-				log.Error("GenerateRandomAvatar: %v", err)
+-			}
+-		}
+-		if u.Avatar == "" {
+-			return avatars.DefaultAvatarLink()
+-		}
+-		return avatars.GenerateUserResizedAvatarLink(u.Avatar, size)
+-	}
+-	return avatars.GenerateEmailAvatarFastLink(ctx, u.AvatarEmail, size)
++	// darude: every user's avatar is served by the platform, addressed by
++	// handle (= LowerName, what the platform auto-provisions from
++	// X-Darude-Username). The grain never handles the bytes — platformd
++	// intercepts the reserved /_darude/ path and serves them. ctx and size
++	// are unused: the platform serves one image and the page sizes it.
++	return darudeAvatarLink(u)
+ }
+ 
+ // AvatarLink returns the full avatar link with http host
+diff --git a/models/user/darude_avatar.go b/models/user/darude_avatar.go
+new file mode 100644
+index 0000000..9999718
+--- /dev/null
++++ b/models/user/darude_avatar.go
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++//
++// darude: platform-served user avatars.
++//
++// A Forgejo grain renders many users' avatars per page (commit authors, issue
++// participants, the collaborator list), but it only knows each user by the
++// handle the platform auto-provisions from X-Darude-Username — it has no
++// platform user-id for them, and couldn't derive one (it's a salted one-way
++// hash the platform holds). So avatars are addressed by handle: the platform
++// serves the image (the user's upload, else generated initials) at
++// /_darude/avatar/by-handle/<handle>.webp.
++//
++// The grain never handles the bytes: platformd's reverse proxy intercepts that
++// reserved /_darude/ path and serves them itself, so the user's browser fetches
++// them directly. Forgejo keys every user on the global handle via reverse-proxy
++// auth, so a handle-addressed avatar URL is consistent with how it operates.
++
++package user
++
++import "net/url"
++
++// darudeAvatarBase is the platform path that serves user avatars by handle.
++const darudeAvatarBase = "/_darude/avatar/by-handle/"
++
++// darudeAvatarLink returns the platform avatar URL for u, addressed by the
++// handle the platform auto-provisioned the account from (= LowerName).
++func darudeAvatarLink(u *User) string {
++	return darudeAvatarBase + url.PathEscape(u.LowerName) + ".webp"
++}

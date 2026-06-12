@@ -1,0 +1,27 @@
+diff --git a/server/router/api/v1/user_service.go b/server/router/api/v1/user_service.go
+index 0d1a040..9221467 100644
+--- a/server/router/api/v1/user_service.go
++++ b/server/router/api/v1/user_service.go
+@@ -1226,16 +1226,12 @@ func convertUserFromStore(user *store.User, viewer *store.User) *v1pb.User {
+ 	if canViewerAccessUserEmail(viewer, user) {
+ 		userpb.Email = user.Email
+ 	}
+-	// Use the avatar URL instead of raw base64 image data to reduce the response size.
+-	if user.AvatarURL != "" {
+-		// Check if avatar url is base64 format.
+-		_, _, err := extractImageInfo(user.AvatarURL)
+-		if err == nil {
+-			userpb.AvatarUrl = fmt.Sprintf("/file/%s/avatar", userpb.Name)
+-		} else {
+-			userpb.AvatarUrl = user.AvatarURL
+-		}
+-	}
++	// darude: serve every avatar from the platform, addressed by handle (=
++	// the username the platform auto-provisions from X-Darude-Username).
++	// platformd intercepts /_darude/avatar/ and serves the image (the user's
++	// upload, else generated initials), so memos never handles the bytes. The
++	// handle is [a-z0-9_-], already URL-safe.
++	userpb.AvatarUrl = "/_darude/avatar/by-handle/" + user.Username + ".webp"
+ 	return userpb
+ }
+ 

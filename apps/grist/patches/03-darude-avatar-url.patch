@@ -1,0 +1,24 @@
+diff --git a/app/client/ui/UserImage.ts b/app/client/ui/UserImage.ts
+index 59e7d91..2842f86 100644
+--- a/app/client/ui/UserImage.ts
++++ b/app/client/ui/UserImage.ts
+@@ -25,8 +25,17 @@ export function createUserImage(user: User, size: Size, ...args: DomElementArg[]
+       } else if (!user || user.anonymous) {
+         yield cssUserImage.cls("-anon");
+       } else {
+-        if (user.picture) {
+-          yield cssUserPicture({ src: user.picture }, dom.on("error", (ev, el) => dom.hideElem(el, true)));
++        // darude: serve every avatar from the platform, addressed by handle
++        // (= user.email, which the forward-auth header X-Darude-Username sets
++        // to the bare handle). platformd intercepts /_darude/avatar/ and serves
++        // the image (the user's upload, else generated initials), so grist
++        // never handles the bytes. On a load error the <img> hides itself,
++        // falling back to the initials rendered just below.
++        const darudeAvatar = user.email
++          ? `/_darude/avatar/by-handle/${encodeURIComponent(user.email)}.webp`
++          : user.picture;
++        if (darudeAvatar) {
++          yield cssUserPicture({ src: darudeAvatar }, dom.on("error", (ev, el) => dom.hideElem(el, true)));
+         }
+         yield dom.style("background-color", pickColor(user));
+         const initials = getInitials(user);

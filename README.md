@@ -118,6 +118,15 @@ by a small Rust `*-bridge`):
     grains), derived from a server salt + instance id + user id.
   - `X-Darude-Username`, `X-Darude-Display-Name`,
     `X-Darude-Permissions`, `X-Darude-Tab-Id`.
+  - **Avatars** need no header: a grain embeds
+    `<img src="/_darude/avatar/{X-Darude-User-Id}.webp">`. The proxy
+    intercepts that reserved path and serves the image itself (uploaded
+    bytes, else generated initials), so the grain process never receives
+    the request — it can't hash the pixels to re-link a user across grains,
+    and because the id is per-instance the URLs don't correlate either.
+    Users manage their avatar from the shell; storage is in the control
+    plane, never an external URL (which would leak the viewer's IP and the
+    grain's existence to a third party).
 - **Per-grain subdomain isolation.** Each grain with HTTP routes gets a
   hostname slug; a separate HMAC-signed `darude_grain` cookie is handed
   off via a brief shell→grain dance, so a compromised grain server can't

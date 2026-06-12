@@ -177,6 +177,128 @@ pub fn count_admins(db: &Db) -> Result<i64> {
     })
 }
 
+// --- avatars -----------------------------------------------------------
+//
+// Stored in the control plane and served by platformd; see
+// migrations/0025_user_avatars.sql for why we don't keep an external URL.
+
+/// Content types we accept for an avatar upload, paired with the leading
+/// magic bytes we sniff to confirm the body matches its declared type (a
+/// declared content-type alone is attacker-controlled).
+pub const AVATAR_MAX_BYTES: usize = 512 * 1024;
+
+pub fn avatar_content_type(declared: &str, bytes: &[u8]) -> Option<&'static str> {
+    let declared = declared.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let sniffed = sniff_image(bytes)?;
+    // Only accept when the sniffed type matches what the caller claimed, so
+    // a mislabelled body is rejected rather than silently re-typed.
+    if declared == sniffed {
+        Some(sniffed)
+    } else {
+        None
+    }
+}
+
+fn sniff_image(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+pub fn set_user_avatar(db: &Db, user_id: &str, content_type: &str, bytes: &[u8]) -> Result<()> {
+    let now = wall_clock_millis();
+    db.with(|c| -> Result<()> {
+        c.execute(
+            "INSERT INTO user_avatars (user_id, content_type, bytes, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+               content_type = excluded.content_type,
+               bytes = excluded.bytes,
+               updated_at = excluded.updated_at",
+            params![user_id, content_type, bytes, now],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn delete_user_avatar(db: &Db, user_id: &str) -> Result<()> {
+    db.with(|c| -> Result<()> {
+        c.execute("DELETE FROM user_avatars WHERE user_id = ?1", params![user_id])?;
+        Ok(())
+    })
+}
+
+pub fn get_user_avatar(db: &Db, user_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+    db.with(|c| -> Result<Option<(String, Vec<u8>)>> {
+        let res = c
+            .query_row(
+                "SELECT content_type, bytes FROM user_avatars WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .ok();
+        Ok(res)
+    })
+}
+
+/// `updated_at` for a single user's avatar, or None if they have none. Used
+/// to populate `avatar_updated_at` in API responses (a cache-buster for the
+/// shell and a "has avatar?" signal so it can fall back to initials).
+pub fn get_avatar_updated_at(db: &Db, user_id: &str) -> Result<Option<i64>> {
+    db.with(|c| -> Result<Option<i64>> {
+        let res = c
+            .query_row(
+                "SELECT updated_at FROM user_avatars WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok();
+        Ok(res)
+    })
+}
+
+/// Bulk variant for the admin user list — one query instead of N.
+pub fn avatar_updated_map(db: &Db) -> Result<std::collections::HashMap<String, i64>> {
+    db.with(|c| -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = c.prepare("SELECT user_id, updated_at FROM user_avatars")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (id, ts) = r?;
+            out.insert(id, ts);
+        }
+        Ok(out)
+    })
+}
+
+/// Invert an opaque per-instance user id back to a real user id. The id is a
+/// one-way hash (`compute_app_user_id`), so there is nothing to look up — we
+/// recompute it over each user for this instance and match. O(users), which
+/// is fine at this scale and keeps the mapping stateless.
+pub fn resolve_app_user_id(
+    db: &Db,
+    server_salt: &str,
+    instance_id: &str,
+    opaque_id: &str,
+) -> Result<Option<String>> {
+    for u in list_users(db)? {
+        if compute_app_user_id(server_salt, instance_id, &u.id) == opaque_id {
+            return Ok(Some(u.id));
+        }
+    }
+    Ok(None)
+}
+
 fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
     Ok(UserRow {
         id: r.get(0)?,
@@ -244,6 +366,48 @@ mod tests {
         let db = Db::memory().unwrap();
         assert!(create_user(&db, "a", "A", "hunter2hunter2", false).is_err());
         assert!(create_user(&db, "Alice!", "A", "hunter2hunter2", false).is_err());
+    }
+
+    #[test]
+    fn avatar_roundtrip_and_resolve() {
+        let db = Db::memory().unwrap();
+        let u = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        assert!(get_user_avatar(&db, &u.id).unwrap().is_none());
+        assert!(get_avatar_updated_at(&db, &u.id).unwrap().is_none());
+
+        let png = b"\x89PNG\r\n\x1a\nfake-body";
+        set_user_avatar(&db, &u.id, "image/png", png).unwrap();
+        let (ct, bytes) = get_user_avatar(&db, &u.id).unwrap().unwrap();
+        assert_eq!(ct, "image/png");
+        assert_eq!(bytes, png);
+        assert!(get_avatar_updated_at(&db, &u.id).unwrap().is_some());
+        assert_eq!(avatar_updated_map(&db).unwrap().len(), 1);
+
+        // Opaque per-instance id round-trips back to the real user, and a
+        // foreign id resolves to nobody.
+        let opaque = compute_app_user_id("salt", "inst-1", &u.id);
+        assert_eq!(
+            resolve_app_user_id(&db, "salt", "inst-1", &opaque).unwrap(),
+            Some(u.id.clone())
+        );
+        assert_eq!(resolve_app_user_id(&db, "salt", "inst-1", "nope").unwrap(), None);
+        // Same user, different instance → different opaque id, so an id minted
+        // for inst-1 does not resolve under inst-2 (unlinkability holds).
+        assert_eq!(resolve_app_user_id(&db, "salt", "inst-2", &opaque).unwrap(), None);
+
+        delete_user_avatar(&db, &u.id).unwrap();
+        assert!(get_user_avatar(&db, &u.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn avatar_content_type_sniffs_and_rejects_mismatch() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        assert_eq!(avatar_content_type("image/png", png), Some("image/png"));
+        // Declared type must match the sniffed bytes.
+        assert_eq!(avatar_content_type("image/jpeg", png), None);
+        // Unknown/again non-image body is rejected outright.
+        assert_eq!(avatar_content_type("image/png", b"<svg>"), None);
+        assert_eq!(avatar_content_type("image/webp", b"RIFF\0\0\0\0WEBPmore"), Some("image/webp"));
     }
 
     #[test]

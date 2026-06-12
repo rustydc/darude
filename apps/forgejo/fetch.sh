@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Fetch + patch + build Forgejo from source.
 #
-# We build from source (not a release binary) for one darude patch
-# (patches/0001-darude-grain-authz.patch) that teaches Forgejo's
-# reverse-proxy auth to reconcile each accessor's repo collaborator role
-# from the trusted X-Darude-Permissions header — turning a darude
-# grain-share into a real repo grant (read→read collaborator, write→write).
+# We build from source (not a release binary) for two darude patches:
+#   - patches/0001-darude-grain-authz.patch teaches Forgejo's reverse-proxy
+#     auth to reconcile each accessor's repo collaborator role from the
+#     trusted X-Darude-Permissions header — turning a darude grain-share into
+#     a real repo grant (read→read collaborator, write→write).
+#   - patches/0002-darude-avatar-url.patch serves every user's avatar from the
+#     platform, addressed by handle (/_darude/avatar/by-handle/<handle>.webp),
+#     so the grain never handles avatar bytes — platformd intercepts that
+#     reserved path and serves the image (upload, else generated initials).
 # AUTHENTICATION itself needs no patch: Forgejo natively trusts a
 # configurable forward-auth header on the web UI AND the API (start.sh
 # wires REVERSE_PROXY_AUTHENTICATION_USER=X-Darude-Username +
@@ -33,6 +37,9 @@ REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
 REF="${FORGEJO_REF:-forgejo}"
 SRC="dist/forgejo-src"
 PATCH="$(pwd)/patches/0001-darude-grain-authz.patch"
+# Serve every user's avatar from the platform (by handle) instead of
+# Gravatar/uploads; see patches/0002-darude-avatar-url.patch.
+PATCH2="$(pwd)/patches/0002-darude-avatar-url.patch"
 # sqlite: single-file DB, no separate server (grain-per-repo is small).
 # bindata: embed web assets so the binary is self-contained.
 TAGS="${FORGEJO_TAGS:-sqlite sqlite_unlock_notify bindata timetzdata}"
@@ -55,19 +62,23 @@ fi
 
 cd "$SRC"
 
-# Apply our patch (idempotent — git apply --check first).
-if git apply --check "$PATCH" 2>/dev/null; then
-  echo "forgejo: applying darude-grain-authz patch..."
-  git apply "$PATCH"
-else
-  if grep -q 'reconcileDarudeGrainAccess' services/auth/method/reverseproxy.go 2>/dev/null; then
-    echo "forgejo: patch already applied; continuing."
+# Apply our patches (idempotent — git apply --check first, then a marker
+# grep so a re-run over an already-patched tree is a no-op).
+apply_patch() { # <patch-file> <marker-grep-file> <marker-symbol>
+  local patch="$1" marker_file="$2" marker="$3"
+  if git apply --check "$patch" 2>/dev/null; then
+    echo "forgejo: applying $(basename "$patch")..."
+    git apply "$patch"
+  elif grep -q "$marker" "$marker_file" 2>/dev/null; then
+    echo "forgejo: $(basename "$patch") already applied; continuing."
   else
-    echo "forgejo: patch did not apply cleanly. Probably needs a re-roll" >&2
-    echo "forgejo: against the current Forgejo ref ($REF)." >&2
+    echo "forgejo: $(basename "$patch") did not apply cleanly. Probably needs" >&2
+    echo "forgejo: a re-roll against the current Forgejo ref ($REF)." >&2
     exit 1
   fi
-fi
+}
+apply_patch "$PATCH" services/auth/method/reverseproxy.go reconcileDarudeGrainAccess
+apply_patch "$PATCH2" models/user/avatar.go darudeAvatarLink
 
 echo "forgejo: building (TAGS=\"$TAGS\") — frontend + backend, this is slow..."
 mkdir -p .gocache .gomodcache

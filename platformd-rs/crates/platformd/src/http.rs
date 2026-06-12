@@ -225,10 +225,12 @@ fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
     get_user_by_id(&state.db, &session.user_id).ok().flatten()
 }
 
-fn sanitize_user(u: &UserRow) -> serde_json::Value {
+fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Value {
     // Field names are snake_case to match the shell HTML's reads
     // (me.is_admin, me.display_name, u.created_at, etc. in
-    // shell/index.html).
+    // shell/index.html). `avatar_updated_at` is null when the user has no
+    // avatar (the shell renders initials in that case); when set it doubles
+    // as a cache-buster for the /api/.../avatar image URL.
     serde_json::json!({
         "id": u.id,
         "handle": u.handle,
@@ -236,6 +238,7 @@ fn sanitize_user(u: &UserRow) -> serde_json::Value {
         "is_admin": u.is_admin,
         "is_anonymous": u.is_anonymous,
         "created_at": u.created_at,
+        "avatar_updated_at": avatar_updated_at,
     })
 }
 
@@ -330,7 +333,11 @@ async fn route_login_post(
     let next = sanitize_next_path(body.next.as_deref()).unwrap_or_else(|| "/shell/".to_string());
     let mut resp = json(
         StatusCode::OK,
-        serde_json::json!({ "ok": true, "user": sanitize_user(&u), "next": next }),
+        serde_json::json!({
+            "ok": true,
+            "user": sanitize_user(&u, crate::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten()),
+            "next": next,
+        }),
     );
     resp.headers_mut()
         .insert("set-cookie", session_cookie(&session.id));
@@ -393,7 +400,7 @@ async fn route_setup_post(
     };
     let mut resp = json(
         StatusCode::OK,
-        serde_json::json!({ "ok": true, "user": sanitize_user(&user) }),
+        serde_json::json!({ "ok": true, "user": sanitize_user(&user, None) }),
     );
     resp.headers_mut()
         .insert("set-cookie", session_cookie(&session.id));
@@ -422,9 +429,200 @@ async fn route_signup_post(
 
 async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match session_user(&state, &headers) {
-        Some(u) => json(StatusCode::OK, sanitize_user(&u)),
+        Some(u) => {
+            let av = crate::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
+            json(StatusCode::OK, sanitize_user(&u, av))
+        }
         None => err(StatusCode::UNAUTHORIZED, "not logged in"),
     }
+}
+
+// --- avatars -----------------------------------------------------------
+//
+// Stored bytes are served by these handlers; nothing points at a third
+// party. The shell hits /api/me/avatar and /api/users/:id/avatar with the
+// real user id over an authed session; grains embed
+// /_darude/avatar/{opaque-id}.webp, intercepted in the proxy paths below so
+// the grain process never sees the bytes (see serve_grain_avatar).
+
+fn avatar_bytes_response(content_type: &str, bytes: Vec<u8>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", content_type)
+        // Capability URL, per-user content: keep it out of shared caches and
+        // short-lived so an avatar change shows up quickly.
+        .header("cache-control", "private, max-age=60")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+fn avatar_svg_response(svg: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "image/svg+xml; charset=utf-8")
+        .header("cache-control", "private, max-age=60")
+        .body(Body::from(svg))
+        .unwrap()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Up to two uppercase initials from a display name (first + last word).
+fn initials_of(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let mut out = String::new();
+    if let Some(c) = words.first().and_then(|w| w.chars().next()) {
+        out.extend(c.to_uppercase());
+    }
+    if words.len() > 1 {
+        if let Some(c) = words.last().and_then(|w| w.chars().next()) {
+            out.extend(c.to_uppercase());
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}
+
+/// A deterministic initials avatar. `seed` drives the background hue; for the
+/// grain path we pass the opaque per-instance id so the generated color stays
+/// per-instance and uncorrelatable, never the real user id.
+fn initials_avatar_svg(name: &str, seed: &str) -> String {
+    let initials = xml_escape(&initials_of(name));
+    let mut h: u32 = 0;
+    for b in seed.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    let hue = h % 360;
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80"><rect width="80" height="80" fill="hsl({hue},52%,45%)"/><text x="40" y="40" dy=".35em" fill="#fff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="32" font-weight="600" text-anchor="middle">{initials}</text></svg>"##
+    )
+}
+
+async fn route_api_me_avatar_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    match crate::users::get_user_avatar(&state.db, &user.id) {
+        Ok(Some((ct, bytes))) => avatar_bytes_response(&ct, bytes),
+        _ => err(StatusCode::NOT_FOUND, "no avatar"),
+    }
+}
+
+async fn route_api_me_avatar_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let declared = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = match axum::body::to_bytes(req.into_body(), crate::users::AVATAR_MAX_BYTES).await {
+        Ok(b) => b,
+        // Over the limit (or a read error) — to_bytes caps at the limit.
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
+    };
+    let Some(ct) = crate::users::avatar_content_type(&declared, &bytes) else {
+        return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
+    };
+    if let Err(e) = crate::users::set_user_avatar(&state.db, &user.id, ct, &bytes) {
+        tracing::error!("set avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "store avatar");
+    }
+    let av = crate::users::get_avatar_updated_at(&state.db, &user.id).ok().flatten();
+    json(StatusCode::OK, sanitize_user(&user, av))
+}
+
+async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(e) = crate::users::delete_user_avatar(&state.db, &user.id) {
+        tracing::error!("delete avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "delete avatar");
+    }
+    json(StatusCode::OK, sanitize_user(&user, None))
+}
+
+/// Any logged-in member may view another member's avatar (avatars aren't
+/// secret within the platform). 404 when none — the shell knows from
+/// `avatar_updated_at` and renders initials client-side instead.
+async fn route_api_user_avatar_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    match crate::users::get_user_avatar(&state.db, &id) {
+        Ok(Some((ct, bytes))) => avatar_bytes_response(&ct, bytes),
+        _ => err(StatusCode::NOT_FOUND, "no avatar"),
+    }
+}
+
+/// Serve a grain-embedded avatar, called by the proxy instead of forwarding
+/// to the grain (so the grain never sees the bytes). Two keying schemes share
+/// the `_darude/avatar/` prefix:
+///
+///   * `{opaque}.ext` — the per-instance `X-Darude-User-Id`. Used by isolated
+///     grains (e.g. basic-chat); the URL is per-instance, so it doesn't
+///     correlate the same user across grains.
+///   * `by-handle/{handle}.ext` — keyed on the global login handle. Used by
+///     identity-bearing bridge apps (forgejo, memos, …) whose upstream only
+///     knows users by the handle it auto-provisioned from `X-Darude-Username`,
+///     and which already operate on that global handle — so a stable, globally
+///     correlatable avatar URL is consistent with how those apps work. Don't
+///     emit this from an isolated grain: any grain can request it, so it
+///     trades away the per-instance unlinkability the opaque form gives.
+fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Response {
+    if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
+        let handle = handle_seg.split('.').next().unwrap_or("");
+        return match crate::users::get_user_by_handle(&state.db, handle) {
+            Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name, handle),
+            // Unknown handle → neutral generated avatar (no name leak), so a
+            // stale reference still renders rather than breaking the image.
+            _ => avatar_svg_response(initials_avatar_svg("?", handle)),
+        };
+    }
+    let opaque = seg.split('.').next().unwrap_or("");
+    match crate::users::resolve_app_user_id(&state.db, &state.server_salt, instance_id, opaque) {
+        Ok(Some(user_id)) => {
+            let name = crate::users::get_user_by_id(&state.db, &user_id)
+                .ok()
+                .flatten()
+                .map(|u| u.display_name)
+                .unwrap_or_else(|| "?".to_string());
+            // Seed initials color with the opaque (per-instance) id, never the
+            // real user id.
+            serve_user_avatar_or_initials(state, &user_id, &name, opaque)
+        }
+        // Unknown/foreign id: a neutral generated avatar (reveals no name) so
+        // a stale embed still renders rather than 404-ing into a broken image.
+        _ => avatar_svg_response(initials_avatar_svg("?", opaque)),
+    }
+}
+
+/// The uploaded avatar for `user_id`, else a generated initials SVG from
+/// `name`. `seed` drives the initials background color.
+fn serve_user_avatar_or_initials(
+    state: &AppState,
+    user_id: &str,
+    name: &str,
+    seed: &str,
+) -> Response {
+    if let Ok(Some((ct, bytes))) = crate::users::get_user_avatar(&state.db, user_id) {
+        return avatar_bytes_response(&ct, bytes);
+    }
+    avatar_svg_response(initials_avatar_svg(name, seed))
 }
 
 // --- App construction --------------------------------------------------------
@@ -482,6 +680,12 @@ async fn route_app_proxy(
     // the grain netns. The proxy must never forward an external
     // request into that namespace; the per-app servlet defends in
     // depth, but blocking here keeps the surface unambiguous.
+    // ...except the avatar endpoint, which the platform serves itself (the
+    // grain never sees the bytes — see serve_grain_avatar). No auth: the
+    // opaque id in the URL is an unguessable per-instance capability.
+    if let Some(seg) = rest.strip_prefix("_darude/avatar/") {
+        return serve_grain_avatar(&state, &instance_id, seg);
+    }
     if rest.starts_with("_darude/") || rest == "_darude" {
         return err(StatusCode::NOT_FOUND, "not found");
     }
@@ -1349,7 +1553,11 @@ async fn route_api_users_get(
             return err(StatusCode::INTERNAL_SERVER_ERROR, "list users");
         }
     };
-    let arr: Vec<serde_json::Value> = users.iter().map(sanitize_user).collect();
+    let avatars = crate::users::avatar_updated_map(&state.db).unwrap_or_default();
+    let arr: Vec<serde_json::Value> = users
+        .iter()
+        .map(|u| sanitize_user(u, avatars.get(&u.id).copied()))
+        .collect();
     json(StatusCode::OK, serde_json::Value::Array(arr))
 }
 
@@ -1550,7 +1758,7 @@ async fn route_api_users_post(
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    json(StatusCode::OK, sanitize_user(&new_user))
+    json(StatusCode::OK, sanitize_user(&new_user, None))
 }
 
 // --- admin: isolation tiers (the host-kernel sandbox whitelist) --------
@@ -1909,7 +2117,7 @@ async fn route_signup_with_token(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
-            "user": sanitize_user(&new_user),
+            "user": sanitize_user(&new_user, None),
             "routeUrl": route_url,
         }),
     );
@@ -2266,8 +2474,16 @@ async fn route_grain_subdomain(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
-    // Reserved app-internal namespace; see route_app_proxy for context.
-    if req.uri().path().starts_with("/_darude/") {
+    // Reserved app-internal namespace; see route_app_proxy for context. The
+    // avatar endpoint is the one exception — let it through to be served by
+    // the platform below, once we've resolved which grain (and thus which
+    // instance id) the request is for.
+    let avatar_seg = req
+        .uri()
+        .path()
+        .strip_prefix("/_darude/avatar/")
+        .map(|s| s.to_string());
+    if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() {
         return err(StatusCode::NOT_FOUND, "not found");
     }
     let host = req
@@ -2291,6 +2507,12 @@ async fn route_grain_subdomain(
         );
         return err(StatusCode::NOT_FOUND, "no such grain");
     };
+    // Avatar served by the platform — no grain cookie required (the opaque id
+    // is an unguessable per-instance capability), and the grain process never
+    // receives the request.
+    if let Some(seg) = avatar_seg {
+        return serve_grain_avatar(&state, &entry.instance_id, &seg);
+    }
     // Read grain cookie.
     let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
     let payload = cookies
@@ -2891,6 +3113,13 @@ pub fn build_router(state: AppState) -> Router {
         // API.
         .route("/healthz", get(route_healthz))
         .route("/api/me", get(route_api_me))
+        .route(
+            "/api/me/avatar",
+            get(route_api_me_avatar_get)
+                .put(route_api_me_avatar_put)
+                .delete(route_api_me_avatar_delete),
+        )
+        .route("/api/users/:id/avatar", get(route_api_user_avatar_get))
         .route("/api/instances", get(route_api_instances))
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
@@ -3308,6 +3537,176 @@ mod tests {
         let r = app.oneshot(req).await.unwrap();
         assert_eq!(r.status(), 302);
         assert_eq!(r.headers().get("location").unwrap(), "/setup");
+    }
+
+    fn login_token(state: &AppState, handle: &str, password: &str) -> String {
+        let s = crate::auth::create_session(
+            &state.db,
+            &crate::users::get_user_by_handle(&state.db, handle).unwrap().unwrap().id,
+            None,
+        )
+        .unwrap();
+        // create_session returns the session row; the cookie value is its id.
+        s.id
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-fake-png-body-bytes";
+
+    #[tokio::test]
+    async fn avatar_upload_serve_and_grain_intercept() {
+        let state = test_state();
+        let user = create_user(&state.db, "alice", "Alice Wonder", "hunter2hunter2", true).unwrap();
+        let token = login_token(&state, "alice", "hunter2hunter2");
+        let cookie = format!("{SESSION_COOKIE_NAME}={token}");
+
+        // Before upload, /api/me reports no avatar.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(v["avatar_updated_at"].is_null());
+
+        // Upload a PNG.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/me/avatar")
+                    .header("cookie", &cookie)
+                    .header("content-type", "image/png")
+                    .body(Body::from(PNG))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(v["avatar_updated_at"].is_i64(), "avatar_updated_at now set");
+
+        // A mislabelled body is rejected (declared jpeg, bytes are png).
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/me/avatar")
+                    .header("cookie", &cookie)
+                    .header("content-type", "image/jpeg")
+                    .body(Body::from(PNG))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+
+        // GET serves the stored bytes with the right content type.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me/avatar")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("content-type").unwrap(), "image/png");
+        let got = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&got[..], PNG);
+
+        // Unauthenticated GET is rejected.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(Request::builder().uri("/api/me/avatar").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // The grain-facing serving path: a request for the user's opaque id on
+        // some instance returns the same bytes, never forwarding to a grain.
+        let opaque = crate::users::compute_app_user_id(&state.server_salt, "inst-xyz", &user.id);
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
+        let got = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&got[..], PNG);
+
+        // An unknown opaque id falls back to a generated SVG, not a 404, so a
+        // stale embed never shows a broken image.
+        let resp = serve_grain_avatar(&state, "inst-xyz", "totally-unknown.webp");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "image/svg+xml; charset=utf-8"
+        );
+
+        // The handle-keyed form (used by identity-bearing bridge apps like
+        // forgejo) resolves by global login handle, independent of instance.
+        let resp = serve_grain_avatar(&state, "any-instance", "by-handle/alice.webp");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
+        let got = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&got[..], PNG);
+        // Unknown handle → generated initials, not a 404.
+        let resp = serve_grain_avatar(&state, "any-instance", "by-handle/nobody.webp");
+        assert_eq!(resp.status(), 200);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("image/svg+xml"));
+
+        // DELETE removes it; afterwards a resolvable user with no upload also
+        // gets generated initials.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/me/avatar")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        assert_eq!(resp.status(), 200);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("image/svg+xml"));
+    }
+
+    #[test]
+    fn initials_and_svg_escape() {
+        assert_eq!(initials_of("Alice Wonder"), "AW");
+        assert_eq!(initials_of("madonna"), "M");
+        assert_eq!(initials_of("   "), "?");
+        // Display-name metacharacters can't break out of the SVG text node.
+        let svg = initials_avatar_svg("<b>& Co", "seed");
+        assert!(!svg.contains("<b>"));
+        assert!(svg.contains("&lt;") || svg.contains("&amp;"));
+        assert!(svg.starts_with("<svg"));
     }
 
     // Force the Arc-bounds error visible at compile time if we drop a field

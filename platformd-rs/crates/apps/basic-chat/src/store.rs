@@ -104,6 +104,7 @@ impl Store {
                role            TEXT    NOT NULL,
                content         TEXT    NOT NULL,
                author          TEXT    NOT NULL DEFAULT '',
+               author_id       TEXT    NOT NULL DEFAULT '',
                PRIMARY KEY (user_id, conversation_id, idx)
              );
              CREATE TABLE IF NOT EXISTS summaries (
@@ -138,17 +139,20 @@ impl Store {
                recents  TEXT NOT NULL
              );",
         )?;
-        // Migrate older databases: the `author` column (message
-        // attribution for the multi-user thread) was added after the
-        // initial schema. `CREATE TABLE IF NOT EXISTS` won't add it, so
-        // ALTER and ignore the "duplicate column" error on dbs that
-        // already have it.
-        if let Err(e) =
-            conn.execute("ALTER TABLE messages ADD COLUMN author TEXT NOT NULL DEFAULT ''", [])
-        {
-            let msg = e.to_string();
-            if !msg.contains("duplicate column") {
-                return Err(e.into());
+        // Migrate older databases: `author` (message attribution for the
+        // multi-user thread) and later `author_id` (the author's opaque
+        // user id, for avatar display) were added after the initial schema.
+        // `CREATE TABLE IF NOT EXISTS` won't add them, so ALTER and ignore
+        // the "duplicate column" error on dbs that already have them.
+        for col in ["author", "author_id"] {
+            if let Err(e) = conn.execute(
+                &format!("ALTER TABLE messages ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                [],
+            ) {
+                let msg = e.to_string();
+                if !msg.contains("duplicate column") {
+                    return Err(e.into());
+                }
             }
         }
         Ok(Self { conn: RefCell::new(conn) })
@@ -277,9 +281,9 @@ impl Store {
     ) -> rusqlite::Result<()> {
         self.conn.borrow().execute(
             "INSERT OR REPLACE INTO messages
-               (user_id, conversation_id, idx, role, content, author)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![user_id, conv_id, idx as i64, m.role, m.content, m.author],
+               (user_id, conversation_id, idx, role, content, author, author_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![user_id, conv_id, idx as i64, m.role, m.content, m.author, m.author_id],
         )?;
         Ok(())
     }
@@ -403,11 +407,16 @@ fn load_messages(
     conv_id: &str,
 ) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, author FROM messages
+        "SELECT role, content, author, author_id FROM messages
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map(params![user_id, conv_id], |r| {
-        Ok(Message { role: r.get(0)?, content: r.get(1)?, author: r.get(2)? })
+        Ok(Message {
+            role: r.get(0)?,
+            content: r.get(1)?,
+            author: r.get(2)?,
+            author_id: r.get(3)?,
+        })
     })?;
     rows.collect()
 }
@@ -449,7 +458,12 @@ mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str) -> Message {
-        Message { role: role.into(), content: content.into(), author: String::new() }
+        Message {
+            role: role.into(),
+            content: content.into(),
+            author: String::new(),
+            author_id: String::new(),
+        }
     }
 
     fn conv(id: &str, title: &str) -> Conversation {
@@ -497,13 +511,20 @@ mod tests {
         // carry none.
         let store = Store::open(None).unwrap();
         store.insert_conversation("room", &conv("c1", "t")).unwrap();
-        let user = Message { role: "user".into(), content: "hi".into(), author: "Alice".into() };
+        let user = Message {
+            role: "user".into(),
+            content: "hi".into(),
+            author: "Alice".into(),
+            author_id: "opaque-alice".into(),
+        };
         store.append_message("room", "c1", 0, &user).unwrap();
         store.append_message("room", "c1", 1, &msg("assistant", "hello")).unwrap();
 
         let (convs, _) = store.load_user("room").unwrap();
         assert_eq!(convs[0].messages[0].author, "Alice");
+        assert_eq!(convs[0].messages[0].author_id, "opaque-alice");
         assert_eq!(convs[0].messages[1].author, "");
+        assert_eq!(convs[0].messages[1].author_id, "");
     }
 
     #[test]

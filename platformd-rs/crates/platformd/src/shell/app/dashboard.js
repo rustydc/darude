@@ -14,7 +14,7 @@ import {
   loadCaps,
   loadUsers,
 } from "@app/api.js";
-import { Pill, Chain, descendantsOf, useLoader, AsyncButton } from "@app/ui.js";
+import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 
 // --- instances: "my apps" ---------------------------------------------
@@ -445,13 +445,13 @@ export function UsersTab() {
     <h2>users <button class="primary" onClick=${() => setDialogOpen(true)}>new user</button></h2>
     <table>
       <thead><tr>
-        <th>handle</th><th>display name</th><th>admin</th><th>id</th><th>created</th>
+        <th>user</th><th>handle</th><th>admin</th><th>id</th><th>created</th>
       </tr></thead>
       <tbody>
         ${rows.map(
           (u) => html`<tr key=${u.id}>
+            <td><span class="user-cell"><${Avatar} user=${u} /> ${u.display_name}</span></td>
             <td>${u.handle}</td>
-            <td>${u.display_name}</td>
             <td>${u.is_admin ? html`<${Pill} kind="admin" />` : null}</td>
             <td><code class="id">${short(u.id)}</code></td>
             <td class="mono">${fmtTs(u.created_at)}</td>

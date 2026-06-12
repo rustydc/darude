@@ -24,7 +24,8 @@ user, with read-vs-write decided by the darude grant.
                                                                     └──> SQLite + repo (under /darude/state)
 ```
 
-* **forgejo** — upstream Go binary (with one authz patch), listens on
+* **forgejo** — upstream Go binary (with two darude patches: authz +
+  avatars), listens on
   `127.0.0.1:3000`, backed by **SQLite** (no separate DB process —
   grain-per-repo is small). One repository per grain; this
   grain *is* one repo.
@@ -101,6 +102,21 @@ owner-agnostic and no platform identity reaches them at spawn). The
 patch is gated entirely on `FORGEJO_NS_USER` + `DARUDE_GRAIN_REPO`:
 unset (a normal Forgejo deployment) and it's a no-op, so upstream behavior
 is preserved exactly.
+
+**Avatars (one patch).** Forgejo renders many users' avatars per page —
+commit authors, issue participants, the collaborator list. It only knows
+each user by the **handle** it auto-provisioned from `X-Darude-Username`;
+it has no platform user-id for them (the per-instance `X-Darude-User-Id`
+arrives only for the *current* requester, and is a salted one-way hash the
+app can't reverse). So [`patches/0002-darude-avatar-url.patch`](patches/)
+points Forgejo's avatar link (`models/user/avatar.go`) at the platform,
+addressed by handle: `/_darude/avatar/by-handle/<handle>.webp`. platformd
+intercepts that reserved path and serves the image (the user's upload, else
+generated initials), so **the grain never handles avatar bytes** — the
+browser fetches them straight from the platform. A handle-addressed URL is
+consistent with Forgejo already keying every user on the global handle.
+Unlike the authz patch this isn't gated — the grain always serves platform
+avatars (it replaces Forgejo's Gravatar/upload path outright).
 
 ## Sharing — two paths
 
