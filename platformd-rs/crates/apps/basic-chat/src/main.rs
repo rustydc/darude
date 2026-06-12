@@ -3,7 +3,7 @@
 // Authority: { secret: none, egress: false, caps: [llm.chat.v1 → enforcer] }
 //
 // The platform reverse-proxy authenticates the user and injects:
-//   X-Darude-User-Id   opaque, per-instance, stable
+//   X-Darude-User-Id   the stable platform user id
 //   X-Darude-Username  short handle
 //   X-Darude-Display-Name  display name
 //   X-Darude-Permissions   comma-separated rights, e.g. "owner,edit,view"
@@ -17,7 +17,7 @@
 // name is prefixed into the content), and in compaction summaries. New
 // collaborator messages are pushed to connected clients over SSE so the
 // view live-updates without a reload. Per-user settings (personality,
-// model choice) stay keyed by the opaque per-instance user id. The
+// model choice) stay keyed by the stable `X-Darude-User-Id`. The
 // platform owns identity; display names are only labels, not persisted
 // as identity.
 //
@@ -175,7 +175,7 @@ impl RoomState {
     }
 }
 
-/// Per-user settings, keyed by the opaque `X-Darude-User-Id`. Unlike
+/// Per-user settings, keyed by the stable `X-Darude-User-Id`. Unlike
 /// conversations (shared grain-wide), these stay private to each user.
 #[derive(Default)]
 struct UserPrefs {

@@ -114,26 +114,41 @@ by a small Rust `*-bridge`):
   providers/enforcers are platform-shared.
 - **Per-request identity reaches grains as HTTP headers** injected by the
   `/app/<id>/*` proxy and stripped from any inbound request:
-  - `X-Darude-User-Id` — opaque, **per-instance** (unlinkable across
-    grains), derived from a server salt + instance id + user id.
+  - `X-Darude-User-Id` — the stable platform user id. (An earlier
+    per-instance opaque derivation aimed at Sandstorm-style cross-grain
+    unlinkability was dropped: grains receive the linkable global
+    username anyway, so the indirection bought nothing.)
   - `X-Darude-Username`, `X-Darude-Display-Name`,
     `X-Darude-Permissions`, `X-Darude-Tab-Id`.
   - **Avatars** need no header: a grain embeds
     `<img src="/_darude/avatar/{X-Darude-User-Id}.webp">`. The proxy
     intercepts that reserved path and serves the image itself (uploaded
     bytes, else generated initials), so the grain process never receives
-    the request — it can't hash the pixels to re-link a user across grains,
-    and because the id is per-instance the URLs don't correlate either.
-    Users manage their avatar from the shell; storage is in the control
-    plane, never an external URL (which would leak the viewer's IP and the
-    grain's existence to a third party).
+    the request. Users manage their avatar from the shell; storage is in
+    the control plane, never an external URL (which would leak the
+    viewer's IP and the grain's existence to a third party).
 - **Per-grain subdomain isolation.** Each grain with HTTP routes gets a
   hostname slug; a separate HMAC-signed `darude_grain` cookie is handed
   off via a brief shell→grain dance, so a compromised grain server can't
   impersonate the user against the shell.
+- **Users are principals in the lattice.** Every user has a root
+  capability minted at signup; owning a grain is an ordinary cap row
+  (`logical: owner`) parented to that root, not a side-table ACL.
+  Suspending a user is one sever — everything they own, and everything
+  they ever delegated, dies transitively.
 - **Sharing is a capability.** A share grants a user a capability over an
-  instance. Sever it from the shell's capabilities tab and the next
-  request fails — the same broker machinery as app-to-app caps.
+  instance, **chained under the sharer's own cap** — so revoking the
+  sharer's access severs everything they passed on, at any depth. Sever
+  it from the shell's capabilities tab and the next request fails — the
+  same broker machinery as app-to-app caps.
+- **Agent service accounts.** An agent is a principal in the same users
+  table (`kind: agent`), shareable by handle through the *same* share
+  endpoint as a human. The structural difference is the rooting rule:
+  a human's root cap is parentless; an agent's root cap is parented to
+  its owning user's root. Only humans are roots of authority — an
+  agent's entire authority is, by construction, a visible, severable
+  subtree of its owner's. Agents have no credentials and can never log
+  in.
 - **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
   capability; each redemption creates a child cap parented to the token,
   so revoking one recipient and revoking the whole link are both single

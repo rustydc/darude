@@ -8,7 +8,6 @@
 use anyhow::{anyhow, Result};
 use darude_broker::Db;
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::{hash_password, wall_clock_millis};
@@ -474,24 +473,6 @@ pub fn avatar_updated_map(db: &Db) -> Result<std::collections::HashMap<String, i
     })
 }
 
-/// Invert an opaque per-instance user id back to a real user id. The id is a
-/// one-way hash (`compute_app_user_id`), so there is nothing to look up — we
-/// recompute it over each user for this instance and match. O(users), which
-/// is fine at this scale and keeps the mapping stateless.
-pub fn resolve_app_user_id(
-    db: &Db,
-    server_salt: &str,
-    instance_id: &str,
-    opaque_id: &str,
-) -> Result<Option<String>> {
-    for u in list_users(db)? {
-        if compute_app_user_id(server_salt, instance_id, &u.id) == opaque_id {
-            return Ok(Some(u.id));
-        }
-    }
-    Ok(None)
-}
-
 fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
     Ok(UserRow {
         id: r.get(0)?,
@@ -510,25 +491,6 @@ fn is_valid_handle(h: &str) -> bool {
     }
     h.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-}
-
-/// Per-instance opaque user id. Two instances cannot collude to track
-/// that the same user accessed both — Sandstorm's unlinkability
-/// property. Derived from server_salt + instance_id + user_id, base64-
-/// url-truncated to 22 chars to match the TS.
-pub fn compute_app_user_id(server_salt: &str, instance_id: &str, user_id: &str) -> String {
-    use base64::Engine;
-    let mut h = Sha256::new();
-    h.update(b"darude-app-user-id");
-    h.update([0u8]);
-    h.update(server_salt.as_bytes());
-    h.update([0u8]);
-    h.update(instance_id.as_bytes());
-    h.update([0u8]);
-    h.update(user_id.as_bytes());
-    let digest = h.finalize();
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-    b64[..22].to_string()
 }
 
 #[cfg(test)]
@@ -576,18 +538,6 @@ mod tests {
         assert_eq!(bytes, png);
         assert!(get_avatar_updated_at(&db, &u.id).unwrap().is_some());
         assert_eq!(avatar_updated_map(&db).unwrap().len(), 1);
-
-        // Opaque per-instance id round-trips back to the real user, and a
-        // foreign id resolves to nobody.
-        let opaque = compute_app_user_id("salt", "inst-1", &u.id);
-        assert_eq!(
-            resolve_app_user_id(&db, "salt", "inst-1", &opaque).unwrap(),
-            Some(u.id.clone())
-        );
-        assert_eq!(resolve_app_user_id(&db, "salt", "inst-1", "nope").unwrap(), None);
-        // Same user, different instance → different opaque id, so an id minted
-        // for inst-1 does not resolve under inst-2 (unlinkability holds).
-        assert_eq!(resolve_app_user_id(&db, "salt", "inst-2", &opaque).unwrap(), None);
 
         delete_user_avatar(&db, &u.id).unwrap();
         assert!(get_user_avatar(&db, &u.id).unwrap().is_none());
@@ -675,14 +625,4 @@ mod tests {
         assert!(broker.is_severed(&onward), "its onward delegations die transitively");
     }
 
-    #[test]
-    fn app_user_id_is_stable_and_unlinkable() {
-        let salt = "salt";
-        let a = compute_app_user_id(salt, "i1", "u1");
-        let a2 = compute_app_user_id(salt, "i1", "u1");
-        let b = compute_app_user_id(salt, "i2", "u1");
-        assert_eq!(a, a2);
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 22);
-    }
 }

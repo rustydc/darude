@@ -574,17 +574,14 @@ async fn route_api_user_avatar_get(
 /// to the grain (so the grain never sees the bytes). Two keying schemes share
 /// the `_darude/avatar/` prefix:
 ///
-///   * `{opaque}.ext` — the per-instance `X-Darude-User-Id`. Used by isolated
-///     grains (e.g. basic-chat); the URL is per-instance, so it doesn't
-///     correlate the same user across grains.
+///   * `{user-id}.ext` — the stable `X-Darude-User-Id`. (This was a
+///     per-instance opaque id when the platform aimed for cross-grain
+///     unlinkability; grains receive the linkable global username anyway,
+///     so the indirection bought nothing and is gone.)
 ///   * `by-handle/{handle}.ext` — keyed on the global login handle. Used by
 ///     identity-bearing bridge apps (forgejo, memos, …) whose upstream only
-///     knows users by the handle it auto-provisioned from `X-Darude-Username`,
-///     and which already operate on that global handle — so a stable, globally
-///     correlatable avatar URL is consistent with how those apps work. Don't
-///     emit this from an isolated grain: any grain can request it, so it
-///     trades away the per-instance unlinkability the opaque form gives.
-fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Response {
+///     knows users by the handle it auto-provisioned from `X-Darude-Username`.
+fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Response {
     if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
         let handle = handle_seg.split('.').next().unwrap_or("");
         return match crate::users::get_user_by_handle(&state.db, handle) {
@@ -594,19 +591,12 @@ fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Respons
             _ => avatar_svg_response(initials_avatar_svg("?", handle)),
         };
     }
-    let opaque = seg.split('.').next().unwrap_or("");
-    match crate::users::resolve_app_user_id(&state.db, &state.server_salt, instance_id, opaque) {
-        Ok(Some(user_id)) => {
-            let name = crate::users::get_user_by_id(&state.db, &user_id)
-                .ok()
-                .flatten()
-                .map(|u| u.display_name)
-                .unwrap_or_else(|| "?".to_string());
-            serve_user_avatar_or_initials(state, &user_id, &name)
-        }
+    let user_id = seg.split('.').next().unwrap_or("");
+    match crate::users::get_user_by_id(&state.db, user_id) {
+        Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name),
         // Unknown/foreign id: a neutral generated avatar (reveals no name) so
         // a stale embed still renders rather than 404-ing into a broken image.
-        _ => avatar_svg_response(initials_avatar_svg("?", opaque)),
+        _ => avatar_svg_response(initials_avatar_svg("?", user_id)),
     }
 }
 
@@ -715,8 +705,7 @@ async fn route_app_proxy(
         }
         out_headers.insert(k, v.clone());
     }
-    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &instance_id, &user.id);
-    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
     out_headers.insert(
         "x-darude-username",
         user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
@@ -2700,8 +2689,7 @@ async fn route_grain_subdomain(
         }
         out_headers.insert(k, v.clone());
     }
-    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &entry.instance_id, &user.id);
-    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
     out_headers.insert(
         "x-darude-username",
         user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
@@ -3745,16 +3733,15 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 401);
 
-        // The grain-facing serving path: a request for the user's opaque id on
-        // some instance returns the same bytes, never forwarding to a grain.
-        let opaque = crate::users::compute_app_user_id(&state.server_salt, "inst-xyz", &user.id);
-        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        // The grain-facing serving path: a request keyed on the stable
+        // X-Darude-User-Id returns the same bytes, never forwarding to a grain.
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{}.webp", user.id));
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
         let got = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&got[..], PNG);
 
-        // An unknown opaque id falls back to a generated SVG, not a 404, so a
+        // An unknown id falls back to a generated SVG, not a 404, so a
         // stale embed never shows a broken image.
         let resp = serve_grain_avatar(&state, "inst-xyz", "totally-unknown.webp");
         assert_eq!(resp.status(), 200);
@@ -3796,7 +3783,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{}.webp", user.id));
         assert_eq!(resp.status(), 200);
         assert!(resp
             .headers()
