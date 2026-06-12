@@ -405,8 +405,8 @@ name: LLM Enforcer
 version: 0.1.0
 
 runtime:
-  type: node
-  entrypoint: dist/server.js
+  type: command
+  command: ["{{workspace}}/apps/llm-enforcer/dist/server"]
 
 routes:
   - path: /

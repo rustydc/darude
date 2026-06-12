@@ -3,7 +3,15 @@
 # not just the standalone spike. Boots platformd with
 # DARUDE_DEFAULT_ISOLATION=gvisor, launches the real llm-fake grain, and
 # asserts it reaches 'ready' under runtime=Runsc with the real
-# session_bootstrap handshake completing (provides llm.chat.v1).
+# session_bootstrap handshake completing (provides llm.chat.v1). Also
+# asserts the generated OCI bundle carries the bwrap-parity view (host /usr
+# bound, workspace at /darude/workspace, app-dir cwd) the multi-arg/workspace-binary
+# runtimes depend on. Then launches the real web-fetch egress grain to prove
+# proxied egress works under gVisor (the darude-egress-bridge listens on
+# netstack lo and splices to the host forward-proxy UDS via --host-uds).
+#
+# Runs platformd as a non-root user when possible, so runsc goes through its
+# --rootless userns remap (a gofer/sentry escape lands unprivileged, not root).
 #
 # Self-skips (exit 0) when runsc isn't installed, so it's safe in the main
 # e2e chain on hosts without gVisor. See docs/isolation-tiers.md.
@@ -47,6 +55,9 @@ fi
 # llm-fake's manifest runs the release binary; make sure it exists.
 [ -x platformd-rs/target/release/llm-fake ] || \
   (cd platformd-rs && cargo build --release -p darude-llm-fake)
+# The egress scenario launches web-fetch under its forward-proxy bridge.
+[ -x platformd-rs/target/release/web-fetch ] && [ -x platformd-rs/target/release/darude-egress-bridge ] || \
+  (cd platformd-rs && cargo build --release -p darude-web-fetch -p darude-egress-bridge)
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
@@ -54,15 +65,56 @@ pkill -9 -f "$RUNSC" 2>/dev/null || true
 pkill -9 -f /darude/bin/ 2>/dev/null || true
 sleep 1
 
+# Rootless: the whole point is that platformd (hence runsc) need not be root.
+# When we're root, drop platformd to a non-root user so runsc actually goes
+# through its --rootless userns remap (the supervisor auto-enables --rootless
+# off the effective uid). On a host where we can't drop, run as-is and skip
+# the rootless assertion rather than fail the gate.
+RUN_AS=""; EXPECT_ROOTLESS=0
+if [ "$(id -u)" = "0" ]; then
+  for u in "${DARUDE_E2E_USER:-}" ubuntu nobody; do
+    [ -n "$u" ] && id "$u" >/dev/null 2>&1 && { RUN_AS="$u"; break; }
+  done
+  if [ -n "$RUN_AS" ] && command -v runuser >/dev/null 2>&1; then
+    EXPECT_ROOTLESS=1
+    echo "running platformd as non-root '$RUN_AS' (exercises rootless runsc)"
+  else
+    RUN_AS=""
+    echo "NOTE: no non-root user/runuser available; platformd stays root, rootless path not exercised"
+  fi
+else
+  EXPECT_ROOTLESS=1  # already non-root → supervisor auto-enables --rootless
+fi
+
+mkdir -p "$DATA_DIR"
+[ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$DATA_DIR"
+
 echo "runsc: $("$RUNSC" --version | head -1)"
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" \
-  DARUDE_DEFAULT_ISOLATION=gvisor \
-  DARUDE_RUNSC="$RUNSC" \
-  DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}" \
-  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
-  "$BIN" > "$LOG" 2>&1 &
+# Parent shell expands these into literal env assignments (the values must be
+# baked in: a runuser child won't inherit the parent's shell variables).
+ENVV=(
+  DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
+  DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC="$RUNSC"
+  DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}"
+)
+# Deliberately do NOT force DARUDE_RUNSC_IGNORE_CGROUPS: let the supervisor
+# auto-detect a writable cgroup-v2 subtree and decide. Only pass it through if
+# the operator set it explicitly (override).
+[ -n "${DARUDE_RUNSC_IGNORE_CGROUPS:-}" ] && \
+  ENVV+=(DARUDE_RUNSC_IGNORE_CGROUPS="$DARUDE_RUNSC_IGNORE_CGROUPS")
+if [ -n "$RUN_AS" ]; then
+  runuser -u "$RUN_AS" -- env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
+else
+  env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
+fi
 PLATFORMD_PID=$!
-cleanup() { set +e; kill "$PLATFORMD_PID" 2>/dev/null; pkill -9 -f "$RUNSC" 2>/dev/null; return 0; }
+cleanup() {
+  set +e
+  kill "$PLATFORMD_PID" 2>/dev/null
+  pkill -9 -f "$BIN" 2>/dev/null      # platformd may be a runuser grandchild
+  pkill -9 -f "$RUNSC" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 for i in $(seq 1 30); do
@@ -105,6 +157,92 @@ echo "PASS: real session_bootstrap completed across the gVisor boundary (provide
 
 # And that runsc actually ran (defense against a silent fallback).
 pgrep -f "$RUNSC" >/dev/null && echo "PASS: runsc sandbox process is live" || true
+
+# Rootless: when platformd runs non-root, the supervisor must have launched
+# runsc with --rootless (else the gofer fails on newuidmap). The log records
+# the decision; the live runsc cmdline carries the flag.
+if [ "$EXPECT_ROOTLESS" = 1 ]; then
+  loggrep 'gvisor: runsc launch.*rootless=true' \
+    || { echo "FAIL: platformd is non-root but runsc wasn't launched --rootless"; tail -20 "$LOG"; exit 1; }
+  pgrep -af "$RUNSC" | grep -q -- '--rootless' \
+    || { echo "FAIL: live runsc process missing --rootless"; exit 1; }
+  echo "PASS: grain runs rootless (platformd as '${RUN_AS:-$(id -un)}', runsc --rootless)"
+fi
+
+# Cgroup limits: the supervisor auto-decides. The log records the call; we
+# assert it made a coherent choice and report it. On a host with a delegated
+# cgroup-v2 subtree it enforces (cgroupsPath set, no --ignore-cgroups); on one
+# without (this container, or rootless w/o delegation) it falls back to
+# --ignore-cgroups rather than hard-failing — that fallback is the property
+# under test here.
+loggrep 'gvisor: runsc launch.*ignore_cgroups=(true|false)' \
+  || { echo "FAIL: supervisor logged no cgroup decision"; tail -20 "$LOG"; exit 1; }
+if sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -q 'gvisor: runsc launch.*ignore_cgroups=false'; then
+  pgrep -af "$RUNSC" | grep -q -- '--ignore-cgroups' \
+    && { echo "FAIL: chose to enforce but passed --ignore-cgroups"; exit 1; }
+  echo "PASS: cgroup-v2 limits enforced (delegated subtree; cgroupsPath nested under platformd)"
+else
+  echo "PASS: no writable cgroup-v2 here → limits advisory via graceful --ignore-cgroups (no hard fail)"
+fi
+
+# The generated OCI bundle proves the bwrap-parity launcher ran: the host
+# /usr is bound read-only (so interpreters + shared libs resolve), the
+# workspace is bound at /darude/workspace, and the cwd is the grain's app
+# dir — the plumbing a multi-arg / workspace-binary grain depends on. (docs/isolation-tiers.md)
+BUNDLE=$(find "$DATA_DIR/instances" -name config.json -path '*/oci-bundle/*' 2>/dev/null | head -1)
+[ -n "$BUNDLE" ] || { echo "FAIL: no OCI bundle config.json written"; exit 1; }
+python3 - "$BUNDLE" <<'PY' || { echo "FAIL: OCI bundle missing bwrap-parity binds"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+dests = {m["destination"] for m in c["mounts"]}
+assert "/usr" in dests, "host /usr not bound (interpreters/libs would be missing)"
+assert "/darude/workspace" in dests, "workspace not bound at /darude/workspace"
+assert c["process"]["cwd"].startswith("/darude/workspace/"), "cwd not in the app dir"
+PY
+echo "PASS: OCI bundle binds /usr + workspace with app-dir cwd (multi-arg/workspace-binary plumbing)"
+
+# ---- Egress under gVisor ---------------------------------------------------
+# Launch the real web-fetch grain (requires: net.egress). Under gVisor it
+# runs inside its darude-egress-bridge: the bridge listens on 127.0.0.1
+# (gVisor's netstack lo, up under --network=none) and splices to the host
+# forward-proxy UDS through --host-uds=all. Reaching 'ready' means the
+# bridge launched under runsc, spawned the inner grain, and the inner grain
+# completed session_bootstrap (provides web.fetch.v1) across the boundary.
+WF_INSTANCE=$(launch_app "$COOKIES" "$PORT" web-fetch)
+echo "launched web-fetch instance: $WF_INSTANCE"
+WF_READY=0
+for i in $(seq 1 40); do
+  sleep 1
+  ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+  if echo "$ST" | grep -q 'web-fetch=ready'; then WF_READY=1; echo "statuses: $ST"; break; fi
+done
+[ "$WF_READY" = 1 ] || { echo "FAIL: web-fetch never reached ready under gVisor egress"; tail -40 "$LOG"; exit 1; }
+echo "PASS: egress grain reached ready under gVisor (bridge launched + handshook)"
+
+loggrep 'session opened.*web\.fetch\.v1' \
+  || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
+echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
+
+# Its OCI bundle proves the egress wiring: argv[0] is the bridge, the host
+# forward-proxy UDS is reachable (the run dir carrying egress.sock is bound
+# rw at /darude/run), and the host trust store is bound so the grain can
+# verify TLS through the proxy tunnel.
+WF_BUNDLE="$DATA_DIR/instances/$WF_INSTANCE/run/oci-bundle/config.json"
+[ -f "$WF_BUNDLE" ] || { echo "FAIL: no OCI bundle for web-fetch"; exit 1; }
+python3 - "$WF_BUNDLE" <<'PY' || { echo "FAIL: web-fetch bundle missing egress wiring"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+args = c["process"]["args"]
+assert args and args[0].endswith("darude-egress-bridge"), f"argv0 not the egress bridge: {args[:1]}"
+assert "--uds" in args and any(a.endswith("egress.sock") for a in args), "bridge not pointed at egress.sock"
+m = {x["destination"]: x for x in c["mounts"]}
+run = m.get("/darude/run"); assert run and "rw" in run["options"], "run dir (egress.sock) not bound rw"
+env = dict(e.split("=", 1) for e in c["process"]["env"] if "=" in e)
+assert env.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), f"HTTPS_PROXY not at the bridge: {env.get('HTTPS_PROXY')}"
+assert "/etc/ssl" in m, "host trust store not bound (TLS verification would fail)"
+PY
+echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true

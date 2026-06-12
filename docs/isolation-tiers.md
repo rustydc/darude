@@ -1,12 +1,15 @@
 # Isolation tiers: gVisor by default, bwrap by admin grant
 
-**Status:** design note. The gVisor launcher is de-risked by two spikes:
-`platformd-rs/spikes/gvisor-bootstrap/` (raw `--host-uds` + capnp-rpc
-mechanics) and `platformd-rs/crates/gvisor-session-spike/` (the **real**
-`session_bootstrap` + `llm.chat.v1` through an unmodified `llm-fake` grain
-under runsc). Step 3 below — `darude_sandbox::build_oci_config` — is
-**implemented** (`crates/sandbox/src/lib.rs`) and exercised by that spike;
-the rest is still a plan.
+**Status:** implemented (see the build order at the end). The gVisor launcher
+was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/` (raw
+`--host-uds` + capnp-rpc mechanics) and
+`platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All nine
+build-order steps are wired and tested — control plane (1–2), launcher and
+resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
+proxied egress (7), rootless runsc (8), and cgroup-v2 limit enforcement (9).
+What's left is the operational rollout: provision runsc in dev/CI, exercise the
+catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 
 ## Motivation
 
@@ -200,13 +203,38 @@ e2e-proven inside platformd (only the standalone spikes are). So:
   the supervisor keeps the exact legacy bwrap/compose behavior and never
   touches runsc. With `gvisor`, `resolve(class, packaging)` + the whitelist govern.
 - **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
-  **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
-  cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
+  **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the cgroup
+  override. The cgroup knob now **auto-detects**: unset, the supervisor probes
+  for a writable, delegated cgroup-v2 subtree and enforces the limits if one
+  exists, else falls back to `--ignore-cgroups` (graceful, not a hard fail).
+  `1`/`0` forces ignore/enforce.
+- **`DARUDE_RUNSC_ROOTLESS`** — force runsc's unprivileged-userns mode on/off.
+  Unset, the supervisor derives it from platformd's effective uid (non-root →
+  rootless), so the *normal* deployment — platformd as a service user — is
+  rootless without any knob. A gofer/sentry escape then lands as that
+  unprivileged uid, not root.
 
-The gVisor launch path is intentionally narrow today: a single
-self-contained binary grain, no egress. Egress (the bind-mounted proxy UDS
-under `--network=none`) and node/multi-file runtimes are refused, not run
-wrong.
+The gVisor launch path now mirrors bwrap's view of a grain: the host `/usr`
+is bound read-only behind the merged-usr symlinks (so interpreters and shared
+libs resolve), the workspace is bound read-only at `/darude/workspace`, the
+cwd is the grain's app dir, and the manifest's extra `binds` come along — so a
+grain's `command`, single-binary or multi-arg (e.g. `[java, -cp, dist, Main]`,
+`[/bin/bash, ./start.sh]`), runs unmodified. Proxied egress works too: the
+`darude-egress-bridge` listens on `127.0.0.1` (gVisor's netstack `lo`, up under
+`--network=none`) and splices to the host forward-proxy UDS via
+`--host-uds=all`, so an egress grain reaches the network only through the same
+mediated, audited proxy it does under bwrap. And it runs rootless: when
+platformd is non-root the supervisor passes `--rootless`, so runsc remaps into
+an unprivileged userns (host uid → root inside) — proven end-to-end with
+platformd dropped to a service user. And the OCI resource limits are enforced
+wherever the host can: the supervisor probes for a writable, delegated
+cgroup-v2 subtree, nests the grain's cgroup under it (`cgroupsPath`), and drops
+`--ignore-cgroups`; on a host without one (legacy v1, or rootless without
+`Delegate=yes`) it falls back to `--ignore-cgroups` so the launch degrades to
+limit-less rather than hard-failing. So the whole gVisor tier is functionally
+complete — what's left is operational: flip `DARUDE_DEFAULT_ISOLATION=gvisor`
+once runsc is provisioned in dev/CI and the catalog has been exercised under
+it.
 
 ## Build order
 
@@ -220,14 +248,51 @@ wrong.
    `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
    `crates/gvisor-session-spike`).
 4. ✅ `resolve(class,packaging)` + dispatch at the launcher fork in `supervisor.rs`
-   (`build_gvisor_command` + `stage_binary_rootfs`), behind the
-   `DARUDE_DEFAULT_ISOLATION` gate. **Proven inside a running platformd** by
-   `scripts/e2e-gvisor-rs.sh` (launches the real llm-fake grain under
-   `runtime=Runsc`, asserts the real `session_bootstrap` completes). runsc is
-   provisioned by `scripts/setup-ubuntu.sh`. Remaining: flip the *default*
-   once the catalog runs under gVisor (needs the step-6 items).
+   (`build_gvisor_command`), behind the `DARUDE_DEFAULT_ISOLATION` gate.
+   **Proven inside a running platformd** by `scripts/e2e-gvisor-rs.sh`
+   (launches the real llm-fake grain under `runtime=Runsc`, asserts the real
+   `session_bootstrap` completes). runsc is provisioned by
+   `scripts/setup-ubuntu.sh`. Remaining: flip the *default* once the gVisor
+   path is hardened (step 7).
 5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`
    + the dashboard "isolation" tab (list / grant / revoke / count).
-6. Rootless runsc, enforced OCI resource limits on a cgroup-v2 host,
-   egress-UDS parity under `--network=none`, node/multi-file runtimes.
+6. ✅ Multi-arg / workspace-binary runtimes — `build_gvisor_command` +
+   `gvisor_oci_spec` give a grain the same view bwrap does (host `/usr` ro
+   behind the merged-usr symlinks, workspace ro at `/darude/workspace`, app-dir
+   cwd, `$PATH`-resolved argv[0], manifest `binds`, PATH/HOME/NODE_PATH
+   defaults), so any `command` grain — single binary or multi-arg — runs
+   unmodified. Unit-tested (`gvisor_oci_spec`, `stage_usr_rootfs`) and asserted
+   end-to-end by `scripts/e2e-gvisor-rs.sh` (the generated OCI bundle carries
+   the bwrap-parity binds).
+7. ✅ Egress parity under gVisor — `build_gvisor_command` no longer refuses a
+   proxied-egress grain; the `darude-egress-bridge` listens on netstack `lo`
+   (`--network=none`) and splices to the host forward-proxy UDS
+   (`--host-uds=all`), and `gvisor_oci_spec` binds the host trust store for the
+   grain's end-to-end TLS. Unit-tested (`gvisor_spec_egress_binds_host_trust_store`)
+   and proven end-to-end by `scripts/e2e-gvisor-rs.sh` (the real web-fetch grain
+   reaches ready under runsc inside its bridge, handshakes, and its bundle wires
+   bridge → egress.sock → `/etc/ssl`).
+8. ✅ Rootless runsc — the supervisor derives `--rootless` from platformd's
+   effective uid (non-root → on; `DARUDE_RUNSC_ROOTLESS` overrides), so runsc
+   remaps into an unprivileged userns via a single-uid `/proc/self/uid_map` (no
+   `/etc/subuid` ranges, no `newuidmap` helper). Unit-tested
+   (`runsc_flags_realize_the_isolation_model`) and proven end-to-end by
+   `scripts/e2e-gvisor-rs.sh`, which drops platformd to a service user and
+   asserts the grain (incl. egress) runs `--rootless`.
+9. ✅ Enforced OCI resource limits — the supervisor's `cgroup2_enforceable`
+   probes for a unified cgroup-v2 hierarchy whose subtree platformd may write
+   (a systemd slice with `Delegate=yes`, or root on a complete cgroup2 host)
+   and that delegates the memory+pids controllers. When present it sets the OCI
+   `cgroupsPath` to nest the grain's cgroup under platformd's own and drops
+   `--ignore-cgroups` (limits bite); when absent it keeps `--ignore-cgroups` so
+   the launch degrades gracefully instead of hard-failing. `1`/`0` forces
+   either way. Unit-tested (`cgroup2_enforceable_*`, `oci_config_cgroups_path_*`)
+   and the graceful fallback is asserted by `scripts/e2e-gvisor-rs.sh`; actual
+   enforcement is gVisor's contract on a delegated cgroup-v2 host (not the CI
+   container, whose cgroup layout is incomplete).
+
+With 1–9 done the gVisor tier runs the real catalog, mediates egress, runs
+rootless, and enforces limits where the host allows — the remaining work is the
+operational rollout: provision runsc in dev/CI, exercise the catalog under
+gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 ```

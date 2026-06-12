@@ -247,7 +247,13 @@ pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     Ok(args)
 }
 
-fn resolve_from_host_path(name: &str) -> Option<String> {
+/// Resolve a bare command name (e.g. `java`, `node`) to an absolute host
+/// path via `$PATH`, canonicalizing symlinks (so `/usr/bin/java` →
+/// `/etc/alternatives/java` → the real JVM path is pinned up front, since
+/// `/etc/alternatives` isn't in the sandbox view). Shared by both launchers
+/// so a manifest's relative `command[0]` resolves identically under bwrap and
+/// gVisor.
+pub fn resolve_from_host_path(name: &str) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
     for dir in path.split(':') {
         if dir.is_empty() {
@@ -279,13 +285,15 @@ fn resolve_from_host_path(name: &str) -> Option<String> {
 // The shape mirrors a grain's bwrap view: a readonly rootfs (the grain
 // binary + its libs, staged), the state/run dirs bind-mounted writable
 // (the run dir is where `session.sock` lands), no network (the empty-netns
-// analogue — egress would ride a bind-mounted proxy UDS exactly like a
-// process grain), and OCI resource limits (load-bearing once grains are
-// hostile). Proven end-to-end in spikes/gvisor-bootstrap.
+// analogue — proxied egress rides the bind-mounted proxy UDS in that run dir,
+// reached via `--host-uds`, exactly like a process grain), and OCI resource
+// limits (load-bearing once grains are hostile). Proven end-to-end in
+// spikes/gvisor-bootstrap.
 // ---------------------------------------------------------------------------
 
-/// One bind mount in the grain's OCI sandbox (the writable state/run dirs;
-/// later, the egress-proxy UDS dir).
+/// One bind mount in the grain's OCI sandbox (the writable state/run dirs —
+/// the run dir also carries the egress-proxy UDS — and the readonly /usr,
+/// workspace, grain binary, and cert binds).
 #[derive(Debug, Clone)]
 pub struct OciBind {
     pub source: PathBuf,
@@ -324,6 +332,12 @@ pub struct OciGrainSpec {
     pub binds: Vec<OciBind>,
     pub cwd: String,
     pub limits: OciResourceLimits,
+    /// OCI `cgroupsPath` — where runsc places the sandbox's cgroup. `None`
+    /// leaves it to runsc's default (only usable when not `--ignore-cgroups`
+    /// and the default location is writable). The supervisor sets it to nest
+    /// the grain under platformd's *delegated* cgroup-v2 subtree so rootless
+    /// enforcement works (a child of a cgroup we may write).
+    pub cgroups_path: Option<String>,
 }
 
 /// Build the OCI runtime spec (`config.json`) for a grain's gVisor sandbox.
@@ -391,7 +405,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         linux["resources"] = json!(resources);
     }
 
-    json!({
+    let mut cfg = json!({
         "ociVersion": "1.0.0",
         "process": {
             "user": { "uid": 0, "gid": 0 },
@@ -411,7 +425,14 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         "hostname": "runsc",
         "mounts": mounts,
         "linux": linux,
-    })
+    });
+    // Where runsc puts the sandbox's cgroup. Set only when the supervisor has
+    // a writable (delegated) cgroup-v2 subtree to nest under; otherwise omit
+    // and let runsc default (it runs --ignore-cgroups in that case anyway).
+    if let Some(p) = &spec.cgroups_path {
+        cfg["cgroupsPath"] = json!(p);
+    }
+    cfg
 }
 
 /// The **trust class** — the isolation axis, the *admin's* choice. The
@@ -499,7 +520,21 @@ pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
 /// `/dev/kvm`); `kvm` is faster where available. `ignore_cgroups` tolerates
 /// hosts without a full cgroup-v2 hierarchy — a real host with cgroup-v2
 /// (where the resource limits are enforced) should pass `false`.
-pub fn runsc_global_flags(state_root: &str, platform: &str, ignore_cgroups: bool) -> Vec<String> {
+///
+/// `rootless` runs runsc under an unprivileged user namespace (the invoking
+/// uid maps to root *inside* the sandbox via a single-uid `/proc/self/uid_map`
+/// — no `/etc/subuid` ranges, no `newuidmap` helper), so a gofer/sentry escape
+/// lands as the unprivileged host uid rather than root. Required whenever
+/// platformd itself runs non-root; the supervisor derives it from the
+/// effective uid (overridable via `DARUDE_RUNSC_ROOTLESS`). Note rootless
+/// can't write the host cgroup root, so it pairs with `ignore_cgroups` until a
+/// delegated cgroup-v2 subtree is wired (docs/isolation-tiers.md).
+pub fn runsc_global_flags(
+    state_root: &str,
+    platform: &str,
+    ignore_cgroups: bool,
+    rootless: bool,
+) -> Vec<String> {
     let mut f = vec![
         format!("--root={state_root}"),
         format!("--platform={platform}"),
@@ -509,6 +544,9 @@ pub fn runsc_global_flags(state_root: &str, platform: &str, ignore_cgroups: bool
     ];
     if ignore_cgroups {
         f.push("--ignore-cgroups".to_string());
+    }
+    if rootless {
+        f.push("--rootless".to_string());
     }
     f
 }
@@ -646,7 +684,20 @@ mod tests {
             ],
             cwd: "/".into(),
             limits: OciResourceLimits::default(),
+            cgroups_path: None,
         }
+    }
+
+    #[test]
+    fn oci_config_cgroups_path_set_only_when_present() {
+        // Default: no cgroupsPath (runsc default / --ignore-cgroups path).
+        let c = build_oci_config(&base_oci());
+        assert!(c.get("cgroupsPath").is_none());
+        // Set: nests the grain under platformd's delegated subtree.
+        let mut s = base_oci();
+        s.cgroups_path = Some("/user.slice/platformd.scope/grain-abc".into());
+        let c = build_oci_config(&s);
+        assert_eq!(c["cgroupsPath"], serde_json::json!("/user.slice/platformd.scope/grain-abc"));
     }
 
     #[test]
@@ -740,16 +791,19 @@ mod tests {
     #[test]
     fn runsc_flags_realize_the_isolation_model() {
         // No network, the host-uds channel, pass-through writes; and the
-        // platform/ignore-cgroups host knobs.
-        let f = runsc_global_flags("/var/run/runsc", "systrap", true);
+        // platform/ignore-cgroups/rootless host knobs.
+        let f = runsc_global_flags("/var/run/runsc", "systrap", true, true);
         assert!(f.iter().any(|a| a == "--network=none"));
         assert!(f.iter().any(|a| a == "--host-uds=all"));
         assert!(f.iter().any(|a| a == "--overlay2=none"));
         assert!(f.iter().any(|a| a == "--platform=systrap"));
         assert!(f.iter().any(|a| a == "--ignore-cgroups"));
-        // A real cgroup-v2 host omits --ignore-cgroups (limits enforced).
-        let f = runsc_global_flags("/var/run/runsc", "kvm", false);
+        assert!(f.iter().any(|a| a == "--rootless"));
+        // A real cgroup-v2 host running as root omits both knobs (limits
+        // enforced, no userns remap needed).
+        let f = runsc_global_flags("/var/run/runsc", "kvm", false, false);
         assert!(!f.iter().any(|a| a == "--ignore-cgroups"));
+        assert!(!f.iter().any(|a| a == "--rootless"));
         assert!(f.iter().any(|a| a == "--platform=kvm"));
     }
 }
