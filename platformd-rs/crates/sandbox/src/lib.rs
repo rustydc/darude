@@ -332,6 +332,12 @@ pub struct OciGrainSpec {
     pub binds: Vec<OciBind>,
     pub cwd: String,
     pub limits: OciResourceLimits,
+    /// OCI `cgroupsPath` — where runsc places the sandbox's cgroup. `None`
+    /// leaves it to runsc's default (only usable when not `--ignore-cgroups`
+    /// and the default location is writable). The supervisor sets it to nest
+    /// the grain under platformd's *delegated* cgroup-v2 subtree so rootless
+    /// enforcement works (a child of a cgroup we may write).
+    pub cgroups_path: Option<String>,
 }
 
 /// Build the OCI runtime spec (`config.json`) for a grain's gVisor sandbox.
@@ -399,7 +405,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         linux["resources"] = json!(resources);
     }
 
-    json!({
+    let mut cfg = json!({
         "ociVersion": "1.0.0",
         "process": {
             "user": { "uid": 0, "gid": 0 },
@@ -419,7 +425,14 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         "hostname": "runsc",
         "mounts": mounts,
         "linux": linux,
-    })
+    });
+    // Where runsc puts the sandbox's cgroup. Set only when the supervisor has
+    // a writable (delegated) cgroup-v2 subtree to nest under; otherwise omit
+    // and let runsc default (it runs --ignore-cgroups in that case anyway).
+    if let Some(p) = &spec.cgroups_path {
+        cfg["cgroupsPath"] = json!(p);
+    }
+    cfg
 }
 
 /// The **trust class** — the isolation axis, the *admin's* choice. The
@@ -671,7 +684,20 @@ mod tests {
             ],
             cwd: "/".into(),
             limits: OciResourceLimits::default(),
+            cgroups_path: None,
         }
+    }
+
+    #[test]
+    fn oci_config_cgroups_path_set_only_when_present() {
+        // Default: no cgroupsPath (runsc default / --ignore-cgroups path).
+        let c = build_oci_config(&base_oci());
+        assert!(c.get("cgroupsPath").is_none());
+        // Set: nests the grain under platformd's delegated subtree.
+        let mut s = base_oci();
+        s.cgroups_path = Some("/user.slice/platformd.scope/grain-abc".into());
+        let c = build_oci_config(&s);
+        assert_eq!(c["cgroupsPath"], serde_json::json!("/user.slice/platformd.scope/grain-abc"));
     }
 
     #[test]

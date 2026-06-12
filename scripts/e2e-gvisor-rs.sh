@@ -96,8 +96,12 @@ ENVV=(
   DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
   DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC="$RUNSC"
   DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}"
-  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}"
 )
+# Deliberately do NOT force DARUDE_RUNSC_IGNORE_CGROUPS: let the supervisor
+# auto-detect a writable cgroup-v2 subtree and decide. Only pass it through if
+# the operator set it explicitly (override).
+[ -n "${DARUDE_RUNSC_IGNORE_CGROUPS:-}" ] && \
+  ENVV+=(DARUDE_RUNSC_IGNORE_CGROUPS="$DARUDE_RUNSC_IGNORE_CGROUPS")
 if [ -n "$RUN_AS" ]; then
   runuser -u "$RUN_AS" -- env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
 else
@@ -163,6 +167,22 @@ if [ "$EXPECT_ROOTLESS" = 1 ]; then
   pgrep -af "$RUNSC" | grep -q -- '--rootless' \
     || { echo "FAIL: live runsc process missing --rootless"; exit 1; }
   echo "PASS: grain runs rootless (platformd as '${RUN_AS:-$(id -un)}', runsc --rootless)"
+fi
+
+# Cgroup limits: the supervisor auto-decides. The log records the call; we
+# assert it made a coherent choice and report it. On a host with a delegated
+# cgroup-v2 subtree it enforces (cgroupsPath set, no --ignore-cgroups); on one
+# without (this container, or rootless w/o delegation) it falls back to
+# --ignore-cgroups rather than hard-failing — that fallback is the property
+# under test here.
+loggrep 'gvisor: runsc launch.*ignore_cgroups=(true|false)' \
+  || { echo "FAIL: supervisor logged no cgroup decision"; tail -20 "$LOG"; exit 1; }
+if sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -q 'gvisor: runsc launch.*ignore_cgroups=false'; then
+  pgrep -af "$RUNSC" | grep -q -- '--ignore-cgroups' \
+    && { echo "FAIL: chose to enforce but passed --ignore-cgroups"; exit 1; }
+  echo "PASS: cgroup-v2 limits enforced (delegated subtree; cgroupsPath nested under platformd)"
+else
+  echo "PASS: no writable cgroup-v2 here → limits advisory via graceful --ignore-cgroups (no hard fail)"
 fi
 
 # The generated OCI bundle proves the bwrap-parity launcher ran: the host

@@ -1,15 +1,15 @@
 # Isolation tiers: gVisor by default, bwrap by admin grant
 
-**Status:** mostly implemented (see the build order at the end). The gVisor
-launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
-(raw `--host-uds` + capnp-rpc mechanics) and
+**Status:** implemented (see the build order at the end). The gVisor launcher
+was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/` (raw
+`--host-uds` + capnp-rpc mechanics) and
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
-+ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). The
-control plane (steps 1–2), the launcher and resolver (steps 3–4), the admin
-panel (step 5), multi-arg / workspace-binary runtime support (step 6), proxied
-egress (step 7), and rootless runsc (step 8) are all wired and tested; the only
-thing left before flipping the default is enforcing the OCI resource limits on
-a delegated cgroup-v2 subtree (step 9).
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All nine
+build-order steps are wired and tested — control plane (1–2), launcher and
+resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
+proxied egress (7), rootless runsc (8), and cgroup-v2 limit enforcement (9).
+What's left is the operational rollout: provision runsc in dev/CI, exercise the
+catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 
 ## Motivation
 
@@ -203,8 +203,11 @@ e2e-proven inside platformd (only the standalone spikes are). So:
   the supervisor keeps the exact legacy bwrap/compose behavior and never
   touches runsc. With `gvisor`, `resolve(class, packaging)` + the whitelist govern.
 - **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
-  **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the
-  cgroup-v2 knob (a real host with cgroup-v2 leaves it off so limits apply).
+  **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the cgroup
+  override. The cgroup knob now **auto-detects**: unset, the supervisor probes
+  for a writable, delegated cgroup-v2 subtree and enforces the limits if one
+  exists, else falls back to `--ignore-cgroups` (graceful, not a hard fail).
+  `1`/`0` forces ignore/enforce.
 - **`DARUDE_RUNSC_ROOTLESS`** — force runsc's unprivileged-userns mode on/off.
   Unset, the supervisor derives it from platformd's effective uid (non-root →
   rootless), so the *normal* deployment — platformd as a service user — is
@@ -223,10 +226,15 @@ grain's `command`, single-binary or multi-arg (e.g. `[java, -cp, dist, Main]`,
 mediated, audited proxy it does under bwrap. And it runs rootless: when
 platformd is non-root the supervisor passes `--rootless`, so runsc remaps into
 an unprivileged userns (host uid → root inside) — proven end-to-end with
-platformd dropped to a service user. The last item before the default can flip
-is enforcing the OCI resource limits, which needs a delegated cgroup-v2 subtree
-(rootless can't write the cgroup root, so today it pairs with
-`--ignore-cgroups`).
+platformd dropped to a service user. And the OCI resource limits are enforced
+wherever the host can: the supervisor probes for a writable, delegated
+cgroup-v2 subtree, nests the grain's cgroup under it (`cgroupsPath`), and drops
+`--ignore-cgroups`; on a host without one (legacy v1, or rootless without
+`Delegate=yes`) it falls back to `--ignore-cgroups` so the launch degrades to
+limit-less rather than hard-failing. So the whole gVisor tier is functionally
+complete — what's left is operational: flip `DARUDE_DEFAULT_ISOLATION=gvisor`
+once runsc is provisioned in dev/CI and the catalog has been exercised under
+it.
 
 ## Build order
 
@@ -271,8 +279,20 @@ is enforcing the OCI resource limits, which needs a delegated cgroup-v2 subtree
    (`runsc_flags_realize_the_isolation_model`) and proven end-to-end by
    `scripts/e2e-gvisor-rs.sh`, which drops platformd to a service user and
    asserts the grain (incl. egress) runs `--rootless`.
-9. Enforced OCI resource limits — the mem/pid/cpu caps `build_oci_config`
-   already emits need a writable cgroup, which rootless lacks. Wire a delegated
-   cgroup-v2 subtree (a systemd user slice with `Delegate=yes`) and drop
-   `--ignore-cgroups`. Last item before flipping the default.
+9. ✅ Enforced OCI resource limits — the supervisor's `cgroup2_enforceable`
+   probes for a unified cgroup-v2 hierarchy whose subtree platformd may write
+   (a systemd slice with `Delegate=yes`, or root on a complete cgroup2 host)
+   and that delegates the memory+pids controllers. When present it sets the OCI
+   `cgroupsPath` to nest the grain's cgroup under platformd's own and drops
+   `--ignore-cgroups` (limits bite); when absent it keeps `--ignore-cgroups` so
+   the launch degrades gracefully instead of hard-failing. `1`/`0` forces
+   either way. Unit-tested (`cgroup2_enforceable_*`, `oci_config_cgroups_path_*`)
+   and the graceful fallback is asserted by `scripts/e2e-gvisor-rs.sh`; actual
+   enforcement is gVisor's contract on a delegated cgroup-v2 host (not the CI
+   container, whose cgroup layout is incomplete).
+
+With 1–9 done the gVisor tier runs the real catalog, mediates egress, runs
+rootless, and enforces limits where the host allows — the remaining work is the
+operational rollout: provision runsc in dev/CI, exercise the catalog under
+gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 ```

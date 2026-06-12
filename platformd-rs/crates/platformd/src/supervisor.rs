@@ -882,7 +882,7 @@ impl Supervisor {
         stage_usr_rootfs(&rootfs)
             .with_context(|| format!("instance {}: stage gVisor rootfs", row.id))?;
 
-        let spec = gvisor_oci_spec(
+        let mut spec = gvisor_oci_spec(
             rootfs,
             command,
             env,
@@ -894,15 +894,10 @@ impl Supervisor {
             proxied_egress,
         )
         .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
-        let cfg = build_oci_config(&spec);
-        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
         let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
         let state_root = self.data_dir.join("runsc").to_string_lossy().into_owned();
         let platform = std::env::var("DARUDE_RUNSC_PLATFORM").unwrap_or_else(|_| "systrap".into());
-        let ignore_cgroups = std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
-            .map(|v| v == "1")
-            .unwrap_or(false);
         // Rootless unless we're root: runsc must remap into an unprivileged
         // userns whenever platformd is non-root (otherwise it reaches for the
         // newuidmap setuid helper and fails). Default off for root (today's
@@ -912,7 +907,35 @@ impl Supervisor {
             Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
             Err(_) => unsafe { libc::geteuid() != 0 },
         };
-        tracing::info!(instance = %row.id, %platform, ignore_cgroups, rootless, "gvisor: runsc launch");
+        // Cgroup enforcement: the mem/pid/cpu caps in the OCI spec only bite if
+        // runsc can place the sandbox in a writable cgroup. Auto-detect a
+        // delegated cgroup-v2 subtree; when there is one, nest the grain's
+        // cgroup under it (so rootless enforcement works) and enforce; when
+        // there isn't, --ignore-cgroups so the launch degrades to limit-less
+        // rather than hard-failing (legacy v1 hosts, rootless w/o delegation).
+        // `DARUDE_RUNSC_IGNORE_CGROUPS` (1/0) forces either way.
+        let detected = cgroup2_enforceable(
+            std::path::Path::new("/sys/fs/cgroup"),
+            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        );
+        let (ignore_cgroups, cgroup_base) = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
+            .ok()
+            .as_deref()
+        {
+            Some("1") | Some("true") => (true, None),
+            Some("0") | Some("false") => (false, detected),
+            _ => (detected.is_none(), detected),
+        };
+        spec.cgroups_path = cgroup_base
+            .filter(|_| !ignore_cgroups)
+            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        tracing::info!(
+            instance = %row.id, %platform, rootless, ignore_cgroups,
+            cgroups_path = ?spec.cgroups_path, "gvisor: runsc launch"
+        );
+
+        let cfg = build_oci_config(&spec);
+        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
         let mut c = tokio::process::Command::new(&runsc);
         c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless));
@@ -1590,7 +1613,46 @@ fn gvisor_oci_spec(
             pids: Some(512),
             ..Default::default()
         },
+        // Filled by the caller once the cgroup decision is made (it needs the
+        // instance id + runtime cgroup probe).
+        cgroups_path: None,
     })
+}
+
+/// Decide whether the gVisor tier can *enforce* the OCI resource limits, and
+/// under which cgroup-v2 subtree. Enforcement needs a unified cgroup-v2
+/// hierarchy that has *delegated* a writable subtree to platformd — a systemd
+/// slice with `Delegate=yes`, or platformd as root on a complete cgroup2 host.
+/// Returns that subtree's absolute path (the grain's cgroup nests under it);
+/// `None` means "no writable cgroup" → the supervisor passes `--ignore-cgroups`
+/// so a limit-less launch degrades gracefully instead of hard-failing (legacy
+/// v1 hosts, or rootless without delegation). Reads `proc_self_cgroup` (the
+/// contents of `/proc/self/cgroup`) and the files under `sysfs_cgroup`.
+fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    // A cgroup-v2 unified root carries cgroup.controllers; a v1/hybrid mount
+    // (per-controller dirs) does not — we only target the unified hierarchy.
+    if !sysfs_cgroup.join("cgroup.controllers").exists() {
+        return None;
+    }
+    // Our own cgroup is the unified ("0::<path>") line of /proc/self/cgroup.
+    let rel = proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let dir = sysfs_cgroup.join(rel.trim_start_matches('/'));
+    // The controllers we cap (memory, pids) must be delegated into our subtree
+    // — a delegated parent lists them in our cgroup.controllers.
+    let ctrls = std::fs::read_to_string(dir.join("cgroup.controllers")).ok()?;
+    let has = |c: &str| ctrls.split_whitespace().any(|x| x == c);
+    if !has("memory") || !has("pids") {
+        return None;
+    }
+    // And the subtree must be writable, so runsc can create the grain's child
+    // cgroup. access(W_OK) reflects the delegation for platformd's (non-root)
+    // uid; as root it's always writable, which is the correct answer there.
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+        return None;
+    }
+    Some(if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") })
 }
 
 /// Stage the readonly rootfs skeleton for a gVisor grain: an (almost) empty
@@ -1811,6 +1873,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("empty command"), "got: {err}");
+    }
+
+    // ---- cgroup-v2 enforcement detection ------------------------------
+
+    /// Build a synthetic /sys/fs/cgroup tree: `root_ctrls` at the unified root
+    /// (None → not a cgroup2 mount), and our own subtree at `rel` exposing
+    /// `sub_ctrls`. Returns the temp sysfs root.
+    fn fake_cgroupfs(root_ctrls: Option<&str>, rel: &str, sub_ctrls: Option<&str>) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("darude-cg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        if let Some(c) = root_ctrls {
+            std::fs::write(root.join("cgroup.controllers"), c).unwrap();
+        }
+        let dir = root.join(rel.trim_start_matches('/'));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(c) = sub_ctrls {
+            std::fs::write(dir.join("cgroup.controllers"), c).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn cgroup2_enforceable_accepts_delegated_subtree() {
+        let root = fake_cgroupfs(Some("cpuset cpu memory pids"), "/user.slice/platformd.scope", Some("memory pids cpu"));
+        let got = cgroup2_enforceable(&root, "0::/user.slice/platformd.scope\n1:name=systemd:/legacy\n");
+        // Returns our subtree path; the supervisor nests grain-<id> under it.
+        assert_eq!(got.as_deref(), Some("/user.slice/platformd.scope"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cgroup2_enforceable_rejects_v1_and_undelegated() {
+        // No unified root cgroup.controllers → legacy/hybrid v1 → None.
+        let root = fake_cgroupfs(None, "/some/path", Some("memory pids"));
+        assert!(cgroup2_enforceable(&root, "0::/some/path\n").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // cgroup2, but the controllers we cap aren't delegated into our
+        // subtree → can't enforce mem/pids → None.
+        let root = fake_cgroupfs(Some("memory pids"), "/u/p", Some("cpuset"));
+        assert!(cgroup2_enforceable(&root, "0::/u/p\n").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // cgroup2 root present but our subtree dir doesn't exist (no
+        // cgroup.controllers to read) → None.
+        let root = fake_cgroupfs(Some("memory pids"), "/exists", Some("memory pids"));
+        assert!(cgroup2_enforceable(&root, "0::/does/not/exist\n").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {

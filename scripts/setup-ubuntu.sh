@@ -128,6 +128,13 @@ fi
 # setuid helpers. The one host prerequisite is unprivileged user namespaces
 # (user.max_user_namespaces > 0), the same thing the bwrap tier already needs.
 note "rootless runsc: requires unprivileged userns (user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo '?')); no subuid/newuidmap needed."
+# Enforcing the per-grain memory/pid/cpu limits needs a writable cgroup-v2
+# subtree. The supervisor auto-detects one and otherwise runs --ignore-cgroups
+# (limits advisory, no hard fail). To actually enforce under rootless, run
+# platformd from a systemd unit with `Delegate=yes` (or `systemd-run --user
+# --scope`) so its cgroup-v2 subtree is delegated and writable.
+CG=$( ( [ -f /sys/fs/cgroup/cgroup.controllers ] && echo "cgroup2: $(cat /sys/fs/cgroup/cgroup.controllers)" ) || echo "legacy/hybrid v1 (limits advisory under gVisor)")
+note "cgroup limits: $CG"
 
 # Node 24.x from NodeSource (memos web build requires >= 24,
 # grist works fine on 24 too). Skip if a recent enough node is
