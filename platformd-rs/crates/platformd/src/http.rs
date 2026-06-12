@@ -961,7 +961,7 @@ async fn route_api_instances(
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
         None
     } else {
-        match crate::owners::list_instances_for_user(&state.db, &user.id) {
+        match crate::owners::list_instances_for_user(&state.broker, &state.db, &user.id) {
             Ok(v) => Some(v.into_iter().collect()),
             Err(_) => Some(std::collections::HashSet::new()),
         }
@@ -1937,10 +1937,15 @@ async fn route_share_link_create(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let owns =
-        crate::owners::get_owner(&state.db, &instance_id).ok().flatten().as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    // Same rule as direct shares: anyone with access can mint a link;
+    // the token cap chains under the creator's own cap so revoking
+    // their access kills the link and every redemption beneath it.
+    let access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+            .ok()
+            .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to instance");
     }
     let (token, _cap_id) = match crate::share_links::create_share_link(
         &state.broker,
@@ -1953,6 +1958,7 @@ async fn route_share_link_create(
             max_uses: body.max_uses,
             allow_anonymous: body.allow_anonymous,
             allow_signup: body.allow_signup,
+            parent_cap_id: access.and_then(|a| a.cap_id),
         },
     ) {
         Ok(v) => v,
@@ -2136,13 +2142,17 @@ async fn route_share_instance(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    // Caller must own the instance (or be admin).
-    let owns = crate::owners::get_owner(&state.db, &instance_id)
-        .ok()
-        .flatten()
-        .as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    // Anyone with access (owner OR share-granted) can pass it on —
+    // same rule as powerbox offers. The new grant chains under the
+    // caller's own cap, so revoking the caller's access transitively
+    // severs everything they shared onward. Admin without a cap row
+    // shares unparented (a fresh root in the delegation tree).
+    let access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+            .ok()
+            .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to instance");
     }
     let target = match crate::users::get_user_by_handle(&state.db, &body.handle) {
         Ok(Some(u)) => u,
@@ -2153,11 +2163,11 @@ async fn route_share_instance(
         subject_id: target.id.clone(),
         object_id: instance_id.clone(),
         rights: body.permissions.clone(),
-        parent_id: None,
+        parent_id: access.and_then(|a| a.cap_id),
         logical: None,
         display_tag: body.tag.clone(),
-                    offerer_username: None,
-                    offer_label: None,
+        offerer_username: Some(user.handle.clone()),
+        offer_label: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2198,7 +2208,7 @@ async fn route_api_capabilities(
     let owned: std::collections::HashSet<String> = if user.is_admin {
         std::collections::HashSet::new()
     } else {
-        crate::owners::list_instances_for_user(&state.db, &user.id)
+        crate::owners::list_instances_for_user(&state.broker, &state.db, &user.id)
             .unwrap_or_default()
             .into_iter()
             .collect()
@@ -2774,9 +2784,9 @@ async fn route_api_powerbox_offer(
         return err(StatusCode::FORBIDDEN, "no access to source grain");
     }
     // Chain the new introduction grant under the user's source-side
-    // grant (if any) so revoking the original share transitively
-    // severs the introduction. None for owners — their access has
-    // no cap row, so the new grant lives independently.
+    // grant — the owner cap for owners, the share cap otherwise — so
+    // revoking the user's own access transitively severs the
+    // introduction. None only for cap-less admin access.
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return err(

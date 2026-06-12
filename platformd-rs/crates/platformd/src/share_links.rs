@@ -76,6 +76,10 @@ pub struct CreateShareLinkOpts {
     pub max_uses: Option<i64>,
     pub allow_anonymous: bool,
     pub allow_signup: bool,
+    /// The creator's own cap on the instance (owner cap or share cap).
+    /// The token cap chains under it, so revoking the creator's access
+    /// severs the link and every redemption transitively.
+    pub parent_cap_id: Option<String>,
 }
 
 pub fn create_share_link(
@@ -90,11 +94,11 @@ pub fn create_share_link(
         subject_id: opts.creator_user_id.clone(),
         object_id: opts.instance_id.clone(),
         rights: opts.permissions.clone(),
-        parent_id: None,
+        parent_id: opts.parent_cap_id.clone(),
         logical: None,
         display_tag: opts.display_tag.clone(),
-            offerer_username: None,
-            offer_label: None,
+        offerer_username: None,
+        offer_label: None,
     })?;
     broker.db().with(|c| -> Result<()> {
         c.execute(

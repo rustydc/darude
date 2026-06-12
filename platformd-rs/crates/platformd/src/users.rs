@@ -67,6 +67,7 @@ pub fn create_user(
              VALUES (?1, 'password', '', ?2, ?3)",
             params![id, hashed, now],
         )?;
+        insert_root_cap(&tx, &id, now)?;
         tx.commit()?;
         Ok(())
     })?;
@@ -98,6 +99,7 @@ pub fn create_anonymous_user(db: &Db) -> Result<UserRow> {
              VALUES (?1, ?2, 'Anonymous', 0, 1, ?3)",
             params![id, handle, now],
         )?;
+        insert_root_cap(&tx, &id, now)?;
         tx.commit()?;
         Ok(())
     })?;
@@ -109,6 +111,49 @@ pub fn create_anonymous_user(db: &Db) -> Result<UserRow> {
         is_anonymous: true,
         created_at: now,
     })
+}
+
+// --- the user's place in the capability lattice -------------------------
+//
+// Every user has a root capability (logical='user-root', subject =
+// object = the user, no parent) minted at signup. Their owner caps
+// chain under it, so severing the root suspends the account: every
+// grain they own, and every share/introduction chained beneath those,
+// dies transitively. Parentless, so a plain INSERT is safe — the
+// broker's in-memory mirror only tracks parent edges and severs.
+
+fn insert_root_cap(tx: &rusqlite::Connection, user_id: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO capabilities (id, subject_id, object_id, rights_json, logical, created_at)
+         VALUES (?1, ?2, ?2, '[\"root\"]', 'user-root', ?3)",
+        params![Uuid::new_v4().to_string(), user_id, now],
+    )?;
+    Ok(())
+}
+
+pub fn user_root_cap_id(db: &Db, user_id: &str) -> Result<Option<String>> {
+    db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT id FROM capabilities
+             WHERE subject_id = ?1 AND logical = 'user-root'
+             ORDER BY created_at ASC LIMIT 1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })
+}
+
+/// Root cap id for `user_id`, minting one if absent (users that predate
+/// the lattice migration in odd ways, or install-time owner ids the
+/// platform never saw sign up).
+pub fn ensure_user_root_cap(db: &Db, user_id: &str) -> Result<String> {
+    if let Some(id) = user_root_cap_id(db, user_id)? {
+        return Ok(id);
+    }
+    let now = wall_clock_millis();
+    db.with(|c| insert_root_cap(c, user_id, now))?;
+    Ok(user_root_cap_id(db, user_id)?.expect("root cap just inserted"))
 }
 
 pub fn get_user_by_handle(db: &Db, handle: &str) -> Result<Option<UserRow>> {
