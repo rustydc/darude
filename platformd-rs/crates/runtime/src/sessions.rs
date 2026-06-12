@@ -78,25 +78,58 @@ impl SessionProvides {
 /// Requires the grain receives from platformd at handshake time,
 /// keyed by the manifest's logical name. Each cap is pre-bound to
 /// the session's principal so outgoing calls auto-attribute.
+///
+/// A singular require has exactly one entry per logical name; a
+/// `many:` require carries every current binding, each with a label
+/// (offer label / providing sibling's grain id) to tell them apart.
+/// Each handshake's set is COMPLETE — consumers replace any cached
+/// bindings rather than appending, so a re-handshake after a new
+/// offer (or a sever) converges on the platform's current truth.
 #[derive(Default)]
 pub struct SessionRequires {
-    inner: HashMap<String, Box<dyn ClientHook>>,
+    inner: HashMap<String, Vec<(String, Box<dyn ClientHook>)>>,
 }
 
 impl SessionRequires {
     /// Take ownership of one of the requires caps by logical name.
     /// Returns None if the grain manifested a require but platformd
     /// didn't supply it for this session (typically: the user
-    /// hasn't been granted access to that backend).
+    /// hasn't been granted access to that backend). For a `many:`
+    /// logical use `take_all`; this takes the first binding and
+    /// warns if others were silently dropped.
     pub fn take<T: FromClientHook>(&mut self, logical: &str) -> Option<T> {
-        self.inner.remove(logical).map(FromClientHook::new)
+        let mut entries = self.inner.remove(logical)?;
+        if entries.len() > 1 {
+            tracing::warn!(
+                logical,
+                n = entries.len(),
+                "SessionRequires::take on a multi-binding logical; \
+                 dropping all but the first (use take_all)"
+            );
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some(FromClientHook::new(entries.swap_remove(0).1))
+    }
+    /// Take every binding of a `many:` logical name, as (label, cap)
+    /// pairs in delivery order. Empty vec = the slot exists but holds
+    /// no bindings for this session.
+    pub fn take_all<T: FromClientHook>(&mut self, logical: &str) -> Vec<(String, T)> {
+        self.inner
+            .remove(logical)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(label, hook)| (label, FromClientHook::new(hook)))
+            .collect()
     }
     /// Peek without consuming — useful when the same cap feeds
     /// multiple Server impls inside one session.
     pub fn get<T: FromClientHook>(&self, logical: &str) -> Option<T> {
         self.inner
             .get(logical)
-            .map(|h| FromClientHook::new(h.add_ref()))
+            .and_then(|v| v.first())
+            .map(|(_, h)| FromClientHook::new(h.add_ref()))
     }
     pub fn logical_names(&self) -> impl Iterator<Item = &str> {
         self.inner.keys().map(|s| s.as_str())
@@ -236,13 +269,21 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         for i in 0..requires_reader.len() {
             let r = requires_reader.get(i);
             let name = pry!(pry!(r.get_name()).to_str()).to_string();
+            // Label falls back to the logical name for entries minted
+            // before the field existed (or singular requires).
+            let label = pry!(pry!(r.get_label()).to_str()).to_string();
+            let label = if label.is_empty() { name.clone() } else { label };
             // Carrier type only — we immediately strip to the hook.
             // accept_cap::Client is a convenient choice; the static
             // type doesn't constrain what the hook actually points
             // at on the wire.
             let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                 pry!(r.get_cap().get_as_capability());
-            requires.inner.insert(name, cap.into_client_hook());
+            requires
+                .inner
+                .entry(name)
+                .or_default()
+                .push((label, cap.into_client_hook()));
         }
         tracing::debug!(
             user = %principal.username, rights = ?rights,
@@ -273,5 +314,53 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use darude_wire::accept_cap_capnp::accept_cap;
+
+    // Any Server impl works — we only need live hooks to store.
+    struct NopAccept;
+    impl accept_cap::Server for NopAccept {}
+
+    fn hook() -> Box<dyn ClientHook> {
+        let c: accept_cap::Client = capnp_rpc::new_client(NopAccept);
+        c.into_client_hook()
+    }
+
+    #[test]
+    fn take_all_returns_every_labeled_binding() {
+        let mut r = SessionRequires::default();
+        r.inner
+            .entry("providers".to_string())
+            .or_default()
+            .push(("openai".to_string(), hook()));
+        r.inner
+            .entry("providers".to_string())
+            .or_default()
+            .push(("anthropic".to_string(), hook()));
+        let all = r.take_all::<accept_cap::Client>("providers");
+        assert_eq!(
+            all.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["openai", "anthropic"],
+        );
+        // Consumed: a second take_all is empty.
+        assert!(r.take_all::<accept_cap::Client>("providers").is_empty());
+        assert!(r.take_all::<accept_cap::Client>("absent").is_empty());
+    }
+
+    #[test]
+    fn take_keeps_singular_semantics() {
+        let mut r = SessionRequires::default();
+        r.inner
+            .entry("llm".to_string())
+            .or_default()
+            .push(("llm".to_string(), hook()));
+        assert!(r.take::<accept_cap::Client>("llm").is_some());
+        assert!(r.take::<accept_cap::Client>("llm").is_none());
+        assert!(r.take::<accept_cap::Client>("absent").is_none());
     }
 }

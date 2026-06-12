@@ -2,6 +2,16 @@
 
 Branch: `claude/sweet-sagan-w09jc8`
 
+Status: **implemented** on this branch (all five slices, plus the agent
+package rewired to chat → enforcer → router → { openai, anthropic } and
+`scripts/e2e-slot-rs.sh` covering the flow end to end). Two deltas from
+the sketch below: the handshake's `Required` entry gained a `label`
+field (a `many:` slot's bindings share one logical name, so the offer
+label / providing sibling's grain id travels per entry — the router
+groups and routes by it), and bare `offer_to:` pins the accept channel
+explicitly (`slot: ""`) rather than auto-routing, so adding a slot to a
+target later can't silently reroute an existing manifest's auto-offer.
+
 ## Problem
 
 A grain today has exactly two ways to receive a capability, and they're

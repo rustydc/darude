@@ -129,11 +129,11 @@ fn parent_grain_of(
     if grain_id == default_grain {
         return None;
     }
-    // A sibling whose `requires.<x>.from` points at this grain consumes it.
+    // A sibling whose `requires.<x>.from` names this grain consumes it.
     for h in &manifest.grains {
         for req in h.requires.values() {
-            if let Requirement::Interface { from: Some(f), .. } = req {
-                if f == grain_id {
+            if let Requirement::Interface { from, .. } = req {
+                if from.iter().any(|f| f == grain_id) {
                     return Some(h.id.clone());
                 }
             }
@@ -142,7 +142,7 @@ fn parent_grain_of(
     // Or this grain auto-offers into a sibling (`offer_to`).
     if let Some(g) = manifest.grain(grain_id) {
         if let Some(target) = &g.offer_to {
-            return Some(target.clone());
+            return Some(target.grain().to_string());
         }
     }
     // Otherwise nest directly under the face grain.
@@ -336,49 +336,50 @@ pub fn launch_auto_start_grains(
         })?;
     }
 
-    // 2. Sibling wiring + spawn caps.
+    // 2. Sibling wiring + spawn caps. A `many:` require's `from:` list
+    //    mints one grant per sibling, all on the same logical name —
+    //    the resolver delivers every row, labeled by sibling grain id.
     for grain in pkg.manifest.auto_start_grains() {
         let my_instance = &instance_of[&grain.id];
         for (logical, req) in &grain.requires {
-            let Requirement::Interface {
-                interface,
-                rights,
-                from: Some(sibling),
-            } = req
-            else {
+            let Requirement::Interface { interface, rights, from, .. } = req else {
                 continue;
             };
-            let sib_instance = instance_of.get(sibling).ok_or_else(|| {
-                anyhow!(
-                    "grain `{}` requires.{logical} from `{sibling}`, which is not an \
-                     auto_start grain in this package (templates can't satisfy \
-                     install-time wiring)",
-                    grain.id
-                )
-            })?;
-            // Validate the sibling actually provides the interface.
-            let sib_grain = pkg
-                .manifest
-                .grain(sibling)
-                .ok_or_else(|| anyhow!("no grain `{sibling}` in manifest"))?;
-            if !sib_grain.provides.iter().any(|p| &p.interface == interface) {
-                return Err(anyhow!(
-                    "grain `{sibling}` does not provide `{interface}` for `{}`.{logical}",
-                    grain.id
-                ));
-            }
-            broker.grant_capability(&darude_broker::GrantParams {
-                subject_id: my_instance.clone(),
-                object_id: sib_instance.clone(),
-                rights: rights.clone(),
-                // Platform-wired siblings, not a user delegation —
-                // no parent in the sever chain. Revoking is per-edge.
-                parent_id: None,
-                logical: Some(logical.clone()),
-                display_tag: Some("cluster-wire".into()),
+            for sibling in from {
+                let sib_instance = instance_of.get(sibling).ok_or_else(|| {
+                    anyhow!(
+                        "grain `{}` requires.{logical} from `{sibling}`, which is not an \
+                         auto_start grain in this package (templates can't satisfy \
+                         install-time wiring)",
+                        grain.id
+                    )
+                })?;
+                // Validate the sibling actually provides the interface.
+                let sib_grain = pkg
+                    .manifest
+                    .grain(sibling)
+                    .ok_or_else(|| anyhow!("no grain `{sibling}` in manifest"))?;
+                if !sib_grain.provides.iter().any(|p| &p.interface == interface) {
+                    return Err(anyhow!(
+                        "grain `{sibling}` does not provide `{interface}` for `{}`.{logical}",
+                        grain.id
+                    ));
+                }
+                broker.grant_capability(&darude_broker::GrantParams {
+                    subject_id: my_instance.clone(),
+                    object_id: sib_instance.clone(),
+                    rights: rights.clone(),
+                    // Platform-wired siblings, not a user delegation —
+                    // no parent in the sever chain. Revoking is per-edge.
+                    parent_id: None,
+                    logical: Some(logical.clone()),
+                    display_tag: Some("cluster-wire".into()),
                     offerer_username: None,
-                    offer_label: None,
-            })?;
+                    // The sibling grain id labels this binding so a
+                    // `many:` consumer can tell its upstreams apart.
+                    offer_label: Some(sibling.clone()),
+                })?;
+            }
         }
         // Spawn caps (sibling-scoped to this package).
         grant_spawn_caps(broker, my_instance, grain, &pkg.package_id)?;
