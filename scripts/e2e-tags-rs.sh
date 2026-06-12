@@ -77,7 +77,7 @@ TAG_ON_SHARE=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | p
 import sys,json
 c=json.load(sys.stdin)
 for x in c:
-  if x['interface']=='http.route.v1' and x['object_id']=='$ACHAT_ID':
+  if x['object_id']=='$ACHAT_ID' and x.get('logical')!='owner':
     print(x.get('display_tag')); break")
 [ "$TAG_ON_SHARE" = "agent" ] \
   || { echo "FAIL: share cap display_tag='agent' expected; got '$TAG_ON_SHARE'"; exit 1; }

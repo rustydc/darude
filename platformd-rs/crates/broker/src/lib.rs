@@ -681,11 +681,18 @@ impl Broker {
         })
     }
 
+    /// Live grant rows for a subject, for handshake delivery and
+    /// powerbox replay. Parented rows are included — a binding or
+    /// introduction chained under its granter's access cap is still
+    /// the grain's bootstrap grant (callers select further by
+    /// `logical` / display_tag, which caretaker-minted tagged children
+    /// never carry). Callers must still gate use through is_severed:
+    /// revoked_at only reflects direct severs.
     pub fn list_capabilities_for_subject(&self, subject_id: &str) -> Result<Vec<CapabilityRow>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT * FROM capabilities
-                 WHERE subject_id = ?1 AND parent_id IS NULL AND revoked_at IS NULL
+                 WHERE subject_id = ?1 AND revoked_at IS NULL
                  ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map(params![subject_id], |r| CapabilityRow::from_row(r))?;
@@ -1095,6 +1102,29 @@ mod tests {
             listed.iter().find(|r| r.id == id).and_then(|r| r.offer_label.as_deref()),
             Some("My Notes")
         );
+    }
+
+    #[test]
+    fn list_for_subject_includes_parented_grants() {
+        // A binding cap chained under its granter's access cap (the
+        // normal shape since owners joined the lattice) is still the
+        // grain's bootstrap grant — the handshake must see it.
+        let b = fresh();
+        let owner_cap = grant(&b, None);
+        let id = b
+            .grant_capability(&GrantParams {
+                subject_id: "grain".into(),
+                object_id: "llm-grain".into(),
+                rights: vec!["complete".into()],
+                parent_id: Some(owner_cap),
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+        let listed = b.list_capabilities_for_subject("grain").unwrap();
+        assert!(listed.iter().any(|r| r.id == id));
     }
 
     #[test]
