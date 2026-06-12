@@ -19,6 +19,7 @@ members = [
     "crates/apps/miniflux-bridge",
     "crates/apps/forgejo-bridge",
     "crates/apps/nodered-bridge",
+    "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",
     "crates/apps/wave-bridge",
     "crates/apps/web-fetch",

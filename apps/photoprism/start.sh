@@ -68,6 +68,22 @@ export PHOTOPRISM_WORKERS="${PHOTOPRISM_WORKERS:-2}"
 "$DIST/bin/photoprism" start &
 SERVER_PID=$!
 
+# photoprism-bridge sidecar: serves session.sock for capnp
+# photoprism.v1 (search/fetch/upload/albums through the broker).
+# Optional, the rustpad pattern — without the binary the grain
+# still serves HTTP fine, it just doesn't provide the capnp
+# surface. It reads PHOTOPRISM_IMPORT_PATH (exported above) to
+# drop uploads straight into the import dir.
+BRIDGE=/darude/workspace/platformd-rs/target/release/photoprism-bridge
+if [ -x "$BRIDGE" ]; then
+  "$BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "photoprism: photoprism-bridge missing at $BRIDGE; photoprism.v1 will not be provided." >&2
+  echo "photoprism: (run 'cd platformd-rs && cargo build --release -p darude-photoprism-bridge')" >&2
+  BRIDGE_PID=
+fi
+
 # First boot runs SQLite migrations and loads the TF models; allow a
 # generous window before declaring the launch dead.
 for _ in $(seq 1 240); do
@@ -87,6 +103,11 @@ rm -f "$DARUDE_HTTP_SOCKET"
   TCP:127.0.0.1:$PORT &
 SOCAT_PID=$!
 
-wait -n $SERVER_PID $SOCAT_PID
-kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+if [ -n "$BRIDGE_PID" ]; then
+  wait -n $SERVER_PID $SOCAT_PID $BRIDGE_PID
+  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+else
+  wait -n $SERVER_PID $SOCAT_PID
+  kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+fi
 exit 0

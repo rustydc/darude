@@ -30,6 +30,16 @@ routes:
   - path: /
     type: http
 
+# photoprism.v1 capability surface: a Rust sidecar
+# (crates/apps/photoprism-bridge, launched from start.sh) translates
+# capnp calls into REST against photoprism on loopback. Lets agent
+# grains search the library, fetch thumbnails/originals, upload, and
+# curate albums through the broker. A `read` cap is search/fetch
+# only; `write` adds upload, metadata edits, labels, and albums.
+provides:
+  - interface: photoprism.v1
+    rights: [read, write]
+
 # Indexing and ML are memory-heavy while active but the grain idles
 # cheap to wake: SQLite + one process. Sleep after 10 min idle;
 # HTTP wake-on-call restarts it with the library intact.

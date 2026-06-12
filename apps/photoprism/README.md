@@ -31,3 +31,11 @@ conversion). Missing tools disable the matching feature only.
   it dials `places.photoprism.app`; all ML runs locally on CPU.
 - **GPU**: not used. Classification/face detection run on the bundled
   CPU tensorflow — slower than a GPU box, fully functional.
+- **Capability surface**: `photoprism.v1`
+  (`platformd-rs/crates/apps/photoprism-bridge`, launched from
+  start.sh) — search/getPhoto/thumbnail/download with `read`;
+  upload, metadata edits, labels, and album curation with `write`.
+  Uploads ride capnp `Data` (practical cap ~60 MB per file — fine
+  for photos; oversize videos error rather than truncate) and land
+  via the import dir, so indexing completes asynchronously a few
+  seconds after the call returns.
