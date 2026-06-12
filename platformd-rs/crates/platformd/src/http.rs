@@ -1318,7 +1318,7 @@ async fn route_api_apps_launch(
     // missing ones now — the first launch pays the build, like the
     // cold boot it replaces.
     if let Err(e) = ensure_state_templates(&state, &package_id).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e:#}"));
     }
 
     // Launch all auto_start grains + from: wiring + sibling-scoped
@@ -1331,7 +1331,10 @@ async fn route_api_apps_launch(
         &user.id,
     ) {
         Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // `{e:#}` keeps the anyhow context chain — `e.to_string()` shows
+        // only the outermost context (e.g. "clone state template ...")
+        // with the root cause stripped.
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
     if launched.is_empty() {
         return err(
@@ -1505,7 +1508,10 @@ async fn route_install_app(
         &owner_id,
     ) {
         Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        // `{e:#}` keeps the anyhow context chain — `e.to_string()` shows
+        // only the outermost context (e.g. "clone state template ...")
+        // with the root cause stripped.
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
     if launched.is_empty() {
         // Pure library package — nothing auto-starts. That's a

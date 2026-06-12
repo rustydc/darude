@@ -88,6 +88,13 @@ pub fn clone_dir(src: &Path, dst: &Path) -> Result<()> {
             let target = fs::read_link(&from)?;
             std::os::unix::fs::symlink(&target, &to)
                 .with_context(|| format!("symlink {}", to.display()))?;
+        } else if !ft.is_file() {
+            // Sockets, FIFOs, devices: runtime artifacts a grain left in
+            // its state dir (e.g. grist's tool socket survives the build's
+            // SIGTERM stop and gets sealed). They can't be byte-copied —
+            // File::open on a socket is ENXIO — and a fresh boot recreates
+            // them anyway, so skip rather than fail the whole clone.
+            tracing::debug!(path = %from.display(), "clone: skipping special file");
         } else {
             clone_file(&from, &to)
                 .with_context(|| format!("clone {} -> {}", from.display(), to.display()))?;
@@ -354,6 +361,25 @@ mod tests {
         // And the clone is independent: mutating it leaves the source alone.
         fs::write(dst.join("pgdata/PG_VERSION"), "17\n").unwrap();
         assert_eq!(fs::read_to_string(src.join("pgdata/PG_VERSION")).unwrap(), "16\n");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clone_dir_skips_stale_unix_sockets() {
+        let tmp = std::env::temp_dir().join(format!("darude-tplsock-{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("src");
+        let dst = tmp.join("clone");
+
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("landing.db"), b"data").unwrap();
+        // A grain's runtime socket sealed into the template (the grist
+        // tool socket case) must not fail the clone of new instances.
+        let _listener = std::os::unix::net::UnixListener::bind(src.join("tool.sock")).unwrap();
+
+        clone_dir(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(dst.join("landing.db")).unwrap(), b"data");
+        assert!(!dst.join("tool.sock").exists(), "socket is skipped, not cloned");
         let _ = fs::remove_dir_all(&tmp);
     }
 
