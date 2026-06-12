@@ -10,6 +10,7 @@ export const caches = {
   instanceNames: new Map(), // id -> instance name (includes tombstoned grains)
   instanceApps: new Map(), // id -> app root-grain name, for grouping caps by app
   userNames: new Map(), // user_id -> handle (admin-visible)
+  agents: new Map(), // service-account id -> row from /api/service-accounts
   capsById: new Map(), // capability id -> capability row
 };
 
@@ -137,5 +138,18 @@ export async function loadUsers() {
   const arr = await getJson("/api/users");
   caches.userNames = new Map(arr.map((u) => [u.id, u.handle]));
   if (caches.me) caches.userNames.set(caches.me.id, caches.me.handle);
+  // Re-fold agents in: loadUsers replaces the map wholesale, and the
+  // two loaders race on the audit/caps tabs.
+  for (const [id, a] of caches.agents) caches.userNames.set(id, a.handle);
+  return arr;
+}
+
+// My service accounts (all of them for admins). Feeds the name cache so
+// capability subjects resolve to "@handle" even for non-admins, who
+// can't call /api/users.
+export async function loadAgents() {
+  const arr = await getJson("/api/service-accounts");
+  caches.agents = new Map(arr.map((a) => [a.id, a]));
+  for (const a of arr) caches.userNames.set(a.id, a.handle);
   return arr;
 }

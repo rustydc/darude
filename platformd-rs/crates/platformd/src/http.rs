@@ -2292,12 +2292,25 @@ async fn route_api_capabilities(
             .into_iter()
             .collect()
     };
+    // A user's view of the membrane includes their agents' authority:
+    // caps whose subject is a service account they own (the agents tab
+    // renders these as the agent's severable authority list).
+    let my_agents: std::collections::HashSet<String> = if user.is_admin {
+        std::collections::HashSet::new()
+    } else {
+        crate::users::list_service_accounts(&state.db, Some(&user.id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(u, _)| u.id)
+            .collect()
+    };
     let rows: Vec<_> = caps
         .into_iter()
         .filter(|c| {
             user.is_admin
                 || c.subject_id == user.id
                 || owned.contains(&c.object_id)
+                || my_agents.contains(&c.subject_id)
         })
         .map(|c| {
             serde_json::json!({

@@ -24,6 +24,7 @@ import {
   CapabilitiesTab,
   AuditTab,
   ShareLinksTab,
+  AgentsTab,
   PowerboxTab,
   UsersTab,
   IsolationTab,
@@ -31,11 +32,12 @@ import {
 } from "@app/dashboard.js";
 import { ConsoleTab } from "@app/console.js";
 
-const SHELL_TABS = ["instances", "apps", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation"];
+const SHELL_TABS = ["instances", "apps", "agents", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation"];
 
 const TAB_COMPONENTS = {
   instances: InstancesTab,
   apps: AppsTab,
+  agents: AgentsTab,
   capabilities: CapabilitiesTab,
   audit: AuditTab,
   "share-links": ShareLinksTab,
