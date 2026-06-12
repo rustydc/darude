@@ -48,8 +48,7 @@ pub fn list_instances_for_user(
               WHERE io.user_id = ?1 AND ai.deleted_at IS NULL
              UNION
              SELECT object_id FROM capabilities
-              WHERE subject_id = ?1 AND interface = 'http.route.v1'
-                AND revoked_at IS NULL",
+              WHERE subject_id = ?1 AND revoked_at IS NULL",
         )?;
         let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -61,7 +60,9 @@ pub fn list_instances_for_user(
 }
 
 /// True iff `user_id` may currently access `instance_id` — owner OR
-/// has an unrevoked http.route.v1 cap on it.
+/// has an unrevoked share cap on it. (Grants are grain-level since
+/// migration 0012; the grain decides which interfaces the rights
+/// expose at handshake time.)
 pub fn check_app_access(broker: &Broker, db: &Db, user_id: &str, instance_id: &str) -> Result<Option<String>> {
     check_app_access_full(broker, db, user_id, instance_id).map(|opt| opt.map(|a| a.rights_json))
 }
@@ -98,12 +99,11 @@ pub fn check_app_access_full(
             }));
         }
     }
-    // Any unrevoked http.route.v1 cap for this user/instance pair.
+    // Any unrevoked cap for this user/instance pair.
     let cap: Option<(String, String, Option<String>, Option<String>)> = db.with(|c| {
         c.query_row(
             "SELECT id, rights_json, parent_id, display_tag FROM capabilities
-             WHERE subject_id = ?1 AND object_id = ?2
-               AND interface = 'http.route.v1' AND revoked_at IS NULL
+             WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
              ORDER BY created_at DESC LIMIT 1",
             params![user_id, instance_id],
             |r| {
@@ -135,4 +135,108 @@ pub fn check_app_access_full(
         display_tag,
         cap_id: Some(cap_id),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use darude_broker::GrantParams;
+
+    // These run against the real migrated schema, so a query that
+    // references a column a later migration drops (the 0012 interface
+    // regression) fails here instead of silently denying shares at
+    // runtime.
+
+    fn fresh() -> (Broker, Db) {
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db.clone()).unwrap();
+        (broker, db)
+    }
+
+    fn seed(db: &Db) {
+        db.with(|c| {
+            for (id, ty) in [("alice", "user"), ("bob", "user"), ("inst", "app_instance")] {
+                c.execute(
+                    "INSERT INTO objects (id, type, name, created_at) VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![id, ty, id],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO users (id, handle, display_name, is_admin, created_at)
+                 VALUES ('alice','alice','Alice',0,0), ('bob','bob','Bob',0,0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_packages (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                 VALUES ('pkg','','','','{}',0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at)
+                 VALUES ('inst','pkg','inst','','','running',0)",
+                [],
+            )
+            .unwrap();
+        });
+    }
+
+    fn share(broker: &Broker, subject: &str, object: &str, tag: Option<&str>) -> String {
+        broker
+            .grant_capability(&GrantParams {
+                subject_id: subject.into(),
+                object_id: object.into(),
+                rights: vec!["edit".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: tag.map(|t| t.into()),
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn owner_access_and_listing() {
+        let (broker, db) = fresh();
+        seed(&db);
+        set_owner(&db, "inst", "alice").unwrap();
+        let grant = check_app_access_full(&broker, &db, "alice", "inst").unwrap().unwrap();
+        assert_eq!(grant.rights_json, "[\"owner\"]");
+        assert_eq!(list_instances_for_user(&db, "alice").unwrap(), vec!["inst"]);
+    }
+
+    #[test]
+    fn share_cap_grants_access_and_lists() {
+        let (broker, db) = fresh();
+        seed(&db);
+        set_owner(&db, "inst", "alice").unwrap();
+        let cap_id = share(&broker, "bob", "inst", Some("review"));
+
+        let grant = check_app_access_full(&broker, &db, "bob", "inst").unwrap().unwrap();
+        assert_eq!(grant.cap_id.as_deref(), Some(cap_id.as_str()));
+        assert_eq!(grant.rights_json, "[\"edit\"]");
+        assert_eq!(grant.display_tag.as_deref(), Some("review"));
+        assert_eq!(list_instances_for_user(&db, "bob").unwrap(), vec!["inst"]);
+    }
+
+    #[test]
+    fn severed_share_denies_access() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let cap_id = share(&broker, "bob", "inst", None);
+        broker.sever(&cap_id, "test").unwrap();
+        assert!(check_app_access_full(&broker, &db, "bob", "inst").unwrap().is_none());
+    }
+
+    #[test]
+    fn stranger_has_no_access() {
+        let (broker, db) = fresh();
+        seed(&db);
+        set_owner(&db, "inst", "alice").unwrap();
+        assert!(check_app_access_full(&broker, &db, "bob", "inst").unwrap().is_none());
+        assert!(list_instances_for_user(&db, "bob").unwrap().is_empty());
+    }
 }
