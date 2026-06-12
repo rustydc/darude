@@ -25,6 +25,15 @@ conversion). Missing tools disable the matching feature only.
 
 - **Auth**: `PHOTOPRISM_AUTH_MODE=public` — the shell authenticates,
   the grain boundary isolates. One grain = one private library.
+- **Sharing**: `owner` and `edit` only — no `view` level. PhotoPrism
+  ignores the proxy's `X-Darude-Permissions` header, so any HTTP
+  share gets the full mutable UI; offering a "view" share would be
+  cosmetic. Read-only sharing that actually holds is a `read` cap on
+  `photoprism.v1` (the bridge enforces it).
+  TODO: re-add `view` once PhotoPrism enforces it — a darude-trust
+  patch mapping `X-Darude-Permissions` to per-request read-only (the
+  forgejo treatment), at the cost of this port's unpatched-upstream
+  property.
 - **State**: everything (SQLite index, thumbnails, sidecars,
   originals, imports) lives under the per-instance state dir.
 - **Egress**: none. Reverse geocoding ("Places") is disabled because

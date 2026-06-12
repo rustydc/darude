@@ -46,7 +46,17 @@ provides:
 hibernate:
   idle_secs: 600
 
+# No `view` level: the proxy stamps X-Darude-Permissions but
+# enforcement is the app's job, and unpatched public-mode photoprism
+# ignores the header — an HTTP "view" share would actually be fully
+# writable (upload/edit/delete). Until that's enforceable, only offer
+# share levels that mean what they say; read-only sharing is a `read`
+# cap on photoprism.v1, which the bridge does enforce.
+#
+# TODO: a darude-trust patch (the forgejo treatment) mapping
+# X-Darude-Permissions to per-request read-only inside photoprism
+# would let `view` come back. Costs the "unpatched upstream package"
+# property of this port — see apps/photoprism/README.md.
 permissions:
   - owner
   - edit
-  - view
