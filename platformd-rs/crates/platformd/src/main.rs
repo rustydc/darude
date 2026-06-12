@@ -462,8 +462,12 @@ fn maybe_seed_defaults(
         // maintained CodiMD successor). apps/hedgedoc/fetch.sh builds
         // the upstream tree on the host.
         "apps/hedgedoc",
-        // Immich — photos via the compose runner.
-        "platformd-rs/crates/apps/immich",
+        // PhotoPrism — photos as a single-process grain (SQLite +
+        // bundled CPU tensorflow). apps/photoprism/fetch.sh downloads
+        // the upstream prebuilt package on the host. (The immich
+        // compose experiment lives on unseeded at
+        // platformd-rs/crates/apps/immich.)
+        "apps/photoprism",
         // Memos — markdown notes / micro-blog (apps/memos/fetch.sh
         // pulls the upstream binary).
         "apps/memos",
