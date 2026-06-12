@@ -237,6 +237,7 @@ fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Val
         "display_name": u.display_name,
         "is_admin": u.is_admin,
         "is_anonymous": u.is_anonymous,
+        "kind": u.kind,
         "created_at": u.created_at,
         "avatar_updated_at": avatar_updated_at,
     })
@@ -2178,6 +2179,95 @@ async fn route_share_instance(
     )
 }
 
+// --- agent service accounts ---------------------------------------------
+//
+// Create/list/suspend agent principals (users.kind = 'agent'). Sharing
+// a grain WITH a service account is not here — it's the ordinary
+// /api/instances/:id/share endpoint, by handle, same as a human. That
+// is the point: one share operation for any principal kind; only the
+// rooting differs (an agent's root cap is interior to its owner's).
+
+#[derive(serde::Deserialize)]
+struct ServiceAccountPayload {
+    handle: String,
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+}
+
+async fn route_api_service_accounts_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ServiceAccountPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if user.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "anonymous users cannot create service accounts");
+    }
+    let display = body.display_name.clone().unwrap_or_else(|| body.handle.clone());
+    match crate::users::create_service_account(&state.broker, &user.id, &body.handle, &display) {
+        Ok(sa) => json(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "serviceAccount": sanitize_user(&sa, None) }),
+        ),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn route_api_service_accounts_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let owner = if user.is_admin { None } else { Some(user.id.as_str()) };
+    let rows = match crate::users::list_service_accounts(&state.db, owner) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let out: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(u, root_cap_id)| {
+            let owner_id = crate::users::service_account_owner(&state.db, &u.id)
+                .ok()
+                .flatten();
+            let mut v = sanitize_user(&u, None);
+            v["root_cap_id"] = serde_json::json!(root_cap_id);
+            v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
+            v["owner_id"] = serde_json::json!(owner_id);
+            v
+        })
+        .collect();
+    json(StatusCode::OK, out)
+}
+
+async fn route_api_service_account_suspend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(sa_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match crate::users::get_user_by_id(&state.db, &sa_id) {
+        Ok(Some(u)) => u,
+        _ => return err(StatusCode::NOT_FOUND, "no such service account"),
+    };
+    if !target.is_agent() {
+        return err(StatusCode::BAD_REQUEST, "not a service account");
+    }
+    let owner = crate::users::service_account_owner(&state.db, &sa_id).ok().flatten();
+    if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "not your service account");
+    }
+    if let Err(e) = crate::users::suspend_user(&state.broker, &state.db, &sa_id) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
 #[allow(dead_code)]
 fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
     state.db.with(|c| {
@@ -3140,6 +3230,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
+        .route(
+            "/api/service-accounts",
+            get(route_api_service_accounts_get).post(route_api_service_accounts_post),
+        )
+        .route(
+            "/api/service-accounts/:id/suspend",
+            post(route_api_service_account_suspend),
+        )
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))

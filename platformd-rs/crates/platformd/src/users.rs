@@ -21,6 +21,16 @@ pub struct UserRow {
     pub is_admin: bool,
     pub is_anonymous: bool,
     pub created_at: i64,
+    /// 'user' for humans, 'agent' for service accounts. Agents have no
+    /// credentials and an interior-rooted root cap (see
+    /// create_service_account).
+    pub kind: String,
+}
+
+impl UserRow {
+    pub fn is_agent(&self) -> bool {
+        self.kind == "agent"
+    }
 }
 
 pub fn create_user(
@@ -78,6 +88,7 @@ pub fn create_user(
         is_admin,
         is_anonymous: false,
         created_at: now,
+        kind: "user".into(),
     })
 }
 
@@ -110,6 +121,7 @@ pub fn create_anonymous_user(db: &Db) -> Result<UserRow> {
         is_admin: false,
         is_anonymous: true,
         created_at: now,
+        kind: "user".into(),
     })
 }
 
@@ -156,12 +168,148 @@ pub fn ensure_user_root_cap(db: &Db, user_id: &str) -> Result<String> {
     Ok(user_root_cap_id(db, user_id)?.expect("root cap just inserted"))
 }
 
+// --- agent service accounts ----------------------------------------------
+//
+// An agent is a principal like any other — a users row, shareable by
+// handle through the exact same share endpoint as a human — with one
+// structural difference: its root cap is parented to the OWNING user's
+// root cap. Humans are the only parentless roots; an agent's entire
+// authority is, by construction, an interior subtree of its owner's —
+// visible in the capabilities tab, severable in one cut, and gone
+// transitively if the owner is suspended. Agents have no credentials
+// (no login) and no sessions; what remains open is binding a grain to
+// act *as* its service account on RPC sessions (today offers attribute
+// to the offering human via offerer_username).
+
+/// Create an agent service account owned by `owner_user_id`. The root
+/// cap goes through the broker (not raw SQL) so its parent edge lands
+/// in the live sever-chain mirror immediately.
+pub fn create_service_account(
+    broker: &darude_broker::Broker,
+    owner_user_id: &str,
+    handle: &str,
+    display_name: &str,
+) -> Result<UserRow> {
+    let db = broker.db();
+    let now = wall_clock_millis();
+    let id = Uuid::new_v4().to_string();
+    let handle = handle.trim().to_lowercase();
+    if !is_valid_handle(&handle) {
+        return Err(anyhow!("handle must be 2-32 chars of [a-z0-9_-]"));
+    }
+    let existing: i64 = db.with(|c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM users WHERE handle = ?1",
+            params![handle],
+            |r| r.get(0),
+        )
+    })?;
+    if existing > 0 {
+        return Err(anyhow!("handle {handle} is taken"));
+    }
+    let owner_root = ensure_user_root_cap(&db, owner_user_id)?;
+    db.with(|c| -> Result<()> {
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO objects (id, type, name, metadata_json, created_at)
+             VALUES (?1, 'user', ?2, '{\"kind\":\"agent\"}', ?3)",
+            params![id, display_name, now],
+        )?;
+        tx.execute(
+            "INSERT INTO users (id, handle, display_name, is_admin, created_at, kind)
+             VALUES (?1, ?2, ?3, 0, ?4, 'agent')",
+            params![id, handle, display_name, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    broker.grant_capability(&darude_broker::GrantParams {
+        subject_id: id.clone(),
+        object_id: id.clone(),
+        rights: vec!["root".into()],
+        parent_id: Some(owner_root),
+        logical: Some("user-root".into()),
+        display_tag: Some("agent".into()),
+        offerer_username: None,
+        offer_label: None,
+    })?;
+    Ok(UserRow {
+        id,
+        handle,
+        display_name: display_name.into(),
+        is_admin: false,
+        is_anonymous: false,
+        created_at: now,
+        kind: "agent".into(),
+    })
+}
+
+/// The owning user of a service account: whoever's root cap is the
+/// parent of the agent's root cap. The lattice IS the registry — no
+/// separate ownership table.
+pub fn service_account_owner(db: &Db, agent_id: &str) -> Result<Option<String>> {
+    db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT p.subject_id FROM capabilities a
+               JOIN capabilities p ON p.id = a.parent_id
+              WHERE a.subject_id = ?1 AND a.logical = 'user-root'
+                AND p.logical = 'user-root'",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })
+}
+
+/// Service accounts owned by `owner_user_id` (or all of them if None),
+/// each with its root cap id so the caller can render/sever it.
+pub fn list_service_accounts(
+    db: &Db,
+    owner_user_id: Option<&str>,
+) -> Result<Vec<(UserRow, String)>> {
+    db.with(|c| -> Result<Vec<(UserRow, String)>> {
+        let sql = "SELECT u.id, u.handle, u.display_name, u.is_admin, u.is_anonymous,
+                          u.created_at, u.kind, a.id AS root_cap_id
+                     FROM users u
+                     JOIN capabilities a ON a.subject_id = u.id AND a.logical = 'user-root'
+                     LEFT JOIN capabilities p ON p.id = a.parent_id
+                    WHERE u.kind = 'agent'
+                      AND (?1 IS NULL OR p.subject_id = ?1)
+                    ORDER BY u.created_at ASC";
+        let mut stmt = c.prepare(sql)?;
+        let rows = stmt.query_map(params![owner_user_id], |r| {
+            Ok((row_to_user(r)?, r.get::<_, String>(7)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+/// Suspend a principal: sever its root cap AND every live cap where it
+/// is the subject. The root sever kills everything chained beneath the
+/// principal's own caps; the subject sweep also cuts shares granted TO
+/// it by others (those chain under the granter, not under this root).
+pub fn suspend_user(broker: &darude_broker::Broker, db: &Db, user_id: &str) -> Result<()> {
+    let root = ensure_user_root_cap(db, user_id)?;
+    broker.sever(&root, "account suspended")?;
+    let caps: Vec<String> = db.with(|c| -> Result<Vec<String>> {
+        let mut stmt = c.prepare(
+            "SELECT id FROM capabilities WHERE subject_id = ?1 AND revoked_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for id in caps {
+        broker.sever(&id, "account suspended")?;
+    }
+    Ok(())
+}
+
 pub fn get_user_by_handle(db: &Db, handle: &str) -> Result<Option<UserRow>> {
     let h = handle.trim().to_lowercase();
     db.with(|c| -> Result<Option<UserRow>> {
         let res = c
             .query_row(
-                "SELECT id, handle, display_name, is_admin, is_anonymous, created_at
+                "SELECT id, handle, display_name, is_admin, is_anonymous, created_at, kind
                  FROM users WHERE handle = ?1",
                 params![h],
                 row_to_user,
@@ -175,7 +323,7 @@ pub fn get_user_by_id(db: &Db, id: &str) -> Result<Option<UserRow>> {
     db.with(|c| -> Result<Option<UserRow>> {
         let res = c
             .query_row(
-                "SELECT id, handle, display_name, is_admin, is_anonymous, created_at
+                "SELECT id, handle, display_name, is_admin, is_anonymous, created_at, kind
                  FROM users WHERE id = ?1",
                 params![id],
                 row_to_user,
@@ -202,7 +350,7 @@ pub fn get_password_hash(db: &Db, user_id: &str) -> Result<Option<String>> {
 pub fn list_users(db: &Db) -> Result<Vec<UserRow>> {
     db.with(|c| -> Result<Vec<UserRow>> {
         let mut stmt = c.prepare(
-            "SELECT id, handle, display_name, is_admin, is_anonymous, created_at
+            "SELECT id, handle, display_name, is_admin, is_anonymous, created_at, kind
              FROM users ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], row_to_user)?;
@@ -352,6 +500,7 @@ fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
         is_admin: r.get::<_, i64>(3)? != 0,
         is_anonymous: r.get::<_, i64>(4)? != 0,
         created_at: r.get(5)?,
+        kind: r.get(6)?,
     })
 }
 
@@ -453,6 +602,77 @@ mod tests {
         // Unknown/again non-image body is rejected outright.
         assert_eq!(avatar_content_type("image/png", b"<svg>"), None);
         assert_eq!(avatar_content_type("image/webp", b"RIFF\0\0\0\0WEBPmore"), Some("image/webp"));
+    }
+
+    #[test]
+    fn service_account_lifecycle() {
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let sa = create_service_account(&broker, &alice.id, "research-agent", "Research Agent")
+            .unwrap();
+        assert!(sa.is_agent());
+
+        // Interior rooting: the agent's root cap is parented to alice's.
+        assert_eq!(
+            service_account_owner(&db, &sa.id).unwrap().as_deref(),
+            Some(alice.id.as_str())
+        );
+        let listed = list_service_accounts(&db, Some(&alice.id)).unwrap();
+        assert_eq!(listed.len(), 1);
+        let (listed_sa, sa_root) = &listed[0];
+        assert_eq!(listed_sa.id, sa.id);
+
+        // No credentials — an agent can never authenticate.
+        assert!(get_password_hash(&db, &sa.id).unwrap().is_none());
+
+        // A handle collision with a human is refused (one namespace).
+        assert!(create_service_account(&broker, &alice.id, "alice", "X").is_err());
+
+        // Suspending the OWNER suspends the agent transitively: the
+        // agent's root chains under alice's root.
+        let alice_root = ensure_user_root_cap(&db, &alice.id).unwrap();
+        broker.sever(&alice_root, "test").unwrap();
+        assert!(broker.is_severed(sa_root));
+    }
+
+    #[test]
+    fn suspend_user_cuts_subject_caps_and_delegations() {
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let sa = create_service_account(&broker, &alice.id, "agent", "Agent").unwrap();
+        // A share granted TO the agent by someone else (parentless here,
+        // i.e. not under the agent's root), and an onward delegation the
+        // agent made beneath it.
+        let granted = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: sa.id.clone(),
+                object_id: "some-grain".into(),
+                rights: vec!["edit".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+        let onward = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "sub-agent".into(),
+                object_id: "some-grain".into(),
+                rights: vec!["edit".into()],
+                parent_id: Some(granted.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+
+        suspend_user(&broker, &db, &sa.id).unwrap();
+        assert!(broker.is_severed(&granted), "caps granted to the agent die");
+        assert!(broker.is_severed(&onward), "its onward delegations die transitively");
     }
 
     #[test]
