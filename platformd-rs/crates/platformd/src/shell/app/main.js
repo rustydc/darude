@@ -558,12 +558,14 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPause
 function AppRow({ app, onLaunch }) {
   const [busy, setBusy] = useState(false);
   const label = app.name || app.app_id;
+  // launchable is undefined on older payloads → treat as launchable.
+  const blocked = app.launchable === false;
   return html`<li>
     <span class="app-name" title=${label}>${label}</span>
     <button
       class="app-add"
-      title=${`Launch ${label}`}
-      disabled=${busy}
+      title=${blocked ? `${label} — restricted (no launch grant)` : `Launch ${label}`}
+      disabled=${busy || blocked}
       onClick=${async () => {
         setBusy(true);
         try {

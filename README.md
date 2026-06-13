@@ -147,6 +147,14 @@ by a small Rust `*-bridge`):
   sharer's access severs everything they passed on, at any depth. Sever
   it from the shell's capabilities tab and the next request fails — the
   same broker machinery as app-to-app caps.
+- **Launching is a capability.** Each package has a `launch_policy`:
+  `published` (any signed-in user may launch — the default, so the
+  catalog behaves as before) or `restricted` (only principals holding a
+  `launch` grant, parented to their root). This mirrors the
+  privileged-isolation model — a package default plus per-principal
+  exceptions — so per-user app provisioning is an admin grant and a
+  capability sever, auditable like everything else. Grain-to-grain
+  `spawn.v1` is the same authority through a different door.
 - **Agent service accounts.** An agent is a principal in the same users
   table (`kind: agent`), shareable by handle through the *same* share
   endpoint as a human. The structural difference is the rooting rule:

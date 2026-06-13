@@ -14,6 +14,7 @@ import {
   loadCaps,
   loadUsers,
   loadAgents,
+  loadPackages,
 } from "@app/api.js";
 import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
@@ -106,32 +107,63 @@ function requiresLabel(requires) {
 
 export function AppsTab() {
   const app = useApp();
-  const { data } = useLoader(() => getJson("/api/apps"), [app.tick]);
+  const me = app.me;
+  const { data, reload } = useLoader(() => getJson("/api/apps"), [app.tick]);
   const apps = (data || []).filter((a) => !a.hidden);
+
+  async function setPolicy(a, policy) {
+    const r = await post(`/api/admin/apps/${a.id}/policy`, { policy });
+    if (!r.ok) alert(r.data.error || "error");
+    reload();
+  }
+  async function grantLaunch(a) {
+    const handle = prompt(`Grant launch of "${a.name || a.app_id}" to which handle?`, "");
+    if (!handle) return;
+    const r = await post(`/api/admin/apps/${a.id}/launch-grant`, { handle: handle.trim() });
+    if (!r.ok) alert(r.data.error || "error");
+    else alert(`@${handle.trim()} may now launch ${a.name || a.app_id}. Revoke from the capabilities tab.`);
+  }
+
   return html`<section>
     <h2>installed apps</h2>
     <p class="status">
       Each row is an installed package. <code>launch</code> creates a new
-      instance owned by you with a default title (rename it from the sidebar
-      or top bar). The same one-click launch is on each app's <code>+</code>
-      in the sidebar.
+      instance owned by you. A <span class="pill admin">restricted</span> app
+      launches only for principals holding a launch grant${me.is_admin ? " — grant from here, revoke from the capabilities tab" : ""}.
     </p>
     <table>
       <thead><tr>
-        <th>name</th><th>id</th><th>provides</th><th>requires</th><th></th>
+        <th>name</th><th>provides</th><th>requires</th>
+        ${me.is_admin ? html`<th>launch policy</th>` : null}
+        <th></th>
       </tr></thead>
       <tbody>
-        ${apps.map(
-          (a) => html`<tr key=${a.id}>
-            <td>${a.name || a.app_id}</td>
-            <td><code class="id">${short(a.id)}</code></td>
+        ${apps.map((a) => {
+          const restricted = a.launch_policy === "restricted";
+          return html`<tr key=${a.id}>
+            <td>${a.name || a.app_id}
+              ${restricted ? html` <${Pill} kind="admin">restricted<//>` : null}</td>
             <td>${(a.provides || []).join(", ") || "—"}</td>
             <td>${requiresLabel(a.requires)}</td>
+            ${me.is_admin
+              ? html`<td>
+                  <select
+                    value=${a.launch_policy || "published"}
+                    onChange=${(e) => setPolicy(a, e.target.value)}
+                  >
+                    <option value="published">published</option>
+                    <option value="restricted">restricted</option>
+                  </select>
+                  ${restricted ? html` <button onClick=${() => grantLaunch(a)}>grant…</button>` : null}
+                </td>`
+              : null}
             <td>
-              <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+              ${a.launchable
+                ? html`<${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>`
+                : html`<span class="status" title="you don't hold a launch grant for this app">restricted</span>`}
             </td>
-          </tr>`,
-        )}
+          </tr>`;
+        })}
       </tbody>
     </table>
   </section>`;
@@ -145,8 +177,9 @@ export function CapabilitiesTab() {
   // Names first (for subject/object resolution), then the cap graph.
   const { data, reload } = useLoader(async () => {
     if (!caches.instanceNames.size) await loadInstances();
-    // Agents feed the name cache so user/agent subjects resolve.
-    await loadAgents().catch(() => {});
+    // Agents + packages feed the name cache so user/agent subjects and
+    // launch-grant objects (package ids) resolve.
+    await Promise.all([loadAgents().catch(() => {}), loadPackages().catch(() => {})]);
     return loadCaps();
   }, [app.tick]);
 

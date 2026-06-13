@@ -1144,9 +1144,9 @@ async fn route_api_apps_list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    if session_user(&state, &headers).is_none() {
+    let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
-    }
+    };
     let rows: Vec<(String, String, i64)> = match state.db.with(|c| {
         let mut stmt = c.prepare(
             "SELECT id, source_url, created_at FROM app_packages ORDER BY created_at ASC",
@@ -1195,6 +1195,8 @@ async fn route_api_apps_list(
             })
             .collect::<serde_json::Map<_, _>>()
             .into();
+        let policy = state.broker.launch_policy(&id).unwrap_or_else(|_| "published".into());
+        let launchable = check_launch_allowed(&state, &user, &id).is_ok();
         out.push(serde_json::json!({
             "id": id,
             "app_id": manifest.id,
@@ -1206,6 +1208,10 @@ async fn route_api_apps_list(
             "hidden": manifest.hidden,
             "provides": primary.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
             "requires": requires,
+            // Launch authority (see migration 0028): the package's
+            // policy, and whether THIS caller may launch it.
+            "launch_policy": policy,
+            "launchable": launchable,
             "created_at": created_at,
         }));
     }
@@ -1965,6 +1971,66 @@ async fn route_api_admin_isolation_revoke(
         .revoke_privileged_isolation(&body.content_digest, &user.id)
     {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- launch authority (admin) ------------------------------------------
+
+#[derive(Deserialize)]
+struct LaunchPolicyPayload {
+    policy: String,
+}
+
+/// POST /api/admin/apps/:pkg/policy — set a package's launch policy.
+async fn route_api_admin_launch_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+    Json(body): Json<LaunchPolicyPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state.broker.set_launch_policy(&package_id, &body.policy) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct LaunchGrantPayload {
+    handle: String,
+}
+
+/// POST /api/admin/apps/:pkg/launch-grant — grant a principal the right
+/// to launch a (typically restricted) package. Revocation is the
+/// ordinary capability sever, off the capabilities tab.
+async fn route_api_admin_launch_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+    Json(body): Json<LaunchGrantPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let target = match crate::users::get_user_by_handle(&state.db, &body.handle) {
+        Ok(Some(u)) => u,
+        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+    };
+    let root = match crate::users::ensure_user_root_cap(&state.db, &target.id) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    match state.broker.grant_launch(&target.id, &package_id, &root) {
+        Ok(cap_id) => json(StatusCode::OK, serde_json::json!({ "ok": true, "capId": cap_id })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -3552,6 +3618,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
+        .route("/api/admin/apps/:pkg/policy", post(route_api_admin_launch_policy))
+        .route("/api/admin/apps/:pkg/launch-grant", post(route_api_admin_launch_grant))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
         .route(

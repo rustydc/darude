@@ -102,5 +102,7 @@ jobs:
       # additionally needs OpenJDK 8 + a large fetch.
       - name: e2e — MVP chain (membrane + sever)
         run: bash scripts/e2e-mvp-rs.sh
+      - name: e2e — launch authority (policy + per-principal grant)
+        run: bash scripts/e2e-launch-rs.sh
       - name: e2e — gVisor isolation tier
         run: bash scripts/e2e-gvisor-rs.sh

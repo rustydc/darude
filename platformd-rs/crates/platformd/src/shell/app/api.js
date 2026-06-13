@@ -11,6 +11,7 @@ export const caches = {
   instanceApps: new Map(), // id -> app root-grain name, for grouping caps by app
   userNames: new Map(), // user_id -> handle (admin-visible)
   agents: new Map(), // service-account id -> row from /api/service-accounts
+  packageNames: new Map(), // package_id -> app name (launch-grant objects resolve here)
   capsById: new Map(), // capability id -> capability row
 };
 
@@ -29,6 +30,7 @@ export function nameFor(id) {
   if (me && id === me.id) return "@" + me.handle;
   if (caches.instanceNames.has(id)) return caches.instanceNames.get(id);
   if (caches.userNames.has(id)) return "@" + caches.userNames.get(id);
+  if (caches.packageNames.has(id)) return caches.packageNames.get(id) + " (app)";
   if (id === "platform.egress") return "net.egress";
   return short(id);
 }
@@ -104,6 +106,15 @@ export async function loadMe() {
   caches.me = me;
   caches.userNames.set(me.id, me.handle);
   return me;
+}
+
+// Installed packages (the catalog). Feeds packageNames so launch-grant
+// objects (capability object_id = package id) resolve on the
+// capabilities tab. Returns the raw rows for the apps view.
+export async function loadPackages() {
+  const arr = await getJson("/api/apps");
+  caches.packageNames = new Map(arr.map((p) => [p.id, p.name || p.app_id]));
+  return arr;
 }
 
 export async function loadInstances() {
