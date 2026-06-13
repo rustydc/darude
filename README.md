@@ -149,6 +149,14 @@ by a small Rust `*-bridge`):
   agent's entire authority is, by construction, a visible, severable
   subtree of its owner's. Agents have no credentials and can never log
   in.
+- **Embodiment.** Binding a grain to an agent ("acts as" — itself a
+  severable cap under the agent's root) is what makes share-to-agent
+  *do* something: every cap shared with the agent is delivered to its
+  bound grains through the powerbox machinery, chained under the
+  agent's share (sever the share, the delivery dies) and attributed to
+  the agent's handle — actor and authority are finally distinct in the
+  audit trail. Unbinding sweeps everything delivered through the
+  binding; the grain keeps only its own bindings.
 - **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
   capability; each redemption creates a child cap parented to the token,
   so revoking one recipient and revoking the whole link are both single

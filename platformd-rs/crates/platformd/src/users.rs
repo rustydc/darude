@@ -303,6 +303,146 @@ pub fn suspend_user(broker: &darude_broker::Broker, db: &Db, user_id: &str) -> R
     Ok(())
 }
 
+// --- embodiment: a grain acting AS a service account ---------------------
+//
+// "Grain G acts as agent A" is itself a capability — a row
+// (subject = G, object = A, logical = 'acts-as') parented to the
+// agent's root cap, so suspending the agent (or its owner, transitively)
+// severs the embodiment like any other authority. Caps shared TO the
+// agent are delivered to its bound grains through the powerbox
+// machinery, chained under the agent's own share cap and attributed to
+// the agent's handle — so the audit trail reads actor: @agent,
+// authority: owner → agent → grain.
+
+/// Bind `instance_id` to act as agent `agent_id`. One embodiment per
+/// grain: a grain already acting as some agent is refused. Returns the
+/// acts-as cap id.
+pub fn bind_agent_grain(
+    broker: &darude_broker::Broker,
+    db: &Db,
+    agent_id: &str,
+    instance_id: &str,
+) -> Result<String> {
+    if let Some((other, _)) = agent_for_grain(broker, db, instance_id)? {
+        return Err(anyhow!("grain already acts as agent {other}"));
+    }
+    let root = ensure_user_root_cap(db, agent_id)?;
+    broker.grant_capability(&darude_broker::GrantParams {
+        subject_id: instance_id.into(),
+        object_id: agent_id.into(),
+        rights: vec!["act-as".into()],
+        parent_id: Some(root),
+        logical: Some("acts-as".into()),
+        display_tag: None,
+        offerer_username: None,
+        offer_label: None,
+    })
+}
+
+/// Sever the embodiment AND every cap that was delivered to the grain
+/// through it (powerbox introductions attributed to the agent's
+/// handle) — an unbound grain keeps none of the agent's reach.
+pub fn unbind_agent_grain(
+    broker: &darude_broker::Broker,
+    db: &Db,
+    agent_id: &str,
+    instance_id: &str,
+) -> Result<bool> {
+    let Some((bound_agent, cap_id)) = agent_for_grain(broker, db, instance_id)? else {
+        return Ok(false);
+    };
+    if bound_agent != agent_id {
+        return Ok(false);
+    }
+    broker.sever(&cap_id, "agent unbound")?;
+    let Some(agent) = get_user_by_id(db, agent_id)? else {
+        return Ok(true);
+    };
+    let delivered: Vec<String> = db.with(|c| -> Result<Vec<String>> {
+        let mut stmt = c.prepare(
+            "SELECT id FROM capabilities
+             WHERE subject_id = ?1 AND offerer_username = ?2
+               AND display_tag LIKE 'powerbox:%' AND revoked_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![instance_id, agent.handle], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for id in delivered {
+        broker.sever(&id, "agent unbound")?;
+    }
+    Ok(true)
+}
+
+/// The agent `instance_id` currently acts as, with the acts-as cap id.
+pub fn agent_for_grain(
+    broker: &darude_broker::Broker,
+    db: &Db,
+    instance_id: &str,
+) -> Result<Option<(String, String)>> {
+    let rows: Vec<(String, String)> = db.with(|c| -> Result<Vec<(String, String)>> {
+        let mut stmt = c.prepare(
+            "SELECT id, object_id FROM capabilities
+             WHERE subject_id = ?1 AND logical = 'acts-as' AND revoked_at IS NULL
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![instance_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    Ok(rows
+        .into_iter()
+        .find(|(cap_id, _)| !broker.is_severed(cap_id))
+        .map(|(cap_id, agent_id)| (agent_id, cap_id)))
+}
+
+/// Live (instance_id, acts_as_cap_id) embodiments of an agent.
+pub fn bound_grains_for_agent(
+    broker: &darude_broker::Broker,
+    db: &Db,
+    agent_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> = db.with(|c| -> Result<Vec<(String, String)>> {
+        let mut stmt = c.prepare(
+            "SELECT subject_id, id FROM capabilities
+             WHERE object_id = ?1 AND logical = 'acts-as' AND revoked_at IS NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, cap_id)| !broker.is_severed(cap_id))
+        .collect())
+}
+
+/// The agent's live instance-shares: caps where the agent is subject,
+/// the object is a live grain, and the cap isn't lattice plumbing
+/// (root/acts-as). These are what a newly bound grain receives.
+pub fn agent_instance_shares(
+    broker: &darude_broker::Broker,
+    db: &Db,
+    agent_id: &str,
+) -> Result<Vec<darude_broker::CapabilityRow>> {
+    let rows: Vec<darude_broker::CapabilityRow> =
+        db.with(|c| -> Result<Vec<darude_broker::CapabilityRow>> {
+            let mut stmt = c.prepare(
+                "SELECT c.* FROM capabilities c
+                   JOIN app_instances ai ON ai.id = c.object_id
+                  WHERE c.subject_id = ?1 AND c.revoked_at IS NULL
+                    AND ai.deleted_at IS NULL
+                    AND (c.logical IS NULL OR c.logical NOT IN ('user-root', 'acts-as'))
+                  ORDER BY c.created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![agent_id], darude_broker::CapabilityRow::from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+    Ok(rows.into_iter().filter(|r| !broker.is_severed(&r.id)).collect())
+}
+
 pub fn get_user_by_handle(db: &Db, handle: &str) -> Result<Option<UserRow>> {
     let h = handle.trim().to_lowercase();
     db.with(|c| -> Result<Option<UserRow>> {
@@ -584,6 +724,79 @@ mod tests {
         let alice_root = ensure_user_root_cap(&db, &alice.id).unwrap();
         broker.sever(&alice_root, "test").unwrap();
         assert!(broker.is_severed(sa_root));
+    }
+
+    #[test]
+    fn embodiment_lifecycle() {
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let sa = create_service_account(&broker, &alice.id, "agent", "Agent").unwrap();
+
+        let cap = bind_agent_grain(&broker, &db, &sa.id, "grain-1").unwrap();
+        assert_eq!(
+            agent_for_grain(&broker, &db, "grain-1").unwrap(),
+            Some((sa.id.clone(), cap.clone()))
+        );
+        assert_eq!(
+            bound_grains_for_agent(&broker, &db, &sa.id).unwrap(),
+            vec![("grain-1".to_string(), cap.clone())]
+        );
+
+        // One embodiment per grain.
+        let sa2 = create_service_account(&broker, &alice.id, "agent2", "Agent 2").unwrap();
+        assert!(bind_agent_grain(&broker, &db, &sa2.id, "grain-1").is_err());
+
+        // Suspending the agent severs the embodiment (acts-as chains
+        // under the agent's root).
+        suspend_user(&broker, &db, &sa.id).unwrap();
+        assert!(broker.is_severed(&cap));
+        assert!(agent_for_grain(&broker, &db, "grain-1").unwrap().is_none());
+        // ...which frees the grain to act as another agent.
+        bind_agent_grain(&broker, &db, &sa2.id, "grain-1").unwrap();
+    }
+
+    #[test]
+    fn unbind_sweeps_delivered_introductions() {
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let sa = create_service_account(&broker, &alice.id, "agent", "Agent").unwrap();
+        bind_agent_grain(&broker, &db, &sa.id, "chat-grain").unwrap();
+
+        // The shape the powerbox delivery mints: subject = bound grain,
+        // attributed to the agent's handle.
+        let delivered = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "chat-grain".into(),
+                object_id: "tool-grain".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: Some("powerbox:tool-grain".into()),
+                offerer_username: Some("agent".into()),
+                offer_label: None,
+            })
+            .unwrap();
+        // A cap the grain holds in its own right (a binding) survives.
+        let own = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "chat-grain".into(),
+                object_id: "llm-grain".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+
+        assert!(unbind_agent_grain(&broker, &db, &sa.id, "chat-grain").unwrap());
+        assert!(broker.is_severed(&delivered), "agent-delivered cap dies on unbind");
+        assert!(!broker.is_severed(&own), "the grain's own bindings survive");
+        // Idempotent-ish: a second unbind reports nothing bound.
+        assert!(!unbind_agent_grain(&broker, &db, &sa.id, "chat-grain").unwrap());
     }
 
     #[test]

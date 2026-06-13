@@ -459,19 +459,29 @@ function agentAuthority(agentId) {
   );
 }
 
-function AgentRow({ agent, me, onChanged }) {
+function AgentRow({ agent, me, instances, onChanged }) {
   const [open, setOpen] = useState(false);
+  const [bindTo, setBindTo] = useState("");
   const held = agentAuthority(agent.id);
+  const bound = agent.bound || [];
   const ownerLabel = agent.owner_id === me.id ? "you" : nameFor(agent.owner_id);
+  // Grains that could embody this agent: accept caps, live, and not
+  // already bound to it.
+  const boundIds = new Set(bound.map((b) => b.instance_id));
+  const candidates = (instances || []).filter(
+    (i) => !i.deleted && (i.provides || []).includes("accept_cap.v1") && !boundIds.has(i.id),
+  );
   return html`<${Fragment}>
     <tr key=${agent.id}>
       <td><span class="user-cell"><${Avatar} user=${agent} /> ${agent.display_name}</span></td>
       <td>@${agent.handle}</td>
       <td>${ownerLabel}</td>
+      <td>${bound.length === 0
+        ? html`<span class="status">—</span>`
+        : bound.map((b, i) => html`<${Fragment} key=${b.instance_id}>${i > 0 ? html`<br />` : null}${nameFor(b.instance_id)}<//>`)}</td>
       <td>${agent.suspended
         ? html`<${Pill} kind="revoked">suspended<//>`
         : html`<${Pill} kind="alive">active<//>`}</td>
-      <td class="mono">${fmtTs(agent.created_at)}</td>
       <td>
         <div class="row-actions">
           <button onClick=${() => setOpen(!open)}>
@@ -495,6 +505,50 @@ function AgentRow({ agent, me, onChanged }) {
     ${open
       ? html`<tr class="subrow" key=${agent.id + ":auth"}>
           <td colspan="6">
+            <label>acts as (bound grains)</label>
+            ${bound.length === 0 && !agent.suspended
+              ? html`<p class="status">not embodied — bind a grain and it acts as @${agent.handle}: caps shared with the agent are delivered to it, attributed to the agent.</p>`
+              : null}
+            ${bound.length
+              ? html`<table class="inner">
+                  <tbody>
+                    ${bound.map((b) => html`<tr key=${b.instance_id}>
+                      <td>${nameFor(b.instance_id)}</td>
+                      <td style="text-align:right">
+                        <button
+                          class="danger"
+                          onClick=${async () => {
+                            if (!confirm(`Unbind ${nameFor(b.instance_id)} from @${agent.handle}? Every cap delivered to it through the agent is severed — it keeps only its own bindings.`)) return;
+                            const r = await post(`/api/service-accounts/${agent.id}/unbind`, { instanceId: b.instance_id });
+                            if (!r.ok) alert(r.data.error || "error");
+                            onChanged();
+                          }}
+                        >unbind</button>
+                      </td>
+                    </tr>`)}
+                  </tbody>
+                </table>`
+              : null}
+            ${!agent.suspended && candidates.length
+              ? html`<div class="offer-row">
+                  <select value=${bindTo} onChange=${(e) => setBindTo(e.target.value)}>
+                    <option value="">bind a grain…</option>
+                    ${candidates.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton}
+                    busy="binding…"
+                    onClick=${async () => {
+                      if (!bindTo) return;
+                      const r = await post(`/api/service-accounts/${agent.id}/bind`, { instanceId: bindTo });
+                      if (!r.ok) alert(r.data.error || "error");
+                      else if (r.data.errors && r.data.errors.length) alert("bound, but some deliveries failed:\\n" + r.data.errors.join("\\n"));
+                      setBindTo("");
+                      onChanged();
+                    }}
+                  >bind<//>
+                </div>`
+              : null}
+            <label>authority (caps the agent holds)</label>
             ${held.length === 0
               ? html`<span class="status">holds nothing yet — share a grain with @${agent.handle} (instances tab → share → to user or agent)</span>`
               : html`<table class="inner">
@@ -534,29 +588,33 @@ export function AgentsTab() {
   const app = useApp();
   const me = app.me;
   const { data, reload } = useLoader(async () => {
-    if (!caches.instanceNames.size) await loadInstances();
+    const instances = await loadInstances();
     await loadCaps(); // authority lists + "granted by" resolution
-    return loadAgents();
+    const agents = await loadAgents();
+    return { agents, instances };
   }, [app.tick]);
-  const rows = data || [];
+  const rows = data?.agents || [];
+  const instances = data?.instances || [];
   const [dialogOpen, setDialogOpen] = useState(false);
   return html`<section>
     <h2>agents <button class="primary" onClick=${() => { app.setPaused(true); setDialogOpen(true); }}>new agent</button></h2>
     <p class="status">
       An agent is a service account: a principal you can share grains with
       by handle, exactly like a person — but it can never log in, and its
-      authority is rooted <em>under yours</em>. Everything it holds is
-      listed here, severable one cap at a time; suspending it cuts all of
-      it in one stroke. Suspending <em>you</em> suspends it too.
+      authority is rooted <em>under yours</em>. Bind a grain and it
+      <em>acts as</em> the agent: caps shared with the agent are delivered
+      to it, and its calls are attributed to the agent. Everything is
+      severable one cap at a time; suspending the agent cuts all of it in
+      one stroke. Suspending <em>you</em> suspends it too.
     </p>
     ${rows.length === 0
       ? html`<p class="status">no agents yet — create one, then share a grain with it.</p>`
       : html`<table>
           <thead><tr>
-            <th>agent</th><th>handle</th><th>owner</th><th>status</th><th>created</th><th></th>
+            <th>agent</th><th>handle</th><th>owner</th><th>acts as</th><th>status</th><th></th>
           </tr></thead>
           <tbody>
-            ${rows.map((a) => html`<${AgentRow} key=${a.id} agent=${a} me=${me} onChanged=${reload} />`)}
+            ${rows.map((a) => html`<${AgentRow} key=${a.id} agent=${a} me=${me} instances=${instances} onChanged=${reload} />`)}
           </tbody>
         </table>`}
     <${NewAgentDialog}
