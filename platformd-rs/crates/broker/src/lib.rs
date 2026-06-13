@@ -410,6 +410,92 @@ impl Broker {
         })
     }
 
+    // --- Launch authority (package launch policy + per-principal grants) ---
+    //
+    // Mirrors privileged isolation: a package's `launch_policy` is the
+    // default ('published' = any real user; 'restricted' = grant-gated),
+    // and a 'launch' capability row is the per-principal exception. The
+    // grant is an ordinary cap (subject=principal, object=package,
+    // logical='launch') parented to the principal's root, so suspending
+    // the principal revokes launch rights via the same is_severed walk,
+    // and revoking a single grant is just sever().
+
+    pub fn launch_policy(&self, package_id: &str) -> Result<String> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT launch_policy FROM app_packages WHERE id = ?1",
+                params![package_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map(|o| o.unwrap_or_else(|| "published".into()))
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn set_launch_policy(&self, package_id: &str, policy: &str) -> Result<()> {
+        if policy != "published" && policy != "restricted" {
+            return Err(anyhow::anyhow!(
+                "launch_policy must be 'published' or 'restricted'"
+            ));
+        }
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute(
+                "UPDATE app_packages SET launch_policy = ?1 WHERE id = ?2",
+                params![policy, package_id],
+            )?)
+        })?;
+        if n == 0 {
+            return Err(anyhow::anyhow!("no such package {package_id}"));
+        }
+        Ok(())
+    }
+
+    /// Grant `principal_id` the right to launch `package_id`. Idempotent:
+    /// reuses a live grant if one exists. `parent_root_cap` is the
+    /// principal's root cap, so the grant is severed when the principal
+    /// is suspended.
+    pub fn grant_launch(
+        &self,
+        principal_id: &str,
+        package_id: &str,
+        parent_root_cap: &str,
+    ) -> Result<String> {
+        if let Some(existing) = self.live_launch_grant(principal_id, package_id)? {
+            return Ok(existing);
+        }
+        self.grant_capability(&GrantParams {
+            subject_id: principal_id.into(),
+            object_id: package_id.into(),
+            rights: vec!["launch".into()],
+            parent_id: Some(parent_root_cap.into()),
+            logical: Some("launch".into()),
+            display_tag: None,
+            offerer_username: None,
+            offer_label: None,
+        })
+    }
+
+    /// The id of `principal_id`'s live (unrevoked, unsevered) launch
+    /// grant for `package_id`, if any.
+    fn live_launch_grant(&self, principal_id: &str, package_id: &str) -> Result<Option<String>> {
+        let ids: Vec<String> = self.db.with(|c| -> Result<Vec<String>> {
+            let mut stmt = c.prepare(
+                "SELECT id FROM capabilities
+                 WHERE subject_id = ?1 AND object_id = ?2
+                   AND logical = 'launch' AND revoked_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![principal_id, package_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        Ok(ids.into_iter().find(|id| !self.is_severed(id)))
+    }
+
+    /// True iff `principal_id` holds a live launch grant for `package_id`.
+    pub fn may_launch(&self, principal_id: &str, package_id: &str) -> Result<bool> {
+        Ok(self.live_launch_grant(principal_id, package_id)?.is_some())
+    }
+
     /// Claim the (single-flight) state-template build for a digest+grain.
     /// Returns the row id if this caller won the claim — no row existed,
     /// or a previous build FAILED (failed rows are reclaimable: launches
@@ -1641,5 +1727,66 @@ mod tests {
             b.content_digest_for_package("pkg1").unwrap().as_deref(),
             Some("sha256:abc")
         );
+    }
+
+    fn seed_pkg(b: &Broker, id: &str) {
+        b.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages
+                       (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                     VALUES (?1,'u','r','c','{}',0)",
+                    params![id],
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn launch_policy_defaults_published_and_toggles() {
+        let b = fresh();
+        seed_pkg(&b, "pkg1");
+        assert_eq!(b.launch_policy("pkg1").unwrap(), "published");
+        // Unknown package reads as published (fail-open default).
+        assert_eq!(b.launch_policy("nope").unwrap(), "published");
+        b.set_launch_policy("pkg1", "restricted").unwrap();
+        assert_eq!(b.launch_policy("pkg1").unwrap(), "restricted");
+        assert!(b.set_launch_policy("pkg1", "bogus").is_err());
+        assert!(b.set_launch_policy("nope", "restricted").is_err());
+    }
+
+    #[test]
+    fn launch_grant_round_trips_and_is_idempotent() {
+        let b = fresh();
+        seed_pkg(&b, "pkg1");
+        let root = grant(&b, None); // stand-in for the user's root cap
+        assert!(!b.may_launch("alice", "pkg1").unwrap());
+        let g1 = b.grant_launch("alice", "pkg1", &root).unwrap();
+        assert!(b.may_launch("alice", "pkg1").unwrap());
+        // Idempotent — a second grant reuses the live row.
+        let g2 = b.grant_launch("alice", "pkg1", &root).unwrap();
+        assert_eq!(g1, g2);
+        // Scoped to (principal, package).
+        assert!(!b.may_launch("bob", "pkg1").unwrap());
+        assert!(!b.may_launch("alice", "pkg2").unwrap());
+    }
+
+    #[test]
+    fn launch_grant_dies_with_direct_sever_and_root_suspend() {
+        let b = fresh();
+        seed_pkg(&b, "pkg1");
+        let root = grant(&b, None);
+        let g = b.grant_launch("alice", "pkg1", &root).unwrap();
+        // Direct sever of the launch grant.
+        b.sever(&g, "revoked").unwrap();
+        assert!(!b.may_launch("alice", "pkg1").unwrap());
+
+        // Severing the root (account suspended) revokes launch
+        // transitively, since the grant is parented to it.
+        let root2 = grant(&b, None);
+        b.grant_launch("carol", "pkg1", &root2).unwrap();
+        assert!(b.may_launch("carol", "pkg1").unwrap());
+        b.sever(&root2, "suspended").unwrap();
+        assert!(!b.may_launch("carol", "pkg1").unwrap());
     }
 }

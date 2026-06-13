@@ -1315,6 +1315,37 @@ async fn ensure_state_templates(state: &AppState, package_id: &str) -> Result<()
 /// accept ad-hoc `requiresBindings` for their unbound (no-`from:`)
 /// interface requires — the basic-chat-picks-its-llm flow. The
 /// caller owns the launched grains.
+/// Whether `user` may instantiate `package_id` (published ⇒ any real
+/// user; restricted ⇒ holds a launch grant; admins always). The gate
+/// lives at the HTTP doors only — never inside launch_auto_start_grains,
+/// which also runs cluster `from:` wiring and admin install that must
+/// not be blocked.
+fn check_launch_allowed(
+    state: &AppState,
+    user: &crate::users::UserRow,
+    package_id: &str,
+) -> Result<(), Response> {
+    if user.is_admin {
+        return Ok(());
+    }
+    let policy = state
+        .broker
+        .launch_policy(package_id)
+        .unwrap_or_else(|_| "published".into());
+    let allowed = match policy.as_str() {
+        "restricted" => state.broker.may_launch(&user.id, package_id).unwrap_or(false),
+        // published: any signed-in real user. Anonymous principals
+        // (share-link redeemers) reach only the grains shared with
+        // them, not arbitrary new apps.
+        _ => !user.is_anonymous,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "not authorized to launch this app"))
+    }
+}
+
 async fn route_api_apps_launch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1324,6 +1355,9 @@ async fn route_api_apps_launch(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
+    if let Err(resp) = check_launch_allowed(&state, &user, &package_id) {
+        return resp;
+    }
     let manifest = match crate::rpc::offer::read_manifest_for_package(&state.db, &package_id) {
         Ok(m) => m,
         Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
@@ -3706,6 +3740,39 @@ mod tests {
             trust_proxy: false,
             supervisor_tx: None,
         })
+    }
+
+    #[test]
+    fn launch_gate_published_restricted_admin_anon() {
+        let st = test_state();
+        // A package, default published.
+        st.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages
+                       (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg','u','r','c','{}',0)",
+                    [],
+                )
+            })
+            .unwrap();
+        let alice = crate::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let admin = crate::users::create_user(&st.db, "boss", "Boss", "hunter2hunter2", true).unwrap();
+        let mut anon = alice.clone();
+        anon.is_anonymous = true;
+
+        // Published: real user + admin pass; anonymous is refused.
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
+        assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
+        assert!(check_launch_allowed(&st, &anon, "pkg").is_err());
+
+        // Restricted: only grant-holders (and admins) pass.
+        st.broker.set_launch_policy("pkg", "restricted").unwrap();
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_err());
+        assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
+        let root = crate::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
+        st.broker.grant_launch(&alice.id, "pkg", &root).unwrap();
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
     }
 
     fn state_for(scheme: &str, host: &str) -> AppState {
