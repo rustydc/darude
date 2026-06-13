@@ -13,6 +13,7 @@ import {
   loadInstances,
   loadCaps,
   loadUsers,
+  loadAgents,
 } from "@app/api.js";
 import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
@@ -144,6 +145,8 @@ export function CapabilitiesTab() {
   // Names first (for subject/object resolution), then the cap graph.
   const { data, reload } = useLoader(async () => {
     if (!caches.instanceNames.size) await loadInstances();
+    // Agents feed the name cache so user/agent subjects resolve.
+    await loadAgents().catch(() => {});
     return loadCaps();
   }, [app.tick]);
 
@@ -170,19 +173,22 @@ export function CapabilitiesTab() {
       : null}
     <table>
       <thead><tr>
-        <th>subject</th><th>→</th><th>object</th><th>interface</th>
+        <th>subject</th><th>→</th><th>object</th><th>grant</th>
         <th>tag chain</th><th>rights</th><th>status</th><th></th>
       </tr></thead>
       <tbody>
         ${(() => {
-          // Group rows by the subject grain's app, so a cluster's wiring
-          // reads together (a header row per app). Stable within a group.
-          const appOf = (c) => caches.instanceApps.get(c.subject_id) || "—";
-          const sorted = [...rows].sort((a, b) => appOf(a).localeCompare(appOf(b)));
+          // Group rows for legibility: a grain-subject row groups under
+          // its app (so a cluster's wiring reads together); a
+          // principal-subject row (a user's root/owner caps, shares,
+          // an agent's authority) groups under the principal.
+          const groupOf = (c) =>
+            caches.instanceApps.get(c.subject_id) || nameFor(c.subject_id);
+          const sorted = [...rows].sort((a, b) => groupOf(a).localeCompare(groupOf(b)));
           const out = [];
           let lastApp = null;
           for (const c of sorted) {
-            const a = appOf(c);
+            const a = groupOf(c);
             if (a !== lastApp) {
               lastApp = a;
               out.push(html`<tr class="cap-group-head" key=${"h:" + a}><td colspan="8">${a}</td></tr>`);
@@ -191,8 +197,10 @@ export function CapabilitiesTab() {
             out.push(html`<tr key=${c.id}>
               <td><${Chain} cap=${c} /></td>
               <td>→</td>
-              <td>${nameFor(c.object_id)}</td>
-              <td>${c.interface}</td>
+              <td>${c.logical === "user-root"
+                ? html`<span class="status">(account root)</span>`
+                : nameFor(c.object_id)}</td>
+              <td>${c.logical ?? html`<span class="status">share</span>`}</td>
               <td>${c.display_tag
                 ? html`<span class="tag">${c.display_tag}</span>`
                 : html`<span class="status">—</span>`}</td>
@@ -210,7 +218,13 @@ export function CapabilitiesTab() {
                     : html`<button
                         class="danger"
                         onClick=${async () => {
-                          if (!confirm("Sever this capability? Subsequent calls throw CapabilityRevoked. Descendants minted via delegation also stop working.")) return;
+                          const warn =
+                            c.logical === "user-root"
+                              ? "Sever this account root? That SUSPENDS the principal: everything they own, and everything delegated beneath it, dies transitively. This cannot be undone."
+                              : c.logical === "owner"
+                                ? "Sever this ownership? The owner loses the grain, and every share/introduction they chained beneath it dies transitively."
+                                : "Sever this capability? Subsequent calls throw CapabilityRevoked. Descendants minted via delegation also stop working.";
+                          if (!confirm(warn)) return;
                           const r = await post(`/api/capabilities/${c.id}/sever`);
                           if (!r.ok) alert(r.data.error || "error");
                           reload();
@@ -493,6 +507,226 @@ export function PowerboxTab() {
   </section>`;
 }
 
+// --- agents (service accounts) -----------------------------------------
+
+// An agent's live authority: every unrevoked cap where it is the
+// subject, plus its root cap (rendered separately). This is the whole
+// point of interior rooting — the list is complete by construction.
+function agentAuthority(agentId) {
+  return [...caches.capsById.values()].filter(
+    (c) => c.subject_id === agentId && !c.revoked_at && c.logical !== "user-root",
+  );
+}
+
+function AgentRow({ agent, me, instances, onChanged }) {
+  const [open, setOpen] = useState(false);
+  const [bindTo, setBindTo] = useState("");
+  const held = agentAuthority(agent.id);
+  const bound = agent.bound || [];
+  const ownerLabel = agent.owner_id === me.id ? "you" : nameFor(agent.owner_id);
+  // Grains that could embody this agent: accept caps, live, and not
+  // already bound to it.
+  const boundIds = new Set(bound.map((b) => b.instance_id));
+  const candidates = (instances || []).filter(
+    (i) => !i.deleted && (i.provides || []).includes("accept_cap.v1") && !boundIds.has(i.id),
+  );
+  return html`<${Fragment}>
+    <tr key=${agent.id}>
+      <td><span class="user-cell"><${Avatar} user=${agent} /> ${agent.display_name}</span></td>
+      <td>@${agent.handle}</td>
+      <td>${ownerLabel}</td>
+      <td>${bound.length === 0
+        ? html`<span class="status">—</span>`
+        : bound.map((b, i) => html`<${Fragment} key=${b.instance_id}>${i > 0 ? html`<br />` : null}${nameFor(b.instance_id)}<//>`)}</td>
+      <td>${agent.suspended
+        ? html`<${Pill} kind="revoked">suspended<//>`
+        : html`<${Pill} kind="alive">active<//>`}</td>
+      <td>
+        <div class="row-actions">
+          <button onClick=${() => setOpen(!open)}>
+            authority${held.length ? ` (${held.length})` : " (0)"}
+          </button>
+          ${agent.suspended
+            ? null
+            : html`<${AsyncButton}
+                class="danger"
+                busy="suspending…"
+                onClick=${async () => {
+                  if (!confirm(`Suspend @${agent.handle}? Its root cap and every capability it holds are severed — everything it can reach, and everything it delegated onward, dies transitively. This cannot be undone.`)) return;
+                  const r = await post(`/api/service-accounts/${agent.id}/suspend`);
+                  if (!r.ok) alert(r.data.error || "error");
+                  onChanged();
+                }}
+              >suspend<//>`}
+        </div>
+      </td>
+    </tr>
+    ${open
+      ? html`<tr class="subrow" key=${agent.id + ":auth"}>
+          <td colspan="6">
+            <label>acts as (bound grains)</label>
+            ${bound.length === 0 && !agent.suspended
+              ? html`<p class="status">not embodied — bind a grain and it acts as @${agent.handle}: caps shared with the agent are delivered to it, attributed to the agent.</p>`
+              : null}
+            ${bound.length
+              ? html`<table class="inner">
+                  <tbody>
+                    ${bound.map((b) => html`<tr key=${b.instance_id}>
+                      <td>${nameFor(b.instance_id)}</td>
+                      <td style="text-align:right">
+                        <button
+                          class="danger"
+                          onClick=${async () => {
+                            if (!confirm(`Unbind ${nameFor(b.instance_id)} from @${agent.handle}? Every cap delivered to it through the agent is severed — it keeps only its own bindings.`)) return;
+                            const r = await post(`/api/service-accounts/${agent.id}/unbind`, { instanceId: b.instance_id });
+                            if (!r.ok) alert(r.data.error || "error");
+                            onChanged();
+                          }}
+                        >unbind</button>
+                      </td>
+                    </tr>`)}
+                  </tbody>
+                </table>`
+              : null}
+            ${!agent.suspended && candidates.length
+              ? html`<div class="offer-row">
+                  <select value=${bindTo} onChange=${(e) => setBindTo(e.target.value)}>
+                    <option value="">bind a grain…</option>
+                    ${candidates.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton}
+                    busy="binding…"
+                    onClick=${async () => {
+                      if (!bindTo) return;
+                      const r = await post(`/api/service-accounts/${agent.id}/bind`, { instanceId: bindTo });
+                      if (!r.ok) alert(r.data.error || "error");
+                      else if (r.data.errors && r.data.errors.length) alert("bound, but some deliveries failed:\\n" + r.data.errors.join("\\n"));
+                      setBindTo("");
+                      onChanged();
+                    }}
+                  >bind<//>
+                </div>`
+              : null}
+            <label>authority (caps the agent holds)</label>
+            ${held.length === 0
+              ? html`<span class="status">holds nothing yet — share a grain with @${agent.handle} (instances tab → share → to user or agent)</span>`
+              : html`<table class="inner">
+                  <thead><tr><th>grain</th><th>granted by</th><th>rights</th><th>tag</th><th></th></tr></thead>
+                  <tbody>
+                    ${held.map((c) => {
+                      const parent = c.parent_id ? caches.capsById.get(c.parent_id) : null;
+                      return html`<tr key=${c.id}>
+                        <td>${nameFor(c.object_id)}</td>
+                        <td>${parent ? nameFor(parent.subject_id) : html`<span class="status">—</span>`}</td>
+                        <td class="mono">${c.rights_json}</td>
+                        <td>${c.display_tag
+                          ? html`<span class="tag">${c.display_tag}</span>`
+                          : html`<span class="status">—</span>`}</td>
+                        <td>
+                          <button
+                            class="danger"
+                            onClick=${async () => {
+                              if (!confirm(`Sever @${agent.handle}'s access to ${nameFor(c.object_id)}? Anything it delegated beneath this dies too.`)) return;
+                              const r = await post(`/api/capabilities/${c.id}/sever`);
+                              if (!r.ok) alert(r.data.error || "error");
+                              onChanged();
+                            }}
+                          >sever</button>
+                        </td>
+                      </tr>`;
+                    })}
+                  </tbody>
+                </table>`}
+          </td>
+        </tr>`
+      : null}
+  <//>`;
+}
+
+export function AgentsTab() {
+  const app = useApp();
+  const me = app.me;
+  const { data, reload } = useLoader(async () => {
+    const instances = await loadInstances();
+    await loadCaps(); // authority lists + "granted by" resolution
+    const agents = await loadAgents();
+    return { agents, instances };
+  }, [app.tick]);
+  const rows = data?.agents || [];
+  const instances = data?.instances || [];
+  const [dialogOpen, setDialogOpen] = useState(false);
+  return html`<section>
+    <h2>agents <button class="primary" onClick=${() => { app.setPaused(true); setDialogOpen(true); }}>new agent</button></h2>
+    <p class="status">
+      An agent is a service account: a principal you can share grains with
+      by handle, exactly like a person — but it can never log in, and its
+      authority is rooted <em>under yours</em>. Bind a grain and it
+      <em>acts as</em> the agent: caps shared with the agent are delivered
+      to it, and its calls are attributed to the agent. Everything is
+      severable one cap at a time; suspending the agent cuts all of it in
+      one stroke. Suspending <em>you</em> suspends it too.
+    </p>
+    ${rows.length === 0
+      ? html`<p class="status">no agents yet — create one, then share a grain with it.</p>`
+      : html`<table>
+          <thead><tr>
+            <th>agent</th><th>handle</th><th>owner</th><th>acts as</th><th>status</th><th></th>
+          </tr></thead>
+          <tbody>
+            ${rows.map((a) => html`<${AgentRow} key=${a.id} agent=${a} me=${me} instances=${instances} onChanged=${reload} />`)}
+          </tbody>
+        </table>`}
+    <${NewAgentDialog}
+      open=${dialogOpen}
+      onClose=${() => { app.setPaused(false); setDialogOpen(false); }}
+      onCreated=${reload}
+    />
+  </section>`;
+}
+
+function NewAgentDialog({ open, onClose, onCreated }) {
+  const ref = useDialog(open);
+  const [handle, setHandle] = useState("");
+  const [display, setDisplay] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setHandle("");
+      setDisplay("");
+    }
+  }, [open]);
+
+  async function create() {
+    const r = await post("/api/service-accounts", {
+      handle,
+      displayName: display || undefined,
+    });
+    if (!r.ok) {
+      alert(r.data.error || "error");
+      return;
+    }
+    onClose();
+    onCreated && onCreated();
+  }
+
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    <h3>create agent</h3>
+    <p class="status">
+      No password — agents can't log in. They act only through
+      capabilities you (or others) share with them, all visible and
+      severable from the agents tab.
+    </p>
+    <label>handle (lowercase, 2-32 chars)</label>
+    <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} placeholder="research-agent" />
+    <label>display name (optional, defaults to handle)</label>
+    <input value=${display} onInput=${(e) => setDisplay(e.target.value)} placeholder="Research Agent" />
+    <div class="row">
+      <button onClick=${onClose}>cancel</button>
+      <button class="primary" onClick=${create}>create</button>
+    </div>
+  </div></dialog>`;
+}
+
 // --- users (admin) -----------------------------------------------------
 
 export function UsersTab() {
@@ -502,16 +736,24 @@ export function UsersTab() {
   const [dialogOpen, setDialogOpen] = useState(false);
   return html`<section>
     <h2>users <button class="primary" onClick=${() => setDialogOpen(true)}>new user</button></h2>
+    <p class="status">
+      Every principal — humans and agent service accounts alike. Agents
+      are managed (created, inspected, suspended) from the agents tab.
+    </p>
     <table>
       <thead><tr>
-        <th>user</th><th>handle</th><th>admin</th><th>id</th><th>created</th>
+        <th>user</th><th>handle</th><th>kind</th><th>id</th><th>created</th>
       </tr></thead>
       <tbody>
         ${rows.map(
           (u) => html`<tr key=${u.id}>
             <td><span class="user-cell"><${Avatar} user=${u} /> ${u.display_name}</span></td>
             <td>${u.handle}</td>
-            <td>${u.is_admin ? html`<${Pill} kind="admin" />` : null}</td>
+            <td>
+              ${u.kind === "agent" ? html`<${Pill} kind="agent" />` : null}
+              ${u.is_admin ? html`<${Pill} kind="admin" />` : null}
+              ${u.is_anonymous ? html`<${Pill} kind="shared">anon<//>` : null}
+            </td>
             <td><code class="id">${short(u.id)}</code></td>
             <td class="mono">${fmtTs(u.created_at)}</td>
           </tr>`,
@@ -618,9 +860,14 @@ function useDialog(open) {
   return ref;
 }
 
+// The grain sharing panel: quick share forms plus the live state of
+// everything already shared to or wired through this grain — who has
+// access (direct shares + links), what the grain holds, and what's
+// been offered out of it — each row severable in place. Opened from
+// the top bar and the instances tab.
 export function ShareDialog({ open, instanceId, instanceName, onClose, onShared }) {
   const ref = useDialog(open);
-  const [mode, setMode] = useState("direct");
+  const [tab, setTab] = useState("user"); // user | link | access | connections
   const [handle, setHandle] = useState("");
   const [tag, setTag] = useState("");
   const [view, setView] = useState(true);
@@ -630,11 +877,29 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
   const [maxUses, setMaxUses] = useState(0);
   const [ttl, setTtl] = useState(0);
   const [linkUrl, setLinkUrl] = useState("");
+  const [shareMsg, setShareMsg] = useState("");
+  // access + connections data
+  const [panel, setPanel] = useState({ caps: [], instances: [], links: [], agents: [] });
+  // quick-offer state (connections tab)
+  const [offerTarget, setOfferTarget] = useState("");
+  const [offerSource, setOfferSource] = useState("");
+  const [offerMsg, setOfferMsg] = useState("");
 
-  // Reset the form each time the dialog opens.
+  async function refreshPanel() {
+    const [caps, instances, links, agents] = await Promise.all([
+      loadCaps().catch(() => []),
+      loadInstances().catch(() => []),
+      getJson("/api/share-links").catch(() => []),
+      loadAgents().catch(() => []),
+    ]);
+    setPanel({ caps, instances, links, agents: agents.filter((a) => !a.suspended) });
+  }
+
+  // Reset the form and load the live sharing state each time the
+  // dialog opens.
   useEffect(() => {
     if (open) {
-      setMode("direct");
+      setTab("user");
       setHandle("");
       setTag("");
       setView(true);
@@ -644,14 +909,31 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
       setMaxUses(0);
       setTtl(0);
       setLinkUrl("");
+      setShareMsg("");
+      setOfferTarget("");
+      setOfferSource("");
+      setOfferMsg("");
+      refreshPanel();
     }
   }, [open, instanceId]);
 
-  async function submit() {
+  function changed() {
+    refreshPanel();
+    onShared && onShared();
+  }
+
+  async function sever(capId, msg) {
+    if (!confirm(msg)) return;
+    const r = await post(`/api/capabilities/${capId}/sever`);
+    if (!r.ok) alert(r.data.error || "error");
+    changed();
+  }
+
+  async function submitShare() {
     const permissions = [];
     if (view) permissions.push("view");
     if (edit) permissions.push("edit");
-    if (mode === "direct") {
+    if (tab === "user") {
       const r = await post(`/api/instances/${instanceId}/share`, {
         handle,
         permissions,
@@ -661,8 +943,9 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
         alert(r.data.error || "error");
         return;
       }
-      onClose();
-      onShared && onShared();
+      setShareMsg(`shared with @${handle}`);
+      setHandle("");
+      changed();
     } else {
       const r = await post(`/api/instances/${instanceId}/share-link`, {
         permissions,
@@ -677,23 +960,86 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
         return;
       }
       setLinkUrl(location.origin + r.data.url);
+      changed();
     }
   }
 
-  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
-    <h3>share ${instanceName}</h3>
+  // --- derivations over the loaded cap graph ---------------------------
+  const isGrain = (id) => caches.instanceNames.has(id);
+  const linkCapIds = new Set(panel.links.map((l) => l.capability_id));
+  // Principals with access: caps on this instance whose subject is a
+  // user/agent. Link token caps render under their link instead.
+  const accessCaps = panel.caps.filter(
+    (c) =>
+      c.object_id === instanceId &&
+      !isGrain(c.subject_id) &&
+      c.logical !== "user-root" &&
+      !linkCapIds.has(c.id),
+  );
+  const myLinks = panel.links.filter((l) => l.instance_id === instanceId);
+  // Grain connections: caps this grain holds (bindings, received
+  // offers), and caps other grains hold on this one.
+  const held = panel.caps.filter((c) => c.subject_id === instanceId);
+  const offeredOut = panel.caps.filter(
+    (c) => c.object_id === instanceId && isGrain(c.subject_id),
+  );
+
+  const meGrain = panel.instances.find((i) => i.id === instanceId);
+  const offerable = (meGrain?.provides || []).some((p) => p !== "accept_cap.v1");
+  const accepts = (meGrain?.provides || []).includes("accept_cap.v1");
+  const offerTargets = panel.instances.filter(
+    (i) => !i.deleted && i.id !== instanceId && (i.provides || []).includes("accept_cap.v1"),
+  );
+  const offerSources = panel.instances.filter(
+    (i) => !i.deleted && i.id !== instanceId && (i.provides || []).some((p) => p !== "accept_cap.v1"),
+  );
+
+  async function quickOffer(target, source) {
+    setOfferMsg("…");
+    const r = await post("/api/powerbox/offer", { target, source });
+    if (r.ok) {
+      setOfferMsg("offered ✓");
+      changed();
+    } else {
+      setOfferMsg(`failed: ${r.data.error || r.status}`);
+    }
+  }
+
+  const aliveCount = (arr) => arr.filter((c) => !c.revoked_at).length;
+  const liveLinks = myLinks.filter((l) => l.status === "ok").length;
+  const statusPill = (revoked) =>
+    revoked ? html`<${Pill} kind="revoked" />` : html`<${Pill} kind="alive" />`;
+
+  return html`<dialog ref=${ref} class="wide" onClose=${onClose}><div class="body">
+    <h3>share — ${instanceName}</h3>
     <div class="tabs">
-      <button class=${"tab-btn" + (mode === "direct" ? " active" : "")} onClick=${() => setMode("direct")}>to user</button>
-      <button class=${"tab-btn" + (mode === "link" ? " active" : "")} onClick=${() => setMode("link")}>by URL</button>
+      <button class=${"tab-btn" + (tab === "user" ? " active" : "")} onClick=${() => setTab("user")}>to user or agent</button>
+      <button class=${"tab-btn" + (tab === "link" ? " active" : "")} onClick=${() => setTab("link")}>by URL</button>
+      <button class=${"tab-btn" + (tab === "access" ? " active" : "")} onClick=${() => setTab("access")}>access (${aliveCount(accessCaps) + liveLinks})</button>
+      <button class=${"tab-btn" + (tab === "connections" ? " active" : "")} onClick=${() => setTab("connections")}>connections (${aliveCount(held) + aliveCount(offeredOut)})</button>
     </div>
 
-    ${mode === "direct"
+    ${tab === "user"
       ? html`<div>
-          <label>handle of user to share with</label>
+          <label>handle to share with (a person or one of your agents)</label>
           <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} />
+          ${panel.agents.length
+            ? html`<div class="chip-row">
+                <span class="status">my agents:</span>
+                ${panel.agents.map(
+                  (a) => html`<button
+                    key=${a.id}
+                    class=${"chip" + (handle === a.handle ? " active" : "")}
+                    onClick=${() => setHandle(a.handle)}
+                  >@${a.handle}</button>`,
+                )}
+              </div>`
+            : null}
         </div>`
-      : html`<div>
-          <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the share-links tab; the URL — and every redemption beneath it — dies instantly.</p>
+      : null}
+    ${tab === "link"
+      ? html`<div>
+          <p class="status">Anyone with the URL gets access according to the options below. Revoke any time from the access tab; the URL — and every redemption beneath it — dies instantly.</p>
           <div class="perm-row">
             <label><input type="checkbox" checked=${anon} onChange=${(e) => setAnon(e.target.checked)} /> allow anonymous (logged-out viewers get an ephemeral session)</label>
           </div>
@@ -704,27 +1050,176 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
           <input type="number" min="0" value=${maxUses} onInput=${(e) => setMaxUses(e.target.value)} />
           <label>expires in hours (optional, 0 = never)</label>
           <input type="number" min="0" value=${ttl} onInput=${(e) => setTtl(e.target.value)} />
-        </div>`}
-
-    <label>permissions</label>
-    <div class="perm-row">
-      <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
-      <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
-    </div>
-    <label>tag (optional) — surfaces in the audit log, e.g. "agent", "review", "automation"</label>
-    <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="agent" />
-
-    ${linkUrl
-      ? html`<div>
-          <label>link (copy and send)</label>
-          <input readonly value=${linkUrl} onClick=${(e) => e.target.select()} />
         </div>`
       : null}
 
-    <div class="row">
-      <button onClick=${onClose}>close</button>
-      <button class="primary" onClick=${submit}>${mode === "link" ? "create link" : "share"}</button>
-    </div>
+    ${tab === "user" || tab === "link"
+      ? html`<${Fragment}>
+          <label>permissions</label>
+          <div class="perm-row">
+            <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
+            <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
+          </div>
+          <label>tag (optional) — labels this delegation in the audit log and tag chains, e.g. "review", "automation"</label>
+          <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="review" />
+          ${linkUrl && tab === "link"
+            ? html`<div>
+                <label>link (copy and send)</label>
+                <input readonly value=${linkUrl} onClick=${(e) => e.target.select()} />
+              </div>`
+            : null}
+          ${shareMsg && tab === "user" ? html`<div class="status" style="margin-top:8px">${shareMsg}</div>` : null}
+          <div class="row">
+            <button onClick=${onClose}>close</button>
+            <button class="primary" onClick=${submitShare}>${tab === "link" ? "create link" : "share"}</button>
+          </div>
+        <//>`
+      : null}
+
+    ${tab === "access"
+      ? html`<div>
+          <label>people & agents</label>
+          ${accessCaps.length === 0
+            ? html`<p class="status">no direct shares yet.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>who</th><th>via</th><th>rights</th><th>tag</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${accessCaps.map((c) => {
+                    const isOwner = c.logical === "owner";
+                    const parent = c.parent_id ? caches.capsById.get(c.parent_id) : null;
+                    return html`<tr key=${c.id}>
+                      <td>${nameFor(c.subject_id)}${caches.agents.has(c.subject_id) ? html` <${Pill} kind="agent" />` : ""}</td>
+                      <td>${isOwner
+                        ? html`<${Pill} kind="owner" />`
+                        : html`<span class="status">shared by ${parent ? nameFor(parent.subject_id) : "?"}</span>`}</td>
+                      <td class="mono">${c.rights_json}</td>
+                      <td>${c.display_tag ? html`<span class="tag">${c.display_tag}</span>` : html`<span class="status">—</span>`}</td>
+                      <td>${statusPill(c.revoked_at)}</td>
+                      <td>${c.revoked_at
+                        ? null
+                        : html`<button
+                            class="danger"
+                            onClick=${() =>
+                              sever(
+                                c.id,
+                                isOwner
+                                  ? `Sever ${nameFor(c.subject_id)}'s OWNERSHIP of ${instanceName}? Everything they delegated beneath it dies transitively.`
+                                  : `Revoke ${nameFor(c.subject_id)}'s access to ${instanceName}? Anything they passed on beneath it dies too.`,
+                              )}
+                          >sever</button>`}</td>
+                    </tr>`;
+                  })}
+                </tbody>
+              </table>`}
+          <label>share links</label>
+          ${myLinks.length === 0
+            ? html`<p class="status">no links for this grain. create one from the "by URL" tab.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>link</th><th>rights</th><th>uses</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${myLinks.map((l) => html`<tr key=${l.token}>
+                    <td><code class="mono" style="font-size:11px">/shared/${l.token.slice(0, 10)}…</code>
+                      <button onClick=${() => navigator.clipboard && navigator.clipboard.writeText(location.origin + "/shared/" + l.token)}>copy</button></td>
+                    <td class="mono">${l.rights_json}</td>
+                    <td class="mono">${l.max_uses != null ? `${l.uses} / ${l.max_uses}` : l.uses}</td>
+                    <td><${Pill} kind=${l.status === "ok" ? "alive" : "revoked"}>${l.status}<//></td>
+                    <td>${l.status === "ok"
+                      ? html`<button
+                          class="danger"
+                          onClick=${async () => {
+                            if (!confirm("Revoke this link? Every redemption beneath it dies transitively.")) return;
+                            const r = await del("/api/share-links/" + l.token);
+                            if (!r.ok) alert(r.data.error || "error");
+                            changed();
+                          }}
+                        >revoke</button>`
+                      : null}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+        </div>`
+      : null}
+
+    ${tab === "connections"
+      ? html`<div>
+          <label>this grain holds (bindings + received offers)</label>
+          ${held.length === 0
+            ? html`<p class="status">holds no capabilities.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>cap on</th><th>as</th><th>rights</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${held.map((c) => html`<tr key=${c.id}>
+                    <td>${nameFor(c.object_id)}</td>
+                    <td>${c.logical
+                      ? html`<code>${c.logical}</code>`
+                      : c.display_tag
+                        ? html`<span class="tag">${c.display_tag}</span>`
+                        : html`<span class="status">—</span>`}</td>
+                    <td class="mono">${c.rights_json}</td>
+                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${c.revoked_at
+                      ? null
+                      : html`<button
+                          class="danger"
+                          onClick=${() => sever(c.id, `Sever ${instanceName}'s cap on ${nameFor(c.object_id)}? The grain's next call on it fails with CapabilityRevoked.`)}
+                        >sever</button>`}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+          <label>offered out (other grains holding caps on this one)</label>
+          ${offeredOut.length === 0
+            ? html`<p class="status">no other grain holds a cap on this one.</p>`
+            : html`<table class="inner">
+                <thead><tr><th>held by</th><th>as</th><th>rights</th><th>status</th><th></th></tr></thead>
+                <tbody>
+                  ${offeredOut.map((c) => html`<tr key=${c.id}>
+                    <td>${nameFor(c.subject_id)}</td>
+                    <td>${c.logical
+                      ? html`<code>${c.logical}</code>`
+                      : c.display_tag
+                        ? html`<span class="tag">${c.display_tag}</span>`
+                        : html`<span class="status">—</span>`}</td>
+                    <td class="mono">${c.rights_json}</td>
+                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${c.revoked_at
+                      ? null
+                      : html`<button
+                          class="danger"
+                          onClick=${() => sever(c.id, `Cut ${nameFor(c.subject_id)}'s cap on ${instanceName}? Its next call fails with CapabilityRevoked; anything delegated beneath dies too.`)}
+                        >sever</button>`}</td>
+                  </tr>`)}
+                </tbody>
+              </table>`}
+          ${offerable && offerTargets.length
+            ? html`<label>quick offer — hand this grain's interface to another grain</label>
+                <div class="offer-row">
+                  <select value=${offerTarget} onChange=${(e) => setOfferTarget(e.target.value)}>
+                    <option value="">pick a target…</option>
+                    ${offerTargets.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton} busy="offering…" onClick=${() => offerTarget && quickOffer(offerTarget, instanceId)}>offer<//>
+                </div>`
+            : null}
+          ${accepts && offerSources.length
+            ? html`<label>quick offer — hand another grain's interface into this one</label>
+                <div class="offer-row">
+                  <select value=${offerSource} onChange=${(e) => setOfferSource(e.target.value)}>
+                    <option value="">pick a source…</option>
+                    ${offerSources.map((i) => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
+                  </select>
+                  <${AsyncButton} busy="offering…" onClick=${() => offerSource && quickOffer(instanceId, offerSource)}>offer<//>
+                </div>`
+            : null}
+          ${offerMsg ? html`<div class="status" style="margin-top:8px">${offerMsg}</div>` : null}
+          <p class="status" style="margin-top:8px">
+            need to pick an interface or narrow rights? use the powerbox tab.
+          </p>
+        </div>`
+      : null}
+
+    ${tab === "access" || tab === "connections"
+      ? html`<div class="row"><button onClick=${onClose}>close</button></div>`
+      : null}
   </div></dialog>`;
 }
 

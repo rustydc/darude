@@ -237,6 +237,7 @@ fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Val
         "display_name": u.display_name,
         "is_admin": u.is_admin,
         "is_anonymous": u.is_anonymous,
+        "kind": u.kind,
         "created_at": u.created_at,
         "avatar_updated_at": avatar_updated_at,
     })
@@ -573,17 +574,14 @@ async fn route_api_user_avatar_get(
 /// to the grain (so the grain never sees the bytes). Two keying schemes share
 /// the `_darude/avatar/` prefix:
 ///
-///   * `{opaque}.ext` — the per-instance `X-Darude-User-Id`. Used by isolated
-///     grains (e.g. basic-chat); the URL is per-instance, so it doesn't
-///     correlate the same user across grains.
+///   * `{user-id}.ext` — the stable `X-Darude-User-Id`. (This was a
+///     per-instance opaque id when the platform aimed for cross-grain
+///     unlinkability; grains receive the linkable global username anyway,
+///     so the indirection bought nothing and is gone.)
 ///   * `by-handle/{handle}.ext` — keyed on the global login handle. Used by
 ///     identity-bearing bridge apps (forgejo, memos, …) whose upstream only
-///     knows users by the handle it auto-provisioned from `X-Darude-Username`,
-///     and which already operate on that global handle — so a stable, globally
-///     correlatable avatar URL is consistent with how those apps work. Don't
-///     emit this from an isolated grain: any grain can request it, so it
-///     trades away the per-instance unlinkability the opaque form gives.
-fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Response {
+///     knows users by the handle it auto-provisioned from `X-Darude-Username`.
+fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Response {
     if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
         let handle = handle_seg.split('.').next().unwrap_or("");
         return match crate::users::get_user_by_handle(&state.db, handle) {
@@ -593,19 +591,12 @@ fn serve_grain_avatar(state: &AppState, instance_id: &str, seg: &str) -> Respons
             _ => avatar_svg_response(initials_avatar_svg("?", handle)),
         };
     }
-    let opaque = seg.split('.').next().unwrap_or("");
-    match crate::users::resolve_app_user_id(&state.db, &state.server_salt, instance_id, opaque) {
-        Ok(Some(user_id)) => {
-            let name = crate::users::get_user_by_id(&state.db, &user_id)
-                .ok()
-                .flatten()
-                .map(|u| u.display_name)
-                .unwrap_or_else(|| "?".to_string());
-            serve_user_avatar_or_initials(state, &user_id, &name)
-        }
+    let user_id = seg.split('.').next().unwrap_or("");
+    match crate::users::get_user_by_id(&state.db, user_id) {
+        Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name),
         // Unknown/foreign id: a neutral generated avatar (reveals no name) so
         // a stale embed still renders rather than 404-ing into a broken image.
-        _ => avatar_svg_response(initials_avatar_svg("?", opaque)),
+        _ => avatar_svg_response(initials_avatar_svg("?", user_id)),
     }
 }
 
@@ -714,8 +705,7 @@ async fn route_app_proxy(
         }
         out_headers.insert(k, v.clone());
     }
-    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &instance_id, &user.id);
-    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
     out_headers.insert(
         "x-darude-username",
         user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
@@ -961,7 +951,7 @@ async fn route_api_instances(
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
         None
     } else {
-        match crate::owners::list_instances_for_user(&state.db, &user.id) {
+        match crate::owners::list_instances_for_user(&state.broker, &state.db, &user.id) {
             Ok(v) => Some(v.into_iter().collect()),
             Err(_) => Some(std::collections::HashSet::new()),
         }
@@ -1325,6 +1315,37 @@ async fn ensure_state_templates(state: &AppState, package_id: &str) -> Result<()
 /// accept ad-hoc `requiresBindings` for their unbound (no-`from:`)
 /// interface requires — the basic-chat-picks-its-llm flow. The
 /// caller owns the launched grains.
+/// Whether `user` may instantiate `package_id` (published ⇒ any real
+/// user; restricted ⇒ holds a launch grant; admins always). The gate
+/// lives at the HTTP doors only — never inside launch_auto_start_grains,
+/// which also runs cluster `from:` wiring and admin install that must
+/// not be blocked.
+fn check_launch_allowed(
+    state: &AppState,
+    user: &crate::users::UserRow,
+    package_id: &str,
+) -> Result<(), Response> {
+    if user.is_admin {
+        return Ok(());
+    }
+    let policy = state
+        .broker
+        .launch_policy(package_id)
+        .unwrap_or_else(|_| "published".into());
+    let allowed = match policy.as_str() {
+        "restricted" => state.broker.may_launch(&user.id, package_id).unwrap_or(false),
+        // published: any signed-in real user. Anonymous principals
+        // (share-link redeemers) reach only the grains shared with
+        // them, not arbitrary new apps.
+        _ => !user.is_anonymous,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "not authorized to launch this app"))
+    }
+}
+
 async fn route_api_apps_launch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1334,6 +1355,9 @@ async fn route_api_apps_launch(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
+    if let Err(resp) = check_launch_allowed(&state, &user, &package_id) {
+        return resp;
+    }
     let manifest = match crate::rpc::offer::read_manifest_for_package(&state.db, &package_id) {
         Ok(m) => m,
         Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
@@ -1981,10 +2005,15 @@ async fn route_share_link_create(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let owns =
-        crate::owners::get_owner(&state.db, &instance_id).ok().flatten().as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    // Same rule as direct shares: anyone with access can mint a link;
+    // the token cap chains under the creator's own cap so revoking
+    // their access kills the link and every redemption beneath it.
+    let access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+            .ok()
+            .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to instance");
     }
     let (token, _cap_id) = match crate::share_links::create_share_link(
         &state.broker,
@@ -1997,6 +2026,7 @@ async fn route_share_link_create(
             max_uses: body.max_uses,
             allow_anonymous: body.allow_anonymous,
             allow_signup: body.allow_signup,
+            parent_cap_id: access.and_then(|a| a.cap_id),
         },
     ) {
         Ok(v) => v,
@@ -2180,13 +2210,17 @@ async fn route_share_instance(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    // Caller must own the instance (or be admin).
-    let owns = crate::owners::get_owner(&state.db, &instance_id)
-        .ok()
-        .flatten()
-        .as_deref() == Some(&user.id);
-    if !owns && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "not your instance");
+    // Anyone with access (owner OR share-granted) can pass it on —
+    // same rule as powerbox offers. The new grant chains under the
+    // caller's own cap, so revoking the caller's access transitively
+    // severs everything they shared onward. Admin without a cap row
+    // shares unparented (a fresh root in the delegation tree).
+    let access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+            .ok()
+            .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to instance");
     }
     let target = match crate::users::get_user_by_handle(&state.db, &body.handle) {
         Ok(Some(u)) => u,
@@ -2197,19 +2231,283 @@ async fn route_share_instance(
         subject_id: target.id.clone(),
         object_id: instance_id.clone(),
         rights: body.permissions.clone(),
-        parent_id: None,
+        parent_id: access.and_then(|a| a.cap_id),
         logical: None,
         display_tag: body.tag.clone(),
-                    offerer_username: None,
-                    offer_label: None,
+        offerer_username: Some(user.handle.clone()),
+        offer_label: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    // Sharing to an agent isn't just a row — the agent's bound grains
+    // receive the cap immediately (powerbox delivery chained under
+    // this share, attributed to the agent), so "share to @agent" and
+    // "the agent can now use it" are one operation.
+    let mut delivered = 0usize;
+    let mut delivery_errors: Vec<String> = Vec::new();
+    if target.is_agent() {
+        let bound = crate::users::bound_grains_for_agent(&state.broker, &state.db, &target.id)
+            .unwrap_or_default();
+        for (grain, _) in bound {
+            if grain == instance_id {
+                continue;
+            }
+            match deliver_to_bound_grain(&state, &grain, &instance_id, Some(cap_id.clone()), &target.handle).await {
+                Ok(()) => delivered += 1,
+                Err(e) => delivery_errors.push(format!("{grain}: {e}")),
+            }
+        }
+    }
     json(
         StatusCode::OK,
-        serde_json::json!({ "ok": true, "capabilityId": cap_id }),
+        serde_json::json!({
+            "ok": true,
+            "capabilityId": cap_id,
+            "delivered": delivered,
+            "deliveryErrors": delivery_errors,
+        }),
     )
+}
+
+// --- agent service accounts ---------------------------------------------
+//
+// Create/list/suspend agent principals (users.kind = 'agent'). Sharing
+// a grain WITH a service account is not here — it's the ordinary
+// /api/instances/:id/share endpoint, by handle, same as a human. That
+// is the point: one share operation for any principal kind; only the
+// rooting differs (an agent's root cap is interior to its owner's).
+
+#[derive(serde::Deserialize)]
+struct ServiceAccountPayload {
+    handle: String,
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+}
+
+async fn route_api_service_accounts_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ServiceAccountPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if user.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "anonymous users cannot create service accounts");
+    }
+    let display = body.display_name.clone().unwrap_or_else(|| body.handle.clone());
+    match crate::users::create_service_account(&state.broker, &user.id, &body.handle, &display) {
+        Ok(sa) => json(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "serviceAccount": sanitize_user(&sa, None) }),
+        ),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn route_api_service_accounts_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let owner = if user.is_admin { None } else { Some(user.id.as_str()) };
+    let rows = match crate::users::list_service_accounts(&state.db, owner) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let out: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(u, root_cap_id)| {
+            let owner_id = crate::users::service_account_owner(&state.db, &u.id)
+                .ok()
+                .flatten();
+            let bound: Vec<serde_json::Value> =
+                crate::users::bound_grains_for_agent(&state.broker, &state.db, &u.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(instance_id, cap_id)| {
+                        serde_json::json!({ "instance_id": instance_id, "cap_id": cap_id })
+                    })
+                    .collect();
+            let mut v = sanitize_user(&u, None);
+            v["root_cap_id"] = serde_json::json!(root_cap_id);
+            v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
+            v["owner_id"] = serde_json::json!(owner_id);
+            v["bound"] = serde_json::json!(bound);
+            v
+        })
+        .collect();
+    json(StatusCode::OK, out)
+}
+
+/// Resolve + authorize a service-account mutation: the target must be
+/// an agent, and the caller its owner or an admin.
+fn authorize_sa_action(
+    state: &AppState,
+    user: &crate::users::UserRow,
+    sa_id: &str,
+) -> Result<crate::users::UserRow, Response> {
+    let target = match crate::users::get_user_by_id(&state.db, sa_id) {
+        Ok(Some(u)) => u,
+        _ => return Err(err(StatusCode::NOT_FOUND, "no such service account")),
+    };
+    if !target.is_agent() {
+        return Err(err(StatusCode::BAD_REQUEST, "not a service account"));
+    }
+    let owner = crate::users::service_account_owner(&state.db, sa_id).ok().flatten();
+    if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
+        return Err(err(StatusCode::FORBIDDEN, "not your service account"));
+    }
+    Ok(target)
+}
+
+async fn route_api_service_account_suspend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(sa_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(resp) = authorize_sa_action(&state, &user, &sa_id) {
+        return resp;
+    }
+    if let Err(e) = crate::users::suspend_user(&state.broker, &state.db, &sa_id) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+// --- embodiment: bind a grain to act as a service account ---------------
+
+#[derive(serde::Deserialize)]
+struct BindPayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+}
+
+/// Deliver a cap the agent holds to one of its bound grains via the
+/// powerbox machinery. The introduction chains under the agent's own
+/// share cap (severing the agent's share kills the delivery,
+/// transitively) and carries the agent's handle as the offering
+/// principal — the source grain sees the AGENT acting, not the human
+/// who created it: actor and authority finally split.
+async fn deliver_to_bound_grain(
+    state: &AppState,
+    target_grain: &str,
+    source_instance: &str,
+    parent_cap: Option<String>,
+    agent_handle: &str,
+) -> Result<(), String> {
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return Err("supervisor not running".into());
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    tx.send(crate::state::SupervisorCmd::OfferCap {
+        target: target_grain.to_string(),
+        source: source_instance.to_string(),
+        // Default interface (the source's primary) and full declared
+        // rights. Mapping the share's view/edit onto interface rights
+        // is an open question — fail open on rights here, but the
+        // whole delivery is severable via the agent's share cap.
+        interface: None,
+        // Auto-route: lands in the bound grain's matching many: slot if
+        // unambiguous, else its accept_cap.v1 channel (where the chat
+        // surfaces it as a tool). The agent isn't picking a slot.
+        slot: None,
+        label: None,
+        parent_id: parent_cap,
+        offerer_username: Some(agent_handle.to_string()),
+        rights: None,
+        respond: resp_tx,
+    })
+    .map_err(|_| "supervisor channel closed".to_string())?;
+    match resp_rx.await {
+        Ok(r) => r,
+        Err(_) => Err("supervisor dropped".into()),
+    }
+}
+
+async fn route_api_service_account_bind(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(sa_id): axum::extract::Path<String>,
+    Json(body): Json<BindPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match authorize_sa_action(&state, &user, &sa_id) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    // The caller must hold the grain they're binding.
+    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.instance_id)
+        .ok()
+        .flatten();
+    if access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to instance");
+    }
+    // The grain must accept caps, or the binding could never deliver
+    // anything — refuse early with a clear error.
+    let accepts = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
+        .ok()
+        .map(|(manifest, grain_id)| {
+            let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+            grain.provides.iter().any(|p| p.interface == "accept_cap.v1")
+        })
+        .unwrap_or(false);
+    if !accepts {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "grain does not advertise accept_cap.v1 — it could never receive the agent's caps",
+        );
+    }
+    let cap_id = match crate::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    // Deliver everything the agent already holds (best-effort; the
+    // share route covers future grants).
+    let mut delivered = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    if let Ok(shares) = crate::users::agent_instance_shares(&state.broker, &state.db, &sa_id) {
+        for s in shares {
+            if s.object_id == body.instance_id {
+                continue;
+            }
+            match deliver_to_bound_grain(&state, &body.instance_id, &s.object_id, Some(s.id.clone()), &target.handle).await {
+                Ok(()) => delivered += 1,
+                Err(e) => errors.push(format!("{}: {e}", s.object_id)),
+            }
+        }
+    }
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "capId": cap_id, "delivered": delivered, "errors": errors }),
+    )
+}
+
+async fn route_api_service_account_unbind(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(sa_id): axum::extract::Path<String>,
+    Json(body): Json<BindPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(resp) = authorize_sa_action(&state, &user, &sa_id) {
+        return resp;
+    }
+    match crate::users::unbind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+        Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(false) => err(StatusCode::NOT_FOUND, "grain is not bound to this agent"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[allow(dead_code)]
@@ -2242,22 +2540,50 @@ async fn route_api_capabilities(
     let owned: std::collections::HashSet<String> = if user.is_admin {
         std::collections::HashSet::new()
     } else {
-        crate::owners::list_instances_for_user(&state.db, &user.id)
+        crate::owners::list_instances_for_user(&state.broker, &state.db, &user.id)
             .unwrap_or_default()
             .into_iter()
             .collect()
     };
+    // A user's view of the membrane includes their agents' authority:
+    // caps whose subject is a service account they own (the agents tab
+    // renders these as the agent's severable authority list).
+    let my_agents: std::collections::HashSet<String> = if user.is_admin {
+        std::collections::HashSet::new()
+    } else {
+        crate::users::list_service_accounts(&state.db, Some(&user.id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(u, _)| u.id)
+            .collect()
+    };
+    let handle_by_id: std::collections::HashMap<String, String> =
+        crate::users::list_users(&state.db)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.id, u.handle))
+            .collect();
     let rows: Vec<_> = caps
         .into_iter()
         .filter(|c| {
             user.is_admin
                 || c.subject_id == user.id
                 || owned.contains(&c.object_id)
+                // Caps HELD by a grain they own (bindings, received
+                // offers) — the grain sharing panel lists these.
+                || owned.contains(&c.subject_id)
+                || my_agents.contains(&c.subject_id)
         })
         .map(|c| {
+            // Resolve principal subjects to handles so the shell can
+            // render "@bob" in access lists without /api/users (which
+            // is admin-only). Grain subjects resolve client-side from
+            // the instances list; this is None for them.
+            let subject_handle = handle_by_id.get(&c.subject_id);
             serde_json::json!({
                 "id": c.id,
                 "subject_id": c.subject_id,
+                "subject_handle": subject_handle,
                 "object_id": c.object_id,
                 "rights_json": c.rights_json,
                 "parent_id": c.parent_id,
@@ -2668,8 +2994,7 @@ async fn route_grain_subdomain(
         }
         out_headers.insert(k, v.clone());
     }
-    let app_uid = crate::users::compute_app_user_id(&state.server_salt, &entry.instance_id, &user.id);
-    out_headers.insert("x-darude-user-id", app_uid.parse().unwrap());
+    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
     out_headers.insert(
         "x-darude-username",
         user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
@@ -2851,9 +3176,9 @@ async fn route_api_powerbox_offer(
         return err(StatusCode::FORBIDDEN, "no access to source grain");
     }
     // Chain the new introduction grant under the user's source-side
-    // grant (if any) so revoking the original share transitively
-    // severs the introduction. None for owners — their access has
-    // no cap row, so the new grant lives independently.
+    // grant — the owner cap for owners, the share cap otherwise — so
+    // revoking the user's own access transitively severs the
+    // introduction. None only for cap-less admin access.
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return err(
@@ -3208,6 +3533,22 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/audit", get(route_api_audit))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
+        .route(
+            "/api/service-accounts",
+            get(route_api_service_accounts_get).post(route_api_service_accounts_post),
+        )
+        .route(
+            "/api/service-accounts/:id/suspend",
+            post(route_api_service_account_suspend),
+        )
+        .route(
+            "/api/service-accounts/:id/bind",
+            post(route_api_service_account_bind),
+        )
+        .route(
+            "/api/service-accounts/:id/unbind",
+            post(route_api_service_account_unbind),
+        )
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
@@ -3399,6 +3740,39 @@ mod tests {
             trust_proxy: false,
             supervisor_tx: None,
         })
+    }
+
+    #[test]
+    fn launch_gate_published_restricted_admin_anon() {
+        let st = test_state();
+        // A package, default published.
+        st.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages
+                       (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                     VALUES ('pkg','u','r','c','{}',0)",
+                    [],
+                )
+            })
+            .unwrap();
+        let alice = crate::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let admin = crate::users::create_user(&st.db, "boss", "Boss", "hunter2hunter2", true).unwrap();
+        let mut anon = alice.clone();
+        anon.is_anonymous = true;
+
+        // Published: real user + admin pass; anonymous is refused.
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
+        assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
+        assert!(check_launch_allowed(&st, &anon, "pkg").is_err());
+
+        // Restricted: only grant-holders (and admins) pass.
+        st.broker.set_launch_policy("pkg", "restricted").unwrap();
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_err());
+        assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
+        let root = crate::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
+        st.broker.grant_launch(&alice.id, "pkg", &root).unwrap();
+        assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
     }
 
     fn state_for(scheme: &str, host: &str) -> AppState {
@@ -3715,16 +4089,15 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 401);
 
-        // The grain-facing serving path: a request for the user's opaque id on
-        // some instance returns the same bytes, never forwarding to a grain.
-        let opaque = crate::users::compute_app_user_id(&state.server_salt, "inst-xyz", &user.id);
-        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        // The grain-facing serving path: a request keyed on the stable
+        // X-Darude-User-Id returns the same bytes, never forwarding to a grain.
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{}.webp", user.id));
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
         let got = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&got[..], PNG);
 
-        // An unknown opaque id falls back to a generated SVG, not a 404, so a
+        // An unknown id falls back to a generated SVG, not a 404, so a
         // stale embed never shows a broken image.
         let resp = serve_grain_avatar(&state, "inst-xyz", "totally-unknown.webp");
         assert_eq!(resp.status(), 200);
@@ -3766,7 +4139,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{opaque}.webp"));
+        let resp = serve_grain_avatar(&state, "inst-xyz", &format!("{}.webp", user.id));
         assert_eq!(resp.status(), 200);
         assert!(resp
             .headers()

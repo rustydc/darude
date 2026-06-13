@@ -114,7 +114,7 @@ echo "PASS: dave has access + the link's edit permission"
 ANON_PARENT=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "
 import sys,json
 caps=json.load(sys.stdin)
-m=[c for c in caps if c['interface']=='http.route.v1' and c['object_id']=='$ACHAT_ID' and c['display_tag']=='guest' and c['parent_id'] is None]
+m=[c for c in caps if c['object_id']=='$ACHAT_ID' and c['display_tag']=='guest' and c.get('logical')!='owner']
 print(m[0]['id'] if m else '')
 ")
 [ -n "$ANON_PARENT" ] || { echo "FAIL: no anon-link parent cap"; exit 1; }

@@ -303,7 +303,7 @@ pub fn launch_auto_start_grains(
     for grain in pkg.manifest.auto_start_grains() {
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
         let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None)?;
-        let _ = crate::owners::set_owner(db, &inst.instance_id, owner_id);
+        let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id);
         instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
             grain_id: grain.id.clone(),

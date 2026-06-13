@@ -96,16 +96,17 @@ echo "$CWHO" | grep -q '"username":"carol"' \
 BOB_UID=$(echo "$BWHO" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 CAROL_UID=$(echo "$CWHO" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 [ "$BOB_UID" != "$CAROL_UID" ] \
-  || { echo "FAIL: bob and carol got same per-instance uid"; exit 1; }
-echo "PASS: carol redeems same link independently; per-instance ids differ ($BOB_UID vs $CAROL_UID)"
+  || { echo "FAIL: bob and carol got same user id"; exit 1; }
+echo "PASS: carol redeems same link independently; user ids differ ($BOB_UID vs $CAROL_UID)"
 
 # Revoke the link's parent cap → both lose access.
 LINK_TOKEN=$(echo "$LINK_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
 PARENT_CAP=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "
 import sys,json
 caps=json.load(sys.stdin)
-# Parent token cap: subject=alice, object=$ACHAT_ID, no parent_id, display_tag='review'.
-m=[c for c in caps if c['interface']=='http.route.v1' and c['object_id']=='$ACHAT_ID' and c['display_tag']=='review' and c['parent_id'] is None]
+# Parent token cap: object=$ACHAT_ID, display_tag='review' (it now
+# chains under alice's owner cap, so it is NOT parentless).
+m=[c for c in caps if c['object_id']=='$ACHAT_ID' and c['display_tag']=='review' and c.get('logical')!='owner']
 print(m[0]['id'] if m else '')
 ")
 [ -n "$PARENT_CAP" ] || { echo "FAIL: no parent cap"; exit 1; }

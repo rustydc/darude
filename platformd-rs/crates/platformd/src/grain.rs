@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::auth::{find_session, parse_cookies, SESSION_COOKIE_NAME};
 use crate::state::AppState;
 use crate::supervisor::Supervisor;
-use crate::users::{compute_app_user_id, get_user_by_id};
+use crate::users::get_user_by_id;
 
 /// Given a Host header, return the grain slug if this looks like a
 /// `<slug>.<shellHost>` (or `<slug>.localhost`) — otherwise None,
@@ -92,8 +92,7 @@ pub async fn dispatch_grain(
         }
         headers.insert(k, v.clone());
     }
-    let app_user_id = compute_app_user_id(&state.server_salt, &instance_id, &user.id);
-    headers.insert("x-darude-user-id", app_user_id.parse().unwrap());
+    headers.insert("x-darude-user-id", user.id.parse().unwrap());
     headers.insert(
         "x-darude-username",
         user.handle.parse().unwrap_or_else(|_| "anon".parse().unwrap()),

@@ -138,9 +138,9 @@ pub struct AppStateInner {
     pub snapshot: crate::snapshot::SupervisorSnapshot,
     pub data_dir: PathBuf,
     pub workspace_root: PathBuf,
-    /// Server-side random salt used to derive per-instance opaque user
-    /// IDs (see users::compute_app_user_id). Persisted in the data dir
-    /// so per-instance IDs are stable across restarts.
+    /// Server-side random salt for HMAC-signed handoff tokens and
+    /// per-grain cookies (see handoff.rs). Persisted in the data dir so
+    /// grain cookies survive restarts.
     pub server_salt: String,
     /// Host:port the shell answers on (e.g. "localhost:7777").
     pub public_host: String,

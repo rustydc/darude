@@ -7,7 +7,7 @@
 // and the borrow-friendly representation; the store is loaded lazily,
 // once per user per process lifetime, on first access.
 //
-// Keyed by the opaque per-instance `X-Darude-User-Id` — the same key
+// Keyed by the stable `X-Darude-User-Id` — the same key
 // the in-memory map uses. We never store names (the platform owns
 // identity); only the user id, the per-user logical conversation id
 // ("c1", "c2", ...), titles, message rows, and the debug record below.

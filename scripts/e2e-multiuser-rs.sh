@@ -6,7 +6,7 @@
 #   3. admin creates bob; bob gets his own chat
 #   4. bob is blocked from alice's grain (403 via /_handoff)
 #   5. alice shares with bob (view-only); bob now reads via subdomain
-#   6. bob's per-instance user-id ≠ alice's (unlinkability)
+#   6. bob's user-id header ≠ alice's (stable per-user identity)
 #   7. bob can read but not send (403 on POST)
 #   8. severing alice's share blocks bob again
 #   9. bob's /api/instances is scoped to instances he owns or has share-access to
@@ -106,8 +106,8 @@ warm_grain "$BCOOK" "$ACHAT_URL"
 BWHOAMI=$(curl -sf -b "$BCOOK" "${ACHAT_URL}api/whoami")
 echo "$BWHOAMI" | grep -q '"username":"bob"' || { echo "FAIL: bob whoami; got $BWHOAMI"; exit 1; }
 BOB_APP_UID=$(echo "$BWHOAMI" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
-[ "$BOB_APP_UID" = "$ALICE_APP_UID" ] && { echo "FAIL: per-instance ids should differ"; exit 1; }
-echo "PASS: bob's per-instance uid (${BOB_APP_UID:0:12}…) differs from alice's"
+[ "$BOB_APP_UID" = "$ALICE_APP_UID" ] && { echo "FAIL: user ids should differ"; exit 1; }
+echo "PASS: bob's user id (${BOB_APP_UID:0:12}…) differs from alice's"
 
 STATUS=$(curl -s -b "$BCOOK" -X POST -H 'content-type: application/json' \
   --data '{"content":"hi"}' -o /dev/null -w "%{http_code}" \
@@ -116,7 +116,7 @@ STATUS=$(curl -s -b "$BCOOK" -X POST -H 'content-type: application/json' \
 echo "PASS: bob is read-only (send → 403)"
 
 # Sever the share. Next bob request to grain re-checks access → 403.
-SHARE_CAP=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "import sys,json;c=json.load(sys.stdin);print([x['id'] for x in c if x['interface']=='http.route.v1' and x['object_id']=='$ACHAT_ID'][0])")
+SHARE_CAP=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "import sys,json;c=json.load(sys.stdin);print([x['id'] for x in c if x['object_id']=='$ACHAT_ID' and x.get('logical')!='owner'][0])")
 curl -sf -b "$ACOOK" -X POST "http://localhost:$PORT/api/capabilities/$SHARE_CAP/sever" > /dev/null
 STATUS=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
 [ "$STATUS" = "403" ] || { echo "FAIL: bob should be 403 after sever, got $STATUS"; exit 1; }
