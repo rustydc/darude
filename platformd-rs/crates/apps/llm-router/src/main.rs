@@ -13,9 +13,15 @@
 //     which upstream serves it, and forward there (falling back to a
 //     default upstream for an empty/unknown model).
 //
-// Upstreams come from the manifest `requires:` map — every logical name
-// bound to an llm.chat.v1 cap is a provider, and the logical name is
-// the group label when the provider doesn't stamp its own.
+// Upstreams come from the manifest's `providers:` multi-binding require
+// (`many: true`): every cap bound under it — install-time `from:` wiring
+// or powerbox offers routed into the slot — is a provider, keyed by its
+// binding label (offer label / providing sibling's grain id). The label
+// is the group label when the provider doesn't stamp its own. Adding a
+// provider is a powerbox offer into the slot, not a manifest edit; the
+// platform re-handshakes this grain when the binding set changes, and
+// the catalog rebuilds whenever the label set differs from the one it
+// was built against.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -208,34 +214,47 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        // The catalog is built once (from the first session's upstreams)
-        // and shared; the routing labels are stable across sessions.
+        // The catalog is shared across sessions and rebuilt whenever a
+        // handshake delivers a different binding set than the one it
+        // was built against (a provider offered into — or severed from
+        // — the slot re-handshakes this grain with the new set).
         let catalog: Rc<RefCell<Catalog>> = Rc::new(RefCell::new(Catalog::default()));
-        let built = Rc::new(RefCell::new(false));
+        let built_for: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
 
         let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |ctx: SessionContext| {
             let catalog = catalog.clone();
-            let built = built.clone();
+            let built_for = built_for.clone();
             Box::pin(async move {
                 let mut requires = ctx.requires;
-                // Every logical name bound to an llm.chat.v1 is a provider.
-                let mut ordered: Vec<String> =
+                // Every cap bound under any logical name is a provider,
+                // keyed by its binding label. (The manifest declares one
+                // `providers:` slot; reading every logical keeps a
+                // package that wires distinct singular names working.)
+                let logicals: Vec<String> =
                     requires.logical_names().map(|s| s.to_string()).collect();
-                ordered.sort(); // deterministic default
-                let mut upstreams = HashMap::new();
-                for label in &ordered {
-                    if let Some(c) = requires.take::<llm_chat_v1::Client>(label) {
-                        upstreams.insert(label.clone(), c);
+                let mut upstreams: HashMap<String, llm_chat_v1::Client> = HashMap::new();
+                for logical in &logicals {
+                    for (label, client) in requires.take_all::<llm_chat_v1::Client>(logical) {
+                        // Label collisions (two offers labeled the same)
+                        // get a numeric suffix rather than shadowing.
+                        let mut key = label.clone();
+                        let mut n = 2;
+                        while upstreams.contains_key(&key) {
+                            key = format!("{label}-{n}");
+                            n += 1;
+                        }
+                        upstreams.insert(key, client);
                     }
                 }
-                // Keep only labels we actually bound.
-                ordered.retain(|l| upstreams.contains_key(l));
+                let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
+                ordered.sort(); // deterministic default
                 if upstreams.is_empty() {
                     return Err(anyhow::anyhow!("router: no llm.chat.v1 upstreams in requires"));
                 }
 
-                // Build the shared catalog once.
-                if !*built.borrow() {
+                // (Re)build the shared catalog when the binding set
+                // changed since the last build.
+                if built_for.borrow().as_deref() != Some(&ordered[..]) {
                     let cat = build_catalog(&upstreams, &ordered).await;
                     tracing::info!(
                         "router: catalog has {} models across {} providers",
@@ -243,7 +262,7 @@ fn main() -> Result<()> {
                         ordered.len()
                     );
                     *catalog.borrow_mut() = cat;
-                    *built.borrow_mut() = true;
+                    *built_for.borrow_mut() = Some(ordered.clone());
                 }
 
                 let default_label = std::env::var("DARUDE_ROUTER_DEFAULT")

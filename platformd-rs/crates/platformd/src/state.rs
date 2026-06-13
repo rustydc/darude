@@ -63,6 +63,11 @@ pub enum SupervisorCmd {
         /// Which of the source's provided interfaces to introduce.
         /// None means "pick the first non-acceptCap interface".
         interface: Option<String>,
+        /// Where the cap lands on the target: None = auto-route
+        /// (matching `many:` slot when unambiguous, else accept_cap),
+        /// Some(name) = bind into that requires slot, Some("") =
+        /// force the accept_cap.v1 channel. See OfferParams::slot.
+        slot: Option<String>,
         /// Human-readable label the user picked at offer time;
         /// becomes OpaqueCap.label so the receiver can name the
         /// cap (e.g. the LLM agent loop uses it as a tool-name
@@ -89,6 +94,12 @@ pub enum SupervisorCmd {
         rights: Option<Vec<String>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// A requires-bound grant (logical set) changed — typically a
+    /// sever — so the holder's open sessions snapshot a stale binding
+    /// set. Evict them and re-handshake the owner session so the
+    /// grain's factory re-runs against the broker's current truth.
+    /// Fire-and-forget; the grant rows are durable either way.
+    RebindRequires { instance_id: String },
     /// Console: list the introspectable methods (with param JSON
     /// schemas) of the interfaces a grain provides. Pure schema work,
     /// but runs on the LocalSet because SchemaCache is !Send. The HTTP

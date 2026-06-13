@@ -675,6 +675,22 @@ impl accept_cap::Server for AcceptCapImpl {
     ) -> Promise<(), capnp::Error> {
         let oc = pry!(pry!(params.get()).get_cap());
         let iface_id = oc.get_interface_id();
+        // Refuse llm.chat.v1: this grain consumes its model backend
+        // through the `llm` require, and stashing a provider as a tool
+        // would hand the model the provider's own chat/agent surface —
+        // confusing at best, recursion-capable at worst. The error
+        // surfaces in the powerbox so the user is redirected, not
+        // silently mis-wired.
+        if let Some((llm_id, _)) = darude_wire::compiled_schema_for_interface("llm.chat.v1") {
+            if iface_id == llm_id {
+                return Promise::err(capnp::Error::failed(
+                    "this app takes its model backend via its `llm` require, not as a \
+                     tool; offer the provider into an llm router's `providers` slot \
+                     instead"
+                        .into(),
+                ));
+            }
+        }
         let label = pry!(pry!(oc.get_label()).to_str()).to_string();
         let schema = pry!(oc.get_schema()).to_vec();
         // Extract the cap as a hook via any typed carrier.

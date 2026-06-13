@@ -206,39 +206,20 @@ api -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
   "$BASE/api/apps/$AGENT_PKG/launch" >/dev/null || die "launch agent"
 echo "dev-setup: launched agent cluster"
 
-# Wait for the cluster to settle (6 auto_start grains).
+# Wait for the cluster to settle (8 auto_start grains).
 for i in $(seq 1 40); do
   READY=$(api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
 print(sum(1 for i in a if i.get('app_id')=='agent' and i['status']=='ready'))")
-  [ "${READY:-0}" -ge 6 ] && break
+  [ "${READY:-0}" -ge 8 ] && break
   sleep 1
 done
-echo "dev-setup: agent grains ready ($READY/6)"
+echo "dev-setup: agent grains ready ($READY/8)"
 
-PROVIDER_ID=$(agent_grain provider)
+PROVIDER_ID=$(agent_grain openai)
+ANTHROPIC_ID=$(agent_grain anthropic)
 CHAT_ID=$(agent_grain chat)
 SEARCH_ID=$(agent_grain search)
-
-# Standalone Anthropic provider (only when a key is present — it's not
-# in the default catalog, so install + launch it here).
-ANTHROPIC_ID=""
-if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-  ANTHROPIC_RESP=$(api -X POST -H 'content-type: application/json' \
-    --data '{"appDir":"platformd-rs/crates/apps/llm-anthropic-provider"}' \
-    "$BASE/api/apps" || true)
-  ANTHROPIC_ID=$(printf '%s' "$ANTHROPIC_RESP" | jq_py "
-try:
-    r=json.load(sys.stdin); ins=r.get('instances') or []
-    print(r.get('instanceId') or (ins[0].get('instanceId') if ins else '') or '')
-except Exception:
-    print('')")
-  if [ -n "$ANTHROPIC_ID" ]; then
-    echo "dev-setup: installed + launched Anthropic provider ($ANTHROPIC_ID)"
-  else
-    echo "dev-setup: WARN — could not launch Anthropic provider" >&2
-  fi
-fi
 
 # --- 5. populate keys ------------------------------------------------
 echo "dev-setup: populating API keys"
@@ -269,20 +250,12 @@ else
   echo "  Anthropic: skipped (set ANTHROPIC_API_KEY to enable)"
 fi
 
-# --- 6. powerbox demo ------------------------------------------------
-# The agent's own tool grains (search/fetch/code) are already
-# auto-offered into the chat at launch — those are powerbox caps. As
-# an explicit manual offer, introduce the Anthropic provider's
-# llm.chat.v1 into the agent chat.
-if [ -n "$ANTHROPIC_ID" ] && [ -n "$CHAT_ID" ]; then
-  if api -X POST -H 'content-type: application/json' \
-      --data "{\"target\":\"$CHAT_ID\",\"source\":\"$ANTHROPIC_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"anthropic (powerbox)\"}" \
-      "$BASE/api/powerbox/offer" >/dev/null; then
-    echo "dev-setup: powerbox-offered Anthropic provider -> agent chat"
-  else
-    echo "dev-setup: WARN — powerbox offer failed" >&2
-  fi
-fi
+# The Anthropic provider is a first-class agent grain behind the
+# model router (chat → enforcer → router → { openai, anthropic }) —
+# it serves chat turns, it is NOT a tool in the chat's stash. More
+# providers can be added at runtime by powerbox-offering any
+# llm.chat.v1 grain into the router's `providers` slot
+# (POST /api/powerbox/offer with slot:"providers").
 
 # --- 6.5 demo service account: Jarvis --------------------------------
 # Create an agent principal and launch a chat grain bound to it — the

@@ -22,7 +22,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
-REF="${FORGEJO_REF:-forgejo}"
+# Same pinned tag as fetch.sh so the test proves the patch against the
+# ref we actually ship.
+REF="${FORGEJO_REF:-v15.0.3}"
 SRC="${FORGEJO_TEST_SRC:-dist/forgejo-src-test}"
 
 mkdir -p "$(dirname "$SRC")"

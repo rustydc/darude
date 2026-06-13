@@ -47,6 +47,9 @@ pub mod forgejo_v1_capnp {
 pub mod nodered_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/nodered_v1_capnp.rs"));
 }
+pub mod photoprism_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/photoprism_v1_capnp.rs"));
+}
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
 }
@@ -129,6 +132,8 @@ pub const FORGEJO_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/forgejo-v1.schema.bin"));
 pub const NODERED_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
+pub const PHOTOPRISM_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
 pub const RUSTPAD_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SAVER_SCHEMA: &[u8] =
@@ -205,6 +210,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("miniflux.v1", miniflux_v1_capnp::miniflux_v1::Client, MINIFLUX_V1_SCHEMA);
         compiled!("forgejo.v1", forgejo_v1_capnp::forgejo_v1::Client, FORGEJO_V1_SCHEMA);
         compiled!("nodered.v1", nodered_v1_capnp::nodered_v1::Client, NODERED_V1_SCHEMA);
+        compiled!("photoprism.v1", photoprism_v1_capnp::photoprism_v1::Client, PHOTOPRISM_V1_SCHEMA);
         compiled!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);

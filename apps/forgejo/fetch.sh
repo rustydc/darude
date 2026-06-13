@@ -31,10 +31,14 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
-# A release tag (e.g. v11.0.3) is preferred for production; the rolling
-# stable branch `forgejo` is the portable default both Codeberg and the
-# mirror carry.
-REF="${FORGEJO_REF:-forgejo}"
+# Pinned to a release tag for reproducible builds (the rolling
+# `forgejo` branch churns under us — Makefile and Go API changes have
+# both broken this script before). When bumping: re-check the authz
+# patch still applies (`git apply --check`) and that the APIs it calls
+# (GetRepositoryByOwnerAndName, AddCollaborator,
+# ChangeCollaborationAccessMode) still exist, then rebuild with
+# FORGEJO_CLEAN=1.
+REF="${FORGEJO_REF:-v15.0.3}"
 SRC="dist/forgejo-src"
 PATCH="$(pwd)/patches/0001-darude-grain-authz.patch"
 # Serve every user's avatar from the platform (by handle) instead of

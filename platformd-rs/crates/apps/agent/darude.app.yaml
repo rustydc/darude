@@ -7,21 +7,25 @@ version: 0.1.0
 default_grain: chat
 
 # The self-contained agent, as one installable multi-grain package:
-# a real OpenAI-backed provider, a budget enforcer, a chat UI, and
-# three tool grains (web search, web fetch, code exec). Launching it
-# brings up the whole cluster and wires it internally — chat →
-# enforcer → provider (llm.chat.v1, via `from:`) — with no powerbox
-# step, then auto-offers each tool grain's cap into the chat
-# (`offer_to: chat`) so the agent has its tools in hand on first turn.
+# OpenAI + Anthropic providers behind a model router, a budget
+# enforcer, a chat UI, and three tool grains (web search, web fetch,
+# code exec). Launching it brings up the whole cluster and wires it
+# internally — chat → enforcer → router → { openai, anthropic }
+# (llm.chat.v1, via `from:`) — with no powerbox step, then
+# auto-offers each tool grain's cap into the chat (`offer_to: chat`)
+# so the agent has its tools in hand on first turn. The router's
+# `providers` slot is `many: true`, so further providers can be
+# powerbox-offered into it later without touching this manifest.
 #
-# The OpenAI API key is entered through the provider grain's own web
-# UI ("Agent (model)") and stored in that grain's private state; the
-# chat grain and the enforcer never see it. Every grain gets a
-# distinct `name:` so the instances list tells them apart.
+# Each provider holds its own API key in its own private state (the
+# OpenAI grain has a web key UI; the Anthropic grain reads its state
+# file) — the chat, enforcer, and router never see either key. Every
+# grain gets a distinct `name:` so the instances list tells them
+# apart.
 
 grains:
-  - id: provider
-    name: "Agent (model)"
+  - id: openai
+    name: "Agent (OpenAI)"
     auto_start: true
     runtime:
       type: command
@@ -37,6 +41,36 @@ grains:
         # Provider talks only to the OpenAI API; pinned at the proxy.
         egress: [api.openai.com]
 
+  - id: anthropic
+    name: "Agent (Anthropic)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-anthropic-provider"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+    requires:
+      net:
+        # Provider talks only to the Anthropic API; pinned at the proxy.
+        egress: [api.anthropic.com]
+
+  - id: router
+    name: "Agent (router)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-router"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+    requires:
+      providers:
+        interface: llm.chat.v1
+        rights: [complete]
+        many: true
+        from: [openai, anthropic]
+
   - id: enforcer
     name: "Agent (budget)"
     auto_start: true
@@ -50,7 +84,7 @@ grains:
       llm:
         interface: llm.chat.v1
         rights: [complete]
-        from: provider
+        from: router
 
   - id: chat
     name: "Agent (chat)"

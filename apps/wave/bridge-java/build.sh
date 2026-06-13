@@ -45,6 +45,14 @@ fi
 rm -rf build dist
 mkdir -p build dist
 
+# Same JDK-8-preferred fallback as JAVAC above, used by both the
+# extract below and the final jar packaging.
+if [ -x /usr/lib/jvm/java-8-openjdk-amd64/bin/jar ]; then
+  JAR=/usr/lib/jvm/java-8-openjdk-amd64/bin/jar
+else
+  JAR=jar
+fi
+
 # Wave's server JAR is a shaded fat jar that includes *both* .class
 # and .java for some bundled Guava classes (GWT uses the .java files
 # for client-side compilation). javac with that jar on -cp will
@@ -54,7 +62,7 @@ mkdir -p build dist
 # only into build/wave-classes/ and use that directory as the
 # classpath instead.
 mkdir -p build/wave-classes
-( cd build/wave-classes && /usr/lib/jvm/java-8-openjdk-amd64/bin/jar xf "$WAVE_JAR" )
+( cd build/wave-classes && "$JAR" xf "$WAVE_JAR" )
 find build/wave-classes -name '*.java' -delete
 
 echo "bridge-java: compiling against $WAVE_JAR (class-only extract)"
@@ -67,12 +75,6 @@ find src/main/java -name '*.java' > sources.list
 rm -f sources.list
 rm -rf build/wave-classes
 
-# jar -cf dist/wave-darude-bridge.jar -C build .
-if [ -x /usr/lib/jvm/java-8-openjdk-amd64/bin/jar ]; then
-  JAR=/usr/lib/jvm/java-8-openjdk-amd64/bin/jar
-else
-  JAR=jar
-fi
 "$JAR" cf dist/wave-darude-bridge.jar -C build .
 rm -rf build
 

@@ -67,6 +67,13 @@ interface SessionBootstrap {
   struct Required {
     name @0 :Text;
     cap  @1 :Capability;
+    # Per-binding label, for `many:` requires where several caps share
+    # one logical name: the offer label (powerbox) or the providing
+    # sibling's grain id (install-time `from:` wiring). The grain uses
+    # it to tell bindings apart (e.g. the LLM router groups a model
+    # catalog by it). Empty for singular requires — readers fall back
+    # to `name`.
+    label @2 :Text;
   }
 }
 

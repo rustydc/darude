@@ -341,7 +341,11 @@ export function PowerboxTab() {
   // No auto-refresh dep: this is an interactive form, not a live view.
   const { data } = useLoader(() => getJson("/api/instances"), []);
   const arr = data || [];
-  const targets = arr.filter((i) => (i.provides || []).includes("accept_cap.v1"));
+  // A grain is a valid target if it can receive caps on either channel:
+  // the opaque accept_cap.v1 stash, or a typed `many:` requires slot.
+  const targets = arr.filter(
+    (i) => (i.provides || []).includes("accept_cap.v1") || (i.slots || []).length > 0,
+  );
   const sources = [];
   for (const i of arr) {
     const provides = i.provides || [];
@@ -359,11 +363,24 @@ export function PowerboxTab() {
   const [source, setSource] = useState("");
   const [label, setLabel] = useState("");
   const [rights, setRights] = useState([]);
+  const [slot, setSlot] = useState(""); // "" = tool channel, else slot logical
   const [result, setResult] = useState("");
 
   // The rights declared by the currently-selected source interface.
   const selectedSource = sources.find((s) => s.value === source);
   const availRights = selectedSource ? selectedSource.rights : [];
+
+  // Destination routes on the selected target for the selected source
+  // interface: every `many:` slot whose interface matches and whose
+  // required rights the current grant covers, plus the tool channel
+  // when the target stashes opaque caps.
+  const selectedTarget = targets.find((i) => i.id === target);
+  const sourceIface = source ? source.split("|")[1] : "";
+  const slotRoutes = ((selectedTarget && selectedTarget.slots) || []).filter(
+    (s) => s.interface === sourceIface && (s.rights || []).every((r) => rights.includes(r)),
+  );
+  const hasToolRoute =
+    !!selectedTarget && (selectedTarget.provides || []).includes("accept_cap.v1");
 
   // Default the selects to the first option once data arrives.
   useEffect(() => {
@@ -376,6 +393,14 @@ export function PowerboxTab() {
   useEffect(() => {
     setRights(selectedSource ? selectedSource.rights.slice() : []);
   }, [source]);
+
+  // Keep the destination valid as target/source/rights change: prefer a
+  // matching typed slot, fall back to the tool channel.
+  useEffect(() => {
+    if (slot && slotRoutes.some((s) => s.logical === slot)) return;
+    if (!slot && hasToolRoute) return;
+    setSlot(slotRoutes.length ? slotRoutes[0].logical : "");
+  }, [target, source, rights.join(","), slotRoutes.length]);
 
   const toggleRight = (r, on) =>
     setRights(on ? [...rights, r] : rights.filter((x) => x !== r));
@@ -390,9 +415,15 @@ export function PowerboxTab() {
       setResult("pick a target and source first");
       return;
     }
+    if (!hasToolRoute && !slotRoutes.length) {
+      setResult("this target has no channel for that interface — pick another");
+      return;
+    }
     const [src, iface] = source.split("|");
     setResult("...");
-    const body = { target, source: src, interface: iface, rights };
+    // Always explicit: a slot logical, or "" for the tool channel —
+    // the UI never leans on server-side auto-routing.
+    const body = { target, source: src, interface: iface, rights, slot };
     if (label.trim()) body.label = label.trim();
     const r = await fetch("/api/powerbox/offer", {
       method: "POST",
@@ -401,7 +432,8 @@ export function PowerboxTab() {
     });
     if (r.ok) {
       const rdesc = rights.length ? ` [${rights.join(", ")}]` : " [read-only]";
-      setResult(`offered ${short(src)}'s ${iface}${rdesc} → ${short(target)}` + (label.trim() ? ` as "${label.trim()}"` : ""));
+      const dest = slot ? ` into slot \`${slot}\`` : "";
+      setResult(`offered ${short(src)}'s ${iface}${rdesc} → ${short(target)}${dest}` + (label.trim() ? ` as "${label.trim()}"` : ""));
       setLabel("");
     } else {
       setResult(`failed: ${await r.text()}`);
@@ -411,11 +443,13 @@ export function PowerboxTab() {
   return html`<section>
     <h2>powerbox — hand caps between grains</h2>
     <p class="status">
-      Pick a target (must advertise <code>accept_cap.v1</code> — e.g. a chat
-      grain) and a source (any grain you can use). The platform introduces
-      the source's primary interface to the target; the target stashes it and
-      surfaces it however it wants (the basic-chat exposes incoming caps as
-      LLM tools on the next message).
+      Pick a target (a grain that advertises <code>accept_cap.v1</code> — e.g.
+      a chat grain — or one with an open typed requires slot, like the LLM
+      router's <code>providers</code>) and a source (any grain you can use).
+      The platform introduces the chosen interface to the target: into a
+      typed slot it becomes part of the grain's wiring (a router upstream);
+      into the accept channel it's stashed as an opaque cap (the basic-chat
+      exposes those as LLM tools on the next message).
     </p>
     <div class="powerbox-form">
       <label>target (the grain that accepts the cap)</label>
@@ -440,6 +474,31 @@ export function PowerboxTab() {
               )}
             </div>`
         : html`<div class="status">this interface declares no rights — offered as-is</div>`}
+      ${slotRoutes.length
+        ? html`<label>deliver as <span class="status">(typed binding vs opaque tool)</span></label>
+            <div class="powerbox-rights">
+              ${slotRoutes.map(
+                (s) => html`<label class="checkbox" key=${s.logical}>
+                  <input
+                    type="radio"
+                    name="pb-dest"
+                    checked=${slot === s.logical}
+                    onChange=${() => setSlot(s.logical)} />
+                  bind into <code>${s.logical}</code> (${s.interface})
+                </label>`,
+              )}
+              ${hasToolRoute
+                ? html`<label class="checkbox">
+                    <input
+                      type="radio"
+                      name="pb-dest"
+                      checked=${slot === ""}
+                      onChange=${() => setSlot("")} />
+                    add as a tool (accept_cap.v1)
+                  </label>`
+                : null}
+            </div>`
+        : null}
       <label>label <span class="status">(optional — appears as the LLM's tool-name prefix)</span></label>
       <input value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="e.g. lunch plans" />
       <button onClick=${offer}>offer</button>

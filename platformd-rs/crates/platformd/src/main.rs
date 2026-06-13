@@ -246,6 +246,7 @@ async fn run() -> Result<()> {
                         target,
                         source,
                         interface,
+                        slot,
                         label,
                         parent_id,
                         offerer_username,
@@ -266,6 +267,7 @@ async fn run() -> Result<()> {
                                 target,
                                 source,
                                 interface,
+                                slot,
                                 label,
                                 parent_id,
                                 offerer_username,
@@ -279,6 +281,25 @@ async fn run() -> Result<()> {
                         .await
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
+                    }
+                    state::SupervisorCmd::RebindRequires { instance_id } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            sup.sessions().evict_grain(&instance_id);
+                            let principal =
+                                rpc::offer::owner_principal_for(&sup.db(), &instance_id);
+                            let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                                std::rc::Rc::new(supervisor::SupervisorStarter {
+                                    sup: sup.clone(),
+                                });
+                            if let Err(e) = sup
+                                .sessions()
+                                .get_or_open(&instance_id, &principal, &[], &starter)
+                                .await
+                            {
+                                tracing::warn!(%instance_id, "rebind requires: {e}");
+                            }
+                        });
                     }
                     state::SupervisorCmd::EnsureRunning {
                         instance_id,
@@ -441,6 +462,8 @@ fn maybe_seed_defaults(
         // chat; installing them standalone too lets advanced
         // users powerbox them into other grains.
         "platformd-rs/crates/apps/llm-openai-provider",
+        "platformd-rs/crates/apps/llm-anthropic-provider",
+        "platformd-rs/crates/apps/llm-router",
         "platformd-rs/crates/apps/llm-enforcer",
         "platformd-rs/crates/apps/llm-fake",
         "platformd-rs/crates/apps/basic-chat",
@@ -462,8 +485,12 @@ fn maybe_seed_defaults(
         // maintained CodiMD successor). apps/hedgedoc/fetch.sh builds
         // the upstream tree on the host.
         "apps/hedgedoc",
-        // Immich — photos via the compose runner.
-        "platformd-rs/crates/apps/immich",
+        // PhotoPrism — photos as a single-process grain (SQLite +
+        // bundled CPU tensorflow). apps/photoprism/fetch.sh downloads
+        // the upstream prebuilt package on the host. (The immich
+        // compose experiment lives on unseeded at
+        // platformd-rs/crates/apps/immich.)
+        "apps/photoprism",
         // Memos — markdown notes / micro-blog (apps/memos/fetch.sh
         // pulls the upstream binary).
         "apps/memos",
