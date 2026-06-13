@@ -90,7 +90,9 @@ cap.
 A grain is one application instance — per-user, sandboxed, and ordinarily
 asleep. Grains are described by a manifest that declares what each grain
 `provides` (interfaces it serves), what it `requires` (interfaces it needs,
-which platformd supplies as caps), its runtime (a plain command, a
+which platformd supplies as caps — a singular binding, or a `many: true`
+slot holding 0..N typed caps of one interface, grown at runtime by
+powerbox offers routed into it), its runtime (a plain command, a
 `compose` project, etc.), its HTTP routes, and its hibernation policy.
 Grains are mutually distrusting and isolated: `bubblewrap` (`crates/sandbox`)
 gives each one its own mount and user namespaces, and `egress: false` means

@@ -68,6 +68,116 @@ pub struct OfferParams {
     /// the grain's bridge sees them as `X-Darude-Permissions` / `ctx.rights`
     /// and enforces read vs write accordingly.
     pub rights: Option<Vec<String>>,
+    /// Where the cap lands on the target:
+    ///   - `Some(name)` — bind into the target's `many:` requires slot
+    ///     `name` (typed; delivered on the session handshake). Hard
+    ///     error if the slot doesn't exist, the interface doesn't
+    ///     match, or the offered rights don't cover the slot's.
+    ///   - `Some("")` — force the accept_cap.v1 channel (an opaque
+    ///     tool, from an agent's view). Used by bare `offer_to:`.
+    ///   - `None` — auto-route: the matching slot when exactly one
+    ///     matches and the target has no accept_cap.v1; the accept
+    ///     channel when nothing matches; an error naming the options
+    ///     when both routes are possible (the caller — powerbox UI —
+    ///     re-asks the user with an explicit choice).
+    pub slot: Option<String>,
+}
+
+/// A `many:` requires slot on the offer target that the offered
+/// interface can bind into.
+struct MatchingSlot {
+    logical: String,
+    required_rights: Vec<String>,
+}
+
+/// The target grain's `many:` slots whose interface matches what's
+/// being offered. Rights are checked at routing time (an explicit
+/// slot pick with missing rights is a hard error, not a downgrade).
+fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<MatchingSlot> {
+    grain
+        .requires
+        .iter()
+        .filter_map(|(logical, req)| match req {
+            crate::manifest::Requirement::Interface {
+                interface,
+                rights,
+                many: true,
+                ..
+            } if interface == iface => Some(MatchingSlot {
+                logical: logical.clone(),
+                required_rights: rights.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The routing decision: which `many:` slot (if any) this offer binds
+/// into. `Ok(None)` = the accept_cap.v1 channel. Pure so it's
+/// unit-testable; see OfferParams::slot for the contract.
+fn route_offer(
+    slot_param: Option<&str>,
+    candidates: &[MatchingSlot],
+    effective_rights: &[String],
+    target_has_accept: bool,
+    iface: &str,
+) -> Result<Option<String>> {
+    let covers = |s: &MatchingSlot| {
+        s.required_rights
+            .iter()
+            .all(|r| effective_rights.iter().any(|g| g == r))
+    };
+    match slot_param {
+        // Explicit tools route.
+        Some("") => Ok(None),
+        // Explicit slot pick: validate hard, never fall back.
+        Some(name) => {
+            let Some(slot) = candidates.iter().find(|s| s.logical == name) else {
+                return Err(anyhow!(
+                    "target has no `many:` requires slot `{name}` for interface {iface}"
+                ));
+            };
+            if let Some(missing) = slot
+                .required_rights
+                .iter()
+                .find(|r| !effective_rights.iter().any(|g| &g == r))
+            {
+                return Err(anyhow!(
+                    "slot `{name}` requires right `{missing}`, which this offer \
+                     does not grant"
+                ));
+            }
+            Ok(Some(slot.logical.clone()))
+        }
+        // Auto-route. Only slots whose rights the offer covers count.
+        None => {
+            let eligible: Vec<&MatchingSlot> =
+                candidates.iter().filter(|s| covers(s)).collect();
+            match (eligible.len(), target_has_accept) {
+                (0, _) => Ok(None),
+                (1, false) => Ok(Some(eligible[0].logical.clone())),
+                // Both routes possible (or several slots): the user
+                // decides, not an interface-id guess. The powerbox UI
+                // surfaces this error as an explicit choice.
+                _ => {
+                    let names: Vec<&str> =
+                        eligible.iter().map(|s| s.logical.as_str()).collect();
+                    Err(anyhow!(
+                        "ambiguous offer: target accepts {iface} as a typed \
+                         binding (slot{} {}) {}— pass `slot` to pick one, or \"\" for \
+                         the tool channel",
+                        if names.len() > 1 { "s" } else { "" },
+                        names.join(", "),
+                        if target_has_accept {
+                            "or as an opaque tool (accept_cap.v1) "
+                        } else {
+                            ""
+                        },
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// Execute an offer on the LocalSet. Looks up the source's primary
@@ -151,6 +261,65 @@ pub async fn offer_cap(
             .collect(),
     };
     let rights_json = serde_json::to_string(&effective_rights).unwrap_or_else(|_| "[]".into());
+
+    // 1b. Route the offer: a `many:` requires slot on the target
+    // (typed binding via the session handshake) vs the accept_cap.v1
+    // channel (opaque tool). See OfferParams::slot for the contract.
+    let (target_manifest, target_grain_id) =
+        read_manifest_and_grain_for_instance(db, &target)
+            .with_context(|| format!("read manifest for target grain {target}"))?;
+    let target_grain = target_manifest
+        .grain(&target_grain_id)
+        .unwrap_or_else(|| target_manifest.primary_grain());
+    let target_has_accept = target_grain
+        .provides
+        .iter()
+        .any(|p| p.interface == "accept_cap.v1");
+    let candidates = matching_slots(target_grain, &primary_iface);
+    let chosen_slot = route_offer(
+        params.slot.as_deref(),
+        &candidates,
+        &effective_rights,
+        target_has_accept,
+        &primary_iface,
+    )?;
+
+    if let Some(slot) = chosen_slot {
+        // Slot binding: the broker row IS the delivery — resolve_for
+        // re-reads it on every session handshake (no accept call, no
+        // replay needed; revocation works the same way). The distinct
+        // display_tag keeps these rows out of the accept-channel
+        // replay and recognizable in the audit UI.
+        broker.grant_capability(&GrantParams {
+            subject_id: target.clone(),
+            object_id: source.clone(),
+            rights: effective_rights.clone(),
+            parent_id: params.parent_id.clone(),
+            logical: Some(slot.clone()),
+            display_tag: Some(format!("powerbox-slot:{source}")),
+            offerer_username: params.offerer_username.clone(),
+            offer_label: Some(label.clone()),
+        })?;
+        // Liveness: open sessions snapshotted the old binding set at
+        // handshake time. Evict and immediately re-handshake the owner
+        // session so the grain's factory re-runs with the new binding.
+        // Best-effort — the grant is durable; a failed reopen just
+        // defers delivery to the next natural handshake.
+        sessions.evict_grain(&target);
+        let target_principal =
+            lookup_owner_principal(db, &target).unwrap_or_else(PrincipalKey::anonymous);
+        if let Err(e) = sessions
+            .get_or_open(&target, &target_principal, &[], &starter)
+            .await
+        {
+            tracing::warn!(target = %target, "slot bind: re-handshake: {e}");
+        }
+        tracing::info!(
+            target = %target, source = %source, iface = %primary_iface, slot = %slot,
+            "powerbox: bound cap into requires slot"
+        );
+        return Ok(());
+    }
 
     // 2. Target's accept_cap (the receiver). The source cap is NOT
     // pulled raw — we wrap it in a caretaker below so all the
@@ -453,13 +622,108 @@ pub async fn replay_auto_offers_for_target(
 // ProvidersRegistry path; with session.sock as the only
 // receiver path, an in-process target requires a real
 // serve_sessions task on a temp socket. End-to-end coverage
-// will return as proper integration tests.
+// will return as proper integration tests. The slot-routing
+// decision is pure and covered below.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(logical: &str, rights: &[&str]) -> MatchingSlot {
+        MatchingSlot {
+            logical: logical.into(),
+            required_rights: rights.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    fn rights(rs: &[&str]) -> Vec<String> {
+        rs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn matching_slots_finds_many_requires_by_interface() {
+        let m = crate::manifest::parse(
+            r#"
+id: router
+name: Router
+version: 0.1.0
+runtime: { type: command, command: ["./r"] }
+requires:
+  providers: { interface: llm.chat.v1, rights: [complete], many: true }
+  llm: { interface: llm.chat.v1, rights: [complete] }
+  web: { interface: web.fetch.v1, many: true }
+"#,
+        )
+        .unwrap();
+        let g = m.primary_grain();
+        let llm = matching_slots(g, "llm.chat.v1");
+        // Only the `many:` entry counts — the singular `llm` require
+        // is install-time wiring, not an offer destination.
+        assert_eq!(llm.len(), 1);
+        assert_eq!(llm[0].logical, "providers");
+        assert_eq!(matching_slots(g, "web.fetch.v1").len(), 1);
+        assert!(matching_slots(g, "wave.v1").is_empty());
+    }
+
+    #[test]
+    fn explicit_slot_binds_or_errors_hard() {
+        let c = vec![slot("providers", &["complete"])];
+        // Match with covering rights → bind.
+        let r = route_offer(Some("providers"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("providers"));
+        // Missing right → hard error, never a downgrade or fallback.
+        let r = route_offer(Some("providers"), &c, &rights(&[]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("complete"));
+        // Unknown slot name → hard error.
+        let r = route_offer(Some("nope"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("no `many:` requires slot"));
+    }
+
+    #[test]
+    fn empty_slot_forces_tool_channel() {
+        let c = vec![slot("providers", &[])];
+        let r = route_offer(Some(""), &c, &rights(&[]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+    }
+
+    #[test]
+    fn auto_route_binds_single_unambiguous_slot() {
+        let c = vec![slot("providers", &["complete"])];
+        // One eligible slot, no accept channel → bind.
+        let r = route_offer(None, &c, &rights(&["complete"]), false, "llm.chat.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("providers"));
+        // No slots at all → accept channel.
+        let r = route_offer(None, &[], &rights(&["complete"]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+        // A slot whose rights the offer doesn't cover isn't eligible —
+        // falls through to the accept channel rather than downgrading.
+        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+    }
+
+    #[test]
+    fn auto_route_refuses_to_guess_when_ambiguous() {
+        // Slot + accept channel both possible → the user decides.
+        let c = vec![slot("providers", &[])];
+        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("ambiguous"));
+        // Two eligible slots → same, even without an accept channel.
+        let c2 = vec![slot("a", &[]), slot("b", &[])];
+        let r = route_offer(None, &c2, &rights(&[]), false, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("ambiguous"));
+    }
+}
 
 /// Look up the PrincipalKey for the owner of a grain instance —
 /// joins `instance_owners` to `users` so we get a properly-shaped
 /// principal for the SessionBootstrap dial. Returns None for grains
 /// with no recorded owner (mostly tests + the platform's own
 /// orphan grains).
+/// The owner's PrincipalKey for a grain, anonymous when no owner is
+/// recorded. The shape session re-handshakes (slot bind / sever) need.
+pub fn owner_principal_for(db: &Db, instance_id: &str) -> PrincipalKey {
+    lookup_owner_principal(db, instance_id).unwrap_or_else(PrincipalKey::anonymous)
+}
+
 fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
     let owner_id = crate::owners::get_owner(db, instance_id).ok().flatten()?;
     let user = crate::users::get_user_by_id(db, &owner_id).ok().flatten()?;
@@ -474,7 +738,7 @@ fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
 /// can render a sensible label without a second roundtrip. Returns
 /// None on any error or missing row — the principal still works,
 /// it just falls back to the username for display.
-fn lookup_display_name(db: &Db, username: &str) -> Option<String> {
+pub(crate) fn lookup_display_name(db: &Db, username: &str) -> Option<String> {
     db.with(|c| -> rusqlite::Result<Option<String>> {
         c.query_row(
             "SELECT display_name FROM users WHERE username = ?1",

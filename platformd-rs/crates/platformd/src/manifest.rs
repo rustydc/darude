@@ -59,13 +59,14 @@ pub struct GrainConfig {
     pub requires: BTreeMap<String, Requirement>,
     pub permissions: Vec<String>,
     pub hibernate: Option<HibernatePolicy>,
-    /// Launch-time auto-offer: the sibling grain id into whose
-    /// `accept_cap.v1` this grain's primary interface is offered when
-    /// the package launches. Same effect as the user picking this
-    /// grain as a powerbox source and the sibling as target — but
-    /// wired automatically so a bundled agent comes up with its tools
+    /// Launch-time auto-offer: the sibling grain into whose
+    /// `accept_cap.v1` (or, with `slot:`, typed `many:` requires slot)
+    /// this grain's primary interface is offered when the package
+    /// launches. Same effect as the user picking this grain as a
+    /// powerbox source and the sibling as target — but wired
+    /// automatically so a bundled agent comes up with its tools
     /// already in hand. None = not auto-offered.
-    pub offer_to: Option<String>,
+    pub offer_to: Option<OfferTo>,
     /// Author's assertion that this grain's first boot is package-generic
     /// (docs/grain-templates.md): booted with no caps it performs only
     /// package-keyed init, reaches readiness, shuts down clean on SIGTERM,
@@ -167,17 +168,56 @@ pub struct ProvidesEntry {
     pub rights: Vec<String>,
 }
 
+/// `offer_to:` destination. The bare-string form (`offer_to: chat`)
+/// delivers into the sibling's `accept_cap.v1` as an OpaqueCap (a
+/// tool, from an agent's point of view). The object form
+/// (`offer_to: { grain: chat, slot: providers }`) binds into the
+/// sibling's named `many:` requires slot instead — typed, not opaque.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OfferTo {
+    Grain(String),
+    Slotted {
+        grain: String,
+        #[serde(default)]
+        slot: Option<String>,
+    },
+}
+
+impl OfferTo {
+    pub fn grain(&self) -> &str {
+        match self {
+            OfferTo::Grain(g) => g,
+            OfferTo::Slotted { grain, .. } => grain,
+        }
+    }
+    pub fn slot(&self) -> Option<&str> {
+        match self {
+            OfferTo::Grain(_) => None,
+            OfferTo::Slotted { slot, .. } => slot.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Requirement {
     Interface {
         interface: String,
         rights: Vec<String>,
-        /// Intra-package wiring: the sibling grain id whose
-        /// matching `provides` satisfies this requirement. Resolved
-        /// at install (auto_start grains) or spawn (templates) time
-        /// by minting a broker grant. None = unbound; the user
-        /// wires it via powerbox / admin.
-        from: Option<String>,
+        /// Intra-package wiring: sibling grain ids whose matching
+        /// `provides` satisfy this requirement. Resolved at install
+        /// (auto_start grains) or spawn (templates) time by minting
+        /// one broker grant per sibling. Empty = unbound; the user
+        /// wires it via powerbox / admin. More than one entry needs
+        /// `many: true`.
+        from: Vec<String>,
+        /// Multi-binding slot: 0..N caps of `interface` may be bound
+        /// under this logical name (install-time `from:` list, ad-hoc
+        /// bindings, or powerbox offers routed into the slot). The
+        /// session handshake delivers every binding; the grain reads
+        /// them with `SessionRequires::take_all`. Singular requires
+        /// (`many: false`, the default) keep exactly-one semantics.
+        many: bool,
     },
     Egress {
         enabled: bool,
@@ -232,7 +272,7 @@ struct RawGrain {
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
-    offer_to: Option<String>,
+    offer_to: Option<OfferTo>,
     #[serde(default)]
     state_template: bool,
 }
@@ -383,16 +423,56 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                         .collect()
                 })
                 .unwrap_or_default();
-            let from = entry
-                .get(Yaml::String("from".into()))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            // `from` accepts a bare string (the original singular
+            // shape) or a list of sibling grain ids (needs `many`).
+            let from: Vec<String> = match entry.get(Yaml::String("from".into())) {
+                Some(Yaml::String(s)) => vec![s.clone()],
+                Some(Yaml::Sequence(seq)) => seq
+                    .iter()
+                    .map(|x| {
+                        x.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                            anyhow!("manifest: requires.{logical}.from entries must be strings")
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+                Some(_) => {
+                    return Err(anyhow!(
+                        "manifest: requires.{logical}.from must be a grain id or a list of them"
+                    ))
+                }
+                None => Vec::new(),
+            };
+            let many = entry
+                .get(Yaml::String("many".into()))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if from.len() > 1 && !many {
+                return Err(anyhow!(
+                    "manifest: requires.{logical} has {} `from` entries but is a \
+                     single-binding require; add `many: true`",
+                    from.len()
+                ));
+            }
+            // The platform-synthesized interfaces are singletons by
+            // construction — a multi-binding slot of them is meaningless.
+            if many
+                && matches!(
+                    iface.as_str(),
+                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
+                )
+            {
+                return Err(anyhow!(
+                    "manifest: requires.{logical}: `many: true` is not supported for \
+                     platform interface {iface}"
+                ));
+            }
             out.insert(
                 logical,
                 Requirement::Interface {
                     interface: iface.clone(),
                     rights,
                     from,
+                    many,
                 },
             );
         } else {
@@ -512,9 +592,10 @@ requires:
         assert!(grain_needs_rpc(g));
         assert!(!grain_egress(g));
         match g.requires.get("llm").unwrap() {
-            Requirement::Interface { interface, from, .. } => {
+            Requirement::Interface { interface, from, many, .. } => {
                 assert_eq!(interface, "llm.chat.v1");
-                assert!(from.is_none());
+                assert!(from.is_empty());
+                assert!(!many);
             }
             _ => panic!("wrong kind"),
         }
@@ -610,13 +691,137 @@ grains:
         let enforcer = m.grain("enforcer").unwrap();
         match enforcer.requires.get("llm").unwrap() {
             Requirement::Interface { from, .. } => {
-                assert_eq!(from.as_deref(), Some("provider"));
+                assert_eq!(from, &["provider".to_string()]);
             }
             _ => panic!("wrong kind"),
         }
         // The chat grain is the only one with an HTTP route.
         assert!(grain_has_http(m.grain("chat").unwrap()));
         assert!(!grain_has_http(m.grain("provider").unwrap()));
+    }
+
+    #[test]
+    fn parses_many_require_with_from_list() {
+        let yaml = r#"
+id: router
+name: Router
+version: 0.1.0
+default_grain: router
+grains:
+  - id: a
+    auto_start: true
+    runtime: { type: command, command: ["./a"] }
+    provides: [{ interface: llm.chat.v1 }]
+  - id: b
+    auto_start: true
+    runtime: { type: command, command: ["./b"] }
+    provides: [{ interface: llm.chat.v1 }]
+  - id: router
+    auto_start: true
+    runtime: { type: command, command: ["./router"] }
+    requires:
+      providers:
+        interface: llm.chat.v1
+        rights: [complete]
+        many: true
+        from: [a, b]
+"#;
+        let m = parse(yaml).unwrap();
+        match m.grain("router").unwrap().requires.get("providers").unwrap() {
+            Requirement::Interface { interface, rights, from, many } => {
+                assert_eq!(interface, "llm.chat.v1");
+                assert_eq!(rights, &["complete".to_string()]);
+                assert_eq!(from, &["a".to_string(), "b".to_string()]);
+                assert!(many);
+            }
+            _ => panic!("wrong kind"),
+        }
+    }
+
+    #[test]
+    fn many_require_unbound_parses() {
+        // An open slot: many, no from — bound at runtime via powerbox.
+        let yaml = r#"
+id: router
+name: Router
+version: 0.1.0
+runtime: { type: command, command: ["./router"] }
+requires:
+  providers:
+    interface: llm.chat.v1
+    many: true
+"#;
+        let m = parse(yaml).unwrap();
+        match m.primary_grain().requires.get("providers").unwrap() {
+            Requirement::Interface { from, many, .. } => {
+                assert!(from.is_empty());
+                assert!(many);
+            }
+            _ => panic!("wrong kind"),
+        }
+    }
+
+    #[test]
+    fn from_list_without_many_is_rejected() {
+        let yaml = r#"
+id: router
+name: Router
+version: 0.1.0
+runtime: { type: command, command: ["./router"] }
+requires:
+  providers:
+    interface: llm.chat.v1
+    from: [a, b]
+"#;
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("many: true"), "got: {err}");
+    }
+
+    #[test]
+    fn many_on_platform_interface_is_rejected() {
+        let yaml = r#"
+id: foo
+name: Foo
+version: 0.1.0
+runtime: { type: command, command: ["./foo"] }
+requires:
+  spawners:
+    interface: spawn.v1
+    many: true
+"#;
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("not supported"), "got: {err}");
+    }
+
+    #[test]
+    fn offer_to_parses_both_forms() {
+        let yaml = r#"
+id: stack
+name: Stack
+version: 0.1.0
+default_grain: chat
+grains:
+  - id: chat
+    auto_start: true
+    runtime: { type: command, command: ["./chat"] }
+  - id: search
+    auto_start: true
+    offer_to: chat
+    runtime: { type: command, command: ["./search"] }
+    provides: [{ interface: web.search.v1 }]
+  - id: model
+    auto_start: true
+    offer_to: { grain: chat, slot: providers }
+    runtime: { type: command, command: ["./model"] }
+    provides: [{ interface: llm.chat.v1 }]
+"#;
+        let m = parse(yaml).unwrap();
+        let search = m.grain("search").unwrap().offer_to.as_ref().unwrap();
+        assert_eq!(search.grain(), "chat");
+        assert_eq!(search.slot(), None);
+        let model = m.grain("model").unwrap().offer_to.as_ref().unwrap();
+        assert_eq!(model.grain(), "chat");
+        assert_eq!(model.slot(), Some("providers"));
     }
 
     #[test]

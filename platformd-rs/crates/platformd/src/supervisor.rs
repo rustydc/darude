@@ -2546,7 +2546,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         grain_id: &'a str,
         principal: &'a crate::rpc::session_pool::PrincipalKey,
         rights: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn capnp::private::capability::ClientHook>)>>> + 'a>>
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RequiredCap>>> + 'a>>
     {
         Box::pin(async move {
             // Read the consumer's manifest so we know each logical's
@@ -2571,8 +2571,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 .list_capabilities_for_subject(grain_id)?;
             let starter: Rc<dyn InstanceStarter> =
                 Rc::new(SupervisorStarter { sup: self.sup.clone() });
-            let mut out: Vec<(String, Box<dyn capnp::private::capability::ClientHook>)> =
-                Vec::new();
+            let mut out: Vec<crate::rpc::session_pool::RequiredCap> = Vec::new();
             for cap in caps {
                 let Some(logical) = cap.logical.clone() else {
                     continue;
@@ -2582,12 +2581,41 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     // declares — orphan, skip.
                     continue;
                 };
-                let (interface, _req_rights) = match req {
+                let (interface, req_rights) = match req {
                     crate::manifest::Requirement::Egress { .. } => continue,
                     crate::manifest::Requirement::Interface { interface, rights, .. } => {
                         (interface.clone(), rights.clone())
                     }
                 };
+                // Rights coverage: the grant must hold every right the
+                // require declares — never silently hand the grain a
+                // downgraded backend. (Platform-synthesized interfaces
+                // encode scopes, not rights, in rights_json — skip them.)
+                if !matches!(
+                    interface.as_str(),
+                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
+                ) {
+                    let granted: Vec<String> =
+                        serde_json::from_str(&cap.rights_json).unwrap_or_default();
+                    if let Some(missing) =
+                        req_rights.iter().find(|r| !granted.iter().any(|g| g == *r))
+                    {
+                        tracing::warn!(
+                            grain = %grain_id, %logical, cap = %cap.id, %missing,
+                            "requires grant lacks a declared right; skipping binding"
+                        );
+                        continue;
+                    }
+                }
+                // Per-binding label: the offer label when the grant
+                // carries one (powerbox slot offers, labeled `from:`
+                // wiring), else the logical name. `many:` consumers
+                // use it to tell bindings apart.
+                let label = cap
+                    .offer_label
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| logical.clone());
                 if interface == "spawn.v1" {
                     use darude_wire::spawn_capnp::spawn;
                     use capnp::capability::FromClientHook;
@@ -2605,7 +2633,11 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                         session_id: format!("owner-session:{}", principal.username),
                     };
                     let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
-                    out.push((logical, client.into_client_hook()));
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
                     continue;
                 }
                 if interface == "schedule.v1" {
@@ -2617,7 +2649,11 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             holder_instance_id: grain_id.to_string(),
                             authority_cap_id: cap.id.clone(),
                         });
-                    out.push((logical, client.into_client_hook()));
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
                     continue;
                 }
                 if interface == "saver.v1" {
@@ -2629,7 +2665,11 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             holder_instance_id: grain_id.to_string(),
                             authority_cap_id: cap.id.clone(),
                         });
-                    out.push((logical, client.into_client_hook()));
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
                     continue;
                 }
                 if interface == "deliver.v1" {
@@ -2643,15 +2683,32 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             starter: starter.clone(),
                             authority_cap_id: cap.id.clone(),
                         });
-                    out.push((logical, client.into_client_hook()));
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
                     continue;
                 }
+                // Source-side principal: a powerbox-offered binding
+                // (slot offers carry offerer_username) dials the source
+                // grain as the offerer, mirroring offer_cap's behavior
+                // on the accept channel. Platform-wired grants (no
+                // offerer) keep the session's own principal.
+                let source_principal = match cap.offerer_username.as_deref() {
+                    Some(u) if !u.is_empty() => crate::rpc::session_pool::PrincipalKey {
+                        username: u.to_string(),
+                        display_name: crate::rpc::offer::lookup_display_name(&self.sup.db, u)
+                            .unwrap_or_default(),
+                    },
+                    _ => principal.clone(),
+                };
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
                     interface.clone(),
                     starter.clone(),
                     self.sup.sessions.clone(),
-                    principal.clone(),
+                    source_principal,
                     rights.to_vec(),
                 );
                 if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
@@ -2662,7 +2719,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     "owner-session",
                     provider,
                 ) {
-                    out.push((logical, hook));
+                    out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
                 }
             }
             Ok(out)

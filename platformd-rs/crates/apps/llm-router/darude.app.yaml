@@ -10,11 +10,14 @@ version: 0.1.0
 #
 #   chat → enforcer → router → { openai-provider, anthropic-provider }
 #
-# Each `requires:` logical name is one provider; the name is the group
-# label when the provider doesn't stamp its own. Set DARUDE_ROUTER_DEFAULT
-# to the logical name that should serve requests with an empty/unknown
-# model (otherwise the first label alphabetically) — point it at a
-# provider you've actually given a key.
+# Providers bind into the `providers:` slot (`many: true`): a package
+# wires siblings via `from:` (see the agent package), and more can be
+# added at runtime by powerbox-offering any llm.chat.v1 grain into the
+# slot — no manifest edit. Each binding's label (offer label / sibling
+# grain id) is the group label when the provider doesn't stamp its own.
+# Set DARUDE_ROUTER_DEFAULT to the label that should serve requests with
+# an empty/unknown model (otherwise the first label alphabetically) —
+# point it at a provider you've actually given a key.
 hidden: true
 
 runtime:
@@ -27,15 +30,14 @@ provides:
   - interface: llm.chat.v1
     rights: [complete]
 
-# Standalone, these are unbound; a package wires each to a provider via
-# `from:` (see the agent package's chat→enforcer→provider pattern).
+# The multi-binding provider slot. Standalone it's legitimately empty
+# at launch; a package wires siblings via `from:` (a list), and the
+# powerbox binds more at runtime.
 requires:
-  openai:
+  providers:
     interface: llm.chat.v1
     rights: [complete]
-  anthropic:
-    interface: llm.chat.v1
-    rights: [complete]
+    many: true
 
 permissions:
   - owner

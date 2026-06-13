@@ -1032,6 +1032,32 @@ async fn route_api_instances(
                     })
                 })
                 .unwrap_or_default();
+            // Open `many:` requires slots, so the powerbox UI can offer
+            // "bind into <slot>" alongside (or instead of) the opaque
+            // accept_cap.v1 channel when the source interface matches.
+            let slots: Vec<serde_json::Value> = mani
+                .as_ref()
+                .and_then(|(m, grain_id)| {
+                    m.grain(grain_id).map(|g| {
+                        g.requires
+                            .iter()
+                            .filter_map(|(logical, req)| match req {
+                                crate::manifest::Requirement::Interface {
+                                    interface,
+                                    rights,
+                                    many: true,
+                                    ..
+                                } => Some(serde_json::json!({
+                                    "logical": logical,
+                                    "interface": interface,
+                                    "rights": rights,
+                                })),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -1047,6 +1073,7 @@ async fn route_api_instances(
                 )),
                 "provides": provides,
                 "provides_rights": provides_rights,
+                "slots": slots,
             })
         })
         .collect();
@@ -1159,10 +1186,16 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights, from } => {
-                        // `from` present = auto-wired to a sibling at
+                    crate::manifest::Requirement::Interface { interface, rights, from, many } => {
+                        // `from` non-null = auto-wired to sibling(s) at
                         // launch; the shell skips prompting for these.
-                        serde_json::json!({ "interface": interface, "rights": rights, "from": from })
+                        // (Kept null-when-absent for shell compat.)
+                        serde_json::json!({
+                            "interface": interface,
+                            "rights": rights,
+                            "from": (!from.is_empty()).then_some(from),
+                            "many": many,
+                        })
                     }
                     crate::manifest::Requirement::Egress { enabled, allow } => {
                         serde_json::json!({ "egress": enabled, "allow": allow })
@@ -1362,8 +1395,11 @@ async fn route_api_apps_launch(
             .grain(&only.grain_id)
             .expect("launched grain is in manifest");
         for (logical, req) in &grain.requires {
-            if let Requirement::Interface { from: None, .. } = req {
-                if !bindings.contains_key(logical) {
+            // `many:` slots are legitimately empty at launch (bound
+            // later via powerbox); only singular requires must arrive
+            // bound.
+            if let Requirement::Interface { from, many: false, .. } = req {
+                if from.is_empty() && !bindings.contains_key(logical) {
                     return err(
                         StatusCode::BAD_REQUEST,
                         &format!("requires.{logical} unbound; pass it in requiresBindings"),
@@ -1430,7 +1466,8 @@ async fn route_api_apps_launch(
         };
         for lg in &launched {
             let Some(grain) = manifest.grain(&lg.grain_id) else { continue };
-            let Some(target_grain) = grain.offer_to.as_deref() else { continue };
+            let Some(offer_to) = grain.offer_to.as_ref() else { continue };
+            let target_grain = offer_to.grain();
             let Some(target_instance) = inst_of(target_grain) else {
                 tracing::warn!(
                     grain = %lg.grain_id, target = %target_grain,
@@ -1444,6 +1481,13 @@ async fn route_api_apps_launch(
                 // None → offer_cap picks the source grain's first
                 // non-acceptCap interface (the tool's interface).
                 interface: None,
+                // Object-form `offer_to: { grain, slot }` binds into
+                // the sibling's `many:` requires slot; the bare form
+                // pins the accept_cap.v1 channel (Some("") = explicit
+                // tools route — manifests never auto-route, so adding
+                // a slot to the target later can't silently reroute
+                // an existing auto-offer).
+                slot: Some(offer_to.slot().unwrap_or("").to_string()),
                 // Label with the grain id — the provider lowers the
                 // label to the tool-name prefix, so a clean token
                 // ("search"/"fetch"/"code") beats the display name
@@ -2298,8 +2342,32 @@ async fn route_sever_capability(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
+    // Requires-bound rows (logical set) feed session handshakes; note
+    // the holder before severing so we can re-handshake it after.
+    let requires_holder: Option<String> = state
+        .db
+        .with(|c| -> Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT subject_id FROM capabilities WHERE id = ?1 AND logical IS NOT NULL",
+                rusqlite::params![cap_id],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+        .ok()
+        .flatten();
     match state.broker.sever(&cap_id, &format!("by user {}", user.handle)) {
-        Ok(_) => json(StatusCode::OK, serde_json::json!({"ok": true})),
+        Ok(_) => {
+            // A severed requires binding must leave the holder's live
+            // sessions, not just its future ones: evict + re-handshake
+            // so the grain's factory re-runs minus the revoked cap.
+            if let (Some(holder), Some(tx)) = (requires_holder, state.supervisor_tx.as_ref()) {
+                let _ = tx.send(crate::state::SupervisorCmd::RebindRequires {
+                    instance_id: holder,
+                });
+            }
+            json(StatusCode::OK, serde_json::json!({"ok": true}))
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2746,6 +2814,15 @@ struct PowerboxOfferPayload {
     /// to what the interface actually declares.
     #[serde(default)]
     rights: Option<Vec<String>>,
+    /// Where the cap lands on the target. Missing/null = auto-route:
+    /// bind into the target's matching `many:` requires slot when
+    /// exactly one matches and the target has no accept_cap.v1;
+    /// otherwise the accept channel; ambiguous (both possible) is a
+    /// 400 naming the options. `"<name>"` = bind into that slot
+    /// (hard error if it doesn't match). `""` = force the
+    /// accept_cap.v1 channel.
+    #[serde(default)]
+    slot: Option<String>,
 }
 
 async fn route_api_powerbox_offer(
@@ -2790,6 +2867,7 @@ async fn route_api_powerbox_offer(
             target: body.target,
             source: body.source,
             interface: body.interface,
+            slot: body.slot,
             label: body.label,
             parent_id,
             // Threaded into the caretaker so its first resolve dials

@@ -11,7 +11,7 @@ the `agent` package — a real OpenAI/Anthropic-backed chat whose tools
 (web search, web fetch, a Python code sandbox) are ordinary capabilities:
 sandboxed, audited, severable, and attenuable. An agent spawning a
 subagent with a *subset* of its authority is the same membrane machinery
-as wiring chat → enforcer → provider.
+as wiring chat → enforcer → router → provider.
 
 The design rationale lives in [`docs/plan.md`](docs/plan.md). For a
 hosted deployment recipe (EC2 + Docker Compose + wildcard TLS), see
@@ -175,14 +175,17 @@ pnpm e2e
 #   → http://127.0.0.1:7777/shell/   (the shell, after login)
 ```
 
-Launch the **Agent** from the shell, open its provider grain
-("Agent (model)"), paste an OpenAI key, and chat. For a key-free demo,
-launch a grain wired to **llm-fake**.
+Launch the **Agent** from the shell, open its OpenAI provider grain
+("Agent (OpenAI)"), paste an OpenAI key, and chat — the bundled model
+router fans the chat across the OpenAI and Anthropic provider grains by
+model id, and more providers can be powerbox-offered into the router's
+`providers` slot at runtime. For a key-free demo, launch a grain wired
+to **llm-fake**.
 
 For a one-command local dev loop — wipe `data/`, build, boot, mint an
 admin, launch the agent cluster (plus a key-free fake chat), populate
-the OpenAI/Anthropic/Brave keys into the grains that hold them, and
-demo a powerbox offer — use `scripts/dev-setup.sh`. Keys come from the
+the OpenAI/Anthropic/Brave keys into the grains that hold them — use
+`scripts/dev-setup.sh`. Keys come from the
 environment or a gitignored `.env` (`cp .env.example .env`); any key
 you omit is skipped. It leaves the server running and prints the shell
 URL:

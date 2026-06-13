@@ -40,19 +40,30 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::lazy_provider::InstanceStarter;
 
+/// One cap offered to a grain on the session handshake: the manifest
+/// logical name it satisfies, a per-binding label (meaningful for
+/// `many:` requires, where several caps share one logical), and the
+/// live hook. Singular requires use label == logical.
+pub struct RequiredCap {
+    pub logical: String,
+    pub label: String,
+    pub hook: Box<dyn ClientHook>,
+}
+
 /// Resolves the per-session `requires` list a given grain needs:
 /// for each entry in the grain's manifest `requires:` map, return
-/// `(logical_name, cap)` where the cap is pre-bound to `principal`
-/// so the grain's outgoing calls auto-attribute. The supervisor
-/// implements this in production; an `EmptyRequiresResolver` is
-/// used for tests and grains that genuinely have no requires.
+/// every bound cap (one for singular requires, 0..N for `many:`),
+/// each pre-bound to `principal` so the grain's outgoing calls
+/// auto-attribute. The supervisor implements this in production; an
+/// `EmptyRequiresResolver` is used for tests and grains that
+/// genuinely have no requires.
 pub trait RequiresResolver {
     fn resolve_for<'a>(
         &'a self,
         grain_id: &'a str,
         principal: &'a PrincipalKey,
         rights: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RequiredCap>>> + 'a>>;
 }
 
 /// Default resolver for grains with no requires (and for tests).
@@ -63,7 +74,7 @@ impl RequiresResolver for EmptyRequiresResolver {
         _grain_id: &'a str,
         _principal: &'a PrincipalKey,
         _rights: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(String, Box<dyn ClientHook>)>>> + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RequiredCap>>> + 'a>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
@@ -243,7 +254,7 @@ async fn open_session(
     sock_path: &Path,
     principal: &PrincipalKey,
     rights: &[String],
-    requires: Vec<(String, Box<dyn ClientHook>)>,
+    requires: Vec<RequiredCap>,
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
 ) -> Result<SessionEntry> {
     let stream = tokio::net::UnixStream::connect(sock_path)
@@ -277,10 +288,11 @@ async fn open_session(
         }
         {
             let mut rs = p.reborrow().init_requires(requires.len() as u32);
-            for (i, (name, hook)) in requires.into_iter().enumerate() {
+            for (i, rc) in requires.into_iter().enumerate() {
                 let mut entry = rs.reborrow().get(i as u32);
-                entry.set_name(&name);
-                entry.get_cap().set_as_capability(hook);
+                entry.set_name(&rc.logical);
+                entry.set_label(&rc.label);
+                entry.get_cap().set_as_capability(rc.hook);
             }
         }
     }
