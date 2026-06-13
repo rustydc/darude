@@ -771,4 +771,25 @@ grains:
 "#;
         assert!(parse(yaml).is_err());
     }
+
+    /// Every checked-in app manifest parses. Catches a manifest typo
+    /// at test time instead of as a `seed: install failed` warning on
+    /// the next platformd start.
+    #[test]
+    fn checked_in_manifests_parse() {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut found = 0;
+        for apps_root in ["apps", "platformd-rs/crates/apps"] {
+            for entry in std::fs::read_dir(workspace.join(apps_root)).unwrap() {
+                let manifest = entry.unwrap().path().join("darude.app.yaml");
+                if !manifest.is_file() {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&manifest).unwrap();
+                parse(&raw).unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+                found += 1;
+            }
+        }
+        assert!(found >= 10, "expected to find the app manifests, got {found}");
+    }
 }

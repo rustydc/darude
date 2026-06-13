@@ -29,6 +29,7 @@ fn main() {
         "miniflux-v1.capnp",
         "nodered-v1.capnp",
         "persistent.capnp",
+        "photoprism-v1.capnp",
         "principal.capnp",
         "restorable.capnp",
         "rustpad-v1.capnp",

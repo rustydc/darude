@@ -1,0 +1,62 @@
+id: photoprism
+name: PhotoPrism
+version: 0.1.0
+
+# PhotoPrism — AI-powered self-hosted photo library
+# (https://www.photoprism.app). Replaces the immich compose
+# experiment as the catalog's photos app: one Go process, SQLite
+# index, bundled CPU libtensorflow — it fits the ordinary bwrap
+# process-grain model with no container engine, no Postgres, no
+# Redis. apps/photoprism/fetch.sh downloads upstream's official
+# prebuilt package (no source build, no patches).
+#
+# Identity (the hedgedoc "anonymous single-user grain" model): the
+# shell owns auth; photoprism runs with PHOTOPRISM_AUTH_MODE=public
+# and each per-user grain is one private photo library. Sharing a
+# grain shares the library — isolation is the grain boundary, not
+# photoprism accounts.
+#
+# Networking: photoprism binds TCP 127.0.0.1:2342; start.sh brings
+# loopback up and socat-bridges http.sock <-> TCP (the wave/rustpad
+# trick). egress stays false: the only feature that dials out
+# (reverse geocoding via places.photoprism.app) is disabled in
+# start.sh, and ML inference is local CPU tensorflow.
+
+runtime:
+  type: command
+  command: [/bin/bash, ./start.sh]
+
+routes:
+  - path: /
+    type: http
+
+# photoprism.v1 capability surface: a Rust sidecar
+# (crates/apps/photoprism-bridge, launched from start.sh) translates
+# capnp calls into REST against photoprism on loopback. Lets agent
+# grains search the library, fetch thumbnails/originals, upload, and
+# curate albums through the broker. A `read` cap is search/fetch
+# only; `write` adds upload, metadata edits, labels, and albums.
+provides:
+  - interface: photoprism.v1
+    rights: [read, write]
+
+# Indexing and ML are memory-heavy while active but the grain idles
+# cheap to wake: SQLite + one process. Sleep after 10 min idle;
+# HTTP wake-on-call restarts it with the library intact.
+hibernate:
+  idle_secs: 600
+
+# No `view` level: the proxy stamps X-Darude-Permissions but
+# enforcement is the app's job, and unpatched public-mode photoprism
+# ignores the header — an HTTP "view" share would actually be fully
+# writable (upload/edit/delete). Until that's enforceable, only offer
+# share levels that mean what they say; read-only sharing is a `read`
+# cap on photoprism.v1, which the bridge does enforce.
+#
+# TODO: a darude-trust patch (the forgejo treatment) mapping
+# X-Darude-Permissions to per-request read-only inside photoprism
+# would let `view` come back. Costs the "unpatched upstream package"
+# property of this port — see apps/photoprism/README.md.
+permissions:
+  - owner
+  - edit

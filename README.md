@@ -87,8 +87,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   introspection.
 - **cap-echo** — hidden test grain exercising cap-param delegation.
 - **immich** — self-hosted photos as a single `runtime: compose` grain
-  (Postgres + Redis + ML + server behind one boundary). Target artifact;
-  the rootless-under-bwrap execution is the remaining integration step.
+  (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
+  it exercises the compose runtime but the rootless-under-bwrap
+  execution was never finished; the catalog's photos app is the
+  PhotoPrism process grain (`apps/photoprism`) instead.
 
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
 by a small Rust `*-bridge`):
@@ -98,6 +100,10 @@ by a small Rust `*-bridge`):
 - **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
 - **grist** — spreadsheet grain.
 - **memos** — markdown notes / micro-blog.
+- **photoprism** — self-hosted photo library (SQLite index, bundled CPU
+  tensorflow; upstream's prebuilt package, unpatched — the shell's
+  grain boundary is the auth model). `photoprism.v1` lets agents
+  search, fetch, upload, and curate albums through the broker.
 - **miniflux** — self-hosted RSS reader; the catalog's **egress demo**.
   Its Go feed fetcher honors the injected `HTTPS_PROXY`, so every feed
   poll, discovery, and favicon fetch rides the per-grain forward proxy
