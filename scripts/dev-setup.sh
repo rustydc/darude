@@ -7,7 +7,6 @@
 #   3. boot platformd and mint the first admin via /setup
 #   4. launch a few grains:
 #        - the agent cluster (provider + enforcer + chat + tools)
-#        - a key-free fake chat (instant gratification, no keys)
 #        - the standalone Anthropic provider (only if a key is set)
 #   5. populate the OpenAI / Anthropic / Brave API keys into the
 #      grains that hold them (grain-private state files, then a
@@ -26,11 +25,10 @@
 #   BRAVE_SEARCH_API_KEY -> agent's web-search grain
 #
 # Usage:
-#   scripts/dev-setup.sh [-y|--yes] [--skip-build] [--no-fake]
+#   scripts/dev-setup.sh [-y|--yes] [--skip-build]
 #
 #   -y, --yes      don't prompt before wiping the data dir
 #   --skip-build   reuse the existing release binaries
-#   --no-fake      skip the key-free fake chat grain
 #
 # Override DARUDE_DATA_DIR / DARUDE_PORT / DARUDE_BIND_HOST / admin
 # creds (ADMIN_HANDLE, ADMIN_PASSWORD, ADMIN_DISPLAY) via the env too.
@@ -66,12 +64,10 @@ ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-}
 
 ASSUME_YES=0
 SKIP_BUILD=0
-WANT_FAKE=1
 for arg in "$@"; do
   case "$arg" in
     -y|--yes) ASSUME_YES=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
-    --no-fake) WANT_FAKE=0 ;;
     -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
@@ -224,28 +220,6 @@ PROVIDER_ID=$(agent_grain provider)
 CHAT_ID=$(agent_grain chat)
 SEARCH_ID=$(agent_grain search)
 
-# Optional key-free fake chat for instant testing.
-FAKE_ID=""
-FAKE_CHAT_ID=""
-if [ "$WANT_FAKE" -eq 1 ]; then
-  FAKE_PKG=$(pkg_for llm-fake)
-  CHAT_PKG=$(pkg_for basic-chat)
-  if [ -n "$FAKE_PKG" ] && [ -n "$CHAT_PKG" ]; then
-    FAKE_ID=$(api -X POST -H 'content-type: application/json' --data '{"name":"llm-fake"}' \
-      "$BASE/api/apps/$FAKE_PKG/launch" | jq_py "
-try: print(json.load(sys.stdin).get('instanceId',''))
-except Exception: print('')")
-    if [ -n "$FAKE_ID" ]; then
-      FAKE_CHAT_ID=$(api -X POST -H 'content-type: application/json' \
-        --data "{\"name\":\"fake-chat\",\"requiresBindings\":{\"llm\":\"$FAKE_ID\"}}" \
-        "$BASE/api/apps/$CHAT_PKG/launch" | jq_py "
-try: print(json.load(sys.stdin).get('instanceId',''))
-except Exception: print('')")
-      echo "dev-setup: launched key-free fake chat ($FAKE_CHAT_ID)"
-    fi
-  fi
-fi
-
 # Standalone Anthropic provider (only when a key is present — it's not
 # in the default catalog, so install + launch it here).
 ANTHROPIC_ID=""
@@ -311,37 +285,44 @@ if [ -n "$ANTHROPIC_ID" ] && [ -n "$CHAT_ID" ]; then
 fi
 
 # --- 6.5 demo service account: Jarvis --------------------------------
-# Create an agent principal, bind the agent chat grain to it (the chat
-# now ACTS AS @jarvis), and share the key-free fake LLM with @jarvis —
-# the share is delivered into the chat as a tool cap chained under
-# jarvis's share and attributed to jarvis. Sever it from the agents
-# tab and watch the tool die.
+# Create an agent principal and launch a chat grain bound to it — the
+# grain ACTS AS @jarvis. The chat's llm requirement is wired to the
+# agent cluster's enforcer (already running; no extra grain, and the
+# chat works as soon as the provider has a key). Beyond that wiring
+# jarvis starts with no authority: share grains with @jarvis
+# (instances tab → share → to user or agent) and they're delivered to
+# the chat as caps, chained under the share and attributed to jarvis.
+# Sever from the agents tab.
 JARVIS_ID=""
-if [ -n "$CHAT_ID" ]; then
-  JARVIS_ID=$(api -X POST -H 'content-type: application/json' \
-    --data '{"handle":"jarvis","displayName":"Jarvis"}' \
-    "$BASE/api/service-accounts" | jq_py "
+JARVIS_CHAT_ID=""
+JARVIS_ID=$(api -X POST -H 'content-type: application/json' \
+  --data '{"handle":"jarvis","displayName":"Jarvis"}' \
+  "$BASE/api/service-accounts" 2>/dev/null | jq_py "
 try: print(json.load(sys.stdin)['serviceAccount']['id'])
-except Exception: print('')")
-  if [ -n "$JARVIS_ID" ]; then
+except Exception: print('')" || true)
+if [ -n "$JARVIS_ID" ]; then
+  CHAT_PKG=$(pkg_for basic-chat)
+  ENFORCER_ID=$(agent_grain enforcer)
+  if [ -n "$CHAT_PKG" ] && [ -n "$ENFORCER_ID" ]; then
+    JARVIS_CHAT_ID=$(api -X POST -H 'content-type: application/json' \
+      --data "{\"name\":\"Jarvis chat\",\"requiresBindings\":{\"llm\":\"$ENFORCER_ID\"}}" \
+      "$BASE/api/apps/$CHAT_PKG/launch" 2>/dev/null | jq_py "
+try: print(json.load(sys.stdin).get('instanceId',''))
+except Exception: print('')" || true)
+  fi
+  if [ -n "$JARVIS_CHAT_ID" ]; then
     if api -X POST -H 'content-type: application/json' \
-        --data "{\"instanceId\":\"$CHAT_ID\"}" \
+        --data "{\"instanceId\":\"$JARVIS_CHAT_ID\"}" \
         "$BASE/api/service-accounts/$JARVIS_ID/bind" >/dev/null; then
-      echo "dev-setup: created @jarvis; agent chat now acts as it"
+      echo "dev-setup: created @jarvis; 'Jarvis chat' acts as it"
     else
-      echo "dev-setup: WARN — could not bind agent chat to @jarvis" >&2
-    fi
-    if [ -n "${FAKE_ID:-}" ]; then
-      DELIVERED=$(api -X POST -H 'content-type: application/json' \
-        --data '{"handle":"jarvis","permissions":["view"],"tag":"demo"}' \
-        "$BASE/api/instances/$FAKE_ID/share" | jq_py "
-try: print(json.load(sys.stdin).get('delivered', 0))
-except Exception: print(0)")
-      echo "dev-setup: shared fake LLM with @jarvis (delivered to $DELIVERED bound grain(s))"
+      echo "dev-setup: WARN — could not bind Jarvis chat to @jarvis" >&2
     fi
   else
-    echo "dev-setup: WARN — could not create @jarvis" >&2
+    echo "dev-setup: WARN — could not launch a chat grain for @jarvis" >&2
   fi
+else
+  echo "dev-setup: WARN — could not create @jarvis" >&2
 fi
 
 # --- 7. summary ------------------------------------------------------
@@ -357,7 +338,7 @@ cat <<EOF
   Grains:
     agent chat        $BASE/app/$CHAT_ID/
 EOF
-[ -n "$FAKE_CHAT_ID" ] && echo "    fake chat (no key) $BASE/app/$FAKE_CHAT_ID/"
+[ -n "$JARVIS_CHAT_ID" ] && echo "    Jarvis chat       $BASE/app/$JARVIS_CHAT_ID/"
 [ -n "$PROVIDER_ID" ]  && echo "    OpenAI key UI      $BASE/app/$PROVIDER_ID/"
 cat <<EOF
 
@@ -365,10 +346,10 @@ cat <<EOF
 EOF
 [ -n "$JARVIS_ID" ] && cat <<EOF
 
-  Agent:   @jarvis — the agent chat acts as it (shell -> agents tab).
-           The fake LLM is shared with @jarvis and delivered into the
-           chat as a tool; sever jarvis's share (or unbind/suspend)
-           and the chat loses it.
+  Agent:   @jarvis — embodied by 'Jarvis chat' (shell -> agents tab).
+           Share any grain with @jarvis and it's delivered to the chat
+           as a cap, attributed to jarvis; sever the share (or
+           unbind/suspend) and it dies.
 EOF
 cat <<EOF
 
