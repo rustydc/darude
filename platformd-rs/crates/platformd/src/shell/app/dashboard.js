@@ -109,7 +109,10 @@ export function AppsTab() {
   const app = useApp();
   const me = app.me;
   const { data, reload } = useLoader(() => getJson("/api/apps"), [app.tick]);
-  const apps = (data || []).filter((a) => !a.hidden);
+  // Hide building-block packages and anything this user can't launch.
+  // Admins are always launchable, so they keep seeing every app (and
+  // its policy controls) — including ones they've marked restricted.
+  const apps = (data || []).filter((a) => !a.hidden && a.launchable !== false);
 
   async function setPolicy(a, policy) {
     const r = await post(`/api/admin/apps/${a.id}/policy`, { policy });
@@ -127,9 +130,12 @@ export function AppsTab() {
   return html`<section>
     <h2>installed apps</h2>
     <p class="status">
-      Each row is an installed package. <code>launch</code> creates a new
-      instance owned by you. A <span class="pill admin">restricted</span> app
-      launches only for principals holding a launch grant${me.is_admin ? " — grant from here, revoke from the capabilities tab" : ""}.
+      Apps you can launch — each creates a new instance owned by you.
+      ${me.is_admin
+        ? html`A <span class="pill admin">restricted</span> app launches only
+            for principals holding a launch grant; grant from here, revoke from
+            the capabilities tab.`
+        : ""}
     </p>
     <table>
       <thead><tr>
@@ -158,9 +164,7 @@ export function AppsTab() {
                 </td>`
               : null}
             <td>
-              ${a.launchable
-                ? html`<${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>`
-                : html`<span class="status" title="you don't hold a launch grant for this app">restricted</span>`}
+              <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
             </td>
           </tr>`;
         })}

@@ -118,7 +118,10 @@ function App() {
     }
     try {
       const a = await getJson("/api/apps");
-      setApps(a.filter((x) => !x.hidden));
+      // Hide building-block packages and anything this user can't
+      // launch (restricted, no grant). Admins are always launchable,
+      // so they still see the full catalog.
+      setApps(a.filter((x) => !x.hidden && x.launchable !== false));
     } catch {
       /* ignore */
     }
@@ -558,14 +561,12 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPause
 function AppRow({ app, onLaunch }) {
   const [busy, setBusy] = useState(false);
   const label = app.name || app.app_id;
-  // launchable is undefined on older payloads → treat as launchable.
-  const blocked = app.launchable === false;
   return html`<li>
     <span class="app-name" title=${label}>${label}</span>
     <button
       class="app-add"
-      title=${blocked ? `${label} — restricted (no launch grant)` : `Launch ${label}`}
-      disabled=${busy || blocked}
+      title=${`Launch ${label}`}
+      disabled=${busy}
       onClick=${async () => {
         setBusy(true);
         try {
