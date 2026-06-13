@@ -225,6 +225,7 @@ CHAT_ID=$(agent_grain chat)
 SEARCH_ID=$(agent_grain search)
 
 # Optional key-free fake chat for instant testing.
+FAKE_ID=""
 FAKE_CHAT_ID=""
 if [ "$WANT_FAKE" -eq 1 ]; then
   FAKE_PKG=$(pkg_for llm-fake)
@@ -309,6 +310,40 @@ if [ -n "$ANTHROPIC_ID" ] && [ -n "$CHAT_ID" ]; then
   fi
 fi
 
+# --- 6.5 demo service account: Jarvis --------------------------------
+# Create an agent principal, bind the agent chat grain to it (the chat
+# now ACTS AS @jarvis), and share the key-free fake LLM with @jarvis —
+# the share is delivered into the chat as a tool cap chained under
+# jarvis's share and attributed to jarvis. Sever it from the agents
+# tab and watch the tool die.
+JARVIS_ID=""
+if [ -n "$CHAT_ID" ]; then
+  JARVIS_ID=$(api -X POST -H 'content-type: application/json' \
+    --data '{"handle":"jarvis","displayName":"Jarvis"}' \
+    "$BASE/api/service-accounts" | jq_py "
+try: print(json.load(sys.stdin)['serviceAccount']['id'])
+except Exception: print('')")
+  if [ -n "$JARVIS_ID" ]; then
+    if api -X POST -H 'content-type: application/json' \
+        --data "{\"instanceId\":\"$CHAT_ID\"}" \
+        "$BASE/api/service-accounts/$JARVIS_ID/bind" >/dev/null; then
+      echo "dev-setup: created @jarvis; agent chat now acts as it"
+    else
+      echo "dev-setup: WARN — could not bind agent chat to @jarvis" >&2
+    fi
+    if [ -n "${FAKE_ID:-}" ]; then
+      DELIVERED=$(api -X POST -H 'content-type: application/json' \
+        --data '{"handle":"jarvis","permissions":["view"],"tag":"demo"}' \
+        "$BASE/api/instances/$FAKE_ID/share" | jq_py "
+try: print(json.load(sys.stdin).get('delivered', 0))
+except Exception: print(0)")
+      echo "dev-setup: shared fake LLM with @jarvis (delivered to $DELIVERED bound grain(s))"
+    fi
+  else
+    echo "dev-setup: WARN — could not create @jarvis" >&2
+  fi
+fi
+
 # --- 7. summary ------------------------------------------------------
 SUCCESS=1
 cat <<EOF
@@ -327,6 +362,15 @@ EOF
 cat <<EOF
 
   Keys set: OpenAI=$OK_OPENAI  Anthropic=$OK_ANTHROPIC  Brave=$OK_BRAVE
+EOF
+[ -n "$JARVIS_ID" ] && cat <<EOF
+
+  Agent:   @jarvis — the agent chat acts as it (shell -> agents tab).
+           The fake LLM is shared with @jarvis and delivered into the
+           chat as a tool; sever jarvis's share (or unbind/suspend)
+           and the chat loses it.
+EOF
+cat <<EOF
 
   Logs:    $LOG   (tail -f to watch)
   Stop:    kill $PLATFORMD_PID    (or: pkill -f '$BIN')
