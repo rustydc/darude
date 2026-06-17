@@ -137,6 +137,29 @@ pub enum RuntimeSpec {
         #[serde(default)]
         binds: Vec<String>,
     },
+    /// A single OCI image run directly as one grain (never compose). The
+    /// image *is* the rootfs — it carries its own `/usr` + toolchain — so
+    /// nothing of the host filesystem is bound in (unlike a `Command`
+    /// grain, which binds host `/usr`). This is the packaging shape for a
+    /// heavy, self-contained app that needs its own environment (e.g. a
+    /// coding agent with git + compilers + language servers baked in).
+    /// Resolves to the direct-bundle runtime (`Runsc` under gVisor, the
+    /// fail-safe default), never the compose path — see
+    /// `docs/isolation-tiers.md`. A grain with HTTP routes is expected to
+    /// bind `$DARUDE_HTTP_SOCKET` from inside the image (same ingress
+    /// contract as every other grain).
+    Image {
+        /// OCI image reference, **digest-pinned** (`repo@sha256:…`). The
+        /// digest is also the trust-class grant key, so it must be stable
+        /// and forgery-resistant.
+        image: String,
+        /// Entry argv to run inside the image. Required: the platform does
+        /// not yet read the image config's CMD/Entrypoint, so the manifest
+        /// states it explicitly.
+        command: Vec<String>,
+        #[serde(default)]
+        binds: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +173,15 @@ impl RuntimeSpec {
         match self {
             RuntimeSpec::Command { binds, .. } => binds,
             RuntimeSpec::Compose { binds, .. } => binds,
+            RuntimeSpec::Image { binds, .. } => binds,
+        }
+    }
+
+    /// The OCI image reference for an `Image` grain, else `None`.
+    pub fn image(&self) -> Option<&str> {
+        match self {
+            RuntimeSpec::Image { image, .. } => Some(image),
+            _ => None,
         }
     }
 }
@@ -536,6 +568,10 @@ pub fn grain_command(g: &GrainConfig) -> Vec<String> {
             "--ingress-port".to_string(),
             ingress.port.to_string(),
         ],
+        // Image grains run their declared argv *inside the image* — no
+        // host-path resolution, no {{workspace}} (the binary lives in the
+        // image, not the workspace).
+        RuntimeSpec::Image { command, .. } => command.clone(),
     }
 }
 
@@ -960,6 +996,44 @@ grains:
         assert!(cmd[0].ends_with("compose-runner"));
         assert!(cmd.contains(&"immich-server".to_string()));
         assert!(cmd.contains(&"2283".to_string()));
+    }
+
+    #[test]
+    fn parses_image_runtime() {
+        let yaml = r#"
+id: opencode
+name: opencode
+version: 0.1.0
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "ghcr.io/example/opencode-dev@sha256:abc123"
+      command: ["opencode", "serve", "--port", "4096"]
+    routes:
+      - { path: /, type: http }
+"#;
+        let m = parse(yaml).unwrap();
+        let g = m.grain("app").unwrap();
+        match &g.runtime {
+            RuntimeSpec::Image { image, command, .. } => {
+                assert_eq!(image, "ghcr.io/example/opencode-dev@sha256:abc123");
+                assert_eq!(command, &["opencode", "serve", "--port", "4096"]);
+            }
+            _ => panic!("expected image runtime"),
+        }
+        assert_eq!(
+            g.runtime.image(),
+            Some("ghcr.io/example/opencode-dev@sha256:abc123")
+        );
+        assert!(grain_has_http(g));
+        // Image grains run their argv inside the image, verbatim, no
+        // {{workspace}} rewrite.
+        let cmd = grain_command(g);
+        assert_eq!(cmd, vec!["opencode", "serve", "--port", "4096"]);
+        // No capabilities declared → readiness comes from http.sock, not capnp.
+        assert!(!grain_needs_rpc(g));
     }
 
     #[test]

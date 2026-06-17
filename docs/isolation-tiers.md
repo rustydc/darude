@@ -4,12 +4,13 @@
 was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/` (raw
 `--host-uds` + capnp-rpc mechanics) and
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
-+ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All nine
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All ten
 build-order steps are wired and tested — control plane (1–2), launcher and
 resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
-proxied egress (7), rootless runsc (8), and cgroup-v2 limit enforcement (9).
-What's left is the operational rollout: provision runsc in dev/CI, exercise the
-catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
+proxied egress (7), rootless runsc (8), cgroup-v2 limit enforcement (9), and
+single-OCI-image packaging (10). What's left is the operational rollout:
+provision runsc (plus `skopeo`/`umoci` for image packaging) in dev/CI, exercise
+the catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 
 ## Motivation
 
@@ -53,10 +54,18 @@ resolve}`):
 | | `Binary` | `Image` (single) | `Compose` (multi) |
 | --- | --- | --- | --- |
 | **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ⏳ | `PodmanCrun` ✅ |
-| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ⏳ | `PodmanRunsc` ⏳ |
+| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ✅ | `PodmanRunsc` ⏳ |
 
 ✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
-wired" error (single-image launch and compose-under-gVisor are follow-ups).
+wired" error (single-image *host-kernel* `Crun` and compose-under-gVisor
+`PodmanRunsc` are follow-ups). Single-image **under gVisor** (`Runsc`) is now
+wired: a `runtime: image` grain's OCI image is pulled + unpacked to a shared,
+digest-cached rootfs (`stage_image_rootfs`), launched read-only behind a runsc
+overlay (`gvisor_oci_spec_image` + `--overlay2=root:memory`), with only the run
++ state dirs bound in. Proxied **egress** for image grains is the next step
+(the host-built `darude-egress-bridge` can't be assumed to run inside a foreign
+image rootfs; it needs a static bridge or one baked into the image), so an
+image grain with `egress: true` is refused for now.
 
 The key properties: **nothing an author controls picks the trust class, and
 nothing the admin controls picks the packaging** — the admin grants
@@ -118,8 +127,11 @@ At spawn the supervisor derives the two axes and calls the pure
 then dispatches on the concrete `Runtime`:
 
 ```rust
-// Author axis (manifest): compose => multi-container, else a single binary.
-let packaging = if is_compose { Packaging::Compose } else { Packaging::Binary };
+// Author axis (manifest): compose => multi-container, image => single OCI
+// image, else a single host binary.
+let packaging = if is_compose { Packaging::Compose }
+                else if is_image { Packaging::Image }
+                else { Packaging::Binary };
 
 // Admin axis: default gVisor when the rollout gate is on, else legacy
 // HostKernel for everything (byte-for-byte unchanged). Fail safe:
@@ -135,7 +147,9 @@ let class = if default_isolation_gvisor {
 match resolve(class, packaging) {
     Runtime::Bwrap       => /* build_bwrap_argv + bwrap          (wired) */,
     Runtime::PodmanCrun  => /* build_bwrap_argv + podman unshare (wired) */,
-    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired) */,
+    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired:
+                              binary rootfs over host /usr, OR an unpacked
+                              image rootfs for Packaging::Image) */,
     Runtime::Crun        => /* refuse: single-image host-kernel not yet wired */,
     Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired   */,
 }
@@ -291,8 +305,22 @@ it.
    enforcement is gVisor's contract on a delegated cgroup-v2 host (not the CI
    container, whose cgroup layout is incomplete).
 
-With 1–9 done the gVisor tier runs the real catalog, mediates egress, runs
-rootless, and enforces limits where the host allows — the remaining work is the
-operational rollout: provision runsc in dev/CI, exercise the catalog under
-gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
+10. ✅ Image packaging under gVisor (`(Gvisor, Image) → Runsc`) — a
+    `runtime: image` manifest variant (`RuntimeSpec::Image { image, command }`),
+    `Packaging::Image` selection, `stage_image_rootfs` (digest-pinned
+    `skopeo copy` + `umoci unpack`, cached at `<data>/runsc/images/<digest>/`
+    and shared read-only), and `gvisor_oci_spec_image` (image rootfs as root,
+    overlay-writable via `--overlay2=root:memory`, no host `/usr`/workspace
+    binds, `HOME`/XDG → the persistent state dir). Unit-tested
+    (`parses_image_runtime`, `image_spec_*`, `runsc_flags_realize_the_isolation_model`).
+    **Remaining for a useful image grain:** proxied egress (needs a static /
+    in-image `darude-egress-bridge` — refused for now), an in-image `http.sock`
+    bridge for HTTP grains that don't bind it themselves, and reading the
+    image's own CMD/WORKDIR. Devcontainer-as-image build is a further follow-up.
+
+With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
+rootless, enforces limits where the host allows, and launches self-contained
+OCI images — the remaining work is the operational rollout: provision runsc
+(and `skopeo`/`umoci`) in dev/CI, exercise the catalog under gVisor, then flip
+`DARUDE_DEFAULT_ISOLATION=gvisor`.
 ```
