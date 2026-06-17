@@ -220,6 +220,13 @@ note "rustup: $(rustup --version)"
 ( cd "$(dirname "$0")/../platformd-rs" && rustup show >/dev/null )
 note "rustc:  $(rustc --version)"
 
+# The musl target builds the statically linked egress bridge for the gVisor
+# image tier (a `runtime: image` grain carries its own libc, so it can't run
+# the glibc bridge; see scripts/build-egress-bridge-static.sh). Pure-Rust
+# static link — no system musl-gcc needed.
+rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
+
 # --- corepack: yarn + pnpm --------------------------------------
 
 step "Corepack (yarn + pnpm)"

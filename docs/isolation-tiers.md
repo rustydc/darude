@@ -62,10 +62,10 @@ wired" error (single-image *host-kernel* `Crun` and compose-under-gVisor
 wired: a `runtime: image` grain's OCI image is pulled + unpacked to a shared,
 digest-cached rootfs (`stage_image_rootfs`), launched read-only behind a runsc
 overlay (`gvisor_oci_spec_image` + `--overlay2=root:memory`), with only the run
-+ state dirs bound in. Proxied **egress** for image grains is the next step
-(the host-built `darude-egress-bridge` can't be assumed to run inside a foreign
-image rootfs; it needs a static bridge or one baked into the image), so an
-image grain with `egress: true` is refused for now.
++ state dirs bound in. Proxied **egress** works via a statically linked (musl)
+`darude-egress-bridge` bound into the image as the entrypoint (the glibc bridge
+can't be assumed to run in a foreign rootfs) — same mediated, audited per-grain
+proxy as every other tier.
 
 The key properties: **nothing an author controls picks the trust class, and
 nothing the admin controls picks the packaging** — the admin grants
@@ -313,10 +313,17 @@ it.
     overlay-writable via `--overlay2=root:memory`, no host `/usr`/workspace
     binds, `HOME`/XDG → the persistent state dir). Unit-tested
     (`parses_image_runtime`, `image_spec_*`, `runsc_flags_realize_the_isolation_model`).
-    **Remaining for a useful image grain:** proxied egress (needs a static /
-    in-image `darude-egress-bridge` — refused for now), an in-image `http.sock`
-    bridge for HTTP grains that don't bind it themselves, and reading the
-    image's own CMD/WORKDIR. Devcontainer-as-image build is a further follow-up.
+    **Proxied egress works:** a statically linked (musl) `darude-egress-bridge`
+    is bound into the image and run as the entrypoint (the glibc release bridge
+    can't be assumed to run in a foreign rootfs), so an image grain reaches the
+    network only through the same mediated, audited per-grain proxy as every
+    other tier — the image carries its own CA trust store, so no host `/etc` is
+    bound. Build it with `scripts/build-egress-bridge-static.sh` (override the
+    path with `DARUDE_EGRESS_BRIDGE_STATIC`); the supervisor refuses an image
+    egress grain loudly if it's missing. **Remaining for a useful image grain:**
+    an in-image `http.sock` bridge for HTTP grains that don't bind it
+    themselves, and reading the image's own CMD/WORKDIR. Devcontainer-as-image
+    build is a further follow-up.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained

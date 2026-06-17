@@ -175,6 +175,14 @@ if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   echo "dev-setup: building workspace (release)..."
   (cd platformd-rs && cargo build --release --bin platformd --bins) \
     || die "cargo build"
+  # The static egress bridge for the gVisor image tier (best-effort: only
+  # needed for `runtime: image` egress grains; skipped if the musl target
+  # isn't installed).
+  if rustup target list --installed 2>/dev/null | grep -q x86_64-unknown-linux-musl; then
+    bash "$ROOT/scripts/build-egress-bridge-static.sh" >/dev/null 2>&1 \
+      && echo "dev-setup: built static egress bridge (image tier)" \
+      || echo "dev-setup: static egress bridge build skipped (non-fatal)"
+  fi
 fi
 [ -x "$BIN" ] || die "platformd binary missing at $BIN"
 

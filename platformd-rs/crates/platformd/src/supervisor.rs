@@ -467,21 +467,8 @@ impl Supervisor {
         //     container networking; funneling that through a 127.0.0.1
         //     HTTP proxy isn't meaningful, so they keep host net for now
         //     (a documented residual — see README egress caveats).
-        // Egress for image grains is not yet wired: the proxied-egress path
-        // wraps the grain in the host-built `darude-egress-bridge`, which is
-        // bound into the sandbox and run there — fine when host `/usr` is
-        // mounted (binary grains), but an image rootfs carries its own libc
-        // and may not run a host binary. The fix (a static bridge, or one
-        // baked into the image) is a follow-up; until then, refuse loudly
-        // rather than launch a grain whose egress silently doesn't work.
-        if is_image && egress {
-            return Err(anyhow!(
-                "instance {}: egress for image-packaged grains is not yet wired \
-                 (needs an in-image egress bridge); see docs/isolation-tiers.md",
-                row.id
-            ));
-        }
-        let proxied_egress = egress && !is_compose && !is_image;
+        // Binary and image grains both take the proxied path.
+        let proxied_egress = egress && !is_compose;
         let host_egress = egress && is_compose;
         let unshare_net = !host_egress;
 
@@ -629,8 +616,30 @@ impl Supervisor {
         // is rewritten to reference the workspace under its in-sandbox
         // mount (/darude/workspace) since the builder only binds argv[0].
         if proxied_egress {
-            let bridge_host =
-                format!("{workspace_str}/platformd-rs/target/release/darude-egress-bridge");
+            // The bridge runs as the in-sandbox entrypoint. Binary grains get
+            // the ordinary (glibc) release build — it runs fine over the bound
+            // host /usr. Image grains carry their own libc and don't bind host
+            // /usr, so they need a *statically* linked bridge that runs in any
+            // rootfs (built for the musl target — see
+            // scripts/build-egress-bridge-static.sh).
+            let bridge_host = if is_image {
+                std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
+                    format!(
+                        "{workspace_str}/platformd-rs/target/\
+                         x86_64-unknown-linux-musl/release/darude-egress-bridge"
+                    )
+                })
+            } else {
+                format!("{workspace_str}/platformd-rs/target/release/darude-egress-bridge")
+            };
+            if is_image && !std::path::Path::new(&bridge_host).exists() {
+                return Err(anyhow!(
+                    "instance {}: static egress bridge not found at {bridge_host} — \
+                     build it with scripts/build-egress-bridge-static.sh \
+                     (or set DARUDE_EGRESS_BRIDGE_STATIC)",
+                    row.id
+                ));
+            }
             let inner: Vec<String> = command
                 .into_iter()
                 .map(|c| match c.strip_prefix(&workspace_str) {
@@ -910,8 +919,16 @@ impl Supervisor {
             let rootfs = self
                 .stage_image_rootfs(image)
                 .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
-            let spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds)
-                .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+            let spec = gvisor_oci_spec_image(
+                rootfs,
+                command,
+                env,
+                run_dir,
+                state_dir,
+                extra_readonly_binds,
+                proxied_egress,
+            )
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
             let overlay =
                 std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
             (spec, overlay)
@@ -1744,6 +1761,7 @@ fn gvisor_oci_spec_image(
     run_dir: &std::path::Path,
     state_dir: &std::path::Path,
     extra_readonly_binds: &[PathBuf],
+    proxied_egress: bool,
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err(
@@ -1760,6 +1778,24 @@ fn gvisor_oci_spec_image(
             readonly: false,
         },
     ];
+
+    // A proxied-egress image grain is launched under the static egress bridge:
+    // the spawn path has already wrapped argv as `[<bridge-host-path>,
+    // --listen, …, --, <image cmd>…]`. The bridge is a host binary, so bind it
+    // into the image at /darude/bin and rewrite argv[0] to that in-sandbox
+    // path; the *inner* command (after `--`) stays an image path, run by the
+    // bridge via the image's own PATH. (A non-egress image runs its argv
+    // verbatim — argv[0] lives in the image, nothing of the host is bound.)
+    let mut argv = command.to_vec();
+    if proxied_egress {
+        let in_bin = "/darude/bin/darude-egress-bridge";
+        binds.push(OciBind {
+            source: PathBuf::from(&argv[0]),
+            destination: in_bin.to_string(),
+            readonly: true,
+        });
+        argv[0] = in_bin.to_string();
+    }
     // Manifest `binds` (extra host paths) — read-only at their real path,
     // skipping any missing (an OCI bind of a nonexistent source fails launch).
     for p in extra_readonly_binds {
@@ -1798,7 +1834,7 @@ fn gvisor_oci_spec_image(
         // The shared image rootfs stays pristine; a runsc overlay backs in-image
         // writes (see `runsc_global_flags`' `overlay`).
         root_readonly: false,
-        command: command.to_vec(),
+        command: argv,
         env,
         binds,
         // Run from the grain's persistent state (also HOME); the image's own
@@ -2074,6 +2110,10 @@ mod tests {
     // ---- gVisor OCI spec derivation (image packaging) -----------------
 
     fn ispec(command: &[&str], binds: &[&str]) -> OciGrainSpec {
+        ispec_egress(command, binds, false)
+    }
+
+    fn ispec_egress(command: &[&str], binds: &[&str], proxied_egress: bool) -> OciGrainSpec {
         gvisor_oci_spec_image(
             PathBuf::from("/cache/images/sha256-abc/rootfs"),
             &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -2081,6 +2121,7 @@ mod tests {
             std::path::Path::new("/data/run"),
             std::path::Path::new("/data/state"),
             &binds.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            proxied_egress,
         )
         .unwrap()
     }
@@ -2133,11 +2174,45 @@ mod tests {
             std::path::Path::new("/run"),
             std::path::Path::new("/state"),
             &[],
+            false,
         )
         .unwrap();
         let get = |k: &str| spec.env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
         assert_eq!(get("HOME").as_deref(), Some("/work"));
         assert_eq!(get("PATH").as_deref(), Some("/opt/bin"));
+    }
+
+    #[test]
+    fn image_spec_egress_binds_and_rewrites_bridge() {
+        // The spawn path wraps argv as [<bridge host path>, --listen, …, --,
+        // <image cmd>…]. The image spec binds the host bridge into the image
+        // and rewrites argv[0] to the in-sandbox path; the inner command is
+        // left as an image path.
+        let spec = ispec_egress(
+            &[
+                "/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge",
+                "--listen",
+                "127.0.0.1:3128",
+                "--uds",
+                "/darude/run/egress.sock",
+                "--",
+                "opencode",
+                "serve",
+            ],
+            &[],
+            true,
+        );
+        let bridge = bind_to(&spec, "/darude/bin/darude-egress-bridge").expect("bridge bound");
+        assert!(bridge.readonly);
+        assert_eq!(
+            bridge.source,
+            PathBuf::from("/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge")
+        );
+        assert_eq!(spec.command[0], "/darude/bin/darude-egress-bridge");
+        // The inner image command survives untouched.
+        assert_eq!(&spec.command[spec.command.len() - 2..], &["opencode".to_string(), "serve".to_string()]);
+        // No host /etc bind: the image carries its own CA trust store.
+        assert!(bind_to(&spec, "/etc/ssl").is_none());
     }
 
     #[test]
@@ -2149,6 +2224,7 @@ mod tests {
             std::path::Path::new("/run"),
             std::path::Path::new("/state"),
             &[],
+            false,
         )
         .unwrap_err();
         assert!(err.contains("explicit command"), "got: {err}");
