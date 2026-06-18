@@ -93,6 +93,16 @@ jobs:
         working-directory: platformd-rs
         run: cargo build --release --locked --bin platformd --bins
 
+      # The grain bridge (egress + image ingress) is a single static (musl)
+      # binary used by every tier — it must run inside an image rootfs as well
+      # as over host /usr. The egress e2e launches web-fetch under it.
+      - name: Build static grain bridge (musl)
+        working-directory: platformd-rs
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p darude-egress-bridge \
+            --target x86_64-unknown-linux-musl
+
       # Runner-robust scenarios: the core membrane chain (path-routed) and
       # the gVisor isolation tier (no HTTP routing). The other e2e scripts
       # (multiuser, tags, share-link[-open], wave) exercise the per-grain

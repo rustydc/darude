@@ -285,7 +285,12 @@ it.
    grain's end-to-end TLS. Unit-tested (`gvisor_spec_egress_binds_host_trust_store`)
    and proven end-to-end by `scripts/e2e-gvisor-rs.sh` (the real web-fetch grain
    reaches ready under runsc inside its bridge, handshakes, and its bundle wires
-   bridge → egress.sock → `/etc/ssl`).
+   bridge → egress.sock → `/etc/ssl`). The bridge is a single **static (musl)**
+   binary shared by every tier (it must run inside an image rootfs too; a static
+   link also runs over host /usr, so binary/bwrap grains use the same artifact)
+   — built by `scripts/build-egress-bridge-static.sh`, wired into `pnpm build` /
+   `dev-setup.sh` / CI; the supervisor refuses any bridged grain loudly if it's
+   missing.
 8. ✅ Rootless runsc — the supervisor derives `--rootless` from platformd's
    effective uid (non-root → on; `DARUDE_RUNSC_ROOTLESS` overrides), so runsc
    remaps into an unprivileged userns via a single-uid `/proc/self/uid_map` (no
@@ -313,14 +318,11 @@ it.
     overlay-writable via `--overlay2=root:memory`, no host `/usr`/workspace
     binds, `HOME`/XDG → the persistent state dir). Unit-tested
     (`parses_image_runtime`, `image_spec_*`, `runsc_flags_realize_the_isolation_model`).
-    **Proxied egress works:** a statically linked (musl) `darude-egress-bridge`
-    is bound into the image and run as the entrypoint (the glibc release bridge
-    can't be assumed to run in a foreign rootfs), so an image grain reaches the
+    **Proxied egress works:** the shared static grain bridge (step 7) is bound
+    into the image and run as the entrypoint, so an image grain reaches the
     network only through the same mediated, audited per-grain proxy as every
     other tier — the image carries its own CA trust store, so no host `/etc` is
-    bound. Build it with `scripts/build-egress-bridge-static.sh` (override the
-    path with `DARUDE_EGRESS_BRIDGE_STATIC`); the supervisor refuses a bridged
-    image grain loudly if it's missing. **HTTP ingress works:** a foreign app
+    bound. **HTTP ingress works:** a foreign app
     that serves HTTP on a TCP port (declared as `runtime.port`) doesn't bind
     `$DARUDE_HTTP_SOCKET` itself, so the same bridge — extended with an
     `--http-sock`/`--http-to` mode (the mirror of egress: UDS→TCP) — binds the

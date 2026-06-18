@@ -55,9 +55,16 @@ fi
 # llm-fake's manifest runs the release binary; make sure it exists.
 [ -x platformd-rs/target/release/llm-fake ] || \
   (cd platformd-rs && cargo build --release -p darude-llm-fake)
-# The egress scenario launches web-fetch under its forward-proxy bridge.
-[ -x platformd-rs/target/release/web-fetch ] && [ -x platformd-rs/target/release/darude-egress-bridge ] || \
-  (cd platformd-rs && cargo build --release -p darude-web-fetch -p darude-egress-bridge)
+# The egress scenario launches web-fetch under the grain bridge — a single
+# static (musl) binary used by every tier (it must run inside an image rootfs
+# too). Build it for the musl target if it isn't there yet.
+BRIDGE=platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
+[ -x platformd-rs/target/release/web-fetch ] || \
+  (cd platformd-rs && cargo build --release -p darude-web-fetch)
+if [ ! -x "$BRIDGE" ]; then
+  rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+  (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
+fi
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true

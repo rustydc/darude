@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Build a statically linked `darude-egress-bridge` for the gVisor image tier.
+# Build the statically linked grain bridge (`darude-egress-bridge`).
 #
-# An `runtime: image` grain runs under gVisor with the image as its rootfs:
-# it carries its own libc and does NOT bind the host /usr, so the ordinary
-# (glibc) release bridge — which the binary-grain egress path uses — can't be
-# assumed to run inside it. This builds the bridge for the musl target, which
-# links statically (no loader, no libc dependency), so it runs in any rootfs.
+# This single binary is the in-sandbox entrypoint for every grain that needs
+# proxied egress and/or platform HTTP ingress — across all tiers. A static
+# (musl) link is required because an `runtime: image` grain runs with the
+# image as its rootfs (its own libc, no bound host /usr), so a glibc binary
+# can't be assumed to run inside it; a static binary runs in any rootfs *and*
+# over host /usr, so binary/bwrap grains use the same artifact.
 #
 # Output: platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
-# The supervisor looks there for image-grain egress (override with
+# The supervisor looks there for every bridged grain (override with
 # DARUDE_EGRESS_BRIDGE_STATIC).
 set -euo pipefail
 

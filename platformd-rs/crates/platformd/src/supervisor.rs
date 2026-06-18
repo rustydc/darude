@@ -631,26 +631,21 @@ impl Supervisor {
             ));
         }
         if proxied_egress || image_ingress {
-            // Binary grains get the ordinary (glibc) release bridge — it runs
-            // fine over the bound host /usr. Image grains carry their own libc
-            // and don't bind host /usr, so they need the *statically* linked
-            // bridge that runs in any rootfs (built for the musl target — see
-            // scripts/build-egress-bridge-static.sh).
-            let bridge_host = if is_image {
-                std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
-                    format!(
-                        "{workspace_str}/platformd-rs/target/\
-                         x86_64-unknown-linux-musl/release/darude-egress-bridge"
-                    )
-                })
-            } else {
-                format!("{workspace_str}/platformd-rs/target/release/darude-egress-bridge")
-            };
-            if is_image && !std::path::Path::new(&bridge_host).exists() {
+            // One static (musl) bridge for every grain. A static binary runs
+            // over the bound host /usr (binary/bwrap grains) and inside a
+            // foreign image rootfs alike, so packaging no longer selects a
+            // bridge — there's a single artifact, built by
+            // scripts/build-egress-bridge-static.sh.
+            let bridge_host = std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
+                format!(
+                    "{workspace_str}/platformd-rs/target/\
+                     x86_64-unknown-linux-musl/release/darude-egress-bridge"
+                )
+            });
+            if !std::path::Path::new(&bridge_host).exists() {
                 return Err(anyhow!(
-                    "instance {}: static egress/ingress bridge not found at {bridge_host} — \
-                     build it with scripts/build-egress-bridge-static.sh \
-                     (or set DARUDE_EGRESS_BRIDGE_STATIC)",
+                    "instance {}: grain bridge not found at {bridge_host} — build it with \
+                     scripts/build-egress-bridge-static.sh (or set DARUDE_EGRESS_BRIDGE_STATIC)",
                     row.id
                 ));
             }
