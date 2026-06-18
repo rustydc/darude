@@ -311,10 +311,11 @@ it.
    container, whose cgroup layout is incomplete).
 
 10. ✅ Image packaging under gVisor (`(Gvisor, Image) → Runsc`) — a
-    `runtime: image` manifest variant (`RuntimeSpec::Image { image, command }`),
-    `Packaging::Image` selection, `stage_image_rootfs` (digest-pinned
-    `skopeo copy` + `umoci unpack`, cached at `<data>/runsc/images/<digest>/`
-    and shared read-only), and `gvisor_oci_spec_image` (image rootfs as root,
+    `runtime: image` manifest variant (`RuntimeSpec::Image { image, archive,
+    command, port }`), `Packaging::Image` selection, `stage_image_rootfs`
+    (`skopeo copy` → **digest-verify against the pin** → `umoci unpack`, cached
+    at `<data>/runsc/images/<digest>/` and shared read-only), and
+    `gvisor_oci_spec_image` (image rootfs as root,
     overlay-writable via `--overlay2=root:memory`, no host `/usr`/workspace
     binds, `HOME`/XDG → the persistent state dir). Unit-tested
     (`parses_image_runtime`, `image_spec_*`, `runsc_flags_realize_the_isolation_model`).
@@ -329,14 +330,30 @@ it.
     socket and forwards to the app's port, binding it only once the app's port
     is up so the readiness signal tracks the app. One bridge process (PID 1)
     carries egress, ingress, and signal relay. Unit-tested
-    (`splice_duplex_pumps_both_ways`). **Proven end-to-end** by
-    `scripts/e2e-gvisor-rs.sh`: a real OCI-image grain (a static busybox httpd
-    in a pre-seeded rootfs) reaches ready under runsc, its bundle has the
-    image-rootfs shape + unified bridge, and a live request through `http.sock`
-    is served by busybox inside the image. **Remaining for a useful image
-    grain:** reading the image's own CMD/WORKDIR (the manifest states argv +
-    port explicitly for now). Devcontainer-as-image build is a further
-    follow-up.
+    (`splice_duplex_pumps_both_ways`).
+
+    **Install model — local archive by default, no control-plane egress.** The
+    image bytes come from `runtime.archive` (a path under the app dir to an OCI
+    archive/layout that ships with the app); `stage_image_rootfs` copies from
+    there, so the control plane makes *no* outbound connection — the
+    single-node, air-gap-friendly path. A registry pull of `image` is the
+    fallback, **off by default** (it gives the control plane ambient egress,
+    outside the per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`
+    (proxying that pull is a follow-up). Either way the staged manifest digest
+    is **verified against the `@sha256:` pin, fail-closed** — so we run exactly
+    the bytes the manifest names (the identity an admin grants a tier against),
+    regardless of source. Unit-tested (`oci_copy_source_picks_transport_by_kind`,
+    `read_oci_index_digest_reads_manifest_digest`).
+
+    **Proven end-to-end** by `scripts/e2e-gvisor-rs.sh`: it builds a real local
+    OCI image (umoci, no registry) from a static busybox httpd, installs it via
+    `runtime.archive`, and asserts the grain stages from the archive +
+    digest-verifies, reaches ready under runsc, its bundle has the image-rootfs
+    shape + unified bridge, and a live request through `http.sock` is served by
+    busybox inside the image. **Remaining for a useful image grain:** reading
+    the image's own CMD/WORKDIR (the manifest states argv + port explicitly for
+    now), and a streaming HTTP *upload* endpoint for the archive (today it ships
+    in the app dir). Devcontainer-as-image build is a further follow-up.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained

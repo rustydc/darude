@@ -731,6 +731,12 @@ impl Supervisor {
             })
             .map_err(Into::into)
         };
+        // A local image archive (runtime.archive) resolved under the app dir —
+        // the egress-free source for stage_image_rootfs.
+        let image_archive_abs = grain
+            .runtime
+            .image_archive()
+            .map(|rel| self.workspace_root.join(&app_dir_rel).join(rel));
         let mut cmd = match runtime {
             // gVisor, single container — staged binary rootfs (over host /usr)
             // or an unpacked image rootfs, then runsc.
@@ -744,6 +750,7 @@ impl Supervisor {
                 &grain.runtime.binds().iter().map(PathBuf::from).collect::<Vec<_>>(),
                 proxied_egress || image_ingress,
                 grain.runtime.image(),
+                image_archive_abs.as_deref(),
             )?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
             // so the supervisor's host env doesn't reach the grain.
@@ -925,6 +932,7 @@ impl Supervisor {
         // proxied-egress flag.
         bridged: bool,
         image: Option<&str>,
+        image_archive: Option<&std::path::Path>,
     ) -> Result<tokio::process::Command> {
         // The bundle (config.json + the overlay upper) lives under the
         // instance run dir; the rootfs depends on the packaging.
@@ -941,7 +949,7 @@ impl Supervisor {
         //    arrive as bind mounts (mirroring bwrap).
         let (mut spec, overlay) = if let Some(image) = image {
             let rootfs = self
-                .stage_image_rootfs(image)
+                .stage_image_rootfs(image, image_archive)
                 .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
             let spec = gvisor_oci_spec_image(
                 rootfs,
@@ -1032,21 +1040,27 @@ impl Supervisor {
         Ok(c)
     }
 
-    /// Pull + unpack an OCI image to a flat rootfs, cached by digest and
-    /// shared read-only by every instance of that image (a runsc overlay
-    /// gives each instance a writable upper, so the cached tree is never
-    /// mutated). Rootless and daemonless: `skopeo` copies the image into an
-    /// oci-layout dir, `umoci` unpacks it to a rootfs. The cache lives at
-    /// `<data>/runsc/images/<digest>/rootfs`; a present `rootfs` is a hit.
+    /// Stage an OCI image to a flat rootfs, cached by digest and shared
+    /// read-only by every instance of that image (a runsc overlay gives each
+    /// instance a writable upper, so the cached tree is never mutated).
+    /// Rootless and daemonless: `skopeo` copies the image into an oci-layout
+    /// dir, the staged manifest digest is **verified** against the pinned
+    /// `@sha256:` (fail-closed), then `umoci` unpacks it to a rootfs. The
+    /// cache lives at `<data>/runsc/images/<digest>/rootfs`; a present
+    /// `rootfs` is a hit.
     ///
-    /// The pull runs on the host (platformd's own connectivity), so it is
-    /// *not* the grain's egress. Mediating image pulls through the forward
-    /// proxy is a follow-up.
-    fn stage_image_rootfs(&self, image: &str) -> Result<PathBuf> {
+    /// The source is `archive` when set — a local OCI archive/layout that
+    /// ships with the app, so the control plane makes **no** outbound
+    /// connection (the preferred, egress-free path). When `archive` is
+    /// `None` the platform falls back to a registry pull of `image`, which is
+    /// off by default (it gives the control plane ambient egress, outside the
+    /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
+    /// Mediating that pull through the forward proxy is a follow-up.
+    fn stage_image_rootfs(&self, image: &str, archive: Option<&std::path::Path>) -> Result<PathBuf> {
         // Digest-pinned refs (`repo@sha256:…`) are the contract: the digest
-        // is a stable cache key *and* the trust-class grant key, and it's
-        // forgery-resistant. Refuse an un-pinned ref rather than cache by a
-        // mutable tag.
+        // is a stable cache key, the verification target, *and* the
+        // trust-class grant key. Refuse an un-pinned ref rather than cache by
+        // a mutable tag.
         let digest = image.rsplit_once('@').map(|(_, d)| d).ok_or_else(|| {
             anyhow!("image ref must be digest-pinned (repo@sha256:…): `{image}`")
         })?;
@@ -1061,7 +1075,7 @@ impl Supervisor {
             return Ok(rootfs); // cache hit
         }
         std::fs::create_dir_all(&images_dir)?;
-        // Unpack into a temp dir, then rename into place, so a crash mid-pull
+        // Stage into a temp dir, then rename into place, so a crash mid-stage
         // never leaves a half-rootfs the cache-hit check would trust.
         let tmp = images_dir.join(format!(".staging-{safe}"));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1071,15 +1085,56 @@ impl Supervisor {
         let umoci = std::env::var("DARUDE_UMOCI").unwrap_or_else(|_| "umoci".into());
         let oci_layout = tmp.join("oci");
 
+        // Where the bytes come from: a local archive (egress-free) or, opt-in,
+        // a registry pull.
+        let src = match archive {
+            Some(p) => {
+                if !p.exists() {
+                    return Err(anyhow!(
+                        "instance image archive not found: {} (runtime.archive)",
+                        p.display()
+                    ));
+                }
+                oci_copy_source(p)
+            }
+            None => {
+                let allow = std::env::var("DARUDE_ALLOW_REGISTRY_PULL")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if !allow {
+                    return Err(anyhow!(
+                        "image `{image}` has no local archive and registry pull is disabled — \
+                         ship the bytes via runtime.archive, or set DARUDE_ALLOW_REGISTRY_PULL=1 \
+                         (note: a pull gives the control plane ambient egress, unproxied)"
+                    ));
+                }
+                format!("docker://{image}")
+            }
+        };
+
         let st = std::process::Command::new(&skopeo)
             .arg("copy")
-            .arg(format!("docker://{image}"))
+            .arg(&src)
             .arg(format!("oci:{}:img", oci_layout.display()))
             .status()
-            .with_context(|| format!("running `{skopeo} copy` (is skopeo installed?)"))?;
+            .with_context(|| format!("running `{skopeo} copy {src}` (is skopeo installed?)"))?;
         if !st.success() {
-            return Err(anyhow!("skopeo copy of {image} failed ({st})"));
+            return Err(anyhow!("skopeo copy of {src} failed ({st})"));
         }
+
+        // Integrity: the staged image's manifest digest must equal the pin,
+        // whatever the source. This is what makes a local archive (or an
+        // unproxied pull) safe — we run exactly the bytes the manifest names,
+        // the same identity an admin grants a privileged tier against.
+        let got = read_oci_index_digest(&oci_layout)
+            .with_context(|| "reading staged OCI index digest")?;
+        if got != digest {
+            return Err(anyhow!(
+                "image digest mismatch: manifest pins `{digest}` but the staged image is `{got}` \
+                 (source: {src})"
+            ));
+        }
+
         let st = std::process::Command::new(&umoci)
             .arg("unpack")
             .arg("--rootless")
@@ -1879,6 +1934,35 @@ fn gvisor_oci_spec_image(
     })
 }
 
+/// The skopeo source string for a local image: an OCI layout *directory* is
+/// `oci:<path>`, a *file* (a `.tar` archive) is `oci-archive:<path>`. Both are
+/// copied into a fresh layout we can verify + unpack.
+fn oci_copy_source(path: &std::path::Path) -> String {
+    if path.is_dir() {
+        format!("oci:{}", path.display())
+    } else {
+        format!("oci-archive:{}", path.display())
+    }
+}
+
+/// Read the image manifest digest from a staged OCI layout's `index.json`.
+/// That digest is exactly what `repo@sha256:<digest>` names, so comparing it
+/// to the manifest pin verifies we run the named bytes. Errors if the index is
+/// missing/malformed or carries no manifest.
+fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
+    let index = layout_dir.join("index.json");
+    let bytes = std::fs::read(&index)
+        .with_context(|| format!("read {}", index.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", index.display()))?;
+    v.get("manifests")
+        .and_then(|m| m.get(0))
+        .and_then(|m| m.get("digest"))
+        .and_then(|d| d.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("no manifest digest in {}", index.display()))
+}
+
 /// Decide whether the gVisor tier can *enforce* the OCI resource limits, and
 /// under which cgroup-v2 subtree. Enforcement needs a unified cgroup-v2
 /// hierarchy that has *delegated* a writable subtree to platformd — a systemd
@@ -2256,6 +2340,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("explicit command"), "got: {err}");
+    }
+
+    // ---- image source transport + digest verification -----------------
+
+    #[test]
+    fn oci_copy_source_picks_transport_by_kind() {
+        let dir = std::env::temp_dir().join(format!("darude-oci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory is an OCI layout (oci:); a file is an archive (oci-archive:).
+        assert_eq!(oci_copy_source(&dir), format!("oci:{}", dir.display()));
+        let file = dir.join("img.tar");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(oci_copy_source(&file), format!("oci-archive:{}", file.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_oci_index_digest_reads_manifest_digest() {
+        let dir = std::env::temp_dir().join(format!("darude-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.json"),
+            r#"{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:abc123","size":349}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_oci_index_digest(&dir).unwrap(), "sha256:abc123");
+        // Missing index → error.
+        let empty = std::env::temp_dir().join(format!("darude-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(read_oci_index_digest(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     // ---- cgroup-v2 enforcement detection ------------------------------

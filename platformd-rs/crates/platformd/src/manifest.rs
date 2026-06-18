@@ -152,9 +152,20 @@ pub enum RuntimeSpec {
     /// grain meets, supplied for the image).
     Image {
         /// OCI image reference, **digest-pinned** (`repo@sha256:…`). The
-        /// digest is also the trust-class grant key, so it must be stable
-        /// and forgery-resistant.
+        /// digest is the cache key, the integrity target (the staged image's
+        /// manifest digest is verified against it, fail-closed), and the
+        /// trust-class grant key — so it must be stable and forgery-resistant.
         image: String,
+        /// Where the image bytes come from. A path **relative to the app dir**
+        /// to a local OCI archive (`.tar` from
+        /// `skopeo copy docker://… oci-archive:img.tar`) or an OCI layout dir.
+        /// This is the preferred, egress-free source: the bytes ship with the
+        /// app, the control plane makes no outbound connection. When omitted,
+        /// the platform falls back to a registry pull of `image`, which is
+        /// off by default (the control plane gaining ambient egress) and
+        /// enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
+        #[serde(default)]
+        archive: Option<String>,
         /// Entry argv to run inside the image. Required: the platform does
         /// not yet read the image config's CMD/Entrypoint, so the manifest
         /// states it explicitly.
@@ -196,6 +207,15 @@ impl RuntimeSpec {
     pub fn image(&self) -> Option<&str> {
         match self {
             RuntimeSpec::Image { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    /// The local image-archive source (path relative to the app dir) for an
+    /// `Image` grain, else `None`.
+    pub fn image_archive(&self) -> Option<&str> {
+        match self {
+            RuntimeSpec::Image { archive, .. } => archive.as_deref(),
             _ => None,
         }
     }
@@ -1025,6 +1045,7 @@ grains:
     runtime:
       type: image
       image: "ghcr.io/example/opencode-dev@sha256:abc123"
+      archive: "img.tar"
       command: ["opencode", "serve", "--port", "4096"]
       port: 4096
     routes:
@@ -1033,8 +1054,9 @@ grains:
         let m = parse(yaml).unwrap();
         let g = m.grain("app").unwrap();
         match &g.runtime {
-            RuntimeSpec::Image { image, command, port, .. } => {
+            RuntimeSpec::Image { image, archive, command, port, .. } => {
                 assert_eq!(image, "ghcr.io/example/opencode-dev@sha256:abc123");
+                assert_eq!(archive.as_deref(), Some("img.tar"));
                 assert_eq!(command, &["opencode", "serve", "--port", "4096"]);
                 assert_eq!(*port, Some(4096));
             }
@@ -1044,6 +1066,7 @@ grains:
             g.runtime.image(),
             Some("ghcr.io/example/opencode-dev@sha256:abc123")
         );
+        assert_eq!(g.runtime.image_archive(), Some("img.tar"));
         assert_eq!(g.runtime.image_port(), Some(4096));
         assert!(grain_has_http(g));
         // Image grains run their argv inside the image, verbatim, no

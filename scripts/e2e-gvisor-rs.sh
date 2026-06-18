@@ -66,14 +66,18 @@ if [ ! -x "$BRIDGE" ]; then
   (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
 fi
 
-# The image-grain scenario (below) runs a real OCI-image grain whose app is a
-# static busybox httpd. It must be *statically* linked to run inside the image
-# rootfs (no host /usr there). Find one; the scenario self-skips if absent.
+# The image-grain scenario (below) builds a real local OCI image (no registry)
+# from a static busybox httpd and installs it via `runtime.archive`, exercising
+# stage_image_rootfs' skopeo-copy + digest-verify + umoci-unpack path. It needs
+# a *static* busybox (to run in the image rootfs, which has no host /usr) plus
+# skopeo + umoci; the scenario self-skips if any are absent.
 IMG_BUSYBOX=""
 for b in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
   [ -n "$b" ] && [ -x "$b" ] || continue
   if ! ldd "$b" >/dev/null 2>&1; then IMG_BUSYBOX="$b"; break; fi  # ldd fails ⇒ static
 done
+IMG_TOOLS=1
+for t in skopeo umoci; do command -v "$t" >/dev/null 2>&1 || IMG_TOOLS=0; done
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
@@ -104,44 +108,8 @@ fi
 
 mkdir -p "$DATA_DIR"
 
-# Image-grain fixtures (seeded before the chown so $RUN_AS owns them too):
-#   - The OCI rootfs cache slot stage_image_rootfs() reads. Pre-seeding a
-#     rootfs here (a static busybox + a known index page) makes the launch
-#     hermetic — a cache hit, so the supervisor never shells out to
-#     skopeo/umoci or touches a registry. The digest is the cache key only
-#     (stage_image_rootfs doesn't verify it), so a fixed fake digest is fine.
-#   - A throwaway app dir under the workspace with a `runtime: image` manifest,
-#     installed via POST /api/apps.
-IMG_HEX=0000000000000000000000000000000000000000000000000000000000000001
-IMG_REF="darude.test/itest@sha256:$IMG_HEX"
-IMG_ROOTFS="$DATA_DIR/runsc/images/sha256-$IMG_HEX/rootfs"
-IMG_APP_DIR="apps/itest-image"
+IMG_APP_DIR="apps/itest-image"   # throwaway image-grain app (built below)
 IMG_MARKER="DARUDE-IMAGE-INGRESS-OK"
-if [ -n "$IMG_BUSYBOX" ]; then
-  mkdir -p "$IMG_ROOTFS"/{bin,srv,tmp,etc} "$IMG_ROOTFS"/darude/{run,state,bin}
-  cp "$IMG_BUSYBOX" "$IMG_ROOTFS/bin/busybox"
-  echo "$IMG_MARKER" > "$IMG_ROOTFS/srv/index.html"
-  rm -rf "$IMG_APP_DIR"
-  mkdir -p "$IMG_APP_DIR"
-  cat > "$IMG_APP_DIR/darude.app.yaml" <<YAML
-id: itest-image
-name: itest-image
-version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "$IMG_REF"
-      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
-      port: 8080
-    routes:
-      - { path: /, type: http }
-    requires:
-      net: { egress: true }
-YAML
-fi
 
 [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$DATA_DIR"
 
@@ -302,15 +270,52 @@ PY
 echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
 
 # ---- Image packaging + ingress under gVisor --------------------------------
-# Boot a real OCI-image grain: a static busybox httpd serving a known page,
-# wrapped by the grain bridge for HTTP ingress (http.sock → 127.0.0.1:8080)
-# and proxied egress. Proves the whole image path — stage_image_rootfs (a
-# cache hit on the pre-seeded rootfs) → gvisor_oci_spec_image → runsc launch —
-# the image rootfs shape (its own /usr, overlay-writable root, no host binds),
-# and *live* ingress through the bridge. Self-skips without a static busybox.
-if [ -z "$IMG_BUSYBOX" ]; then
-  echo "SKIP: no static busybox (apt-get install busybox-static) → image-grain scenario"
+# Build a real local OCI image (no registry) from a static busybox httpd, then
+# install it via `runtime.archive`. Exercises the whole image path for real:
+# stage_image_rootfs' skopeo-copy + digest-verify + umoci-unpack →
+# gvisor_oci_spec_image → runsc launch; the image rootfs shape (its own /usr,
+# overlay-writable root, no host binds); and *live* HTTP ingress through the
+# grain bridge. Self-skips without static busybox + skopeo + umoci.
+if [ -z "$IMG_BUSYBOX" ] || [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need static busybox + skopeo + umoci → image-grain scenario"
 else
+  # Build an OCI image from a busybox rootfs: umoci layout → populate rootfs →
+  # repack → oci-archive in the app dir. Pin the manifest to the *built* digest
+  # so stage_image_rootfs verifies it (a mismatch would fail the launch).
+  rm -rf "$IMG_APP_DIR"; mkdir -p "$IMG_APP_DIR"
+  IMG_BUILD=$(mktemp -d)
+  umoci init --layout "$IMG_BUILD/L" >/dev/null
+  umoci new --image "$IMG_BUILD/L:img" >/dev/null
+  umoci unpack --rootless --image "$IMG_BUILD/L:img" "$IMG_BUILD/bundle" >/dev/null
+  mkdir -p "$IMG_BUILD/bundle/rootfs/bin" "$IMG_BUILD/bundle/rootfs/srv"
+  cp "$IMG_BUSYBOX" "$IMG_BUILD/bundle/rootfs/bin/busybox"
+  echo "$IMG_MARKER" > "$IMG_BUILD/bundle/rootfs/srv/index.html"
+  umoci repack --image "$IMG_BUILD/L:img" "$IMG_BUILD/bundle" >/dev/null
+  IMG_DIGEST=$(python3 -c "import json;print(json.load(open('$IMG_BUILD/L/index.json'))['manifests'][0]['digest'])")
+  skopeo copy "oci:$IMG_BUILD/L:img" "oci-archive:$IMG_APP_DIR/img.tar" >/dev/null 2>&1
+  rm -rf "$IMG_BUILD"
+  cat > "$IMG_APP_DIR/darude.app.yaml" <<YAML
+id: itest-image
+name: itest-image
+version: 0.0.1
+default_grain: app
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.test/itest@$IMG_DIGEST"
+      archive: "img.tar"
+      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+      port: 8080
+    routes:
+      - { path: /, type: http }
+    requires:
+      net: { egress: true }
+YAML
+  # The app dir holds the image bytes; make it readable by the (non-root)
+  # platformd user that will skopeo-copy them.
+  [ -n "$RUN_AS" ] && chmod -R a+rX "$IMG_APP_DIR"
   # Install + launch the image app (admin-only POST /api/apps installs from a
   # workspace dir and brings up its auto_start grains).
   INSTALL_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/json' \
@@ -327,7 +332,10 @@ else
     if echo "$ST" | grep -q 'itest-image=ready'; then IMG_READY=1; echo "statuses: $ST"; break; fi
   done
   [ "$IMG_READY" = 1 ] || { echo "FAIL: image grain never reached ready"; tail -40 "$LOG"; exit 1; }
-  echo "PASS: image grain reached ready under gVisor (busybox httpd in an OCI image)"
+  # Reaching ready means stage_image_rootfs copied the local archive, the
+  # staged manifest digest matched the pin (verify passed), umoci unpacked it,
+  # and runsc launched the result.
+  echo "PASS: image staged from local archive + digest-verified, grain ready under gVisor"
 
   IMG_INST=$(find_instance_by_app "$COOKIES" "$PORT" itest-image)
 
