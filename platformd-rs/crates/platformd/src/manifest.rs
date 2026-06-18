@@ -145,9 +145,11 @@ pub enum RuntimeSpec {
     /// coding agent with git + compilers + language servers baked in).
     /// Resolves to the direct-bundle runtime (`Runsc` under gVisor, the
     /// fail-safe default), never the compose path — see
-    /// `docs/isolation-tiers.md`. A grain with HTTP routes is expected to
-    /// bind `$DARUDE_HTTP_SOCKET` from inside the image (same ingress
-    /// contract as every other grain).
+    /// `docs/isolation-tiers.md`. A foreign app that serves HTTP on a TCP
+    /// port (rather than binding `$DARUDE_HTTP_SOCKET` itself) declares that
+    /// port in `port`; the platform runs the grain under a bridge that binds
+    /// `$DARUDE_HTTP_SOCKET` and forwards to it (the ingress contract every
+    /// grain meets, supplied for the image).
     Image {
         /// OCI image reference, **digest-pinned** (`repo@sha256:…`). The
         /// digest is also the trust-class grant key, so it must be stable
@@ -159,6 +161,11 @@ pub enum RuntimeSpec {
         command: Vec<String>,
         #[serde(default)]
         binds: Vec<String>,
+        /// TCP port the app serves HTTP on inside the image. When the grain
+        /// declares http routes, the platform bridges `$DARUDE_HTTP_SOCKET`
+        /// to `127.0.0.1:<port>`. Required iff the grain has http routes.
+        #[serde(default)]
+        port: Option<u16>,
     },
 }
 
@@ -174,6 +181,14 @@ impl RuntimeSpec {
             RuntimeSpec::Command { binds, .. } => binds,
             RuntimeSpec::Compose { binds, .. } => binds,
             RuntimeSpec::Image { binds, .. } => binds,
+        }
+    }
+
+    /// The app's internal HTTP port for an `Image` grain, else `None`.
+    pub fn image_port(&self) -> Option<u16> {
+        match self {
+            RuntimeSpec::Image { port, .. } => *port,
+            _ => None,
         }
     }
 
@@ -1011,15 +1026,17 @@ grains:
       type: image
       image: "ghcr.io/example/opencode-dev@sha256:abc123"
       command: ["opencode", "serve", "--port", "4096"]
+      port: 4096
     routes:
       - { path: /, type: http }
 "#;
         let m = parse(yaml).unwrap();
         let g = m.grain("app").unwrap();
         match &g.runtime {
-            RuntimeSpec::Image { image, command, .. } => {
+            RuntimeSpec::Image { image, command, port, .. } => {
                 assert_eq!(image, "ghcr.io/example/opencode-dev@sha256:abc123");
                 assert_eq!(command, &["opencode", "serve", "--port", "4096"]);
+                assert_eq!(*port, Some(4096));
             }
             _ => panic!("expected image runtime"),
         }
@@ -1027,6 +1044,7 @@ grains:
             g.runtime.image(),
             Some("ghcr.io/example/opencode-dev@sha256:abc123")
         );
+        assert_eq!(g.runtime.image_port(), Some(4096));
         assert!(grain_has_http(g));
         // Image grains run their argv inside the image, verbatim, no
         // {{workspace}} rewrite.

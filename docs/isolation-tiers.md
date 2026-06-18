@@ -319,11 +319,17 @@ it.
     network only through the same mediated, audited per-grain proxy as every
     other tier — the image carries its own CA trust store, so no host `/etc` is
     bound. Build it with `scripts/build-egress-bridge-static.sh` (override the
-    path with `DARUDE_EGRESS_BRIDGE_STATIC`); the supervisor refuses an image
-    egress grain loudly if it's missing. **Remaining for a useful image grain:**
-    an in-image `http.sock` bridge for HTTP grains that don't bind it
-    themselves, and reading the image's own CMD/WORKDIR. Devcontainer-as-image
-    build is a further follow-up.
+    path with `DARUDE_EGRESS_BRIDGE_STATIC`); the supervisor refuses a bridged
+    image grain loudly if it's missing. **HTTP ingress works:** a foreign app
+    that serves HTTP on a TCP port (declared as `runtime.port`) doesn't bind
+    `$DARUDE_HTTP_SOCKET` itself, so the same bridge — extended with an
+    `--http-sock`/`--http-to` mode (the mirror of egress: UDS→TCP) — binds the
+    socket and forwards to the app's port, binding it only once the app's port
+    is up so the readiness signal tracks the app. One bridge process (PID 1)
+    carries egress, ingress, and signal relay. Unit-tested
+    (`splice_duplex_pumps_both_ways`). **Remaining for a useful image grain:**
+    reading the image's own CMD/WORKDIR (the manifest states argv + port
+    explicitly for now). Devcontainer-as-image build is a further follow-up.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained

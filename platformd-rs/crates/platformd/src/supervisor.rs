@@ -615,12 +615,26 @@ impl Supervisor {
         // binds its host path into /darude/bin. The inner grain command
         // is rewritten to reference the workspace under its in-sandbox
         // mount (/darude/workspace) since the builder only binds argv[0].
-        if proxied_egress {
-            // The bridge runs as the in-sandbox entrypoint. Binary grains get
-            // the ordinary (glibc) release build — it runs fine over the bound
-            // host /usr. Image grains carry their own libc and don't bind host
-            // /usr, so they need a *statically* linked bridge that runs in any
-            // rootfs (built for the musl target — see
+        // The grain runs under `darude-egress-bridge` (as PID 1) when it needs
+        // proxied egress and/or platform-supplied HTTP ingress. Egress applies
+        // to any non-compose grain with egress. Ingress applies to image
+        // grains with http routes: a foreign app serves HTTP on a TCP port
+        // instead of binding $DARUDE_HTTP_SOCKET, so the bridge binds the
+        // socket and forwards to the app's port. (Binary/native grains bind
+        // http.sock themselves, so they never need the ingress side.)
+        let image_ingress = is_image && grain_has_http(&grain);
+        if image_ingress && grain.runtime.image_port().is_none() {
+            return Err(anyhow!(
+                "instance {}: image grain has http routes but no runtime.port \
+                 (the app's internal HTTP port to bridge http.sock to)",
+                row.id
+            ));
+        }
+        if proxied_egress || image_ingress {
+            // Binary grains get the ordinary (glibc) release bridge — it runs
+            // fine over the bound host /usr. Image grains carry their own libc
+            // and don't bind host /usr, so they need the *statically* linked
+            // bridge that runs in any rootfs (built for the musl target — see
             // scripts/build-egress-bridge-static.sh).
             let bridge_host = if is_image {
                 std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
@@ -634,7 +648,7 @@ impl Supervisor {
             };
             if is_image && !std::path::Path::new(&bridge_host).exists() {
                 return Err(anyhow!(
-                    "instance {}: static egress bridge not found at {bridge_host} — \
+                    "instance {}: static egress/ingress bridge not found at {bridge_host} — \
                      build it with scripts/build-egress-bridge-static.sh \
                      (or set DARUDE_EGRESS_BRIDGE_STATIC)",
                     row.id
@@ -647,14 +661,25 @@ impl Supervisor {
                     None => c,
                 })
                 .collect();
-            let mut wrapped = vec![
-                bridge_host,
-                "--listen".to_string(),
-                format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
-                "--uds".to_string(),
-                format!("{run_base}/egress.sock"),
-                "--".to_string(),
-            ];
+            let mut wrapped = vec![bridge_host];
+            if proxied_egress {
+                wrapped.extend([
+                    "--listen".to_string(),
+                    format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
+                    "--uds".to_string(),
+                    format!("{run_base}/egress.sock"),
+                ]);
+            }
+            if image_ingress {
+                let port = grain.runtime.image_port().expect("checked above");
+                wrapped.extend([
+                    "--http-sock".to_string(),
+                    format!("{run_base}/http.sock"),
+                    "--http-to".to_string(),
+                    format!("127.0.0.1:{port}"),
+                ]);
+            }
+            wrapped.push("--".to_string());
             wrapped.extend(inner);
             command = wrapped;
         }
@@ -722,7 +747,7 @@ impl Supervisor {
                 &state_dir_spec,
                 &app_dir_rel,
                 &grain.runtime.binds().iter().map(PathBuf::from).collect::<Vec<_>>(),
-                proxied_egress,
+                proxied_egress || image_ingress,
                 grain.runtime.image(),
             )?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
@@ -899,7 +924,11 @@ impl Supervisor {
         state_dir: &std::path::Path,
         app_dir_rel: &str,
         extra_readonly_binds: &[PathBuf],
-        proxied_egress: bool,
+        // The command is wrapped by `darude-egress-bridge` (argv[0] is the
+        // bridge host path) — true for proxied egress and/or image ingress.
+        // Binary grains only get this for egress, so it coincides with their
+        // proxied-egress flag.
+        bridged: bool,
         image: Option<&str>,
     ) -> Result<tokio::process::Command> {
         // The bundle (config.json + the overlay upper) lives under the
@@ -926,7 +955,7 @@ impl Supervisor {
                 run_dir,
                 state_dir,
                 extra_readonly_binds,
-                proxied_egress,
+                bridged,
             )
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
             let overlay =
@@ -945,7 +974,10 @@ impl Supervisor {
                 state_dir,
                 app_dir_rel,
                 extra_readonly_binds,
-                proxied_egress,
+                // Binary grains are only bridged for egress, so `bridged`
+                // coincides with the proxied-egress flag the binary spec wants
+                // (it binds the host trust store for the bridge's TLS).
+                bridged,
             )
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
             (spec, "none".to_string())
@@ -1761,7 +1793,7 @@ fn gvisor_oci_spec_image(
     run_dir: &std::path::Path,
     state_dir: &std::path::Path,
     extra_readonly_binds: &[PathBuf],
-    proxied_egress: bool,
+    bridged: bool,
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err(
@@ -1779,15 +1811,16 @@ fn gvisor_oci_spec_image(
         },
     ];
 
-    // A proxied-egress image grain is launched under the static egress bridge:
-    // the spawn path has already wrapped argv as `[<bridge-host-path>,
-    // --listen, …, --, <image cmd>…]`. The bridge is a host binary, so bind it
-    // into the image at /darude/bin and rewrite argv[0] to that in-sandbox
-    // path; the *inner* command (after `--`) stays an image path, run by the
-    // bridge via the image's own PATH. (A non-egress image runs its argv
-    // verbatim — argv[0] lives in the image, nothing of the host is bound.)
+    // A bridged image grain (proxied egress and/or http ingress) is launched
+    // under the static bridge: the spawn path has already wrapped argv as
+    // `[<bridge-host-path>, <bridge flags…>, --, <image cmd>…]`. The bridge is
+    // a host binary, so bind it into the image at /darude/bin and rewrite
+    // argv[0] to that in-sandbox path; the *inner* command (after `--`) stays
+    // an image path, run by the bridge via the image's own PATH. (An unbridged
+    // image runs its argv verbatim — argv[0] lives in the image, nothing of
+    // the host is bound.)
     let mut argv = command.to_vec();
-    if proxied_egress {
+    if bridged {
         let in_bin = "/darude/bin/darude-egress-bridge";
         binds.push(OciBind {
             source: PathBuf::from(&argv[0]),
