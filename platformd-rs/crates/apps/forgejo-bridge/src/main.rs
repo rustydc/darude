@@ -65,6 +65,19 @@ impl Inner {
     fn repo_url(&self, suffix: &str) -> String {
         format!("{}/repos/{}/{}{suffix}", self.api_base, self.owner, self.repo)
     }
+
+    /// Git smart-HTTP URL under the grain repo's `.git` dir, e.g.
+    /// git_url("/info/refs?service=git-upload-pack").
+    fn git_url(&self, suffix: &str) -> String {
+        format!("{FORGEJO_BASE}/{}/{}.git{suffix}", self.owner, self.repo)
+    }
+}
+
+/// The two git smart-HTTP services we proxy. Whitelisted because
+/// `service` is interpolated into the upstream URL — never let an
+/// arbitrary value through.
+fn valid_git_service(service: &str) -> bool {
+    matches!(service, "git-upload-pack" | "git-receive-pack")
 }
 
 /// Attach the per-session identity + rights headers Forgejo trusts.
@@ -668,6 +681,116 @@ impl forgejo_v1::Server for ForgejoBridge {
             Ok(())
         })
     }
+
+    // === Git smart-HTTP transport ===
+
+    fn git_info_refs(
+        &mut self,
+        params: forgejo_v1::GitInfoRefsParams,
+        mut results: forgejo_v1::GitInfoRefsResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let service = pry!(pry!(p.get_service()).to_str()).to_string();
+        let protocol = pry!(pry!(p.get_protocol()).to_str()).to_string();
+        if !valid_git_service(&service) {
+            return Promise::err(capnp::Error::failed(format!(
+                "forgejo gitInfoRefs: unsupported service {service:?}"
+            )));
+        }
+        // Advertising receive-pack is the first step of a push, so gate it
+        // on the write right — a read-only cap can't even begin one.
+        if service == "git-receive-pack" {
+            if let Some(e) = self.deny_if_readonly() {
+                return Promise::err(e);
+            }
+        }
+        let inner = self.inner.clone();
+        let (principal, perms) = (self.principal.clone(), self.perms.clone());
+        Promise::from_future(async move {
+            let url = inner.git_url(&format!("/info/refs?service={service}"));
+            let mut rb = auth(inner.http.get(&url), &principal, &perms);
+            if !protocol.is_empty() {
+                rb = rb.header("Git-Protocol", &protocol);
+            }
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("forgejo gitInfoRefs: {e}")))?;
+            let (status, content_type, body) = read_git_response(resp, "gitInfoRefs").await?;
+            let mut d = results.get().init_resp();
+            d.set_status(status);
+            d.set_content_type(&content_type);
+            d.set_body(&body);
+            Ok(())
+        })
+    }
+
+    fn git_rpc(
+        &mut self,
+        params: forgejo_v1::GitRpcParams,
+        mut results: forgejo_v1::GitRpcResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let service = pry!(pry!(p.get_service()).to_str()).to_string();
+        let protocol = pry!(pry!(p.get_protocol()).to_str()).to_string();
+        let request = pry!(p.get_request()).to_vec();
+        if !valid_git_service(&service) {
+            return Promise::err(capnp::Error::failed(format!(
+                "forgejo gitRpc: unsupported service {service:?}"
+            )));
+        }
+        if service == "git-receive-pack" {
+            if let Some(e) = self.deny_if_readonly() {
+                return Promise::err(e);
+            }
+        }
+        let inner = self.inner.clone();
+        let (principal, perms) = (self.principal.clone(), self.perms.clone());
+        Promise::from_future(async move {
+            let url = inner.git_url(&format!("/{service}"));
+            let mut rb = auth(inner.http.post(&url), &principal, &perms)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("application/x-{service}-request"),
+                )
+                .body(request);
+            if !protocol.is_empty() {
+                rb = rb.header("Git-Protocol", &protocol);
+            }
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("forgejo gitRpc: {e}")))?;
+            let (status, content_type, body) = read_git_response(resp, "gitRpc").await?;
+            let mut d = results.get().init_resp();
+            d.set_status(status);
+            d.set_content_type(&content_type);
+            d.set_body(&body);
+            Ok(())
+        })
+    }
+}
+
+/// Pull the status, Content-Type, and raw body off an upstream git
+/// smart-HTTP response. Deliberately does NOT error_for_status: git
+/// conveys auth/not-found as HTTP status the shim must relay to the
+/// client, so every response (any status) passes through unchanged.
+async fn read_git_response(
+    resp: reqwest::Response,
+    ctx: &str,
+) -> Result<(u16, String, Vec<u8>), capnp::Error> {
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| capnp::Error::failed(format!("forgejo {ctx}: read body: {e}")))?;
+    Ok((status, content_type, body.to_vec()))
 }
 
 // === JSON wire types ===
