@@ -1538,6 +1538,69 @@ async fn route_api_apps_launch(
     launched_response(&launched, &package_id, &state.public_scheme, &state.public_host)
 }
 
+/// Install a package from an app dir (`external` ⇒ outside the workspace, the
+/// uploaded-image path), then create + wire its auto_start grains and
+/// (optionally) provision them. Shared by the workspace-dir install and the
+/// archive upload.
+async fn install_and_launch(
+    state: &AppState,
+    app_dir_abs: &std::path::Path,
+    owner_id: String,
+    provision: bool,
+    external: bool,
+) -> Response {
+    let res = if external {
+        crate::install::install_app_external(&state.db, &state.workspace_root, app_dir_abs)
+    } else {
+        crate::install::install_app(&state.db, &state.workspace_root, app_dir_abs)
+    };
+    let pkg = match res {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    // State templates first — see route_api_apps_launch.
+    if let Err(e) = ensure_state_templates(state, &pkg.package_id).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
+    }
+    // Multi-grain orchestration: create + wire every auto_start grain.
+    // Single-grain (auto-promoted) packages launch exactly one instance.
+    // Templates (auto_start: false) are registered but not started — only the
+    // Spawn cap brings them up.
+    let launched = match crate::install::launch_auto_start_grains(
+        &state.db,
+        &state.broker,
+        &pkg,
+        &state.data_dir,
+        &owner_id,
+    ) {
+        Ok(v) => v,
+        // `{e:#}` keeps the anyhow context chain.
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    if launched.is_empty() {
+        // Pure library package — nothing auto-starts. Valid install.
+        return json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "packageId": pkg.package_id,
+                "instances": [],
+                "library": true,
+            }),
+        );
+    }
+    if provision {
+        if let Some(tx) = &state.supervisor_tx {
+            for lg in &launched {
+                let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+                    lg.instance.instance_id.clone(),
+                ));
+            }
+        }
+    }
+    launched_response(&launched, &pkg.package_id, &state.public_scheme, &state.public_host)
+}
+
 /// POST /api/apps — install + provision an app from a workspace dir.
 /// Admin-only. Mirrors server.ts:/api/apps in the TS code.
 async fn route_install_app(
@@ -1553,57 +1616,102 @@ async fn route_install_app(
     }
     // app_dir is a path relative to the workspace root.
     let abs = state.workspace_root.join(&body.app_dir);
-    let pkg = match crate::install::install_app(&state.db, &state.workspace_root, &abs) {
-        Ok(p) => p,
-        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    // Ownership: explicit ownerId or the admin who installed it.
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
-    // State templates first — see route_api_apps_launch.
-    if let Err(e) = ensure_state_templates(&state, &pkg.package_id).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
-    }
-    // Multi-grain orchestration: create + wire every auto_start
-    // grain. Single-grain (auto-promoted) packages launch exactly
-    // one instance, same as before. Templates (auto_start: false)
-    // are registered but not started — only the Spawn cap brings
-    // them up.
-    let launched = match crate::install::launch_auto_start_grains(
-        &state.db,
-        &state.broker,
-        &pkg,
-        &state.data_dir,
-        &owner_id,
-    ) {
-        Ok(v) => v,
-        // `{e:#}` keeps the anyhow context chain — `e.to_string()` shows
-        // only the outermost context (e.g. "clone state template ...")
-        // with the root cause stripped.
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await
+}
+
+/// POST /api/apps/upload — install a self-contained image package uploaded as
+/// a tar(.gz) of its app dir (the `darude.app.yaml` + the `runtime.archive`
+/// OCI image + any state templates, at the tar root). Admin-only. The body is
+/// streamed to disk (so a multi-GB dev image doesn't buffer in memory),
+/// extracted into the platform's data dir, and installed from there — no
+/// control-plane registry egress, and the image digest is still verified
+/// against the manifest pin at launch.
+async fn route_upload_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if launched.is_empty() {
-        // Pure library package — nothing auto-starts. That's a
-        // valid install; report the package id with no instances.
-        return json(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "packageId": pkg.package_id,
-                "instances": [],
-                "library": true,
-            }),
-        );
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
     }
-    if body.provision.unwrap_or(true) {
-        if let Some(tx) = &state.supervisor_tx {
-            for lg in &launched {
-                let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
-                    lg.instance.instance_id.clone(),
-                ));
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let uploads = state.data_dir.join("uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&uploads).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}"));
+    }
+    let tar_path = uploads.join(format!("{id}.tar"));
+
+    // Stream the request body to the temp tar.
+    {
+        let mut file = match tokio::fs::File::create(&tar_path).await {
+            Ok(f) => f,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("create temp: {e}")),
+        };
+        let mut stream = req.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(b) => {
+                    if let Err(e) = file.write_all(&b).await {
+                        let _ = tokio::fs::remove_file(&tar_path).await;
+                        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}"));
+                    }
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tar_path).await;
+                    return err(StatusCode::BAD_REQUEST, format!("read body: {e}"));
+                }
             }
         }
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&tar_path).await;
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("flush: {e}"));
+        }
     }
-    launched_response(&launched, &pkg.package_id, &state.public_scheme, &state.public_host)
+
+    // Extract into the platform-owned package store (data dir). `tar` auto-
+    // detects gzip/xz; `--no-same-owner` since platformd may not be root and
+    // package files shouldn't carry the archive's uids.
+    let dest = state.data_dir.join("packages").join(&id);
+    if let Err(e) = tokio::fs::create_dir_all(&dest).await {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir dest: {e}"));
+    }
+    let status = tokio::process::Command::new("tar")
+        .arg("--no-same-owner")
+        .arg("-xf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&dest)
+        .status()
+        .await;
+    let _ = tokio::fs::remove_file(&tar_path).await;
+    match status {
+        Ok(s) if s.success() => {}
+        _ => {
+            let _ = tokio::fs::remove_dir_all(&dest).await;
+            return err(
+                StatusCode::BAD_REQUEST,
+                "tar extract failed (upload a .tar/.tgz of the app dir)",
+            );
+        }
+    }
+    if !dest.join("darude.app.yaml").exists() {
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "package has no darude.app.yaml at the tar root",
+        );
+    }
+
+    install_and_launch(&state, &dest, user.id.clone(), true, true).await
 }
 
 async fn route_api_users_get(
@@ -3553,6 +3661,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
+        .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
         .route(
             "/api/share-links",

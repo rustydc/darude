@@ -316,13 +316,20 @@ YAML
   # The app dir holds the image bytes; make it readable by the (non-root)
   # platformd user that will skopeo-copy them.
   [ -n "$RUN_AS" ] && chmod -R a+rX "$IMG_APP_DIR"
-  # Install + launch the image app (admin-only POST /api/apps installs from a
-  # workspace dir and brings up its auto_start grains).
-  INSTALL_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/json' \
-    --data "{\"appDir\":\"$IMG_APP_DIR\"}" \
-    -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps")
+  # Install + launch by *uploading* the package: a tar of the app dir (manifest
+  # + img.tar) streamed to POST /api/apps/upload, which extracts it into the
+  # platform's data dir and installs it (external, image-only) — no registry,
+  # no workspace write. This exercises the upload route + external install end
+  # to end.
+  PKG_TARBALL=$(mktemp --suffix=.tgz)
+  tar -czf "$PKG_TARBALL" -C "$IMG_APP_DIR" .
+  INSTALL_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/octet-stream' \
+    --data-binary @"$PKG_TARBALL" \
+    -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps/upload")
+  rm -f "$PKG_TARBALL"
   echo "$INSTALL_RESP" | grep -q '\[http 2' \
-    || { echo "FAIL: image app install (POST /api/apps): $INSTALL_RESP"; tail -30 "$LOG"; exit 1; }
+    || { echo "FAIL: image app upload (POST /api/apps/upload): $INSTALL_RESP"; tail -30 "$LOG"; exit 1; }
+  echo "PASS: package uploaded as a tarball + installed (no registry, no workspace write)"
 
   IMG_READY=0
   for i in $(seq 1 60); do

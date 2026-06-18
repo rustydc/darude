@@ -62,12 +62,38 @@ pub fn manifest_content_digest(raw_manifest: &str) -> String {
 }
 
 pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<InstalledPackage> {
+    install_app_inner(db, workspace_root, app_dir, false)
+}
+
+/// Install an app dir that lives **outside** the workspace — the path an
+/// uploaded package takes (it's extracted into the platform's data dir, which
+/// the control plane owns and can write, unlike the possibly read-only
+/// workspace). Restricted to self-contained **image** packages: a `command` or
+/// `compose` grain resolves binaries/files relative to the workspace, so it
+/// only makes sense in-tree; an image carries its own rootfs and is
+/// location-independent. The image archive (and everything else) still
+/// resolves relative to this app dir, and the digest pin is still verified at
+/// launch — so installing from outside the workspace loses no integrity.
+pub fn install_app_external(
+    db: &Db,
+    workspace_root: &Path,
+    app_dir: &Path,
+) -> Result<InstalledPackage> {
+    install_app_inner(db, workspace_root, app_dir, true)
+}
+
+fn install_app_inner(
+    db: &Db,
+    workspace_root: &Path,
+    app_dir: &Path,
+    allow_external: bool,
+) -> Result<InstalledPackage> {
     let now = wall_clock_millis();
     let app_dir_abs = std::fs::canonicalize(app_dir)
         .with_context(|| format!("canonicalize {}", app_dir.display()))?;
     let app_dir_rel = pathdiff::diff_paths(&app_dir_abs, workspace_root)
-        .ok_or_else(|| anyhow!("app dir {} not under workspace", app_dir_abs.display()))?;
-    if app_dir_rel.starts_with("..") {
+        .ok_or_else(|| anyhow!("app dir {} not relative to workspace", app_dir_abs.display()))?;
+    if !allow_external && app_dir_rel.starts_with("..") {
         return Err(anyhow!(
             "install_app: app dir {} is not inside workspace",
             app_dir_abs.display()
@@ -77,6 +103,19 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
     let raw = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     let manifest = parse_manifest(&raw)?;
+    // An out-of-workspace package must be self-contained: every grain is an
+    // image (no workspace-relative binary/compose file to resolve).
+    if allow_external {
+        for g in &manifest.grains {
+            if !matches!(g.runtime, crate::manifest::RuntimeSpec::Image { .. }) {
+                return Err(anyhow!(
+                    "uploaded package grain `{}` must use `runtime: image` \
+                     (command/compose grains install from the workspace)",
+                    g.id
+                ));
+            }
+        }
+    }
     let package_id = Uuid::new_v4().to_string();
     let manifest_json = serde_json::to_string(&serde_json::json!({
         "id": manifest.id,
@@ -697,5 +736,62 @@ grains:
             err.to_string().contains("not an auto_start grain"),
             "expected template-wiring rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn external_install_requires_image_grains() {
+        // A package installed from outside the workspace (the upload path) must
+        // be self-contained: a `command` grain is rejected, an `image` grain
+        // is accepted — even though the dir isn't under the workspace.
+        let ws = std::env::temp_dir().join(format!("darude-ws-{}", Uuid::new_v4()));
+        let pkgdir = std::env::temp_dir().join(format!("darude-ext-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&pkgdir).unwrap();
+        let db = Db::memory().unwrap();
+
+        // command grain → rejected as external.
+        std::fs::write(
+            pkgdir.join("darude.app.yaml"),
+            r#"
+id: ext-cmd
+name: ext
+version: 0.0.0
+grains:
+  - id: app
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+"#,
+        )
+        .unwrap();
+        let err = match install_app_external(&db, &ws, &pkgdir) {
+            Ok(_) => panic!("command grain should be rejected as external"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("runtime: image"), "got: {err}");
+
+        // image grain → accepted, even though pkgdir is outside ws.
+        std::fs::write(
+            pkgdir.join("darude.app.yaml"),
+            r#"
+id: ext-img
+name: ext
+version: 0.0.0
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "x@sha256:abc"
+      command: ["/bin/true"]
+"#,
+        )
+        .unwrap();
+        let pkg = install_app_external(&db, &ws, &pkgdir).unwrap();
+        assert_eq!(pkg.manifest.id, "ext-img");
+        // And the plain (in-workspace) installer still refuses it.
+        assert!(install_app(&db, &ws, &pkgdir).is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&pkgdir);
     }
 }

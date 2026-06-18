@@ -345,15 +345,27 @@ it.
     regardless of source. Unit-tested (`oci_copy_source_picks_transport_by_kind`,
     `read_oci_index_digest_reads_manifest_digest`).
 
+    **Uploading a package.** `POST /api/apps/upload` (admin-only) takes a
+    tar(.gz) of the app dir — `darude.app.yaml` + the `runtime.archive` image +
+    any state templates at the tar root. The body is streamed to disk (a
+    multi-GB image doesn't buffer in memory), extracted into the platform's
+    **data dir** (`<data>/packages/<id>/`, which the control plane owns and can
+    write — unlike the possibly read-only workspace), and installed via
+    `install_app_external`, which is restricted to self-contained **image**
+    packages (a `command`/`compose` grain resolves files relative to the
+    workspace, so it stays in-tree). So a package + its image install in one
+    upload, with no registry and no workspace write. Unit-tested
+    (`external_install_requires_image_grains`).
+
     **Proven end-to-end** by `scripts/e2e-gvisor-rs.sh`: it builds a real local
-    OCI image (umoci, no registry) from a static busybox httpd, installs it via
-    `runtime.archive`, and asserts the grain stages from the archive +
-    digest-verifies, reaches ready under runsc, its bundle has the image-rootfs
-    shape + unified bridge, and a live request through `http.sock` is served by
-    busybox inside the image. **Remaining for a useful image grain:** reading
-    the image's own CMD/WORKDIR (the manifest states argv + port explicitly for
-    now), and a streaming HTTP *upload* endpoint for the archive (today it ships
-    in the app dir). Devcontainer-as-image build is a further follow-up.
+    OCI image (umoci, no registry) from a static busybox httpd, **uploads the
+    package as a tarball** to `/api/apps/upload`, and asserts it installs
+    (external, image-only), stages from the archive + digest-verifies, reaches
+    ready under runsc, its bundle has the image-rootfs shape + unified bridge,
+    and a live request through `http.sock` is served by busybox inside the
+    image. **Remaining for a useful image grain:** reading the image's own
+    CMD/WORKDIR (the manifest states argv + port explicitly for now).
+    Devcontainer-as-image build is a further follow-up.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained
