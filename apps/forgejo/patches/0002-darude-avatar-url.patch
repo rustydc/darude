@@ -28,7 +28,7 @@ index 5180e4e..27d8a83 100644
 -		if u.Avatar == "" {
 -			return avatars.DefaultAvatarLink()
 -		}
--		return avatars.GenerateUserResizedAvatarLink(u.Avatar, size)
+-		return avatars.GenerateUserAvatarImageLink(u.Avatar)
 -	}
 -	return avatars.GenerateEmailAvatarFastLink(ctx, u.AvatarEmail, size)
 +	// darude: every user's avatar is served by the platform, addressed by
