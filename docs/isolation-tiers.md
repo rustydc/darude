@@ -53,12 +53,19 @@ resolve}`):
 
 | | `Binary` | `Image` (single) | `Compose` (multi) |
 | --- | --- | --- | --- |
-| **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ⏳ | `PodmanCrun` ✅ |
+| **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ✅ | `PodmanCrun` ✅ |
 | **Gvisor** (default) | `Runsc` ✅ | `Runsc` ✅ | `PodmanRunsc` ⏳ |
 
 ✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
-wired" error (single-image *host-kernel* `Crun` and compose-under-gVisor
-`PodmanRunsc` are follow-ups). Single-image **under gVisor** (`Runsc`) is now
+wired" error (compose-under-gVisor `PodmanRunsc` is the last follow-up). The
+host-kernel single-image cell `Crun` is now wired: an image grain at
+`HostKernel` (the default trust class when the gVisor gate is off, or a
+digest-granted package when it's on) runs by `crun` on the real kernel —
+`build_crun_command`, same image ABI as the gVisor path but a per-instance
+reflink-or-copy of the rootfs (no gVisor overlay) and a single-uid user
+namespace for rootless. Unit-tested (`rootless_userns_adds_single_uid_map`),
+e2e `scripts/e2e-crun-rs.sh` (self-skips where crun can't run, e.g. hybrid
+cgroups). Single-image **under gVisor** (`Runsc`) is now
 wired: a `runtime: image` grain's OCI image is pulled + unpacked to a shared,
 digest-cached rootfs (`stage_image_rootfs`), launched read-only behind a runsc
 overlay (`gvisor_oci_spec_image` + `--overlay2=root:memory`), with only the run
