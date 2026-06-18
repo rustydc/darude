@@ -1,0 +1,32 @@
+# forgejo-git-shim — container-side bridge that lets unmodified `git`
+# clone/fetch/push over a forgejo.v1 cap.
+#
+# It dials a forgejo grain's session socket, runs the bootstrap
+# handshake to obtain the per-repo forgejo.v1 cap, then serves a local
+# HTTP endpoint that speaks Git's smart-HTTP protocol — translating each
+# request into a gitInfoRefs / gitRpc call on the cap. No working-tree
+# mount, no git credentials in the container.
+[package]
+name = "darude-forgejo-git-shim"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forgejo-git-shim"
+path = "src/main.rs"
+
+[dependencies]
+darude-wire = { path = "../../wire" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

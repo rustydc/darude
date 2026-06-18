@@ -18,6 +18,7 @@ members = [
     "crates/apps/memos-bridge",
     "crates/apps/miniflux-bridge",
     "crates/apps/forgejo-bridge",
+    "crates/apps/forgejo-git-shim",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",

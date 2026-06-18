@@ -547,6 +547,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-forgejo-git-shim"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-wire",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-grist-bridge"
 version = "0.0.0"
 dependencies = [
