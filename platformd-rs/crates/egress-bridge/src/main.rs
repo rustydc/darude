@@ -27,15 +27,27 @@
 // socket. Take the socket away (don't mount it, don't run the proxy)
 // and the grain physically cannot reach the network, allowlist or not.
 //
+// This same shim also carries *ingress* for a foreign app that serves HTTP
+// on a TCP port instead of binding the platform's `http.sock` itself (e.g. an
+// OCI-image grain): with `--http-sock`/`--http-to` it binds the grain's
+// `$DARUDE_HTTP_SOCKET` and forwards each connection to the app's port — the
+// mirror of egress (UDS→TCP instead of TCP→UDS). It binds `http.sock` only
+// once the app's port is up, so the platform's readiness signal (http.sock
+// appearing) tracks the app actually serving, just like a native grain.
+//
 // Usage:
-//   darude-egress-bridge --listen 127.0.0.1:3128 --uds /darude/run/egress.sock -- <cmd> [args...]
+//   darude-egress-bridge \
+//     [--listen 127.0.0.1:3128 --uds /darude/run/egress.sock] \
+//     [--http-sock /darude/run/http.sock --http-to 127.0.0.1:4096] \
+//     -- <cmd> [args...]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// PID of the supervised grain, published so the async-signal-safe
 /// handler can forward a termination signal to it. 0 = not yet spawned.
@@ -45,6 +57,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut listen = String::new();
     let mut uds = String::new();
+    let mut http_sock = String::new();
+    let mut http_to = String::new();
     let mut cmd: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -57,6 +71,14 @@ fn main() {
                 uds = args.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
             }
+            "--http-sock" => {
+                http_sock = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--http-to" => {
+                http_to = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
             "--" => {
                 cmd = args[i + 1..].to_vec();
                 break;
@@ -67,32 +89,39 @@ fn main() {
             }
         }
     }
-    if listen.is_empty() || uds.is_empty() || cmd.is_empty() {
+    let egress = !listen.is_empty() || !uds.is_empty();
+    let ingress = !http_sock.is_empty() || !http_to.is_empty();
+    if cmd.is_empty()
+        || (egress && (listen.is_empty() || uds.is_empty()))
+        || (ingress && (http_sock.is_empty() || http_to.is_empty()))
+    {
         eprintln!(
-            "usage: darude-egress-bridge --listen 127.0.0.1:PORT --uds PATH -- CMD [ARGS...]"
+            "usage: darude-egress-bridge \
+             [--listen 127.0.0.1:PORT --uds PATH] \
+             [--http-sock PATH --http-to 127.0.0.1:PORT] -- CMD [ARGS...]"
         );
         std::process::exit(2);
     }
 
-    // 1. Bring up loopback in the (empty) netns. Best-effort: the grain
-    //    image always carries /sbin/ip (the workspace binds /usr ro),
-    //    and a no-egress sibling grain does the same in its start.sh.
-    //    If it's already up (or ip is missing), the bind below will
-    //    surface the real problem.
-    bring_up_lo();
+    // 1. Bring up loopback in the (empty) netns. Best-effort: needed for the
+    //    egress listener and the ingress→app dial on 127.0.0.1. Under gVisor
+    //    (--network=none) lo is already up; if it's already up (or `ip` is
+    //    missing) a later bind/connect surfaces the real problem.
+    if egress || ingress {
+        bring_up_lo();
+    }
 
-    // 2. Bind the proxy-facing TCP listener *before* spawning the grain,
-    //    so the grain never races a not-yet-ready proxy endpoint.
-    let listener = match TcpListener::bind(&listen) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("egress-bridge: cannot bind {listen}: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    // 3. Accept loop: splice each TCP connection to the egress UDS.
-    {
+    // 2. Egress: bind the proxy-facing TCP listener *before* spawning the
+    //    grain, so the grain never races a not-yet-ready proxy endpoint, then
+    //    splice each accepted TCP connection to the egress UDS.
+    if egress {
+        let listener = match TcpListener::bind(&listen) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("egress-bridge: cannot bind {listen}: {e}");
+                std::process::exit(1);
+            }
+        };
         let uds = uds.clone();
         thread::spawn(move || {
             for conn in listener.incoming() {
@@ -124,6 +153,17 @@ fn main() {
             std::process::exit(127);
         }
     };
+
+    // 4b. Ingress: once the app's port is up, bind the grain's http.sock and
+    //     forward each connection to it. Binding only after the app is
+    //     serving means the platform's readiness signal (http.sock appearing)
+    //     tracks the app — exactly as a native grain that binds http.sock
+    //     when it's ready.
+    if ingress {
+        let http_sock = http_sock.clone();
+        let http_to = http_to.clone();
+        thread::spawn(move || serve_ingress(&http_sock, &http_to));
+    }
 
     // 5. Relay termination signals to the grain. The bridge is PID 1 in
     //    the grain's pid namespace, where the kernel applies no default
@@ -193,38 +233,122 @@ fn bring_up_lo() {
     eprintln!("egress-bridge: warning: could not bring up lo; 127.0.0.1 may be unreachable");
 }
 
-/// Pump bytes both ways between an accepted TCP connection (the grain's
-/// HTTP-proxy client) and the per-grain egress UDS (platformd's proxy).
-/// When either direction reaches EOF we shut down both sockets, so the
-/// opposite pump's blocking `read` returns and neither thread leaks.
+/// Egress: pump bytes both ways between an accepted TCP connection (the
+/// grain's HTTP-proxy client) and the per-grain egress UDS (platformd's
+/// proxy).
 fn splice(tcp: TcpStream, uds_path: &str) {
     let unix = match UnixStream::connect(uds_path) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("egress-bridge: cannot reach egress proxy at {uds_path}: {e}");
-            let _ = tcp.shutdown(std::net::Shutdown::Both);
+            let _ = tcp.shutdown(Shutdown::Both);
             return;
         }
     };
-    // Each side needs a read handle, a write handle, and a spare clone
-    // used purely to force the *other* direction's read to unblock.
-    let (Ok(tcp_r), Ok(tcp_sd), Ok(unix_r), Ok(unix_sd)) =
-        (tcp.try_clone(), tcp.try_clone(), unix.try_clone(), unix.try_clone())
-    else {
+    splice_duplex(tcp, unix);
+}
+
+/// A bidirectional byte stream we can clone (for the read/write split) and
+/// half-close. Both `TcpStream` and `UnixStream` provide these inherently;
+/// the trait lets `splice_duplex` work over either, in either direction.
+trait Duplex: Read + Write + Send + Sized + 'static {
+    fn dup(&self) -> std::io::Result<Self>;
+    fn shut(&self, how: Shutdown) -> std::io::Result<()>;
+}
+impl Duplex for TcpStream {
+    fn dup(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn shut(&self, how: Shutdown) -> std::io::Result<()> {
+        self.shutdown(how)
+    }
+}
+impl Duplex for UnixStream {
+    fn dup(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn shut(&self, how: Shutdown) -> std::io::Result<()> {
+        self.shutdown(how)
+    }
+}
+
+/// Pump bytes both ways between two connected streams. When either direction
+/// reaches EOF we shut down both, so the opposite pump's blocking `read`
+/// returns and neither thread leaks.
+fn splice_duplex<A: Duplex, B: Duplex>(a: A, b: B) {
+    // Each side needs a read handle, a write handle, and a spare clone used
+    // purely to force the *other* direction's read to unblock.
+    let (Ok(a_r), Ok(a_sd), Ok(b_r), Ok(b_sd)) = (a.dup(), a.dup(), b.dup(), b.dup()) else {
         return;
     };
-    let mut tcp_w = tcp;
-    let mut unix_w = unix;
+    let mut a_w = a;
+    let mut b_w = b;
 
     let up = thread::spawn(move || {
-        pump(tcp_r, &mut unix_w);
-        let _ = unix_w.shutdown(std::net::Shutdown::Write);
-        let _ = tcp_sd.shutdown(std::net::Shutdown::Read);
+        pump(a_r, &mut b_w);
+        let _ = b_w.shut(Shutdown::Write);
+        let _ = a_sd.shut(Shutdown::Read);
     });
-    pump(unix_r, &mut tcp_w);
-    let _ = tcp_w.shutdown(std::net::Shutdown::Write);
-    let _ = unix_sd.shutdown(std::net::Shutdown::Read);
+    pump(b_r, &mut a_w);
+    let _ = a_w.shut(Shutdown::Write);
+    let _ = b_sd.shut(Shutdown::Read);
     let _ = up.join();
+}
+
+/// Ingress: wait for the app's TCP port to come up, then bind the grain's
+/// `http.sock` and forward each accepted UDS connection to the app. Binding
+/// only after the port is reachable makes `http.sock` (the platform's
+/// readiness signal) appear when the app is actually serving.
+fn serve_ingress(sock_path: &str, tcp_addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while TcpStream::connect(tcp_addr).is_err() {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "egress-bridge: app {tcp_addr} not up after 120s; binding {sock_path} anyway"
+            );
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Clear any stale socket from a previous run so bind() doesn't EADDRINUSE.
+    let _ = std::fs::remove_file(sock_path);
+    let listener = match UnixListener::bind(sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("egress-bridge: cannot bind http.sock {sock_path}: {e}");
+            return;
+        }
+    };
+    for conn in listener.incoming() {
+        let uds = match conn {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("egress-bridge: http.sock accept failed: {e}");
+                continue;
+            }
+        };
+        let to = tcp_addr.to_string();
+        thread::spawn(move || ingress_one(uds, &to));
+    }
+}
+
+/// Forward one ingress connection (a request from platformd's reverse proxy
+/// on `http.sock`) to the app's TCP port, with a brief dial retry in case the
+/// app is still warming up.
+fn ingress_one(uds: UnixStream, tcp_addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tcp = loop {
+        match TcpStream::connect(tcp_addr) {
+            Ok(t) => break t,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                eprintln!("egress-bridge: ingress dial {tcp_addr}: {e}");
+                let _ = uds.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    };
+    splice_duplex(uds, tcp);
 }
 
 fn pump<R: Read, W: Write>(mut from: R, to: &mut W) {
@@ -239,5 +363,35 @@ fn pump<R: Read, W: Write>(mut from: R, to: &mut W) {
                 let _ = to.flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The bidirectional splice underpins both egress (TCP↔UDS) and ingress
+    // (UDS↔TCP). Exercise it over two UnixStream pairs: bytes written to one
+    // external end must appear at the other, in both directions, and closing
+    // an end must tear the splice down (so the thread joins).
+    #[test]
+    fn splice_duplex_pumps_both_ways() {
+        let (mut ext_a, a) = UnixStream::pair().unwrap();
+        let (b, mut ext_b) = UnixStream::pair().unwrap();
+        let h = thread::spawn(move || splice_duplex(a, b));
+
+        ext_a.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        ext_b.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+
+        ext_b.write_all(b"pong").unwrap();
+        let mut buf2 = [0u8; 4];
+        ext_a.read_exact(&mut buf2).unwrap();
+        assert_eq!(&buf2, b"pong");
+
+        drop(ext_a);
+        drop(ext_b);
+        h.join().unwrap();
     }
 }

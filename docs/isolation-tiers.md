@@ -4,12 +4,13 @@
 was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/` (raw
 `--host-uds` + capnp-rpc mechanics) and
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
-+ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All nine
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All ten
 build-order steps are wired and tested — control plane (1–2), launcher and
 resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
-proxied egress (7), rootless runsc (8), and cgroup-v2 limit enforcement (9).
-What's left is the operational rollout: provision runsc in dev/CI, exercise the
-catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
+proxied egress (7), rootless runsc (8), cgroup-v2 limit enforcement (9), and
+single-OCI-image packaging (10). What's left is the operational rollout:
+provision runsc (plus `skopeo`/`umoci` for image packaging) in dev/CI, exercise
+the catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
 
 ## Motivation
 
@@ -53,10 +54,18 @@ resolve}`):
 | | `Binary` | `Image` (single) | `Compose` (multi) |
 | --- | --- | --- | --- |
 | **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ⏳ | `PodmanCrun` ✅ |
-| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ⏳ | `PodmanRunsc` ⏳ |
+| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ✅ | `PodmanRunsc` ⏳ |
 
 ✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
-wired" error (single-image launch and compose-under-gVisor are follow-ups).
+wired" error (single-image *host-kernel* `Crun` and compose-under-gVisor
+`PodmanRunsc` are follow-ups). Single-image **under gVisor** (`Runsc`) is now
+wired: a `runtime: image` grain's OCI image is pulled + unpacked to a shared,
+digest-cached rootfs (`stage_image_rootfs`), launched read-only behind a runsc
+overlay (`gvisor_oci_spec_image` + `--overlay2=root:memory`), with only the run
++ state dirs bound in. Proxied **egress** works via a statically linked (musl)
+`darude-egress-bridge` bound into the image as the entrypoint (the glibc bridge
+can't be assumed to run in a foreign rootfs) — same mediated, audited per-grain
+proxy as every other tier.
 
 The key properties: **nothing an author controls picks the trust class, and
 nothing the admin controls picks the packaging** — the admin grants
@@ -118,8 +127,11 @@ At spawn the supervisor derives the two axes and calls the pure
 then dispatches on the concrete `Runtime`:
 
 ```rust
-// Author axis (manifest): compose => multi-container, else a single binary.
-let packaging = if is_compose { Packaging::Compose } else { Packaging::Binary };
+// Author axis (manifest): compose => multi-container, image => single OCI
+// image, else a single host binary.
+let packaging = if is_compose { Packaging::Compose }
+                else if is_image { Packaging::Image }
+                else { Packaging::Binary };
 
 // Admin axis: default gVisor when the rollout gate is on, else legacy
 // HostKernel for everything (byte-for-byte unchanged). Fail safe:
@@ -135,7 +147,9 @@ let class = if default_isolation_gvisor {
 match resolve(class, packaging) {
     Runtime::Bwrap       => /* build_bwrap_argv + bwrap          (wired) */,
     Runtime::PodmanCrun  => /* build_bwrap_argv + podman unshare (wired) */,
-    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired) */,
+    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired:
+                              binary rootfs over host /usr, OR an unpacked
+                              image rootfs for Packaging::Image) */,
     Runtime::Crun        => /* refuse: single-image host-kernel not yet wired */,
     Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired   */,
 }
@@ -271,7 +285,12 @@ it.
    grain's end-to-end TLS. Unit-tested (`gvisor_spec_egress_binds_host_trust_store`)
    and proven end-to-end by `scripts/e2e-gvisor-rs.sh` (the real web-fetch grain
    reaches ready under runsc inside its bridge, handshakes, and its bundle wires
-   bridge → egress.sock → `/etc/ssl`).
+   bridge → egress.sock → `/etc/ssl`). The bridge is a single **static (musl)**
+   binary shared by every tier (it must run inside an image rootfs too; a static
+   link also runs over host /usr, so binary/bwrap grains use the same artifact)
+   — built by `scripts/build-egress-bridge-static.sh`, wired into `pnpm build` /
+   `dev-setup.sh` / CI; the supervisor refuses any bridged grain loudly if it's
+   missing.
 8. ✅ Rootless runsc — the supervisor derives `--rootless` from platformd's
    effective uid (non-root → on; `DARUDE_RUNSC_ROOTLESS` overrides), so runsc
    remaps into an unprivileged userns via a single-uid `/proc/self/uid_map` (no
@@ -291,8 +310,66 @@ it.
    enforcement is gVisor's contract on a delegated cgroup-v2 host (not the CI
    container, whose cgroup layout is incomplete).
 
-With 1–9 done the gVisor tier runs the real catalog, mediates egress, runs
-rootless, and enforces limits where the host allows — the remaining work is the
-operational rollout: provision runsc in dev/CI, exercise the catalog under
-gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
+10. ✅ Image packaging under gVisor (`(Gvisor, Image) → Runsc`) — a
+    `runtime: image` manifest variant (`RuntimeSpec::Image { image, archive,
+    command, port }`), `Packaging::Image` selection, `stage_image_rootfs`
+    (`skopeo copy` → **digest-verify against the pin** → `umoci unpack`, cached
+    at `<data>/runsc/images/<digest>/` and shared read-only), and
+    `gvisor_oci_spec_image` (image rootfs as root,
+    overlay-writable via `--overlay2=root:memory`, no host `/usr`/workspace
+    binds, `HOME`/XDG → the persistent state dir). Unit-tested
+    (`parses_image_runtime`, `image_spec_*`, `runsc_flags_realize_the_isolation_model`).
+    **Proxied egress works:** the shared static grain bridge (step 7) is bound
+    into the image and run as the entrypoint, so an image grain reaches the
+    network only through the same mediated, audited per-grain proxy as every
+    other tier — the image carries its own CA trust store, so no host `/etc` is
+    bound. **HTTP ingress works:** a foreign app
+    that serves HTTP on a TCP port (declared as `runtime.port`) doesn't bind
+    `$DARUDE_HTTP_SOCKET` itself, so the same bridge — extended with an
+    `--http-sock`/`--http-to` mode (the mirror of egress: UDS→TCP) — binds the
+    socket and forwards to the app's port, binding it only once the app's port
+    is up so the readiness signal tracks the app. One bridge process (PID 1)
+    carries egress, ingress, and signal relay. Unit-tested
+    (`splice_duplex_pumps_both_ways`).
+
+    **Install model — local archive by default, no control-plane egress.** The
+    image bytes come from `runtime.archive` (a path under the app dir to an OCI
+    archive/layout that ships with the app); `stage_image_rootfs` copies from
+    there, so the control plane makes *no* outbound connection — the
+    single-node, air-gap-friendly path. A registry pull of `image` is the
+    fallback, **off by default** (it gives the control plane ambient egress,
+    outside the per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`
+    (proxying that pull is a follow-up). Either way the staged manifest digest
+    is **verified against the `@sha256:` pin, fail-closed** — so we run exactly
+    the bytes the manifest names (the identity an admin grants a tier against),
+    regardless of source. Unit-tested (`oci_copy_source_picks_transport_by_kind`,
+    `read_oci_index_digest_reads_manifest_digest`).
+
+    **Uploading a package.** `POST /api/apps/upload` (admin-only) takes a
+    tar(.gz) of the app dir — `darude.app.yaml` + the `runtime.archive` image +
+    any state templates at the tar root. The body is streamed to disk (a
+    multi-GB image doesn't buffer in memory), extracted into the platform's
+    **data dir** (`<data>/packages/<id>/`, which the control plane owns and can
+    write — unlike the possibly read-only workspace), and installed via
+    `install_app_external`, which is restricted to self-contained **image**
+    packages (a `command`/`compose` grain resolves files relative to the
+    workspace, so it stays in-tree). So a package + its image install in one
+    upload, with no registry and no workspace write. Unit-tested
+    (`external_install_requires_image_grains`).
+
+    **Proven end-to-end** by `scripts/e2e-gvisor-rs.sh`: it builds a real local
+    OCI image (umoci, no registry) from a static busybox httpd, **uploads the
+    package as a tarball** to `/api/apps/upload`, and asserts it installs
+    (external, image-only), stages from the archive + digest-verifies, reaches
+    ready under runsc, its bundle has the image-rootfs shape + unified bridge,
+    and a live request through `http.sock` is served by busybox inside the
+    image. **Remaining for a useful image grain:** reading the image's own
+    CMD/WORKDIR (the manifest states argv + port explicitly for now).
+    Devcontainer-as-image build is a further follow-up.
+
+With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
+rootless, enforces limits where the host allows, and launches self-contained
+OCI images — the remaining work is the operational rollout: provision runsc
+(and `skopeo`/`umoci`) in dev/CI, exercise the catalog under gVisor, then flip
+`DARUDE_DEFAULT_ISOLATION=gvisor`.
 ```

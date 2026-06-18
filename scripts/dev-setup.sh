@@ -175,6 +175,15 @@ if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   echo "dev-setup: building workspace (release)..."
   (cd platformd-rs && cargo build --release --bin platformd --bins) \
     || die "cargo build"
+  # The static grain bridge (egress + image ingress). Now a single artifact
+  # used by *every* egress grain — the agent's providers/search/fetch
+  # included — so build it as part of the normal build. The script adds the
+  # musl target if needed. A failure here isn't fatal (the supervisor errors
+  # loudly per-grain if the bridge is missing), but warn clearly.
+  echo "dev-setup: building static grain bridge (egress + image ingress)..."
+  bash "$ROOT/scripts/build-egress-bridge-static.sh" >/dev/null 2>&1 \
+    && echo "dev-setup: built static grain bridge" \
+    || echo "dev-setup: WARNING: static grain bridge build failed — egress grains will fail to launch until 'scripts/build-egress-bridge-static.sh' succeeds"
 fi
 [ -x "$BIN" ] || die "platformd binary missing at $BIN"
 

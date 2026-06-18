@@ -6,9 +6,11 @@
 #   - System packages: build toolchain, libs, sandboxing tools,
 #     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist),
 #     PostgreSQL (miniflux's bundled datastore), curl / git / unzip /
-#     xxd / socat / bubblewrap / capnp.
+#     xxd / socat / bubblewrap / capnp / skopeo.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
 #     gVisor release bucket (sha512-verified), into /usr/local/bin.
+#   - umoci — unpacks OCI images for the `runtime: image` packaging
+#     (skopeo pulls, umoci unpacks) — release binary into /usr/local/bin.
 #   - Rust via rustup, then `rustup show` to pin whatever the
 #     workspace's rust-toolchain.toml asks for.
 #   - The real `yarn` (the JS package manager) via corepack —
@@ -57,7 +59,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc socat postgres java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc skopeo umoci socat postgres java python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -99,6 +101,8 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   socat \
   bubblewrap \
   capnproto \
+  skopeo \
+  busybox-static \
   postgresql \
   openjdk-8-jre-headless \
   python3 \
@@ -121,6 +125,30 @@ else
   need_sudo install -m 0755 "$TMP_RUNSC/runsc" /usr/local/bin/runsc
   rm -rf "$TMP_RUNSC"
   note "$(runsc --version | sed -n 1p)"
+fi
+
+# umoci — unpacks an OCI image to a rootfs for the `runtime: image` packaging
+# (skopeo, an apt package above, pulls the image; umoci unpacks it; see
+# stage_image_rootfs). Not an apt package; a static release binary.
+step "umoci (OCI image unpack)"
+if have umoci; then
+  note "$(umoci --version | sed -n 1p) already installed; skipping."
+else
+  case "$(uname -m)" in
+    x86_64) UMOCI_ARCH=amd64 ;;
+    aarch64) UMOCI_ARCH=arm64 ;;
+    *) UMOCI_ARCH="" ;;
+  esac
+  if [ -n "$UMOCI_ARCH" ]; then
+    TMP_UMOCI=$(mktemp -d)
+    curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.${UMOCI_ARCH}" \
+      -o "$TMP_UMOCI/umoci"
+    need_sudo install -m 0755 "$TMP_UMOCI/umoci" /usr/local/bin/umoci
+    rm -rf "$TMP_UMOCI"
+    note "$(umoci --version | sed -n 1p)"
+  else
+    note "no umoci release for $(uname -m); skipping (image packaging unavailable)."
+  fi
 fi
 # Rootless runsc needs no extra packages: the supervisor runs it with
 # --rootless whenever platformd is non-root, which uses a single-uid
@@ -192,6 +220,13 @@ note "rustup: $(rustup --version)"
 # of whatever channel the workspace pins.
 ( cd "$(dirname "$0")/../platformd-rs" && rustup show >/dev/null )
 note "rustc:  $(rustc --version)"
+
+# The musl target builds the statically linked egress bridge for the gVisor
+# image tier (a `runtime: image` grain carries its own libc, so it can't run
+# the glibc bridge; see scripts/build-egress-bridge-static.sh). Pure-Rust
+# static link — no system musl-gcc needed.
+rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 
 # --- corepack: yarn + pnpm --------------------------------------
 

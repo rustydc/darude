@@ -456,6 +456,7 @@ impl Supervisor {
         // `podman unshare -- bwrap …` (podman owns the userns; bwrap
         // still does mount/pid confinement) — see the spawn below.
         let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
+        let is_image = matches!(grain.runtime, crate::manifest::RuntimeSpec::Image { .. });
         // Egress shape:
         //   - no egress      → empty netns, no proxy
         //   - proxied egress → empty netns; the grain reaches the network
@@ -466,6 +467,7 @@ impl Supervisor {
         //     container networking; funneling that through a 127.0.0.1
         //     HTTP proxy isn't meaningful, so they keep host net for now
         //     (a documented residual — see README egress caveats).
+        // Binary and image grains both take the proxied path.
         let proxied_egress = egress && !is_compose;
         let host_egress = egress && is_compose;
         let unshare_net = !host_egress;
@@ -484,10 +486,14 @@ impl Supervisor {
         // whitelist-governed gVisor class.
         let packaging = if is_compose {
             Packaging::Compose
+        } else if is_image {
+            // A `runtime: image` grain ships its own OCI image as the rootfs;
+            // it routes to the same direct-bundle runtime as Binary (Runsc
+            // under gVisor), never the compose path.
+            Packaging::Image
         } else {
-            // No single-image packaging is produced from manifests yet; a
-            // `command` grain is a single binary. (Image would route to the
-            // same direct-bundle runtime as Binary, never compose.)
+            // A `command` grain is a single host binary staged into a minimal
+            // rootfs over the bound host `/usr`.
             Packaging::Binary
         };
         let class = if std::env::var("DARUDE_DEFAULT_ISOLATION")
@@ -609,9 +615,40 @@ impl Supervisor {
         // binds its host path into /darude/bin. The inner grain command
         // is rewritten to reference the workspace under its in-sandbox
         // mount (/darude/workspace) since the builder only binds argv[0].
-        if proxied_egress {
-            let bridge_host =
-                format!("{workspace_str}/platformd-rs/target/release/darude-egress-bridge");
+        // The grain runs under `darude-egress-bridge` (as PID 1) when it needs
+        // proxied egress and/or platform-supplied HTTP ingress. Egress applies
+        // to any non-compose grain with egress. Ingress applies to image
+        // grains with http routes: a foreign app serves HTTP on a TCP port
+        // instead of binding $DARUDE_HTTP_SOCKET, so the bridge binds the
+        // socket and forwards to the app's port. (Binary/native grains bind
+        // http.sock themselves, so they never need the ingress side.)
+        let image_ingress = is_image && grain_has_http(&grain);
+        if image_ingress && grain.runtime.image_port().is_none() {
+            return Err(anyhow!(
+                "instance {}: image grain has http routes but no runtime.port \
+                 (the app's internal HTTP port to bridge http.sock to)",
+                row.id
+            ));
+        }
+        if proxied_egress || image_ingress {
+            // One static (musl) bridge for every grain. A static binary runs
+            // over the bound host /usr (binary/bwrap grains) and inside a
+            // foreign image rootfs alike, so packaging no longer selects a
+            // bridge — there's a single artifact, built by
+            // scripts/build-egress-bridge-static.sh.
+            let bridge_host = std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
+                format!(
+                    "{workspace_str}/platformd-rs/target/\
+                     x86_64-unknown-linux-musl/release/darude-egress-bridge"
+                )
+            });
+            if !std::path::Path::new(&bridge_host).exists() {
+                return Err(anyhow!(
+                    "instance {}: grain bridge not found at {bridge_host} — build it with \
+                     scripts/build-egress-bridge-static.sh (or set DARUDE_EGRESS_BRIDGE_STATIC)",
+                    row.id
+                ));
+            }
             let inner: Vec<String> = command
                 .into_iter()
                 .map(|c| match c.strip_prefix(&workspace_str) {
@@ -619,14 +656,25 @@ impl Supervisor {
                     None => c,
                 })
                 .collect();
-            let mut wrapped = vec![
-                bridge_host,
-                "--listen".to_string(),
-                format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
-                "--uds".to_string(),
-                format!("{run_base}/egress.sock"),
-                "--".to_string(),
-            ];
+            let mut wrapped = vec![bridge_host];
+            if proxied_egress {
+                wrapped.extend([
+                    "--listen".to_string(),
+                    format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
+                    "--uds".to_string(),
+                    format!("{run_base}/egress.sock"),
+                ]);
+            }
+            if image_ingress {
+                let port = grain.runtime.image_port().expect("checked above");
+                wrapped.extend([
+                    "--http-sock".to_string(),
+                    format!("{run_base}/http.sock"),
+                    "--http-to".to_string(),
+                    format!("127.0.0.1:{port}"),
+                ]);
+            }
+            wrapped.push("--".to_string());
             wrapped.extend(inner);
             command = wrapped;
         }
@@ -683,8 +731,15 @@ impl Supervisor {
             })
             .map_err(Into::into)
         };
+        // A local image archive (runtime.archive) resolved under the app dir —
+        // the egress-free source for stage_image_rootfs.
+        let image_archive_abs = grain
+            .runtime
+            .image_archive()
+            .map(|rel| self.workspace_root.join(&app_dir_rel).join(rel));
         let mut cmd = match runtime {
-            // gVisor, single container — staged rootfs + runsc.
+            // gVisor, single container — staged binary rootfs (over host /usr)
+            // or an unpacked image rootfs, then runsc.
             Runtime::Runsc => self.build_gvisor_command(
                 &row,
                 &command,
@@ -693,7 +748,9 @@ impl Supervisor {
                 &state_dir_spec,
                 &app_dir_rel,
                 &grain.runtime.binds().iter().map(PathBuf::from).collect::<Vec<_>>(),
-                proxied_egress,
+                proxied_egress || image_ingress,
+                grain.runtime.image(),
+                image_archive_abs.as_deref(),
             )?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
             // so the supervisor's host env doesn't reach the grain.
@@ -869,31 +926,65 @@ impl Supervisor {
         state_dir: &std::path::Path,
         app_dir_rel: &str,
         extra_readonly_binds: &[PathBuf],
-        proxied_egress: bool,
+        // The command is wrapped by `darude-egress-bridge` (argv[0] is the
+        // bridge host path) — true for proxied egress and/or image ingress.
+        // Binary grains only get this for egress, so it coincides with their
+        // proxied-egress flag.
+        bridged: bool,
+        image: Option<&str>,
+        image_archive: Option<&std::path::Path>,
     ) -> Result<tokio::process::Command> {
-        // Stage the bundle under the instance run dir: an (almost) empty
-        // readonly rootfs carrying only the merged-usr symlinks; everything
-        // else arrives as a bind mount (mirroring bwrap, which binds host
-        // /usr rather than staging a private copy).
+        // The bundle (config.json + the overlay upper) lives under the
+        // instance run dir; the rootfs depends on the packaging.
         let bundle = run_dir.join("oci-bundle");
-        let rootfs = bundle.join("rootfs");
         let _ = std::fs::remove_dir_all(&bundle);
         std::fs::create_dir_all(&bundle)?;
-        stage_usr_rootfs(&rootfs)
-            .with_context(|| format!("instance {}: stage gVisor rootfs", row.id))?;
 
-        let mut spec = gvisor_oci_spec(
-            rootfs,
-            command,
-            env,
-            &self.workspace_root,
-            run_dir,
-            state_dir,
-            app_dir_rel,
-            extra_readonly_binds,
-            proxied_egress,
-        )
-        .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+        // Packaging fork:
+        //  - Image: the unpacked image *is* the rootfs (its own /usr +
+        //    toolchain), shared read-only across instances and made writable
+        //    by a runsc overlay. Nothing of the host filesystem is bound in.
+        //  - Binary: an (almost) empty readonly rootfs carrying only the
+        //    merged-usr symlinks; host /usr + workspace + the grain binary
+        //    arrive as bind mounts (mirroring bwrap).
+        let (mut spec, overlay) = if let Some(image) = image {
+            let rootfs = self
+                .stage_image_rootfs(image, image_archive)
+                .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+            let spec = gvisor_oci_spec_image(
+                rootfs,
+                command,
+                env,
+                run_dir,
+                state_dir,
+                extra_readonly_binds,
+                bridged,
+            )
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+            let overlay =
+                std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
+            (spec, overlay)
+        } else {
+            let rootfs = bundle.join("rootfs");
+            stage_usr_rootfs(&rootfs)
+                .with_context(|| format!("instance {}: stage gVisor rootfs", row.id))?;
+            let spec = gvisor_oci_spec(
+                rootfs,
+                command,
+                env,
+                &self.workspace_root,
+                run_dir,
+                state_dir,
+                app_dir_rel,
+                extra_readonly_binds,
+                // Binary grains are only bridged for egress, so `bridged`
+                // coincides with the proxied-egress flag the binary spec wants
+                // (it binds the host trust store for the bridge's TLS).
+                bridged,
+            )
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+            (spec, "none".to_string())
+        };
 
         let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
         let state_root = self.data_dir.join("runsc").to_string_lossy().into_owned();
@@ -938,7 +1029,7 @@ impl Supervisor {
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
         let mut c = tokio::process::Command::new(&runsc);
-        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless));
+        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay));
         c.arg("run")
             .arg(format!("--bundle={}", bundle.display()))
             .arg(format!("grain-{}", row.id));
@@ -947,6 +1038,119 @@ impl Supervisor {
         // the runsc process itself for hygiene.
         c.env_clear();
         Ok(c)
+    }
+
+    /// Stage an OCI image to a flat rootfs, cached by digest and shared
+    /// read-only by every instance of that image (a runsc overlay gives each
+    /// instance a writable upper, so the cached tree is never mutated).
+    /// Rootless and daemonless: `skopeo` copies the image into an oci-layout
+    /// dir, the staged manifest digest is **verified** against the pinned
+    /// `@sha256:` (fail-closed), then `umoci` unpacks it to a rootfs. The
+    /// cache lives at `<data>/runsc/images/<digest>/rootfs`; a present
+    /// `rootfs` is a hit.
+    ///
+    /// The source is `archive` when set — a local OCI archive/layout that
+    /// ships with the app, so the control plane makes **no** outbound
+    /// connection (the preferred, egress-free path). When `archive` is
+    /// `None` the platform falls back to a registry pull of `image`, which is
+    /// off by default (it gives the control plane ambient egress, outside the
+    /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
+    /// Mediating that pull through the forward proxy is a follow-up.
+    fn stage_image_rootfs(&self, image: &str, archive: Option<&std::path::Path>) -> Result<PathBuf> {
+        // Digest-pinned refs (`repo@sha256:…`) are the contract: the digest
+        // is a stable cache key, the verification target, *and* the
+        // trust-class grant key. Refuse an un-pinned ref rather than cache by
+        // a mutable tag.
+        let digest = image.rsplit_once('@').map(|(_, d)| d).ok_or_else(|| {
+            anyhow!("image ref must be digest-pinned (repo@sha256:…): `{image}`")
+        })?;
+        let safe: String = digest
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let images_dir = self.data_dir.join("runsc").join("images");
+        let dir = images_dir.join(&safe);
+        let rootfs = dir.join("rootfs");
+        if rootfs.exists() {
+            return Ok(rootfs); // cache hit
+        }
+        std::fs::create_dir_all(&images_dir)?;
+        // Stage into a temp dir, then rename into place, so a crash mid-stage
+        // never leaves a half-rootfs the cache-hit check would trust.
+        let tmp = images_dir.join(format!(".staging-{safe}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+
+        let skopeo = std::env::var("DARUDE_SKOPEO").unwrap_or_else(|_| "skopeo".into());
+        let umoci = std::env::var("DARUDE_UMOCI").unwrap_or_else(|_| "umoci".into());
+        let oci_layout = tmp.join("oci");
+
+        // Where the bytes come from: a local archive (egress-free) or, opt-in,
+        // a registry pull.
+        let src = match archive {
+            Some(p) => {
+                if !p.exists() {
+                    return Err(anyhow!(
+                        "instance image archive not found: {} (runtime.archive)",
+                        p.display()
+                    ));
+                }
+                oci_copy_source(p)
+            }
+            None => {
+                let allow = std::env::var("DARUDE_ALLOW_REGISTRY_PULL")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if !allow {
+                    return Err(anyhow!(
+                        "image `{image}` has no local archive and registry pull is disabled — \
+                         ship the bytes via runtime.archive, or set DARUDE_ALLOW_REGISTRY_PULL=1 \
+                         (note: a pull gives the control plane ambient egress, unproxied)"
+                    ));
+                }
+                format!("docker://{image}")
+            }
+        };
+
+        let st = std::process::Command::new(&skopeo)
+            .arg("copy")
+            .arg(&src)
+            .arg(format!("oci:{}:img", oci_layout.display()))
+            .status()
+            .with_context(|| format!("running `{skopeo} copy {src}` (is skopeo installed?)"))?;
+        if !st.success() {
+            return Err(anyhow!("skopeo copy of {src} failed ({st})"));
+        }
+
+        // Integrity: the staged image's manifest digest must equal the pin,
+        // whatever the source. This is what makes a local archive (or an
+        // unproxied pull) safe — we run exactly the bytes the manifest names,
+        // the same identity an admin grants a privileged tier against.
+        let got = read_oci_index_digest(&oci_layout)
+            .with_context(|| "reading staged OCI index digest")?;
+        if got != digest {
+            return Err(anyhow!(
+                "image digest mismatch: manifest pins `{digest}` but the staged image is `{got}` \
+                 (source: {src})"
+            ));
+        }
+
+        let st = std::process::Command::new(&umoci)
+            .arg("unpack")
+            .arg("--rootless")
+            .arg("--image")
+            .arg(format!("{}:img", oci_layout.display()))
+            .arg(tmp.join("unpacked"))
+            .status()
+            .with_context(|| format!("running `{umoci} unpack` (is umoci installed?)"))?;
+        if !st.success() {
+            return Err(anyhow!("umoci unpack of {image} failed ({st})"));
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
+            .with_context(|| "moving unpacked image rootfs into the cache")?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(rootfs)
     }
 
     /// User-initiated stop: SIGTERM the running child so the reap task
@@ -1601,6 +1805,9 @@ fn gvisor_oci_spec(
 
     Ok(OciGrainSpec {
         rootfs,
+        // Binary grains write only to the bound state/run dirs; the staged
+        // rootfs stays readonly (no overlay).
+        root_readonly: true,
         command: argv,
         env,
         binds,
@@ -1617,6 +1824,143 @@ fn gvisor_oci_spec(
         // instance id + runtime cgroup probe).
         cgroups_path: None,
     })
+}
+
+/// Build the OCI spec for an **image** grain (the `Image` packaging shape).
+/// The unpacked image *is* the rootfs (its own `/usr` + toolchain), so —
+/// unlike `gvisor_oci_spec` — nothing of the host is bound in: no host `/usr`,
+/// no workspace, no `$PATH` resolution or `/darude/bin` rewrite of argv[0]
+/// (the binary lives in the image and runs verbatim). Only the platform's run
+/// and state dirs are bound writable: the run dir carries `session.sock` /
+/// `http.sock` (the grain ABI), and the state dir is the grain's persistent
+/// private storage and `HOME`, so an app's caches/config survive restarts even
+/// though the image root is overlay-ephemeral. Pure but for the bind-source
+/// existence check.
+fn gvisor_oci_spec_image(
+    rootfs: PathBuf,
+    command: &[String],
+    env: &[(String, String)],
+    run_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    extra_readonly_binds: &[PathBuf],
+    bridged: bool,
+) -> std::result::Result<OciGrainSpec, String> {
+    if command.is_empty() {
+        return Err(
+            "image runtime requires an explicit command (image CMD/Entrypoint is not read yet)"
+                .into(),
+        );
+    }
+
+    let mut binds = vec![
+        OciBind { source: run_dir.to_path_buf(), destination: "/darude/run".into(), readonly: false },
+        OciBind {
+            source: state_dir.to_path_buf(),
+            destination: "/darude/state".into(),
+            readonly: false,
+        },
+    ];
+
+    // A bridged image grain (proxied egress and/or http ingress) is launched
+    // under the static bridge: the spawn path has already wrapped argv as
+    // `[<bridge-host-path>, <bridge flags…>, --, <image cmd>…]`. The bridge is
+    // a host binary, so bind it into the image at /darude/bin and rewrite
+    // argv[0] to that in-sandbox path; the *inner* command (after `--`) stays
+    // an image path, run by the bridge via the image's own PATH. (An unbridged
+    // image runs its argv verbatim — argv[0] lives in the image, nothing of
+    // the host is bound.)
+    let mut argv = command.to_vec();
+    if bridged {
+        let in_bin = "/darude/bin/darude-egress-bridge";
+        binds.push(OciBind {
+            source: PathBuf::from(&argv[0]),
+            destination: in_bin.to_string(),
+            readonly: true,
+        });
+        argv[0] = in_bin.to_string();
+    }
+    // Manifest `binds` (extra host paths) — read-only at their real path,
+    // skipping any missing (an OCI bind of a nonexistent source fails launch).
+    for p in extra_readonly_binds {
+        if p.is_absolute() && p.exists() {
+            binds.push(OciBind {
+                source: p.to_path_buf(),
+                destination: p.to_string_lossy().into_owned(),
+                readonly: true,
+            });
+        }
+    }
+
+    // The image provides its own PATH/toolchain, so don't impose the
+    // binary-grain defaults. Just ensure HOME + the XDG caches resolve to the
+    // persistent state dir (installs/config survive the ephemeral root
+    // overlay), and default a conventional PATH only if the manifest set none
+    // (OCI needs one to resolve a bare argv[0] like `opencode`).
+    let mut env = env.to_vec();
+    let mut ensure = |env: &mut Vec<(String, String)>, k: &str, v: &str| {
+        if !env.iter().any(|(ek, _)| ek == k) {
+            env.push((k.to_string(), v.to_string()));
+        }
+    };
+    ensure(&mut env, "HOME", "/darude/state");
+    ensure(&mut env, "XDG_CACHE_HOME", "/darude/state/cache");
+    ensure(&mut env, "XDG_DATA_HOME", "/darude/state/data");
+    ensure(&mut env, "XDG_CONFIG_HOME", "/darude/state/config");
+    ensure(
+        &mut env,
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
+
+    Ok(OciGrainSpec {
+        rootfs,
+        // The shared image rootfs stays pristine; a runsc overlay backs in-image
+        // writes (see `runsc_global_flags`' `overlay`).
+        root_readonly: false,
+        command: argv,
+        env,
+        binds,
+        // Run from the grain's persistent state (also HOME); the image's own
+        // WORKDIR isn't read yet.
+        cwd: "/darude/state".into(),
+        limits: OciResourceLimits {
+            // Heavier than a binary grain: an image bundles a dev toolchain
+            // (compilers, language servers) that builds and runs code.
+            memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            pids: Some(2048),
+            ..Default::default()
+        },
+        cgroups_path: None,
+    })
+}
+
+/// The skopeo source string for a local image: an OCI layout *directory* is
+/// `oci:<path>`, a *file* (a `.tar` archive) is `oci-archive:<path>`. Both are
+/// copied into a fresh layout we can verify + unpack.
+fn oci_copy_source(path: &std::path::Path) -> String {
+    if path.is_dir() {
+        format!("oci:{}", path.display())
+    } else {
+        format!("oci-archive:{}", path.display())
+    }
+}
+
+/// Read the image manifest digest from a staged OCI layout's `index.json`.
+/// That digest is exactly what `repo@sha256:<digest>` names, so comparing it
+/// to the manifest pin verifies we run the named bytes. Errors if the index is
+/// missing/malformed or carries no manifest.
+fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
+    let index = layout_dir.join("index.json");
+    let bytes = std::fs::read(&index)
+        .with_context(|| format!("read {}", index.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", index.display()))?;
+    v.get("manifests")
+        .and_then(|m| m.get(0))
+        .and_then(|m| m.get("digest"))
+        .and_then(|d| d.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("no manifest digest in {}", index.display()))
 }
 
 /// Decide whether the gVisor tier can *enforce* the OCI resource limits, and
@@ -1873,6 +2217,161 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("empty command"), "got: {err}");
+    }
+
+    // ---- gVisor OCI spec derivation (image packaging) -----------------
+
+    fn ispec(command: &[&str], binds: &[&str]) -> OciGrainSpec {
+        ispec_egress(command, binds, false)
+    }
+
+    fn ispec_egress(command: &[&str], binds: &[&str], proxied_egress: bool) -> OciGrainSpec {
+        gvisor_oci_spec_image(
+            PathBuf::from("/cache/images/sha256-abc/rootfs"),
+            &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
+            std::path::Path::new("/data/run"),
+            std::path::Path::new("/data/state"),
+            &binds.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            proxied_egress,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn image_spec_binds_only_run_and_state() {
+        let spec = ispec(&["opencode", "serve"], &[]);
+        // The image *is* the rootfs: no host /usr, no workspace, no
+        // /darude/bin staging of argv[0] (it runs verbatim).
+        assert!(bind_to(&spec, "/usr").is_none(), "image carries its own /usr");
+        assert!(bind_to(&spec, "/darude/workspace").is_none(), "no workspace bind");
+        assert!(bind_to(&spec, "/darude/bin/opencode").is_none(), "no argv0 staging");
+        assert_eq!(spec.command, vec!["opencode".to_string(), "serve".to_string()]);
+        // Only run + state are bound, both writable.
+        assert!(!bind_to(&spec, "/darude/run").unwrap().readonly);
+        assert!(!bind_to(&spec, "/darude/state").unwrap().readonly);
+        assert_eq!(spec.rootfs, PathBuf::from("/cache/images/sha256-abc/rootfs"));
+    }
+
+    #[test]
+    fn image_spec_root_is_overlay_writable() {
+        // The shared image rootfs is never mutated: the OCI root is writable
+        // via a runsc overlay, so root_readonly is false (a binary grain's is
+        // true).
+        let spec = ispec(&["opencode"], &[]);
+        assert!(!spec.root_readonly, "image root is overlay-writable");
+        let cfg = darude_sandbox::build_oci_config(&spec);
+        assert_eq!(cfg["root"]["readonly"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn image_spec_points_home_and_caches_at_state() {
+        // Persistent caches/config land in the bound state dir so they survive
+        // the ephemeral root overlay across restarts.
+        let spec = ispec(&["opencode"], &[]);
+        let get = |k: &str| spec.env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
+        assert_eq!(get("HOME").as_deref(), Some("/darude/state"));
+        assert_eq!(get("XDG_CACHE_HOME").as_deref(), Some("/darude/state/cache"));
+        assert!(get("PATH").is_some(), "a PATH is defaulted for bare argv0");
+        assert_eq!(spec.cwd, "/darude/state");
+    }
+
+    #[test]
+    fn image_spec_keeps_manifest_env_over_defaults() {
+        // A manifest-supplied HOME/PATH wins over the defaults.
+        let spec = gvisor_oci_spec_image(
+            PathBuf::from("/r"),
+            &["app".into()],
+            &[("HOME".into(), "/work".into()), ("PATH".into(), "/opt/bin".into())],
+            std::path::Path::new("/run"),
+            std::path::Path::new("/state"),
+            &[],
+            false,
+        )
+        .unwrap();
+        let get = |k: &str| spec.env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
+        assert_eq!(get("HOME").as_deref(), Some("/work"));
+        assert_eq!(get("PATH").as_deref(), Some("/opt/bin"));
+    }
+
+    #[test]
+    fn image_spec_egress_binds_and_rewrites_bridge() {
+        // The spawn path wraps argv as [<bridge host path>, --listen, …, --,
+        // <image cmd>…]. The image spec binds the host bridge into the image
+        // and rewrites argv[0] to the in-sandbox path; the inner command is
+        // left as an image path.
+        let spec = ispec_egress(
+            &[
+                "/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge",
+                "--listen",
+                "127.0.0.1:3128",
+                "--uds",
+                "/darude/run/egress.sock",
+                "--",
+                "opencode",
+                "serve",
+            ],
+            &[],
+            true,
+        );
+        let bridge = bind_to(&spec, "/darude/bin/darude-egress-bridge").expect("bridge bound");
+        assert!(bridge.readonly);
+        assert_eq!(
+            bridge.source,
+            PathBuf::from("/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge")
+        );
+        assert_eq!(spec.command[0], "/darude/bin/darude-egress-bridge");
+        // The inner image command survives untouched.
+        assert_eq!(&spec.command[spec.command.len() - 2..], &["opencode".to_string(), "serve".to_string()]);
+        // No host /etc bind: the image carries its own CA trust store.
+        assert!(bind_to(&spec, "/etc/ssl").is_none());
+    }
+
+    #[test]
+    fn image_spec_rejects_empty_command() {
+        let err = gvisor_oci_spec_image(
+            PathBuf::from("/r"),
+            &[],
+            &[],
+            std::path::Path::new("/run"),
+            std::path::Path::new("/state"),
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("explicit command"), "got: {err}");
+    }
+
+    // ---- image source transport + digest verification -----------------
+
+    #[test]
+    fn oci_copy_source_picks_transport_by_kind() {
+        let dir = std::env::temp_dir().join(format!("darude-oci-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory is an OCI layout (oci:); a file is an archive (oci-archive:).
+        assert_eq!(oci_copy_source(&dir), format!("oci:{}", dir.display()));
+        let file = dir.join("img.tar");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(oci_copy_source(&file), format!("oci-archive:{}", file.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_oci_index_digest_reads_manifest_digest() {
+        let dir = std::env::temp_dir().join(format!("darude-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.json"),
+            r#"{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:abc123","size":349}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_oci_index_digest(&dir).unwrap(), "sha256:abc123");
+        // Missing index → error.
+        let empty = std::env::temp_dir().join(format!("darude-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(read_oci_index_digest(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     // ---- cgroup-v2 enforcement detection ------------------------------

@@ -17,6 +17,7 @@ fn main() {
     }
     let spec = OciGrainSpec {
         rootfs: PathBuf::from(&a[1]),
+        root_readonly: true,
         command: vec!["/darude/bin/llm-fake".into()],
         env: vec![(
             "DARUDE_SESSION_SOCKET".into(),

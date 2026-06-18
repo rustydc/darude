@@ -55,8 +55,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install capnproto + bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap
+      # busybox-static is the app inside the e2e's image grain (it must run in
+      # a foreign rootfs, so static). The scenario self-skips without it.
+      - name: Install capnproto + bubblewrap + busybox-static
+        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap busybox-static
 
       # gVisor (runsc) for the isolation-tier e2e. Same fetch as
       # scripts/setup-ubuntu.sh, sha512-verified.
@@ -92,6 +94,16 @@ jobs:
       - name: Build release binaries
         working-directory: platformd-rs
         run: cargo build --release --locked --bin platformd --bins
+
+      # The grain bridge (egress + image ingress) is a single static (musl)
+      # binary used by every tier — it must run inside an image rootfs as well
+      # as over host /usr. The egress e2e launches web-fetch under it.
+      - name: Build static grain bridge (musl)
+        working-directory: platformd-rs
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p darude-egress-bridge \
+            --target x86_64-unknown-linux-musl
 
       # Runner-robust scenarios: the core membrane chain (path-routed) and
       # the gVisor isolation tier (no HTTP routing). The other e2e scripts
