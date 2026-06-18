@@ -66,6 +66,15 @@ if [ ! -x "$BRIDGE" ]; then
   (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
 fi
 
+# The image-grain scenario (below) runs a real OCI-image grain whose app is a
+# static busybox httpd. It must be *statically* linked to run inside the image
+# rootfs (no host /usr there). Find one; the scenario self-skips if absent.
+IMG_BUSYBOX=""
+for b in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+  [ -n "$b" ] && [ -x "$b" ] || continue
+  if ! ldd "$b" >/dev/null 2>&1; then IMG_BUSYBOX="$b"; break; fi  # ldd fails ⇒ static
+done
+
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f "$RUNSC" 2>/dev/null || true
@@ -94,6 +103,46 @@ else
 fi
 
 mkdir -p "$DATA_DIR"
+
+# Image-grain fixtures (seeded before the chown so $RUN_AS owns them too):
+#   - The OCI rootfs cache slot stage_image_rootfs() reads. Pre-seeding a
+#     rootfs here (a static busybox + a known index page) makes the launch
+#     hermetic — a cache hit, so the supervisor never shells out to
+#     skopeo/umoci or touches a registry. The digest is the cache key only
+#     (stage_image_rootfs doesn't verify it), so a fixed fake digest is fine.
+#   - A throwaway app dir under the workspace with a `runtime: image` manifest,
+#     installed via POST /api/apps.
+IMG_HEX=0000000000000000000000000000000000000000000000000000000000000001
+IMG_REF="darude.test/itest@sha256:$IMG_HEX"
+IMG_ROOTFS="$DATA_DIR/runsc/images/sha256-$IMG_HEX/rootfs"
+IMG_APP_DIR="apps/itest-image"
+IMG_MARKER="DARUDE-IMAGE-INGRESS-OK"
+if [ -n "$IMG_BUSYBOX" ]; then
+  mkdir -p "$IMG_ROOTFS"/{bin,srv,tmp,etc} "$IMG_ROOTFS"/darude/{run,state,bin}
+  cp "$IMG_BUSYBOX" "$IMG_ROOTFS/bin/busybox"
+  echo "$IMG_MARKER" > "$IMG_ROOTFS/srv/index.html"
+  rm -rf "$IMG_APP_DIR"
+  mkdir -p "$IMG_APP_DIR"
+  cat > "$IMG_APP_DIR/darude.app.yaml" <<YAML
+id: itest-image
+name: itest-image
+version: 0.0.1
+default_grain: app
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "$IMG_REF"
+      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+      port: 8080
+    routes:
+      - { path: /, type: http }
+    requires:
+      net: { egress: true }
+YAML
+fi
+
 [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$DATA_DIR"
 
 echo "runsc: $("$RUNSC" --version | head -1)"
@@ -120,6 +169,7 @@ cleanup() {
   kill "$PLATFORMD_PID" 2>/dev/null
   pkill -9 -f "$BIN" 2>/dev/null      # platformd may be a runuser grandchild
   pkill -9 -f "$RUNSC" 2>/dev/null
+  rm -rf "$IMG_APP_DIR" 2>/dev/null   # throwaway image-grain manifest dir
   return 0
 }
 trap cleanup EXIT
@@ -250,6 +300,81 @@ assert env.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), f"HTTPS_PROXY
 assert "/etc/ssl" in m, "host trust store not bound (TLS verification would fail)"
 PY
 echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
+
+# ---- Image packaging + ingress under gVisor --------------------------------
+# Boot a real OCI-image grain: a static busybox httpd serving a known page,
+# wrapped by the grain bridge for HTTP ingress (http.sock → 127.0.0.1:8080)
+# and proxied egress. Proves the whole image path — stage_image_rootfs (a
+# cache hit on the pre-seeded rootfs) → gvisor_oci_spec_image → runsc launch —
+# the image rootfs shape (its own /usr, overlay-writable root, no host binds),
+# and *live* ingress through the bridge. Self-skips without a static busybox.
+if [ -z "$IMG_BUSYBOX" ]; then
+  echo "SKIP: no static busybox (apt-get install busybox-static) → image-grain scenario"
+else
+  # Install + launch the image app (admin-only POST /api/apps installs from a
+  # workspace dir and brings up its auto_start grains).
+  INSTALL_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/json' \
+    --data "{\"appDir\":\"$IMG_APP_DIR\"}" \
+    -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps")
+  echo "$INSTALL_RESP" | grep -q '\[http 2' \
+    || { echo "FAIL: image app install (POST /api/apps): $INSTALL_RESP"; tail -30 "$LOG"; exit 1; }
+
+  IMG_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'itest-image=ready'; then IMG_READY=1; echo "statuses: $ST"; break; fi
+  done
+  [ "$IMG_READY" = 1 ] || { echo "FAIL: image grain never reached ready"; tail -40 "$LOG"; exit 1; }
+  echo "PASS: image grain reached ready under gVisor (busybox httpd in an OCI image)"
+
+  IMG_INST=$(find_instance_by_app "$COOKIES" "$PORT" itest-image)
+
+  # The OCI bundle proves the *image* launcher ran (not the binary one): the
+  # image's own rootfs is the root (the cache slot), made overlay-writable; no
+  # host /usr or workspace is bound; the bridge is bound in and carries both
+  # ingress (--http-sock) and egress (--uds) flags.
+  IMG_BUNDLE="$DATA_DIR/instances/$IMG_INST/run/oci-bundle/config.json"
+  [ -f "$IMG_BUNDLE" ] || { echo "FAIL: no OCI bundle for image grain"; exit 1; }
+  python3 - "$IMG_BUNDLE" <<'PY' || { echo "FAIL: image bundle wrong shape"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+root = c["root"]
+assert "runsc/images/sha256-" in root["path"], f"root is not the image rootfs: {root['path']}"
+assert root.get("readonly") is False, "image root should be overlay-writable (readonly=false)"
+m = {x["destination"]: x for x in c["mounts"]}
+assert "/usr" not in m, "image grain must NOT bind host /usr (it carries its own)"
+assert "/darude/workspace" not in m, "image grain must NOT bind the workspace"
+assert "/darude/bin/darude-egress-bridge" in m, "grain bridge not bound into the image"
+for d in ("/darude/run", "/darude/state"):
+    assert d in m and "rw" in m[d]["options"], f"{d} not bound rw"
+args = c["process"]["args"]
+assert args[0] == "/darude/bin/darude-egress-bridge", f"argv0 not the bridge: {args[:1]}"
+assert "--http-sock" in args and "--http-to" in args, "ingress flags missing"
+assert "--uds" in args and any(a.endswith("egress.sock") for a in args), "egress flags missing"
+# The inner image command survives after the `--` separator.
+i = args.index("--")
+assert args[i+1:i+3] == ["/bin/busybox", "httpd"], f"inner cmd wrong: {args[i+1:i+3]}"
+PY
+  echo "PASS: image bundle has the image-rootfs shape + unified bridge (ingress + egress)"
+
+  # Live ingress: dial the grain's http.sock directly (the path the per-grain
+  # reverse proxy uses) — the bridge forwards it to busybox httpd inside the
+  # image, which serves the known page. End-to-end proof of the in-image
+  # ingress bridge across the gVisor boundary.
+  HTTP_SOCK="$DATA_DIR/instances/$IMG_INST/run/http.sock"
+  [ -S "$HTTP_SOCK" ] || { echo "FAIL: grain http.sock not bound at $HTTP_SOCK"; exit 1; }
+  BODY=""
+  for i in $(seq 1 15); do
+    BODY=$(curl -s --unix-socket "$HTTP_SOCK" http://itest/ 2>/dev/null || true)
+    echo "$BODY" | grep -q "$IMG_MARKER" && break
+    sleep 1
+  done
+  echo "$BODY" | grep -q "$IMG_MARKER" \
+    || { echo "FAIL: ingress through http.sock didn't reach busybox (got: $BODY)"; tail -40 "$LOG"; exit 1; }
+  echo "PASS: live HTTP ingress — http.sock → bridge → busybox httpd in the image"
+fi
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true

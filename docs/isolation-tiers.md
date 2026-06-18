@@ -329,9 +329,14 @@ it.
     socket and forwards to the app's port, binding it only once the app's port
     is up so the readiness signal tracks the app. One bridge process (PID 1)
     carries egress, ingress, and signal relay. Unit-tested
-    (`splice_duplex_pumps_both_ways`). **Remaining for a useful image grain:**
-    reading the image's own CMD/WORKDIR (the manifest states argv + port
-    explicitly for now). Devcontainer-as-image build is a further follow-up.
+    (`splice_duplex_pumps_both_ways`). **Proven end-to-end** by
+    `scripts/e2e-gvisor-rs.sh`: a real OCI-image grain (a static busybox httpd
+    in a pre-seeded rootfs) reaches ready under runsc, its bundle has the
+    image-rootfs shape + unified bridge, and a live request through `http.sock`
+    is served by busybox inside the image. **Remaining for a useful image
+    grain:** reading the image's own CMD/WORKDIR (the manifest states argv +
+    port explicitly for now). Devcontainer-as-image build is a further
+    follow-up.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained

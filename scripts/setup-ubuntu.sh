@@ -102,6 +102,7 @@ need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   bubblewrap \
   capnproto \
   skopeo \
+  busybox-static \
   postgresql \
   openjdk-8-jre-headless \
   python3 \
