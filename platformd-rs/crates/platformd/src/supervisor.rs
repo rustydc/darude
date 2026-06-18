@@ -775,12 +775,21 @@ impl Supervisor {
                     .env("XDG_RUNTIME_DIR", &run_base);
                 c
             }
-            Runtime::Crun => {
-                return Err(anyhow!(
-                    "instance {}: single-image host-kernel runtime (crun) is not yet wired",
-                    row.id
-                ));
-            }
+            // Host-kernel single image — crun on an OCI bundle (the (HostKernel,
+            // Image) cell). Same image ABI as the gVisor path; the difference is
+            // the runtime (crun, real kernel) and that the rootfs is a writable
+            // per-instance clone rather than a gVisor overlay over the cache.
+            Runtime::Crun => self.build_crun_command(
+                &row,
+                &command,
+                &env,
+                &run_dir_spec,
+                &state_dir_spec,
+                &grain.runtime.binds().iter().map(PathBuf::from).collect::<Vec<_>>(),
+                proxied_egress || image_ingress,
+                grain.runtime.image(),
+                image_archive_abs.as_deref(),
+            )?,
             Runtime::PodmanRunsc => {
                 return Err(anyhow!(
                     "instance {}: compose under gVisor (podman --runtime=runsc) is not yet wired",
@@ -790,9 +799,10 @@ impl Supervisor {
         };
         let spawn_what = match runtime {
             Runtime::Runsc => "spawn runsc",
+            Runtime::Crun => "spawn crun",
             Runtime::PodmanCrun => "spawn podman unshare",
             Runtime::Bwrap => "spawn bwrap",
-            Runtime::Crun | Runtime::PodmanRunsc => unreachable!("refused above"),
+            Runtime::PodmanRunsc => unreachable!("refused above"),
         };
         let mut child = cmd
             .stdin(Stdio::null())
@@ -1037,6 +1047,117 @@ impl Supervisor {
         // env is exactly the OCI spec's process.env. Clear the host env on
         // the runsc process itself for hygiene.
         c.env_clear();
+        Ok(c)
+    }
+
+    /// Build the `crun` command for a **host-kernel image** grain (the
+    /// `(HostKernel, Image)` cell). Same image ABI as the gVisor path — the
+    /// staged-and-verified image rootfs, `gvisor_oci_spec_image`'s bundle, the
+    /// unified grain bridge for egress/ingress — but run by `crun` on the real
+    /// host kernel (no gVisor sentry, ~bwrap speed), which is why this is the
+    /// host-kernel-by-grant tier rather than the fail-safe default.
+    ///
+    /// Two crun-vs-runsc differences:
+    ///   - **Writable root by clone, not overlay.** runsc gives each instance a
+    ///     gVisor overlay over the shared cache; crun has no such flag, so we
+    ///     reflink-or-copy (`clone_dir`) the cached rootfs into a per-instance
+    ///     bundle rootfs. The shared cache stays pristine; on a reflink fs the
+    ///     clone is ~free, on ext4 it's a byte copy (cheap for scratch/static
+    ///     images).
+    ///   - **Isolation via the OCI spec, not runsc flags.** The empty network
+    ///     namespace comes from the spec's `network` namespace (crun brings
+    ///     `lo` up automatically), and the per-instance session/http/egress
+    ///     sockets are real bind-mounted files — no `--host-uds`. When platformd
+    ///     is non-root, a single-uid user namespace maps container root → the
+    ///     host uid (rootless, no newuidmap helper), mirroring runsc `--rootless`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_crun_command(
+        &self,
+        row: &AppInstanceRow,
+        command: &[String],
+        env: &[(String, String)],
+        run_dir: &std::path::Path,
+        state_dir: &std::path::Path,
+        extra_readonly_binds: &[PathBuf],
+        bridged: bool,
+        image: Option<&str>,
+        image_archive: Option<&std::path::Path>,
+    ) -> Result<tokio::process::Command> {
+        let image = image.ok_or_else(|| {
+            anyhow!("instance {}: crun runtime requires an image package", row.id)
+        })?;
+        let bundle = run_dir.join("oci-bundle");
+        let _ = std::fs::remove_dir_all(&bundle);
+        std::fs::create_dir_all(&bundle)?;
+
+        // Per-instance writable rootfs: reflink-or-copy the shared, digest-
+        // verified cache into the bundle so crun has a writable root without
+        // mutating (or overlay-mounting) the cache.
+        let cached = self
+            .stage_image_rootfs(image, image_archive)
+            .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+        let rootfs = bundle.join("rootfs");
+        crate::state_templates::clone_dir(&cached, &rootfs)
+            .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds, bridged)
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+
+        // Resource caps: enforced only where crun can place a cgroup. Mirror the
+        // runsc detection; without a writable delegated cgroup-v2 subtree, run
+        // crun with its cgroup manager disabled (limit-less, like the bwrap
+        // binary tier) rather than hard-failing.
+        let detected = cgroup2_enforceable(
+            std::path::Path::new("/sys/fs/cgroup"),
+            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        );
+        let enforce = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref() {
+            Some("1") | Some("true") => None,
+            Some("0") | Some("false") => detected.clone(),
+            _ => detected.clone(),
+        };
+        spec.cgroups_path = enforce
+            .as_ref()
+            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+
+        // Rootless: when platformd is non-root, crun needs a user namespace +
+        // single-uid map (container root → our uid) to create the other
+        // namespaces and mounts. Same trigger/override as runsc.
+        let rootless = match std::env::var("DARUDE_RUNSC_ROOTLESS") {
+            Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Err(_) => unsafe { libc::geteuid() != 0 },
+        };
+        let mut cfg = build_oci_config(&spec);
+        if rootless {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            apply_rootless_userns(&mut cfg, uid, gid);
+        }
+        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+
+        let crun = std::env::var("DARUDE_CRUN").unwrap_or_else(|_| "crun".into());
+        let state_root = self.data_dir.join("crun").to_string_lossy().into_owned();
+        let _ = std::fs::create_dir_all(&state_root); // crun --root + its runtime dir
+        tracing::info!(
+            instance = %row.id, rootless, enforce_cgroups = enforce.is_some(),
+            cgroups_path = ?spec.cgroups_path, "crun: launch"
+        );
+        let mut c = tokio::process::Command::new(&crun);
+        c.arg(format!("--root={state_root}"));
+        if enforce.is_none() {
+            // No enforceable cgroup → don't let crun try to create one.
+            c.arg("--cgroup-manager=disabled");
+        }
+        c.arg("run")
+            .arg(format!("--bundle={}", bundle.display()))
+            .arg(format!("grain-{}", row.id));
+        // The grain's own env is the OCI spec's process.env; crun's *own*
+        // process just needs enough to operate rootless (a writable runtime
+        // dir + HOME for its state, PATH to find helpers). Clear the rest.
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &state_root)
+            .env("XDG_RUNTIME_DIR", &state_root);
         Ok(c)
     }
 
@@ -1934,6 +2055,22 @@ fn gvisor_oci_spec_image(
     })
 }
 
+/// Add a single-uid user namespace to a crun OCI spec for rootless launch:
+/// a `user` namespace plus a 1-wide map of container root → the host uid/gid.
+/// One identity needs no `/etc/subuid` range or `newuidmap` helper, so an
+/// unprivileged platformd can run crun directly (mirrors runsc `--rootless`).
+fn apply_rootless_userns(cfg: &mut serde_json::Value, uid: u32, gid: u32) {
+    if let Some(ns) = cfg["linux"]["namespaces"].as_array_mut() {
+        if !ns.iter().any(|n| n.get("type").and_then(|t| t.as_str()) == Some("user")) {
+            ns.push(serde_json::json!({ "type": "user" }));
+        }
+    }
+    cfg["linux"]["uidMappings"] =
+        serde_json::json!([{ "containerID": 0, "hostID": uid, "size": 1 }]);
+    cfg["linux"]["gidMappings"] =
+        serde_json::json!([{ "containerID": 0, "hostID": gid, "size": 1 }]);
+}
+
 /// The skopeo source string for a local image: an OCI layout *directory* is
 /// `oci:<path>`, a *file* (a `.tar` archive) is `oci-archive:<path>`. Both are
 /// copied into a fresh layout we can verify + unpack.
@@ -2372,6 +2509,37 @@ mod tests {
         assert!(read_oci_index_digest(&empty).is_err());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn rootless_userns_adds_single_uid_map() {
+        // crun host-kernel image launch, rootless: a user namespace + a 1-wide
+        // container-root→host-uid map, added on top of the base spec's
+        // namespaces (which already has pid/net/ipc/uts/mount).
+        let spec = ispec(&["/bin/true"], &[]);
+        let mut cfg = darude_sandbox::build_oci_config(&spec);
+        apply_rootless_userns(&mut cfg, 1000, 1000);
+        let ns: Vec<&str> = cfg["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["type"].as_str().unwrap())
+            .collect();
+        assert!(ns.contains(&"user"), "user ns added: {ns:?}");
+        assert!(ns.contains(&"network"), "network ns retained (empty netns)");
+        assert_eq!(cfg["linux"]["uidMappings"][0]["hostID"], 1000);
+        assert_eq!(cfg["linux"]["uidMappings"][0]["containerID"], 0);
+        assert_eq!(cfg["linux"]["uidMappings"][0]["size"], 1);
+        assert_eq!(cfg["linux"]["gidMappings"][0]["hostID"], 1000);
+        // Idempotent: a second apply doesn't duplicate the user ns.
+        apply_rootless_userns(&mut cfg, 1000, 1000);
+        let users = cfg["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["type"].as_str() == Some("user"))
+            .count();
+        assert_eq!(users, 1, "user ns not duplicated");
     }
 
     // ---- cgroup-v2 enforcement detection ------------------------------
