@@ -374,6 +374,18 @@ it.
     CMD/WORKDIR (the manifest states argv + port explicitly for now).
     Devcontainer-as-image build is a further follow-up.
 
+    **Packing a binary into an image (no Docker).** `scripts/pack-oci.sh`
+    turns a binary into an OCI archive with umoci + skopeo — daemonless, no
+    Dockerfile. For a *static* binary the result is a `FROM scratch` image
+    (rootfs = the binary), so a first-party grain images at ~its binary size
+    with no base-layer weight: `llm-fake` static-musl packs to a 1.2 MB archive
+    / 2.7 MB rootfs (vs. the 4.5 MB glibc binary), needs no host `/usr`, and
+    runs host-kernel under crun (or gVisor) at ~bwrap speed. Proven by the
+    `e2e-gvisor-rs.sh` A/B: the *same* grain, binary vs. packed scratch image,
+    both reach ready and complete the `llm.chat.v1` `session_bootstrap`. This is
+    the path for moving the catalog off `runtime: command` onto images without a
+    container-build pipeline or per-grain base images.
+
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained
 OCI images — the remaining work is the operational rollout: provision runsc
