@@ -622,14 +622,13 @@ impl Supervisor {
         // instead of binding $DARUDE_HTTP_SOCKET, so the bridge binds the
         // socket and forwards to the app's port. (Binary/native grains bind
         // http.sock themselves, so they never need the ingress side.)
-        let image_ingress = is_image && grain_has_http(&grain);
-        if image_ingress && grain.runtime.image_port().is_none() {
-            return Err(anyhow!(
-                "instance {}: image grain has http routes but no runtime.port \
-                 (the app's internal HTTP port to bridge http.sock to)",
-                row.id
-            ));
-        }
+        // Ingress bridging is for a *foreign* app that serves HTTP on a TCP
+        // port (declared via `runtime.port`) rather than binding
+        // `$DARUDE_HTTP_SOCKET` itself. A native darude grain imaged for
+        // packaging still binds http.sock on its own (it speaks the grain ABI),
+        // so it declares no port and is NOT bridged — only the socket env is
+        // injected, as for any http grain.
+        let image_ingress = is_image && grain.runtime.image_port().is_some();
         if proxied_egress || image_ingress {
             // One static (musl) bridge for every grain. A static binary runs
             // over the bound host /usr (binary/bwrap grains) and inside a
@@ -996,7 +995,14 @@ impl Supervisor {
             (spec, "none".to_string())
         };
 
+        // Resolve to an absolute path: we env_clear() the launcher below, which
+        // drops PATH, so a bare program name (the default) wouldn't resolve.
         let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
+        let runsc = if runsc.starts_with('/') {
+            runsc
+        } else {
+            resolve_from_host_path(&runsc).unwrap_or(runsc)
+        };
         let state_root = self.data_dir.join("runsc").to_string_lossy().into_owned();
         let platform = std::env::var("DARUDE_RUNSC_PLATFORM").unwrap_or_else(|_| "systrap".into());
         // Rootless unless we're root: runsc must remap into an unprivileged
@@ -1136,6 +1142,11 @@ impl Supervisor {
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
         let crun = std::env::var("DARUDE_CRUN").unwrap_or_else(|_| "crun".into());
+        let crun = if crun.starts_with('/') {
+            crun
+        } else {
+            resolve_from_host_path(&crun).unwrap_or(crun)
+        };
         let state_root = self.data_dir.join("crun").to_string_lossy().into_owned();
         let _ = std::fs::create_dir_all(&state_root); // crun --root + its runtime dir
         tracing::info!(
@@ -1178,36 +1189,46 @@ impl Supervisor {
     /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
     /// Mediating that pull through the forward proxy is a follow-up.
     fn stage_image_rootfs(&self, image: &str, archive: Option<&std::path::Path>) -> Result<PathBuf> {
-        // Digest-pinned refs (`repo@sha256:…`) are the contract: the digest
-        // is a stable cache key, the verification target, *and* the
-        // trust-class grant key. Refuse an un-pinned ref rather than cache by
-        // a mutable tag.
-        let digest = image.rsplit_once('@').map(|(_, d)| d).ok_or_else(|| {
-            anyhow!("image ref must be digest-pinned (repo@sha256:…): `{image}`")
-        })?;
-        let safe: String = digest
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
+        // The pin (`repo@sha256:…`), if any. Pinned refs cache-hit without
+        // staging and are verified on stage. An *un-pinned* ref is allowed only
+        // with a local archive (a first-party grain whose binary — hence image
+        // digest — changes every build, so a checked-in manifest can't carry a
+        // pin): the digest is discovered from the staged archive and used as
+        // the cache key. A registry pull still requires a pin.
+        let pin = image.rsplit_once('@').map(|(_, d)| d);
         let images_dir = self.data_dir.join("runsc").join("images");
-        let dir = images_dir.join(&safe);
-        let rootfs = dir.join("rootfs");
-        if rootfs.exists() {
-            return Ok(rootfs); // cache hit
+        let cache_for = |digest: &str| -> PathBuf {
+            let safe: String = digest
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            images_dir.join(safe).join("rootfs")
+        };
+
+        // Fast path: pinned and already unpacked.
+        if let Some(pin) = pin {
+            let rootfs = cache_for(pin);
+            if rootfs.exists() {
+                return Ok(rootfs);
+            }
         }
         std::fs::create_dir_all(&images_dir)?;
-        // Stage into a temp dir, then rename into place, so a crash mid-stage
-        // never leaves a half-rootfs the cache-hit check would trust.
-        let tmp = images_dir.join(format!(".staging-{safe}"));
+        let tmp = images_dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
+        // Best-effort cleanup of the temp dir on any early return.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp.clone());
 
         let skopeo = std::env::var("DARUDE_SKOPEO").unwrap_or_else(|_| "skopeo".into());
         let umoci = std::env::var("DARUDE_UMOCI").unwrap_or_else(|_| "umoci".into());
         let oci_layout = tmp.join("oci");
 
-        // Where the bytes come from: a local archive (egress-free) or, opt-in,
-        // a registry pull.
         let src = match archive {
             Some(p) => {
                 if !p.exists() {
@@ -1222,6 +1243,12 @@ impl Supervisor {
                 let allow = std::env::var("DARUDE_ALLOW_REGISTRY_PULL")
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
+                if pin.is_none() {
+                    return Err(anyhow!(
+                        "image `{image}` is un-pinned and has no local archive — \
+                         an un-pinned ref needs a runtime.archive (a registry pull requires a digest pin)"
+                    ));
+                }
                 if !allow {
                     return Err(anyhow!(
                         "image `{image}` has no local archive and registry pull is disabled — \
@@ -1243,17 +1270,27 @@ impl Supervisor {
             return Err(anyhow!("skopeo copy of {src} failed ({st})"));
         }
 
-        // Integrity: the staged image's manifest digest must equal the pin,
-        // whatever the source. This is what makes a local archive (or an
-        // unproxied pull) safe — we run exactly the bytes the manifest names,
-        // the same identity an admin grants a privileged tier against.
+        // The staged image's actual manifest digest. With a pin, verify against
+        // it (fail-closed) — so we run exactly the named bytes, the identity an
+        // admin grants a tier against. Without a pin (local first-party
+        // archive), *discover* it: it's the true content digest, just not
+        // declared, and the source is local bytes we produced.
         let got = read_oci_index_digest(&oci_layout)
             .with_context(|| "reading staged OCI index digest")?;
-        if got != digest {
-            return Err(anyhow!(
-                "image digest mismatch: manifest pins `{digest}` but the staged image is `{got}` \
-                 (source: {src})"
-            ));
+        if let Some(pin) = pin {
+            if got != pin {
+                return Err(anyhow!(
+                    "image digest mismatch: manifest pins `{pin}` but the staged image is `{got}` \
+                     (source: {src})"
+                ));
+            }
+        }
+
+        // Dedupe by the (verified or discovered) digest — re-staging the same
+        // bytes reuses the unpacked rootfs.
+        let rootfs = cache_for(&got);
+        if rootfs.exists() {
+            return Ok(rootfs);
         }
 
         let st = std::process::Command::new(&umoci)
@@ -1267,10 +1304,11 @@ impl Supervisor {
         if !st.success() {
             return Err(anyhow!("umoci unpack of {image} failed ({st})"));
         }
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = rootfs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
             .with_context(|| "moving unpacked image rootfs into the cache")?;
-        let _ = std::fs::remove_dir_all(&tmp);
         Ok(rootfs)
     }
 

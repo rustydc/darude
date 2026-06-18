@@ -7,8 +7,10 @@ version: 0.1.0
 hidden: true
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/llm-enforcer"]
+  type: image
+  image: "darude.local/llm-enforcer"
+  archive: "img.tar"
+  command: ["/llm-enforcer"]
 
 routes: []
 

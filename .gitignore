@@ -8,3 +8,6 @@ data/
 # Local dev secrets + dev-setup scratch (scripts/dev-setup.sh)
 .env
 .dev-setup.cookies
+# First-party grain OCI archives — build artifacts from scripts/pack-first-party.sh
+platformd-rs/crates/apps/*/img.tar
+platformd-rs/crates/apps/agent/*.tar

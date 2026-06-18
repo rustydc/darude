@@ -28,8 +28,10 @@ grains:
     name: "Agent (OpenAI)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/llm-openai-provider"]
+      type: image
+      image: "darude.local/llm-openai-provider"
+      archive: "openai.tar"
+      command: ["/llm-openai-provider"]
     routes:
       - path: /
         type: http
@@ -45,8 +47,10 @@ grains:
     name: "Agent (Anthropic)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/llm-anthropic-provider"]
+      type: image
+      image: "darude.local/llm-anthropic-provider"
+      archive: "anthropic.tar"
+      command: ["/llm-anthropic-provider"]
     provides:
       - interface: llm.chat.v1
         rights: [complete]
@@ -59,8 +63,10 @@ grains:
     name: "Agent (router)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/llm-router"]
+      type: image
+      image: "darude.local/llm-router"
+      archive: "router.tar"
+      command: ["/llm-router"]
     provides:
       - interface: llm.chat.v1
         rights: [complete]
@@ -75,8 +81,10 @@ grains:
     name: "Agent (budget)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/llm-enforcer"]
+      type: image
+      image: "darude.local/llm-enforcer"
+      archive: "enforcer.tar"
+      command: ["/llm-enforcer"]
     provides:
       - interface: llm.chat.v1
         rights: [complete]
@@ -90,8 +98,10 @@ grains:
     name: "Agent (chat)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]
+      type: image
+      image: "darude.local/basic-chat"
+      archive: "chat.tar"
+      command: ["/basic-chat"]
     routes:
       - path: /
         type: http
@@ -109,8 +119,10 @@ grains:
     auto_start: true
     offer_to: chat
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/web-search"]
+      type: image
+      image: "darude.local/web-search"
+      archive: "search.tar"
+      command: ["/web-search"]
     provides:
       - interface: web.search.v1
         rights: [search]
@@ -124,8 +136,10 @@ grains:
     auto_start: true
     offer_to: chat
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/web-fetch"]
+      type: image
+      image: "darude.local/web-fetch"
+      archive: "fetch.tar"
+      command: ["/web-fetch"]
     provides:
       - interface: web.fetch.v1
         rights: [fetch]

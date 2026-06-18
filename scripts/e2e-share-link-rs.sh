@@ -5,6 +5,13 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# First-party chat/agent grains are now image-packaged (runtime: image),
+# which run under crun/runsc, not bwrap. Default this run to the gVisor
+# tier (the path proven in CI) so the imaged catalog launches; override
+# DARUDE_DEFAULT_ISOLATION to exercise the host-kernel crun path.
+export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
+
 source "$(dirname "$0")/lib-e2e.sh"
 
 DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-rs-sl}

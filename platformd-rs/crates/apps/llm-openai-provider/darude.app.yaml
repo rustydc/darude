@@ -13,8 +13,10 @@ hidden: true
 # caretakers — no compile-time binding to each tool interface.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/llm-openai-provider"]
+  type: image
+  image: "darude.local/llm-openai-provider"
+  archive: "img.tar"
+  command: ["/llm-openai-provider"]
 
 routes: []
 

@@ -448,6 +448,37 @@ YAML
   echo "PASS: packed-image llm-fake handshakes llm.chat.v1 across the gVisor boundary (A/B vs its binary twin)"
 fi
 
+# ---- A seeded catalog grain, now image-packaged ----------------------------
+# cap-echo is a real first-party manifest converted to runtime: image. Build +
+# pack its archive (as the build/dev-setup would), launch it from the *seeded
+# catalog* (not an ad-hoc upload), and assert it boots as an image under runsc
+# with its capnp handshake — proving the catalog conversion end to end.
+if [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need skopeo + umoci → seeded-catalog-image scenario"
+else
+  [ -x platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo ] \
+    || (cd platformd-rs && cargo build --release -p darude-cap-echo --target x86_64-unknown-linux-musl)
+  bash scripts/pack-oci.sh --bin platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo \
+    --out platformd-rs/crates/apps/cap-echo/img.tar --at /cap-echo --name darude.local/cap-echo --strip >/dev/null
+  CE=$(launch_app "$COOKIES" "$PORT" cap-echo)
+  CE_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'cap-echo=ready'; then CE_READY=1; break; fi
+  done
+  [ "$CE_READY" = 1 ] || { echo "FAIL: seeded image cap-echo never reached ready"; tail -40 "$LOG"; exit 1; }
+  CE_BUNDLE="$DATA_DIR/instances/$CE/run/oci-bundle/config.json"
+  python3 - "$CE_BUNDLE" <<'PY' || { echo "FAIL: cap-echo not launched as an image"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert "runsc/images/sha256-" in c["root"]["path"], f"cap-echo root not an image rootfs: {c['root']['path']}"
+assert "/usr" not in {m["destination"] for m in c["mounts"]}, "image grain must not bind host /usr"
+PY
+  echo "PASS: seeded first-party manifest (cap-echo) boots as an image under runsc — catalog conversion works"
+fi
+
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true
 echo

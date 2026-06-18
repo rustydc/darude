@@ -386,6 +386,28 @@ it.
     the path for moving the catalog off `runtime: command` onto images without a
     container-build pipeline or per-grain base images.
 
+    **First-party catalog ported to images.** The first-party grains
+    (`basic-chat`, `llm-enforcer`, `llm-router`, both LLM providers,
+    `web-search`, `cap-echo`, and the `agent` cluster's grains) now ship as
+    `runtime: image` with an **un-pinned** local archive: their binary changes
+    every build, so the checked-in manifest carries no digest pin — instead
+    `stage_image_rootfs` *discovers* the digest from the locally-built archive
+    (first-party, trusted; the pin/verify path remains for uploads + registry).
+    `scripts/pack-first-party.sh` builds each grain static-musl and packs its
+    archive (a gitignored build artifact; `pnpm build`, `dev-setup.sh`, and CI
+    run it; needs `musl-tools` for the sqlite/ring C deps). Exceptions kept as
+    `runtime: command`: `code-exec` (Monty/Python doesn't build static-musl) and
+    the hidden e2e fixtures `llm-fake` (binary-path probe) + `web-fetch`
+    (binary-egress probe). Consequence — **image grains run under crun/runsc,
+    not bwrap**, so the imaged catalog needs the gVisor gate (or crun where it
+    works); `dev-setup.sh` and the chat-chain e2es default
+    `DARUDE_DEFAULT_ISOLATION=gvisor`. A native imaged grain (e.g. `basic-chat`)
+    still binds `$DARUDE_HTTP_SOCKET` itself — ingress-bridging is keyed on a
+    declared `runtime.port` (foreign TCP apps), not on having http routes.
+    Verified end-to-end: `e2e-mvp-rs.sh` runs the imaged `basic-chat`+`enforcer`
+    membrane chain under runsc, and `e2e-gvisor-rs.sh` boots the seeded
+    image-packaged `cap-echo`.
+
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained
 OCI images — the remaining work is the operational rollout: provision runsc
