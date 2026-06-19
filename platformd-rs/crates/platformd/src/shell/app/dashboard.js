@@ -865,13 +865,14 @@ function useDialog(open) {
 // access (direct shares + links), what the grain holds, and what's
 // been offered out of it — each row severable in place. Opened from
 // the top bar and the instances tab.
-export function ShareDialog({ open, instanceId, instanceName, onClose, onShared }) {
+export function ShareDialog({ open, instanceId, instanceName, roles = [], onClose, onShared }) {
   const ref = useDialog(open);
   const [tab, setTab] = useState("user"); // user | link | access | connections
   const [handle, setHandle] = useState("");
   const [tag, setTag] = useState("");
-  const [view, setView] = useState(true);
-  const [edit, setEdit] = useState(false);
+  // Selected roles (name -> bool). The options are the grain's own declared
+  // roles (manifest `permissions:`), so each app owns its vocabulary.
+  const [sel, setSel] = useState({});
   const [anon, setAnon] = useState(false);
   const [signup, setSignup] = useState(false);
   const [maxUses, setMaxUses] = useState(0);
@@ -902,8 +903,9 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
       setTab("user");
       setHandle("");
       setTag("");
-      setView(true);
-      setEdit(false);
+      // Default to the first declared role (apps should list roles
+      // least-privileged first, e.g. forgejo [owner, read, write]).
+      setSel(roles.length ? { [roles[0]]: true } : {});
       setAnon(false);
       setSignup(false);
       setMaxUses(0);
@@ -930,9 +932,7 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
   }
 
   async function submitShare() {
-    const permissions = [];
-    if (view) permissions.push("view");
-    if (edit) permissions.push("edit");
+    const permissions = roles.filter((r) => sel[r]);
     if (tab === "user") {
       const r = await post(`/api/instances/${instanceId}/share`, {
         handle,
@@ -1057,8 +1057,18 @@ export function ShareDialog({ open, instanceId, instanceName, onClose, onShared 
       ? html`<${Fragment}>
           <label>permissions</label>
           <div class="perm-row">
-            <label><input type="checkbox" checked=${view} onChange=${(e) => setView(e.target.checked)} /> view</label>
-            <label><input type="checkbox" checked=${edit} onChange=${(e) => setEdit(e.target.checked)} /> edit</label>
+            ${roles.length
+              ? roles.map(
+                  (r) => html`<label
+                    ><input
+                      type="checkbox"
+                      checked=${!!sel[r]}
+                      onChange=${(e) => setSel((s) => ({ ...s, [r]: e.target.checked }))}
+                    />
+                    ${r}</label
+                  >`,
+                )
+              : html`<span class="status">this grain declares no shareable roles</span>`}
           </div>
           <label>tag (optional) — labels this delegation in the audit log and tag chains, e.g. "review", "automation"</label>
           <input value=${tag} onInput=${(e) => setTag(e.target.value)} placeholder="review" />

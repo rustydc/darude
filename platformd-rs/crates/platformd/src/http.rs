@@ -1070,6 +1070,13 @@ async fn route_api_instances(
                     })
                 })
                 .unwrap_or_default();
+            // The grain's declared roles (manifest `permissions:`) — the
+            // share dialog offers these verbatim, so each app owns its role
+            // vocabulary (forgejo: read/write; others: edit/view).
+            let permissions = mani
+                .as_ref()
+                .and_then(|(m, grain_id)| m.grain(grain_id).map(|g| g.permissions.clone()))
+                .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -1085,6 +1092,7 @@ async fn route_api_instances(
                 )),
                 "provides": provides,
                 "provides_rights": provides_rights,
+                "permissions": permissions,
                 "slots": slots,
             })
         })

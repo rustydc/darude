@@ -73,7 +73,10 @@ provides:
 # arbitrary outbound fetches; SQLite + git + the bridge are all loopback.
 # State (SQLite DB + the repository + app.ini) lives under /darude/state;
 # hibernation evicts the whole forge cleanly.
+# Roles, declared in the forge's own vocabulary (the share dialog offers
+# these, the proxy passes them through verbatim, and the authz patch reads
+# them): read → clone/browse, write → push. Owner is the grain owner.
 permissions:
   - owner
-  - edit
-  - view
+  - read
+  - write
