@@ -683,6 +683,17 @@ async fn route_app_proxy(
     let Some(entry) = state.snapshot.get(&instance_id) else {
         return err(StatusCode::NOT_FOUND, "no such instance");
     };
+    // Per-grain access: owner OR share-grantee. Re-checked every request so
+    // a post-share revocation takes effect immediately. The granted rights
+    // become X-Darude-Permissions verbatim below — the grain declares and
+    // interprets its own roles; the proxy never remaps them.
+    let Some(rights_json) =
+        crate::owners::check_app_access(&state.broker, &state.db, &user.id, &instance_id)
+            .ok()
+            .flatten()
+    else {
+        return err(StatusCode::FORBIDDEN, "no access to this grain");
+    };
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
@@ -714,7 +725,18 @@ async fn route_app_proxy(
         "x-darude-display-name",
         user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
     );
-    out_headers.insert("x-darude-permissions", "owner".parse().unwrap());
+    // Pass the grant's own rights through verbatim (owner short-circuits to
+    // "owner") — same as the host-based proxy path; no central role
+    // vocabulary, no remapping.
+    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
+    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
+        == Some(&user.id)
+    {
+        "owner".to_string()
+    } else {
+        rights.join(",")
+    };
+    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     let path_and_query = format!(
         "/{}{}",
         rest,
