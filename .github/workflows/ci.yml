@@ -59,8 +59,8 @@ jobs:
       # busybox-static is the app inside the image-grain e2e (it must run in a
       # foreign rootfs, so static). The image scenarios self-skip if any are
       # missing. (umoci isn't an apt package — fetched below.)
-      - name: Install capnproto + bubblewrap + skopeo + crun + busybox-static
-        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap skopeo crun busybox-static
+      - name: Install capnproto + bubblewrap + skopeo + crun + musl-tools + busybox-static
+        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap skopeo crun musl-tools busybox-static
 
       # umoci unpacks/builds the OCI image the image-grain e2e installs.
       - name: Install umoci
@@ -118,6 +118,12 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --locked -p darude-egress-bridge \
             --target x86_64-unknown-linux-musl
+
+      # First-party grains are image-packaged (runtime: image); build their OCI
+      # archives (static-musl + pack-oci) so the seeded catalog launches. Needs
+      # musl-tools for the C deps (sqlite, ring) and the musl target.
+      - name: Pack first-party grain images
+        run: bash scripts/pack-first-party.sh
 
       # Runner-robust scenarios: the core membrane chain (path-routed) and
       # the gVisor isolation tier (no HTTP routing). The other e2e scripts

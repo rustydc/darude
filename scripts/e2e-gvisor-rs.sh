@@ -137,7 +137,7 @@ cleanup() {
   kill "$PLATFORMD_PID" 2>/dev/null
   pkill -9 -f "$BIN" 2>/dev/null      # platformd may be a runuser grandchild
   pkill -9 -f "$RUNSC" 2>/dev/null
-  rm -rf "$IMG_APP_DIR" 2>/dev/null   # throwaway image-grain manifest dir
+  rm -rf "$IMG_APP_DIR" apps/itest-llmfake 2>/dev/null   # throwaway image-grain app dirs
   return 0
 }
 trap cleanup EXIT
@@ -389,6 +389,94 @@ PY
   echo "$BODY" | grep -q "$IMG_MARKER" \
     || { echo "FAIL: ingress through http.sock didn't reach busybox (got: $BODY)"; tail -40 "$LOG"; exit 1; }
   echo "PASS: live HTTP ingress — http.sock → bridge → busybox httpd in the image"
+fi
+
+# ---- A packed first-party grain as a scratch image (the OCI packer) ---------
+# A/B against the binary llm-fake launched at the top: the *same* grain, built
+# static-musl and packed into a `FROM scratch` OCI image by scripts/pack-oci.sh
+# (daemonless: umoci + skopeo, no Docker), then installed via runtime.archive.
+# Proves the packer's output is a real, launchable grain — a capnp grain
+# (provides llm.chat.v1), not just an HTTP app — staged + digest-verified and
+# handshaking across the gVisor boundary, exactly like its binary twin.
+LF_MUSL=platformd-rs/target/x86_64-unknown-linux-musl/release/llm-fake
+if [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need skopeo + umoci → packed-image scenario"
+else
+  [ -x "$LF_MUSL" ] || (cd platformd-rs && cargo build --release -p darude-llm-fake --target x86_64-unknown-linux-musl)
+  LF_APP="apps/itest-llmfake"
+  rm -rf "$LF_APP"; mkdir -p "$LF_APP"
+  LF_DIGEST=$(bash scripts/pack-oci.sh --bin "$LF_MUSL" --out "$LF_APP/img.tar" --at /llm-fake --name darude.local/llm-fake --strip)
+  cat > "$LF_APP/darude.app.yaml" <<YAML
+id: itest-llmfake
+name: itest-llmfake
+version: 0.0.1
+default_grain: app
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.local/llm-fake@$LF_DIGEST"
+      archive: "img.tar"
+      command: ["/llm-fake"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+YAML
+  [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
+  LF_TGZ=$(mktemp --suffix=.tgz); tar -czf "$LF_TGZ" -C "$LF_APP" .
+  LF_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/octet-stream' \
+    --data-binary @"$LF_TGZ" -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps/upload")
+  rm -f "$LF_TGZ"
+  echo "$LF_RESP" | grep -q '\[http 2' || { echo "FAIL: llm-fake image upload: $LF_RESP"; tail -30 "$LOG"; exit 1; }
+  echo "PASS: packed llm-fake scratch image uploaded ($(du -h "$LF_APP/img.tar" | cut -f1) archive)"
+  rm -rf "$LF_APP"
+  LF_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'itest-llmfake=ready'; then LF_READY=1; break; fi
+  done
+  [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
+  echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
+  # The capnp handshake completed for the *image* instance: a second
+  # 'session opened ... llm.chat.v1' beyond the binary llm-fake at the top.
+  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -c 'session opened.*llm\.chat\.v1' || true)
+  [ "${N:-0}" -ge 2 ] \
+    || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
+  echo "PASS: packed-image llm-fake handshakes llm.chat.v1 across the gVisor boundary (A/B vs its binary twin)"
+fi
+
+# ---- A seeded catalog grain, now image-packaged ----------------------------
+# cap-echo is a real first-party manifest converted to runtime: image. Build +
+# pack its archive (as the build/dev-setup would), launch it from the *seeded
+# catalog* (not an ad-hoc upload), and assert it boots as an image under runsc
+# with its capnp handshake — proving the catalog conversion end to end.
+if [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need skopeo + umoci → seeded-catalog-image scenario"
+else
+  [ -x platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo ] \
+    || (cd platformd-rs && cargo build --release -p darude-cap-echo --target x86_64-unknown-linux-musl)
+  bash scripts/pack-oci.sh --bin platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo \
+    --out platformd-rs/crates/apps/cap-echo/img.tar --at /cap-echo --name darude.local/cap-echo --strip >/dev/null
+  CE=$(launch_app "$COOKIES" "$PORT" cap-echo)
+  CE_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'cap-echo=ready'; then CE_READY=1; break; fi
+  done
+  [ "$CE_READY" = 1 ] || { echo "FAIL: seeded image cap-echo never reached ready"; tail -40 "$LOG"; exit 1; }
+  CE_BUNDLE="$DATA_DIR/instances/$CE/run/oci-bundle/config.json"
+  python3 - "$CE_BUNDLE" <<'PY' || { echo "FAIL: cap-echo not launched as an image"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert "runsc/images/sha256-" in c["root"]["path"], f"cap-echo root not an image rootfs: {c['root']['path']}"
+assert "/usr" not in {m["destination"] for m in c["mounts"]}, "image grain must not bind host /usr"
+PY
+  echo "PASS: seeded first-party manifest (cap-echo) boots as an image under runsc — catalog conversion works"
 fi
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true

@@ -184,11 +184,21 @@ if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   bash "$ROOT/scripts/build-egress-bridge-static.sh" >/dev/null 2>&1 \
     && echo "dev-setup: built static grain bridge" \
     || echo "dev-setup: WARNING: static grain bridge build failed — egress grains will fail to launch until 'scripts/build-egress-bridge-static.sh' succeeds"
+  # First-party grains are image-packaged (runtime: image); build their OCI
+  # archives so the seeded catalog can launch.
+  echo "dev-setup: packing first-party grain images..."
+  bash "$ROOT/scripts/pack-first-party.sh" >/dev/null 2>&1 \
+    && echo "dev-setup: packed first-party grain images" \
+    || echo "dev-setup: WARNING: pack-first-party failed (need musl-tools); imaged grains won't launch until 'scripts/pack-first-party.sh' succeeds"
 fi
 [ -x "$BIN" ] || die "platformd binary missing at $BIN"
 
 # --- 3. boot + admin -------------------------------------------------
 echo "dev-setup: starting platformd on $BASE"
+# First-party grains are image-packaged; image grains run under crun/runsc, not
+# bwrap. Default to the gVisor tier (runs everywhere runsc works, incl.
+# hybrid-cgroup hosts where crun can't); override to exercise host-kernel crun.
+export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \
   "$BIN" > "$LOG" 2>&1 &

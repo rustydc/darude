@@ -21,8 +21,10 @@ version: 0.1.0
 hidden: true
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/llm-router"]
+  type: image
+  image: "darude.local/llm-router"
+  archive: "img.tar"
+  command: ["/llm-router"]
 
 routes: []
 

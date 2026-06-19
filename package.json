@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "cd platformd-rs && cargo build --release --workspace && bash ../scripts/build-egress-bridge-static.sh",
+    "build": "cd platformd-rs && cargo build --release --workspace && bash ../scripts/build-egress-bridge-static.sh && bash ../scripts/pack-first-party.sh",
     "platformd": "./platformd-rs/target/release/platformd",
     "dev": "cd platformd-rs && cargo run --bin platformd",
     "test": "cd platformd-rs && cargo test --workspace",

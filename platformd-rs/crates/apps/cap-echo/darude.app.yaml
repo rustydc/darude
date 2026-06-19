@@ -10,8 +10,10 @@ version: 0.1.0
 hidden: true
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/cap-echo"]
+  type: image
+  image: "darude.local/cap-echo"
+  archive: "img.tar"
+  command: ["/cap-echo"]
 
 routes: []
 
