@@ -9,16 +9,18 @@
 # Packaged as a single Image grain, so it runs directly under the default
 # gVisor sandbox (docs/isolation-tiers.md) — never the compose path. The
 # grain entrypoint is workspace-init, which:
-#   - receives the per-repo forgejo.v1 cap via `requires: repo`
-#     (serve_sessions — the only way a cap reaches a process in an image
-#     grain; image-packaging swaps the rootfs, not the session ABI),
-#   - serves it as a localhost git remote on 127.0.0.1:9419 (no git
-#     credentials in the container — the cap is the authority),
+#   - receives the bound forgejo.v1 caps via `requires: repos` (a `many`
+#     require) over serve_sessions — the only way caps reach a process in
+#     an image grain; image-packaging swaps the rootfs, not the session ABI,
+#   - serves them as localhost git remotes on 127.0.0.1:9419, routed by
+#     "owner/repo" (no git credentials in the container — the cap is the
+#     authority), with discovery at /_darude/repos and in $DARUDE_REPOS,
 #   - launches ttyd on 7681; the platform bridges $DARUDE_HTTP_SOCKET to
 #     it for the grain UI.
 #
-# Bind a forgejo grain to `repo` (read → clone, write → push); the shell
-# then `git clone http://127.0.0.1:9419/repo.git`.
+# Bind any number of forgejo grains to `repos` (read → clone, write →
+# push); the shell then `git clone http://127.0.0.1:9419/<owner>/<repo>.git`
+# (or read $DARUDE_REPOS / GET $DARUDE_GIT_BASE/_darude/repos).
 #
 # STATUS: target artifact. Live run needs the runsc + skopeo rollout
 # docs/isolation-tiers.md tracks, plus the image built by ./build.sh
@@ -43,10 +45,14 @@ routes:
     type: http
 
 requires:
-  # The per-repo git connection. Unbound by default — bind a forgejo grain
-  # by hand or via the powerbox (read → clone, write → push).
-  repo:
+  # The git connection(s). A `many` require: bind any number of forgejo
+  # grains (read → clone, write → push). Unbound by default — bind by hand
+  # or via the powerbox. workspace-init resolves each repo's canonical name
+  # (getRepo) and serves them at http://127.0.0.1:9419/<owner>/<repo>.git,
+  # discoverable at /_darude/repos and in $DARUDE_REPOS.
+  repos:
     interface: forgejo.v1
+    many: true
     rights: [read, write]
   # Egress for the shell's toolchain (apt/cargo/npm). The image bytes come
   # from the local archive, so the control plane needs no egress to stage.

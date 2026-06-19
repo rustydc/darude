@@ -1,21 +1,21 @@
-// Reusable git smart-HTTP ↔ forgejo.v1 translation core.
+// Reusable git smart-HTTP ↔ forgejo.v1 translation core, multi-repo.
 //
 // Speaks Git's stateless smart-HTTP protocol on a local listener and
-// forwards each request to a `forgejo.v1` cap's gitInfoRefs / gitRpc:
+// forwards each request to the matching repo's `forgejo.v1` cap:
 //   GET  …/info/refs?service=<svc>  -> gitInfoRefs(svc, proto)
 //   POST …/<svc>                    -> gitRpc(svc, body, proto)
-// <svc> is git-upload-pack (fetch/clone) or git-receive-pack (push).
-// Since one cap == one repo, the URL path is ignored; routing keys on the
-// smart-HTTP suffix. The cap's upstream status / Content-Type / body are
-// relayed to git verbatim.
+// <svc> is git-upload-pack (fetch/clone) or git-receive-pack (push). The
+// cap's upstream status / Content-Type / body are relayed to git verbatim.
 //
-// The cap is held behind a `SharedCap` (an `Option`) so a consumer that
-// receives it asynchronously — the workspace-init sidecar, which gets it
-// via `serve_sessions` `requires` — can start serving before it arrives
-// (requests 503 until bound). The standalone dial tool sets it up front.
+// Multiple repos are routed by the "owner/repo" prefix of the URL (with a
+// single repo the prefix is ignored — clone from anything). A discovery
+// endpoint at `GET /` and `GET /_darude/repos` lists what's bound, so the
+// container can find its repos. The set is held in `Repos`, populated
+// asynchronously (the workspace-init sidecar fills it once the caps arrive
+// via serve_sessions `requires`), read per request.
 
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -25,29 +25,124 @@ use std::rc::Rc;
 
 pub use darude_wire::forgejo_v1_capnp::forgejo_v1;
 
-/// A `forgejo.v1` cap that may not be bound yet. Read per request, so a
-/// late-bound cap (sidecar) starts working as soon as it arrives.
-pub type SharedCap = Rc<RefCell<Option<forgejo_v1::Client>>>;
+/// A repo bound into the workspace: its `forgejo.v1` cap plus the metadata
+/// the container needs to find and clone it.
+#[derive(Clone)]
+pub struct RepoEntry {
+    /// Canonical "owner/repo" (from getRepo().full_name) — the routing key.
+    pub name: String,
+    pub default_branch: String,
+    /// Where the container's git clones from, e.g.
+    /// `http://127.0.0.1:9419/owner/repo.git`.
+    pub clone_url: String,
+    pub cap: forgejo_v1::Client,
+}
 
-/// Accept git smart-HTTP connections on `listener` and translate each to
-/// the current cap. Runs on the caller's `LocalSet` (capnp caps are
-/// `!Send`). Loops until `listener.accept()` errors.
-pub async fn serve(listener: tokio::net::TcpListener, cap: SharedCap) -> anyhow::Result<()> {
+/// The set of repos bound into the workspace, shared with the HTTP server.
+/// Populated by the sidecar after the caps arrive; read per request so a
+/// rebind shows up without a restart.
+#[derive(Clone, Default)]
+pub struct Repos {
+    inner: Rc<RefCell<Vec<RepoEntry>>>,
+}
+
+impl Repos {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the whole set (the sidecar rebuilds it on each bind).
+    pub fn replace(&self, entries: Vec<RepoEntry>) {
+        *self.inner.borrow_mut() = entries;
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.borrow().is_empty()
+    }
+
+    /// Resolve a request path to a repo cap. With exactly one repo the
+    /// path is ignored (clone from anything); with several, route on the
+    /// "owner/repo" prefix.
+    fn resolve(&self, path: &str) -> Option<forgejo_v1::Client> {
+        let repos = self.inner.borrow();
+        if repos.len() == 1 {
+            return Some(repos[0].cap.clone());
+        }
+        let key = repo_key(path)?;
+        repos.iter().find(|r| r.name == key).map(|r| r.cap.clone())
+    }
+
+    /// Machine-readable discovery: the list the container reads (HTTP
+    /// `/_darude/repos`, or the file the sidecar writes).
+    pub fn discovery_json(&self) -> String {
+        let repos = self.inner.borrow();
+        let arr: Vec<_> = repos
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "name": r.name,
+                    "default_branch": r.default_branch,
+                    "clone_url": r.clone_url,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({ "repos": arr }))
+            .unwrap_or_else(|_| "{\"repos\":[]}".into())
+    }
+}
+
+/// Extract the "owner/repo" routing key from a git smart-HTTP path:
+/// `/owner/repo.git/info/refs` or `/owner/repo/git-upload-pack` →
+/// "owner/repo".
+pub fn repo_key(path: &str) -> Option<String> {
+    let p = path.strip_prefix('/').unwrap_or(path);
+    let base = p
+        .strip_suffix("/info/refs")
+        .or_else(|| p.strip_suffix("/git-upload-pack"))
+        .or_else(|| p.strip_suffix("/git-receive-pack"))?;
+    let base = base.strip_suffix(".git").unwrap_or(base);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+/// Serve git smart-HTTP for a set of repos, plus discovery at `GET /` and
+/// `GET /_darude/repos`. Runs on the caller's `LocalSet` (capnp caps are
+/// `!Send`).
+pub async fn serve(listener: tokio::net::TcpListener, repos: Repos) -> anyhow::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let cap = cap.clone();
+        let repos = repos.clone();
         let io = TokioIo::new(stream);
         tokio::task::spawn_local(async move {
-            let svc = service_fn(move |req| {
-                // Latest cap per request: 503 until the sidecar binds it.
-                let cur = cap.borrow().clone();
-                handle(cur, req)
-            });
+            let svc = service_fn(move |req| route(repos.clone(), req));
             if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
                 tracing::debug!("git-shim conn: {e}");
             }
         });
     }
+}
+
+async fn route(
+    repos: Repos,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let path = req.uri().path().to_string();
+    if req.method() == Method::GET && (path == "/" || path == "/_darude/repos") {
+        return Ok(json_resp(repos.discovery_json()));
+    }
+    let cap = repos.resolve(&path);
+    if cap.is_none() && !repos.is_empty() {
+        return Ok(err_resp(StatusCode::NOT_FOUND, "no such repo; GET /_darude/repos for the list"));
+    }
+    // None only when nothing is bound yet → handle() 503s.
+    handle(cap, req).await
 }
 
 /// The two git smart-HTTP services we relay. Whitelisted so a stray URL
@@ -58,6 +153,14 @@ fn valid_service(s: &str) -> bool {
 
 fn full(b: impl Into<Bytes>) -> Full<Bytes> {
     Full::new(b.into())
+}
+
+fn json_resp(body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(full(body))
+        .expect("build json response")
 }
 
 /// Build a smart-HTTP response: upstream status + Content-Type + body,
@@ -84,8 +187,9 @@ fn service_from_query(query: &str) -> Option<String> {
 }
 
 /// Translate one git smart-HTTP request to a cap call. `forgejo` is
-/// `None` until the cap is bound, in which case we 503 (git surfaces it
-/// as a normal transient remote error).
+/// `None` when nothing is bound yet, in which case we 503 (git surfaces
+/// it as a normal transient remote error). The repo prefix in the path is
+/// ignored here — routing already picked the cap.
 pub async fn handle<B>(
     forgejo: Option<forgejo_v1::Client>,
     req: Request<B>,
@@ -100,8 +204,6 @@ where
     };
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("");
-    // git's protocol-version request header (e.g. "version=2"); forwarded
-    // so protocol v2 negotiation passes through.
     let protocol = parts
         .headers
         .get("Git-Protocol")
@@ -197,6 +299,15 @@ mod tests {
         assert!(!valid_service("git-evil"));
     }
 
+    #[test]
+    fn repo_key_routing() {
+        assert_eq!(repo_key("/acme/web.git/info/refs").as_deref(), Some("acme/web"));
+        assert_eq!(repo_key("/acme/web/git-upload-pack").as_deref(), Some("acme/web"));
+        assert_eq!(repo_key("/x/y.git/git-receive-pack").as_deref(), Some("x/y"));
+        assert_eq!(repo_key("/_darude/repos"), None);
+        assert_eq!(repo_key("/"), None);
+    }
+
     /// What the fake grain saw on its last call.
     #[derive(Default)]
     struct Seen {
@@ -205,8 +316,7 @@ mod tests {
         request: Vec<u8>,
     }
 
-    /// Minimal forgejo.v1 grain: only the two git transport methods, each
-    /// recording its inputs and returning canned smart-HTTP bytes.
+    /// Minimal forgejo.v1 grain: only the two git transport methods.
     struct Fake {
         seen: Rc<RefCell<Seen>>,
     }
@@ -274,7 +384,7 @@ mod tests {
             let cap: forgejo_v1::Client = capnp_rpc::new_client(Fake { seen: seen.clone() });
             let req = Request::builder()
                 .method(Method::GET)
-                .uri("/repo.git/info/refs?service=git-upload-pack")
+                .uri("/acme/web.git/info/refs?service=git-upload-pack")
                 .header("Git-Protocol", "version=2")
                 .body(Full::new(Bytes::new()))
                 .unwrap();
@@ -296,7 +406,7 @@ mod tests {
             let cap: forgejo_v1::Client = capnp_rpc::new_client(Fake { seen: seen.clone() });
             let req = Request::builder()
                 .method(Method::POST)
-                .uri("/repo.git/git-upload-pack")
+                .uri("/acme/web.git/git-upload-pack")
                 .body(Full::new(Bytes::from_static(b"0011command=fetch")))
                 .unwrap();
             let resp = handle(Some(cap), req).await.unwrap();
@@ -315,7 +425,7 @@ mod tests {
         run(async {
             let req = Request::builder()
                 .method(Method::GET)
-                .uri("/repo.git/info/refs?service=git-upload-pack")
+                .uri("/acme/web.git/info/refs?service=git-upload-pack")
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             let resp = handle(None, req).await.unwrap();

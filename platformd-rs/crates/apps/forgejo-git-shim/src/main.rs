@@ -12,10 +12,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
-use darude_forgejo_git_shim::{forgejo_v1, serve, SharedCap};
+use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
 use darude_wire::session_capnp::session_bootstrap;
-use std::cell::RefCell;
-use std::rc::Rc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 struct Config {
@@ -116,13 +114,21 @@ fn main() -> Result<()> {
             rights = %cfg.rights.join(","),
             "git-shim: got forgejo.v1 cap"
         );
-        let cap: SharedCap = Rc::new(RefCell::new(Some(forgejo)));
+        // One repo, dialed directly — path-agnostic routing (clone from
+        // any path on the listener).
+        let repos = Repos::new();
+        repos.replace(vec![RepoEntry {
+            name: "repo".to_string(),
+            default_branch: String::new(),
+            clone_url: format!("http://{}/repo.git", cfg.listen),
+            cap: forgejo,
+        }]);
 
         let listener = tokio::net::TcpListener::bind(&cfg.listen)
             .await
             .with_context(|| format!("bind {}", cfg.listen))?;
         tracing::info!(listen = %cfg.listen, "git-shim: serving git smart-HTTP");
         println!("forgejo-git-shim: clone from http://{}/repo.git", cfg.listen);
-        serve(listener, cap).await
+        serve(listener, repos).await
     })
 }
