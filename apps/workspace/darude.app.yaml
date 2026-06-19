@@ -13,14 +13,16 @@
 #     require) over serve_sessions — the only way caps reach a process in
 #     an image grain; image-packaging swaps the rootfs, not the session ABI,
 #   - serves them as localhost git remotes on 127.0.0.1:9419, routed by
-#     "owner/repo" (no git credentials in the container — the cap is the
+#     `<name>` (no git credentials in the container — the cap is the
 #     authority), with discovery at /_darude/repos and in $DARUDE_REPOS,
-#   - launches ttyd on 7681; the platform bridges $DARUDE_HTTP_SOCKET to
-#     it for the grain UI.
+#   - pre-clones each repo into $DARUDE_STATE_DIR/repos/<name> (persistent;
+#     the image rootfs is overlay-ephemeral) and symlinks ~/repos to it,
+#   - launches ttyd on 7681 in the repos dir; the platform bridges
+#     $DARUDE_HTTP_SOCKET to it for the grain UI.
 #
 # Bind any number of forgejo grains to `repos` (read → clone, write →
-# push); the shell then `git clone http://127.0.0.1:9419/<owner>/<repo>.git`
-# (or read $DARUDE_REPOS / GET $DARUDE_GIT_BASE/_darude/repos).
+# push); the names come from the labels you bind them under. The shell
+# opens in ~/repos with each repo already cloned.
 #
 # STATUS: target artifact. Live run needs the runsc + skopeo rollout
 # docs/isolation-tiers.md tracks, plus the image built by ./build.sh
