@@ -1,0 +1,59 @@
+# workspace — a normal devcontainer with our git connection and a ttyd UI
+# dropped in.
+#
+# The synthesis of the workspace thread, in its first concrete form: a
+# stock devcontainer image (mcr.microsoft.com/devcontainers/base) with two
+# additions baked in — ttyd (the terminal UI) and the workspace-init
+# sidecar. Built + staged by ./build.sh.
+#
+# Packaged as a single Image grain, so it runs directly under the default
+# gVisor sandbox (docs/isolation-tiers.md) — never the compose path. The
+# grain entrypoint is workspace-init, which:
+#   - receives the per-repo forgejo.v1 cap via `requires: repo`
+#     (serve_sessions — the only way a cap reaches a process in an image
+#     grain; image-packaging swaps the rootfs, not the session ABI),
+#   - serves it as a localhost git remote on 127.0.0.1:9419 (no git
+#     credentials in the container — the cap is the authority),
+#   - launches ttyd on 7681; the platform bridges $DARUDE_HTTP_SOCKET to
+#     it for the grain UI.
+#
+# Bind a forgejo grain to `repo` (read → clone, write → push); the shell
+# then `git clone http://127.0.0.1:9419/repo.git`.
+#
+# STATUS: target artifact. Live run needs the runsc + skopeo rollout
+# docs/isolation-tiers.md tracks, plus the image built by ./build.sh
+# (pin the digest it prints into `image` below).
+
+id: workspace
+name: Workspace
+version: 0.1.0
+
+runtime:
+  type: image
+  # Digest-pinned (the cache key, integrity target, and trust-class grant
+  # key). PLACEHOLDER — run ./build.sh and paste the digest it prints.
+  image: "darude.local/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  archive: "img.tar"
+  command: ["/usr/local/bin/workspace-init"]
+  # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
+  port: 7681
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  # The per-repo git connection. Unbound by default — bind a forgejo grain
+  # by hand or via the powerbox (read → clone, write → push).
+  repo:
+    interface: forgejo.v1
+    rights: [read, write]
+  # Egress for the shell's toolchain (apt/cargo/npm). The image bytes come
+  # from the local archive, so the control plane needs no egress to stage.
+  net:
+    egress: true
+
+permissions:
+  - owner
+  - edit
+  - view

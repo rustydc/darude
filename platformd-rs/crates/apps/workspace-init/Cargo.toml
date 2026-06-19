@@ -1,0 +1,23 @@
+# workspace-init — the entrypoint baked into a workspace/devcontainer
+# image grain. Receives the per-repo forgejo.v1 cap via serve_sessions,
+# serves it as a localhost git remote (reusing forgejo-git-shim), and
+# launches ttyd as the grain's terminal UI. Built static-musl so it runs
+# inside a foreign (glibc) devcontainer rootfs.
+[package]
+name = "darude-workspace-init"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "workspace-init"
+path = "src/main.rs"
+
+[dependencies]
+darude-forgejo-git-shim = { path = "../forgejo-git-shim" }
+darude-runtime = { path = "../../runtime" }
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
