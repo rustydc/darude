@@ -12,10 +12,11 @@
 //      the forgejo-git-shim core), routed by `<name>`, so unmodified `git`
 //      goes through the right cap with no credentials in the container.
 //
-//   3. pre-clone — clone each repo into $DARUDE_STATE_DIR/repos/<name>
-//      (the *persistent* bound dir — the image rootfs is overlay-ephemeral,
-//      so a plain ~/repos would vanish on restart) and symlink ~/repos to
-//      it, so the human lands in a ready working tree.
+//   3. persistent home + pre-clone — HOME is moved onto the bound state
+//      dir (the image rootfs is overlay-ephemeral), seeded once from the
+//      image's baked home, so the whole ~ survives hibernation. Each repo
+//      is cloned into ~/repos/<name>, so the human lands in a ready,
+//      durable working tree.
 //
 //   4. discovery — names come from the binding label (grain-per-repo's
 //      forgejo "owner/repo" is a constant dummy, so we don't use it); the
@@ -38,11 +39,36 @@ fn repos_file() -> String {
     std::env::var("DARUDE_REPOS").unwrap_or_else(|_| "/tmp/darude-repos.json".to_string())
 }
 
-/// Persistent repos dir: under the bound state dir so clones survive
-/// restart/hibernation (the image rootfs is overlay-ephemeral).
+/// Repos dir: ~/repos, where ~ is the persisted home (see `setup_home`),
+/// so clones survive restart/hibernation.
 fn repos_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("repos")
+}
+
+/// Move HOME onto the bound (persistent) state dir so the whole home —
+/// dotfiles, shell history, ~/.gitconfig, ~/repos, tool caches — survives
+/// hibernation, since the image rootfs is overlay-ephemeral. On first boot
+/// the persistent home is empty, so seed it from the image's baked home
+/// (.bashrc etc.); thereafter the persistent copy shadows the image's,
+/// exactly like a named volume over a populated dir. Runs before the async
+/// runtime so the env mutation is single-threaded; all child processes
+/// (git, ttyd) then inherit the persistent HOME.
+fn setup_home() {
     let state = std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| "/darude/state".into());
-    PathBuf::from(std::env::var("WORKSPACE_REPOS_DIR").unwrap_or_else(|_| format!("{state}/repos")))
+    let persist = format!("{state}/home");
+    let orig = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    if !Path::new(&persist).exists() {
+        if let Err(e) = std::fs::create_dir_all(&persist) {
+            tracing::warn!("workspace-init: create {persist}: {e}");
+        } else if orig != persist && Path::new(&orig).is_dir() {
+            // Seed dotfiles from the image's home (cp -a preserves
+            // perms/symlinks/hidden files).
+            let _ = std::process::Command::new("cp")
+                .args(["-a", &format!("{orig}/."), &persist])
+                .status();
+        }
+    }
+    std::env::set_var("HOME", &persist);
 }
 
 /// Make a binding label safe as a single URL/path segment (the `<name>`).
@@ -102,6 +128,8 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // Persist HOME on the bound state dir before any async/threads.
+    setup_home();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
@@ -111,14 +139,6 @@ fn main() -> Result<()> {
         let _ = std::fs::create_dir_all(&repos_dir);
         // Empty list so `cat $DARUDE_REPOS` works before bind.
         let _ = std::fs::write(&repos_file, repos.discovery_json());
-        // ~/repos -> the persistent repos dir, so the friendly path is the
-        // durable one. Recreated each boot (the symlink lives in the
-        // ephemeral rootfs; its target is the bound state dir).
-        if let Ok(home) = std::env::var("HOME") {
-            let link = Path::new(&home).join("repos");
-            let _ = std::fs::remove_file(&link);
-            let _ = std::os::unix::fs::symlink(&repos_dir, &link);
-        }
 
         // (1)+(3)+(4) Receive caps, resolve unique names, publish + pre-clone.
         let repos_f = repos.clone();
