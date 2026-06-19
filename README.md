@@ -399,6 +399,7 @@ platformd-rs/
 apps/              bridged third-party apps (wave, rustpad, hedgedoc, grist, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
 docs/              plan.md (design), isolation-tiers.md (bwrap/gVisor tiers),
+                   multi-node.md (distributed-membrane proposal),
                    tool-calling / agent-flow notes
 scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh
 ```
