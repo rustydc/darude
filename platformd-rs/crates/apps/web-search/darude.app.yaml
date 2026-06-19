@@ -21,8 +21,10 @@ hidden: true
 # error result. See scripts/dev-setup.sh for a flow that populates it.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/web-search"]
+  type: image
+  image: "darude.local/web-search"
+  archive: "img.tar"
+  command: ["/web-search"]
 
 provides:
   - interface: web.search.v1

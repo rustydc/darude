@@ -55,9 +55,29 @@ fi
 # llm-fake's manifest runs the release binary; make sure it exists.
 [ -x platformd-rs/target/release/llm-fake ] || \
   (cd platformd-rs && cargo build --release -p darude-llm-fake)
-# The egress scenario launches web-fetch under its forward-proxy bridge.
-[ -x platformd-rs/target/release/web-fetch ] && [ -x platformd-rs/target/release/darude-egress-bridge ] || \
-  (cd platformd-rs && cargo build --release -p darude-web-fetch -p darude-egress-bridge)
+# The egress scenario launches web-fetch under the grain bridge — a single
+# static (musl) binary used by every tier (it must run inside an image rootfs
+# too). Build it for the musl target if it isn't there yet.
+BRIDGE=platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
+[ -x platformd-rs/target/release/web-fetch ] || \
+  (cd platformd-rs && cargo build --release -p darude-web-fetch)
+if [ ! -x "$BRIDGE" ]; then
+  rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+  (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
+fi
+
+# The image-grain scenario (below) builds a real local OCI image (no registry)
+# from a static busybox httpd and installs it via `runtime.archive`, exercising
+# stage_image_rootfs' skopeo-copy + digest-verify + umoci-unpack path. It needs
+# a *static* busybox (to run in the image rootfs, which has no host /usr) plus
+# skopeo + umoci; the scenario self-skips if any are absent.
+IMG_BUSYBOX=""
+for b in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+  [ -n "$b" ] && [ -x "$b" ] || continue
+  if ! ldd "$b" >/dev/null 2>&1; then IMG_BUSYBOX="$b"; break; fi  # ldd fails ⇒ static
+done
+IMG_TOOLS=1
+for t in skopeo umoci; do command -v "$t" >/dev/null 2>&1 || IMG_TOOLS=0; done
 
 rm -rf "$DATA_DIR" "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
@@ -87,6 +107,10 @@ else
 fi
 
 mkdir -p "$DATA_DIR"
+
+IMG_APP_DIR="apps/itest-image"   # throwaway image-grain app (built below)
+IMG_MARKER="DARUDE-IMAGE-INGRESS-OK"
+
 [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$DATA_DIR"
 
 echo "runsc: $("$RUNSC" --version | head -1)"
@@ -113,6 +137,7 @@ cleanup() {
   kill "$PLATFORMD_PID" 2>/dev/null
   pkill -9 -f "$BIN" 2>/dev/null      # platformd may be a runuser grandchild
   pkill -9 -f "$RUNSC" 2>/dev/null
+  rm -rf "$IMG_APP_DIR" apps/itest-llmfake 2>/dev/null   # throwaway image-grain app dirs
   return 0
 }
 trap cleanup EXIT
@@ -243,6 +268,216 @@ assert env.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), f"HTTPS_PROXY
 assert "/etc/ssl" in m, "host trust store not bound (TLS verification would fail)"
 PY
 echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
+
+# ---- Image packaging + ingress under gVisor --------------------------------
+# Build a real local OCI image (no registry) from a static busybox httpd, then
+# install it via `runtime.archive`. Exercises the whole image path for real:
+# stage_image_rootfs' skopeo-copy + digest-verify + umoci-unpack →
+# gvisor_oci_spec_image → runsc launch; the image rootfs shape (its own /usr,
+# overlay-writable root, no host binds); and *live* HTTP ingress through the
+# grain bridge. Self-skips without static busybox + skopeo + umoci.
+if [ -z "$IMG_BUSYBOX" ] || [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need static busybox + skopeo + umoci → image-grain scenario"
+else
+  # Build an OCI image from a busybox rootfs: umoci layout → populate rootfs →
+  # repack → oci-archive in the app dir. Pin the manifest to the *built* digest
+  # so stage_image_rootfs verifies it (a mismatch would fail the launch).
+  rm -rf "$IMG_APP_DIR"; mkdir -p "$IMG_APP_DIR"
+  IMG_BUILD=$(mktemp -d)
+  umoci init --layout "$IMG_BUILD/L" >/dev/null
+  umoci new --image "$IMG_BUILD/L:img" >/dev/null
+  umoci unpack --rootless --image "$IMG_BUILD/L:img" "$IMG_BUILD/bundle" >/dev/null
+  mkdir -p "$IMG_BUILD/bundle/rootfs/bin" "$IMG_BUILD/bundle/rootfs/srv"
+  cp "$IMG_BUSYBOX" "$IMG_BUILD/bundle/rootfs/bin/busybox"
+  echo "$IMG_MARKER" > "$IMG_BUILD/bundle/rootfs/srv/index.html"
+  umoci repack --image "$IMG_BUILD/L:img" "$IMG_BUILD/bundle" >/dev/null
+  IMG_DIGEST=$(python3 -c "import json;print(json.load(open('$IMG_BUILD/L/index.json'))['manifests'][0]['digest'])")
+  skopeo copy "oci:$IMG_BUILD/L:img" "oci-archive:$IMG_APP_DIR/img.tar" >/dev/null 2>&1
+  rm -rf "$IMG_BUILD"
+  cat > "$IMG_APP_DIR/darude.app.yaml" <<YAML
+id: itest-image
+name: itest-image
+version: 0.0.1
+default_grain: app
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.test/itest@$IMG_DIGEST"
+      archive: "img.tar"
+      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+      port: 8080
+    routes:
+      - { path: /, type: http }
+    requires:
+      net: { egress: true }
+YAML
+  # The app dir holds the image bytes; make it readable by the (non-root)
+  # platformd user that will skopeo-copy them.
+  [ -n "$RUN_AS" ] && chmod -R a+rX "$IMG_APP_DIR"
+  # Install + launch by *uploading* the package: a tar of the app dir (manifest
+  # + img.tar) streamed to POST /api/apps/upload, which extracts it into the
+  # platform's data dir and installs it (external, image-only) — no registry,
+  # no workspace write. This exercises the upload route + external install end
+  # to end.
+  PKG_TARBALL=$(mktemp --suffix=.tgz)
+  tar -czf "$PKG_TARBALL" -C "$IMG_APP_DIR" .
+  INSTALL_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/octet-stream' \
+    --data-binary @"$PKG_TARBALL" \
+    -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps/upload")
+  rm -f "$PKG_TARBALL"
+  echo "$INSTALL_RESP" | grep -q '\[http 2' \
+    || { echo "FAIL: image app upload (POST /api/apps/upload): $INSTALL_RESP"; tail -30 "$LOG"; exit 1; }
+  echo "PASS: package uploaded as a tarball + installed (no registry, no workspace write)"
+
+  IMG_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'itest-image=ready'; then IMG_READY=1; echo "statuses: $ST"; break; fi
+  done
+  [ "$IMG_READY" = 1 ] || { echo "FAIL: image grain never reached ready"; tail -40 "$LOG"; exit 1; }
+  # Reaching ready means stage_image_rootfs copied the local archive, the
+  # staged manifest digest matched the pin (verify passed), umoci unpacked it,
+  # and runsc launched the result.
+  echo "PASS: image staged from local archive + digest-verified, grain ready under gVisor"
+
+  IMG_INST=$(find_instance_by_app "$COOKIES" "$PORT" itest-image)
+
+  # The OCI bundle proves the *image* launcher ran (not the binary one): the
+  # image's own rootfs is the root (the cache slot), made overlay-writable; no
+  # host /usr or workspace is bound; the bridge is bound in and carries both
+  # ingress (--http-sock) and egress (--uds) flags.
+  IMG_BUNDLE="$DATA_DIR/instances/$IMG_INST/run/oci-bundle/config.json"
+  [ -f "$IMG_BUNDLE" ] || { echo "FAIL: no OCI bundle for image grain"; exit 1; }
+  python3 - "$IMG_BUNDLE" <<'PY' || { echo "FAIL: image bundle wrong shape"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+root = c["root"]
+assert "runsc/images/sha256-" in root["path"], f"root is not the image rootfs: {root['path']}"
+assert root.get("readonly") is False, "image root should be overlay-writable (readonly=false)"
+m = {x["destination"]: x for x in c["mounts"]}
+assert "/usr" not in m, "image grain must NOT bind host /usr (it carries its own)"
+assert "/darude/workspace" not in m, "image grain must NOT bind the workspace"
+assert "/darude/bin/darude-egress-bridge" in m, "grain bridge not bound into the image"
+for d in ("/darude/run", "/darude/state"):
+    assert d in m and "rw" in m[d]["options"], f"{d} not bound rw"
+args = c["process"]["args"]
+assert args[0] == "/darude/bin/darude-egress-bridge", f"argv0 not the bridge: {args[:1]}"
+assert "--http-sock" in args and "--http-to" in args, "ingress flags missing"
+assert "--uds" in args and any(a.endswith("egress.sock") for a in args), "egress flags missing"
+# The inner image command survives after the `--` separator.
+i = args.index("--")
+assert args[i+1:i+3] == ["/bin/busybox", "httpd"], f"inner cmd wrong: {args[i+1:i+3]}"
+PY
+  echo "PASS: image bundle has the image-rootfs shape + unified bridge (ingress + egress)"
+
+  # Live ingress: dial the grain's http.sock directly (the path the per-grain
+  # reverse proxy uses) — the bridge forwards it to busybox httpd inside the
+  # image, which serves the known page. End-to-end proof of the in-image
+  # ingress bridge across the gVisor boundary.
+  HTTP_SOCK="$DATA_DIR/instances/$IMG_INST/run/http.sock"
+  [ -S "$HTTP_SOCK" ] || { echo "FAIL: grain http.sock not bound at $HTTP_SOCK"; exit 1; }
+  BODY=""
+  for i in $(seq 1 15); do
+    BODY=$(curl -s --unix-socket "$HTTP_SOCK" http://itest/ 2>/dev/null || true)
+    echo "$BODY" | grep -q "$IMG_MARKER" && break
+    sleep 1
+  done
+  echo "$BODY" | grep -q "$IMG_MARKER" \
+    || { echo "FAIL: ingress through http.sock didn't reach busybox (got: $BODY)"; tail -40 "$LOG"; exit 1; }
+  echo "PASS: live HTTP ingress — http.sock → bridge → busybox httpd in the image"
+fi
+
+# ---- A packed first-party grain as a scratch image (the OCI packer) ---------
+# A/B against the binary llm-fake launched at the top: the *same* grain, built
+# static-musl and packed into a `FROM scratch` OCI image by scripts/pack-oci.sh
+# (daemonless: umoci + skopeo, no Docker), then installed via runtime.archive.
+# Proves the packer's output is a real, launchable grain — a capnp grain
+# (provides llm.chat.v1), not just an HTTP app — staged + digest-verified and
+# handshaking across the gVisor boundary, exactly like its binary twin.
+LF_MUSL=platformd-rs/target/x86_64-unknown-linux-musl/release/llm-fake
+if [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need skopeo + umoci → packed-image scenario"
+else
+  [ -x "$LF_MUSL" ] || (cd platformd-rs && cargo build --release -p darude-llm-fake --target x86_64-unknown-linux-musl)
+  LF_APP="apps/itest-llmfake"
+  rm -rf "$LF_APP"; mkdir -p "$LF_APP"
+  LF_DIGEST=$(bash scripts/pack-oci.sh --bin "$LF_MUSL" --out "$LF_APP/img.tar" --at /llm-fake --name darude.local/llm-fake --strip)
+  cat > "$LF_APP/darude.app.yaml" <<YAML
+id: itest-llmfake
+name: itest-llmfake
+version: 0.0.1
+default_grain: app
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.local/llm-fake@$LF_DIGEST"
+      archive: "img.tar"
+      command: ["/llm-fake"]
+    provides:
+      - interface: llm.chat.v1
+        rights: [complete]
+YAML
+  [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
+  LF_TGZ=$(mktemp --suffix=.tgz); tar -czf "$LF_TGZ" -C "$LF_APP" .
+  LF_RESP=$(curl -s -b "$COOKIES" -H 'content-type: application/octet-stream' \
+    --data-binary @"$LF_TGZ" -w '\n[http %{http_code}]' "http://localhost:$PORT/api/apps/upload")
+  rm -f "$LF_TGZ"
+  echo "$LF_RESP" | grep -q '\[http 2' || { echo "FAIL: llm-fake image upload: $LF_RESP"; tail -30 "$LOG"; exit 1; }
+  echo "PASS: packed llm-fake scratch image uploaded ($(du -h "$LF_APP/img.tar" | cut -f1) archive)"
+  rm -rf "$LF_APP"
+  LF_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'itest-llmfake=ready'; then LF_READY=1; break; fi
+  done
+  [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
+  echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
+  # The capnp handshake completed for the *image* instance: a second
+  # 'session opened ... llm.chat.v1' beyond the binary llm-fake at the top.
+  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -c 'session opened.*llm\.chat\.v1' || true)
+  [ "${N:-0}" -ge 2 ] \
+    || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
+  echo "PASS: packed-image llm-fake handshakes llm.chat.v1 across the gVisor boundary (A/B vs its binary twin)"
+fi
+
+# ---- A seeded catalog grain, now image-packaged ----------------------------
+# cap-echo is a real first-party manifest converted to runtime: image. Build +
+# pack its archive (as the build/dev-setup would), launch it from the *seeded
+# catalog* (not an ad-hoc upload), and assert it boots as an image under runsc
+# with its capnp handshake — proving the catalog conversion end to end.
+if [ "$IMG_TOOLS" != 1 ]; then
+  echo "SKIP: need skopeo + umoci → seeded-catalog-image scenario"
+else
+  [ -x platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo ] \
+    || (cd platformd-rs && cargo build --release -p darude-cap-echo --target x86_64-unknown-linux-musl)
+  bash scripts/pack-oci.sh --bin platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo \
+    --out platformd-rs/crates/apps/cap-echo/img.tar --at /cap-echo --name darude.local/cap-echo --strip >/dev/null
+  CE=$(launch_app "$COOKIES" "$PORT" cap-echo)
+  CE_READY=0
+  for i in $(seq 1 60); do
+    sleep 1
+    ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
+    if echo "$ST" | grep -q 'cap-echo=ready'; then CE_READY=1; break; fi
+  done
+  [ "$CE_READY" = 1 ] || { echo "FAIL: seeded image cap-echo never reached ready"; tail -40 "$LOG"; exit 1; }
+  CE_BUNDLE="$DATA_DIR/instances/$CE/run/oci-bundle/config.json"
+  python3 - "$CE_BUNDLE" <<'PY' || { echo "FAIL: cap-echo not launched as an image"; exit 1; }
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert "runsc/images/sha256-" in c["root"]["path"], f"cap-echo root not an image rootfs: {c['root']['path']}"
+assert "/usr" not in {m["destination"] for m in c["mounts"]}, "image grain must not bind host /usr"
+PY
+  echo "PASS: seeded first-party manifest (cap-echo) boots as an image under runsc — catalog conversion works"
+fi
 
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true

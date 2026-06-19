@@ -10,8 +10,10 @@ version: 0.1.0
 hidden: true
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/basic-chat"]
+  type: image
+  image: "darude.local/basic-chat"
+  archive: "img.tar"
+  command: ["/basic-chat"]
 
 routes:
   - path: /

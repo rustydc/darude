@@ -55,8 +55,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install capnproto + bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap
+      # capnproto + bubblewrap (core); skopeo + crun for the image tiers;
+      # busybox-static is the app inside the image-grain e2e (it must run in a
+      # foreign rootfs, so static). The image scenarios self-skip if any are
+      # missing. (umoci isn't an apt package — fetched below.)
+      - name: Install capnproto + bubblewrap + skopeo + crun + musl-tools + busybox-static
+        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap skopeo crun musl-tools busybox-static
+
+      # umoci unpacks/builds the OCI image the image-grain e2e installs.
+      - name: Install umoci
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 0 ;;
+          esac
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.${A}" -o "$tmp/umoci"
+          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
+          umoci --version | sed -n 1p
 
       # gVisor (runsc) for the isolation-tier e2e. Same fetch as
       # scripts/setup-ubuntu.sh, sha512-verified.
@@ -93,6 +109,22 @@ jobs:
         working-directory: platformd-rs
         run: cargo build --release --locked --bin platformd --bins
 
+      # The grain bridge (egress + image ingress) is a single static (musl)
+      # binary used by every tier — it must run inside an image rootfs as well
+      # as over host /usr. The egress e2e launches web-fetch under it.
+      - name: Build static grain bridge (musl)
+        working-directory: platformd-rs
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p darude-egress-bridge \
+            --target x86_64-unknown-linux-musl
+
+      # First-party grains are image-packaged (runtime: image); build their OCI
+      # archives (static-musl + pack-oci) so the seeded catalog launches. Needs
+      # musl-tools for the C deps (sqlite, ring) and the musl target.
+      - name: Pack first-party grain images
+        run: bash scripts/pack-first-party.sh
+
       # Runner-robust scenarios: the core membrane chain (path-routed) and
       # the gVisor isolation tier (no HTTP routing). The other e2e scripts
       # (multiuser, tags, share-link[-open], wave) exercise the per-grain
@@ -104,3 +136,5 @@ jobs:
         run: bash scripts/e2e-mvp-rs.sh
       - name: e2e — gVisor isolation tier
         run: bash scripts/e2e-gvisor-rs.sh
+      - name: e2e — host-kernel image tier (crun)
+        run: bash scripts/e2e-crun-rs.sh

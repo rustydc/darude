@@ -12,8 +12,10 @@ version: 0.1.0
 hidden: true
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/llm-anthropic-provider"]
+  type: image
+  image: "darude.local/llm-anthropic-provider"
+  archive: "img.tar"
+  command: ["/llm-anthropic-provider"]
 
 routes: []
 

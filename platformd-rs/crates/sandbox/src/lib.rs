@@ -320,9 +320,18 @@ pub struct OciResourceLimits {
 /// or the other from the same grain facts.
 #[derive(Debug, Clone)]
 pub struct OciGrainSpec {
-    /// Readonly root filesystem: the staged grain binary (+ its shared
-    /// libs) and nothing of the host's `/usr`.
+    /// Root filesystem. For a `Binary` grain this is a staged, near-empty
+    /// rootfs (merged-usr symlinks; host `/usr` arrives as a bind) and is
+    /// readonly. For an `Image` grain this is the unpacked image's own
+    /// rootfs, shared read-only across instances and made writable by a
+    /// runsc overlay rather than by mutating the shared dir — so
+    /// `root_readonly` is `false` there (the overlay backs the writes).
     pub rootfs: PathBuf,
+    /// Whether the OCI `root` is marked readonly. `true` for the staged
+    /// binary rootfs (writes go only to the bound state/run dirs); `false`
+    /// for an image rootfs that relies on a runsc overlay for in-image
+    /// writes (see `runsc_global_flags`' `overlay`).
+    pub root_readonly: bool,
     /// argv inside the sandbox, e.g. `["/darude/bin/llm-fake"]`.
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -421,7 +430,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
                 { "type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024 }
             ]
         },
-        "root": { "path": spec.rootfs.to_string_lossy(), "readonly": true },
+        "root": { "path": spec.rootfs.to_string_lossy(), "readonly": spec.root_readonly },
         "hostname": "runsc",
         "mounts": mounts,
         "linux": linux,
@@ -513,8 +522,14 @@ pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
 /// runsc global flags (before the subcommand) that realize the grain
 /// isolation model. `--host-uds=all` is the crux: it lets the sandbox
 /// *create* a host-visible `session.sock` the host dials (Darude grains
-/// listen). `--network=none` is the empty-netns analogue. `--overlay2=none`
-/// makes gofer writes pass through the bound run dir.
+/// listen). `--network=none` is the empty-netns analogue.
+///
+/// `overlay` is the `--overlay2` medium. A `Binary` grain passes `"none"`:
+/// its rootfs is empty + readonly and every write target is a bound dir, so
+/// no overlay is needed. An `Image` grain passes e.g. `"root:memory"`: the
+/// image rootfs is shared read-only across instances, so a per-instance
+/// overlay gives the guest a writable root without mutating (or copying) the
+/// shared image — persistent state still goes to the bound state dir.
 ///
 /// `platform` is host policy: `systrap` is fully unprivileged (no
 /// `/dev/kvm`); `kvm` is faster where available. `ignore_cgroups` tolerates
@@ -534,13 +549,14 @@ pub fn runsc_global_flags(
     platform: &str,
     ignore_cgroups: bool,
     rootless: bool,
+    overlay: &str,
 ) -> Vec<String> {
     let mut f = vec![
         format!("--root={state_root}"),
         format!("--platform={platform}"),
         "--network=none".to_string(),
         "--host-uds=all".to_string(),
-        "--overlay2=none".to_string(),
+        format!("--overlay2={overlay}"),
     ];
     if ignore_cgroups {
         f.push("--ignore-cgroups".to_string());
@@ -676,6 +692,7 @@ mod tests {
     fn base_oci() -> OciGrainSpec {
         OciGrainSpec {
             rootfs: PathBuf::from("/bundle/rootfs"),
+            root_readonly: true,
             command: vec!["/darude/bin/llm-fake".into()],
             env: vec![("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
             binds: vec![
@@ -792,7 +809,7 @@ mod tests {
     fn runsc_flags_realize_the_isolation_model() {
         // No network, the host-uds channel, pass-through writes; and the
         // platform/ignore-cgroups/rootless host knobs.
-        let f = runsc_global_flags("/var/run/runsc", "systrap", true, true);
+        let f = runsc_global_flags("/var/run/runsc", "systrap", true, true, "none");
         assert!(f.iter().any(|a| a == "--network=none"));
         assert!(f.iter().any(|a| a == "--host-uds=all"));
         assert!(f.iter().any(|a| a == "--overlay2=none"));
@@ -800,10 +817,12 @@ mod tests {
         assert!(f.iter().any(|a| a == "--ignore-cgroups"));
         assert!(f.iter().any(|a| a == "--rootless"));
         // A real cgroup-v2 host running as root omits both knobs (limits
-        // enforced, no userns remap needed).
-        let f = runsc_global_flags("/var/run/runsc", "kvm", false, false);
+        // enforced, no userns remap needed). An image grain passes an overlay
+        // medium so its shared read-only rootfs gets a writable upper.
+        let f = runsc_global_flags("/var/run/runsc", "kvm", false, false, "root:memory");
         assert!(!f.iter().any(|a| a == "--ignore-cgroups"));
         assert!(!f.iter().any(|a| a == "--rootless"));
         assert!(f.iter().any(|a| a == "--platform=kvm"));
+        assert!(f.iter().any(|a| a == "--overlay2=root:memory"));
     }
 }

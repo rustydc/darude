@@ -51,8 +51,8 @@ third-party apps.
 | Control-plane store (SQLite: objects, packages, instances, capabilities, audit, sturdy refs, triggers) | `platformd-rs/crates/broker` |
 | The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
-| Supervisor (spawns grains under bwrap, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
-| Sandbox (the bwrap argv builder: empty netns vs. routed netns, mount/uid namespacing) | `crates/sandbox/src/lib.rs` |
+| Supervisor (spawns grains under bwrap or gVisor/runsc, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
+| Sandbox (the bwrap argv builder + the OCI/runsc spec builder; the `(trust class × packaging) → runtime` resolver) | `crates/sandbox/src/lib.rs` |
 | HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
 | Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
@@ -290,8 +290,17 @@ silent leak.
 ### Honest caveats
 
 This proves the **grant / audit / revoke** control plane and a real
-bubblewrap **network-isolation** boundary against cooperative,
-first-party apps. It is *not* VM-grade isolation, and:
+**network-isolation** boundary. Isolation is **two-tier**: bubblewrap
+(namespaces + seccomp, *shared host kernel*) for cooperative first-party
+code, and **gVisor/runsc** (an intercepting userspace kernel) as the
+**fail-safe default** for untrusted grains — the admin grants a package
+the privileged host-kernel tier per content digest, never the reverse,
+and nothing an app author writes can pick its own tier (see
+[`docs/isolation-tiers.md`](docs/isolation-tiers.md)). The gVisor tier is
+rollout-gated behind `DARUDE_DEFAULT_ISOLATION=gvisor` until runsc is
+provisioned everywhere; with the gate off, every grain runs host-kernel
+bwrap/compose exactly as before. Even gVisor is *not* VM-grade isolation,
+and:
 
 - **The membrane is transitive in both directions, by schema-driven
   reflection.** Every caretaker call re-wraps the caps it carries —
@@ -334,7 +343,8 @@ first-party apps. It is *not* VM-grade isolation, and:
   at-rest sealing (TPM/KMS or an operator passphrase) is not yet wired, so
   the protection today is sandbox mount isolation, not crypto. The threat
   this leaves open is a stolen disk / leaked backup, not a live grain.
-- **Linux only.** bubblewrap is the sandbox; macOS needs a Linux VM.
+- **Linux only.** bubblewrap and gVisor/runsc are the sandboxes; macOS
+  needs a Linux VM.
 - **Single node.** Cross-node capability handoff is deferred;
   single-node delegation and attenuated subagents are core.
 
@@ -355,7 +365,7 @@ See `docs/plan.md` for the full deferred-work list and threat model.
                      ▼
    ┌───────────────────────────────────────────┐   ┌──────────────┐
    │      supervisor + broker (membrane)        │   │  basic-chat  │
-   │  · spawns grains under bwrap (UDS per      │   │  egress:false│
+   │  · spawns grains: bwrap / runsc (UDS per   │   │  egress:false│
    │    instance), bootstrap handshake          │   └──────┬───────┘
    │  · caretaker per cap — logs, severable,    │          │ llm.chat.v1
    │    transitive sever down the parent chain  │          ▼
@@ -378,7 +388,7 @@ platformd-rs/
     broker/        durable membrane: grants, transitive sever, audit, migrations
     platformd/     supervisor, http + shell, per-grain proxy, rpc/ (caretaker,
                    offer, spawn, schedule, sessions, lazy provider)
-    sandbox/       bubblewrap argv builder
+    sandbox/       bubblewrap argv builder + OCI/runsc spec + isolation-tier resolver
     wire/          capnp schemas → generated code + the schema registry
     runtime/       sessions, OpaqueCap introspection, tool-schema lowering
     agent-core/    provider-agnostic agent loop (OpenAI + Anthropic)
@@ -388,6 +398,8 @@ platformd-rs/
   vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
 apps/              bridged third-party apps (wave, rustpad, hedgedoc, grist, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
-docs/              plan.md (design) + tool-calling / agent-flow notes
+docs/              plan.md (design), isolation-tiers.md (bwrap/gVisor tiers),
+                   multi-node.md (distributed-membrane proposal),
+                   tool-calling / agent-flow notes
 scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh
 ```
