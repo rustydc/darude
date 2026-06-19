@@ -25,10 +25,15 @@ BUILD=("${STANDALONE[@]}" web-fetch)
 
 command -v x86_64-linux-musl-gcc >/dev/null \
   || { echo "pack-first-party: need musl-tools (x86_64-linux-musl-gcc) for C deps (sqlite, ring)"; exit 1; }
-rustup target add "$T" >/dev/null 2>&1 || true
 echo "pack-first-party: building static-musl binaries ($T)..."
 PKGS=(); for b in "${BUILD[@]}"; do PKGS+=(-p "darude-$b"); done
-( cd "$ROOT/platformd-rs" && cargo build --release --target "$T" "${PKGS[@]}" )
+# Add the musl target and build from inside platformd-rs so the workspace's
+# rust-toolchain.toml override is active — `rustup target add` from elsewhere
+# lands on the default toolchain, not the pinned one cargo builds with, which
+# fails with "can't find crate for `core`".
+( cd "$ROOT/platformd-rs" \
+  && { rustup target add "$T" >/dev/null 2>&1 || true; } \
+  && cargo build --release --target "$T" "${PKGS[@]}" )
 
 pack() { # <binary> <out-archive>
   bash "$PACK" --bin "$ROOT/platformd-rs/target/$T/release/$1" \

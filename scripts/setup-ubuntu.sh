@@ -225,9 +225,14 @@ note "rustc:  $(rustc --version)"
 
 # The musl target builds the statically linked egress bridge for the gVisor
 # image tier (a `runtime: image` grain carries its own libc, so it can't run
-# the glibc bridge; see scripts/build-egress-bridge-static.sh). Pure-Rust
-# static link — no system musl-gcc needed.
-rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+# the glibc bridge; see scripts/build-egress-bridge-static.sh). musl-tools
+# (above) covers the C deps (sqlite, ring) of the imaged grains. Add the
+# target from inside platformd-rs so it lands on the workspace's pinned
+# toolchain (rust-toolchain.toml override), not the default — cargo builds
+# with the pinned one, and a target on the wrong toolchain fails the musl
+# build with "can't find crate for `core`".
+( cd "$(dirname "$0")/../platformd-rs" \
+  && rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true )
 note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 
 # --- corepack: yarn + pnpm --------------------------------------

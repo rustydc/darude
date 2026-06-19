@@ -16,10 +16,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET=x86_64-unknown-linux-musl
 
-# The musl std component (rustup adds it; idempotent).
-rustup target add "$TARGET" >/dev/null 2>&1 || true
-
+# The musl std component (rustup adds it; idempotent). Run from inside
+# platformd-rs so the workspace's rust-toolchain.toml override is active —
+# otherwise the target lands on the default toolchain, not the pinned one
+# cargo actually builds with, and the build fails with "can't find crate
+# for `core`".
 ( cd "$ROOT/platformd-rs" \
+  && { rustup target add "$TARGET" >/dev/null 2>&1 || true; } \
   && cargo build --release -p darude-egress-bridge --target "$TARGET" )
 
 BIN="$ROOT/platformd-rs/target/$TARGET/release/darude-egress-bridge"
