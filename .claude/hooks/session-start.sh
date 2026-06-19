@@ -16,4 +16,9 @@ if [ "${CLAUDE_CODE_REMOTE:-}" != "true" ]; then
   exit 0
 fi
 
+# Async: provision in the background so the session starts without waiting.
+# (Tools may briefly race the install on a cold container — the build deps
+# land within the first minute or so.)
+echo '{"async": true, "asyncTimeout": 600000}'
+
 exec "$CLAUDE_PROJECT_DIR/scripts/setup-ubuntu.sh"
