@@ -109,6 +109,21 @@ pub struct Supervisor {
     template_builds: RefCell<std::collections::HashSet<String>>,
 }
 
+/// How to deliver a graceful SIGTERM to a `runsc`-launched grain. Raw
+/// `kill(SIGTERM)` to the recorded pid (the `runsc run` monitor) does NOT
+/// reach the grain's pid-1 entrypoint: runsc either dies signalled or exits
+/// its OCI generic-error code, and the entrypoint's SIGTERM trap / datastore
+/// flush never runs — so the grain exits uncleanly and a state-template seal
+/// is refused. The OCI `kill` subcommand (`runsc <global-flags> kill <id>
+/// SIGTERM`) delivers the signal to pid 1 inside the sandbox, letting the
+/// entrypoint trap it, flush, and exit 0 (which `runsc run` then mirrors).
+#[derive(Clone)]
+pub struct RunscStop {
+    pub runsc: String,
+    pub global_flags: Vec<String>,
+    pub container: String,
+}
+
 pub struct InstanceState {
     pub row: AppInstanceRow,
     pub manifest: Manifest,
@@ -151,9 +166,14 @@ pub struct InstanceState {
     /// than the recorded bwrap pid. bwrap does not forward signals: a
     /// SIGTERM to the monitor just tears the pidns down, SIGKILLing the
     /// grain — its traps/cleanup never run. True for the plain Bwrap
-    /// runtime; other runtimes keep the legacy direct signal. (Cell:
-    /// the runtime is resolved after this state is registered.)
+    /// runtime; runsc grains use `runsc_stop` instead, and the remaining
+    /// runtimes keep the legacy direct signal. (Cell: the runtime is
+    /// resolved after this state is registered.)
     pub signal_inner: std::cell::Cell<bool>,
+    /// For `runsc`-launched grains, how to deliver a graceful SIGTERM via the
+    /// OCI `kill` subcommand (see `RunscStop`). Set by `build_gvisor_command`;
+    /// `None` for every other runtime, which keep the direct-`kill` path.
+    pub runsc_stop: RefCell<Option<RunscStop>>,
     /// Exit status from the reap task. A state-template build requires
     /// a successful exit (the entrypoint handled SIGTERM and flushed) —
     /// death by signal means the state was not cleanly shut down.
@@ -444,6 +464,7 @@ impl Supervisor {
             // Resolved after the runtime is picked (below); plain-bwrap
             // grains get inner-process signalling for graceful stops.
             signal_inner: std::cell::Cell::new(false),
+            runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
@@ -1044,11 +1065,28 @@ impl Supervisor {
         let cfg = build_oci_config(&spec);
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
+        let global_flags = runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay);
+        let container = format!("grain-{}", row.id);
+        // Record how to graceful-stop this grain via the OCI `kill` subcommand.
+        // A raw SIGTERM to the recorded `runsc run` pid does NOT reach pid 1
+        // inside the sandbox (verified: runsc dies signalled / exits its
+        // generic-error code, and the entrypoint's trap never runs), so the
+        // grain exits uncleanly and a state-template seal is refused. `runsc
+        // kill <id> SIGTERM` delivers to pid 1, so the entrypoint flushes and
+        // exits 0. Set before the spawn so a stop racing startup still finds it.
+        if let Some(s) = self.state.borrow().get(&row.id) {
+            *s.runsc_stop.borrow_mut() = Some(RunscStop {
+                runsc: runsc.clone(),
+                global_flags: global_flags.clone(),
+                container: container.clone(),
+            });
+        }
+
         let mut c = tokio::process::Command::new(&runsc);
-        c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay));
+        c.args(global_flags);
         c.arg("run")
             .arg(format!("--bundle={}", bundle.display()))
-            .arg(format!("grain-{}", row.id));
+            .arg(container);
         // runsc doesn't --clearenv the guest the way bwrap does; the guest's
         // env is exactly the OCI spec's process.env. Clear the host env on
         // the runsc process itself for hygiene.
@@ -1778,16 +1816,55 @@ impl Supervisor {
     }
 }
 
-/// Graceful-stop signal for a grain. bwrap does not forward signals: a
-/// SIGTERM to the monitor process just tears the pidns down, SIGKILLing
-/// the grain entrypoint before any trap/cleanup runs — so for the plain
-/// Bwrap runtime we signal bwrap's direct child (the entrypoint, pid 1
-/// in its pidns) instead. When the entrypoint exits, bwrap follows and
-/// the reap task observes its exit status. Falls back to the recorded
-/// pid if the child can't be resolved (already exiting, or a non-bwrap
-/// runtime). The sweep's SIGKILL escalation still targets the recorded
-/// pid — hard teardown is exactly what it's for.
+/// Graceful-stop signal for a grain. Neither bwrap nor `runsc run` forwards a
+/// SIGTERM aimed at the monitor process to the grain's pid-1 entrypoint, so a
+/// raw kill tears the sandbox down before any trap/cleanup runs — and the grain
+/// exits uncleanly (which fails a state-template seal). Two runtime-specific
+/// remedies:
+///   - **runsc** (`runsc_stop` set): use the OCI `kill` subcommand, which
+///     delivers the signal to pid 1 inside the sandbox; the entrypoint flushes
+///     and exits 0, mirrored by `runsc run`. Verified end-to-end against a real
+///     grist grain (raw SIGTERM → 143/255, never cleans up; `runsc kill` → 0).
+///   - **plain bwrap** (`signal_inner` set): signal bwrap's direct child (the
+///     entrypoint, pid 1 in its pidns); bwrap then follows it out.
+/// Both fall back to the recorded pid if the runtime-specific path can't run.
+/// The sweep's SIGKILL escalation still targets the recorded pid — hard
+/// teardown is exactly what it's for.
 fn sigterm_grain(s: &InstanceState, pid: u32) {
+    // runsc grains: deliver SIGTERM to pid 1 inside the sandbox via the OCI
+    // `kill` subcommand. A raw kill(SIGTERM) to the recorded `runsc run` pid
+    // never reaches the entrypoint, so its trap/flush never runs and the grain
+    // exits uncleanly (failing a state-template seal). The sweep's SIGKILL
+    // escalation still targets the recorded pid directly — hard teardown wants
+    // exactly that. Fall back to the direct signal if `runsc kill` can't spawn.
+    if let Some(stop) = s.runsc_stop.borrow().clone() {
+        let out = std::process::Command::new(&stop.runsc)
+            .args(&stop.global_flags)
+            .arg("kill")
+            .arg(&stop.container)
+            .arg("SIGTERM")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => return,
+            Ok(o) => {
+                tracing::warn!(
+                    container = %stop.container,
+                    "graceful stop: `runsc kill` failed ({}): {} — falling back to direct SIGTERM",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim(),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    container = %stop.container,
+                    "graceful stop: could not spawn `runsc kill`: {e} — falling back to direct SIGTERM",
+                );
+            }
+        }
+    }
     let target = if s.signal_inner.get() {
         inner_child_pid(pid).unwrap_or(pid)
     } else {
@@ -2695,6 +2772,7 @@ mod tests {
             active_calls: RefCell::new(0),
             sigkilled: std::cell::Cell::new(false),
             signal_inner: std::cell::Cell::new(false),
+            runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
         })
     }
