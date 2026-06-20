@@ -33,7 +33,7 @@ if [ ! -x "$DIST/bin/photoprism" ]; then
   exit 1
 fi
 
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 STATE="${DARUDE_STATE_DIR:-/darude/state}"
 mkdir -p "$STATE/storage" "$STATE/originals" "$STATE/import" "$STATE/tmp"

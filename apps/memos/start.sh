@@ -35,7 +35,7 @@ if [ ! -x "$MEMOS_BIN" ]; then
 fi
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. launch memos ---
 mkdir -p /darude/state

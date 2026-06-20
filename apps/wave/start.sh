@@ -39,7 +39,7 @@ if [ ! -f "$BRIDGE_JAR" ]; then
 fi
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. cwd = writable state; stage config + state dirs ---
 cd /darude/state

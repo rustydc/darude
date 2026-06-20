@@ -49,7 +49,7 @@ if [ ! -x "$NODERED_BRIDGE" ]; then
 fi
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. state + a stable credential secret (persisted) ---
 mkdir -p "$NODERED_USER_DIR"

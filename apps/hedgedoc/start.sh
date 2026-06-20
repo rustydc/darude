@@ -32,7 +32,7 @@ if [ ! -d "$UPSTREAM/node_modules" ] || [ ! -d "$UPSTREAM/public/build" ]; then
   exit 1
 fi
 
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # All writable state lives on the per-instance state dir, a read-write
 # bind mount that only `delete` purges. The workspace itself is mounted
