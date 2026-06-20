@@ -133,14 +133,19 @@ pg_run() { pg_spawn "$@"; wait "$PG_LAST_PID"; }
 
 # Resolve PG_METHOD once by actually dropping and checking the euid. The
 # probe runs `id -u` through each candidate; the method counts only if the
-# child really lands on a non-root uid (a no-op `unshare` that left us at 0,
-# or a setpriv that couldn't reach PG_UID, both fail the check).
+# child lands on EXACTLY PG_UID. Checking for "non-root" isn't enough: under
+# gVisor the nested userns is created (so `unshare` succeeds) but the
+# parent-written uid_map doesn't take, leaving the child on the kernel
+# overflow uid (65534 / nobody) — non-root, yet with no /etc/passwd entry, so
+# initdb/postgres die with "could not look up effective user ID 65534". By
+# requiring euid == PG_UID, that bogus userns "success" is rejected and the
+# probe falls through to setpriv, which gVisor virtualizes correctly to 999.
 PG_METHOD=direct
 if [ "$(id -u)" = "0" ]; then
   PG_METHOD=""
   for m in userns setpriv; do
     PG_METHOD="$m"
-    if [ "$(pg_run sh -c 'id -u' 2>/dev/null)" != "0" ]; then
+    if [ "$(pg_run sh -c 'id -u' 2>/dev/null)" = "$PG_UID" ]; then
       break
     fi
     PG_METHOD=""
@@ -148,7 +153,7 @@ if [ "$(id -u)" = "0" ]; then
   if [ -z "$PG_METHOD" ]; then
     echo "miniflux: running as uid 0 and cannot drop to a non-root uid for" >&2
     echo "miniflux: Postgres. Tried a nested user namespace and setpriv;" >&2
-    echo "miniflux: neither yields a non-root euid in this sandbox." >&2
+    echo "miniflux: neither lands the child on euid $PG_UID in this sandbox." >&2
     echo "miniflux:   kernel=$(uname -r)  $(unshare --version 2>/dev/null || echo 'unshare: ?')" >&2
     echo "miniflux: (the grain likely lacks unprivileged userns nesting)." >&2
     exit 1
