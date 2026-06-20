@@ -83,6 +83,9 @@ pub mod taggable_capnp {
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
+pub mod byte_writer_capnp {
+    include!(concat!(env!("OUT_DIR"), "/byte_writer_capnp.rs"));
+}
 pub mod trigger_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/trigger_v1_capnp.rs"));
 }
@@ -155,6 +158,8 @@ pub const TAGGABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
+pub const BYTE_WRITER_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/byte-writer.schema.bin"));
 pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const WAVE_V1_SCHEMA: &[u8] =
@@ -221,6 +226,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
         compiled!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
         compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
+        compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
         compiled!("wave.v1", wave_v1_capnp::wave_v1::Client, WAVE_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);

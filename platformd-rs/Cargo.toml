@@ -20,6 +20,7 @@ members = [
     "crates/apps/forgejo-bridge",
     "crates/apps/forgejo-git-shim",
     "crates/apps/workspace-init",
+    "crates/apps/workspace-monitor",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",

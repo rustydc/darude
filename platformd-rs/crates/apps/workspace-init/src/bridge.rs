@@ -24,7 +24,7 @@ use anyhow::{anyhow, Context, Result};
 use capnp::capability::Promise;
 use capnp::Error;
 use capnp_rpc::{pry, rpc_twoparty_capnp, twoparty, RpcSystem};
-use darude_runtime::{text_writer, workspace_v1};
+use darude_runtime::{byte_writer, workspace_v1};
 use tokio::io::AsyncReadExt;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -86,12 +86,12 @@ async fn session(socket: String, argv: Vec<String>) -> Result<i32> {
     let reply = req.send().promise.await.context("launch")?;
     let proc = reply.get()?.get_process()?;
 
-    // Output: attach a sink that writes to our stdout. attach() resolves
-    // immediately and streams in the background.
-    let sink: text_writer::Client = capnp_rpc::new_client(StdoutSink);
-    let mut areq = proc.attach_request();
+    // Output: attach a byte-exact sink that writes to our stdout (the ttyd
+    // PTY). attachRaw resolves immediately and streams in the background.
+    let sink: byte_writer::Client = capnp_rpc::new_client(StdoutSink);
+    let mut areq = proc.attach_raw_request();
     areq.get().set_out(sink);
-    areq.send().promise.await.context("attach")?;
+    areq.send().promise.await.context("attachRaw")?;
 
     // Input: raw stdin → Process.write.
     let proc_in = proc.clone();
@@ -134,18 +134,19 @@ async fn session(socket: String, argv: Vec<String>) -> Result<i32> {
     Ok(if code < 0 { 1 } else { code })
 }
 
-/// A TextWriter whose appends go straight to our stdout (the ttyd PTY).
+/// A ByteWriter whose writes go straight to our stdout (the ttyd PTY),
+/// byte-for-byte — escape sequences, non-UTF-8, binary all pass through.
 struct StdoutSink;
 
-impl text_writer::Server for StdoutSink {
-    fn append(
+impl byte_writer::Server for StdoutSink {
+    fn write(
         &mut self,
-        params: text_writer::AppendParams,
-        _results: text_writer::AppendResults,
+        params: byte_writer::WriteParams,
+        _results: byte_writer::WriteResults,
     ) -> Promise<(), Error> {
-        let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+        let data = pry!(pry!(params.get()).get_data());
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
+        let _ = out.write_all(data);
         let _ = out.flush();
         Promise::ok(())
     }

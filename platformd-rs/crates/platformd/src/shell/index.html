@@ -57,7 +57,11 @@
   #grain-list .grain-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #grain-list .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
   #grain-list .dot.ready, #grain-list .dot.alive { background: var(--ok); }
-  #grain-list .dot.starting { background: var(--accent); }
+  #grain-list .dot.starting { background: var(--accent); animation: dotpulse 1.2s ease-in-out infinite; }
+  @keyframes dotpulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+  /* Optimistic row shown while a launch request is in flight (the call
+     blocks while state templates build). Replaced by the real grain. */
+  #grain-list .grain-hint { color: var(--subtle); font-size: 11px; margin-left: 4px; flex: none; }
   /* App (cluster) header over a nested list of grains. The shared caret
      slot — a real caret on headers, an empty span on leaves — keeps
      dots/labels aligned across both at the same depth. */

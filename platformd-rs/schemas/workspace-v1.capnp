@@ -22,6 +22,7 @@
 # for v1.
 
 using TextWriter = import "text-writer.capnp".TextWriter;
+using ByteWriter = import "byte-writer.capnp".ByteWriter;
 
 interface WorkspaceV1 {
   # Start a process. `req.argv[0]` is the program; empty argv launches the
@@ -41,12 +42,20 @@ interface WorkspaceV1 {
     # Current snapshot (pid, argv, running/exit). Cheap; safe to poll.
     info   @0 () -> (info :ProcessInfo);
 
-    # Stream stdout+stderr to `out` as bytes arrive (one append per
-    # chunk). Replays output already buffered since launch, then tails
-    # live. Multiple attaches fan out independently. Resolves once
-    # attached; the stream continues until the process exits or the sink
-    # is dropped.
+    # Stream stdout+stderr to `out` as text (UTF-8, lossy on non-UTF-8
+    # bytes) as it arrives (one append per chunk). Replays output already
+    # buffered since launch, then tails live. Multiple attaches fan out
+    # independently. Resolves once attached; the stream continues until the
+    # process exits or the sink is dropped. Use this for display / LLM
+    # context (TextWriter is the shared, tool-lowerable sink); use
+    # attachRaw when byte fidelity matters.
     attach @1 (out :TextWriter) -> ();
+
+    # Byte-exact variant of attach: streams the same merged output to a
+    # ByteWriter with no UTF-8 lossiness. For terminals (the ttyd bridge),
+    # binary output, or faithful logs. Same replay-then-tail + fan-out
+    # semantics as attach.
+    attachRaw @6 (out :ByteWriter) -> ();
 
     # Feed `data` to the process's stdin.
     write  @2 (data :Data) -> ();
