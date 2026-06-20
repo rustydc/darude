@@ -310,6 +310,17 @@ impl Supervisor {
     }
 
     fn push_snapshot(&self, instance_id: &str) {
+        // State-template builds boot a synthetic, throwaway instance
+        // (state_templates.rs) that is stopped and discarded once the
+        // template is sealed. It must never surface in /api/instances —
+        // otherwise the shell flashes a "state-template build (...)" row
+        // that appears, vanishes on discard, then reappears as the real
+        // grain. The supervisor's own state machine works off the
+        // in-memory `state` map, not the snapshot, so skipping the
+        // upsert here is invisible to the build itself.
+        if self.template_builds.borrow().contains(instance_id) {
+            return;
+        }
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {
                 instance_id: s.row.id.clone(),
