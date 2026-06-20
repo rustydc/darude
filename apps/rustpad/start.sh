@@ -3,6 +3,10 @@
 #
 #   1. bring up loopback in the per-instance netns (/sbin/ip via
 #      --ro-bind /usr; CAP_NET_ADMIN holds in our user namespace).
+#      Tolerated failure: under gVisor the netstack already brings `lo`
+#      up under --network=none and rejects the RTNETLINK call with
+#      "Operation not permitted"; lo is already up, so we must not let
+#      `set -e` abort the launch over it.
 #   2. cd to apps/rustpad so warp::fs::dir("dist") finds the assets.
 #   3. launch rustpad-server bound to TCP 127.0.0.1:3030.
 #   4. wait for the port to accept connections.
@@ -32,7 +36,7 @@ if [ ! -d "$APP/dist" ]; then
   exit 1
 fi
 
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # Server reads `dist/` relative to cwd. The sandbox bind-mounts the
 # whole workspace read-only, so cd into the app dir directly.

@@ -65,7 +65,7 @@ if [ ! -x "$FORGEJO_BRIDGE" ]; then
 fi
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 

@@ -31,7 +31,7 @@ if [ ! -d "$GRIST_DIR" ]; then
 fi
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. environment ---
 #

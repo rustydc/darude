@@ -157,7 +157,7 @@ fi
 echo "miniflux: Postgres privilege-drop method: $PG_METHOD (uid $PG_UID)"
 
 # --- 1. lo up ---
-/sbin/ip link set lo up
+/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. bring up bundled Postgres ---
 mkdir -p "$STATE" "$PGSOCK"
