@@ -84,8 +84,17 @@ fi
 # --- apt packages -----------------------------------------------
 
 step "APT packages"
-need_sudo apt-get update
-need_sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+# Don't let one unreachable repo abort the whole setup — some base images
+# carry extra third-party PPAs (deadsnakes, ondrej/php, …) that a restricted
+# network policy blocks (403). The Ubuntu archive/security lists still update,
+# so the packages below remain fetchable; the `install` step fails loudly if a
+# package we actually need is truly unavailable.
+need_sudo apt-get update \
+  || warn "apt-get update had errors (likely an unreachable extra repo); continuing"
+# `env` so the DEBIAN_FRONTEND prefix is honored whether need_sudo runs the
+# command directly (root) or via sudo — a bare VAR=val prefix isn't applied
+# after "$@" expansion, so as root it would try to exec a program by that name.
+need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   build-essential \
   pkg-config \
   libssl-dev \
@@ -143,7 +152,8 @@ else
   esac
   if [ -n "$UMOCI_ARCH" ]; then
     TMP_UMOCI=$(mktemp -d)
-    curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.${UMOCI_ARCH}" \
+    # v0.6.0 renamed the assets umoci.<arch> -> umoci.linux.<arch>.
+    curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${UMOCI_ARCH}" \
       -o "$TMP_UMOCI/umoci"
     need_sudo install -m 0755 "$TMP_UMOCI/umoci" /usr/local/bin/umoci
     rm -rf "$TMP_UMOCI"
@@ -173,8 +183,15 @@ if have node && node -e 'process.exit(parseInt(process.versions.node.split(".")[
   note "node $(node --version) already installed; skipping NodeSource."
 else
   step "Node.js 24.x (via NodeSource)"
-  curl -fsSL https://deb.nodesource.com/setup_24.x | need_sudo bash -
-  need_sudo apt-get install -y nodejs
+  # Non-fatal: a restricted network policy may block deb.nodesource.com, and
+  # only the JS apps (wave, collab-notes, memos web build) need node — the
+  # core platformd-rs workspace and dev-setup don't.
+  if curl -fsSL https://deb.nodesource.com/setup_24.x | need_sudo bash - \
+     && need_sudo apt-get install -y nodejs; then
+    note "node $(node --version)"
+  else
+    warn "Node install failed (NodeSource unreachable?); skipping — only the JS apps need it."
+  fi
 fi
 
 # Go (for the memos darude-trust-header patch build). The Go
@@ -198,13 +215,18 @@ else
   GO_TARBALL="go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
   TMP_GO=$(mktemp -d)
   trap "rm -rf $TMP_GO" EXIT
-  curl -fsSL -o "$TMP_GO/$GO_TARBALL" "https://go.dev/dl/$GO_TARBALL"
-  need_sudo rm -rf /usr/local/go
-  need_sudo tar -C /usr/local -xzf "$TMP_GO/$GO_TARBALL"
-  # Add /usr/local/go/bin to system PATH so future shells find it.
-  echo 'export PATH=$PATH:/usr/local/go/bin' | need_sudo tee /etc/profile.d/go.sh >/dev/null
-  export PATH=$PATH:/usr/local/go/bin
-  note "$(go version)"
+  # Non-fatal: a restricted network policy may block go.dev, and only the
+  # memos darude-trust-header patch build needs go — skip rather than abort.
+  if curl -fsSL -o "$TMP_GO/$GO_TARBALL" "https://go.dev/dl/$GO_TARBALL" \
+     && need_sudo rm -rf /usr/local/go \
+     && need_sudo tar -C /usr/local -xzf "$TMP_GO/$GO_TARBALL"; then
+    # Add /usr/local/go/bin to system PATH so future shells find it.
+    echo 'export PATH=$PATH:/usr/local/go/bin' | need_sudo tee /etc/profile.d/go.sh >/dev/null
+    export PATH=$PATH:/usr/local/go/bin
+    note "$(go version)"
+  else
+    warn "Go install failed (go.dev unreachable?); skipping — only the memos patch build needs it."
+  fi
 fi
 
 # --- rustup + toolchain -----------------------------------------
@@ -225,21 +247,33 @@ note "rustc:  $(rustc --version)"
 
 # The musl target builds the statically linked egress bridge for the gVisor
 # image tier (a `runtime: image` grain carries its own libc, so it can't run
-# the glibc bridge; see scripts/build-egress-bridge-static.sh). Pure-Rust
-# static link — no system musl-gcc needed.
-rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+# the glibc bridge; see scripts/build-egress-bridge-static.sh). musl-tools
+# (above) covers the C deps (sqlite, ring) of the imaged grains. Add the
+# target from inside platformd-rs so it lands on the workspace's pinned
+# toolchain (rust-toolchain.toml override), not the default — cargo builds
+# with the pinned one, and a target on the wrong toolchain fails the musl
+# build with "can't find crate for `core`".
+( cd "$(dirname "$0")/../platformd-rs" \
+  && rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true )
 note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 
 # --- corepack: yarn + pnpm --------------------------------------
 
 step "Corepack (yarn + pnpm)"
-need_sudo corepack enable
-# Pin to current stable versions so grist's grist-core lockfile
-# resolves cleanly and the wave/collab-notes pnpm packages too.
-corepack prepare yarn@stable --activate
-corepack prepare pnpm@latest --activate
-note "yarn: $(yarn --version)"
-note "pnpm: $(pnpm --version)"
+# Non-fatal: needs node (skipped above if NodeSource was blocked) and reaches
+# repo.yarnpkg.com / the npm registry, which a restricted network policy may
+# block. yarn/pnpm are only for the JS apps (grist, wave, collab-notes).
+if have node \
+   && need_sudo corepack enable \
+   && corepack prepare yarn@stable --activate \
+   && corepack prepare pnpm@latest --activate; then
+  # Pin to current stable versions so grist's grist-core lockfile resolves
+  # cleanly and the wave/collab-notes pnpm packages too.
+  note "yarn: $(yarn --version)"
+  note "pnpm: $(pnpm --version)"
+else
+  warn "corepack/yarn/pnpm setup skipped (node missing or registry unreachable) — only the JS apps need them."
+fi
 
 # --- summary ----------------------------------------------------
 
