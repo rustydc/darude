@@ -62,9 +62,10 @@ third-party apps.
 First-party grains (`platformd-rs/crates/apps/`):
 
 - **agent** — the user-facing chat, shipped as one multi-grain package:
-  a provider, a budget enforcer, a chat UI, and three tool grains (web
-  search, web fetch, code exec) auto-wired and auto-offered into the
-  chat on launch.
+  OpenAI + Anthropic providers behind a model router, a budget enforcer,
+  a chat UI, and three tool grains (web search, web fetch, code exec)
+  auto-wired (chat → enforcer → router → providers) and auto-offered into
+  the chat on launch.
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK.
 - **llm-openai-provider** / **llm-anthropic-provider** — hold the API
@@ -99,6 +100,20 @@ by a small Rust `*-bridge`):
 - **rustpad** — real-time collaborative code editor.
 - **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
 - **grist** — spreadsheet grain.
+- **forgejo** — self-hosted Git forge (the Gitea community fork), one
+  grain *per repository*. Unlike the co-edit bridges it runs
+  per-accessor: every principal is their own Forgejo user, so commits,
+  issues, and comments carry real authorship. `forgejo.v1` lets agents
+  read/write the repo through the broker; sharing the grain reconciles
+  the recipient's collaborator role from the grant (read → clone, write →
+  push). No login page — Forgejo natively trusts the proxy-injected
+  `X-Darude-*` identity.
+- **nodered** — flow-based low-code automation, one grain per flow
+  workspace. `nodered.v1` lets an agent manage and invoke flows; an
+  `accept_cap.v1` inlet lets the owner powerbox-offer a tool cap (e.g.
+  `web.fetch`) that becomes callable from a "darude call" flow node.
+  Another egress consumer: HTTP Request nodes honor the injected
+  `HTTPS_PROXY`, so flow egress rides the per-grain forward proxy.
 - **memos** — markdown notes / micro-blog.
 - **photoprism** — self-hosted photo library (SQLite index, bundled CPU
   tensorflow; upstream's prebuilt package, unpatched — the shell's
@@ -111,6 +126,21 @@ by a small Rust `*-bridge`):
   the whole wiring. Bundles its own Postgres inside the grain.
 - **collab-notes** — a small Java app demonstrating the bare
   `runtime: command` shape and per-user attribution.
+
+Workspace grains (`apps/`, single `runtime: image` grains that run under
+the gVisor tier and receive their authority as bound caps):
+
+- **workspace** — a stock devcontainer image (ttyd terminal + a git
+  connection baked in). Bind any number of `forgejo.v1` caps to its
+  `repos` slot (read → clone, write → push); the `workspace-init`
+  entrypoint serves them as credential-free localhost git remotes,
+  pre-clones each into `~/repos/<name>`, and persists `$HOME` across
+  hibernation — the cap is the only git authority, no tokens in the
+  container.
+
+> A **target artifact**: live execution awaits the runsc/skopeo
+> image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
+> tracks.
 
 ## Multi-user model (Sandstorm-style)
 
@@ -184,8 +214,9 @@ Ubuntu, `scripts/setup-ubuntu.sh` installs the prerequisites.
 cargo build --release --manifest-path platformd-rs/Cargo.toml
 #   or: pnpm build
 
-# Unit + integration tests, then the end-to-end scenarios
-# (MVP chain, multi-user share, delegation tags, share links, wave).
+# Unit + integration tests, then the end-to-end scenarios (MVP chain,
+# multi-user share, delegation tags, share links, wave, and the gVisor +
+# crun image-isolation tiers; each self-skips if its runtime is absent).
 cargo test --manifest-path platformd-rs/Cargo.toml
 pnpm e2e
 
@@ -392,11 +423,14 @@ platformd-rs/
     wire/          capnp schemas → generated code + the schema registry
     runtime/       sessions, OpaqueCap introspection, tool-schema lowering
     agent-core/    provider-agnostic agent loop (OpenAI + Anthropic)
-    apps/          first-party grains (agent, providers, enforcer, tools, …)
+    apps/          first-party grains (agent, providers, enforcer, tools,
+                   the *-bridge fronts, workspace-init / forgejo-git-shim, …)
+    egress-bridge/ static helper bridging the per-grain forward-proxy UDS
     compose-runner shim that runs podman-compose grains under the sandbox
   schemas/         *.capnp interface + platform-primitive definitions
   vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
-apps/              bridged third-party apps (wave, rustpad, hedgedoc, grist, …)
+apps/              bridged third-party apps + the workspace grain (wave,
+                   rustpad, hedgedoc, grist, forgejo, nodered, workspace, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
 docs/              plan.md (design), isolation-tiers.md (bwrap/gVisor tiers),
                    multi-node.md (distributed-membrane proposal),
