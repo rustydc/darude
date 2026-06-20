@@ -411,17 +411,25 @@ trap cleanup EXIT
 # "restarting" then "no such grain") otherwise gives no clue which of the
 # three processes died. `wait -n` returns the exited child's status; we map
 # the surviving set to figure out who it was.
+#
+# CRUCIAL: `|| rc=$?` is load-bearing under `set -e`. A bare `wait -n` that
+# returns non-zero (a crashed child) trips errexit and kills this script
+# BEFORE `rc=$?` and the diagnostics below ever run — defeating the whole
+# point of this block (the crash exits silently, exactly what the comment
+# above warns against). Capturing the status in the `||` keeps errexit from
+# firing; we re-propagate it via `exit $rc` at the end so the grain still
+# restarts on a child crash, now with a log line naming the culprit.
+rc=0
 if [ -n "$BRIDGE_PID" ]; then
-  wait -n $GRIST_PID $SOCAT_PID $BRIDGE_PID
-  rc=$?
+  wait -n $GRIST_PID $SOCAT_PID $BRIDGE_PID || rc=$?
   kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
   kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
   kill -0 $BRIDGE_PID 2>/dev/null || echo "grist: grist-bridge exited (status $rc)" >&2
   kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
 else
-  wait -n $GRIST_PID $SOCAT_PID
-  rc=$?
+  wait -n $GRIST_PID $SOCAT_PID || rc=$?
   kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
   kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
   kill $GRIST_PID $SOCAT_PID 2>/dev/null || true
 fi
+exit $rc
