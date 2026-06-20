@@ -1,14 +1,18 @@
 # workspace — a normal devcontainer with our git connection and a ttyd UI
-# dropped in.
+# dropped in, plus a process-monitor sibling.
 #
-# The synthesis of the workspace thread, in its first concrete form: a
-# stock devcontainer image (mcr.microsoft.com/devcontainers/base) with two
-# additions baked in — ttyd (the terminal UI) and the workspace-init
-# sidecar. Built + staged by ./build.sh.
+# The synthesis of the workspace thread: a stock devcontainer image
+# (mcr.microsoft.com/devcontainers/base) with two additions baked in — ttyd
+# (the terminal UI) and the workspace-init sidecar — packaged as one Image
+# grain, plus a small native monitor grain bundled alongside it.
 #
-# Packaged as a single Image grain, so it runs directly under the default
-# gVisor sandbox (docs/isolation-tiers.md) — never the compose path. The
-# grain entrypoint is workspace-init, which:
+# A multi-grain package (like `agent`): launching it brings up both grains
+# and wires them internally with no powerbox step — the workspace grain
+# auto-offers its workspace.v1 cap into the monitor's `workspaces` slot
+# (`offer_to: { grain: monitor, slot: workspaces }`). So every workspace
+# comes up with its own process dashboard already attached.
+#
+# The workspace grain entrypoint is workspace-init, which:
 #   - receives the bound forgejo.v1 caps via `requires: repos` (a `many`
 #     require) over serve_sessions — the only way caps reach a process in
 #     an image grain; image-packaging swaps the rootfs, not the session ABI,
@@ -18,6 +22,8 @@
 #   - moves HOME onto the bound state dir (seeded once from the image's
 #     home) so the whole ~ survives hibernation — the image rootfs is
 #     overlay-ephemeral — and pre-clones each repo into ~/repos/<name>,
+#   - provides workspace.v1 (launch + observe processes); the local ttyd
+#     sessions run through it as managed PTY processes,
 #   - launches ttyd on 7681 in the repos dir; the platform bridges
 #     $DARUDE_HTTP_SOCKET to it for the grain UI.
 #
@@ -33,34 +39,70 @@ id: workspace
 name: Workspace
 version: 0.1.0
 
-runtime:
-  type: image
-  # Digest-pinned (the cache key, integrity target, and trust-class grant
-  # key). PLACEHOLDER — run ./build.sh and paste the digest it prints.
-  image: "darude.local/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  archive: "img.tar"
-  command: ["/usr/local/bin/workspace-init"]
-  # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
-  port: 7681
+# The terminal UI is the face; the monitor is a bundled sibling.
+default_grain: workspace
 
-routes:
-  - path: /
-    type: http
+grains:
+  - id: workspace
+    name: Workspace
+    auto_start: true
+    runtime:
+      type: image
+      # Digest-pinned (the cache key, integrity target, and trust-class
+      # grant key). PLACEHOLDER — run ./build.sh and paste the digest it
+      # prints.
+      image: "darude.local/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      archive: "img.tar"
+      command: ["/usr/local/bin/workspace-init"]
+      # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
+      port: 7681
+    routes:
+      - path: /
+        type: http
+    # The process-launcher cap. observe = read (list/info/attach);
+    # control = launch/write/signal/resize. The monitor gets observe only
+    # (below); a human/automation needing control is granted both.
+    provides:
+      - interface: workspace.v1
+        rights: [observe, control]
+    # Auto-offer this workspace.v1 into the monitor's `many:` slot at launch
+    # — same machinery as the agent package's tool grains.
+    offer_to: { grain: monitor, slot: workspaces }
+    requires:
+      # The git connection(s). A `many` require: bind any number of forgejo
+      # grains (read → clone, write → push). Unbound by default — bind by
+      # hand or via the powerbox. workspace-init resolves each repo's
+      # canonical name (getRepo) and serves them at
+      # http://127.0.0.1:9419/<owner>/<repo>.git, discoverable at
+      # /_darude/repos and in $DARUDE_REPOS.
+      repos:
+        interface: forgejo.v1
+        many: true
+        rights: [read, write]
+      # Egress for the shell's toolchain (apt/cargo/npm). The image bytes
+      # come from the local archive, so the control plane needs no egress
+      # to stage.
+      net:
+        egress: true
 
-requires:
-  # The git connection(s). A `many` require: bind any number of forgejo
-  # grains (read → clone, write → push). Unbound by default — bind by hand
-  # or via the powerbox. workspace-init resolves each repo's canonical name
-  # (getRepo) and serves them at http://127.0.0.1:9419/<owner>/<repo>.git,
-  # discoverable at /_darude/repos and in $DARUDE_REPOS.
-  repos:
-    interface: forgejo.v1
-    many: true
-    rights: [read, write]
-  # Egress for the shell's toolchain (apt/cargo/npm). The image bytes come
-  # from the local archive, so the control plane needs no egress to stage.
-  net:
-    egress: true
+  - id: monitor
+    name: Workspace Monitor
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/workspace-monitor"]
+    routes:
+      - path: /
+        type: http
+    # Read-only view of the workspace's processes. `many: true` so the same
+    # monitor could watch several workspace grains; here it's wired to the
+    # one sibling via the workspace's `offer_to`. observe only — launch/kill
+    # stay with the workspace (the provider refuses control without it).
+    requires:
+      workspaces:
+        interface: workspace.v1
+        rights: [observe]
+        many: true
 
 permissions:
   - owner

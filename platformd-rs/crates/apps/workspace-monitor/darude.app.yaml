@@ -1,0 +1,38 @@
+id: workspace-monitor
+name: Workspace Monitor
+version: 0.1.0
+
+# Bundled as a sibling grain in the `workspace` package (apps/workspace),
+# where the workspace auto-offers its workspace.v1 cap into this monitor's
+# `workspaces` slot at launch — so a workspace comes up with its dashboard
+# attached. Hidden as a standalone app: installing it on its own is the
+# advanced path (powerbox-offer one or more workspaces' workspace.v1 into
+# the `workspaces` slot to get a shared monitor across several workspaces).
+hidden: true
+
+# A read-only dashboard over every workspace's processes. The `workspaces`
+# require is `many: true`, so a workspace wires itself in by offering its
+# workspace.v1 cap into this slot; the set grows/shrinks at runtime (the
+# many-requires evict+reopen liveness) and the monitor re-reads the full set
+# on each session handshake.
+#
+# Rights are `observe` only — list/info/attach. Launch/kill stay with the
+# workspace itself (the provider refuses the mutating surface without
+# `control`), so the monitor never holds control authority.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/workspace-monitor"]
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  workspaces:
+    interface: workspace.v1
+    rights: [observe]
+    many: true
+
+permissions:
+  - owner
