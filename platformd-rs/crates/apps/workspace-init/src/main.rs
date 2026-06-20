@@ -11,6 +11,11 @@
 //   2. localhost git remote — serve those caps as git smart-HTTP (reusing
 //      the forgejo-git-shim core), routed by `<name>`, so unmodified `git`
 //      goes through the right cap with no credentials in the container.
+//      A git `insteadOf` rule (written into ~/.gitconfig) also maps each
+//      repo's canonical forgejo URL onto its loopback shim URL, so a
+//      clone/submodule URL copied from the forge web UI resolves through
+//      the cap too — a pre-dial textual rewrite, so the canonical https://
+//      is never spoken (no TLS, no creds); see `write_insteadof`.
 //
 //   3. persistent home + pre-clone — HOME is moved onto the bound state
 //      dir (the image rootfs is overlay-ephemeral), seeded once from the
@@ -85,19 +90,106 @@ fn sanitize(label: &str) -> String {
     }
 }
 
-/// Best-effort default branch (cosmetic, for discovery); name is the
-/// already-resolved unique label.
-async fn repo_entry(name: String, cap: forgejo_v1::Client) -> RepoEntry {
+/// Build a repo entry from its cap. Returns the entry plus the repo's
+/// canonical forgejo URL(s) (its `cloneUrl` and `htmlUrl`, as the forge
+/// presents them in its web UI — `https://<grain-host>/…`), which seed the
+/// git `insteadOf` rewrites in `write_insteadof`. The default branch is
+/// cosmetic (discovery); name is the already-resolved unique label.
+async fn repo_entry(name: String, cap: forgejo_v1::Client) -> (RepoEntry, Vec<String>) {
     let mut default_branch = String::new();
+    let mut canonical = Vec::new();
     if let Ok(reply) = cap.get_repo_request().send().promise.await {
         if let Ok(repo) = reply.get().and_then(|r| r.get_repo()) {
             if let Some(s) = repo.get_default_branch().ok().and_then(|t| t.to_str().ok()) {
                 default_branch = s.to_string();
             }
+            // cloneUrl (…/repo.git) and htmlUrl (…/repo) — both are
+            // canonical external prefixes a user might clone/submodule.
+            // git's longest-prefix match makes carrying both safe (the
+            // .git rule wins for the .git form).
+            for u in [repo.get_clone_url(), repo.get_html_url()]
+                .into_iter()
+                .filter_map(|r| r.ok())
+                .filter_map(|t| t.to_str().ok())
+            {
+                let u = u.trim();
+                if !u.is_empty() {
+                    canonical.push(u.to_string());
+                }
+            }
         }
     }
     let clone_url = format!("{GIT_BASE}/{name}.git");
-    RepoEntry { name, default_branch, clone_url, cap }
+    (RepoEntry { name, default_branch, clone_url, cap }, canonical)
+}
+
+/// Marker header for the managed git-config include — also how we detect
+/// "already wired" without re-parsing.
+const INSTEADOF_HEADER: &str =
+    "# Managed by darude workspace-init — regenerated each boot. Do not edit.\n\
+     # Maps each repo's canonical forgejo URL to its credential-free loopback\n\
+     # git shim, so canonical clone/submodule URLs resolve through the cap with\n\
+     # no network hop and no credentials.\n";
+
+/// Render the `url.<shim>.insteadOf = <canonical>` config body. `rewrites`
+/// is `(shim_clone_url, [canonical_url, …])` per repo. Pure (no I/O) so it
+/// can be unit-tested.
+fn insteadof_config(rewrites: &[(String, Vec<String>)]) -> String {
+    let mut body = String::from(INSTEADOF_HEADER);
+    for (shim, canonical) in rewrites {
+        for c in canonical {
+            let c = c.trim();
+            if c.is_empty() {
+                continue;
+            }
+            // Section name is the *replacement*; the value is the prefix to
+            // match. So a URL starting with `c` is rewritten to `shim`.
+            body.push_str(&format!("[url \"{shim}\"]\n\tinsteadOf = {c}\n"));
+        }
+    }
+    body
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+/// (Re)write the managed `insteadOf` include and ensure ~/.gitconfig pulls
+/// it in. The include file is wholly ours (overwritten every bind, so a
+/// rebind's URLs are always current); the `[include]` line is appended to
+/// ~/.gitconfig once, never touching the user's own config. No-op when
+/// there's nothing to rewrite.
+fn write_insteadof(rewrites: &[(String, Vec<String>)]) {
+    if rewrites.iter().all(|(_, c)| c.is_empty()) {
+        return;
+    }
+    let inc = home_dir().join(".config/git/darude-insteadof.inc");
+    if let Some(parent) = inc.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!("workspace-init: create {}: {e}", parent.display());
+            return;
+        }
+    }
+    if let Err(e) = std::fs::write(&inc, insteadof_config(rewrites)) {
+        tracing::warn!("workspace-init: write {}: {e}", inc.display());
+        return;
+    }
+    // Wire the include into ~/.gitconfig, idempotently (absolute path so it
+    // resolves regardless of git's cwd).
+    let gitconfig = home_dir().join(".gitconfig");
+    let inc_str = inc.to_string_lossy().into_owned();
+    let existing = std::fs::read_to_string(&gitconfig).unwrap_or_default();
+    if existing.contains(&inc_str) {
+        return;
+    }
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("[include]\n\tpath = {inc_str}\n"));
+    if let Err(e) = std::fs::write(&gitconfig, out) {
+        tracing::warn!("workspace-init: update {}: {e}", gitconfig.display());
+    }
 }
 
 /// Clone any not-yet-present repos into the persistent repos dir. Idempotent
@@ -153,6 +245,7 @@ fn main() -> Result<()> {
                     // Unique names from the binding labels (dedup defensively).
                     let mut seen = HashSet::new();
                     let mut entries = Vec::with_capacity(bound.len());
+                    let mut rewrites: Vec<(String, Vec<String>)> = Vec::new();
                     for (label, cap) in bound {
                         let base = sanitize(&label);
                         let mut name = base.clone();
@@ -161,7 +254,11 @@ fn main() -> Result<()> {
                             name = format!("{base}-{n}");
                             n += 1;
                         }
-                        entries.push(repo_entry(name, cap).await);
+                        let (entry, canonical) = repo_entry(name, cap).await;
+                        if !canonical.is_empty() {
+                            rewrites.push((entry.clone_url.clone(), canonical));
+                        }
+                        entries.push(entry);
                     }
                     let to_clone: Vec<(String, String)> =
                         entries.iter().map(|e| (e.name.clone(), e.clone_url.clone())).collect();
@@ -169,6 +266,9 @@ fn main() -> Result<()> {
                     if let Err(e) = std::fs::write(&file, repos.discovery_json()) {
                         tracing::warn!("workspace-init: write {file}: {e}");
                     }
+                    // Map canonical forgejo URLs → loopback shim before the
+                    // pre-clone, so submodule URLs resolve during it too.
+                    write_insteadof(&rewrites);
                     tracing::info!(count = repos.len(), "workspace-init: bound repos");
                     // Clone off the handshake path.
                     tokio::task::spawn_local(async move { preclone(&dir, &to_clone).await });
@@ -215,4 +315,63 @@ fn main() -> Result<()> {
         let status = child.wait().await?;
         Err(anyhow!("ttyd exited: {status}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_makes_single_url_segment() {
+        assert_eq!(sanitize("acme/web"), "acme-web");
+        assert_eq!(sanitize("My Repo!"), "My-Repo");
+        assert_eq!(sanitize("--weird--"), "weird");
+        assert_eq!(sanitize(""), "repo");
+        assert_eq!(sanitize("///"), "repo");
+        assert_eq!(sanitize("keep.dots_and-dashes"), "keep.dots_and-dashes");
+    }
+
+    #[test]
+    fn insteadof_maps_canonical_to_shim() {
+        let shim = "http://127.0.0.1:9419/web.git".to_string();
+        let rewrites = vec![(
+            shim.clone(),
+            vec![
+                "https://grain-host.example/forgejo.grain/repo.git".to_string(),
+                "https://grain-host.example/forgejo.grain/repo".to_string(),
+            ],
+        )];
+        let cfg = insteadof_config(&rewrites);
+        assert!(cfg.starts_with(INSTEADOF_HEADER), "keeps the managed-file marker");
+        // Section name is the replacement (shim); value is the prefix to match.
+        assert!(cfg.contains(&format!(
+            "[url \"{shim}\"]\n\tinsteadOf = https://grain-host.example/forgejo.grain/repo.git\n"
+        )));
+        // Both the .git and bare forms are present; git's longest-prefix
+        // match means the .git rule wins for the .git URL, so carrying the
+        // shorter bare-form rule can't corrupt a .git clone.
+        assert!(cfg.contains("insteadOf = https://grain-host.example/forgejo.grain/repo\n"));
+    }
+
+    #[test]
+    fn insteadof_skips_blank_canonical() {
+        let rewrites =
+            vec![("http://127.0.0.1:9419/web.git".to_string(), vec!["".to_string(), "  ".to_string()])];
+        let cfg = insteadof_config(&rewrites);
+        // Only the header — nothing to rewrite.
+        assert_eq!(cfg, INSTEADOF_HEADER);
+        assert!(!cfg.contains("[url"));
+    }
+
+    #[test]
+    fn insteadof_one_block_per_canonical_across_repos() {
+        let rewrites = vec![
+            ("http://127.0.0.1:9419/a.git".to_string(), vec!["https://h1/forgejo.grain/repo.git".to_string()]),
+            ("http://127.0.0.1:9419/b.git".to_string(), vec!["https://h2/forgejo.grain/repo.git".to_string()]),
+        ];
+        let cfg = insteadof_config(&rewrites);
+        assert_eq!(cfg.matches("[url ").count(), 2);
+        assert!(cfg.contains("[url \"http://127.0.0.1:9419/a.git\"]"));
+        assert!(cfg.contains("[url \"http://127.0.0.1:9419/b.git\"]"));
+    }
 }
