@@ -130,18 +130,15 @@ by a small Rust `*-bridge`):
 Workspace grains (`apps/`, single `runtime: image` grains that run under
 the gVisor tier and receive their authority as bound caps):
 
-- **ttyd-terminal** — a browser shell (xterm.js over websocket) as one
-  image grain; the minimal first brick of the workspace story. The
-  sandbox box *is* the boundary.
-- **workspace** — a stock devcontainer image with ttyd and a git
-  connection baked in. Bind any number of `forgejo.v1` caps to its
+- **workspace** — a stock devcontainer image (ttyd terminal + a git
+  connection baked in). Bind any number of `forgejo.v1` caps to its
   `repos` slot (read → clone, write → push); the `workspace-init`
   entrypoint serves them as credential-free localhost git remotes,
   pre-clones each into `~/repos/<name>`, and persists `$HOME` across
   hibernation — the cap is the only git authority, no tokens in the
   container.
 
-> Both are **target artifacts**: live execution awaits the runsc/skopeo
+> A **target artifact**: live execution awaits the runsc/skopeo
 > image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
 > tracks.
 
@@ -432,7 +429,7 @@ platformd-rs/
     compose-runner shim that runs podman-compose grains under the sandbox
   schemas/         *.capnp interface + platform-primitive definitions
   vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
-apps/              bridged third-party apps + workspace grains (wave,
+apps/              bridged third-party apps + the workspace grain (wave,
                    rustpad, hedgedoc, grist, forgejo, nodered, workspace, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
 docs/              plan.md (design), isolation-tiers.md (bwrap/gVisor tiers),
