@@ -1,7 +1,7 @@
 # Darude
 
 **Darude** is a single-node, object-capability application platform: a
-membrane that grants, audits, and revokes capabilities; a bubblewrap
+membrane that grants, audits, and revokes capabilities; a two-tier
 sandbox that makes network egress a held capability rather than ambient
 authority; and a Sandstorm-style multi-user shell where every app is a
 per-user *grain* and sharing is just delegating a capability.
