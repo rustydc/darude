@@ -57,3 +57,4 @@ pub use darude_wire::taggable_capnp::taggable;
 pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;
+pub use darude_wire::workspace_v1_capnp::workspace_v1;

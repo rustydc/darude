@@ -44,6 +44,7 @@ fn main() {
         "wave-v1.capnp",
         "web-fetch-v1.capnp",
         "web-search-v1.capnp",
+        "workspace-v1.capnp",
     ];
 
     // 1. Generate Rust modules via capnpc (as before).

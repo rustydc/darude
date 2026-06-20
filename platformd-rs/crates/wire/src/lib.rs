@@ -95,6 +95,9 @@ pub mod web_fetch_v1_capnp {
 pub mod web_search_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/web_search_v1_capnp.rs"));
 }
+pub mod workspace_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/workspace_v1_capnp.rs"));
+}
 
 /// Raw `CodeGeneratorRequest` bytes for each .capnp file in the
 /// workspace, one constant per file. To send a cap as an OpaqueCap,
@@ -160,6 +163,8 @@ pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
+pub const WORKSPACE_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/workspace-v1.schema.bin"));
 
 // -- Schema registry --------------------------------------------------
 //
@@ -221,6 +226,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
+        compiled!("workspace.v1", workspace_v1_capnp::workspace_v1::Client, WORKSPACE_V1_SCHEMA);
         m
     })
 }

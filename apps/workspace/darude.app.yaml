@@ -1,0 +1,68 @@
+# workspace — a normal devcontainer with our git connection and a ttyd UI
+# dropped in.
+#
+# The synthesis of the workspace thread, in its first concrete form: a
+# stock devcontainer image (mcr.microsoft.com/devcontainers/base) with two
+# additions baked in — ttyd (the terminal UI) and the workspace-init
+# sidecar. Built + staged by ./build.sh.
+#
+# Packaged as a single Image grain, so it runs directly under the default
+# gVisor sandbox (docs/isolation-tiers.md) — never the compose path. The
+# grain entrypoint is workspace-init, which:
+#   - receives the bound forgejo.v1 caps via `requires: repos` (a `many`
+#     require) over serve_sessions — the only way caps reach a process in
+#     an image grain; image-packaging swaps the rootfs, not the session ABI,
+#   - serves them as localhost git remotes on 127.0.0.1:9419, routed by
+#     `<name>` (no git credentials in the container — the cap is the
+#     authority), with discovery at /_darude/repos and in $DARUDE_REPOS,
+#   - moves HOME onto the bound state dir (seeded once from the image's
+#     home) so the whole ~ survives hibernation — the image rootfs is
+#     overlay-ephemeral — and pre-clones each repo into ~/repos/<name>,
+#   - launches ttyd on 7681 in the repos dir; the platform bridges
+#     $DARUDE_HTTP_SOCKET to it for the grain UI.
+#
+# Bind any number of forgejo grains to `repos` (read → clone, write →
+# push); the names come from the labels you bind them under. The shell
+# opens in ~/repos with each repo already cloned.
+#
+# STATUS: target artifact. Live run needs the runsc + skopeo rollout
+# docs/isolation-tiers.md tracks, plus the image built by ./build.sh
+# (pin the digest it prints into `image` below).
+
+id: workspace
+name: Workspace
+version: 0.1.0
+
+runtime:
+  type: image
+  # Digest-pinned (the cache key, integrity target, and trust-class grant
+  # key). PLACEHOLDER — run ./build.sh and paste the digest it prints.
+  image: "darude.local/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  archive: "img.tar"
+  command: ["/usr/local/bin/workspace-init"]
+  # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
+  port: 7681
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  # The git connection(s). A `many` require: bind any number of forgejo
+  # grains (read → clone, write → push). Unbound by default — bind by hand
+  # or via the powerbox. workspace-init resolves each repo's canonical name
+  # (getRepo) and serves them at http://127.0.0.1:9419/<owner>/<repo>.git,
+  # discoverable at /_darude/repos and in $DARUDE_REPOS.
+  repos:
+    interface: forgejo.v1
+    many: true
+    rights: [read, write]
+  # Egress for the shell's toolchain (apt/cargo/npm). The image bytes come
+  # from the local archive, so the control plane needs no egress to stage.
+  net:
+    egress: true
+
+permissions:
+  - owner
+  - edit
+  - view

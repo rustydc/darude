@@ -82,7 +82,52 @@ interface ForgejoV1 {
   # "squash" (empty = "merge"). Errors if the PR isn't mergeable.
   mergePullRequest @16 (req :MergePullRequestRequest) -> ();
 
+  # === Git smart-HTTP transport ===
+  #
+  # Proxies Git's stateless smart-HTTP protocol to THIS grain's repo so a
+  # caller can run unmodified `git` (clone/fetch/push) through the cap —
+  # no working-tree mount, no git credentials in the caller. A shim in the
+  # caller presents a normal localhost git remote and maps git's two HTTP
+  # calls onto these two methods:
+  #
+  #   gitInfoRefs ← GET  /{repo}.git/info/refs?service=<service>
+  #   gitRpc      ← POST /{repo}.git/<service>
+  #
+  # `service` is "git-upload-pack" (fetch/clone) or "git-receive-pack"
+  # (push); any other value is rejected. The bridge stamps the same
+  # X-Darude-Username / X-Darude-Permissions headers it uses for the REST
+  # API, so Forgejo resolves the caller's real user and its own ACL
+  # enforces read (clone) vs write (push). A receive-pack through a
+  # read-only cap is rejected up front.
+  #
+  # `protocol` carries git's `Git-Protocol` request header (e.g.
+  # "version=2") so protocol v2 negotiation passes through; empty = omit
+  # (git falls back to v0). The whole request/response body is buffered in
+  # `GitResponse.body` — fine for typical repos; a streaming variant can
+  # come later if large clones need it.
+
+  # Ref advertisement. Maps to GET /{repo}.git/info/refs?service=<service>.
+  gitInfoRefs @17 (service :Text, protocol :Text) -> (resp :GitResponse);
+
+  # Stateless-RPC turn. Maps to POST /{repo}.git/<service> with `request`
+  # as the body (the bridge sets Content-Type
+  # application/x-<service>-request).
+  gitRpc @18 (service :Text, request :Data, protocol :Text) -> (resp :GitResponse);
+
   # === Types ===
+
+  struct GitResponse {
+    # Upstream HTTP status (200 on success). The shim relays this to git
+    # so auth/not-found errors surface as normal git failures rather than
+    # a broken stream.
+    status      @0 :UInt16;
+    # Forgejo's response Content-Type, echoed verbatim (e.g.
+    # application/x-git-upload-pack-advertisement). The shim must pass it
+    # back to git unchanged.
+    contentType @1 :Text;
+    # Raw git protocol bytes (ref advertisement or packfile result).
+    body        @2 :Data;
+  }
 
   struct Repo {
     id @0 :Int64;

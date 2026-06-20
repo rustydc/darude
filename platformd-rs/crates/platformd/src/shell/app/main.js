@@ -294,6 +294,7 @@ function App() {
       open=${share.open}
       instanceId=${share.id}
       instanceName=${share.name}
+      roles=${(grains.find((g) => g.id === share.id)?.permissions || []).filter((p) => p !== "owner")}
       onClose=${closeShare}
       onShared=${() => {
         refreshLists();

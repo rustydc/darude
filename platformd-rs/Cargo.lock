@@ -547,6 +547,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-forgejo-git-shim"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-wire",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-grist-bridge"
 version = "0.0.0"
 dependencies = [
@@ -915,6 +934,23 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "capnpc",
+]
+
+[[package]]
+name = "darude-workspace-init"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-forgejo-git-shim",
+ "darude-runtime",
+ "futures",
+ "libc",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
