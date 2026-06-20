@@ -37,10 +37,11 @@
 //      streams over the shared TextWriter sink. Because this is an image
 //      grain with no static manifest, the provide is declared dynamically
 //      in the SessionProvides the factory returns — there's no app.yaml.
-//      v1 is pipe-backed; the wire contract carries the PTY surface for a
-//      follow-up. ttyd (5) stays the interactive UI alongside it.
+//      Launches are pipe-backed by default or PTY-backed (req.pty), with
+//      live resize on the latter. ttyd (5) stays the default UI alongside.
 
 mod process;
+mod pty;
 mod workspace;
 
 use anyhow::{anyhow, Result};

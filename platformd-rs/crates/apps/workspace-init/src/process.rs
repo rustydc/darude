@@ -1,35 +1,49 @@
 // process — the OS-side process manager behind workspace.v1.
 //
 // Deliberately capnp-free so it's unit-testable on its own: launch a
-// command, track it in a registry, capture merged stdout+stderr into a
-// replayable buffer with a live broadcast tail, feed stdin, signal it,
-// and await its exit. The capnp server layer (workspace.rs) is a thin
-// adapter that maps method calls onto these primitives and fans the
-// broadcast tail out to TextWriter sinks.
+// command, track it in a registry, capture merged output into a replayable
+// buffer with a live broadcast tail, feed stdin, signal it, and await its
+// exit. The capnp server layer (workspace.rs) is a thin adapter that maps
+// method calls onto these primitives and fans the broadcast tail out to
+// TextWriter sinks.
 //
-// Concurrency model: the manager and its handles are Send+Sync (Arc +
-// std Mutex), and the per-process reader/waiter work runs on detached
-// `tokio::spawn` tasks (byte plumbing only — no capnp), so the manager
-// is usable both from the grain's current-thread LocalSet and from
-// plain `#[tokio::test]`s. Forwarding a process's output to a (non-Send)
-// capnp sink is the server's job, not the manager's.
+// A launch is either pipe-backed or PTY-backed; the difference is confined
+// to I/O wiring. Both share one tokio::process::Child, so pid / signal /
+// wait / exit are identical either way:
+//
+//   * pipes — stdout + stderr captured by two reader tasks; stdin is the
+//     child's stdin pipe.
+//   * pty   — one terminal: a single reader drains the master fd (stdout +
+//     stderr are merged by the tty, and the line discipline echoes input),
+//     and stdin writes go to that same master fd. resize() is live.
+//
+// Concurrency: the manager and handles are Send+Sync (Arc + std Mutex) and
+// the per-process reader/waiter work runs on detached tokio::spawn tasks
+// (byte plumbing only — no capnp), so the manager is usable both from the
+// grain's current-thread LocalSet and from plain `#[tokio::test]`s.
+// Forwarding output to a (non-Send) capnp sink is the server's job.
 
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
-/// How much output we keep buffered per process for attach-replay, and
-/// the broadcast tail depth. Bounded so a chatty, never-attached process
-/// can't grow without limit; an attach replays at most this many bytes
-/// of recent output. (v1: simple byte cap; a smarter ring/log comes with
-/// the monitor grain.)
+use crate::pty;
+
+/// How much output we keep buffered per process for attach-replay, and the
+/// broadcast tail depth. Bounded so a chatty, never-attached process can't
+/// grow without limit; an attach replays at most this many bytes of recent
+/// output. (v1: simple byte cap; a smarter ring/log comes with the monitor
+/// grain.)
 const BUFFER_CAP: usize = 256 * 1024;
 const BROADCAST_DEPTH: usize = 1024;
 
@@ -41,11 +55,8 @@ pub struct LaunchSpec {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub pty: bool,
-    // Carried for the PTY path (not yet implemented); ignored by the
-    // pipe-backed v1 launch.
-    #[allow(dead_code)]
+    /// Initial terminal size (PTY launches only).
     pub cols: u16,
-    #[allow(dead_code)]
     pub rows: u16,
     /// Session principal that requested the launch (attribution).
     pub principal: String,
@@ -84,6 +95,13 @@ struct Buffered {
     template: broadcast::Receiver<String>,
 }
 
+/// Where a process's stdin goes: a pipe (pipe-backed) or the shared PTY
+/// master (terminal-backed).
+enum Stdin {
+    Pipe(AsyncMutex<Option<ChildStdin>>),
+    Pty(Arc<AsyncFd<OwnedFd>>),
+}
+
 struct ProcHandle {
     id: String,
     pid: i32,
@@ -91,8 +109,9 @@ struct ProcHandle {
     cwd: String,
     principal: String,
     started_at: String,
-    pty: bool,
-    stdin: AsyncMutex<Option<ChildStdin>>,
+    stdin: Stdin,
+    /// Present only for PTY launches — the master fd, for resize().
+    pty_master: Option<Arc<AsyncFd<OwnedFd>>>,
     buffered: Arc<Mutex<Buffered>>,
     exit_rx: watch::Receiver<Option<Exit>>,
 }
@@ -141,12 +160,6 @@ impl ProcessManager {
 
     /// Spawn a process and register its handle. Returns the new id.
     pub fn launch(&self, spec: LaunchSpec) -> Result<String> {
-        if spec.pty {
-            // The wire contract carries the PTY surface, but v1 only
-            // implements pipe-backed stdio. Be honest rather than
-            // silently handing back a non-TTY.
-            return Err(anyhow!("pty launches are not yet implemented (v1 is pipe-backed)"));
-        }
         let argv: Vec<String> = if spec.argv.is_empty() {
             vec![self.default_shell.clone()]
         } else {
@@ -159,40 +172,23 @@ impl ProcessManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.default_cwd.clone());
 
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().map_err(|e| anyhow!("spawn {:?}: {e}", argv[0]))?;
-
-        let pid = child.id().map(|p| p as i32).unwrap_or(-1);
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        // Output plumbing: one broadcast channel, two reader tasks
-        // (stdout + stderr) merged into one capped buffer + tail. The
-        // Senders live only in the reader tasks, so when both pipes hit
-        // EOF the channel closes and attached streams see `Closed`.
+        // One output channel + buffer, fed by whichever reader(s) the
+        // launch mode wires up.
         let (tx, template) = broadcast::channel::<String>(BROADCAST_DEPTH);
         let buffered = Arc::new(Mutex::new(Buffered { buffer: String::new(), template }));
-        if let Some(out) = stdout {
-            spawn_reader(out, tx.clone(), buffered.clone());
-        }
-        if let Some(err) = stderr {
-            spawn_reader(err, tx.clone(), buffered.clone());
-        }
-        drop(tx); // readers hold the only Senders now.
+
+        let (child, stdin, pty_master) = if spec.pty {
+            spawn_pty(&argv, &cwd, &spec, tx, buffered.clone())?
+        } else {
+            spawn_pipes(&argv, &cwd, &spec, tx, buffered.clone())?
+        };
+
+        let pid = child.id().map(|p| p as i32).unwrap_or(-1);
 
         // Exit tracking: a waiter task records the final status into a
         // watch channel that info()/wait() read.
         let (exit_tx, exit_rx) = watch::channel::<Option<Exit>>(None);
+        let mut child = child;
         tokio::spawn(async move {
             let exit = match child.wait().await {
                 Ok(s) => Exit { code: s.code().unwrap_or(-1), signal: exit_signal(&s) },
@@ -208,9 +204,9 @@ impl ProcessManager {
             argv,
             cwd: cwd.to_string_lossy().into_owned(),
             principal: spec.principal,
-            started_at: now_rfc3339(),
-            pty: spec.pty,
-            stdin: AsyncMutex::new(stdin),
+            started_at: now_epoch(),
+            stdin,
+            pty_master,
             buffered,
             exit_rx,
         });
@@ -243,17 +239,22 @@ impl ProcessManager {
         Some(OutputStream { backlog: g.buffer.clone(), tail: g.template.resubscribe() })
     }
 
-    /// Write to the process's stdin. Errors if the id is unknown or stdin
-    /// has already been closed (e.g. the process exited).
+    /// Write to the process's stdin (pipe or PTY master). Errors if the id
+    /// is unknown or the stream has closed (e.g. the process exited).
     pub async fn write(&self, id: &str, data: &[u8]) -> Result<()> {
         let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        let mut g = h.stdin.lock().await;
-        match g.as_mut() {
-            Some(stdin) => {
-                stdin.write_all(data).await.map_err(|e| anyhow!("write stdin: {e}"))?;
-                stdin.flush().await.map_err(|e| anyhow!("flush stdin: {e}"))
+        match &h.stdin {
+            Stdin::Pty(master) => write_fd(master, data).await.map_err(|e| anyhow!("write pty: {e}")),
+            Stdin::Pipe(pipe) => {
+                let mut g = pipe.lock().await;
+                match g.as_mut() {
+                    Some(stdin) => {
+                        stdin.write_all(data).await.map_err(|e| anyhow!("write stdin: {e}"))?;
+                        stdin.flush().await.map_err(|e| anyhow!("flush stdin: {e}"))
+                    }
+                    None => Err(anyhow!("stdin closed for {id}")),
+                }
             }
-            None => Err(anyhow!("stdin closed for {id}")),
         }
     }
 
@@ -283,17 +284,85 @@ impl ProcessManager {
         }
     }
 
-    /// Resize a process's PTY. Always errors in v1 (no PTY support yet).
-    pub fn resize(&self, id: &str, _cols: u16, _rows: u16) -> Result<()> {
+    /// Resize a process's PTY. Errors for a pipe-backed process or an
+    /// unknown id.
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
         let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        if h.pty {
-            Err(anyhow!("resize: pty support not yet implemented"))
-        } else {
-            Err(anyhow!("resize: process {id} is pipe-backed, no pty to resize"))
+        match &h.pty_master {
+            Some(master) => pty::set_winsize(master.as_raw_fd(), cols, rows),
+            None => Err(anyhow!("resize: process {id} is pipe-backed, no pty to resize")),
         }
     }
 }
 
+/// Pipe-backed launch: stdout + stderr → two reader tasks, stdin → pipe.
+fn spawn_pipes(
+    argv: &[String],
+    cwd: &PathBuf,
+    spec: &LaunchSpec,
+    tx: broadcast::Sender<String>,
+    buffered: Arc<Mutex<Buffered>>,
+) -> Result<(tokio::process::Child, Stdin, Option<Arc<AsyncFd<OwnedFd>>>)> {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| anyhow!("spawn {:?}: {e}", argv[0]))?;
+    let stdin = child.stdin.take();
+    if let Some(out) = child.stdout.take() {
+        spawn_reader(out, tx.clone(), buffered.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        spawn_reader(err, tx, buffered);
+    }
+    Ok((child, Stdin::Pipe(AsyncMutex::new(stdin)), None))
+}
+
+/// PTY-backed launch: one terminal, drained by a single master reader;
+/// stdin + resize go to the master fd.
+fn spawn_pty(
+    argv: &[String],
+    cwd: &PathBuf,
+    spec: &LaunchSpec,
+    tx: broadcast::Sender<String>,
+    buffered: Arc<Mutex<Buffered>>,
+) -> Result<(tokio::process::Child, Stdin, Option<Arc<AsyncFd<OwnedFd>>>)> {
+    let pair = pty::open(spec.cols, spec.rows)?;
+    let slave_fd = pair.slave.as_raw_fd();
+
+    let mut std_cmd = std::process::Command::new(&argv[0]);
+    std_cmd.args(&argv[1..]).current_dir(cwd);
+    for (k, v) in &spec.env {
+        std_cmd.env(k, v);
+    }
+    // null stdio: we rewire 0/1/2 onto the slave ourselves in pre_exec, so
+    // nothing of the parent's leaks even if pre_exec aborts.
+    std_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: the closure only touches async-signal-safe syscalls and the
+    // inherited slave fd; see pty::make_controlling_tty.
+    unsafe {
+        std_cmd.pre_exec(move || pty::make_controlling_tty(slave_fd));
+    }
+
+    let mut cmd = Command::from(std_cmd);
+    cmd.kill_on_drop(false);
+    let child = cmd.spawn().map_err(|e| anyhow!("spawn pty {:?}: {e}", argv[0]))?;
+    // The child holds its own dup of the slave now; drop the parent's so
+    // the master sees EOF (EIO) once the child exits.
+    drop(pair.slave);
+
+    let master = Arc::new(AsyncFd::new(pair.master).map_err(|e| anyhow!("async master fd: {e}"))?);
+    spawn_pty_reader(master.clone(), tx, buffered);
+    Ok((child, Stdin::Pty(master.clone()), Some(master)))
+}
+
+/// Drain a pipe (stdout or stderr) into the shared buffer + tail.
 fn spawn_reader<R>(mut r: R, tx: broadcast::Sender<String>, buffered: Arc<Mutex<Buffered>>)
 where
     R: AsyncReadExt + Unpin + Send + 'static,
@@ -303,41 +372,87 @@ where
         loop {
             match r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    // Append to the replay buffer and broadcast the chunk
-                    // under one lock, so an attach can't slot in between
-                    // and miss or double-count it.
-                    let mut g = buffered.lock().unwrap();
-                    g.buffer.push_str(&chunk);
-                    if g.buffer.len() > BUFFER_CAP {
-                        let mut cut = g.buffer.len() - BUFFER_CAP;
-                        while cut < g.buffer.len() && !g.buffer.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        g.buffer = g.buffer.split_off(cut);
-                    }
-                    let _ = tx.send(chunk);
-                }
+                Ok(n) => push_chunk(&buffered, &tx, &buf[..n]),
             }
         }
     });
 }
 
-fn exit_signal(s: &std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        s.signal().unwrap_or(0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = s;
-        0
-    }
+/// Drain a PTY master fd into the shared buffer + tail. A read returning
+/// EIO means the child closed the slave (it exited) — treat as EOF.
+fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<String>, buffered: Arc<Mutex<Buffered>>) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut guard = match master.readable().await {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            let res = guard.try_io(|inner| {
+                let fd = inner.get_ref().as_raw_fd();
+                // SAFETY: fd is the live master; buf is valid for `len`.
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => push_chunk(&buffered, &tx, &buf[..n]),
+                Ok(Err(_)) => break, // EIO (child gone) or other read error
+                Err(_would_block) => continue,
+            }
+        }
+    });
 }
 
-fn now_rfc3339() -> String {
+/// Append bytes to the replay buffer and broadcast them under one lock, so
+/// an attach can't slot in between and miss or double-count a chunk.
+fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<String>, bytes: &[u8]) {
+    let chunk = String::from_utf8_lossy(bytes).into_owned();
+    let mut g = buffered.lock().unwrap();
+    g.buffer.push_str(&chunk);
+    if g.buffer.len() > BUFFER_CAP {
+        let mut cut = g.buffer.len() - BUFFER_CAP;
+        while cut < g.buffer.len() && !g.buffer.is_char_boundary(cut) {
+            cut += 1;
+        }
+        g.buffer = g.buffer.split_off(cut);
+    }
+    let _ = tx.send(chunk);
+}
+
+/// Write all of `data` to a non-blocking fd via AsyncFd readiness.
+async fn write_fd(master: &AsyncFd<OwnedFd>, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let mut guard = master.writable().await?;
+        let res = guard.try_io(|inner| {
+            let fd = inner.get_ref().as_raw_fd();
+            // SAFETY: fd is the live master; data is valid for `len`.
+            let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        match res {
+            Ok(Ok(n)) => data = &data[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn exit_signal(s: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    s.signal().unwrap_or(0)
+}
+
+fn now_epoch() -> String {
     // Epoch-seconds string: enough for v1 ordering/attribution display
     // without pulling a date crate. The monitor grain can layer real
     // formatting on top.
@@ -365,6 +480,26 @@ mod tests {
         }
     }
 
+    /// Drain a tail until it contains `needle` (or the stream closes).
+    async fn read_until(stream: &mut OutputStream, needle: &str) -> String {
+        let mut got = stream.backlog.clone();
+        if got.contains(needle) {
+            return got;
+        }
+        loop {
+            match stream.tail.recv().await {
+                Ok(chunk) => {
+                    got.push_str(&chunk);
+                    if got.contains(needle) {
+                        return got;
+                    }
+                }
+                Err(RecvError::Closed) => return got,
+                Err(RecvError::Lagged(_)) => {}
+            }
+        }
+    }
+
     #[tokio::test]
     async fn launch_wait_reports_exit_code() {
         let mgr = ProcessManager::new(std::env::temp_dir());
@@ -380,29 +515,13 @@ mod tests {
     #[tokio::test]
     async fn attach_replays_then_tails_output() {
         let mgr = ProcessManager::new(std::env::temp_dir());
-        // Emit a line, wait, emit another — so we can subscribe in between
-        // and observe both the backlog and the live tail.
         let id = mgr
             .launch(spec(&["sh", "-c", "echo first; sleep 0.3; echo second"]))
             .unwrap();
-        // Give the first line time to land in the buffer.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut stream = mgr.subscribe(&id).unwrap();
         assert!(stream.backlog.contains("first"), "backlog={:?}", stream.backlog);
-        // The second line arrives on the live tail.
-        let mut tail = String::new();
-        loop {
-            match stream.tail.recv().await {
-                Ok(chunk) => {
-                    tail.push_str(&chunk);
-                    if tail.contains("second") {
-                        break;
-                    }
-                }
-                Err(RecvError::Closed) => break,
-                Err(RecvError::Lagged(_)) => {}
-            }
-        }
+        let tail = read_until(&mut stream, "second").await;
         assert!(tail.contains("second"), "tail={tail:?}");
     }
 
@@ -412,21 +531,8 @@ mod tests {
         let id = mgr.launch(spec(&["cat"])).unwrap();
         let mut stream = mgr.subscribe(&id).unwrap();
         mgr.write(&id, b"hello\n").await.unwrap();
-        let mut got = String::new();
-        loop {
-            match stream.tail.recv().await {
-                Ok(chunk) => {
-                    got.push_str(&chunk);
-                    if got.contains("hello") {
-                        break;
-                    }
-                }
-                Err(RecvError::Closed) => break,
-                Err(RecvError::Lagged(_)) => {}
-            }
-        }
+        let got = read_until(&mut stream, "hello").await;
         assert!(got.contains("hello"), "got={got:?}");
-        // Close cat by signalling, then confirm it exits.
         mgr.signal(&id, libc::SIGTERM).unwrap();
         let exit = mgr.wait(&id).await.unwrap();
         assert_eq!(exit.signal, libc::SIGTERM);
@@ -453,10 +559,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pty_launch_is_rejected_for_now() {
+    async fn pty_launch_captures_output() {
         let mgr = ProcessManager::new(std::env::temp_dir());
-        let mut s = spec(&["bash"]);
+        let mut s = spec(&["sh", "-c", "echo ptyhello"]);
         s.pty = true;
-        assert!(mgr.launch(s).is_err());
+        s.cols = 80;
+        s.rows = 24;
+        let id = mgr.launch(s).unwrap();
+        let mut stream = mgr.subscribe(&id).unwrap();
+        let got = read_until(&mut stream, "ptyhello").await;
+        assert!(got.contains("ptyhello"), "got={got:?}");
+        let _ = mgr.wait(&id).await;
+    }
+
+    #[tokio::test]
+    async fn pty_stdin_echoes_through_terminal() {
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        let mut s = spec(&["cat"]);
+        s.pty = true;
+        s.cols = 80;
+        s.rows = 24;
+        let id = mgr.launch(s).unwrap();
+        let mut stream = mgr.subscribe(&id).unwrap();
+        // resize is live on a PTY.
+        mgr.resize(&id, 120, 40).unwrap();
+        mgr.write(&id, b"ptyecho\n").await.unwrap();
+        // The tty echoes input (and cat re-emits it), so we see it back.
+        let got = read_until(&mut stream, "ptyecho").await;
+        assert!(got.contains("ptyecho"), "got={got:?}");
+        mgr.signal(&id, libc::SIGKILL).unwrap();
+        let _ = mgr.wait(&id).await;
+    }
+
+    #[tokio::test]
+    async fn resize_rejected_for_pipe_backed() {
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        let id = mgr.launch(spec(&["sleep", "5"])).unwrap();
+        assert!(mgr.resize(&id, 80, 24).is_err());
+        mgr.signal(&id, libc::SIGKILL).unwrap();
+        let _ = mgr.wait(&id).await;
     }
 }
