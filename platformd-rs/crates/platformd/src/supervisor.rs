@@ -425,6 +425,14 @@ impl Supervisor {
         // from inside the netns via the injected egress bridge.
         let egress_sock = run_dir.join("egress.sock");
         let _ = std::fs::remove_file(&egress_sock);
+        // Clear any stale session.sock from a previous boot of this instance
+        // id. The grain removes-and-rebinds it itself on start (serve_sessions),
+        // but if the launch fails *before* the grain runs — e.g. a stale runsc
+        // container refuses to start — a leftover socket would make the
+        // readiness sweep below falsely mark the dead grain "ready", and the
+        // next caretaker resolve would dial a socket with nothing behind it
+        // ("open session for grain … failed"). Clearing it keeps readiness honest.
+        let _ = std::fs::remove_file(run_dir.join("session.sock"));
 
         let state = Rc::new(InstanceState {
             row: row.clone(),
@@ -1044,11 +1052,43 @@ impl Supervisor {
         let cfg = build_oci_config(&spec);
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
+        // Reap any stale container of the same id left behind by a previous
+        // boot. runsc keeps per-container metadata under --root; if an earlier
+        // run of this instance was torn down without `runsc delete` (a crash,
+        // a host restart, a hibernate/SIGKILL), `runsc run grain-<id>` aborts
+        // with "cannot lock container metadata file: container already exists"
+        // and the grain enters a relaunch loop. A force-delete is a no-op when
+        // there's nothing to remove, so run it unconditionally before launch.
+        let cid = format!("grain-{}", row.id);
+        let mut reap = std::process::Command::new(&runsc);
+        reap.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay))
+            .arg("delete")
+            .arg("--force")
+            .arg(&cid)
+            .env_clear();
+        match reap.output() {
+            // Success means a stale container actually existed and was cleared.
+            Ok(out) if out.status.success() => {
+                tracing::info!(instance = %row.id, %cid, "gvisor: reaped stale container before relaunch");
+            }
+            // The common case: nothing to delete. runsc exits non-zero; debug only.
+            Ok(out) => {
+                tracing::debug!(
+                    instance = %row.id, %cid, code = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "gvisor: stale-container reap (no-op if none existed)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(instance = %row.id, "gvisor: stale-container reap could not spawn runsc: {e}");
+            }
+        }
+
         let mut c = tokio::process::Command::new(&runsc);
         c.args(runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay));
         c.arg("run")
             .arg(format!("--bundle={}", bundle.display()))
-            .arg(format!("grain-{}", row.id));
+            .arg(&cid);
         // runsc doesn't --clearenv the guest the way bwrap does; the guest's
         // env is exactly the OCI spec's process.env. Clear the host env on
         // the runsc process itself for hygiene.
