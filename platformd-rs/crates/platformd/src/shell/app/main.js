@@ -94,6 +94,11 @@ function App() {
   const [apps, setApps] = useState([]); // launchable packages for the sidebar
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
+  // Optimistic "starting" placeholders, one per in-flight launch. The
+  // launch request blocks while any state templates build (the build
+  // runs an invisible grain), so no real row exists yet — these give
+  // the sidebar something to show until the grain arrives.
+  const [launching, setLaunching] = useState([]);
 
   const grainsRef = useRef([]);
   grainsRef.current = grains;
@@ -173,15 +178,22 @@ function App() {
   }
 
   async function launch(packageId) {
-    const r = await post(`/api/apps/${packageId}/launch`);
-    if (!r.ok) {
-      alert(r.data.error || "launch failed");
-      return;
+    const app = apps.find((a) => a.id === packageId);
+    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (app && app.name) || packageId };
+    setLaunching((l) => [...l, ph]);
+    try {
+      const r = await post(`/api/apps/${packageId}/launch`);
+      if (!r.ok) {
+        alert(r.data.error || "launch failed");
+        return;
+      }
+      await refreshLists();
+      const inst = grainsRef.current.find((i) => i.id === r.data.instanceId);
+      if (inst) openGrain(inst);
+      else goTab("instances");
+    } finally {
+      setLaunching((l) => l.filter((p) => p.key !== ph.key));
     }
-    await refreshLists();
-    const inst = grainsRef.current.find((i) => i.id === r.data.instanceId);
-    if (inst) openGrain(inst);
-    else goTab("instances");
   }
 
   async function rename(inst, name) {
@@ -261,6 +273,7 @@ function App() {
       <${Sidebar}
         me=${me}
         grains=${grains}
+        launching=${launching}
         apps=${apps}
         currentId=${route.type === "grain" ? route.id : null}
         onOpen=${(i) => openGrain(i)}
@@ -342,30 +355,43 @@ function buildForest(grains) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, grains, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+function Sidebar({ me, grains, launching, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
   const { childrenOf, roots, nameCounts } = buildForest(grains);
+  const pending = launching || [];
   return html`<aside id="sidebar">
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
     <div class="sidebar-scroll">
       <div class="sidebar-head">grains</div>
       <ul id="grain-list">
-        ${roots.length === 0
+        ${roots.length === 0 && pending.length === 0
           ? html`<li class="empty">no running grains</li>`
-          : roots.map(
-              (i) => html`<${AppNode}
-                key=${i.id}
-                node=${i}
-                depth=${0}
-                appName=${i.name}
-                childrenOf=${childrenOf}
-                nameCounts=${nameCounts}
-                me=${me}
-                currentId=${currentId}
-                onOpen=${onOpen}
-                onRename=${onRename}
-                setPaused=${setPaused}
-              />`,
-            )}
+          : [
+              ...roots.map(
+                (i) => html`<${AppNode}
+                  key=${i.id}
+                  node=${i}
+                  depth=${0}
+                  appName=${i.name}
+                  childrenOf=${childrenOf}
+                  nameCounts=${nameCounts}
+                  me=${me}
+                  currentId=${currentId}
+                  onOpen=${onOpen}
+                  onRename=${onRename}
+                  setPaused=${setPaused}
+                />`,
+              ),
+              ...pending.map(
+                (p) => html`<li key=${p.key}>
+                  <a class="infra" title=${p.name + " — starting…"}>
+                    <span class="caret"></span>
+                    <span class="dot starting"></span>
+                    <span class="grain-name">${p.name}</span>
+                    <span class="grain-hint">starting…</span>
+                  </a>
+                </li>`,
+              ),
+            ]}
       </ul>
       <div class="sidebar-head">apps</div>
       <ul id="app-list">
