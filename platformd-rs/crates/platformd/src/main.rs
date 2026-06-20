@@ -511,6 +511,11 @@ fn maybe_seed_defaults(
         // Forgejo — self-hosted Git forge (Gitea fork).
         // apps/forgejo/fetch.sh builds the upstream binary on the host.
         "apps/forgejo",
+        // Workspace — a devcontainer + ttyd terminal UI with our git
+        // connection, bundled with a process-monitor sibling grain (a
+        // multi-grain package, like `agent`). apps/workspace/build.sh
+        // stages the image on the host (pin its digest in the manifest).
+        "apps/workspace",
     ];
     let mut added: Vec<String> = Vec::new();
     for rel in seeds {
