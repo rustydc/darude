@@ -46,6 +46,7 @@ pub use darude_wire::grist_v1_capnp::grist_v1;
 pub use darude_wire::hedgedoc_v1_capnp::hedgedoc_v1;
 pub use darude_wire::change_listener_capnp::{change_listener, subscription};
 pub use darude_wire::text_writer_capnp::text_writer;
+pub use darude_wire::byte_writer_capnp::byte_writer;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::memos_v1_capnp::memos_v1;
 pub use darude_wire::miniflux_v1_capnp::miniflux_v1;

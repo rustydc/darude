@@ -941,6 +941,7 @@ name = "darude-workspace-init"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "capnp",
  "capnp-rpc",
  "darude-forgejo-git-shim",

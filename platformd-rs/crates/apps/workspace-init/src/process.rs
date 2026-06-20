@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
@@ -85,14 +86,17 @@ pub struct ProcInfo {
 }
 
 struct Buffered {
-    /// All output captured so far (capped at BUFFER_CAP from the front).
-    buffer: String,
+    /// Raw output captured so far (capped at BUFFER_CAP from the front).
+    /// Bytes, not String: the text attach decodes lossily at the edge, so
+    /// the buffer stays byte-exact for attachRaw.
+    buffer: Vec<u8>,
     /// A live receiver kept solely to mint more via resubscribe(): doing
     /// the buffer snapshot and the resubscribe under this one lock — the
     /// same lock the readers append+broadcast under — gives an attach a
     /// gap-free, dup-free handoff (everything up to now is in `buffer`,
-    /// everything after arrives on the new receiver).
-    template: broadcast::Receiver<String>,
+    /// everything after arrives on the new receiver). Chunks are `Bytes`
+    /// so fan-out to multiple subscribers is a refcount bump, not a copy.
+    template: broadcast::Receiver<Bytes>,
 }
 
 /// Where a process's stdin goes: a pipe (pipe-backed) or the shared PTY
@@ -133,10 +137,11 @@ impl ProcHandle {
 }
 
 /// A live subscription to a process's output: the backlog captured at
-/// subscribe time plus a tail receiver for everything after it.
+/// subscribe time plus a tail receiver for everything after it. Both are
+/// raw bytes; consumers decode (text attach) or pass through (attachRaw).
 pub struct OutputStream {
-    pub backlog: String,
-    pub tail: broadcast::Receiver<String>,
+    pub backlog: Vec<u8>,
+    pub tail: broadcast::Receiver<Bytes>,
 }
 
 /// Registry of launched processes for one workspace grain.
@@ -174,8 +179,8 @@ impl ProcessManager {
 
         // One output channel + buffer, fed by whichever reader(s) the
         // launch mode wires up.
-        let (tx, template) = broadcast::channel::<String>(BROADCAST_DEPTH);
-        let buffered = Arc::new(Mutex::new(Buffered { buffer: String::new(), template }));
+        let (tx, template) = broadcast::channel::<Bytes>(BROADCAST_DEPTH);
+        let buffered = Arc::new(Mutex::new(Buffered { buffer: Vec::new(), template }));
 
         let (child, stdin, pty_master) = if spec.pty {
             spawn_pty(&argv, &cwd, &spec, tx, buffered.clone())?
@@ -300,7 +305,7 @@ fn spawn_pipes(
     argv: &[String],
     cwd: &PathBuf,
     spec: &LaunchSpec,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<Bytes>,
     buffered: Arc<Mutex<Buffered>>,
 ) -> Result<(tokio::process::Child, Stdin, Option<Arc<AsyncFd<OwnedFd>>>)> {
     let mut cmd = Command::new(&argv[0]);
@@ -330,7 +335,7 @@ fn spawn_pty(
     argv: &[String],
     cwd: &PathBuf,
     spec: &LaunchSpec,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<Bytes>,
     buffered: Arc<Mutex<Buffered>>,
 ) -> Result<(tokio::process::Child, Stdin, Option<Arc<AsyncFd<OwnedFd>>>)> {
     let pair = pty::open(spec.cols, spec.rows)?;
@@ -363,7 +368,7 @@ fn spawn_pty(
 }
 
 /// Drain a pipe (stdout or stderr) into the shared buffer + tail.
-fn spawn_reader<R>(mut r: R, tx: broadcast::Sender<String>, buffered: Arc<Mutex<Buffered>>)
+fn spawn_reader<R>(mut r: R, tx: broadcast::Sender<Bytes>, buffered: Arc<Mutex<Buffered>>)
 where
     R: AsyncReadExt + Unpin + Send + 'static,
 {
@@ -380,7 +385,7 @@ where
 
 /// Drain a PTY master fd into the shared buffer + tail. A read returning
 /// EIO means the child closed the slave (it exited) — treat as EOF.
-fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<String>, buffered: Arc<Mutex<Buffered>>) {
+fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<Bytes>, buffered: Arc<Mutex<Buffered>>) {
     tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
@@ -410,16 +415,13 @@ fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<String>
 
 /// Append bytes to the replay buffer and broadcast them under one lock, so
 /// an attach can't slot in between and miss or double-count a chunk.
-fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<String>, bytes: &[u8]) {
-    let chunk = String::from_utf8_lossy(bytes).into_owned();
+fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<Bytes>, bytes: &[u8]) {
+    let chunk = Bytes::copy_from_slice(bytes);
     let mut g = buffered.lock().unwrap();
-    g.buffer.push_str(&chunk);
+    g.buffer.extend_from_slice(bytes);
     if g.buffer.len() > BUFFER_CAP {
-        let mut cut = g.buffer.len() - BUFFER_CAP;
-        while cut < g.buffer.len() && !g.buffer.is_char_boundary(cut) {
-            cut += 1;
-        }
-        g.buffer = g.buffer.split_off(cut);
+        let cut = g.buffer.len() - BUFFER_CAP;
+        g.buffer.drain(..cut);
     }
     let _ = tx.send(chunk);
 }
@@ -480,21 +482,24 @@ mod tests {
         }
     }
 
-    /// Drain a tail until it contains `needle` (or the stream closes).
+    /// Drain a tail until the accumulated output contains `needle` (or the
+    /// stream closes). Decodes lossily for the substring check; returns the
+    /// decoded text.
     async fn read_until(stream: &mut OutputStream, needle: &str) -> String {
         let mut got = stream.backlog.clone();
-        if got.contains(needle) {
-            return got;
+        let decode = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        if decode(&got).contains(needle) {
+            return decode(&got);
         }
         loop {
             match stream.tail.recv().await {
                 Ok(chunk) => {
-                    got.push_str(&chunk);
-                    if got.contains(needle) {
-                        return got;
+                    got.extend_from_slice(&chunk);
+                    if decode(&got).contains(needle) {
+                        return decode(&got);
                     }
                 }
-                Err(RecvError::Closed) => return got,
+                Err(RecvError::Closed) => return decode(&got),
                 Err(RecvError::Lagged(_)) => {}
             }
         }
@@ -520,7 +525,8 @@ mod tests {
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut stream = mgr.subscribe(&id).unwrap();
-        assert!(stream.backlog.contains("first"), "backlog={:?}", stream.backlog);
+        let backlog = String::from_utf8_lossy(&stream.backlog);
+        assert!(backlog.contains("first"), "backlog={backlog:?}");
         let tail = read_until(&mut stream, "second").await;
         assert!(tail.contains("second"), "tail={tail:?}");
     }

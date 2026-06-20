@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp::Error;
 use capnp_rpc::{pry, rpc_twoparty_capnp, twoparty, RpcSystem};
+use darude_runtime::byte_writer;
 use darude_runtime::text_writer;
 use darude_runtime::workspace_v1;
 use tokio::sync::broadcast::error::RecvError;
@@ -158,7 +159,22 @@ impl workspace_v1::process::Server for ProcessImpl {
         // task ends when the process exits (Closed) or the sink is
         // dropped (append errors). spawn_local because the capnp sink is
         // not Send — we're already on the grain's LocalSet.
-        tokio::task::spawn_local(forward(sink, stream));
+        tokio::task::spawn_local(forward_text(sink, stream));
+        Promise::ok(())
+    }
+
+    fn attach_raw(
+        &mut self,
+        params: workspace_v1::process::AttachRawParams,
+        _results: workspace_v1::process::AttachRawResults,
+    ) -> Promise<(), Error> {
+        let sink = pry!(pry!(params.get()).get_out());
+        let stream = match self.mgr.subscribe(&self.id) {
+            Some(s) => s,
+            None => return Promise::err(Error::failed(format!("no such process: {}", self.id))),
+        };
+        // Byte-exact sibling of attach: forward raw bytes, no decode.
+        tokio::task::spawn_local(forward_raw(sink, stream));
         Promise::ok(())
     }
 
@@ -218,11 +234,12 @@ impl workspace_v1::process::Server for ProcessImpl {
 }
 
 /// Pump a process's output (backlog then live tail) into a TextWriter
-/// sink until the process exits or the sink goes away.
-async fn forward(sink: text_writer::Client, mut stream: OutputStream) {
+/// sink as UTF-8 (lossy) until the process exits or the sink goes away.
+async fn forward_text(sink: text_writer::Client, mut stream: OutputStream) {
     if !stream.backlog.is_empty() {
+        let s = String::from_utf8_lossy(&stream.backlog);
         let mut r = sink.append_request();
-        r.get().set_text(stream.backlog.as_str());
+        r.get().set_text(s.as_ref());
         if r.send().promise.await.is_err() {
             return;
         }
@@ -230,8 +247,34 @@ async fn forward(sink: text_writer::Client, mut stream: OutputStream) {
     loop {
         match stream.tail.recv().await {
             Ok(chunk) => {
+                let s = String::from_utf8_lossy(&chunk);
                 let mut r = sink.append_request();
-                r.get().set_text(chunk.as_str());
+                r.get().set_text(s.as_ref());
+                if r.send().promise.await.is_err() {
+                    return;
+                }
+            }
+            Err(RecvError::Closed) => return,
+            Err(RecvError::Lagged(_)) => {}
+        }
+    }
+}
+
+/// Byte-exact sibling of forward_text: pump the same output into a
+/// ByteWriter sink with no decode.
+async fn forward_raw(sink: byte_writer::Client, mut stream: OutputStream) {
+    if !stream.backlog.is_empty() {
+        let mut r = sink.write_request();
+        r.get().set_data(&stream.backlog);
+        if r.send().promise.await.is_err() {
+            return;
+        }
+    }
+    loop {
+        match stream.tail.recv().await {
+            Ok(chunk) => {
+                let mut r = sink.write_request();
+                r.get().set_data(&chunk);
                 if r.send().promise.await.is_err() {
                     return;
                 }
@@ -248,8 +291,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// A TextWriter that records appended text — the test stand-in for the
-    /// bridge's stdout sink.
+    /// A TextWriter that records appended text (covers the text attach).
     struct RecordSink(Rc<RefCell<String>>);
     impl text_writer::Server for RecordSink {
         fn append(
@@ -263,10 +305,25 @@ mod tests {
         }
     }
 
+    /// A ByteWriter that records raw bytes — the bridge's stdout sink.
+    struct ByteRecordSink(Rc<RefCell<Vec<u8>>>);
+    impl byte_writer::Server for ByteRecordSink {
+        fn write(
+            &mut self,
+            params: byte_writer::WriteParams,
+            _results: byte_writer::WriteResults,
+        ) -> Promise<(), Error> {
+            let d = pry!(pry!(params.get()).get_data()).to_vec();
+            self.0.borrow_mut().extend_from_slice(&d);
+            Promise::ok(())
+        }
+    }
+
     // End-to-end over the local socket: serve workspace.v1, dial it as a
-    // capnp client (as the ttyd bridge does), launch a command, attach a
-    // recording sink, and confirm the output flows back. Exercises the full
-    // launch → attach → wait path across a real twoparty connection.
+    // capnp client (as the ttyd bridge does), launch a command, attach both
+    // a text and a raw recording sink, and confirm output flows back over
+    // each. Exercises the full launch → attach{,Raw} → wait path across a
+    // real twoparty connection.
     #[tokio::test]
     async fn local_socket_launch_attach_roundtrips() {
         let task = tokio::task::LocalSet::new();
@@ -318,18 +375,27 @@ mod tests {
             areq.get().set_out(sink);
             areq.send().promise.await.unwrap();
 
+            let raw = Rc::new(RefCell::new(Vec::new()));
+            let raw_sink: byte_writer::Client = capnp_rpc::new_client(ByteRecordSink(raw.clone()));
+            let mut rreq = proc.attach_raw_request();
+            rreq.get().set_out(raw_sink);
+            rreq.send().promise.await.unwrap();
+
             let _ = proc.wait_request().send().promise.await.unwrap();
             for _ in 0..200 {
-                if captured.borrow().contains("localhello") {
+                let raw_has = raw.borrow().windows(10).any(|w| w == b"localhello");
+                if captured.borrow().contains("localhello") && raw_has {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             assert!(
                 captured.borrow().contains("localhello"),
-                "captured={:?}",
+                "text captured={:?}",
                 captured.borrow()
             );
+            let raw_str = String::from_utf8_lossy(&raw.borrow()).into_owned();
+            assert!(raw_str.contains("localhello"), "raw captured={raw_str:?}");
             let _ = std::fs::remove_file(&sock);
         })
         .await;
