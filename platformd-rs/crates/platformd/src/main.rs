@@ -474,6 +474,10 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
+        // Workspace monitor — a read-only process dashboard across every
+        // workspace that offers its workspace.v1 cap into the monitor's
+        // `workspaces` slot (`many:`).
+        "platformd-rs/crates/apps/workspace-monitor",
         // The agent multi-grain package — the user-facing chat.
         "platformd-rs/crates/apps/agent",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the

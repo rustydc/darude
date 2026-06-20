@@ -41,8 +41,10 @@ pub async fn serve_local(path: &Path, mgr: Arc<ProcessManager>, principal: Strin
                 rpc_twoparty_capnp::Side::Server,
                 Default::default(),
             );
+            // Local in-grain callers (the ttyd bridge) get full control —
+            // they launch and steer the human's shell.
             let cap: workspace_v1::Client =
-                capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, principal));
+                capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, principal, true));
             let rpc = RpcSystem::new(
                 Box::new(network),
                 Some(capnp::capability::Client::new(cap.into_client_hook())),
@@ -55,15 +57,18 @@ pub async fn serve_local(path: &Path, mgr: Arc<ProcessManager>, principal: Strin
 }
 
 /// workspace.v1 root: launch processes + list them. One per session, so
-/// it can stamp the session principal onto every launch.
+/// it can stamp the session principal onto every launch. `allow_control`
+/// gates the mutating surface (launch + per-process write/resize/signal):
+/// an `observe`-only grant (e.g. the monitor) gets read methods only.
 pub struct WorkspaceV1Impl {
     mgr: Arc<ProcessManager>,
     principal: String,
+    allow_control: bool,
 }
 
 impl WorkspaceV1Impl {
-    pub fn new(mgr: Arc<ProcessManager>, principal: String) -> Self {
-        Self { mgr, principal }
+    pub fn new(mgr: Arc<ProcessManager>, principal: String, allow_control: bool) -> Self {
+        Self { mgr, principal, allow_control }
     }
 }
 
@@ -73,6 +78,9 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         params: workspace_v1::LaunchParams,
         mut results: workspace_v1::LaunchResults,
     ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("launch requires 'control' rights".into()));
+        }
         let req = pry!(pry!(params.get()).get_req());
 
         let argv_r = pry!(req.get_argv());
@@ -103,7 +111,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
-        let proc = ProcessImpl { mgr: self.mgr.clone(), id };
+        let proc = ProcessImpl { mgr: self.mgr.clone(), id, allow_control: self.allow_control };
         let client: workspace_v1::process::Client = capnp_rpc::new_client(proc);
         results.get().set_process(client);
         Promise::ok(())
@@ -128,6 +136,9 @@ impl workspace_v1::Server for WorkspaceV1Impl {
 pub struct ProcessImpl {
     mgr: Arc<ProcessManager>,
     id: String,
+    /// Gates write/resize/signal; an observe-only holder gets read methods
+    /// (info/attach/attachRaw/wait) only.
+    allow_control: bool,
 }
 
 impl workspace_v1::process::Server for ProcessImpl {
@@ -183,6 +194,9 @@ impl workspace_v1::process::Server for ProcessImpl {
         params: workspace_v1::process::WriteParams,
         _results: workspace_v1::process::WriteResults,
     ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("write requires 'control' rights".into()));
+        }
         let data = pry!(pry!(params.get()).get_data()).to_vec();
         let mgr = self.mgr.clone();
         let id = self.id.clone();
@@ -196,6 +210,9 @@ impl workspace_v1::process::Server for ProcessImpl {
         params: workspace_v1::process::ResizeParams,
         _results: workspace_v1::process::ResizeResults,
     ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("resize requires 'control' rights".into()));
+        }
         let p = pry!(params.get());
         let (cols, rows) = (p.get_cols(), p.get_rows());
         match self.mgr.resize(&self.id, cols, rows) {
@@ -209,6 +226,9 @@ impl workspace_v1::process::Server for ProcessImpl {
         params: workspace_v1::process::SignalParams,
         _results: workspace_v1::process::SignalResults,
     ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("signal requires 'control' rights".into()));
+        }
         let sig = pry!(params.get()).get_sig();
         match self.mgr.signal(&self.id, sig) {
             Ok(()) => Promise::ok(()),
@@ -317,6 +337,31 @@ mod tests {
             self.0.borrow_mut().extend_from_slice(&d);
             Promise::ok(())
         }
+    }
+
+    // An observe-only holder (allow_control = false) can read but not
+    // launch — the rights gate the monitor relies on.
+    #[tokio::test]
+    async fn observe_only_rejects_launch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mgr = ProcessManager::new(std::env::temp_dir());
+                let ws: workspace_v1::Client =
+                    capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, "obs".into(), false));
+                let mut req = ws.launch_request();
+                {
+                    let mut r = req.get().init_req();
+                    let mut a = r.reborrow().init_argv(1);
+                    a.set(0, "true");
+                }
+                assert!(
+                    req.send().promise.await.is_err(),
+                    "observe-only launch must be rejected"
+                );
+                // But list() (read) still works.
+                assert!(ws.list_request().send().promise.await.is_ok());
+            })
+            .await;
     }
 
     // End-to-end over the local socket: serve workspace.v1, dial it as a

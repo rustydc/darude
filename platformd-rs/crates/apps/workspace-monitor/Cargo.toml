@@ -1,0 +1,33 @@
+# workspace-monitor — a process dashboard across many workspace grains.
+#
+# A `command` (native) grain: receives every wired workspace's workspace.v1
+# cap via a `many:` require and serves a read-only HTTP dashboard
+# aggregating their processes (list/info, attach for live output). One
+# monitor watches N workspaces; each workspace offers itself in at launch.
+[package]
+name = "darude-workspace-monitor"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "workspace-monitor"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+darude-wire = { path = "../../wire" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"

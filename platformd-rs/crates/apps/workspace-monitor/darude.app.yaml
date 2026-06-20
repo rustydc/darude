@@ -1,0 +1,36 @@
+id: workspace-monitor
+name: Workspace Monitor
+version: 0.1.0
+
+# A read-only dashboard over every workspace's processes. One monitor
+# supports many workspaces: the `workspaces` require is `many: true`, so a
+# workspace wires itself in at launch by offering its workspace.v1 cap into
+# this slot. On the workspace package side:
+#
+#   offer_to: { grain: workspace-monitor, slot: workspaces }
+#
+# plus `provides: { interface: workspace.v1, rights: [observe, control] }`
+# so the offer machinery has a cap to route. The set grows/shrinks at
+# runtime as workspaces come and go (the many-requires evict+reopen
+# liveness); the monitor re-reads the full set on each session handshake.
+#
+# Rights are `observe` only — list/info/attach. Launch/kill stay with the
+# workspace itself (the provider refuses the mutating surface without
+# `control`), so the monitor never holds control authority.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/workspace-monitor"]
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  workspaces:
+    interface: workspace.v1
+    rights: [observe]
+    many: true
+
+permissions:
+  - owner

@@ -304,6 +304,10 @@ fn main() -> Result<()> {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
             let mgr = mgr_f.clone();
             let principal = sctx.principal.username.clone();
+            // observe = read-only (list/info/attach); control gates the
+            // mutating surface (launch/write/signal/resize). A read-only
+            // holder like the monitor never gets launch/kill.
+            let allow_control = sctx.rights.iter().any(|r| r == "control");
             Box::pin(async move {
                 let mut requires = sctx.requires;
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
@@ -339,7 +343,7 @@ fn main() -> Result<()> {
                     // Clone off the handshake path.
                     tokio::task::spawn_local(async move { preclone(&dir, &to_clone).await });
                 }
-                let ws = WorkspaceV1Impl::new(mgr, principal);
+                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control);
                 let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
                 Ok(SessionProvides::new().add("workspace.v1", cap.into_client_hook()))
             })
