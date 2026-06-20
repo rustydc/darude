@@ -40,6 +40,7 @@
 //      Launches are pipe-backed by default or PTY-backed (req.pty), with
 //      live resize on the latter. ttyd (5) stays the default UI alongside.
 
+mod bridge;
 mod process;
 mod pty;
 mod workspace;
@@ -58,6 +59,16 @@ use crate::workspace::WorkspaceV1Impl;
 
 const GIT_LISTEN: &str = "127.0.0.1:9419";
 const GIT_BASE: &str = "http://127.0.0.1:9419";
+
+/// Subcommand ttyd invokes us under to act as the per-tab workspace.v1
+/// bridge (see `bridge`).
+const PTY_BRIDGE_ARG: &str = "__pty-bridge";
+
+/// Where workspace.v1 is served for in-grain consumers (the ttyd bridge).
+fn local_socket_path() -> PathBuf {
+    let dir = std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(dir).join("workspace.v1.sock")
+}
 
 fn repos_file() -> String {
     std::env::var("DARUDE_REPOS").unwrap_or_else(|_| "/tmp/darude-repos.json".to_string())
@@ -93,6 +104,12 @@ fn setup_home() {
         }
     }
     std::env::set_var("HOME", &persist);
+    // Pin the discovery hints into our own env (still single-threaded here)
+    // so every child inherits them — both ttyd and the shells the
+    // ProcessManager launches for workspace.v1 / the ttyd bridge.
+    std::env::set_var("DARUDE_GIT_BASE", GIT_BASE);
+    std::env::set_var("DARUDE_REPOS", repos_file());
+    std::env::set_var("WORKSPACE_LOCAL_SOCKET", local_socket_path());
 }
 
 /// Make a binding label safe as a single URL/path segment (the `<name>`).
@@ -233,6 +250,14 @@ async fn preclone(dir: &Path, repos: &[(String, String)]) {
 }
 
 fn main() -> Result<()> {
+    // ttyd runs us as a per-tab workspace.v1 bridge; that mode shares no
+    // setup with the init path (and must keep stdout clean for the
+    // terminal — no tracing), so branch before anything else.
+    if std::env::args().nth(1).as_deref() == Some(PTY_BRIDGE_ARG) {
+        let code = bridge::run()?;
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -254,6 +279,19 @@ fn main() -> Result<()> {
         // Shared process manager backing the provided workspace.v1 cap:
         // one registry per grain, defaulting launches to the repos dir.
         let mgr = ProcessManager::new(repos_dir.clone());
+
+        // Serve workspace.v1 on a local socket for in-grain consumers — the
+        // ttyd bridge dials this to launch each tab's shell as a managed
+        // PTY process. Its launches are attributed to "local".
+        {
+            let mgr_l = mgr.clone();
+            let sock = local_socket_path();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = workspace::serve_local(&sock, mgr_l, "local".into()).await {
+                    tracing::warn!("workspace-init: local workspace.v1 serve ended: {e}");
+                }
+            });
+        }
 
         // (1)+(3)+(4) Receive caps, resolve unique names, publish + pre-clone.
         // (6) Provide workspace.v1 on the same session so a holder can
@@ -324,20 +362,24 @@ fn main() -> Result<()> {
             }
         });
 
-        // (5) Launch ttyd as the grain UI, opening in the repos dir and
-        // handing the shell the discovery hints. The platform bridges
-        // $DARUDE_HTTP_SOCKET -> 127.0.0.1:<port>.
+        // (5) Launch ttyd as the grain UI. Instead of running bash directly,
+        // ttyd runs us as the workspace.v1 bridge (PTY_BRIDGE_ARG): each tab
+        // becomes a managed PTY process, so the human's terminal is itself a
+        // workspace.v1 process (observable via list/attach, attributed). The
+        // platform bridges $DARUDE_HTTP_SOCKET -> 127.0.0.1:<port>; discovery
+        // hints + the local socket path reach the shell via inherited env.
         let port = std::env::var("WORKSPACE_TTYD_PORT").unwrap_or_else(|_| "7681".into());
+        let self_exe = std::env::current_exe()
+            .map_err(|e| anyhow!("resolve own exe for ttyd bridge: {e}"))?;
+        let self_exe = self_exe.to_string_lossy().into_owned();
         let mut child = tokio::process::Command::new("ttyd")
-            .args(["-W", "-p", &port, "-i", "0.0.0.0", "bash"])
+            .args(["-W", "-p", &port, "-i", "0.0.0.0", &self_exe, PTY_BRIDGE_ARG])
             .current_dir(&repos_dir)
-            .env("DARUDE_GIT_BASE", GIT_BASE)
-            .env("DARUDE_REPOS", &repos_file)
             .spawn()
             .map_err(|e| anyhow!("spawn ttyd (is it baked into the image?): {e}"))?;
         tracing::info!(
             %port,
-            "workspace-init: launched ttyd in {}; repos at {GIT_BASE}/_darude/repos",
+            "workspace-init: launched ttyd (workspace.v1 bridge) in {}; repos at {GIT_BASE}/_darude/repos",
             repos_dir.display()
         );
 

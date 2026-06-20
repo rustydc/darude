@@ -6,16 +6,52 @@
 // All real work lives in the manager — this layer only marshals capnp
 // in/out and fans a process's output broadcast onto a TextWriter sink.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use capnp::capability::Promise;
+use anyhow::{Context, Result};
+use capnp::capability::{FromClientHook, Promise};
 use capnp::Error;
-use capnp_rpc::pry;
+use capnp_rpc::{pry, rpc_twoparty_capnp, twoparty, RpcSystem};
 use darude_runtime::text_writer;
 use darude_runtime::workspace_v1;
 use tokio::sync::broadcast::error::RecvError;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::process::{LaunchSpec, OutputStream, ProcInfo, ProcessManager};
+
+/// Serve workspace.v1 on a local Unix socket for in-grain consumers (the
+/// ttyd bridge). Unlike the platform session, there's no handshake — the
+/// bootstrap *is* the workspace.v1 cap, stamped with `principal` for the
+/// processes these local callers launch. Runs until the listener fails.
+pub async fn serve_local(path: &Path, mgr: Arc<ProcessManager>, principal: String) -> Result<()> {
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("bind {}", path.display()))?;
+    tracing::info!(socket = %path.display(), "workspace.v1: local socket ready");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let (mgr, principal) = (mgr.clone(), principal.clone());
+        tokio::task::spawn_local(async move {
+            let (read, write) = stream.into_split();
+            let network = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(read.compat()),
+                futures::io::BufWriter::new(write.compat_write()),
+                rpc_twoparty_capnp::Side::Server,
+                Default::default(),
+            );
+            let cap: workspace_v1::Client =
+                capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, principal));
+            let rpc = RpcSystem::new(
+                Box::new(network),
+                Some(capnp::capability::Client::new(cap.into_client_hook())),
+            );
+            if let Err(e) = rpc.await {
+                tracing::debug!("workspace.v1 local connection ended: {e}");
+            }
+        });
+    }
+}
 
 /// workspace.v1 root: launch processes + list them. One per session, so
 /// it can stamp the session principal onto every launch.
@@ -203,6 +239,100 @@ async fn forward(sink: text_writer::Client, mut stream: OutputStream) {
             Err(RecvError::Closed) => return,
             Err(RecvError::Lagged(_)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A TextWriter that records appended text — the test stand-in for the
+    /// bridge's stdout sink.
+    struct RecordSink(Rc<RefCell<String>>);
+    impl text_writer::Server for RecordSink {
+        fn append(
+            &mut self,
+            params: text_writer::AppendParams,
+            _results: text_writer::AppendResults,
+        ) -> Promise<(), Error> {
+            let t = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
+            self.0.borrow_mut().push_str(&t);
+            Promise::ok(())
+        }
+    }
+
+    // End-to-end over the local socket: serve workspace.v1, dial it as a
+    // capnp client (as the ttyd bridge does), launch a command, attach a
+    // recording sink, and confirm the output flows back. Exercises the full
+    // launch → attach → wait path across a real twoparty connection.
+    #[tokio::test]
+    async fn local_socket_launch_attach_roundtrips() {
+        let task = tokio::task::LocalSet::new();
+        task.run_until(async {
+            let dir = std::env::temp_dir();
+            let sock = dir.join(format!("ws-v1-test-{}.sock", std::process::id()));
+            let mgr = ProcessManager::new(dir.clone());
+            {
+                let (mgr, sock) = (mgr.clone(), sock.clone());
+                tokio::task::spawn_local(async move {
+                    let _ = serve_local(&sock, mgr, "tester".into()).await;
+                });
+            }
+            for _ in 0..200 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+
+            let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let (read, write) = stream.into_split();
+            let network = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(read.compat()),
+                futures::io::BufWriter::new(write.compat_write()),
+                rpc_twoparty_capnp::Side::Client,
+                Default::default(),
+            );
+            let mut rpc = RpcSystem::new(Box::new(network), None);
+            let ws: workspace_v1::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+            tokio::task::spawn_local(async move {
+                let _ = rpc.await;
+            });
+
+            let mut req = ws.launch_request();
+            {
+                let mut r = req.get().init_req();
+                let mut a = r.reborrow().init_argv(3);
+                a.set(0, "sh");
+                a.set(1, "-c");
+                a.set(2, "echo localhello");
+            }
+            let reply = req.send().promise.await.unwrap();
+            let proc = reply.get().unwrap().get_process().unwrap();
+
+            let captured = Rc::new(RefCell::new(String::new()));
+            let sink: text_writer::Client = capnp_rpc::new_client(RecordSink(captured.clone()));
+            let mut areq = proc.attach_request();
+            areq.get().set_out(sink);
+            areq.send().promise.await.unwrap();
+
+            let _ = proc.wait_request().send().promise.await.unwrap();
+            for _ in 0..200 {
+                if captured.borrow().contains("localhello") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                captured.borrow().contains("localhello"),
+                "captured={:?}",
+                captured.borrow()
+            );
+            let _ = std::fs::remove_file(&sock);
+        })
+        .await;
     }
 }
 

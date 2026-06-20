@@ -945,8 +945,10 @@ dependencies = [
  "capnp-rpc",
  "darude-forgejo-git-shim",
  "darude-runtime",
+ "futures",
  "libc",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

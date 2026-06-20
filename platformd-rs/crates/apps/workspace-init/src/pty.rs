@@ -79,6 +79,53 @@ pub unsafe fn make_controlling_tty(slave_fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Read a terminal's current size as (cols, rows), falling back to 80x24
+/// if `fd` isn't a tty. Used by the ttyd bridge to size the managed PTY to
+/// match the browser terminal.
+pub fn get_winsize(fd: RawFd) -> (u16, u16) {
+    // SAFETY: ws is a plain out-param; fd may be any fd (ioctl just fails).
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } != 0 {
+        return (80, 24);
+    }
+    (ws.ws_col, ws.ws_row)
+}
+
+/// Put a terminal into raw mode for the lifetime of the guard, restoring
+/// the previous settings on drop. The ttyd bridge uses this on its own
+/// controlling tty (the ttyd↔bridge PTY) so keystrokes pass through
+/// unprocessed to the managed shell's terminal, which is the authoritative
+/// line discipline.
+pub struct RawMode {
+    fd: RawFd,
+    prev: libc::termios,
+}
+
+impl RawMode {
+    pub fn enter(fd: RawFd) -> Result<Self> {
+        // SAFETY: prev is a valid out-param for tcgetattr.
+        let mut prev: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut prev) } != 0 {
+            return Err(anyhow!("tcgetattr: {}", io::Error::last_os_error()));
+        }
+        let mut raw = prev;
+        // SAFETY: raw is a valid termios; cfmakeraw only mutates it.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(anyhow!("tcsetattr raw: {}", io::Error::last_os_error()));
+        }
+        Ok(Self { fd, prev })
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        // SAFETY: restoring the saved termios on our own fd; ignore errors
+        // (nothing useful to do if the tty has gone away).
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.prev) };
+    }
+}
+
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
     libc::winsize {
         ws_row: rows.max(1),
