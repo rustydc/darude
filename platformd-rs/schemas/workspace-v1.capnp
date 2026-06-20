@@ -1,0 +1,108 @@
+@0xb6d51c420e944cf6;
+# workspace.v1 — launch and supervise long-lived processes inside a
+# workspace/devcontainer grain, handing back a live `Process` capability
+# per launch.
+#
+# The workspace grain already runs serve_sessions to receive its `repos`
+# requires; this interface is *provided* on that same session, so a holder
+# of the workspace.v1 cap can start a command and then drive/observe it
+# through the returned handle — no ambient shell, no extra socket.
+#
+# This is deliberately the small "launch + handle" surface: enough for a
+# process-monitor grain to enumerate and read processes (list / info /
+# attach) and for a launcher to start and steer one (write / signal /
+# wait). Richer supervision (restart policy, resource caps) is layered on
+# top later; it doesn't change this contract.
+#
+# Output streaming reuses TextWriter (text-writer.capnp), the same sink
+# wave.v1 / rustpad.v1 / llm-chat.v1 vend — so process output can flow
+# straight into a pad, a blip, or an LLM agent's context with no new tool
+# schema. Output is therefore text (UTF-8, lossy on non-UTF-8 bytes);
+# binary-clean streaming would need its own Data sink and is out of scope
+# for v1.
+
+using TextWriter = import "text-writer.capnp".TextWriter;
+
+interface WorkspaceV1 {
+  # Start a process. `req.argv[0]` is the program; empty argv launches the
+  # grain's default shell. Returns the live handle, already running.
+  launch @0 (req :LaunchRequest) -> (process :Process);
+
+  # Snapshot of every process this grain currently tracks (running and
+  # recently-exited), newest first. The read side a monitor leans on so it
+  # doesn't have to hold a Process cap per child.
+  list   @1 () -> (processes :List(ProcessInfo));
+
+  # A single launched process. Holding the cap holds the handle; dropping
+  # it does NOT kill the process (lifetime is explicit via signal()) — but
+  # severing the workspace session tears the grain, and everything in it,
+  # down.
+  interface Process {
+    # Current snapshot (pid, argv, running/exit). Cheap; safe to poll.
+    info   @0 () -> (info :ProcessInfo);
+
+    # Stream stdout+stderr to `out` as bytes arrive (one append per
+    # chunk). Replays output already buffered since launch, then tails
+    # live. Multiple attaches fan out independently. Resolves once
+    # attached; the stream continues until the process exits or the sink
+    # is dropped.
+    attach @1 (out :TextWriter) -> ();
+
+    # Feed `data` to the process's stdin.
+    write  @2 (data :Data) -> ();
+
+    # Resize the controlling terminal (PTY launches only; a no-op error on
+    # a pipe-backed process).
+    resize @3 (cols :UInt16, rows :UInt16) -> ();
+
+    # Send signal `sig` (e.g. 15 SIGTERM, 9 SIGKILL) to the process.
+    signal @4 (sig :Int32) -> ();
+
+    # Resolve when the process exits, with its final status. Returns
+    # immediately if it has already exited.
+    wait   @5 () -> (exit :ExitStatus);
+  }
+
+  struct LaunchRequest {
+    # Program + args. Empty → the grain's default shell (bash).
+    argv @0 :List(Text);
+    # Working directory. Empty → the grain's repos dir.
+    cwd  @1 :Text;
+    # Extra environment, layered on top of the grain's inherited env.
+    env  @2 :List(EnvVar);
+    # Allocate a controlling PTY (interactive shell) instead of pipes.
+    # When false, stdio is plumbed through pipes.
+    pty  @3 :Bool;
+    # Initial PTY dimensions (PTY launches only; ignored for pipes).
+    cols @4 :UInt16;
+    rows @5 :UInt16;
+  }
+
+  struct EnvVar {
+    name  @0 :Text;
+    value @1 :Text;
+  }
+
+  struct ProcessInfo {
+    # Grain-scoped handle id (stable for the life of the grain).
+    id        @0 :Text;
+    # OS pid (advisory — meaningful only inside the grain).
+    pid       @1 :Int32;
+    argv      @2 :List(Text);
+    cwd       @3 :Text;
+    # The session principal that launched it (attribution).
+    principal @4 :Text;
+    # RFC3339 launch time.
+    startedAt @5 :Text;
+    running   @6 :Bool;
+    # Valid only when running = false.
+    exitCode  @7 :Int32;
+  }
+
+  struct ExitStatus {
+    # Exit code (0 on clean exit; -1 if killed by signal).
+    code   @0 :Int32;
+    # Terminating signal number, or 0 if it exited normally.
+    signal @1 :Int32;
+  }
+}

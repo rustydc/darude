@@ -29,13 +29,31 @@
 //
 //   5. terminal UI — launch ttyd in the repos dir; the platform bridges
 //      $DARUDE_HTTP_SOCKET to its port.
+//
+//   6. workspace.v1 — provide a programmatic process launcher on the same
+//      session (see `workspace` + `process` modules). A holder of the
+//      workspace.v1 cap can launch a command and drive/observe it through
+//      the returned Process handle (info/attach/write/signal/wait). Output
+//      streams over the shared TextWriter sink. Because this is an image
+//      grain with no static manifest, the provide is declared dynamically
+//      in the SessionProvides the factory returns — there's no app.yaml.
+//      v1 is pipe-backed; the wire contract carries the PTY surface for a
+//      follow-up. ttyd (5) stays the interactive UI alongside it.
+
+mod process;
+mod workspace;
 
 use anyhow::{anyhow, Result};
+use capnp::capability::FromClientHook;
 use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides};
+use darude_runtime::workspace_v1;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+use crate::process::ProcessManager;
+use crate::workspace::WorkspaceV1Impl;
 
 const GIT_LISTEN: &str = "127.0.0.1:9419";
 const GIT_BASE: &str = "http://127.0.0.1:9419";
@@ -232,12 +250,21 @@ fn main() -> Result<()> {
         // Empty list so `cat $DARUDE_REPOS` works before bind.
         let _ = std::fs::write(&repos_file, repos.discovery_json());
 
+        // Shared process manager backing the provided workspace.v1 cap:
+        // one registry per grain, defaulting launches to the repos dir.
+        let mgr = ProcessManager::new(repos_dir.clone());
+
         // (1)+(3)+(4) Receive caps, resolve unique names, publish + pre-clone.
+        // (6) Provide workspace.v1 on the same session so a holder can
+        //     launch + observe processes in this grain.
         let repos_f = repos.clone();
         let file_f = repos_file.clone();
         let dir_f = repos_dir.clone();
+        let mgr_f = mgr.clone();
         let factory: SessionFactory = Rc::new(move |sctx: SessionContext| {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
+            let mgr = mgr_f.clone();
+            let principal = sctx.principal.username.clone();
             Box::pin(async move {
                 let mut requires = sctx.requires;
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
@@ -273,7 +300,9 @@ fn main() -> Result<()> {
                     // Clone off the handshake path.
                     tokio::task::spawn_local(async move { preclone(&dir, &to_clone).await });
                 }
-                Ok(SessionProvides::new())
+                let ws = WorkspaceV1Impl::new(mgr, principal);
+                let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
+                Ok(SessionProvides::new().add("workspace.v1", cap.into_client_hook()))
             })
         });
         tokio::task::spawn_local(async move {
