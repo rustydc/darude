@@ -1,5 +1,5 @@
 #!/bin/bash
-# Forgejo launcher inside the darude sandbox.
+# In-image launcher for the forgejo grain (runtime: image; see darude.app.yaml).
 #
 # Architecture:
 #
@@ -22,9 +22,16 @@
 #      the CALLING session's handle + rights on every API call (real
 #      authorship; read/write from the grant, enforced by Forgejo's ACL +
 #      a read-only guard in the bridge).
-#   4. socat bridges http.sock <-> 127.0.0.1:3000 for the HTTP UI;
-#      platformd's reverse proxy injects X-Darude-Username +
-#      X-Darude-Permissions on UI traffic, which Forgejo sees directly.
+#   4. The HTTP UI is exposed via the static ingress bridge: the manifest
+#      declares `port: 3000`, so the platform binds $DARUDE_HTTP_SOCKET and
+#      forwards it to 127.0.0.1:3000 — no socat, no /sbin/ip. platformd's
+#      reverse proxy injects X-Darude-Username + X-Darude-Permissions on UI
+#      traffic, which Forgejo sees directly.
+#
+# Packaging: this runs inside a self-contained OCI image (fetch.sh ->
+# scripts/pack-app-image.sh) that bundles the forgejo binary, the bridge, git
+# (+ git-core + templates), curl, bash and busybox coreutils — nothing is bound
+# from the host but the run + state dirs. So /app, not /darude/workspace.
 #
 # Authority: no secrets, no password login (the registration form is
 # disabled and sign-in requires the proxy identity). egress:false — a
@@ -32,9 +39,16 @@
 
 set -e
 
-APP=/darude/workspace/apps/forgejo
-FORGEJO_BIN="$APP/dist/forgejo"
-FORGEJO_BRIDGE=/darude/workspace/platformd-rs/target/release/forgejo-bridge
+# In-image PATH: bundled git/curl/bash at /usr/bin + busybox coreutils at /bin.
+# GIT_EXEC_PATH points git at the bundled helpers; HOME is unset for non-compose
+# image grains, but git's config/home discovery needs one — pin it at state.
+export PATH="/usr/bin:/bin:${PATH:-}"
+export GIT_EXEC_PATH=/usr/lib/git-core
+export HOME="${HOME:-/darude/state}"
+
+APP=/app
+FORGEJO_BIN="$APP/bin/forgejo"
+FORGEJO_BRIDGE="$APP/bin/forgejo-bridge"
 PORT=3000
 
 # The repo's namespace account. The dot is load-bearing: darude handles
@@ -55,17 +69,13 @@ if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   exit 1
 fi
 if [ ! -x "$FORGEJO_BIN" ]; then
-  echo "forgejo: binary missing at $FORGEJO_BIN. Run 'apps/forgejo/fetch.sh'." >&2
+  echo "forgejo: binary missing at $FORGEJO_BIN (rebuild the image: apps/forgejo/fetch.sh)." >&2
   exit 1
 fi
 if [ ! -x "$FORGEJO_BRIDGE" ]; then
-  echo "forgejo: bridge binary missing at $FORGEJO_BRIDGE." >&2
-  echo "forgejo: (run 'cd platformd-rs && cargo build --release -p darude-forgejo-bridge')" >&2
+  echo "forgejo: bridge binary missing at $FORGEJO_BRIDGE (rebuild the image)." >&2
   exit 1
 fi
-
-# --- 1. lo up ---
-/sbin/ip link set lo up 2>/dev/null || true
 
 mkdir -p "$WORK_DIR/data" "$WORK_DIR/repositories" "$WORK_DIR/log"
 
@@ -85,22 +95,22 @@ RUN_USER_NAME="$(id -un 2>/dev/null | tr -d '[:space:]')"
 [ -n "$RUN_USER_NAME" ] || RUN_USER_NAME="git"
 export USER="$RUN_USER_NAME" USERNAME="$RUN_USER_NAME" LOGNAME="$RUN_USER_NAME"
 
-# The grain runs as uid 0 (the sandbox maps the caller to 0 so `ip link set
-# lo up` is permitted on kernel 6.8), and Forgejo hard-refuses to run as root
-# ("not supposed to be run as root") unless this opt-out is set. The grain's
-# bwrap + empty netns IS the isolation boundary here, and we bind a high
-# port (not a privileged one), so running as root inside the grain is fine.
-# Use the env form (read fresh each boot, independent of the already-written
-# app.ini) and set both upstream branding prefixes to be build-agnostic.
+# The grain runs as uid 0 (the sandbox maps the caller to 0), and Forgejo
+# hard-refuses to run as root ("not supposed to be run as root") unless this
+# opt-out is set. gVisor's intercepting kernel + the empty netns IS the
+# isolation boundary here, and we bind a high port (not a privileged one), so
+# running as root inside the grain is fine. Use the env form (read fresh each
+# boot, independent of the already-written app.ini) and set both upstream
+# branding prefixes to be build-agnostic.
 export GITEA_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
 export FORGEJO_I_AM_BEING_UNSAFE_RUNNING_AS_ROOT=true
 
 # Beyond the env-based RUN_USER check, Forgejo/git internals resolve the
 # current user via getpwuid() (e.g. git's config/home discovery), which the
-# $USER env does NOT satisfy. The sandbox ships a minimal /etc with no passwd
+# $USER env does NOT satisfy. The image ships a writable /etc with no passwd
 # entry for our uid, so those lookups fail and abort first boot. Synthesize a
-# passwd (and group) entry. /etc is a writable tmpfs in the sandbox (only
-# specific paths are read-only binds); tolerate failure in case it isn't.
+# passwd (and group) entry. /etc is writable behind the runsc overlay; tolerate
+# failure in case it isn't.
 if ! id -un >/dev/null 2>&1; then
   printf '%s:x:%s:%s::%s:/bin/sh\n' \
     "$RUN_USER_NAME" "$(id -u)" "$(id -g)" "${HOME:-/darude/state}" >> /etc/passwd 2>/dev/null || true
@@ -245,15 +255,8 @@ fi
 "$FORGEJO_BRIDGE" &
 BRIDGE_PID=$!
 
-# --- 8. socat UDS<->TCP for the HTTP UI ---
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
-
 cleanup() {
-  kill $FORGEJO_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
+  kill $FORGEJO_PID $BRIDGE_PID 2>/dev/null || true
 }
 # A platform-delivered SIGTERM (hibernation, template-build stop) must
 # end in exit 0 — the platform reads a signal death as an unclean stop,
@@ -280,4 +283,4 @@ on_term() {
 trap on_term TERM INT
 trap cleanup EXIT
 
-wait -n $FORGEJO_PID $BRIDGE_PID $SOCAT_PID
+wait -n $FORGEJO_PID $BRIDGE_PID

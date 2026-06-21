@@ -90,11 +90,25 @@ done
 if [ "$BUSYBOX" = 1 ]; then
   bb="$(command -v busybox)"; [ -n "$bb" ] || { echo "pack-app-image: --busybox but no busybox on host" >&2; exit 1; }
   install -D -m 0755 "$bb" "$ROOT/bin/busybox"
-  ln -sf busybox "$ROOT/bin/sh"
+  # Applets a grain's start.sh tends to call (busybox provides them all as one
+  # static multi-call binary — no glibc). sh first so /bin/sh resolves; the rest
+  # let a bash/sh script use id/head/tr/base64/mkdir/… without the host /usr.
+  for ap in sh id head tail tr cat base64 mkdir rmdir rm ln cp mv chmod chown \
+            sleep seq env printf echo grep sed awk cut sort wc date dirname \
+            basename expr test true false touch find xargs which hostname; do
+    ln -sf busybox "$ROOT/bin/$ap"
+  done
+  # /usr/bin/env for `#!/usr/bin/env <prog>` shebangs (e.g. git's repo hooks),
+  # plus sh, so scripts that hard-code /usr/bin paths still resolve.
+  mkdir -p "$ROOT/usr/bin"
+  ln -sf /bin/busybox "$ROOT/usr/bin/env"
+  ln -sf /bin/busybox "$ROOT/usr/bin/sh"
 fi
 
-# Mountpoints the supervisor bind-mounts into image grains (run + state).
-mkdir -p "$ROOT/darude/run" "$ROOT/darude/state" "$ROOT/tmp"
+# Mountpoints the supervisor bind-mounts into image grains (run + state), a
+# writable /etc (grains that lack a passwd entry for their uid synthesize one),
+# and a sticky /tmp.
+mkdir -p "$ROOT/darude/run" "$ROOT/darude/state" "$ROOT/etc" "$ROOT/tmp"
 chmod 1777 "$ROOT/tmp"
 
 umoci repack --image "$TMP/L:img" "$TMP/bundle" >/dev/null

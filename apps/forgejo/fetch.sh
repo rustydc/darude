@@ -125,3 +125,33 @@ else
 fi
 cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
+
+# The capnp sidecar (forgejo.v1). A darude workspace crate; folding its build
+# into fetch.sh (it used to be a separate `cargo build`) makes one script
+# produce everything the grain needs.
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-forgejo-bridge )
+
+# Pack the self-contained OCI image the manifest points at (runtime: image,
+# archive: img.tar). Daemonless, from host artifacts. Unlike rustpad/memos,
+# Forgejo shells out to git and curls its own API at first boot, so the image
+# bundles git (+ the git-core helpers and the git init templates), curl, and
+# bash (start.sh uses `wait -n`) alongside the forgejo + bridge binaries — each
+# with its glibc closure, plus busybox coreutils. No host /usr is bound.
+# git is required; git-core/templates are best-effort (skipped if absent).
+GIT_CORE="$(git --exec-path 2>/dev/null || echo /usr/lib/git-core)"
+GIT_TEMPLATES="/usr/share/git-core/templates"
+PACK_ADD=( --add "start.sh:/app/start.sh" )
+[ -d "$GIT_CORE" ]      && PACK_ADD+=( --add "$GIT_CORE:$GIT_CORE" )
+[ -d "$GIT_TEMPLATES" ] && PACK_ADD+=( --add "$GIT_TEMPLATES:$GIT_TEMPLATES" )
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "dist/forgejo:/app/bin/forgejo" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/forgejo-bridge:/app/bin/forgejo-bridge" \
+  --bin "$(command -v git):/usr/bin/git" \
+  --bin "$(command -v curl):/usr/bin/curl" \
+  --bin "$(command -v bash):/bin/bash" \
+  "${PACK_ADD[@]}" \
+  --busybox \
+  --name "darude.local/forgejo" \
+  --out "img.tar" >/dev/null
+echo "forgejo: packed img.tar (runtime: image)"
