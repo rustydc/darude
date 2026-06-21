@@ -251,6 +251,16 @@ if ! curl -fsS -H "X-Darude-Username: $NS_USER" \
     >/dev/null 2>&1 || echo "forgejo: repo create returned non-2xx (may already exist)" >&2
 fi
 
+# --- 6.5 template build: signal provisioning complete ---
+# Migrate + namespace admin + the grain repo are now created. Tell the
+# package-time build (platformd build-state-template) it can SIGTERM-seal: the
+# TERM trap below flushes SQLite and scrubs app.ini's entropy secrets, so the
+# sealed template/ has a fully provisioned forge with no shared secret.
+# Deployment instances clone it (the repo exists) and skip this whole bootstrap.
+if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+  touch "$STATE/.darude-provisioned"
+fi
+
 # --- 7. launch forgejo-bridge ---
 "$FORGEJO_BRIDGE" &
 BRIDGE_PID=$!

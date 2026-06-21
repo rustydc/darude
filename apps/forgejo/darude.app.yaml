@@ -39,13 +39,16 @@ version: 11.0.0
 #   - platformd's reverse proxy (HTTP UI side) injects the accessor's
 #     handle + rights, scrubbing any client-supplied X-Darude-* first.
 
-# First boot (migrate + namespace admin + repo with its auto_init
-# commit) is package-generic; readiness (socat binds http.sock) comes
-# only after it. The one entropy residual — app.ini's generated
-# SECRET_KEY / INTERNAL_TOKEN — is scrubbed by the build's TERM trap
+# First boot (migrate + namespace admin + repo with its auto_init commit) is
+# package-generic and sealed at PACKAGE-BUILD time into the `template/` dir
+# (fetch.sh runs `platformd build-state-template`); deployment instances clone it
+# and skip the whole bootstrap. The build serves via the ingress `port`, so it
+# seals on start.sh's .darude-provisioned marker (touched after the repo is
+# created), not http.sock readiness. The one entropy residual — app.ini's
+# generated SECRET_KEY / INTERNAL_TOKEN — is scrubbed by the build's TERM trap
 # and regenerated per instance, so no clone shares a secret
 # (docs/grain-templates.md).
-state_template: true
+template: template
 
 # Networking: Forgejo serves on 127.0.0.1:3000. We declare `port: 3000`, so the
 # platform runs the grain behind the static ingress bridge that binds

@@ -156,3 +156,21 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --name "darude.local/forgejo" \
   --out "img.tar" >/dev/null
 echo "forgejo: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md): boot
+# the grain once, run its first-boot init (migrate + namespace admin + the grain
+# repo), seal the forge as ./template/. Ships with the package and is cloned into
+# every instance at create — the runtime never builds it. Needs the platformd
+# binary + runsc.
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "forgejo: building state template (boots the grain once under gVisor)..."
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$ROOT"
+  echo "forgejo: sealed template/ ($(du -sh "$ROOT/template" 2>/dev/null | cut -f1))"
+else
+  echo "forgejo: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "forgejo: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi
