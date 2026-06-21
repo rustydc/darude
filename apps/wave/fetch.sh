@@ -122,3 +122,65 @@ else
   echo "wave: host-page branding already applied"
 fi
 rm -rf "$WORK"
+
+# ---------------------------------------------------------------------------
+# Build the auto-login bridge JAR (compiles against the shaded Wave server
+# JAR; needs a JDK 8 javac — see bridge-java/build.sh) and the Rust capnp
+# sidecar (wave.v1), then pack the self-contained OCI image the manifest
+# points at (runtime: image, archive: img.tar). Daemonless, from host
+# artifacts; no host /usr or /etc is bound.
+SCRIPT_DIR="$PWD"  # fetch.sh cd'd into apps/wave at the top
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+echo "wave: building auto-login bridge JAR..."
+bash "$SCRIPT_DIR/bridge-java/build.sh"
+
+echo "wave: building wave-bridge (capnp sidecar)..."
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-wave-bridge )
+
+# The image bundles the whole JDK 8 JRE at its real absolute path
+# (/usr/lib/jvm/java-8-openjdk-amd64/jre) plus the bits it dereferences out of
+# the tree: /etc/java-8-openjdk (jvm-amd64.cfg + java.security et al., which
+# jre/lib/{amd64/jvm.cfg,security/*} symlink to) and the Java cacerts
+# truststore (jre/lib/security/cacerts -> /etc/ssl/certs/java/cacerts). The
+# `cp -a` in the packer preserves those internal symlinks, so they resolve
+# in-image once their targets are present.
+JVM=/usr/lib/jvm/java-8-openjdk-amd64
+
+# The JVM's native libraries (libjvm.so, libawt, libfontmanager, …) pull a
+# system-lib closure that lives OUTSIDE the JVM tree — libstdc++, libgcc_s,
+# libm, libz, and the AWT/font/X11 chain. busybox is static and bash only
+# pulls libc+ld, so none of these come for free. Walk ldd over the launcher
+# and every JRE .so, collect the absolute lib paths outside the JVM tree, and
+# stage each at its ldd-reported path with the real (dereferenced) bytes — a
+# from-scratch rootfs has no /lib->usr merge symlink, so the loader needs the
+# bytes at the exact path it searches.
+LIB_ADDS=()
+while read -r p; do
+  [ -e "$p" ] || continue
+  case "$p" in "$JVM"/*) continue ;; esac   # already inside the bundled JRE
+  LIB_ADDS+=( --add "$(readlink -f "$p"):$p" )
+done < <(
+  { ldd "$JVM/jre/bin/java"
+    find "$JVM/jre/lib" -name '*.so*' -type f -print0 | xargs -0 -r -n1 ldd
+  } 2>/dev/null | grep -oE '/[A-Za-z0-9_./+-]+\.so[0-9.]*' | sort -u
+)
+
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "$(command -v bash):/bin/bash" \
+  --add "$JVM/jre:$JVM/jre" \
+  --add "/etc/java-8-openjdk:/etc/java-8-openjdk" \
+  --add "/etc/ssl/certs/java/cacerts:/etc/ssl/certs/java/cacerts" \
+  "${LIB_ADDS[@]}" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/wave-bridge:/app/bin/wave-bridge" \
+  --add "dist/wave-in-a-box-server-0.4.0-incubating.jar:/app/dist/wave-in-a-box-server-0.4.0-incubating.jar" \
+  --add "bridge-java/dist/wave-darude-bridge.jar:/app/bridge-java/dist/wave-darude-bridge.jar" \
+  --add "war:/app/war" \
+  --add "server.config:/app/server.config" \
+  --add "wiab-logging.conf:/app/wiab-logging.conf" \
+  --add "jaas.config:/app/jaas.config" \
+  --add "start.sh:/app/start.sh" \
+  --busybox \
+  --name "darude.local/wave" \
+  --out "img.tar" >/dev/null
+echo "wave: packed img.tar (runtime: image)"

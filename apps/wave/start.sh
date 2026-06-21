@@ -1,28 +1,34 @@
 #!/bin/bash
 # Wave launcher inside the darude sandbox.
 #
-#   1. bring up loopback in the per-instance netns (CAP_NET_ADMIN holds
-#      in our user namespace; /sbin/ip is reachable via --ro-bind /usr).
-#   2. stage Wave's config as ./reference.conf in cwd, since Wave's
+#   1. stage Wave's config as ./reference.conf in cwd, since Wave's
 #      ServerMain loads reference.conf via Typesafe Config from the cwd,
 #      not via -Dwave.server.config (decompiled and verified).
-#   3. launch the JVM via DarudeServerMain (alternative entry that
+#   2. launch the JVM via DarudeServerMain (alternative entry that
 #      registers the auto-login filter before Jetty starts). Wait for
-#      Wave's TCP :9898 to be accepting connections. Only THEN do we
-#      open the UDS bridge — the platform's supervisor treats http.sock-
-#      appearance as readiness, so we don't want it visible until Wave
-#      can actually serve.
-#   4. launch the wave-bridge sibling (Rust, capnp <-> Wave HTTP) so
+#      Wave's TCP :9898 to be accepting connections.
+#   3. launch the wave-bridge sibling (Rust, capnp <-> Wave HTTP) so
 #      the grain provides wave.v1 to other apps via the broker.
-#   5. run socat as a UDS↔TCP forwarder; wait on any child.
+#
+# HTTP ingress is the platform's job: the manifest declares `port: 9898`, so
+# the static ingress bridge binds $DARUDE_HTTP_SOCKET and forwards to
+# 127.0.0.1:9898 (ws upgrades included) — no socat, no /sbin/ip.
 
 set -e
 
-APP=/darude/workspace/apps/wave
+# Runs inside a self-contained OCI image (runtime: image; see darude.app.yaml)
+# that bundles the JDK 8 JRE, the Wave + bridge JARs, the wave-bridge, the war/
+# tree, the configs, bash and busybox — nothing is bound from the host but the
+# run + state dirs. So /app, not /darude/workspace.
+#
+# In-image PATH: the JRE's bin plus busybox coreutils at /bin.
+export PATH="/usr/lib/jvm/java-8-openjdk-amd64/jre/bin:/usr/bin:/bin:${PATH:-}"
+
+APP=/app
 JAVA=/usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
 WAVE_JAR="$APP/dist/wave-in-a-box-server-0.4.0-incubating.jar"
 BRIDGE_JAR="$APP/bridge-java/dist/wave-darude-bridge.jar"
-WAVE_BRIDGE=/darude/workspace/platformd-rs/target/release/wave-bridge
+WAVE_BRIDGE="$APP/bin/wave-bridge"
 PORT=9898
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
@@ -30,18 +36,17 @@ if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   exit 1
 fi
 if [ ! -f "$WAVE_JAR" ]; then
-  echo "wave: Apache Wave bundle not fetched. Run 'pnpm --filter @darude/wave build' on the host." >&2
+  echo "wave: Apache Wave bundle missing at $WAVE_JAR." >&2
+  echo "wave: run apps/wave/fetch.sh on the host to (re)build img.tar." >&2
   exit 1
 fi
 if [ ! -f "$BRIDGE_JAR" ]; then
-  echo "wave: bridge JAR not built. Run 'pnpm --filter @darude/wave build' (chains fetch + bridge-java/build.sh)." >&2
+  echo "wave: bridge JAR missing at $BRIDGE_JAR." >&2
+  echo "wave: run apps/wave/fetch.sh on the host to (re)build img.tar." >&2
   exit 1
 fi
 
-# --- 1. lo up ---
-/sbin/ip link set lo up 2>/dev/null || true
-
-# --- 2. cwd = writable state; stage config + state dirs ---
+# --- 1. cwd = writable state; stage config + state dirs ---
 cd /darude/state
 mkdir -p _sessions _deltas _accounts _attachments _indexes _certificates _thumbnail_patterns
 cp "$APP/server.config" reference.conf
@@ -73,7 +78,7 @@ if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
   echo "wave: public address = $DARUDE_GRAIN_HOST"
 fi
 
-# --- 3. launch Wave in background via DarudeServerMain ---
+# --- 2. launch Wave in background via DarudeServerMain ---
 # We use -cp instead of -jar because -jar pins Main-Class to Wave's
 # upstream ServerMain. The Wave server JAR is a shaded fat JAR (all
 # deps inlined: Guice, Jetty, Atmosphere, Typesafe Config), so a
@@ -100,7 +105,7 @@ for i in $(seq 1 60); do
   sleep 0.5
 done
 
-# --- 4. launch wave-bridge (provides wave.v1 on cap.sock) ---
+# --- 3. launch wave-bridge (provides wave.v1 on cap.sock) ---
 # Wave is up; the bridge can register safely. We launch it AFTER
 # Wave's TCP listener is healthy so the first wave.v1 method call
 # doesn't race the JVM startup.
@@ -109,35 +114,39 @@ if [ -x "$WAVE_BRIDGE" ]; then
   BRIDGE_PID=$!
 else
   echo "wave: wave-bridge binary missing at $WAVE_BRIDGE; wave.v1 will not be provided." >&2
-  echo "wave: (run 'cd platformd-rs && cargo build --release -p darude-wave-bridge')" >&2
+  echo "wave: (run apps/wave/fetch.sh to rebuild the image)" >&2
   BRIDGE_PID=
 fi
 
-# --- 5. bring the UDS bridge online; bwrap --die-with-parent + pid-ns
-#        cleans both children when the supervisor kills the wrapper.
-rm -f "$DARUDE_HTTP_SOCKET"
-# `-T 86400` overrides socat's default 0.5s half-close timeout. The
-# default kills the TCP connection to Jetty 500ms after either side
-# half-closes, which Jetty interprets as the WebSocket being gone —
-# subsequent broadcasts then log 'Websocket is not connected'. WS
-# connections can be idle for minutes; one-day timeout is effectively
-# infinite without ever wedging.
-# `-d -d` logs WARNING+NOTICE so we can see exactly when sockets
-# half-close in /darude/state/socat.log if anything's still wrong.
-/usr/bin/socat -T 86400 -d -d -lf /darude/state/socat.log \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
+# The platform's ingress bridge owns http.sock; we run Wave + the bridge.
+echo "wave: up and serving (java=$JAVA_PID bridge=${BRIDGE_PID:-none}) on :$PORT" >&2
+
+cleanup() {
+  kill $JAVA_PID $BRIDGE_PID 2>/dev/null || true
+}
+# A platform-delivered SIGTERM (hibernation) must end in exit 0 — the
+# platform reads a signal death as an unclean stop. Wait for the JVM so its
+# on-disk stores are flushed before we exit.
+on_term() {
+  cleanup
+  wait $JAVA_PID 2>/dev/null || true
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
+trap cleanup EXIT
 
 # If any one dies, take the others with us so the supervisor sees the
-# instance go down. A dead socat alone would leave http.sock answering
-# but every proxy request would 502; a dead JVM with live socat is
-# worse, every request gets a TCP RST after the UDS handshake.
+# instance go down. `|| rc=$?` keeps `set -e` from killing this script before
+# the diagnostics + `exit $rc` run.
+rc=0
 if [ -n "$BRIDGE_PID" ]; then
-  wait -n $JAVA_PID $SOCAT_PID $BRIDGE_PID
-  kill $JAVA_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+  wait -n $JAVA_PID $BRIDGE_PID || rc=$?
+  kill -0 $JAVA_PID  2>/dev/null || echo "wave: JVM exited (status $rc) — grain will restart" >&2
+  kill -0 $BRIDGE_PID 2>/dev/null || echo "wave: wave-bridge exited (status $rc)" >&2
+  kill $JAVA_PID $BRIDGE_PID 2>/dev/null || true
 else
-  wait -n $JAVA_PID $SOCAT_PID
-  kill $JAVA_PID $SOCAT_PID 2>/dev/null || true
+  wait $JAVA_PID || rc=$?
+  echo "wave: JVM exited (status $rc) — grain will restart" >&2
 fi
-exit 0
+exit $rc
