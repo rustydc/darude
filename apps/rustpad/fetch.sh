@@ -75,3 +75,25 @@ cp upstream/target/release/rustpad-server bin/
 rm -rf dist
 cp -r upstream/dist .
 echo "rustpad: built dist/ + bin/rustpad-server"
+
+# 4. The capnp sidecar (rustpad.v1). A darude workspace crate, so it builds
+#    here too — glibc release (the image carries glibc, see below). This used to
+#    be a separate `cargo build` the operator had to remember; folding it in
+#    makes fetch.sh produce *everything* the grain needs.
+ROOT="$(cd ../.. && pwd)"
+( cd "$ROOT/platformd-rs" && cargo build --release -p darude-rustpad-bridge )
+
+# 5. Pack the self-contained OCI image the manifest points at (runtime: image,
+#    archive: img.tar). Daemonless, from host artifacts — server + bridge + their
+#    glibc closure + the frontend dist + a static busybox /bin/sh — so the grain
+#    runs under gVisor without binding the host /usr. img.tar is a gitignored
+#    build artifact.
+bash "$ROOT/scripts/pack-app-image.sh" \
+  --bin "bin/rustpad-server:/app/bin/rustpad-server" \
+  --bin "$ROOT/platformd-rs/target/release/rustpad-bridge:/app/bin/rustpad-bridge" \
+  --add "dist:/app/dist" \
+  --add "start.sh:/app/start.sh" \
+  --busybox \
+  --name "darude.local/rustpad" \
+  --out "img.tar" >/dev/null
+echo "rustpad: packed img.tar (runtime: image)"
