@@ -48,11 +48,11 @@ PATCH2="$(pwd)/patches/0002-darude-avatar-url.patch"
 # bindata: embed web assets so the binary is self-contained.
 TAGS="${FORGEJO_TAGS:-sqlite sqlite_unlock_notify bindata timetzdata}"
 
+# Build the binary only if it's missing (or FORGEJO_CLEAN); the image pack at
+# the end always runs, so fetch.sh leaves a current img.tar either way.
 if [ -x dist/forgejo ] && [ -z "${FORGEJO_CLEAN:-}" ]; then
-  echo "forgejo: dist/forgejo already built; re-run with FORGEJO_CLEAN=1 to rebuild."
-  exit 0
-fi
-
+  echo "forgejo: dist/forgejo already built (re-run with FORGEJO_CLEAN=1 to rebuild)."
+else
 if [ -n "${FORGEJO_CLEAN:-}" ]; then
   echo "forgejo: FORGEJO_CLEAN=1 — wiping $SRC + dist/forgejo."
   rm -rf "$SRC" dist/forgejo
@@ -125,6 +125,7 @@ else
 fi
 cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
+fi  # end build guard — the image pack below always runs
 
 # The capnp sidecar (forgejo.v1). A darude workspace crate; folding its build
 # into fetch.sh (it used to be a separate `cargo build`) makes one script
