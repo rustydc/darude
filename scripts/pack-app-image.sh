@@ -93,9 +93,10 @@ if [ "$BUSYBOX" = 1 ]; then
   # Applets a grain's start.sh tends to call (busybox provides them all as one
   # static multi-call binary — no glibc). sh first so /bin/sh resolves; the rest
   # let a bash/sh script use id/head/tr/base64/mkdir/… without the host /usr.
-  for ap in sh id head tail tr cat base64 mkdir rmdir rm ln cp mv chmod chown \
+  for ap in sh id head tail tr cat base64 od mkdir rmdir rm ln cp mv chmod chown \
             sleep seq env printf echo grep sed awk cut sort wc date dirname \
-            basename expr test true false touch find xargs which hostname; do
+            basename expr test true false touch find xargs which hostname \
+            mktemp readlink stat cmp uname; do
     ln -sf busybox "$ROOT/bin/$ap"
   done
   # /usr/bin/env for `#!/usr/bin/env <prog>` shebangs (e.g. git's repo hooks),

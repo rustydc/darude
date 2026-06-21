@@ -93,3 +93,30 @@ fi
 )
 
 echo "hedgedoc: built upstream/ (deps + webpack bundle)"
+
+# The capnp sidecar (hedgedoc.v1). A darude workspace crate; folding its build
+# into fetch.sh (it used to be a separate `cargo build`) makes one script
+# produce everything the grain needs.
+REPO_ROOT="$(cd ../.. && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-hedgedoc-bridge )
+
+# Pack the self-contained OCI image the manifest points at (runtime: image,
+# archive: img.tar). Daemonless, from host artifacts. We bundle only HedgeDoc's
+# RUNTIME tree (app.js/app.json/package.json + lib + locales + public +
+# node_modules) — the .git clone and webpack source are left out — plus the node
+# binary, the bridge, bash and busybox coreutils. No host /usr is bound.
+# img.tar is gitignored.
+NODE_BIN="$(command -v node)"
+HD_ADD=( --add "start.sh:/app/start.sh" )
+for p in app.js app.json package.json lib locales public node_modules; do
+  [ -e "upstream/$p" ] && HD_ADD+=( --add "upstream/$p:/app/upstream/$p" )
+done
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "$NODE_BIN:/usr/bin/node" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/hedgedoc-bridge:/app/bin/hedgedoc-bridge" \
+  --bin "$(command -v bash):/bin/bash" \
+  "${HD_ADD[@]}" \
+  --busybox \
+  --name "darude.local/hedgedoc" \
+  --out "img.tar" >/dev/null
+echo "hedgedoc: packed img.tar (runtime: image)"

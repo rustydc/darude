@@ -1,23 +1,27 @@
 #!/bin/bash
-# HedgeDoc launcher inside the darude sandbox.
+# In-image launcher for the hedgedoc grain (runtime: image; see darude.app.yaml).
 #
-#   1. bring up loopback in the per-instance netns (/sbin/ip via the
-#      read-only /usr bind; CAP_NET_ADMIN holds in our user namespace).
-#   2. root all writable state (SQLite db, uploads, tmp, session
-#      secret) under DARUDE_STATE_DIR — the workspace bind is read-only.
-#   3. generate a HedgeDoc config.json keyed on `production` and point
+#   1. root all writable state (SQLite db, uploads, tmp, session
+#      secret) under DARUDE_STATE_DIR — the image rootfs is read-only.
+#   2. generate a HedgeDoc config.json keyed on `production` and point
 #      CMD_CONFIG_FILE at it (SQLite store + uploads dir).
-#   4. launch HedgeDoc on TCP 127.0.0.1:3000 — it runs pending umzug
+#   3. launch HedgeDoc on TCP 127.0.0.1:3000 — it runs pending umzug
 #      migrations against the SQLite store itself at boot.
-#   5. wait for the port, then socat-bridge UDS <-> TCP for the proxy.
+#   4. the editor UI is exposed via the static ingress bridge (manifest
+#      `port: 3000`), which binds $DARUDE_HTTP_SOCKET and forwards to
+#      127.0.0.1:3000, socket.io upgrades included — no socat, no /sbin/ip.
 #
-# `-T 86400` on socat: HedgeDoc's socket.io (WebSocket) connections idle
-# for the duration of an editing session; the default 0.5s half-close
-# timeout would kill them prematurely (same fix as rustpad/wave).
+# Packaging: runs inside a self-contained OCI image (fetch.sh ->
+# scripts/pack-app-image.sh) bundling the node binary, HedgeDoc's built tree,
+# the bridge, bash and busybox — nothing is bound from the host but run + state.
+# So /app, not /darude/workspace, and node is on PATH.
 
 set -e
 
-APP=/darude/workspace/apps/hedgedoc
+# In-image PATH: the bundled node binary at /usr/bin, busybox coreutils at /bin.
+export PATH="/usr/bin:/bin:${PATH:-}"
+
+APP=/app
 UPSTREAM="$APP/upstream"
 PORT=3000
 
@@ -28,15 +32,13 @@ if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   exit 1
 fi
 if [ ! -d "$UPSTREAM/node_modules" ] || [ ! -d "$UPSTREAM/public/build" ]; then
-  echo "hedgedoc: upstream not built at $UPSTREAM. Run apps/hedgedoc/fetch.sh on the host." >&2
+  echo "hedgedoc: upstream not built at $UPSTREAM (rebuild the image: apps/hedgedoc/fetch.sh)." >&2
   exit 1
 fi
 
-/sbin/ip link set lo up 2>/dev/null || true
-
 # All writable state lives on the per-instance state dir, a read-write
-# bind mount that only `delete` purges. The workspace itself is mounted
-# read-only, so nothing here may write into $UPSTREAM.
+# bind mount that only `delete` purges. The image rootfs is read-only,
+# so nothing here may write into $UPSTREAM.
 STATE_DIR="${DARUDE_STATE_DIR:-/darude/state}"
 mkdir -p "$STATE_DIR/uploads" "$STATE_DIR/tmp"
 export TMPDIR="$STATE_DIR/tmp"   # HedgeDoc's tmpPath defaults to os.tmpdir()
@@ -138,24 +140,17 @@ done
 # calls into OT ops against HedgeDoc's realtime server. Optional — if the
 # binary's missing the editor grain still serves HTTP fine; we just don't
 # provide the capnp surface (so agents can't attach via powerbox-offer).
-BRIDGE=/darude/workspace/platformd-rs/target/release/hedgedoc-bridge
+BRIDGE="$APP/bin/hedgedoc-bridge"
 if [ -x "$BRIDGE" ]; then
   "$BRIDGE" &
   BRIDGE_PID=$!
 else
   echo "hedgedoc: hedgedoc-bridge binary missing at $BRIDGE; hedgedoc.v1 will not be provided." >&2
-  echo "hedgedoc: (run 'cd platformd-rs && cargo build --release -p darude-hedgedoc-bridge')" >&2
   BRIDGE_PID=
 fi
 
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 -d \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
-
 cleanup() {
-  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+  kill $SERVER_PID $BRIDGE_PID 2>/dev/null || true
 }
 # A platform-delivered SIGTERM (hibernation, template-build stop) must
 # end in exit 0 — the platform reads a signal death as an unclean stop,
@@ -171,10 +166,10 @@ trap on_term TERM INT
 trap cleanup EXIT
 
 if [ -n "$BRIDGE_PID" ]; then
-  wait -n $SERVER_PID $SOCAT_PID $BRIDGE_PID
-  kill $SERVER_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+  wait -n $SERVER_PID $BRIDGE_PID
+  kill $SERVER_PID $BRIDGE_PID 2>/dev/null || true
 else
-  wait -n $SERVER_PID $SOCAT_PID
-  kill $SERVER_PID $SOCAT_PID 2>/dev/null || true
+  wait -n $SERVER_PID
+  kill $SERVER_PID 2>/dev/null || true
 fi
 exit 0
