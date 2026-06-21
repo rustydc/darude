@@ -134,6 +134,15 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 
+# Template build (docs/grain-templates.md): the umzug migrations run during
+# app.js boot, so by the time the port is up the home DB is fully provisioned.
+# Signal the package-time build (platformd build-state-template) that it can
+# SIGTERM-seal now; deployment instances clone the sealed template and skip
+# migrations. The marker lives only during the build (it's removed before seal).
+if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
+  touch "$STATE_DIR/.darude-provisioned"
+fi
+
 # Launch the hedgedoc-bridge sidecar. The port is up by now, so it can
 # mint its connect.sid and open the socket.io connection. It serves the
 # hedgedoc.v1 capnp surface on DARUDE_SESSION_SOCKET, translating capnp

@@ -120,3 +120,21 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --name "darude.local/hedgedoc" \
   --out "img.tar" >/dev/null
 echo "hedgedoc: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md): boot
+# the grain once, let its umzug migrations run, seal the home DB as ./template/.
+# Ships with the package and is cloned into every instance at create — the
+# runtime never builds it. Needs the platformd binary + runsc.
+SCRIPT_DIR="$PWD"  # fetch.sh cd'd into its own dir at the top
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "hedgedoc: building state template (boots the grain once under gVisor)..."
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$SCRIPT_DIR"
+  echo "hedgedoc: sealed template/ ($(du -sh "$SCRIPT_DIR/template" 2>/dev/null | cut -f1))"
+else
+  echo "hedgedoc: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "hedgedoc: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi

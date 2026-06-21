@@ -31,12 +31,14 @@ version: 1.10.8
 # anonymous + filesystem uploads + useCDN:false need no outbound network.
 # (npm install runs host-side in fetch.sh.)
 
-# First boot (umzug migrations against the SQLite store) is
-# package-generic. The session-signing secret is the entropy residual:
-# in template-build mode start.sh uses a throwaway secret and never
-# persists it, so each instance generates its own on first boot — no
-# clone shares a cookie-forging key (docs/grain-templates.md).
-state_template: true
+# First boot (umzug migrations against the SQLite store) is package-generic and
+# sealed at PACKAGE-BUILD time into the `template/` dir (fetch.sh runs `platformd
+# build-state-template`); deployment instances clone it and skip migrations. The
+# session-signing secret is the entropy residual: in template-build mode start.sh
+# uses a throwaway secret and never persists it, so each instance generates its
+# own on first boot — no clone shares a cookie-forging key
+# (docs/grain-templates.md).
+template: template
 
 # Networking: HedgeDoc serves on 127.0.0.1:3000. We declare `port: 3000`, so the
 # platform runs the grain behind the static ingress bridge that binds
