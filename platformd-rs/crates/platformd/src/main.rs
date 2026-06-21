@@ -57,6 +57,16 @@ async fn run() -> Result<()> {
         );
     });
 
+    // Subcommand: build a grain's state template at PACKAGE-BUILD time and
+    // export it into the package (fetch.sh runs this). Reuses the real
+    // supervisor boot-provision-seal path under gVisor, so the sealed state is
+    // identical to a live boot — just produced once, by the builder, not lazily
+    // at deployment launch. Everything else here is the normal server.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("build-state-template") {
+        return build_state_template_cli(&argv[2..]).await;
+    }
+
     let data_dir = std::env::var("DARUDE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
@@ -85,14 +95,8 @@ async fn run() -> Result<()> {
     tracing::info!(data_dir = %data_dir.display(), "platformd: opening control db");
     let db = Db::open(&data_dir)?;
     let broker = Arc::new(Broker::new(db.clone())?);
-    // Any state-template build still 'building' belongs to a previous
-    // platformd process that died mid-build — fail it (sticky) so the
-    // single-flight claim isn't held forever. Instances just cold-boot.
-    match broker.fail_stale_state_template_builds() {
-        Ok(0) => {}
-        Ok(n) => tracing::warn!(n, "state templates: failed stale builds from a previous run"),
-        Err(e) => tracing::warn!("state templates: stale-build sweep: {e:#}"),
-    }
+    // State templates are package-build artifacts now (cloned at instance
+    // create), so there is no runtime build to sweep here.
     // Rehydrate the wire schema registry from grain-declared interface
     // schemas persisted in prior sessions, so a grain's interfaces are
     // introspectable/offerable right after boot — without contacting the
@@ -319,19 +323,6 @@ async fn run() -> Result<()> {
                             let _ = respond.send(r);
                         });
                     }
-                    state::SupervisorCmd::EnsureStateTemplates { package_id, respond } => {
-                        // Spawned so a long build (up to minutes for a
-                        // heavy first boot) doesn't block the command
-                        // loop; concurrent launches of the same package
-                        // coalesce on the DB single-flight claim.
-                        let sup = sup.clone();
-                        tokio::task::spawn_local(async move {
-                            let r = state_templates::ensure_for_package(&sup, &package_id)
-                                .await
-                                .map_err(|e| format!("{e:#}"));
-                            let _ = respond.send(r);
-                        });
-                    }
                     state::SupervisorCmd::ListMethods { grain_id, respond } => {
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
@@ -436,6 +427,67 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = term => {}
     }
+}
+
+/// `platformd build-state-template <app-dir>` — build + export each `template:`
+/// grain's sealed state for a package, at build time. Spins up a throwaway
+/// platformd (broker + supervisor) in a temp data dir, installs the app, boots
+/// each template grain once via the real supervisor path to seal its state, and
+/// clones the sealed dir into the package at the manifest's `template` path.
+async fn build_state_template_cli(args: &[String]) -> Result<()> {
+    let app_dir = args
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("usage: platformd build-state-template <app-dir>"))?;
+    let app_dir_abs = std::fs::canonicalize(app_dir)
+        .map_err(|e| anyhow::anyhow!("canonicalize {app_dir}: {e}"))?;
+    let workspace_root = std::env::var("DARUDE_WORKSPACE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap());
+
+    let data_dir = std::env::temp_dir().join(format!(
+        "darude-tmplbuild-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&data_dir)?;
+    let db = Db::open(&data_dir)?;
+    let broker = Arc::new(Broker::new(db.clone())?);
+    let snapshot = snapshot::SupervisorSnapshot::new();
+    let supervisor = Rc::new(supervisor::Supervisor::new(
+        db.clone(),
+        broker.clone(),
+        data_dir.clone(),
+        workspace_root.clone(),
+        snapshot,
+        "http".into(),
+        "localhost".into(),
+    ));
+    supervisor.install_requires_resolver();
+
+    let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
+    let mut built = 0usize;
+    for grain in pkg.manifest.grains.clone() {
+        let Some(tmpl_rel) = grain.template.clone() else {
+            continue;
+        };
+        tracing::info!(grain = %grain.id, "build-state-template: building…");
+        let sealed = state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
+        let dest = app_dir_abs.join(&tmpl_rel);
+        let _ = std::fs::remove_dir_all(&dest);
+        state_templates::clone_dir(&sealed, &dest)
+            .map_err(|e| anyhow::anyhow!("export template to {}: {e:#}", dest.display()))?;
+        println!("build-state-template: grain `{}` -> {}", grain.id, dest.display());
+        built += 1;
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+    if built == 0 {
+        eprintln!(
+            "build-state-template: no grains declare `template:` in {}",
+            app_dir_abs.display()
+        );
+    }
+    Ok(())
 }
 
 /// Returns the enforcer's new instance id if we just seeded it, or

@@ -67,13 +67,14 @@ pub struct GrainConfig {
     /// automatically so a bundled agent comes up with its tools
     /// already in hand. None = not auto-offered.
     pub offer_to: Option<OfferTo>,
-    /// Author's assertion that this grain's first boot is package-generic
-    /// (docs/grain-templates.md): booted with no caps it performs only
-    /// package-keyed init, reaches readiness, shuts down clean on SIGTERM,
-    /// and writes no per-instance secrets. The platform then builds a
-    /// state template once per package digest and clones it into new
-    /// instances, skipping cold init. Opt-in; default false (cold boot).
-    pub state_template: bool,
+    /// A pre-sealed state-template directory (path relative to the app dir),
+    /// or None. When set, instance creation clones this directory into the new
+    /// grain's state dir instead of cold-booting (docs/grain-templates.md): the
+    /// expensive first-boot init (initdb, migration chains, doc/repo creation)
+    /// is run ONCE at package-build time (`platformd build-state-template`) and
+    /// the sealed result ships with the package. The runtime never builds a
+    /// template — presence of this directory is the only signal.
+    pub template: Option<String>,
 }
 
 impl Manifest {
@@ -317,7 +318,7 @@ struct RawManifest {
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
-    state_template: bool,
+    template: Option<String>,
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
@@ -341,7 +342,7 @@ struct RawGrain {
     #[serde(default)]
     offer_to: Option<OfferTo>,
     #[serde(default)]
-    state_template: bool,
+    template: Option<String>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -374,7 +375,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     permissions: rg.permissions.clone(),
                     hibernate: rg.hibernate.clone(),
                     offer_to: rg.offer_to.clone(),
-                    state_template: rg.state_template,
+                    template: rg.template.clone(),
                 });
             }
             if out.is_empty() {
@@ -407,7 +408,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 permissions: raw_m.permissions.clone(),
                 hibernate: raw_m.hibernate.clone(),
                 offer_to: None,
-                state_template: raw_m.state_template,
+                template: raw_m.template.clone(),
             }]
         }
     };
@@ -896,21 +897,21 @@ grains:
     }
 
     #[test]
-    fn state_template_parses_flat_and_per_grain_default_false() {
+    fn template_parses_flat_and_per_grain_default_none() {
         // Flat manifest: top-level key reaches the auto-promoted grain.
         let flat = parse(
             r#"
 id: reader
 name: Reader
 version: 1.0.0
-state_template: true
+template: template
 runtime: { type: command, command: ["./start.sh"] }
 "#,
         )
         .unwrap();
-        assert!(flat.primary_grain().state_template);
+        assert_eq!(flat.primary_grain().template.as_deref(), Some("template"));
 
-        // Multi-grain: per-grain key, absent defaults to false.
+        // Multi-grain: per-grain key, absent defaults to None.
         let multi = parse(
             r#"
 id: stack
@@ -920,7 +921,7 @@ default_grain: face
 grains:
   - id: face
     auto_start: true
-    state_template: true
+    template: template
     runtime: { type: command, command: ["./face"] }
   - id: db
     auto_start: true
@@ -928,8 +929,8 @@ grains:
 "#,
         )
         .unwrap();
-        assert!(multi.grain("face").unwrap().state_template);
-        assert!(!multi.grain("db").unwrap().state_template);
+        assert_eq!(multi.grain("face").unwrap().template.as_deref(), Some("template"));
+        assert_eq!(multi.grain("db").unwrap().template, None);
     }
 
     #[test]

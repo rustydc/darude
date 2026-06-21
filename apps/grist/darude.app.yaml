@@ -25,7 +25,11 @@ version: 1.7.14
 # constant grist.grain boot user. In template-build mode start.sh
 # defers http.sock until provisioning completes, so the sealed state is
 # never mid-bootstrap (docs/grain-templates.md).
-state_template: true
+#
+# The sealed state ships as the `template/` directory, built at package time by
+# `platformd build-state-template` (fetch.sh runs it) and cloned into every
+# instance at create — no runtime build. Presence of the dir is the only signal.
+template: template
 
 # Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
 # fetch.sh -> scripts/pack-app-image.sh. The heaviest grain: the image bundles

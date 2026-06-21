@@ -2771,7 +2771,7 @@ mod tests {
             permissions: vec![],
             hibernate,
             offer_to: None,
-            state_template: false,
+            template: None,
         }
     }
 

@@ -157,3 +157,23 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --name "darude.local/grist" \
   --out "img.tar" >/dev/null
 echo "grist: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md):
+# boot the grain once, run its first-boot provisioning (migrations + the single
+# org/doc), seal the state, and export it as ./template/. Ships with the package
+# and is cloned into every instance at create — the runtime never builds it.
+# Needs the platformd binary + runsc (the build boots the grain under gVisor).
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "grist: building state template (boots the grain once under gVisor)..."
+  # Build under the same isolation tier the grain runs under at deployment
+  # (gVisor), so the sealed state matches. DARUDE_DEFAULT_ISOLATION can override.
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$ROOT"
+  echo "grist: sealed template/ ($(du -sh template 2>/dev/null | cut -f1))"
+else
+  echo "grist: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "grist: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi

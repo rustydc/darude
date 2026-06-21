@@ -1312,33 +1312,6 @@ fn launched_response(
     )
 }
 
-/// POST /api/apps/:package_id/launch — bring up an installed package.
-/// Build any required state templates for the package's grains before
-/// instances are created (docs/grain-templates.md). The request waits
-/// for the build; a failed build fails the launch loudly — there is no
-/// cold-boot fallback, so template breakage surfaces as an error
-/// instead of hiding as a slowdown. No-op for packages without
-/// `state_template` grains (the supervisor checks the manifest).
-async fn ensure_state_templates(state: &AppState, package_id: &str) -> Result<(), String> {
-    let Some(tx) = &state.supervisor_tx else {
-        return Ok(()); // no supervisor loop (tests) — create_instance still enforces
-    };
-    let (respond, rx) = tokio::sync::oneshot::channel();
-    if tx
-        .send(crate::state::SupervisorCmd::EnsureStateTemplates {
-            package_id: package_id.to_string(),
-            respond,
-        })
-        .is_err()
-    {
-        return Err("supervisor command channel closed".into());
-    }
-    match rx.await {
-        Ok(r) => r,
-        Err(_) => Err("supervisor dropped the state-template request".into()),
-    }
-}
-
 /// Launches every auto_start grain and enacts its `from:` sibling
 /// wiring (so a multi-grain package like chat-stack comes up as a
 /// wired cluster in one call). Single-grain packages additionally
@@ -1392,21 +1365,20 @@ async fn route_api_apps_launch(
         Ok(m) => m,
         Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
     };
+    // app_dir resolves the package's on-disk artifacts (a grain's sealed
+    // `template/` directory) that create_instance clones from.
+    let app_dir = crate::install::app_dir_for_package(&state.db, &package_id).unwrap_or_default();
     let pkg = crate::install::InstalledPackage {
         package_id: package_id.clone(),
         manifest: manifest.clone(),
-        app_dir: std::path::PathBuf::new(), // unused by create_instance
+        app_dir,
         app_dir_rel: String::new(),
     };
     let bindings = body.requires_bindings;
 
-    // State templates first: instance creation for a state_template
-    // grain requires a sealed template (no fallback), so build any
-    // missing ones now — the first launch pays the build, like the
-    // cold boot it replaces.
-    if let Err(e) = ensure_state_templates(&state, &package_id).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e:#}"));
-    }
+    // State templates are package-build artifacts: a grain that declares
+    // `template:` is cloned from the shipped directory at create_instance, so
+    // there is nothing to build here.
 
     // Launch all auto_start grains + from: wiring + sibling-scoped
     // spawn caps. Owner = caller.
@@ -1588,10 +1560,7 @@ async fn install_and_launch(
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    // State templates first — see route_api_apps_launch.
-    if let Err(e) = ensure_state_templates(state, &pkg.package_id).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("state template: {e}"));
-    }
+    // State templates ship pre-built and are cloned at create_instance.
     // Multi-grain orchestration: create + wire every auto_start grain.
     // Single-grain (auto-promoted) packages launch exactly one instance.
     // Templates (auto_start: false) are registered but not started — only the
