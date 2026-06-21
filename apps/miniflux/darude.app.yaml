@@ -43,20 +43,46 @@ version: 2.2.7
 # account, so all collaborators resolve to the same feed list (the proxy
 # still gates WHO may reach the grain).
 
-# First boot is package-generic end to end (initdb + migrations + the
-# constant account), reaches readiness via http.sock, and the cleanup
-# trap stops Postgres cleanly on SIGTERM — so it is template-safe: the
-# platform builds the state once per package version and clones it into
-# new grains, skipping initdb/migrations (docs/grain-templates.md).
-state_template: true
+# First boot (initdb + migrations + the constant account) is package-generic
+# and sealed at PACKAGE-BUILD time into the `template/` dir (fetch.sh runs
+# `platformd build-state-template`): the Postgres cluster + the migrated
+# miniflux DB + the pinned account, shut down cleanly. Deployment instances
+# clone it and skip the whole bootstrap. The build serves via the ingress
+# `port`, so it seals on start.sh's .darude-provisioned marker (touched once
+# miniflux is up), not http.sock readiness (docs/grain-templates.md).
+template: template
 
+# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
+# fetch.sh -> scripts/pack-app-image.sh. Unlike the binary-only grains, miniflux
+# bundles a whole PostgreSQL server (initdb/postgres/pg_ctl/createdb/pg_isready
+# with their glibc closures, the pkglibdir modules incl. hstore, the share dir,
+# and the system zoneinfo Postgres was built --with-system-tzdata against), the
+# miniflux binary, the Rust bridge, setpriv (for the uid-0 privilege drop —
+# Postgres refuses euid 0), bash and busybox. A baked /etc/passwd gives the
+# drop-target uid 999 a real entry so Postgres can look it up. No host /usr is
+# bound; /etc/ssl (feed TLS) comes from the proxied-egress /etc binds.
+#
+# Networking: miniflux serves 127.0.0.1:8080. We declare `port: 8080`, so the
+# platform runs the grain behind the static ingress bridge that binds
+# $DARUDE_HTTP_SOCKET and forwards to it — no socat, no /sbin/ip.
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
-  binds:
-    # Miniflux speaks TLS to feed origins through the proxy; needs the
-    # host trust store to verify them.
-    - /etc/ssl/certs
+  type: image
+  image: "darude.local/miniflux"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
+  port: 8080
+
+# PostgreSQL refuses to run as euid 0, but a grain process starts as uid 0 with
+# an empty capability set, so start.sh can't `setpriv` down without CAP_SETUID/
+# CAP_SETGID — and Postgres' data dir must be OWNED by that drop-target uid
+# (999), so start.sh also chowns it (CAP_CHOWN), which matters every boot: the
+# sealed template clones in owned by root. Grant exactly these three: under
+# gVisor the sandbox is the security boundary, so they only let the grain switch
+# uids / reown files WITHIN its own sandbox — never a host escape.
+caps:
+  - CAP_SETUID
+  - CAP_SETGID
+  - CAP_CHOWN
 
 routes:
   - path: /
