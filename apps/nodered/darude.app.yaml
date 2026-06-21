@@ -32,13 +32,22 @@ version: 4.1.11
 # context/settings, and invokes flow HTTP endpoints, read vs write from the
 # grant.
 
+# Networking: Node-RED serves on 127.0.0.1:1880. We declare `port: 1880`, so the
+# platform runs the grain behind the static bridge that binds $DARUDE_HTTP_SOCKET
+# and forwards to it — no socat, no /sbin/ip. Egress (HTTP Request nodes) still
+# rides the same bridge's forward proxy via the injected HTTPS_PROXY.
+#
+# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
+# fetch.sh -> scripts/pack-app-image.sh. The Node runtime is the new ingredient:
+# the image bundles the node binary (just the binary — node-red's deps are the
+# prebuilt dist/node_modules), the bridge, bash, busybox coreutils, and the host
+# CA store (for the TLS node-red speaks to upstreams) — still no host /usr.
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
-  binds:
-    # Node-RED speaks TLS to external services (through the forward proxy);
-    # needs the host trust store to verify them.
-    - /etc/ssl/certs
+  type: image
+  image: "darude.local/nodered"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
+  port: 1880
 
 routes:
   - path: /
