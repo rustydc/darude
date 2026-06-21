@@ -27,14 +27,22 @@ version: 1.7.14
 # never mid-bootstrap (docs/grain-templates.md).
 state_template: true
 
+# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
+# fetch.sh -> scripts/pack-app-image.sh. The heaviest grain: the image bundles
+# node AND python3 (+ its stdlib and Grist's formula-sandbox venv), the built
+# grist-core tree, the bridge, socat, bash and busybox — no host /usr is bound.
+#
+# Unlike the other imaged grains, grist does NOT declare a `port`: it keeps
+# binding $DARUDE_HTTP_SOCKET itself via socat (bundled in the image). That is
+# load-bearing for the state-template build — start.sh defers the socket until
+# first-boot doc provisioning is done, and readiness == http.sock exists, so the
+# template only seals once init is complete. The ingress-bridge `port` path would
+# bind http.sock immediately and seal a half-provisioned template.
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
-  # /usr/bin/node, /usr/bin/python3, and Grist's runtime deps are
-  # picked up from the host via the default /usr bind. The bridge
-  # binary is staged from the workspace's target/release dir.
-  binds:
-    - /etc/ssl/certs
+  type: image
+  image: "darude.local/grist"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
 
 routes:
   - path: /

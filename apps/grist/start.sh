@@ -15,9 +15,20 @@
 
 set -e
 
-APP=/darude/workspace/apps/grist
+# Runs inside a self-contained OCI image (runtime: image; see darude.app.yaml)
+# that bundles node, python3 (+ stdlib + the formula-sandbox venv), the built
+# grist-core tree, the bridge, socat, bash and busybox — nothing is bound from
+# the host but the run + state dirs. So /app, not /darude/workspace.
+#
+# In-image PATH: bundled node/python3/socat at /usr/bin, busybox coreutils at
+# /bin. (The formula-sandbox venv's bin is prepended further down.) grist keeps
+# binding $DARUDE_HTTP_SOCKET itself via socat — no manifest `port`/ingress
+# bridge — so the template-build readiness deferral below still holds.
+export PATH="/usr/bin:/bin:${PATH:-}"
+
+APP=/app
 GRIST_DIR="$APP/dist/grist-core"
-GRIST_BRIDGE=/darude/workspace/platformd-rs/target/release/grist-bridge
+GRIST_BRIDGE="$APP/bin/grist-bridge"
 PORT=8484
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then

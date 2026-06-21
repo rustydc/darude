@@ -26,11 +26,12 @@
 set -euo pipefail
 
 OUT="" NAME="darude.local/app" BUSYBOX=0
-BINS=() ADDS=()
+BINS=() ADDS=() LINKS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin)     BINS+=("$2"); shift 2 ;;
     --add)     ADDS+=("$2"); shift 2 ;;
+    --symlink) LINKS+=("$2"); shift 2 ;;   # <target>:<linkpath>
     --busybox) BUSYBOX=1; shift ;;
     --out)     OUT="$2"; shift 2 ;;
     --name)    NAME="$2"; shift 2 ;;
@@ -86,6 +87,13 @@ for a in "${ADDS[@]:-}"; do
   src="${a%%:*}"; dest="${a#*:}"
   mkdir -p "$ROOT$(dirname "$dest")"
   cp -a "$src" "$ROOT$dest"
+done
+# Explicit symlinks (e.g. the python interpreter path a venv hard-codes).
+for l in "${LINKS[@]:-}"; do
+  [ -n "$l" ] || continue
+  target="${l%%:*}"; link="${l#*:}"
+  mkdir -p "$ROOT$(dirname "$link")"
+  ln -sf "$target" "$ROOT$link"
 done
 if [ "$BUSYBOX" = 1 ]; then
   bb="$(command -v busybox)"; [ -n "$bb" ] || { echo "pack-app-image: --busybox but no busybox on host" >&2; exit 1; }
