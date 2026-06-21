@@ -81,3 +81,22 @@ GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache" \
 
 cd "$ROOT"
 echo "memos: dist/memos ready ($(file -b dist/memos | cut -d, -f1))"
+
+# The capnp sidecar (memos.v1). A darude workspace crate, so it builds here too;
+# folding it into fetch.sh (it used to be a separate `cargo build` the operator
+# had to remember) makes one script produce everything the grain needs.
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-memos-bridge )
+
+# Pack the self-contained OCI image the manifest points at (runtime: image,
+# archive: img.tar). Daemonless, from host artifacts — the Go binary (frontend
+# embedded) + the bridge + their glibc closure + a static busybox /bin/sh — so
+# the grain runs under gVisor without binding the host /usr. img.tar is gitignored.
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "dist/memos:/app/bin/memos" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/memos-bridge:/app/bin/memos-bridge" \
+  --add "start.sh:/app/start.sh" \
+  --busybox \
+  --name "darude.local/memos" \
+  --out "img.tar" >/dev/null
+echo "memos: packed img.tar (runtime: image)"

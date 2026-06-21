@@ -1,73 +1,37 @@
-#!/bin/bash
-# Memos launcher inside the darude sandbox.
+#!/bin/sh
+# In-image launcher for the memos grain (runtime: image; see darude.app.yaml).
 #
-# Architecture (post darude-trust patch):
+# The platform runs this under the static ingress bridge — the manifest declares
+# `port: 5230`, so the bridge binds $DARUDE_HTTP_SOCKET and forwards it to
+# 127.0.0.1:5230. That replaces the socat UDS↔TCP shim and the `/sbin/ip link set
+# lo up` dance the old host /usr command-runtime start.sh needed: there's no host
+# /usr here, and under gVisor's --network=none netstack lo is already up.
 #
-#   1. memos runs on 127.0.0.1:5230. Our patched build trusts
-#      the X-Darude-Username header set by the supervisor and
-#      auto-provisions matching memos users on first sight. No
-#      sign-in / token / cookie dance.
-#   2. memos-bridge serves session.sock for capnp memos.v1.
-#      It just stamps X-Darude-Username on every outbound REST
-#      call from the session's principal — that's it. No admin
-#      token, no per-principal user creation (the patch handles
-#      it), no token cache.
-#   3. socat bridges http.sock <-> 127.0.0.1:5230 for the HTTP
-#      UI. platformd's reverse proxy already injects
-#      X-Darude-Username on UI traffic; memos sees it directly.
+# The image rootfs (built by fetch.sh via scripts/pack-app-image.sh) carries the
+# Go binary (frontend go:embed'd in), the capnp bridge, their glibc closure, and
+# a static busybox /bin/sh — nothing is bound from the host but run + state.
 #
-# Authority: no secrets, no egress.
-
+# Trust model is unchanged: the patched memos trusts X-Darude-Username (injected
+# by the reverse proxy on UI traffic, stamped by memos-bridge on capnp REST
+# calls) and auto-provisions matching users — no sign-in / token / cookie dance.
 set -e
 
-APP=/darude/workspace/apps/memos
-MEMOS_BIN="$APP/dist/memos"
-MEMOS_BRIDGE=/darude/workspace/platformd-rs/target/release/memos-bridge
+APP=/app
+MEMOS_BIN="$APP/bin/memos"
+MEMOS_BRIDGE="$APP/bin/memos-bridge"
 PORT=5230
 
-if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
-  echo "memos: DARUDE_HTTP_SOCKET not set" >&2
-  exit 1
-fi
-if [ ! -x "$MEMOS_BIN" ]; then
-  echo "memos: binary missing at $MEMOS_BIN. Run 'apps/memos/fetch.sh'." >&2
-  exit 1
-fi
-
-# --- 1. lo up ---
-/sbin/ip link set lo up 2>/dev/null || true
-
-# --- 2. launch memos ---
 mkdir -p /darude/state
-"$MEMOS_BIN" --addr 127.0.0.1 --port "$PORT" --data /darude/state &
-MEMOS_PID=$!
-for i in $(seq 1 60); do
-  if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
-    break
-  fi
-  if ! kill -0 $MEMOS_PID 2>/dev/null; then
-    echo "memos: process exited before binding :$PORT" >&2
-    exit 1
-  fi
-  sleep 0.5
-done
 
-# --- 3. launch memos-bridge ---
-if [ ! -x "$MEMOS_BRIDGE" ]; then
-  echo "memos: bridge binary missing at $MEMOS_BRIDGE." >&2
-  echo "memos: (run 'cd platformd-rs && cargo build --release -p darude-memos-bridge')" >&2
-  exit 1
+# capnp sidecar (memos.v1): serves session.sock, stamps X-Darude-Username on
+# each REST call to 127.0.0.1:5230. Optional — the HTTP UI works without it; we
+# just don't vend the capnp surface. It connects lazily, so order doesn't matter.
+if [ -x "$MEMOS_BRIDGE" ]; then
+  "$MEMOS_BRIDGE" &
+else
+  echo "memos: memos-bridge missing in image; memos.v1 will not be provided." >&2
 fi
-"$MEMOS_BRIDGE" &
-BRIDGE_PID=$!
 
-# --- 4. socat UDS<->TCP for the HTTP UI ---
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
-
-# Any child death takes the rest down.
-wait -n $MEMOS_PID $BRIDGE_PID $SOCAT_PID
-kill $MEMOS_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
+# memos is the grain's main process: when it exits the container exits. State
+# (SQLite + uploads) lives on the per-instance /darude/state bind.
+exec "$MEMOS_BIN" --addr 127.0.0.1 --port "$PORT" --data /darude/state
