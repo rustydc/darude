@@ -790,6 +790,7 @@ impl Supervisor {
                 proxied_egress || image_ingress,
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
+                &grain.caps,
             )?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
             // so the supervisor's host env doesn't reach the grain.
@@ -828,6 +829,7 @@ impl Supervisor {
                 proxied_egress || image_ingress,
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
+                &grain.caps,
             )?,
             Runtime::PodmanRunsc => {
                 return Err(anyhow!(
@@ -982,6 +984,7 @@ impl Supervisor {
         bridged: bool,
         image: Option<&str>,
         image_archive: Option<&std::path::Path>,
+        caps: &[String],
     ) -> Result<tokio::process::Command> {
         // The bundle (config.json + the overlay upper) lives under the
         // instance run dir; the rootfs depends on the packaging.
@@ -1008,6 +1011,7 @@ impl Supervisor {
                 state_dir,
                 extra_readonly_binds,
                 bridged,
+                caps,
             )
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
             let overlay =
@@ -1177,6 +1181,7 @@ impl Supervisor {
         bridged: bool,
         image: Option<&str>,
         image_archive: Option<&std::path::Path>,
+        caps: &[String],
     ) -> Result<tokio::process::Command> {
         let image = image.ok_or_else(|| {
             anyhow!("instance {}: crun runtime requires an image package", row.id)
@@ -1195,7 +1200,7 @@ impl Supervisor {
         crate::state_templates::clone_dir(&cached, &rootfs)
             .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
 
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds, bridged)
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds, bridged, caps)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
 
         // Resource caps: enforced only where crun can place a cgroup. Mirror the
@@ -2110,6 +2115,10 @@ fn gvisor_oci_spec(
         // Filled by the caller once the cgroup decision is made (it needs the
         // instance id + runtime cgroup probe).
         cgroups_path: None,
+        // Binary grains run least-privilege with no caps; the manifest `caps:`
+        // opt-in is wired for image grains (the one that needs it bundles its
+        // own server — see gvisor_oci_spec_image).
+        caps: vec![],
     })
 }
 
@@ -2131,6 +2140,7 @@ fn gvisor_oci_spec_image(
     state_dir: &std::path::Path,
     extra_readonly_binds: &[PathBuf],
     bridged: bool,
+    caps: &[String],
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err(
@@ -2218,6 +2228,7 @@ fn gvisor_oci_spec_image(
             ..Default::default()
         },
         cgroups_path: None,
+        caps: caps.to_vec(),
     })
 }
 
@@ -2537,6 +2548,7 @@ mod tests {
             std::path::Path::new("/data/state"),
             &binds.iter().map(PathBuf::from).collect::<Vec<_>>(),
             proxied_egress,
+            &[],
         )
         .unwrap()
     }
@@ -2590,6 +2602,7 @@ mod tests {
             std::path::Path::new("/state"),
             &[],
             false,
+            &[],
         )
         .unwrap();
         let get = |k: &str| spec.env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
@@ -2640,6 +2653,7 @@ mod tests {
             std::path::Path::new("/state"),
             &[],
             false,
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("explicit command"), "got: {err}");
@@ -2772,6 +2786,7 @@ mod tests {
             hibernate,
             offer_to: None,
             template: None,
+            caps: vec![],
         }
     }
 

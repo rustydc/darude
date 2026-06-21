@@ -75,6 +75,15 @@ pub struct GrainConfig {
     /// the sealed result ships with the package. The runtime never builds a
     /// template — presence of this directory is the only signal.
     pub template: Option<String>,
+    /// Extra Linux capabilities to grant the grain's process (OCI
+    /// `bounding`/`effective`/`permitted`), on top of the default empty set.
+    /// A grain that bundles a server which refuses to run as root (e.g.
+    /// miniflux's PostgreSQL) declares `caps: [CAP_SETUID, CAP_SETGID]` so its
+    /// start.sh can `setpriv` down to a non-root uid. Under gVisor the sandbox
+    /// is the security boundary, so a capability here only lets the grain act
+    /// within its own sandbox — it never widens the host blast radius. Empty by
+    /// default (least privilege).
+    pub caps: Vec<String>,
 }
 
 impl Manifest {
@@ -319,6 +328,8 @@ struct RawManifest {
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
     template: Option<String>,
+    #[serde(default)]
+    caps: Vec<String>,
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
@@ -343,6 +354,8 @@ struct RawGrain {
     offer_to: Option<OfferTo>,
     #[serde(default)]
     template: Option<String>,
+    #[serde(default)]
+    caps: Vec<String>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -376,6 +389,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     hibernate: rg.hibernate.clone(),
                     offer_to: rg.offer_to.clone(),
                     template: rg.template.clone(),
+                    caps: rg.caps.clone(),
                 });
             }
             if out.is_empty() {
@@ -409,6 +423,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 hibernate: raw_m.hibernate.clone(),
                 offer_to: None,
                 template: raw_m.template.clone(),
+                caps: raw_m.caps.clone(),
             }]
         }
     };
