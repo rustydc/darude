@@ -145,7 +145,6 @@ done
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --bin "$(command -v node):/usr/bin/node" \
   --bin "/usr/bin/python3.11:/usr/bin/python3.11" \
-  --bin "$(command -v socat):/usr/bin/socat" \
   --bin "$(command -v curl):/usr/bin/curl" \
   --bin "$(command -v bash):/bin/bash" \
   --bin "$REPO_ROOT/platformd-rs/target/release/grist-bridge:/app/bin/grist-bridge" \
@@ -171,7 +170,7 @@ if [ -x "$PLATFORMD" ]; then
   DARUDE_WORKSPACE="$REPO_ROOT" \
   DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
   DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
-    "$PLATFORMD" build-state-template "$ROOT"
+    "$PLATFORMD" build-state-template "$SCRIPT_DIR"
   echo "grist: sealed template/ ($(du -sh template 2>/dev/null | cut -f1))"
 else
   echo "grist: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
