@@ -37,6 +37,7 @@ fn main() {
             ..Default::default()
         },
         cgroups_path: None,
+        caps: vec![],
     };
     let cfg = build_oci_config(&spec);
     std::fs::write(&a[3], serde_json::to_string_pretty(&cfg).unwrap())
