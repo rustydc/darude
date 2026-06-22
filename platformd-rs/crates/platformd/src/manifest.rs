@@ -22,6 +22,15 @@ use std::collections::BTreeMap;
 /// 0010 backfills 'main').
 pub const DEFAULT_GRAIN_ID: &str = "main";
 
+/// Linux capabilities a package may declare in `caps:` without an admin grant.
+/// Restricted to the privilege-drop essentials a grain needs to run a bundled
+/// daemon as a non-root uid (e.g. miniflux's PostgreSQL) — all contained within
+/// the gVisor sandbox boundary. Broader caps (CAP_SYS_ADMIN, CAP_NET_ADMIN,
+/// CAP_DAC_OVERRIDE, …) would widen the sentry's attack surface and become real
+/// host power on the host-kernel tier, so they are NOT self-service.
+pub const SELF_SERVICE_CAPS: &[&str] =
+    &["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_SETPCAP"];
+
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub id: String,
@@ -427,6 +436,28 @@ pub fn parse(raw: &str) -> Result<Manifest> {
             }]
         }
     };
+
+    // Reject any self-declared capability outside the safe, self-service set.
+    // A manifest may take the privilege-drop essentials (to run a bundled
+    // daemon as a non-root uid — all contained within the gVisor sandbox), but
+    // NOT broader caps like CAP_SYS_ADMIN/NET_ADMIN/DAC_OVERRIDE: those widen
+    // the sentry's attack surface and become real host power on the host-kernel
+    // tier, so they must not be grantable by the package author alone. (A
+    // future digest-pinned admin grant can extend this, mirroring the isolation
+    // tier — see docs/isolation-tiers.md.)
+    for g in &grains {
+        for cap in &g.caps {
+            if !SELF_SERVICE_CAPS.contains(&cap.as_str()) {
+                return Err(anyhow!(
+                    "manifest: grain `{}` requests capability `{}`, which is not \
+                     self-service. Allowed without an admin grant: {}.",
+                    g.id,
+                    cap,
+                    SELF_SERVICE_CAPS.join(", ")
+                ));
+            }
+        }
+    }
 
     // Resolve the user-facing default grain. Multi-grain packages MUST
     // declare `default_grain:` (the first auto_start grain is usually a
@@ -1091,6 +1122,36 @@ grains:
         assert_eq!(cmd, vec!["opencode", "serve", "--port", "4096"]);
         // No capabilities declared → readiness comes from http.sock, not capnp.
         assert!(!grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn caps_allows_self_service_set_rejects_others() {
+        let with_caps = |caps: &str| {
+            format!(
+                r#"
+id: x
+name: x
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/x"
+  archive: "img.tar"
+  command: ["/bin/sh"]
+  port: 8080
+caps: [{caps}]
+"#
+            )
+        };
+        // The privilege-drop essentials parse.
+        let m = parse(&with_caps("CAP_SETUID, CAP_SETGID, CAP_CHOWN")).unwrap();
+        assert_eq!(
+            m.primary_grain().caps,
+            vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN"]
+        );
+        // Anything broader is refused at parse — not self-service.
+        let err = parse(&with_caps("CAP_SYS_ADMIN")).unwrap_err().to_string();
+        assert!(err.contains("CAP_SYS_ADMIN"), "got: {err}");
+        assert!(err.contains("not"), "should explain it's not self-service: {err}");
     }
 
     #[test]
