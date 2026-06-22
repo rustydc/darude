@@ -496,88 +496,11 @@ impl Broker {
         Ok(self.live_launch_grant(principal_id, package_id)?.is_some())
     }
 
-    /// Claim the (single-flight) state-template build for a digest+grain.
-    /// Returns the row id if this caller won the claim — no row existed,
-    /// or a previous build FAILED (failed rows are reclaimable: launches
-    /// block on builds and fail loudly on a build failure, so retries are
-    /// user-driven, one per launch attempt). None while a build is
-    /// underway or once one is sealed.
-    pub fn begin_state_template_build(
-        &self,
-        content_digest: &str,
-        grain_id: &str,
-    ) -> Result<Option<String>> {
-        let id = Uuid::new_v4().to_string();
-        let now = (self.now)();
-        let claimed = self.db.with(|c| -> Result<usize> {
-            Ok(c.execute(
-                "INSERT INTO state_templates
-                   (id, content_digest, grain_id, state_path, status, created_at)
-                 VALUES (?1, ?2, ?3, '', 'building', ?4)
-                 ON CONFLICT (content_digest, grain_id) DO UPDATE SET
-                   id = excluded.id, state_path = '', status = 'building',
-                   created_at = excluded.created_at
-                 WHERE state_templates.status = 'failed'",
-                params![id, content_digest, grain_id, now],
-            )?)
-        })?;
-        Ok(if claimed == 1 { Some(id) } else { None })
-    }
-
-    /// Seal a claimed build: the template dir is final and immutable at
-    /// `state_path`; instance creation may clone it from now on.
-    pub fn seal_state_template(&self, id: &str, state_path: &str) -> Result<()> {
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "UPDATE state_templates SET status = 'ready', state_path = ?1
-                 WHERE id = ?2 AND status = 'building'",
-                params![state_path, id],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Mark a claimed build failed (sticky — see begin_state_template_build).
-    pub fn fail_state_template(&self, id: &str) -> Result<()> {
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "UPDATE state_templates SET status = 'failed'
-                 WHERE id = ?1 AND status = 'building'",
-                params![id],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// The sealed template dir for a digest+grain, if one exists.
-    pub fn state_template_ready(
-        &self,
-        content_digest: &str,
-        grain_id: &str,
-    ) -> Result<Option<String>> {
-        self.db.with(|c| {
-            c.query_row(
-                "SELECT state_path FROM state_templates
-                 WHERE content_digest = ?1 AND grain_id = ?2 AND status = 'ready'",
-                params![content_digest, grain_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    /// Startup sweep: any build still 'building' belongs to a previous
-    /// platformd process that died mid-build — fail it so the claim isn't
-    /// held forever. Returns the number of rows failed.
-    pub fn fail_stale_state_template_builds(&self) -> Result<usize> {
-        self.db.with(|c| -> Result<usize> {
-            Ok(c.execute(
-                "UPDATE state_templates SET status = 'failed' WHERE status = 'building'",
-                [],
-            )?)
-        })
-    }
+    // State templates are package-build artifacts now (built by `platformd
+    // build-state-template`, cloned at instance create from the package's
+    // shipped `template/` dir). There is no runtime build, so the broker holds
+    // no single-flight/seal/ready state for them; the legacy `state_templates`
+    // table (migration 0024) was dropped in 0029.
 
     /// Record an audited call. Stamps id + timestamp and buffers the row
     /// in memory; the durable SQLite write happens later in a batched
@@ -1627,68 +1550,6 @@ mod tests {
     }
 
     // --- state templates ------------------------------------------------
-
-    #[test]
-    fn state_template_build_is_single_flight() {
-        let b = fresh();
-        // First claim wins; second is refused while the build runs.
-        let id = b.begin_state_template_build("sha256:abc", "main").unwrap();
-        assert!(id.is_some());
-        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
-        // Same digest, different grain — independent claim.
-        assert!(b.begin_state_template_build("sha256:abc", "db").unwrap().is_some());
-        // Different digest — independent claim.
-        assert!(b.begin_state_template_build("sha256:other", "main").unwrap().is_some());
-    }
-
-    #[test]
-    fn state_template_seal_then_ready() {
-        let b = fresh();
-        // Not ready while building.
-        let id = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
-        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
-        b.seal_state_template(&id, "/data/templates/abc/main").unwrap();
-        assert_eq!(
-            b.state_template_ready("sha256:abc", "main").unwrap().as_deref(),
-            Some("/data/templates/abc/main")
-        );
-        // A sealed row keeps the claim — no rebuild for the same digest.
-        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
-    }
-
-    #[test]
-    fn state_template_failed_is_reclaimable() {
-        let b = fresh();
-        let first = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
-        b.fail_state_template(&first).unwrap();
-        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
-        // A failed row is reclaimed by the next attempt (a fresh claim id).
-        let second = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
-        assert_ne!(first, second);
-        // The stale claim can no longer seal — its id was replaced.
-        b.seal_state_template(&first, "/stale").unwrap();
-        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
-        // The live claim seals normally.
-        b.seal_state_template(&second, "/t/abc").unwrap();
-        assert_eq!(
-            b.state_template_ready("sha256:abc", "main").unwrap().as_deref(),
-            Some("/t/abc")
-        );
-        // Sealed rows are not reclaimable.
-        assert!(b.begin_state_template_build("sha256:abc", "main").unwrap().is_none());
-    }
-
-    #[test]
-    fn state_template_stale_builds_failed_on_sweep() {
-        let b = fresh();
-        let _claimed = b.begin_state_template_build("sha256:abc", "main").unwrap().unwrap();
-        let sealed = b.begin_state_template_build("sha256:def", "main").unwrap().unwrap();
-        b.seal_state_template(&sealed, "/t/def").unwrap();
-        // The sweep fails only in-flight builds; sealed rows survive.
-        assert_eq!(b.fail_stale_state_template_builds().unwrap(), 1);
-        assert_eq!(b.state_template_ready("sha256:abc", "main").unwrap(), None);
-        assert!(b.state_template_ready("sha256:def", "main").unwrap().is_some());
-    }
 
     #[test]
     fn privileged_revoke_falls_back_to_gvisor() {

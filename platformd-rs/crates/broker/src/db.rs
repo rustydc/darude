@@ -85,6 +85,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (26, "0026_users_in_lattice.sql", include_str!("../migrations/0026_users_in_lattice.sql")),
     (27, "0027_user_kind.sql", include_str!("../migrations/0027_user_kind.sql")),
     (28, "0028_launch_policy.sql", include_str!("../migrations/0028_launch_policy.sql")),
+    (29, "0029_drop_state_templates.sql", include_str!("../migrations/0029_drop_state_templates.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

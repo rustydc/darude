@@ -12,13 +12,22 @@ version: 0.1.0
 # UI. The platform's X-Darude-Display-Name header is available but
 # not yet wired through; users currently pick their own name.
 #
-# Networking: rustpad-server binds TCP localhost:3030. start.sh
-# brings the loopback up in the per-instance netns and socat-bridges
-# UDS ↔ TCP, the same trick wave uses.
+# Networking: rustpad-server binds TCP localhost:3030 inside the image.
+# We declare `port: 3030`, so the platform runs the grain behind the static
+# ingress bridge that binds $DARUDE_HTTP_SOCKET and forwards to 127.0.0.1:3030
+# (websocket upgrades included) — no socat, no /sbin/ip, the same path ttyd uses.
+#
+# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
+# fetch.sh -> scripts/pack-app-image.sh from host artifacts (server + bridge +
+# their glibc closure + frontend dist + static busybox /bin/sh). It no longer
+# binds the host /usr, so it runs under gVisor with nothing host-specific.
 
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
+  type: image
+  image: "darude.local/rustpad"
+  archive: "img.tar"
+  command: ["/bin/sh", "/app/start.sh"]
+  port: 3030
 
 routes:
   - path: /

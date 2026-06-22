@@ -39,21 +39,33 @@ version: 11.0.0
 #   - platformd's reverse proxy (HTTP UI side) injects the accessor's
 #     handle + rights, scrubbing any client-supplied X-Darude-* first.
 
-# First boot (migrate + namespace admin + repo with its auto_init
-# commit) is package-generic; readiness (socat binds http.sock) comes
-# only after it. The one entropy residual — app.ini's generated
-# SECRET_KEY / INTERNAL_TOKEN — is scrubbed by the build's TERM trap
+# First boot (migrate + namespace admin + repo with its auto_init commit) is
+# package-generic and sealed at PACKAGE-BUILD time into the `template/` dir
+# (fetch.sh runs `platformd build-state-template`); deployment instances clone it
+# and skip the whole bootstrap. The build serves via the ingress `port`, so it
+# seals on start.sh's .darude-provisioned marker (touched after the repo is
+# created), not http.sock readiness. The one entropy residual — app.ini's
+# generated SECRET_KEY / INTERNAL_TOKEN — is scrubbed by the build's TERM trap
 # and regenerated per instance, so no clone shares a secret
 # (docs/grain-templates.md).
-state_template: true
+template: template
 
+# Networking: Forgejo serves on 127.0.0.1:3000. We declare `port: 3000`, so the
+# platform runs the grain behind the static ingress bridge that binds
+# $DARUDE_HTTP_SOCKET and forwards to it — no socat, no /sbin/ip (same path ttyd
+# + rustpad use).
+#
+# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
+# fetch.sh -> scripts/pack-app-image.sh. Unlike rustpad/memos (a binary + bridge),
+# Forgejo shells out to git and curls its own API at boot, so the image also
+# bundles git (+ /usr/lib/git-core, /usr/share/git-core/templates), curl, and
+# bash (start.sh uses `wait -n`) with their glibc closures — still no host /usr.
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
-  # git, and Forgejo's runtime helpers are picked up from the host via the
-  # default /usr bind; the bridge binary is staged from target/release.
-  binds:
-    - /etc/ssl/certs
+  type: image
+  image: "darude.local/forgejo"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
+  port: 3000
 
 routes:
   - path: /

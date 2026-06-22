@@ -1,5 +1,5 @@
 #!/bin/bash
-# Node-RED launcher inside the darude sandbox.
+# In-image launcher for the nodered grain (runtime: image; see darude.app.yaml).
 #
 # Architecture:
 #
@@ -14,20 +14,30 @@
 #      handle header (full perms, bridge enforces read/write).
 #   3. nodered-bridge serves session.sock for capnp nodered.v1, stamping
 #      the calling session's handle on every Admin API call.
-#   4. socat bridges http.sock <-> 127.0.0.1:1880 for the editor UI;
-#      platformd's reverse proxy injects the identity + permission headers.
+#   4. The editor UI is exposed via the static ingress bridge: the manifest
+#      declares `port: 1880`, so the platform binds $DARUDE_HTTP_SOCKET and
+#      forwards it to 127.0.0.1:1880 — no socat, no /sbin/ip. platformd's
+#      reverse proxy injects the identity + permission headers.
 #
 # Egress IS in play: Node-RED's HTTP Request nodes honor http_proxy/
 # https_proxy, so the HTTPS_PROXY the supervisor injects routes those
 # calls through the per-grain forward proxy (allowlist + SSRF block +
 # audit). Non-HTTP egress (raw TCP/MQTT nodes) is blocked outright by the
 # grain's empty netns.
+#
+# Packaging: runs inside a self-contained OCI image (fetch.sh ->
+# scripts/pack-app-image.sh) that bundles the node binary, node-red's prebuilt
+# dist, the bridge, bash and busybox coreutils — nothing is bound from the host
+# but the run + state dirs. So /app, not /darude/workspace, and node is on PATH.
 
 set -e
 
-APP=/darude/workspace/apps/nodered
+# In-image PATH: the bundled node binary at /usr/bin, busybox coreutils at /bin.
+export PATH="/usr/bin:/bin:${PATH:-}"
+
+APP=/app
 RED_JS="$APP/dist/node_modules/node-red/red.js"
-NODERED_BRIDGE=/darude/workspace/platformd-rs/target/release/nodered-bridge
+NODERED_BRIDGE="$APP/bin/nodered-bridge"
 PORT=1880
 
 STATE=/darude/state
@@ -39,17 +49,13 @@ if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   exit 1
 fi
 if [ ! -f "$RED_JS" ]; then
-  echo "nodered: Node-RED not installed at $RED_JS. Run 'apps/nodered/fetch.sh'." >&2
+  echo "nodered: Node-RED not installed at $RED_JS (rebuild the image: apps/nodered/fetch.sh)." >&2
   exit 1
 fi
 if [ ! -x "$NODERED_BRIDGE" ]; then
-  echo "nodered: bridge binary missing at $NODERED_BRIDGE." >&2
-  echo "nodered: (run 'cd platformd-rs && cargo build --release -p darude-nodered-bridge')" >&2
+  echo "nodered: bridge binary missing at $NODERED_BRIDGE (rebuild the image)." >&2
   exit 1
 fi
-
-# --- 1. lo up ---
-/sbin/ip link set lo up 2>/dev/null || true
 
 # --- 2. state + a stable credential secret (persisted) ---
 mkdir -p "$NODERED_USER_DIR"
@@ -103,16 +109,9 @@ done
 "$NODERED_BRIDGE" &
 BRIDGE_PID=$!
 
-# --- 5. socat UDS<->TCP for the editor UI ---
-rm -f "$DARUDE_HTTP_SOCKET"
-/usr/bin/socat -T 86400 \
-  UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-  TCP:127.0.0.1:$PORT &
-SOCAT_PID=$!
-
 cleanup() {
-  kill $NODERED_PID $BRIDGE_PID $SOCAT_PID 2>/dev/null || true
+  kill $NODERED_PID $BRIDGE_PID 2>/dev/null || true
 }
 trap cleanup EXIT
 
-wait -n $NODERED_PID $BRIDGE_PID $SOCAT_PID
+wait -n $NODERED_PID $BRIDGE_PID

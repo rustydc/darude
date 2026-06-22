@@ -22,6 +22,15 @@ use std::collections::BTreeMap;
 /// 0010 backfills 'main').
 pub const DEFAULT_GRAIN_ID: &str = "main";
 
+/// Linux capabilities a package may declare in `caps:` without an admin grant.
+/// Restricted to the privilege-drop essentials a grain needs to run a bundled
+/// daemon as a non-root uid (e.g. miniflux's PostgreSQL) — all contained within
+/// the gVisor sandbox boundary. Broader caps (CAP_SYS_ADMIN, CAP_NET_ADMIN,
+/// CAP_DAC_OVERRIDE, …) would widen the sentry's attack surface and become real
+/// host power on the host-kernel tier, so they are NOT self-service.
+pub const SELF_SERVICE_CAPS: &[&str] =
+    &["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_SETPCAP"];
+
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub id: String,
@@ -67,13 +76,23 @@ pub struct GrainConfig {
     /// automatically so a bundled agent comes up with its tools
     /// already in hand. None = not auto-offered.
     pub offer_to: Option<OfferTo>,
-    /// Author's assertion that this grain's first boot is package-generic
-    /// (docs/grain-templates.md): booted with no caps it performs only
-    /// package-keyed init, reaches readiness, shuts down clean on SIGTERM,
-    /// and writes no per-instance secrets. The platform then builds a
-    /// state template once per package digest and clones it into new
-    /// instances, skipping cold init. Opt-in; default false (cold boot).
-    pub state_template: bool,
+    /// A pre-sealed state-template directory (path relative to the app dir),
+    /// or None. When set, instance creation clones this directory into the new
+    /// grain's state dir instead of cold-booting (docs/grain-templates.md): the
+    /// expensive first-boot init (initdb, migration chains, doc/repo creation)
+    /// is run ONCE at package-build time (`platformd build-state-template`) and
+    /// the sealed result ships with the package. The runtime never builds a
+    /// template — presence of this directory is the only signal.
+    pub template: Option<String>,
+    /// Extra Linux capabilities to grant the grain's process (OCI
+    /// `bounding`/`effective`/`permitted`), on top of the default empty set.
+    /// A grain that bundles a server which refuses to run as root (e.g.
+    /// miniflux's PostgreSQL) declares `caps: [CAP_SETUID, CAP_SETGID]` so its
+    /// start.sh can `setpriv` down to a non-root uid. Under gVisor the sandbox
+    /// is the security boundary, so a capability here only lets the grain act
+    /// within its own sandbox — it never widens the host blast radius. Empty by
+    /// default (least privilege).
+    pub caps: Vec<String>,
 }
 
 impl Manifest {
@@ -317,7 +336,9 @@ struct RawManifest {
     permissions: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
-    state_template: bool,
+    template: Option<String>,
+    #[serde(default)]
+    caps: Vec<String>,
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
@@ -341,7 +362,9 @@ struct RawGrain {
     #[serde(default)]
     offer_to: Option<OfferTo>,
     #[serde(default)]
-    state_template: bool,
+    template: Option<String>,
+    #[serde(default)]
+    caps: Vec<String>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -374,7 +397,8 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     permissions: rg.permissions.clone(),
                     hibernate: rg.hibernate.clone(),
                     offer_to: rg.offer_to.clone(),
-                    state_template: rg.state_template,
+                    template: rg.template.clone(),
+                    caps: rg.caps.clone(),
                 });
             }
             if out.is_empty() {
@@ -407,10 +431,33 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 permissions: raw_m.permissions.clone(),
                 hibernate: raw_m.hibernate.clone(),
                 offer_to: None,
-                state_template: raw_m.state_template,
+                template: raw_m.template.clone(),
+                caps: raw_m.caps.clone(),
             }]
         }
     };
+
+    // Reject any self-declared capability outside the safe, self-service set.
+    // A manifest may take the privilege-drop essentials (to run a bundled
+    // daemon as a non-root uid — all contained within the gVisor sandbox), but
+    // NOT broader caps like CAP_SYS_ADMIN/NET_ADMIN/DAC_OVERRIDE: those widen
+    // the sentry's attack surface and become real host power on the host-kernel
+    // tier, so they must not be grantable by the package author alone. (A
+    // future digest-pinned admin grant can extend this, mirroring the isolation
+    // tier — see docs/isolation-tiers.md.)
+    for g in &grains {
+        for cap in &g.caps {
+            if !SELF_SERVICE_CAPS.contains(&cap.as_str()) {
+                return Err(anyhow!(
+                    "manifest: grain `{}` requests capability `{}`, which is not \
+                     self-service. Allowed without an admin grant: {}.",
+                    g.id,
+                    cap,
+                    SELF_SERVICE_CAPS.join(", ")
+                ));
+            }
+        }
+    }
 
     // Resolve the user-facing default grain. Multi-grain packages MUST
     // declare `default_grain:` (the first auto_start grain is usually a
@@ -896,21 +943,21 @@ grains:
     }
 
     #[test]
-    fn state_template_parses_flat_and_per_grain_default_false() {
+    fn template_parses_flat_and_per_grain_default_none() {
         // Flat manifest: top-level key reaches the auto-promoted grain.
         let flat = parse(
             r#"
 id: reader
 name: Reader
 version: 1.0.0
-state_template: true
+template: template
 runtime: { type: command, command: ["./start.sh"] }
 "#,
         )
         .unwrap();
-        assert!(flat.primary_grain().state_template);
+        assert_eq!(flat.primary_grain().template.as_deref(), Some("template"));
 
-        // Multi-grain: per-grain key, absent defaults to false.
+        // Multi-grain: per-grain key, absent defaults to None.
         let multi = parse(
             r#"
 id: stack
@@ -920,7 +967,7 @@ default_grain: face
 grains:
   - id: face
     auto_start: true
-    state_template: true
+    template: template
     runtime: { type: command, command: ["./face"] }
   - id: db
     auto_start: true
@@ -928,8 +975,8 @@ grains:
 "#,
         )
         .unwrap();
-        assert!(multi.grain("face").unwrap().state_template);
-        assert!(!multi.grain("db").unwrap().state_template);
+        assert_eq!(multi.grain("face").unwrap().template.as_deref(), Some("template"));
+        assert_eq!(multi.grain("db").unwrap().template, None);
     }
 
     #[test]
@@ -1075,6 +1122,36 @@ grains:
         assert_eq!(cmd, vec!["opencode", "serve", "--port", "4096"]);
         // No capabilities declared → readiness comes from http.sock, not capnp.
         assert!(!grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn caps_allows_self_service_set_rejects_others() {
+        let with_caps = |caps: &str| {
+            format!(
+                r#"
+id: x
+name: x
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/x"
+  archive: "img.tar"
+  command: ["/bin/sh"]
+  port: 8080
+caps: [{caps}]
+"#
+            )
+        };
+        // The privilege-drop essentials parse.
+        let m = parse(&with_caps("CAP_SETUID, CAP_SETGID, CAP_CHOWN")).unwrap();
+        assert_eq!(
+            m.primary_grain().caps,
+            vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN"]
+        );
+        // Anything broader is refused at parse — not self-service.
+        let err = parse(&with_caps("CAP_SYS_ADMIN")).unwrap_err().to_string();
+        assert!(err.contains("CAP_SYS_ADMIN"), "got: {err}");
+        assert!(err.contains("not"), "should explain it's not self-service: {err}");
     }
 
     #[test]

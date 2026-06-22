@@ -1,0 +1,9 @@
+# Built / fetched by fetch.sh; not vendored in git.
+dist/
+
+# Self-contained OCI image packed by fetch.sh -> scripts/pack-app-image.sh.
+img.tar
+
+# Sealed state template (Postgres cluster + migrated DB), built at package time
+# by `platformd build-state-template`. Cloned into every instance at create.
+template/

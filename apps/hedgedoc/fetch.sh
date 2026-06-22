@@ -93,3 +93,48 @@ fi
 )
 
 echo "hedgedoc: built upstream/ (deps + webpack bundle)"
+
+# The capnp sidecar (hedgedoc.v1). A darude workspace crate; folding its build
+# into fetch.sh (it used to be a separate `cargo build`) makes one script
+# produce everything the grain needs.
+REPO_ROOT="$(cd ../.. && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-hedgedoc-bridge )
+
+# Pack the self-contained OCI image the manifest points at (runtime: image,
+# archive: img.tar). Daemonless, from host artifacts. We bundle only HedgeDoc's
+# RUNTIME tree (app.js/app.json/package.json + lib + locales + public +
+# node_modules) — the .git clone and webpack source are left out — plus the node
+# binary, the bridge, bash and busybox coreutils. No host /usr is bound.
+# img.tar is gitignored.
+NODE_BIN="$(command -v node)"
+HD_ADD=( --add "start.sh:/app/start.sh" )
+for p in app.js app.json package.json lib locales public node_modules; do
+  [ -e "upstream/$p" ] && HD_ADD+=( --add "upstream/$p:/app/upstream/$p" )
+done
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "$NODE_BIN:/usr/bin/node" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/hedgedoc-bridge:/app/bin/hedgedoc-bridge" \
+  --bin "$(command -v bash):/bin/bash" \
+  "${HD_ADD[@]}" \
+  --busybox \
+  --name "darude.local/hedgedoc" \
+  --out "img.tar" >/dev/null
+echo "hedgedoc: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md): boot
+# the grain once, let its umzug migrations run, seal the home DB as ./template/.
+# Ships with the package and is cloned into every instance at create — the
+# runtime never builds it. Needs the platformd binary + runsc.
+SCRIPT_DIR="$PWD"  # fetch.sh cd'd into its own dir at the top
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "hedgedoc: building state template (boots the grain once under gVisor)..."
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$SCRIPT_DIR"
+  echo "hedgedoc: sealed template/ ($(du -sh "$SCRIPT_DIR/template" 2>/dev/null | cut -f1))"
+else
+  echo "hedgedoc: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "hedgedoc: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi

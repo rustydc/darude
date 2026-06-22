@@ -24,11 +24,12 @@ TARGET="dist/grist-core"
 # none of our patches applied. Pin it absolutely so the location can't drift.
 PATCHES_DIR="$PWD/patches"
 
+# Build the checkout only if it's missing (or GRIST_CLEAN); the image pack at
+# the end always runs, so fetch.sh leaves a current img.tar either way.
+SCRIPT_DIR="$PWD"
 if [ -d "$TARGET/_build" ] && [ -z "${GRIST_CLEAN:-}" ]; then
-  echo "grist: $TARGET/_build already present; skipping fetch."
-  echo "grist: re-run with GRIST_CLEAN=1 to wipe the checkout and rebuild from scratch."
-  exit 0
-fi
+  echo "grist: $TARGET/_build already present; skipping build (re-run with GRIST_CLEAN=1 to rebuild)."
+else
 
 mkdir -p dist
 
@@ -123,3 +124,55 @@ if [ -f sandbox/requirements.txt ]; then
 fi
 
 echo "grist: ready at $(pwd)"
+fi  # end build guard — the image pack below always runs
+
+# --- pack the self-contained OCI image (runtime: image, archive: img.tar) ---
+# The heaviest grain: bundles node AND python3 (+ its stdlib at /usr/lib/python3.11
+# and Grist's formula-sandbox .venv), socat (grist binds http.sock itself — no
+# ingress `port`, so its template-build readiness deferral holds), the built
+# grist-core runtime tree (_build + node_modules + static + sandbox + .venv;
+# the .git clone is excluded), the bridge, bash and busybox. The venv's
+# bin/python3 -> /usr/local/bin/python3 -> /usr/bin/python3.11, recreated via
+# --symlink. No host /usr is bound. img.tar is gitignored.
+cd "$SCRIPT_DIR"
+REPO_ROOT="$(cd ../.. && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-grist-bridge )
+
+GA=( --add "start.sh:/app/start.sh" )
+for d in _build node_modules static sandbox package.json .venv; do
+  [ -e "$TARGET/$d" ] && GA+=( --add "$TARGET/$d:/app/dist/grist-core/$d" )
+done
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "$(command -v node):/usr/bin/node" \
+  --bin "/usr/bin/python3.11:/usr/bin/python3.11" \
+  --bin "$(command -v curl):/usr/bin/curl" \
+  --bin "$(command -v bash):/bin/bash" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/grist-bridge:/app/bin/grist-bridge" \
+  --add "/usr/lib/python3.11:/usr/lib/python3.11" \
+  "${GA[@]}" \
+  --symlink "/usr/bin/python3.11:/usr/local/bin/python3" \
+  --symlink "/usr/bin/python3.11:/usr/bin/python3" \
+  --busybox \
+  --name "darude.local/grist" \
+  --out "img.tar" >/dev/null
+echo "grist: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md):
+# boot the grain once, run its first-boot provisioning (migrations + the single
+# org/doc), seal the state, and export it as ./template/. Ships with the package
+# and is cloned into every instance at create — the runtime never builds it.
+# Needs the platformd binary + runsc (the build boots the grain under gVisor).
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "grist: building state template (boots the grain once under gVisor)..."
+  # Build under the same isolation tier the grain runs under at deployment
+  # (gVisor), so the sealed state matches. DARUDE_DEFAULT_ISOLATION can override.
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$SCRIPT_DIR"
+  echo "grist: sealed template/ ($(du -sh template 2>/dev/null | cut -f1))"
+else
+  echo "grist: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "grist: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi

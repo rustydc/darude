@@ -48,11 +48,11 @@ PATCH2="$(pwd)/patches/0002-darude-avatar-url.patch"
 # bindata: embed web assets so the binary is self-contained.
 TAGS="${FORGEJO_TAGS:-sqlite sqlite_unlock_notify bindata timetzdata}"
 
+# Build the binary only if it's missing (or FORGEJO_CLEAN); the image pack at
+# the end always runs, so fetch.sh leaves a current img.tar either way.
 if [ -x dist/forgejo ] && [ -z "${FORGEJO_CLEAN:-}" ]; then
-  echo "forgejo: dist/forgejo already built; re-run with FORGEJO_CLEAN=1 to rebuild."
-  exit 0
-fi
-
+  echo "forgejo: dist/forgejo already built (re-run with FORGEJO_CLEAN=1 to rebuild)."
+else
 if [ -n "${FORGEJO_CLEAN:-}" ]; then
   echo "forgejo: FORGEJO_CLEAN=1 — wiping $SRC + dist/forgejo."
   rm -rf "$SRC" dist/forgejo
@@ -125,3 +125,52 @@ else
 fi
 cd "$ROOT"
 echo "forgejo: dist/forgejo ready ($(file -b dist/forgejo | cut -d, -f1))"
+fi  # end build guard — the image pack below always runs
+
+# The capnp sidecar (forgejo.v1). A darude workspace crate; folding its build
+# into fetch.sh (it used to be a separate `cargo build`) makes one script
+# produce everything the grain needs.
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-forgejo-bridge )
+
+# Pack the self-contained OCI image the manifest points at (runtime: image,
+# archive: img.tar). Daemonless, from host artifacts. Unlike rustpad/memos,
+# Forgejo shells out to git and curls its own API at first boot, so the image
+# bundles git (+ the git-core helpers and the git init templates), curl, and
+# bash (start.sh uses `wait -n`) alongside the forgejo + bridge binaries — each
+# with its glibc closure, plus busybox coreutils. No host /usr is bound.
+# git is required; git-core/templates are best-effort (skipped if absent).
+GIT_CORE="$(git --exec-path 2>/dev/null || echo /usr/lib/git-core)"
+GIT_TEMPLATES="/usr/share/git-core/templates"
+PACK_ADD=( --add "start.sh:/app/start.sh" )
+[ -d "$GIT_CORE" ]      && PACK_ADD+=( --add "$GIT_CORE:$GIT_CORE" )
+[ -d "$GIT_TEMPLATES" ] && PACK_ADD+=( --add "$GIT_TEMPLATES:$GIT_TEMPLATES" )
+bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  --bin "dist/forgejo:/app/bin/forgejo" \
+  --bin "$REPO_ROOT/platformd-rs/target/release/forgejo-bridge:/app/bin/forgejo-bridge" \
+  --bin "$(command -v git):/usr/bin/git" \
+  --bin "$(command -v curl):/usr/bin/curl" \
+  --bin "$(command -v bash):/bin/bash" \
+  "${PACK_ADD[@]}" \
+  --busybox \
+  --name "darude.local/forgejo" \
+  --out "img.tar" >/dev/null
+echo "forgejo: packed img.tar (runtime: image)"
+
+# Build the sealed state template at PACKAGE TIME (docs/grain-templates.md): boot
+# the grain once, run its first-boot init (migrate + namespace admin + the grain
+# repo), seal the forge as ./template/. Ships with the package and is cloned into
+# every instance at create — the runtime never builds it. Needs the platformd
+# binary + runsc.
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "forgejo: building state template (boots the grain once under gVisor)..."
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$ROOT"
+  echo "forgejo: sealed template/ ($(du -sh "$ROOT/template" 2>/dev/null | cut -f1))"
+else
+  echo "forgejo: WARNING: $PLATFORMD missing — build it (cargo build --release -p darude-platformd)," >&2
+  echo "forgejo: then re-run this script to produce template/. The grain won't launch without it." >&2
+fi

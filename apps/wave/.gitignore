@@ -5,3 +5,6 @@ war/
 # Built by bridge-java/build.sh.
 bridge-java/dist/
 bridge-java/build/
+
+# Self-contained OCI image packed by fetch.sh -> scripts/pack-app-image.sh.
+img.tar

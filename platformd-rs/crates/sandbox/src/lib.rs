@@ -347,6 +347,12 @@ pub struct OciGrainSpec {
     /// the grain under platformd's *delegated* cgroup-v2 subtree so rootless
     /// enforcement works (a child of a cgroup we may write).
     pub cgroups_path: Option<String>,
+    /// Extra Linux capabilities for the grain process (OCI
+    /// bounding/effective/permitted). Empty by default — a grain that needs to
+    /// drop privilege internally (e.g. miniflux's bundled PostgreSQL, which
+    /// refuses euid 0) declares `CAP_SETUID`/`CAP_SETGID` in its manifest. Under
+    /// gVisor the sandbox is the boundary, so these only act within it.
+    pub caps: Vec<String>,
 }
 
 /// Build the OCI runtime spec (`config.json`) for a grain's gVisor sandbox.
@@ -383,8 +389,19 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     }
 
     // Least privilege: a grain that binds a UDS and serves RPC needs no
-    // Linux capabilities. Drop them all (runsc's template grants a few).
+    // Linux capabilities. Drop them all (runsc's template grants a few). A
+    // grain MAY opt back into a narrow set via `spec.caps` (manifest `caps:`)
+    // when it must drop privilege internally — e.g. miniflux's bundled
+    // PostgreSQL refuses euid 0, so the grain takes CAP_SETUID/CAP_SETGID to
+    // `setpriv` down. Under gVisor the sandbox is the boundary, so a granted cap
+    // only acts within it. `inheritable` stays empty regardless — a cap here is
+    // for THIS process, not anything it execs across a uid change.
     let empty_caps = json!([]);
+    let granted_caps = if spec.caps.is_empty() {
+        empty_caps.clone()
+    } else {
+        json!(spec.caps)
+    };
 
     let mut resources = serde_json::Map::new();
     if let Some(m) = spec.limits.memory_bytes {
@@ -423,8 +440,8 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
             "cwd": spec.cwd,
             "terminal": false,
             "capabilities": {
-                "bounding": empty_caps, "effective": empty_caps,
-                "inheritable": empty_caps, "permitted": empty_caps
+                "bounding": granted_caps, "effective": granted_caps,
+                "inheritable": empty_caps, "permitted": granted_caps
             },
             "rlimits": [
                 { "type": "RLIMIT_NOFILE", "hard": 1024, "soft": 1024 }
@@ -702,6 +719,7 @@ mod tests {
             cwd: "/".into(),
             limits: OciResourceLimits::default(),
             cgroups_path: None,
+            caps: vec![],
         }
     }
 
@@ -715,6 +733,31 @@ mod tests {
         s.cgroups_path = Some("/user.slice/platformd.scope/grain-abc".into());
         let c = build_oci_config(&s);
         assert_eq!(c["cgroupsPath"], serde_json::json!("/user.slice/platformd.scope/grain-abc"));
+    }
+
+    #[test]
+    fn oci_config_caps_empty_by_default_opt_in_via_spec() {
+        // Default: every capability set is empty (least privilege).
+        let c = build_oci_config(&base_oci());
+        let caps = &c["process"]["capabilities"];
+        for set in ["bounding", "effective", "permitted", "inheritable"] {
+            assert_eq!(caps[set], serde_json::json!([]), "{set} should be empty by default");
+        }
+        // Opt-in: a grain that must drop privilege (miniflux's Postgres) takes
+        // CAP_SETUID/SETGID into bounding/effective/permitted — but NOT
+        // inheritable (the cap is for this process, not what it execs).
+        let mut s = base_oci();
+        s.caps = vec!["CAP_SETUID".into(), "CAP_SETGID".into()];
+        let c = build_oci_config(&s);
+        let caps = &c["process"]["capabilities"];
+        for set in ["bounding", "effective", "permitted"] {
+            assert_eq!(
+                caps[set],
+                serde_json::json!(["CAP_SETUID", "CAP_SETGID"]),
+                "{set} should carry the opt-in caps"
+            );
+        }
+        assert_eq!(caps["inheritable"], serde_json::json!([]), "inheritable stays empty");
     }
 
     #[test]

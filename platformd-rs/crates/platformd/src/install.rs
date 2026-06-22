@@ -65,6 +65,23 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
     install_app_inner(db, workspace_root, app_dir, false)
 }
 
+/// The on-disk app dir for an already-installed package, from its `source_url`
+/// (`file://<abs>`). Used by the launch path to resolve package-relative
+/// artifacts (e.g. a grain's sealed `template/` directory) at create_instance.
+pub fn app_dir_for_package(db: &Db, package_id: &str) -> Result<PathBuf> {
+    let source_url: String = db.with(|c| {
+        c.query_row(
+            "SELECT source_url FROM app_packages WHERE id = ?1",
+            params![package_id],
+            |r| r.get(0),
+        )
+    })?;
+    source_url
+        .strip_prefix("file://")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("package {package_id}: unrecognized source_url {source_url}"))
+}
+
 /// Install an app dir that lives **outside** the workspace — the path an
 /// uploaded package takes (it's extracted into the platform's data dir, which
 /// the control plane owns and can write, unlike the possibly read-only
@@ -207,21 +224,29 @@ pub fn create_instance(
     std::fs::create_dir_all(&state_dir)?;
     std::fs::create_dir_all(&run_dir)?;
 
-    // State template: a grain that opted in REQUIRES a sealed template
-    // — instance creation clones it or fails loudly; there is no
-    // cold-boot fallback (docs/grain-templates.md). The launch path
-    // runs EnsureStateTemplates before getting here; this hard check
-    // also covers the Spawn path, where a state_template grain spawned
-    // before any launch fails with a clear error.
-    if grain.state_template {
-        if let Err(e) = crate::state_templates::clone_into_new_instance(
-            db,
-            &pkg.package_id,
-            grain_id,
-            &state_dir,
-        ) {
+    // State template: a grain that ships a pre-sealed template directory
+    // (built at package time by `platformd build-state-template`) is cloned
+    // from it instead of cold-booting (docs/grain-templates.md). Presence of
+    // the directory is the only signal — there is no runtime build and no
+    // cold-boot fallback for a grain that declares one: a missing/empty
+    // template dir fails instance creation loudly (the package wasn't built).
+    if let Some(tmpl_rel) = &grain.template {
+        let tmpl_dir = pkg.app_dir.join(tmpl_rel);
+        let cloned = tmpl_dir.is_dir()
+            && std::fs::read_dir(&tmpl_dir).map(|mut d| d.next().is_some()).unwrap_or(false);
+        if !cloned {
             let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
-            return Err(e);
+            return Err(anyhow!(
+                "grain `{grain_id}` declares template `{tmpl_rel}` but {} is missing or empty \
+                 — build the package (apps/<x>/fetch.sh runs `platformd build-state-template`)",
+                tmpl_dir.display()
+            ));
+        }
+        // state_dir was just created empty; clone_dir repopulates it (reflink
+        // where the fs supports it, byte-copy otherwise).
+        if let Err(e) = crate::state_templates::clone_dir(&tmpl_dir, &state_dir) {
+            let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
+            return Err(e.context(format!("clone state template {}", tmpl_dir.display())));
         }
     }
 

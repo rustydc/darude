@@ -1,23 +1,31 @@
 #!/bin/bash
 # Grist launcher inside the darude sandbox.
 #
-#   1. bring up loopback in the per-instance netns.
-#   2. wire forward-auth so grist trusts X-Darude-User on every
-#      request (bridge sets it on REST; platformd's proxy sets it
-#      on UI traffic — see the manifest).
-#   3. on first launch, create the one doc this grain owns and
-#      stash its id; subsequent launches read it back.
-#   4. spawn grist-bridge with DARUDE_GRIST_DOC_ID.
-#   5. socat UDS↔TCP for the HTTP UI.
+#   1. wire forward-auth so grist trusts X-Darude-User on every request
+#      (bridge sets it on REST; platformd's proxy sets it on UI traffic).
+#   2. at PACKAGE-BUILD time only, create the one doc this grain owns and stash
+#      its id; deployment instances clone the sealed template and read it back.
+#   3. spawn grist-bridge with DARUDE_GRIST_DOC_ID.
 #
-# Authority: no secrets, no egress. The grain's netns has only
-# `lo` up; grist + bridge + socat all live on 127.0.0.1.
+# HTTP ingress is the platform's job: the manifest declares `port: 8484`, so the
+# static ingress bridge binds $DARUDE_HTTP_SOCKET and forwards to 127.0.0.1:8484
+# — no socat, no /sbin/ip. Authority: no secrets, no egress; everything here is
+# loopback.
 
 set -e
 
-APP=/darude/workspace/apps/grist
+# Runs inside a self-contained OCI image (runtime: image; see darude.app.yaml)
+# that bundles node, python3 (+ stdlib + the formula-sandbox venv), the built
+# grist-core tree, the bridge, curl, bash and busybox — nothing is bound from
+# the host but the run + state dirs. So /app, not /darude/workspace.
+#
+# In-image PATH: bundled node/python3/curl at /usr/bin, busybox coreutils at
+# /bin. (The formula-sandbox venv's bin is prepended further down.)
+export PATH="/usr/bin:/bin:${PATH:-}"
+
+APP=/app
 GRIST_DIR="$APP/dist/grist-core"
-GRIST_BRIDGE=/darude/workspace/platformd-rs/target/release/grist-bridge
+GRIST_BRIDGE="$APP/bin/grist-bridge"
 PORT=8484
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
@@ -196,49 +204,24 @@ export NODE_PATH="_build:_build/stubs:_build/ext:_build/core"
 node ./_build/stubs/app/server/server.js &
 GRIST_PID=$!
 
-# --- 3b. socat UDS<->TCP, bound IMMEDIATELY (before Grist is even up) ---
+# --- 3b. HTTP ingress is the platform's job ---
 #
-# The platform marks the grain Ready when http.sock appears, under a hard
-# deadline (~30s). On a COLD first boot Grist runs home-db migrations +
-# ActivationManager + API warmup BEFORE it binds :$PORT, which can itself
-# exceed that deadline — so if we wait for the port before bringing socat
-# up, the supervisor kills the grain mid-migration, it restarts, and we
-# crash-loop ("restarting" -> "no such grain") with no Grist error, because
-# Grist never finished starting, it was just slow.
+# The manifest declares `port: 8484`, so the platform runs this grain behind
+# the static ingress bridge: it binds $DARUDE_HTTP_SOCKET and forwards to
+# 127.0.0.1:8484 (ws upgrades included), retrying the upstream connect during
+# Grist's slow cold boot. No socat, no /sbin/ip. Readiness (http.sock exists)
+# fires as soon as the bridge binds it — independent of Grist's boot — so the
+# old "bind the socket instantly to beat the readiness deadline" dance is gone.
 #
-# socat's UNIX-LISTEN binds instantly and is independent of the TCP target:
-# the connect to 127.0.0.1:$PORT happens per-connection, at accept time. So
-# bind http.sock NOW to satisfy readiness. Because the socket exists before
-# Grist is accepting on :$PORT, an early request (the first browser load, or
-# the proxy's wake-on-call after hibernation) would otherwise hit socat,
-# fail to connect upstream, and surface as a BAD_GATEWAY "upstream". So have
-# socat RETRY the connect to Grist (retry/interval) instead of failing: an
-# early request just waits the ~second or two until Grist is listening, then
-# proceeds — no spurious "upstream" during startup/wake. After the window it
-# degrades to the old connection-refused (a genuinely dead Grist).
-#
-# EXCEPT in template-build mode: there, "ready" is the platform's
-# "first-boot init is done" signal — sealing a template mid-bootstrap
-# would clone a half-provisioned home DB. So the build defers http.sock
-# until after section 4 (the platform gives template builds a 180s
-# readiness budget for exactly this).
-start_http_sock() {
-  rm -f "$DARUDE_HTTP_SOCKET"
-  /usr/bin/socat -T 86400 \
-    UNIX-LISTEN:"$DARUDE_HTTP_SOCKET",fork,reuseaddr,unlink-early \
-    TCP:127.0.0.1:$PORT,retry=120,interval=0.25 &
-  SOCAT_PID=$!
-}
-SOCAT_PID=
-if [ -z "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  start_http_sock
-fi
+# Provisioning (section 4) still happens AFTER Grist binds :$PORT, so for the
+# package-time template build we can't seal on readiness; the build instead
+# waits for the .darude-provisioned marker this script touches once the doc is
+# created (see section 4.5). Deployment instances clone that sealed template,
+# so they never re-provision.
 
-# Now wait for Grist to actually bind :$PORT before the doc bootstrap below
-# needs the REST API. The grain is already Ready (socat is up), so this no
-# longer races the readiness deadline — only the bootstrap does, and that's
-# gated on the API poll in section 4. Allow a generous window for cold-boot
-# migrations; if Grist dies outright, bail so the grain restarts cleanly.
+# Wait for Grist to actually bind :$PORT before the doc bootstrap below needs
+# the REST API. Allow a generous window for cold-boot migrations; if Grist dies
+# outright, bail so the grain restarts cleanly.
 for i in $(seq 1 240); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
@@ -371,9 +354,14 @@ if [ ! -s "$DOC_ID_FILE" ]; then
 fi
 DOC_ID="$(cat "$DOC_ID_FILE")"
 
-# Template build: provisioning is complete — NOW signal readiness.
+# --- 4.5 template build: signal provisioning complete ---
+# The package-time build (platformd build-state-template) waits for this marker
+# under the state dir, then SIGTERM-stops us and seals — so the sealed template
+# always has the fully provisioned home DB + doc, never a mid-bootstrap one.
+# Deployment instances clone that template (the doc-id file exists), so they
+# skip the whole section-4 bootstrap and never touch the marker.
 if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  start_http_sock
+  touch "${DARUDE_STATE_DIR:-/darude/state}/.darude-provisioned"
 fi
 
 # --- 5. launch grist-bridge ---
@@ -387,11 +375,11 @@ else
   BRIDGE_PID=
 fi
 
-# socat (section 3b) and the bridge are now both up.
-echo "grist: up and serving (grist=$GRIST_PID socat=$SOCAT_PID bridge=${BRIDGE_PID:-none}) on :$PORT" >&2
+# The platform's ingress bridge owns http.sock; we run Grist + the bridge.
+echo "grist: up and serving (grist=$GRIST_PID bridge=${BRIDGE_PID:-none}) on :$PORT" >&2
 
 cleanup() {
-  kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+  kill $GRIST_PID $BRIDGE_PID 2>/dev/null || true
 }
 # A platform-delivered SIGTERM (hibernation, template-build stop) must
 # end in exit 0 — the platform reads a signal death as an unclean stop,
@@ -406,30 +394,19 @@ on_term() {
 trap on_term TERM INT
 trap cleanup EXIT
 
-# Take everyone down together if any child dies. Name which one exited and
-# with what status first — a silent crash-loop here (the grain flips to
-# "restarting" then "no such grain") otherwise gives no clue which of the
-# three processes died. `wait -n` returns the exited child's status; we map
-# the surviving set to figure out who it was.
-#
-# CRUCIAL: `|| rc=$?` is load-bearing under `set -e`. A bare `wait -n` that
-# returns non-zero (a crashed child) trips errexit and kills this script
-# BEFORE `rc=$?` and the diagnostics below ever run — defeating the whole
-# point of this block (the crash exits silently, exactly what the comment
-# above warns against). Capturing the status in the `||` keeps errexit from
-# firing; we re-propagate it via `exit $rc` at the end so the grain still
-# restarts on a child crash, now with a log line naming the culprit.
+# Take everyone down together if any child dies, naming which one exited.
+# `|| rc=$?` is load-bearing under `set -e`: a bare `wait -n` returning
+# non-zero (a crashed child) would trip errexit and kill this script before the
+# diagnostics + `exit $rc` run, so the crash would exit silently. Capturing the
+# status keeps errexit from firing; we re-propagate it so the grain restarts.
 rc=0
 if [ -n "$BRIDGE_PID" ]; then
-  wait -n $GRIST_PID $SOCAT_PID $BRIDGE_PID || rc=$?
+  wait -n $GRIST_PID $BRIDGE_PID || rc=$?
   kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
-  kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
   kill -0 $BRIDGE_PID 2>/dev/null || echo "grist: grist-bridge exited (status $rc)" >&2
-  kill $GRIST_PID $SOCAT_PID $BRIDGE_PID 2>/dev/null || true
+  kill $GRIST_PID $BRIDGE_PID 2>/dev/null || true
 else
-  wait -n $GRIST_PID $SOCAT_PID || rc=$?
-  kill -0 $GRIST_PID 2>/dev/null || echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
-  kill -0 $SOCAT_PID 2>/dev/null || echo "grist: socat (HTTP UDS bridge) exited (status $rc)" >&2
-  kill $GRIST_PID $SOCAT_PID 2>/dev/null || true
+  wait $GRIST_PID || rc=$?
+  echo "grist: GRIST server exited (status $rc) — grain will restart" >&2
 fi
 exit $rc
