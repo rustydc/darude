@@ -173,7 +173,19 @@ echo "dev-setup: wiped $DATA_DIR"
 # --- 2. build --------------------------------------------------------
 if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   echo "dev-setup: building workspace (release)..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) \
+  # Only the host-target binaries dev-setup actually execs: platformd itself,
+  # plus the `command`/`compose` grains it launches from
+  # target/release/<bin>. We deliberately do NOT `--bins`: every other binary
+  # gets bundled into an image elsewhere — first-party agent grains are rebuilt
+  # for musl + packed by pack-first-party.sh (below), each third-party bridge is
+  # built + packed by its own apps/<x>/fetch.sh, and the egress bridge by
+  # build-egress-bridge-static.sh — so a host-target build of those ~20 bins
+  # here is pure waste. (Add a bin here only when a new command/compose grain
+  # runs from target/release.)
+  (cd platformd-rs && cargo build --release \
+      --bin platformd \
+      --bin web-fetch --bin code-exec --bin workspace-monitor --bin llm-fake \
+      --bin compose-runner) \
     || die "cargo build"
   # The static grain bridge (egress + image ingress). Now a single artifact
   # used by *every* egress grain — the agent's providers/search/fetch

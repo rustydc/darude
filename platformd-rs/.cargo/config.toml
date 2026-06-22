@@ -1,0 +1,7 @@
+# Use lld (LLVM's linker) instead of GNU ld for host-target builds. lld is
+# dramatically faster at linking large Rust binaries — and this workspace links
+# 27 of them (platformd + every app bridge) on a `--bins` build — with no effect
+# on the produced binaries. mold would be faster still but isn't installed; lld
+# ships with the clang toolchain that's already present.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
