@@ -499,8 +499,8 @@ impl Broker {
     // State templates are package-build artifacts now (built by `platformd
     // build-state-template`, cloned at instance create from the package's
     // shipped `template/` dir). There is no runtime build, so the broker holds
-    // no single-flight/seal/ready state for them. The legacy `state_templates`
-    // table (migration 0024) is now unused — a follow-up migration can drop it.
+    // no single-flight/seal/ready state for them; the legacy `state_templates`
+    // table (migration 0024) was dropped in 0029.
 
     /// Record an audited call. Stamps id + timestamp and buffers the row
     /// in memory; the durable SQLite write happens later in a batched
