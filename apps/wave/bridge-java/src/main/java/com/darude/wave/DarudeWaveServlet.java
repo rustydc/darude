@@ -10,6 +10,7 @@ import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.inject.name.Named;
 import com.google.wave.api.Annotation;
+import com.google.wave.api.ApiIdSerializer;
 import com.google.wave.api.Blip;
 import com.google.wave.api.BlipData;
 import com.google.wave.api.Range;
@@ -37,6 +38,7 @@ import org.waveprotocol.box.server.waveserver.WaveBus;
 import org.waveprotocol.box.server.waveserver.WaveletProvider;
 import org.waveprotocol.wave.model.id.IdConstants;
 import org.waveprotocol.wave.model.id.ModernIdSerialiser;
+import org.waveprotocol.wave.model.id.WaveletId;
 import org.waveprotocol.wave.model.id.WaveletName;
 import org.waveprotocol.wave.model.operation.wave.AddParticipant;
 import org.waveprotocol.wave.model.operation.wave.RemoveParticipant;
@@ -141,6 +143,21 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
   private final String waveDomain;
   private final WaveBus waveBus;
 
+  // The conversation wavelet every blip lives in (Wave has no public
+  // multi-wavelet UI), serialised the way the operation layer expects.
+  //
+  // IdConstants.CONVERSATION_ROOT_WAVELET is the bare local id
+  // ("conv+root"), but OperationContextImpl deserialises the
+  // OperationRequest's wavelet id with ApiIdSerializer
+  // (DualIdSerialiser.MODERN), which demands a domain-qualified form
+  // ("<domain>/conv+root"). Passing the bare id makes every op that
+  // targets an existing wavelet — fetchWave, appendBlip, appendText,
+  // annotate, appendMarkup — throw InvalidIdException ("Invalid id
+  // 'conv+root'"). createWave is unaffected because it mints the
+  // wavelet id itself. Serialise once with the same serialiser the
+  // deserialiser uses so the round-trip is exact.
+  private final String convRootWaveletId;
+
   private final ConcurrentMap<Long, SseConnection> subscriptions = new ConcurrentHashMap<Long, SseConnection>();
   private final AtomicLong subscriptionSeq = new AtomicLong();
 
@@ -158,6 +175,8 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
     this.conversationUtil = conversationUtil;
     this.waveDomain = waveDomain;
     this.waveBus = waveBus;
+    this.convRootWaveletId = ApiIdSerializer.instance().serialiseWaveletId(
+        WaveletId.of(waveDomain, IdConstants.CONVERSATION_ROOT_WAVELET));
     // Subscribe once, eagerly, at first injection. The Subscriber
     // interface is idempotent (WaveBus.subscribe ignores duplicates),
     // and the servlet is @Singleton so this runs exactly once per JVM.
@@ -473,7 +492,7 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
     // Wave doesn't have a public multi-wavelet UI, so all blips a
     // user interacts with live here. (Other wavelets like user+<id>
     // are private metadata and not relevant to the bridge.)
-    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+    String waveletId = convRootWaveletId;
 
     // Temp blip id the handler binds to the real new blip via
     // context.putBlip(); the same format OperationQueue uses, so the
@@ -549,7 +568,7 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
       writeJson(resp, new JsonObject());
       return;
     }
-    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+    String waveletId = convRootWaveletId;
 
     DocumentModifyAction action = new DocumentModifyAction(
         ModifyHow.INSERT_AFTER,
@@ -609,7 +628,7 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
       resp.sendError(HttpServletResponse.SC_BAD_REQUEST, "darude-wave: waveId required");
       return;
     }
-    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+    String waveletId = convRootWaveletId;
 
     OperationRequest op = new OperationRequest(
         OperationType.ROBOT_FETCH_WAVE.method(), "fetchOp", waveId, waveletId);
@@ -709,7 +728,7 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
           "darude-wave: need 0 <= start < end");
       return;
     }
-    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+    String waveletId = convRootWaveletId;
 
     DocumentModifyAction action = new DocumentModifyAction(
         clear ? ModifyHow.CLEAR_ANNOTATION : ModifyHow.ANNOTATE,
@@ -765,7 +784,7 @@ public final class DarudeWaveServlet extends HttpServlet implements WaveBus.Subs
       writeJson(resp, new JsonObject());
       return;
     }
-    String waveletId = IdConstants.CONVERSATION_ROOT_WAVELET;
+    String waveletId = convRootWaveletId;
 
     OperationRequest op = new OperationRequest(
         OperationType.DOCUMENT_APPEND_MARKUP.method(),
