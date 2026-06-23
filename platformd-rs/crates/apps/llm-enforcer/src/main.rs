@@ -198,7 +198,7 @@ fn main() -> Result<()> {
         let budget_tokens: u64 = std::env::var("DARUDE_BUDGET_TOKENS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(50_000);
+            .unwrap_or(1_000_000);
 
         // Shared ledger so usage stats reflect the grain as a whole;
         // budget too — the cap is grain-wide, not per-user.
