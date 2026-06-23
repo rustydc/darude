@@ -86,7 +86,12 @@ for a in "${ADDS[@]:-}"; do
   [ -n "$a" ] || continue
   src="${a%%:*}"; dest="${a#*:}"
   mkdir -p "$ROOT$(dirname "$dest")"
-  cp -a "$src" "$ROOT$dest"
+  # reflink when the filesystem supports it (btrfs/xfs/ext4-w-reflink): a
+  # copy-on-write clone so staging a large tree (e.g. grist's ~1GB
+  # node_modules) doesn't duplicate its bytes and exhaust disk during the
+  # pack. Safe — CoW means a later write never touches the source — and it
+  # silently falls back to a full copy on filesystems without reflink.
+  cp -a --reflink=auto "$src" "$ROOT$dest"
 done
 # Explicit symlinks (e.g. the python interpreter path a venv hard-codes).
 for l in "${LINKS[@]:-}"; do
