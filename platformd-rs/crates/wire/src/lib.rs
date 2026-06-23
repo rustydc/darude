@@ -29,9 +29,6 @@ pub mod llm_chat_v1_capnp {
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
-pub mod forgejo_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/forgejo_v1_capnp.rs"));
-}
 pub mod saver_capnp {
     include!(concat!(env!("OUT_DIR"), "/saver_capnp.rs"));
 }
@@ -78,18 +75,18 @@ pub mod workspace_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/workspace_v1_capnp.rs"));
 }
 
-/// Raw `CodeGeneratorRequest` bytes for each .capnp file in the
-/// workspace, one constant per file. To send a cap as an OpaqueCap,
-/// the sender drops the matching constant into `OpaqueCap.schema`
-/// (e.g. WAVE_V1_SCHEMA for any cap implementing `wave.v1.WaveV1`).
-/// The receiver's SchemaLoader parses it once and dispatches calls
-/// dynamically — see darude-runtime's `introspect` module and its use
-/// in the llm-openai-provider agent loop.
+/// Raw `CodeGeneratorRequest` bytes for each platform .capnp file, one
+/// constant per file. To send a cap as an OpaqueCap, the sender drops the
+/// matching constant into `OpaqueCap.schema` (e.g. CODE_EXEC_V1_SCHEMA for
+/// any cap implementing `code.exec.v1`). The receiver's SchemaLoader parses
+/// it once and dispatches calls dynamically — see darude-runtime's
+/// `introspect` module and its use in the llm-openai-provider agent loop.
 ///
-/// Each blob is the file's transitive closure: e.g. wave-v1 imports
-/// introspectable, so WAVE_V1_SCHEMA's CodeGeneratorRequest contains
-/// both interfaces' nodes — one parse gives the loader everything
-/// the receiver needs to dispatch.
+/// Each blob is the file's transitive closure: e.g. cap-echo-v1 imports
+/// llm-chat, so CAP_ECHO_V1_SCHEMA's CodeGeneratorRequest contains both
+/// interfaces' nodes — one parse gives the loader everything the receiver
+/// needs to dispatch. App-defined interfaces (wave, miniflux, …) live in
+/// their own bridge crates, not here.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
 pub const CAP_ECHO_V1_SCHEMA: &[u8] =
@@ -102,8 +99,6 @@ pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
-pub const FORGEJO_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/forgejo-v1.schema.bin"));
 pub const SAVER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/saver.schema.bin"));
 pub const SCHEDULE_V1_SCHEMA: &[u8] =
@@ -174,7 +169,6 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
-        compiled!("forgejo.v1", forgejo_v1_capnp::forgejo_v1::Client, FORGEJO_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
         compiled!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
@@ -199,17 +193,17 @@ pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])>
 
 /// Interface names the PLATFORM seeds its registry with at startup: the
 /// platform's own infrastructure + the services platformd itself speaks
-/// or introspects. Interfaces defined by a single app (cap_echo, wave,
-/// rustpad) are deliberately omitted — the platform learns them only when
-/// a grain ships them in its handshake (register_schema), which proves
-/// platformd doesn't depend on app schemas being compiled into it.
+/// or introspects. Interfaces defined by a single app (cap_echo here; the
+/// real apps — wave, miniflux, … — live in their own bridge crates) are
+/// deliberately omitted: the platform learns them only when a grain ships
+/// them in its handshake (register_schema), which proves platformd doesn't
+/// depend on app schemas being compiled into it.
 /// (change_listener stays: it's referenced by the cap-param annotation's
 /// id->name mapping, not provided by a single app.)
 const PLATFORM_SEEDED: &[&str] = &[
     "accept_cap.v1",
     "change_listener.v1",
     "llm.chat.v1",
-    "forgejo.v1",
     "saver.v1",
     "deliver.v1",
     "schedule.v1",
@@ -316,19 +310,16 @@ mod tests {
     }
 
     #[test]
-    fn app_interfaces_compiled_but_not_platform_seeded() {
-        // The split: an app-defined interface (wave.v1) is in the compiled
-        // map (so a grain can self-describe it) but NOT in the platform's
-        // registry seed — the platform only learns it from a handshake.
-        // This is what proves platformd doesn't depend on app schemas
-        // being seeded into it.
-        assert!(compiled_schema_for_interface("wave.v1").is_some());
+    fn app_interfaces_not_compiled_into_platform() {
+        // After the wire breakup, app interfaces (wave.v1) aren't compiled into
+        // this crate AT ALL — they live in their bridge crates, and the
+        // platform learns them only from a grain's handshake. That's what
+        // proves the platform doesn't depend on app schemas.
+        assert!(compiled_schema_for_interface("wave.v1").is_none());
+        // A platform-internal interface that simply isn't seeded (cap_echo.v1)
+        // is still compiled-but-unseeded — registered only on demand.
         assert!(compiled_schema_for_interface("cap_echo.v1").is_some());
-        assert!(compiled_schema_for_interface("rustpad.v1").is_some());
-        // Not in the registry until a grain ships it.
-        assert!(schema_for_interface("wave.v1").is_none());
         assert!(schema_for_interface("cap_echo.v1").is_none());
-        assert!(schema_for_interface("rustpad.v1").is_none());
         // Platform-own interfaces ARE seeded.
         assert!(schema_for_interface("trigger.v1").is_some());
         assert!(schema_for_interface("accept_cap.v1").is_some());

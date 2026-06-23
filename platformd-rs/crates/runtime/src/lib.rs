@@ -46,7 +46,6 @@ pub use darude_wire::change_listener_capnp::{change_listener, subscription};
 pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::byte_writer_capnp::byte_writer;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
-pub use darude_wire::forgejo_v1_capnp::forgejo_v1;
 pub use darude_wire::persistent_capnp::persistent;
 pub use darude_wire::taggable_capnp::taggable;
 pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;

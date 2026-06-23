@@ -283,26 +283,26 @@ mod tests {
         // dynamic_dispatch test; here we only assert the marshal path.)
     }
 
-    // wave.v1.listen(listener :ChangeListener) — its param struct has a
-    // single typed-cap field, the real shape a cap resolver handles.
-    fn listen_params_schema() -> (SchemaCache, StructSchema) {
-        // wave.v1 is an app interface (not platform-seeded), so use the
-        // compiled-in bytes directly rather than the runtime registry.
+    // cap_echo.v1.echo(llm :Llm.LlmChatV1, …) — its param struct has a typed-cap
+    // field, the real shape a cap resolver handles. We use cap_echo.v1 (a
+    // platform-internal interface still compiled into darude_wire) since app
+    // interfaces moved into their bridge crates.
+    fn echo_params_schema() -> (SchemaCache, StructSchema) {
         let (iface_id, bytes) =
-            darude_wire::compiled_schema_for_interface("wave.v1").expect("compiled");
+            darude_wire::compiled_schema_for_interface("cap_echo.v1").expect("compiled");
         let cache = SchemaCache::new();
         cache.load(bytes).unwrap();
         let info = cache.interface(iface_id).unwrap();
-        let listen = info.method("listen").expect("listen method");
-        let params = cache.struct_schema(listen.param_type_id).unwrap();
+        let echo = info.method("echo").expect("echo method");
+        let params = cache.struct_schema(echo.param_type_id).unwrap();
         (cache, params)
     }
 
     #[test]
     fn cap_param_without_resolver_errors_when_supplied() {
-        let (_c, schema) = listen_params_schema();
+        let (_c, schema) = echo_params_schema();
         // A supplied cap reference with no resolver is rejected...
-        let j = json!({ "listener": "grain://g/change_listener.v1" });
+        let j = json!({ "llm": "grain://g/llm.chat.v1" });
         assert!(json_to_value(&j, schema.clone()).is_err());
         // ...but an absent/empty cap field is simply left unset.
         let v = json_to_value(&json!({}), schema).unwrap();
@@ -314,25 +314,28 @@ mod tests {
         use crate::introspect::CapRef;
         use capnp::capability::FromClientHook;
         // A stub hook to hand back as the resolved cap.
+        // The stub is just an opaque hook handed back as the resolved cap — its
+        // concrete type is irrelevant (the test checks the declared param
+        // interface, llm.chat.v1, not the hook's type), so use a trivial one.
         struct Stub;
         impl darude_wire::change_listener_capnp::change_listener::Server for Stub {}
         let client: darude_wire::change_listener_capnp::change_listener::Client =
             capnp_rpc::new_client(Stub);
-        let want = darude_wire::schema_for_interface("change_listener.v1").unwrap().0;
+        let want = darude_wire::schema_for_interface("llm.chat.v1").unwrap().0;
 
-        let (_c, schema) = listen_params_schema();
+        let (_c, schema) = echo_params_schema();
         let mut seen: Option<(String, u64)> = None;
         let mut resolver = |refstr: &str, iface: u64| -> anyhow::Result<CapRef> {
             seen = Some((refstr.to_string(), iface));
             Ok(CapRef::new(client.clone().into_client_hook(), iface))
         };
         let mut opt: Option<CapResolver> = Some(&mut resolver);
-        let j = json!({ "listener": "grain://g/change_listener.v1" });
+        let j = json!({ "llm": "grain://g/llm.chat.v1" });
         let v = json_to_value_with(&j, schema, &mut opt).unwrap();
         // The resolver saw the reference + the field's declared interface.
-        assert_eq!(seen, Some(("grain://g/change_listener.v1".to_string(), want)));
+        assert_eq!(seen, Some(("grain://g/llm.chat.v1".to_string(), want)));
         // The field bound a live cap.
-        assert!(matches!(v.get("listener"), Some(Value::Cap(_))));
+        assert!(matches!(v.get("llm"), Some(Value::Cap(_))));
     }
 
     #[test]

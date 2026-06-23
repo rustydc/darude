@@ -501,24 +501,26 @@ mod tests {
         // a typed-cap param; the lowering should mark it x-cap-ref and
         // name the wanted interface so the form can offer matching grains.
         //
-        // wave.v1 is an app interface, so the platform doesn't seed it —
-        // it'd be registered from a real grain's handshake. Simulate that
-        // here from the compiled bytes so the unit test can introspect it.
+        // cap_echo.v1 is a platform-internal interface (still compiled into
+        // darude_wire) whose `echo(llm :Llm.LlmChatV1, …)` method takes a typed
+        // cap param — the exact shape this test exercises. App interfaces moved
+        // out of darude_wire, so we use this in-crate one. Register it (and
+        // llm.chat.v1) into the runtime registry the way a handshake would.
         let (id, bytes) =
-            darude_wire::compiled_schema_for_interface("wave.v1").expect("compiled");
-        darude_wire::register_schema("wave.v1", id, bytes.to_vec());
-        let (cl_id, cl_bytes) =
-            darude_wire::compiled_schema_for_interface("change_listener.v1").unwrap();
-        darude_wire::register_schema("change_listener.v1", cl_id, cl_bytes.to_vec());
-        let out = list_methods(&["wave.v1".into()]).unwrap();
+            darude_wire::compiled_schema_for_interface("cap_echo.v1").expect("compiled");
+        darude_wire::register_schema("cap_echo.v1", id, bytes.to_vec());
+        let (llm_id, llm_bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").unwrap();
+        darude_wire::register_schema("llm.chat.v1", llm_id, llm_bytes.to_vec());
+        let out = list_methods(&["cap_echo.v1".into()]).unwrap();
         let methods = out["interfaces"][0]["methods"].as_array().unwrap();
-        let listen = methods
+        let echo = methods
             .iter()
-            .find(|m| m["name"] == "listen")
-            .expect("listen method");
-        let listener = &listen["params"]["properties"]["listener"];
-        assert_eq!(listener["x-cap-ref"], true);
-        assert_eq!(listener["x-cap-interface"], "change_listener.v1");
+            .find(|m| m["name"] == "echo")
+            .expect("echo method");
+        let llm = &echo["params"]["properties"]["llm"];
+        assert_eq!(llm["x-cap-ref"], true);
+        assert_eq!(llm["x-cap-interface"], "llm.chat.v1");
     }
 
     #[test]

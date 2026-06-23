@@ -23,7 +23,16 @@ use hyper_util::rt::TokioIo;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub use darude_wire::forgejo_v1_capnp::forgejo_v1;
+// forgejo.v1 is generated here (build.rs) and re-exported as the shared home
+// for the interface — the provider bridge + workspace-init link it, the
+// platform doesn't. The self-contained CGR is exposed so the bridge can ship it
+// at handshake.
+pub mod forgejo_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/forgejo_v1_capnp.rs"));
+}
+pub use forgejo_v1_capnp::forgejo_v1;
+pub const FORGEJO_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/forgejo-v1.schema.bin"));
 
 /// A repo bound into the workspace: its `forgejo.v1` cap plus the metadata
 /// the container needs to find and clone it.
