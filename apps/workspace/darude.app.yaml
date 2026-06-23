@@ -48,10 +48,11 @@ grains:
     auto_start: true
     runtime:
       type: image
-      # Digest-pinned (the cache key, integrity target, and trust-class
-      # grant key). PLACEHOLDER — run ./build.sh and paste the digest it
-      # prints.
-      image: "darude.local/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      # Bare ref (no @sha256 pin): the image ships as a local `archive:` whose
+      # digest changes every build, so the platform discovers it from the
+      # staged archive rather than verifying a checked-in pin — the same shape
+      # the rest of the catalog's imaged grains use.
+      image: "darude.local/workspace"
       archive: "img.tar"
       command: ["/usr/local/bin/workspace-init"]
       # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.

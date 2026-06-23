@@ -1,38 +1,64 @@
 #!/usr/bin/env bash
-# Build the workspace devcontainer image (devcontainer base + ttyd +
-# the workspace-init git sidecar) and stage it to img.tar — the
+# Build the workspace devcontainer image and stage it to img.tar — the
 # egress-free `archive:` source an Image grain prefers.
 #
-# Needs: a container builder (docker, or override BUILDER), skopeo, and
-# musl-tools (x86_64-linux-musl-gcc) for the static sidecar. Prints the
-# digest to pin into darude.app.yaml.
+# Daemonless: no docker/podman needed. We pull the devcontainer base with
+# skopeo, unpack it, drop in ttyd + the workspace-init sidecar (the only things
+# the old Dockerfile's RUN/COPY added), and repack with umoci — the same
+# toolchain the rest of the catalog uses (scripts/pack-app-image.sh). This is
+# what lets the image build in a locked-down, daemonless environment.
+#
+# Needs: skopeo + umoci, musl-tools (x86_64-linux-musl-gcc) for the static
+# sidecar, and network reach to the base registry + the ttyd release.
+# Overridable: BASE, TTYD_VERSION, TAG.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 T=x86_64-unknown-linux-musl
 TAG="${TAG:-darude.local/workspace}"
-BUILDER="${BUILDER:-docker}"
+BASE="${BASE:-mcr.microsoft.com/devcontainers/base:ubuntu}"
+TTYD_VERSION="${TTYD_VERSION:-1.7.7}"
 OUT="$HERE/img.tar"
 
-echo "build: compiling workspace-init ($T)…"
+command -v skopeo >/dev/null || { echo "build: need skopeo"; exit 1; }
+command -v umoci  >/dev/null || { echo "build: need umoci"; exit 1; }
 command -v x86_64-linux-musl-gcc >/dev/null \
   || { echo "build: need musl-tools (x86_64-linux-musl-gcc)"; exit 1; }
+
+echo "build: compiling workspace-init ($T)…"
 rustup target add "$T" >/dev/null 2>&1 || true
 ( cd "$ROOT/platformd-rs" && cargo build --release --target "$T" -p darude-workspace-init )
-cp "$ROOT/platformd-rs/target/$T/release/workspace-init" "$HERE/workspace-init"
 
-echo "build: building image ${TAG} with ${BUILDER}…"
-"$BUILDER" build -t "$TAG" "$HERE"
-rm -f "$HERE/workspace-init"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
-echo "build: exporting → ${OUT}…"
+echo "build: pulling base $BASE (daemonless, skopeo)…"
+skopeo copy --override-os linux --override-arch amd64 \
+  "docker://$BASE" "oci:$TMP/oci:base"
+
+echo "build: unpacking base rootfs…"
+umoci unpack --rootless --image "$TMP/oci:base" "$TMP/bundle"
+R="$TMP/bundle/rootfs"
+
+echo "build: dropping in ttyd $TTYD_VERSION + workspace-init…"
+# ttyd: the browser terminal served as the grain UI (upstream static binary;
+# not reliably in apt). Same artifact the old Dockerfile's RUN fetched.
+curl -fsSL -o "$R/usr/local/bin/ttyd" \
+  "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.x86_64"
+chmod +x "$R/usr/local/bin/ttyd"
+# workspace-init: the static-musl sidecar that receives the forgejo.v1 cap,
+# serves localhost git, and launches ttyd (the manifest `command`).
+install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/workspace-init" \
+  "$R/usr/local/bin/workspace-init"
+
+echo "build: repacking → $OUT…"
+umoci repack --image "$TMP/oci:base" "$TMP/bundle"
 rm -f "$OUT"
-# docker-daemon transport for docker; for podman use containers-storage:
-#   skopeo copy containers-storage:"$TAG" oci-archive:"$OUT"
-skopeo copy "docker-daemon:${TAG}" "oci-archive:${OUT}"
+skopeo copy "oci:$TMP/oci:base" "oci-archive:$OUT"
 
-echo
-echo "build: done. Pin this in darude.app.yaml:"
-skopeo inspect "oci-archive:${OUT}" \
-  | sed -n 's#.*"Digest": *"\(sha256:[a-f0-9]*\)".*#  image: "darude.local/workspace@\1"#p' | head -1
+DIGEST="$(skopeo inspect "oci-archive:$OUT" 2>/dev/null \
+  | sed -n 's#.*"Digest": *"\(sha256:[a-f0-9]*\)".*#\1#p' | head -1)"
+echo "build: done ($(du -h "$OUT" | cut -f1), $DIGEST)."
+# No digest to pin: darude.app.yaml uses a bare `darude.local/workspace` ref and
+# the platform discovers this archive's digest at launch (a local archive's
+# digest changes every build, so a checked-in pin can't match).
