@@ -196,6 +196,7 @@ async fn do_spawn(
         &grain_id,
         Some(&spawner_id),
     )
+    .await
     .with_context(|| "create_instance")?;
 
     // 3. Optional grain-init payload. Written before spawn so the

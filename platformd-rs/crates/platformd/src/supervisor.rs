@@ -1137,13 +1137,13 @@ impl Supervisor {
         // with "cannot lock container metadata file: container already exists"
         // and the grain enters a relaunch loop. A force-delete is a no-op when
         // there's nothing to remove, so run it unconditionally before launch.
-        let mut reap = std::process::Command::new(&runsc);
+        let mut reap = tokio::process::Command::new(&runsc);
         reap.args(&global_flags)
             .arg("delete")
             .arg("--force")
             .arg(&cid)
             .env_clear();
-        match reap.output() {
+        match reap.output().await {
             // Success means a stale container actually existed and was cleared.
             Ok(out) if out.status.success() => {
                 tracing::info!(instance = %row.id, %cid, "gvisor: reaped stale container before relaunch");
@@ -1463,15 +1463,18 @@ impl Supervisor {
     /// covers a child that ignores SIGTERM. Idempotent — a grain with
     /// no live pid is just marked Stopped. Unlike delete, the instance
     /// stays installed and can be restarted.
-    pub fn stop_instance(&self, instance_id: &str) {
+    pub async fn stop_instance(&self, instance_id: &str) {
         let Some(s) = self.state.borrow().get(instance_id).cloned() else {
             return;
         };
-        if let Some(pid) = *s.pid.borrow() {
+        // Copy pid out before any await — don't hold the Ref across
+        // sigterm_grain's subprocess wait (the reap task borrow_muts pid).
+        let pid_opt = *s.pid.borrow();
+        if let Some(pid) = pid_opt {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(std::time::Instant::now() + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            sigterm_grain(&s, pid);
+            sigterm_grain(&s, pid).await;
         } else {
             *s.status.borrow_mut() = InstanceStatus::Stopped;
             s.status_change.notify_waiters();
@@ -1647,13 +1650,13 @@ impl Supervisor {
     pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
         loop {
             tokio::time::sleep(check_interval).await;
-            self.hibernation_sweep_once(std::time::Instant::now());
+            self.hibernation_sweep_once(std::time::Instant::now()).await;
         }
     }
 
     /// One sweep iteration. Extracted so tests can drive it without
     /// running the timer loop.
-    pub(crate) fn hibernation_sweep_once(&self, now: std::time::Instant) {
+    pub(crate) async fn hibernation_sweep_once(&self, now: std::time::Instant) {
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
@@ -1740,7 +1743,7 @@ impl Supervisor {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(now + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            sigterm_grain(&s, pid);
+            sigterm_grain(&s, pid).await;
         }
     }
 
@@ -1937,15 +1940,21 @@ impl Supervisor {
 /// Both fall back to the recorded pid if the runtime-specific path can't run.
 /// The sweep's SIGKILL escalation still targets the recorded pid — hard
 /// teardown is exactly what it's for.
-fn sigterm_grain(s: &InstanceState, pid: u32) {
+async fn sigterm_grain(s: &InstanceState, pid: u32) {
     // runsc grains: deliver SIGTERM to pid 1 inside the sandbox via the OCI
     // `kill` subcommand. A raw kill(SIGTERM) to the recorded `runsc run` pid
     // never reaches the entrypoint, so its trap/flush never runs and the grain
     // exits uncleanly (failing a state-template seal). The sweep's SIGKILL
     // escalation still targets the recorded pid directly — hard teardown wants
     // exactly that. Fall back to the direct signal if `runsc kill` can't spawn.
-    if let Some(stop) = s.runsc_stop.borrow().clone() {
-        let out = std::process::Command::new(&stop.runsc)
+    //
+    // Copy the stop descriptor out of the RefCell before the await: holding a
+    // Ref across `.output().await` would collide with a concurrent
+    // borrow_mut (e.g. a relaunch's runsc_stop write) on the single-threaded
+    // runtime.
+    let stop = s.runsc_stop.borrow().clone();
+    if let Some(stop) = stop {
+        let out = tokio::process::Command::new(&stop.runsc)
             .args(&stop.global_flags)
             .arg("kill")
             .arg(&stop.container)
@@ -1953,7 +1962,8 @@ fn sigterm_grain(s: &InstanceState, pid: u32) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .output();
+            .output()
+            .await;
         match out {
             Ok(o) if o.status.success() => return,
             Ok(o) => {
@@ -3204,7 +3214,7 @@ mod tests {
 
             // Tick 1: eligible → SIGTERM + record kill_deadline.
             let t0 = std::time::Instant::now();
-            sup.hibernation_sweep_once(t0);
+            sup.hibernation_sweep_once(t0).await;
             assert!(matches!(
                 *sup.state.borrow()["wedged"].status.borrow(),
                 InstanceStatus::Stopping
@@ -3224,7 +3234,7 @@ mod tests {
             );
 
             // Tick 2 BEFORE grace elapsed → no SIGKILL yet.
-            sup.hibernation_sweep_once(t0 + std::time::Duration::from_secs(1));
+            sup.hibernation_sweep_once(t0 + std::time::Duration::from_secs(1)).await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(
                 sigterm_ignorer.try_wait().unwrap().is_none(),
@@ -3232,7 +3242,7 @@ mod tests {
             );
 
             // Tick 3 PAST grace → SIGKILL.
-            sup.hibernation_sweep_once(t0 + HIBERNATE_GRACE + std::time::Duration::from_secs(1));
+            sup.hibernation_sweep_once(t0 + HIBERNATE_GRACE + std::time::Duration::from_secs(1)).await;
             // The kernel takes a moment to deliver the kill.
             for _ in 0..50 {
                 if sigterm_ignorer.try_wait().unwrap().is_some() {

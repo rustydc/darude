@@ -205,7 +205,7 @@ fn parent_grain_of(
     Some(default_grain.to_string())
 }
 
-pub fn create_instance(
+pub async fn create_instance(
     db: &Db,
     pkg: &InstalledPackage,
     data_dir: &Path,
@@ -243,10 +243,27 @@ pub fn create_instance(
             ));
         }
         // state_dir was just created empty; clone_dir repopulates it (reflink
-        // where the fs supports it, byte-copy otherwise).
-        if let Err(e) = crate::state_templates::clone_dir(&tmpl_dir, &state_dir) {
+        // where the fs supports it, byte-copy otherwise). Offload to the
+        // blocking pool — the byte-copy fallback can be a sizeable tree and
+        // this runs on the single-threaded runtime's request path.
+        let clone_res = {
+            let tmpl_dir = tmpl_dir.clone();
+            let state_dir = state_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::state_templates::clone_dir(&tmpl_dir, &state_dir)
+            })
+            .await
+        };
+        let failed = match clone_res {
+            Ok(inner) => inner.err().map(|e| e.context(format!(
+                "clone state template {}",
+                tmpl_dir.display()
+            ))),
+            Err(join) => Some(anyhow!("clone state template task: {join}")),
+        };
+        if let Some(e) = failed {
             let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
-            return Err(e.context(format!("clone state template {}", tmpl_dir.display())));
+            return Err(e);
         }
     }
 
@@ -350,7 +367,7 @@ pub struct LaunchedGrain {
 /// Single-grain (auto-promoted) packages flow through here too:
 /// one auto_start grain, no siblings, no wiring — same result as
 /// the old create_instance + start.
-pub fn launch_auto_start_grains(
+pub async fn launch_auto_start_grains(
     db: &Db,
     broker: &darude_broker::Broker,
     pkg: &InstalledPackage,
@@ -366,7 +383,7 @@ pub fn launch_auto_start_grains(
     let mut instance_of: BTreeMap<String, String> = BTreeMap::new();
     for grain in pkg.manifest.auto_start_grains() {
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
-        let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None)?;
+        let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None).await?;
         let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id);
         instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
@@ -663,8 +680,13 @@ grains:
         let pkg = install_app(&db, &tmp, &tmp).unwrap();
         assert_eq!(pkg.manifest.grains.len(), 3);
 
-        let launched =
-            launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let launched = rt
+            .block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user"))
+            .unwrap();
         assert_eq!(launched.len(), 3, "all three auto_start grains launched");
 
         // Map grain_id → instance_id for assertions.
@@ -753,7 +775,11 @@ grains:
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let pkg = install_app(&db, &tmp, &tmp).unwrap();
-        let err = match launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = match rt.block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner")) {
             Ok(_) => panic!("from: template sibling should be rejected"),
             Err(e) => e,
         };

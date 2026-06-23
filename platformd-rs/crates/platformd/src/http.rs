@@ -1391,7 +1391,9 @@ async fn route_api_apps_launch(
         &pkg,
         &state.data_dir,
         &user.id,
-    ) {
+    )
+    .await
+    {
         Ok(v) => v,
         // `{e:#}` keeps the anyhow context chain — `e.to_string()` shows
         // only the outermost context (e.g. "clone state template ...")
@@ -1574,7 +1576,9 @@ async fn install_and_launch(
         &pkg,
         &state.data_dir,
         &owner_id,
-    ) {
+    )
+    .await
+    {
         Ok(v) => v,
         // `{e:#}` keeps the anyhow context chain.
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),

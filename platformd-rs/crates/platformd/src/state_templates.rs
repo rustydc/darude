@@ -207,7 +207,7 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
     })
     .await;
     if !matches!(sup.status(&id), Some(InstanceStatus::Ready)) {
-        sup.stop_instance(&id);
+        sup.stop_instance(&id).await;
         let _ = sup
             .await_status(&id, BUILD_STOP_TIMEOUT, |s| matches!(s, InstanceStatus::Stopped))
             .await;
@@ -221,7 +221,7 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
     // Stop through the hibernation path (SIGTERM to the grain
     // entrypoint; the sweep escalates a wedged grain to SIGKILL after
     // its grace, which fails the build — never seal an unclean stop).
-    sup.stop_instance(&id);
+    sup.stop_instance(&id).await;
     let stopped = sup
         .await_status(&id, BUILD_STOP_TIMEOUT, |s| matches!(s, InstanceStatus::Stopped))
         .await;
