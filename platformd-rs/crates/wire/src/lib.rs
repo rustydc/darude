@@ -26,9 +26,6 @@ pub mod code_exec_v1_capnp {
 pub mod grist_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
 }
-pub mod hedgedoc_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/hedgedoc_v1_capnp.rs"));
-}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
@@ -124,8 +121,6 @@ pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
 pub const GRIST_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
-pub const HEDGEDOC_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/hedgedoc-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
@@ -214,7 +209,6 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
         compiled!("grist.v1", grist_v1_capnp::grist_v1::Client, GRIST_V1_SCHEMA);
-        compiled!("hedgedoc.v1", hedgedoc_v1_capnp::hedgedoc_v1::Client, HEDGEDOC_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
         compiled!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
         compiled!("miniflux.v1", miniflux_v1_capnp::miniflux_v1::Client, MINIFLUX_V1_SCHEMA);

@@ -25,3 +25,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 # socket.io v4 over a raw WebSocket — we hand-roll the engine.io /
 # socket.io framing (see the `sio` module), so just the WS transport.
 tokio-tungstenite = "0.24"
+
+[build-dependencies]
+capnpc = "0.20"

@@ -43,7 +43,6 @@ pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
 pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::grist_v1_capnp::grist_v1;
-pub use darude_wire::hedgedoc_v1_capnp::hedgedoc_v1;
 pub use darude_wire::change_listener_capnp::{change_listener, subscription};
 pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::byte_writer_capnp::byte_writer;
