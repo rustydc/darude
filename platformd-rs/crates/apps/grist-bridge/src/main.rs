@@ -1342,8 +1342,12 @@ mod tests {
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let (web_id, web_schema) =
                 darude_wire::schema_for_interface("web.fetch.v1").expect("web schema");
-            let (grist_id, grist_schema) =
-                darude_wire::schema_for_interface("grist.v1").expect("grist schema");
+            // grist.v1 lives in this crate now, not compiled into wire. In
+            // production the platform learns it at handshake; register it
+            // here so interface_label resolves it to "grist.v1" too.
+            let grist_id = <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID;
+            let grist_schema = GRIST_V1_SCHEMA;
+            darude_wire::register_schema("grist.v1", grist_id, grist_schema.to_vec());
             // Hooks aren't dispatched in this test; reuse a stub for both.
             let h1: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
             let h2: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
