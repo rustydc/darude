@@ -802,7 +802,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
-            )?,
+            ).await?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
             // so the supervisor's host env doesn't reach the grain.
             Runtime::Bwrap => {
@@ -841,7 +841,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
-            )?,
+            ).await?,
             Runtime::PodmanRunsc => {
                 return Err(anyhow!(
                     "instance {}: compose under gVisor (podman --runtime=runsc) is not yet wired",
@@ -981,7 +981,7 @@ impl Supervisor {
     /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
     /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
     #[allow(clippy::too_many_arguments)]
-    fn build_gvisor_command(
+    async fn build_gvisor_command(
         &self,
         row: &AppInstanceRow,
         command: &[String],
@@ -1013,9 +1013,20 @@ impl Supervisor {
         //    merged-usr symlinks; host /usr + workspace + the grain binary
         //    arrive as bind mounts (mirroring bwrap).
         let (mut spec, overlay) = if let Some(image) = image {
-            let rootfs = self
-                .stage_image_rootfs(image, image_archive)
-                .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+            // Staging (skopeo/umoci) is blocking; offload it so the
+            // single-threaded supervisor runtime stays responsive while a
+            // big image stages on first launch.
+            let rootfs = {
+                let data_dir = self.data_dir.clone();
+                let image = image.to_string();
+                let archive = image_archive.map(|p| p.to_path_buf());
+                tokio::task::spawn_blocking(move || {
+                    Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+                })
+                .await
+                .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+                .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+            };
             let spec = gvisor_oci_spec_image(
                 rootfs,
                 command,
@@ -1183,7 +1194,7 @@ impl Supervisor {
     ///     is non-root, a single-uid user namespace maps container root → the
     ///     host uid (rootless, no newuidmap helper), mirroring runsc `--rootless`.
     #[allow(clippy::too_many_arguments)]
-    fn build_crun_command(
+    async fn build_crun_command(
         &self,
         row: &AppInstanceRow,
         command: &[String],
@@ -1205,13 +1216,32 @@ impl Supervisor {
 
         // Per-instance writable rootfs: reflink-or-copy the shared, digest-
         // verified cache into the bundle so crun has a writable root without
-        // mutating (or overlay-mounting) the cache.
-        let cached = self
-            .stage_image_rootfs(image, image_archive)
-            .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+        // mutating (or overlay-mounting) the cache. The staging (skopeo/umoci)
+        // and the clone are blocking syscalls/subprocesses; run them on the
+        // blocking pool so the single-threaded supervisor runtime keeps
+        // serving other grains (and the readiness timer) while a big image
+        // stages on first launch.
+        let cached = {
+            let data_dir = self.data_dir.clone();
+            let image = image.to_string();
+            let archive = image_archive.map(|p| p.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+            })
+            .await
+            .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+            .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+        };
         let rootfs = bundle.join("rootfs");
-        crate::state_templates::clone_dir(&cached, &rootfs)
-            .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+        tracing::info!(instance = %row.id, "crun: cloning image rootfs into per-instance bundle");
+        {
+            let cached = cached.clone();
+            let rootfs = rootfs.clone();
+            tokio::task::spawn_blocking(move || crate::state_templates::clone_dir(&cached, &rootfs))
+                .await
+                .with_context(|| format!("instance {}: clone image rootfs task", row.id))?
+                .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+        }
 
         let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds, bridged, caps)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
@@ -1295,7 +1325,11 @@ impl Supervisor {
     /// off by default (it gives the control plane ambient egress, outside the
     /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
     /// Mediating that pull through the forward proxy is a follow-up.
-    fn stage_image_rootfs(&self, image: &str, archive: Option<&std::path::Path>) -> Result<PathBuf> {
+    fn stage_image_rootfs(
+        data_dir: &std::path::Path,
+        image: &str,
+        archive: Option<&std::path::Path>,
+    ) -> Result<PathBuf> {
         // The pin (`repo@sha256:…`), if any. Pinned refs cache-hit without
         // staging and are verified on stage. An *un-pinned* ref is allowed only
         // with a local archive (a first-party grain whose binary — hence image
@@ -1303,7 +1337,7 @@ impl Supervisor {
         // pin): the digest is discovered from the staged archive and used as
         // the cache key. A registry pull still requires a pin.
         let pin = image.rsplit_once('@').map(|(_, d)| d);
-        let images_dir = self.data_dir.join("runsc").join("images");
+        let images_dir = data_dir.join("runsc").join("images");
         let cache_for = |digest: &str| -> PathBuf {
             let safe: String = digest
                 .chars()
@@ -1367,6 +1401,7 @@ impl Supervisor {
             }
         };
 
+        tracing::info!(%image, %src, "stage image: skopeo copy (this can take a while on first launch)");
         let st = std::process::Command::new(&skopeo)
             .arg("copy")
             .arg(&src)
@@ -1376,6 +1411,7 @@ impl Supervisor {
         if !st.success() {
             return Err(anyhow!("skopeo copy of {src} failed ({st})"));
         }
+        tracing::info!(%image, "stage image: skopeo copy done");
 
         // The staged image's actual manifest digest. With a pin, verify against
         // it (fail-closed) — so we run exactly the named bytes, the identity an
@@ -1400,6 +1436,7 @@ impl Supervisor {
             return Ok(rootfs);
         }
 
+        tracing::info!(%image, digest = %got, "stage image: umoci unpack");
         let st = std::process::Command::new(&umoci)
             .arg("unpack")
             .arg("--rootless")
@@ -1416,6 +1453,7 @@ impl Supervisor {
         }
         std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
             .with_context(|| "moving unpacked image rootfs into the cache")?;
+        tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }
 
