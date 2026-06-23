@@ -18,10 +18,12 @@
 // denied its instance inputs: a synthetic (never persisted) instance row
 // spawned through the normal supervisor path with every `requires` cap
 // withheld (no grant rows exist for the synthetic id) and egress forced off,
-// run to the normal readiness signal, stopped through the SIGTERM hibernation
-// path, and sealed only after a clean stop. Grains are owner-agnostic
-// platform-wide, so there is no identity to withhold. DARUDE_TEMPLATE_BUILD=1
-// is set (advisory: a script MAY branch on it; never required).
+// run to the normal readiness signal (session.sock — bound last, after the
+// grain's first-boot init), stopped through the SIGTERM hibernation path, and
+// sealed only after a clean stop. Grains are owner-agnostic platform-wide, so
+// there is no identity to withhold. The app runs ONE startup flow and never
+// learns it is a build (docs/grain-init-simplification.md): no
+// DARUDE_TEMPLATE_BUILD env, no provisioning marker.
 //
 // Clone primitive — reflink-or-copy, no filesystem requirement: FICLONE
 // per file where the fs supports it (btrfs/XFS/ZFS: O(metadata)), byte
@@ -39,10 +41,10 @@ use std::time::Duration;
 use crate::supervisor::{AppInstanceRow, InstanceStatus, Supervisor};
 
 /// How long the build may take to reach readiness. Matches the
-/// supervisor's extended template-build readiness deadline (180s —
-/// build-mode entrypoints may defer their readiness socket until
-/// provisioning completes) plus margin — if the readiness probe gave
-/// up, we will too.
+/// supervisor's extended template-build readiness deadline (180s — the
+/// grain binds session.sock only after its first-boot init completes, so
+/// readiness can exceed the normal 30s) plus margin — if the readiness
+/// probe gave up, we will too.
 const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(190);
 
 /// How long a SIGTERM'd build grain gets to exit cleanly. The
@@ -188,54 +190,31 @@ async fn run_build(
     }
 }
 
-/// The provisioning-complete marker a build-mode grain touches under its state
-/// dir once first-boot init is done (migrations, doc/repo creation). Decouples
-/// the seal from http.sock readiness: a grain that serves via the ingress
-/// `port` has its http.sock bound by the platform IMMEDIATELY (before any
-/// post-bind provisioning), so http.sock-readiness would seal too early. The
-/// grain itself signals "done" instead. Removed before the seal so it never
-/// ships inside the template.
-const PROVISIONED_MARKER: &str = ".darude-provisioned";
-
-/// Boot → provisioned-marker → SIGTERM → cleanly stopped, against the synthetic
-/// row. The grain runs with DARUDE_TEMPLATE_BUILD=1; its build-mode start.sh
-/// touches $DARUDE_STATE_DIR/.darude-provisioned when its first-boot init is
-/// complete, then keeps serving until the SIGTERM flushes its datastores.
+/// Boot → readiness → SIGTERM → cleanly stopped, against the synthetic row.
+/// The build is an ORDINARY boot (docs/grain-init-simplification.md): the
+/// grain runs its one startup flow, and binds session.sock (its handshake
+/// listener) LAST, after first-boot init — so readiness is the seal trigger
+/// and "ready" means "fully provisioned." No build-mode env, no marker file.
 async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
     let id = row.id.clone();
-    let marker = PathBuf::from(&row.state_path).join(PROVISIONED_MARKER);
     sup.start_instance(row).await.context("start build grain")?;
 
-    // Wait for the grain to signal provisioning complete (or die / time out).
-    let deadline = tokio::time::Instant::now() + BUILD_READY_TIMEOUT;
-    let provisioned = loop {
-        if marker.exists() {
-            break true;
-        }
-        // await_status doubles as a 250ms poll AND a liveness check: if the
-        // grain exits before signalling, it transitions to Stopped and we fail
-        // fast; otherwise the 250ms timeout is just the poll interval.
-        if sup
-            .await_status(&id, Duration::from_millis(250), |s| {
-                matches!(s, InstanceStatus::Stopped)
-            })
-            .await
-        {
-            break false; // grain exited before signalling provisioning
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break false;
-        }
-    };
-    if !provisioned {
+    // Wait for readiness. The combined Ready-or-Stopped predicate fails fast
+    // if the grain exits before becoming ready (rather than blocking the full
+    // readiness budget); we then read the actual status to tell them apart.
+    sup.await_status(&id, BUILD_READY_TIMEOUT, |s| {
+        matches!(s, InstanceStatus::Ready | InstanceStatus::Stopped)
+    })
+    .await;
+    if !matches!(sup.status(&id), Some(InstanceStatus::Ready)) {
         sup.stop_instance(&id);
         let _ = sup
             .await_status(&id, BUILD_STOP_TIMEOUT, |s| matches!(s, InstanceStatus::Stopped))
             .await;
         sup.discard_instance_state(&id);
         return Err(anyhow!(
-            "build grain never signalled provisioning complete (no {PROVISIONED_MARKER} \
-             under its state dir within {BUILD_READY_TIMEOUT:?})"
+            "build grain never became ready (did not bind session.sock, or exited \
+             first, within {BUILD_READY_TIMEOUT:?})"
         ));
     }
 
@@ -248,8 +227,6 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
         .await;
     let killed = sup.was_sigkilled(&id);
     let clean_exit = sup.last_exit_success(&id);
-    // Don't ship the build-only marker inside the sealed template.
-    let _ = std::fs::remove_file(&marker);
     sup.discard_instance_state(&id);
     if !stopped {
         return Err(anyhow!("build grain did not stop within {BUILD_STOP_TIMEOUT:?}"));

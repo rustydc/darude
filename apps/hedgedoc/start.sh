@@ -43,23 +43,18 @@ STATE_DIR="${DARUDE_STATE_DIR:-/darude/state}"
 mkdir -p "$STATE_DIR/uploads" "$STATE_DIR/tmp"
 export TMPDIR="$STATE_DIR/tmp"   # HedgeDoc's tmpPath defaults to os.tmpdir()
 
-# Session secret: generate once and persist, so cookies survive a
-# restart (an unset secret defaults to a random one each boot, logging
-# everyone out).
-#
-# Template-build mode uses a THROWAWAY secret and never persists it: a
-# session-signing key baked into the state template would be shared by
-# every clone — a cross-grain cookie-forging primitive. Each instance
-# generates its own on first boot instead (docs/grain-templates.md).
-SECRET_FILE="$STATE_DIR/session.secret"
-if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  SESSION_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-else
-  if [ ! -s "$SECRET_FILE" ]; then
-    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
-  fi
-  SESSION_SECRET="$(cat "$SECRET_FILE")"
+# Session secret: per-instance, kept in the RUN dir — never sealed into
+# the state template, so clones don't share a cookie-forging key. The run
+# dir persists per instance (only a fresh clone starts without one), so
+# generate-if-absent lets cookies survive a restart; a clone mints its own
+# on first boot. RUN dir = the dir holding the session socket.
+RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+mkdir -p "$RUN_DIR"
+SECRET_FILE="$RUN_DIR/session.secret"
+if [ ! -s "$SECRET_FILE" ]; then
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
 fi
+SESSION_SECRET="$(cat "$SECRET_FILE")"
 
 # HedgeDoc config (merged after defaults, before env vars). We set the
 # two knobs with no CMD_* env equivalent — the SQLite store and the
@@ -134,21 +129,15 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 
-# Template build (docs/grain-templates.md): the umzug migrations run during
-# app.js boot, so by the time the port is up the home DB is fully provisioned.
-# Signal the package-time build (platformd build-state-template) that it can
-# SIGTERM-seal now; deployment instances clone the sealed template and skip
-# migrations. The marker lives only during the build (it's removed before seal).
-if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  touch "$STATE_DIR/.darude-provisioned"
-fi
-
-# Launch the hedgedoc-bridge sidecar. The port is up by now, so it can
-# mint its connect.sid and open the socket.io connection. It serves the
-# hedgedoc.v1 capnp surface on DARUDE_SESSION_SOCKET, translating capnp
-# calls into OT ops against HedgeDoc's realtime server. Optional — if the
-# binary's missing the editor grain still serves HTTP fine; we just don't
-# provide the capnp surface (so agents can't attach via powerbox-offer).
+# Launch the hedgedoc-bridge sidecar. The umzug migrations ran during
+# app.js boot and the port is up by now, so it can mint its connect.sid
+# and open the socket.io connection. It serves the hedgedoc.v1 capnp
+# surface on DARUDE_SESSION_SOCKET — and because it binds that socket LAST,
+# after migrations, session.sock appearing is the platform's readiness
+# signal AND the template build's seal trigger ("ready" = provisioned), so
+# no separate marker file is needed. Optional — if the binary's missing the
+# editor grain still serves HTTP fine; we just don't provide the capnp
+# surface (so agents can't attach via powerbox-offer).
 BRIDGE="$APP/bin/hedgedoc-bridge"
 if [ -x "$BRIDGE" ]; then
   "$BRIDGE" &
