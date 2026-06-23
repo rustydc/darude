@@ -127,13 +127,14 @@ echo "grist: ready at $(pwd)"
 fi  # end build guard — the image pack below always runs
 
 # --- pack the self-contained OCI image (runtime: image, archive: img.tar) ---
-# The heaviest grain: bundles node AND python3 (+ its stdlib at /usr/lib/python3.11
-# and Grist's formula-sandbox .venv), socat (grist binds http.sock itself — no
-# ingress `port`, so its template-build readiness deferral holds), the built
-# grist-core runtime tree (_build + node_modules + static + sandbox + .venv;
-# the .git clone is excluded), the bridge, bash and busybox. The venv's
-# bin/python3 -> /usr/local/bin/python3 -> /usr/bin/python3.11, recreated via
-# --symlink. No host /usr is bound. img.tar is gitignored.
+# The heaviest grain: bundles node AND python3 (+ its stdlib at
+# /usr/lib/python<ver> and Grist's formula-sandbox .venv), socat (grist binds
+# http.sock itself — no ingress `port`, so its template-build readiness deferral
+# holds), the built grist-core runtime tree (_build + node_modules + static +
+# sandbox + .venv; the .git clone is excluded), the bridge, bash and busybox.
+# The python minor version is derived from the venv (see below), not hardcoded.
+# The venv's bin/python3 -> /usr/local/bin/python3 -> /usr/bin/python<ver>,
+# recreated via --symlink. No host /usr is bound. img.tar is gitignored.
 cd "$SCRIPT_DIR"
 REPO_ROOT="$(cd ../.. && pwd)"
 ( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-grist-bridge )
@@ -142,16 +143,33 @@ GA=( --add "start.sh:/app/start.sh" )
 for d in _build node_modules static sandbox package.json .venv; do
   [ -e "$TARGET/$d" ] && GA+=( --add "$TARGET/$d:/app/dist/grist-core/$d" )
 done
+
+# Bundle the SAME python minor version the formula-sandbox venv was built
+# against — its packages (compiled C extensions) are ABI-locked to that minor
+# (a 3.11 venv won't import under a 3.12 interpreter, and vice versa). Derive it
+# from the venv's interpreter (falling back to the host python3 if there's no
+# venv) instead of hardcoding 3.11, so this builds on any python3 host.
+PYBIN="$TARGET/.venv/bin/python3"; [ -x "$PYBIN" ] || PYBIN="$(command -v python3)"
+PYVER="$("$PYBIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+PYBINPATH="/usr/bin/python$PYVER"
+PYLIBPATH="/usr/lib/python$PYVER"
+[ -x "$PYBINPATH" ] && [ -d "$PYLIBPATH" ] || {
+  echo "grist: need the system python $PYVER ($PYBINPATH + $PYLIBPATH) — the version the" >&2
+  echo "grist: venv was built with — but it's missing. Install python$PYVER." >&2
+  exit 1
+}
+echo "grist: bundling python $PYVER ($PYBINPATH)"
+
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --bin "$(command -v node):/usr/bin/node" \
-  --bin "/usr/bin/python3.11:/usr/bin/python3.11" \
+  --bin "$PYBINPATH:$PYBINPATH" \
   --bin "$(command -v curl):/usr/bin/curl" \
   --bin "$(command -v bash):/bin/bash" \
   --bin "$REPO_ROOT/platformd-rs/target/release/grist-bridge:/app/bin/grist-bridge" \
-  --add "/usr/lib/python3.11:/usr/lib/python3.11" \
+  --add "$PYLIBPATH:$PYLIBPATH" \
   "${GA[@]}" \
-  --symlink "/usr/bin/python3.11:/usr/local/bin/python3" \
-  --symlink "/usr/bin/python3.11:/usr/bin/python3" \
+  --symlink "$PYBINPATH:/usr/local/bin/python3" \
+  --symlink "$PYBINPATH:/usr/bin/python3" \
   --busybox \
   --name "darude.local/grist" \
   --out "img.tar" >/dev/null
