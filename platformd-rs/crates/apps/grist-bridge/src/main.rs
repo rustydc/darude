@@ -38,7 +38,11 @@ use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
-use darude_runtime::grist_v1;
+pub mod grist_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
+}
+use grist_v1_capnp::grist_v1;
+const GRIST_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
@@ -1182,7 +1186,12 @@ fn main() -> Result<()> {
                     let accept: accept_cap::Client =
                         capnp_rpc::new_client(AcceptToolsImpl { inner: inner.clone() });
                     Ok(SessionProvides::new()
-                        .add("grist.v1", grist.into_client_hook())
+                        .add_with_schema(
+                            "grist.v1",
+                            grist.into_client_hook(),
+                            <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                            GRIST_V1_SCHEMA.to_vec(),
+                        )
                         .add("accept_cap.v1", accept.into_client_hook()))
                 })
             });

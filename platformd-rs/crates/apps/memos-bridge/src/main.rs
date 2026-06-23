@@ -17,7 +17,11 @@
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::memos_v1;
+pub mod memos_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/memos_v1_capnp.rs"));
+}
+use memos_v1_capnp::memos_v1;
+const MEMOS_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde::Deserialize;
 use std::rc::Rc;
@@ -423,7 +427,12 @@ fn main() -> Result<()> {
                     };
                     let cap: memos_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new()
-                        .add("memos.v1", cap.into_client_hook()))
+                        .add_with_schema(
+                            "memos.v1",
+                            cap.into_client_hook(),
+                            <memos_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                            MEMOS_V1_SCHEMA.to_vec(),
+                        ))
                 })
             });
         tracing::info!("memos-bridge: ready");

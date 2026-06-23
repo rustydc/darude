@@ -23,32 +23,14 @@ pub mod change_listener_capnp {
 pub mod code_exec_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
 }
-pub mod grist_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
-}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
 pub mod introspectable_capnp {
     include!(concat!(env!("OUT_DIR"), "/introspectable_capnp.rs"));
 }
-pub mod memos_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/memos_v1_capnp.rs"));
-}
-pub mod miniflux_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/miniflux_v1_capnp.rs"));
-}
 pub mod forgejo_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/forgejo_v1_capnp.rs"));
-}
-pub mod nodered_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/nodered_v1_capnp.rs"));
-}
-pub mod photoprism_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/photoprism_v1_capnp.rs"));
-}
-pub mod rustpad_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
 }
 pub mod saver_capnp {
     include!(concat!(env!("OUT_DIR"), "/saver_capnp.rs"));
@@ -86,9 +68,6 @@ pub mod byte_writer_capnp {
 pub mod trigger_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/trigger_v1_capnp.rs"));
 }
-pub mod wave_v1_capnp {
-    include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
-}
 pub mod web_fetch_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/web_fetch_v1_capnp.rs"));
 }
@@ -119,24 +98,12 @@ pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
-pub const GRIST_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
-pub const MEMOS_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
-pub const MINIFLUX_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/miniflux-v1.schema.bin"));
 pub const FORGEJO_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/forgejo-v1.schema.bin"));
-pub const NODERED_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
-pub const PHOTOPRISM_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
-pub const RUSTPAD_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 pub const SAVER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/saver.schema.bin"));
 pub const SCHEDULE_V1_SCHEMA: &[u8] =
@@ -157,8 +124,6 @@ pub const BYTE_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/byte-writer.schema.bin"));
 pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
-pub const WAVE_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
@@ -208,21 +173,14 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
-        compiled!("grist.v1", grist_v1_capnp::grist_v1::Client, GRIST_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
-        compiled!("memos.v1", memos_v1_capnp::memos_v1::Client, MEMOS_V1_SCHEMA);
-        compiled!("miniflux.v1", miniflux_v1_capnp::miniflux_v1::Client, MINIFLUX_V1_SCHEMA);
         compiled!("forgejo.v1", forgejo_v1_capnp::forgejo_v1::Client, FORGEJO_V1_SCHEMA);
-        compiled!("nodered.v1", nodered_v1_capnp::nodered_v1::Client, NODERED_V1_SCHEMA);
-        compiled!("photoprism.v1", photoprism_v1_capnp::photoprism_v1::Client, PHOTOPRISM_V1_SCHEMA);
-        compiled!("rustpad.v1", rustpad_v1_capnp::rustpad_v1::Client, RUSTPAD_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
         compiled!("schedule.v1", schedule_v1_capnp::schedule::Client, SCHEDULE_V1_SCHEMA);
         compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
         compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
-        compiled!("wave.v1", wave_v1_capnp::wave_v1::Client, WAVE_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
@@ -250,12 +208,8 @@ pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])>
 const PLATFORM_SEEDED: &[&str] = &[
     "accept_cap.v1",
     "change_listener.v1",
-    "grist.v1",
     "llm.chat.v1",
-    "memos.v1",
-    "miniflux.v1",
     "forgejo.v1",
-    "nodered.v1",
     "saver.v1",
     "deliver.v1",
     "schedule.v1",

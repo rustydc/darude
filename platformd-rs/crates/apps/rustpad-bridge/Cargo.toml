@@ -27,3 +27,6 @@ tokio-tungstenite = "0.24"
 # Edit messages are wire-compatible.
 operational-transform = { version = "0.6", features = ["serde"] }
 regex = "1.10"
+
+[build-dependencies]
+capnpc = "0.20"

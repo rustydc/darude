@@ -20,7 +20,11 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_wire::wave_v1_capnp::wave_v1;
+pub mod wave_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
+}
+use wave_v1_capnp::wave_v1;
+const WAVE_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 use futures::StreamExt;
 use serde::Deserialize;
 use std::rc::Rc;
@@ -887,7 +891,12 @@ fn main() -> Result<()> {
                         participant,
                     };
                     let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new().add("wave.v1", cap.into_client_hook()))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "wave.v1",
+                        cap.into_client_hook(),
+                        <wave_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        WAVE_V1_SCHEMA.to_vec(),
+                    ))
                 })
             });
         tracing::info!("wave-bridge: ready");
