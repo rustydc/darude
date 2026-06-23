@@ -288,45 +288,34 @@ fi
 # llm.chat.v1 grain into the router's `providers` slot
 # (POST /api/powerbox/offer with slot:"providers").
 
-# --- 6.5 demo service account: Jarvis --------------------------------
-# Create an agent principal and launch a chat grain bound to it — the
-# grain ACTS AS @jarvis. The chat's llm requirement is wired to the
-# agent cluster's enforcer (already running; no extra grain, and the
-# chat works as soon as the provider has a key). Beyond that wiring
-# jarvis starts with no authority: share grains with @jarvis
+# --- 6.5 service account: TARS ---------------------------------------
+# Bind a service account to the agent cluster's own chat grain so that
+# chat ACTS AS @tars. The chat is already wired to the cluster
+# (chat → enforcer → router → providers) and already has its tool caps
+# in hand, so there's no second chat grain to launch — we just rename
+# the agent chat to "TARS" and bind the principal to it. Beyond that
+# wiring @tars starts with no authority: share grains with @tars
 # (instances tab → share → to user or agent) and they're delivered to
-# the chat as caps, chained under the share and attributed to jarvis.
+# the chat as caps, chained under the share and attributed to tars.
 # Sever from the agents tab.
-JARVIS_ID=""
-JARVIS_CHAT_ID=""
-JARVIS_ID=$(api -X POST -H 'content-type: application/json' \
-  --data '{"handle":"jarvis","displayName":"Jarvis"}' \
+TARS_ID=""
+TARS_ID=$(api -X POST -H 'content-type: application/json' \
+  --data '{"handle":"tars","displayName":"TARS"}' \
   "$BASE/api/service-accounts" 2>/dev/null | jq_py "
 try: print(json.load(sys.stdin)['serviceAccount']['id'])
 except Exception: print('')" || true)
-if [ -n "$JARVIS_ID" ]; then
-  CHAT_PKG=$(pkg_for basic-chat)
-  ENFORCER_ID=$(agent_grain enforcer)
-  if [ -n "$CHAT_PKG" ] && [ -n "$ENFORCER_ID" ]; then
-    JARVIS_CHAT_ID=$(api -X POST -H 'content-type: application/json' \
-      --data "{\"name\":\"Jarvis chat\",\"requiresBindings\":{\"llm\":\"$ENFORCER_ID\"}}" \
-      "$BASE/api/apps/$CHAT_PKG/launch" 2>/dev/null | jq_py "
-try: print(json.load(sys.stdin).get('instanceId',''))
-except Exception: print('')" || true)
-  fi
-  if [ -n "$JARVIS_CHAT_ID" ]; then
-    if api -X POST -H 'content-type: application/json' \
-        --data "{\"instanceId\":\"$JARVIS_CHAT_ID\"}" \
-        "$BASE/api/service-accounts/$JARVIS_ID/bind" >/dev/null; then
-      echo "dev-setup: created @jarvis; 'Jarvis chat' acts as it"
-    else
-      echo "dev-setup: WARN — could not bind Jarvis chat to @jarvis" >&2
-    fi
+if [ -n "$TARS_ID" ] && [ -n "$CHAT_ID" ]; then
+  api -X POST -H 'content-type: application/json' --data '{"name":"TARS"}' \
+    "$BASE/api/instances/$CHAT_ID/rename" >/dev/null || true
+  if api -X POST -H 'content-type: application/json' \
+      --data "{\"instanceId\":\"$CHAT_ID\"}" \
+      "$BASE/api/service-accounts/$TARS_ID/bind" >/dev/null; then
+    echo "dev-setup: created @tars; the agent chat acts as it"
   else
-    echo "dev-setup: WARN — could not launch a chat grain for @jarvis" >&2
+    echo "dev-setup: WARN — could not bind the agent chat to @tars" >&2
   fi
 else
-  echo "dev-setup: WARN — could not create @jarvis" >&2
+  echo "dev-setup: WARN — could not create @tars" >&2
 fi
 
 # --- 7. summary ------------------------------------------------------
@@ -340,19 +329,18 @@ cat <<EOF
   Login:   $BASE/login   ($ADMIN_HANDLE / $ADMIN_PASSWORD)
 
   Grains:
-    agent chat        $BASE/app/$CHAT_ID/
+    TARS chat         $BASE/app/$CHAT_ID/
 EOF
-[ -n "$JARVIS_CHAT_ID" ] && echo "    Jarvis chat       $BASE/app/$JARVIS_CHAT_ID/"
 [ -n "$PROVIDER_ID" ]  && echo "    OpenAI key UI      $BASE/app/$PROVIDER_ID/"
 cat <<EOF
 
   Keys set: OpenAI=$OK_OPENAI  Anthropic=$OK_ANTHROPIC  Brave=$OK_BRAVE
 EOF
-[ -n "$JARVIS_ID" ] && cat <<EOF
+[ -n "$TARS_ID" ] && cat <<EOF
 
-  Agent:   @jarvis — embodied by 'Jarvis chat' (shell -> agents tab).
-           Share any grain with @jarvis and it's delivered to the chat
-           as a cap, attributed to jarvis; sever the share (or
+  Agent:   @tars — embodied by the agent chat (shell -> agents tab).
+           Share any grain with @tars and it's delivered to the chat
+           as a cap, attributed to tars; sever the share (or
            unbind/suspend) and it dies.
 EOF
 cat <<EOF
