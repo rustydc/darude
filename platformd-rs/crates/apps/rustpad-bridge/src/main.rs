@@ -40,7 +40,11 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
-use darude_wire::rustpad_v1_capnp::rustpad_v1;
+pub mod rustpad_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
+}
+use rustpad_v1_capnp::rustpad_v1;
+const RUSTPAD_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustpad-v1.schema.bin"));
 use darude_wire::text_writer_capnp::text_writer;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
@@ -1361,7 +1365,12 @@ fn main() -> Result<()> {
                     let cap = RustpadCap::new(session);
                     let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
                     Ok(SessionProvides::new()
-                        .add("rustpad.v1", client.into_client_hook()))
+                        .add_with_schema(
+                            "rustpad.v1",
+                            client.into_client_hook(),
+                            <rustpad_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                            RUSTPAD_V1_SCHEMA.to_vec(),
+                        ))
                 })
             });
         tokio::task::spawn_local(async move {

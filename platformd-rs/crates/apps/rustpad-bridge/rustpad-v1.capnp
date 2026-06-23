@@ -33,9 +33,9 @@
 # cursor-mutating call, shown after each subsequent call, hidden
 # again after 30s of cap silence. Purely behavior — no API surface.
 
-using TextWriter = import "text-writer.capnp".TextWriter;
-using ChangeListener = import "change-listener.capnp".ChangeListener;
-using ChangeSubscription = import "change-listener.capnp".Subscription;
+using TextWriter = import "/text-writer.capnp".TextWriter;
+using ChangeListener = import "/change-listener.capnp".ChangeListener;
+using ChangeSubscription = import "/change-listener.capnp".Subscription;
 
 interface RustpadV1 {
 

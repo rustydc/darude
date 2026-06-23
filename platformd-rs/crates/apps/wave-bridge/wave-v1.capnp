@@ -14,9 +14,9 @@
 # bridge returns a wave.v1 cap whose participant is the principal's
 # username.
 
-using TextWriter = import "text-writer.capnp".TextWriter;
-using ChangeListener = import "change-listener.capnp".ChangeListener;
-using ChangeSubscription = import "change-listener.capnp".Subscription;
+using TextWriter = import "/text-writer.capnp".TextWriter;
+using ChangeListener = import "/change-listener.capnp".ChangeListener;
+using ChangeSubscription = import "/change-listener.capnp".Subscription;
 
 interface WaveV1 {
   search     @0 (req :SearchRequest)     -> (resp :SearchResponse);

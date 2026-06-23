@@ -20,9 +20,9 @@
 # principal's display name, advertised to HedgeDoc so the agent shows up
 # as a named collaborator in the editor's user list.
 
-using TextWriter = import "text-writer.capnp".TextWriter;
-using ChangeListener = import "change-listener.capnp".ChangeListener;
-using ChangeSubscription = import "change-listener.capnp".Subscription;
+using TextWriter = import "/text-writer.capnp".TextWriter;
+using ChangeListener = import "/change-listener.capnp".ChangeListener;
+using ChangeSubscription = import "/change-listener.capnp".Subscription;
 
 interface HedgedocV1 {
 

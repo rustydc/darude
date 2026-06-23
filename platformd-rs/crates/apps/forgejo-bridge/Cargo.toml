@@ -10,6 +10,7 @@ name = "forgejo-bridge"
 path = "src/main.rs"
 
 [dependencies]
+darude-forgejo-git-shim = { path = "../forgejo-git-shim" }
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
 capnp.workspace = true

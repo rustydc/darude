@@ -32,7 +32,11 @@ use capnp_rpc::pry;
 use darude_runtime::accept_cap;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
-use darude_runtime::nodered_v1;
+pub mod nodered_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/nodered_v1_capnp.rs"));
+}
+use nodered_v1_capnp::nodered_v1;
+const NODERED_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use serde::Deserialize;
@@ -668,7 +672,12 @@ fn main() -> Result<()> {
                     let accept: accept_cap::Client =
                         capnp_rpc::new_client(AcceptToolsImpl { inner: inner.clone() });
                     Ok(SessionProvides::new()
-                        .add("nodered.v1", cap.into_client_hook())
+                        .add_with_schema(
+                            "nodered.v1",
+                            cap.into_client_hook(),
+                            <nodered_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                            NODERED_V1_SCHEMA.to_vec(),
+                        )
                         .add("accept_cap.v1", accept.into_client_hook()))
                 })
             });

@@ -14,7 +14,7 @@
 # `includeOthers` is set. PRIVATE memos are only visible to their
 # creator.
 
-using ChangeSubscription = import "change-listener.capnp".Subscription;
+using ChangeSubscription = import "/change-listener.capnp".Subscription;
 
 interface MemosV1 {
   # === Reads ===

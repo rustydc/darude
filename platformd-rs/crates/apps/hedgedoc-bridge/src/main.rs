@@ -34,7 +34,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{change_listener, hedgedoc_v1, subscription, text_writer};
+use darude_runtime::{change_listener, subscription, text_writer};
+// hedgedoc.v1 is THIS bridge's own interface (not in darude_wire). build.rs
+// generates its types here from hedgedoc-v1.capnp, with the shared
+// text-writer/change-listener types resolved to darude_wire via crate_provides.
+pub mod hedgedoc_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/hedgedoc_v1_capnp.rs"));
+}
+use hedgedoc_v1_capnp::hedgedoc_v1;
+// The self-contained CGR bytes the bridge ships as OpaqueCap.schema at
+// handshake, so the platform learns hedgedoc.v1 at runtime (persist + rehydrate)
+// without compiling it in.
+const HEDGEDOC_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hedgedoc-v1.schema.bin"));
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -1178,7 +1189,12 @@ fn main() -> Result<()> {
                         .map_err(|e| anyhow!("open hedgedoc session: {e}"))?;
                     let cap = HedgedocCap { session };
                     let client: hedgedoc_v1::Client = capnp_rpc::new_client(cap);
-                    Ok(SessionProvides::new().add("hedgedoc.v1", client.into_client_hook()))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "hedgedoc.v1",
+                        client.into_client_hook(),
+                        <hedgedoc_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        HEDGEDOC_V1_SCHEMA.to_vec(),
+                    ))
                 })
             });
         tokio::task::spawn_local(async move {

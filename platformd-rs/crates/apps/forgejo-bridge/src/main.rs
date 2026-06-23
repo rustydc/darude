@@ -30,7 +30,9 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::forgejo_v1;
+// forgejo.v1 lives in the shared forgejo-git-shim crate (the bridge + the
+// git-shim + workspace-init all link it), not in darude_wire.
+use darude_forgejo_git_shim::{forgejo_v1, FORGEJO_V1_SCHEMA};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -1186,7 +1188,12 @@ fn main() -> Result<()> {
                         can_write,
                     };
                     let cap: forgejo_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new().add("forgejo.v1", cap.into_client_hook()))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "forgejo.v1",
+                        cap.into_client_hook(),
+                        <forgejo_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        FORGEJO_V1_SCHEMA.to_vec(),
+                    ))
                 })
             });
         serve_sessions(factory)

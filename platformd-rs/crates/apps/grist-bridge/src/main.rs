@@ -38,7 +38,11 @@ use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
-use darude_runtime::grist_v1;
+pub mod grist_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grist_v1_capnp.rs"));
+}
+use grist_v1_capnp::grist_v1;
+const GRIST_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
@@ -1182,7 +1186,12 @@ fn main() -> Result<()> {
                     let accept: accept_cap::Client =
                         capnp_rpc::new_client(AcceptToolsImpl { inner: inner.clone() });
                     Ok(SessionProvides::new()
-                        .add("grist.v1", grist.into_client_hook())
+                        .add_with_schema(
+                            "grist.v1",
+                            grist.into_client_hook(),
+                            <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                            GRIST_V1_SCHEMA.to_vec(),
+                        )
                         .add("accept_cap.v1", accept.into_client_hook()))
                 })
             });
@@ -1333,8 +1342,12 @@ mod tests {
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let (web_id, web_schema) =
                 darude_wire::schema_for_interface("web.fetch.v1").expect("web schema");
-            let (grist_id, grist_schema) =
-                darude_wire::schema_for_interface("grist.v1").expect("grist schema");
+            // grist.v1 lives in this crate now, not compiled into wire. In
+            // production the platform learns it at handshake; register it
+            // here so interface_label resolves it to "grist.v1" too.
+            let grist_id = <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID;
+            let grist_schema = GRIST_V1_SCHEMA;
+            darude_wire::register_schema("grist.v1", grist_id, grist_schema.to_vec());
             // Hooks aren't dispatched in this test; reuse a stub for both.
             let h1: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
             let h2: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);

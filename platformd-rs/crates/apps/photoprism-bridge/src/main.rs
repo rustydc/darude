@@ -26,7 +26,11 @@ use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use capnp::capability::Promise;
 use capnp_rpc::pry;
-use darude_runtime::photoprism_v1;
+pub mod photoprism_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/photoprism_v1_capnp.rs"));
+}
+use photoprism_v1_capnp::photoprism_v1;
+const PHOTOPRISM_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -757,7 +761,12 @@ fn main() -> Result<()> {
                     let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
                     let bridge = PhotoprismBridge { inner: inner.clone(), can_write };
                     let cap: photoprism_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new().add("photoprism.v1", cap.into_client_hook()))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "photoprism.v1",
+                        cap.into_client_hook(),
+                        <photoprism_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        PHOTOPRISM_V1_SCHEMA.to_vec(),
+                    ))
                 })
             });
         tracing::info!("photoprism-bridge: ready");
