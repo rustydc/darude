@@ -3,11 +3,15 @@
 [Outline](https://github.com/outline/outline) — team knowledge base / wiki —
 packaged as a **single multi-user workspace grain**.
 
-> **Status: de-risking spike.** The datastore strategy (PGlite for Postgres,
-> ephemeral Redis) and the trusted-header auth plugin are implemented. The
-> highest-risk unknown — whether Outline's migrations survive PGlite — has been
-> validated (see [Spike results](#spike-results)). The image build (`fetch.sh`
-> steps 4–6) is scaffolded but not yet run end-to-end.
+> **Status: de-risking spike — Postgres approach REJECTED.** The trusted-header
+> auth (multi-user + roles + auto-login) and ephemeral-Redis decisions stand,
+> but the PGlite-over-`pglite-socket` Postgres strategy was **empirically ruled
+> out**: PGlite holds Outline's schema fine, but the `pglite-socket` wire bridge
+> cannot serve Sequelize's connection workload. **Recommendation: use a bundled
+> Postgres (the miniflux pattern) instead.** See [Spike results](#spike-results)
+> for the root cause. The `pglite-server.mjs` shim and the `DATABASE_URL` wiring
+> in `start.sh` are left in place as the record of what was tried, but are **not
+> a working configuration**.
 
 ## Grain scope: per-workspace, multi-user
 
@@ -26,13 +30,15 @@ per-grain here:
 
 | Dependency | Approach | Why |
 |---|---|---|
-| Postgres | embedded **PGlite** (WASM) over loopback via `pglite-socket` | no bundled PG server; gVisor-friendly (no fork-per-conn / shared mem); near-instant wake; data sealed into the template |
+| Postgres | ~~embedded PGlite over `pglite-socket`~~ **→ use bundled Postgres** | PGlite itself works, but its wire bridge can't carry Sequelize (see results); fall back to the miniflux bundled-PG pattern |
 | Redis | **ephemeral** redis, persistence off, in `run/` | Outline uses Redis only for the Bull queue + websocket/collab pub-sub — never a source of truth (Postgres is). Wiping it costs only in-flight background jobs. Not templated. |
 | S3 | local filesystem (`FILE_STORAGE=local`) rooted in `state/` | same as hedgedoc uploads |
 
-`pglite-socket` multiplexes Outline's connection pool over PGlite's single
-backend through a serialized query queue, so the pool connects normally; the only
-ceiling is serialized throughput, never a connection count.
+> **This Postgres approach did not survive the spike** — `pglite-socket`'s
+> multiplexer claims to serialize a pool over PGlite's single backend, but in
+> practice it terminates the connection whenever one client is mid-transaction
+> while another queries (see Spike results). Kept here only to document intent;
+> the working choice is a bundled Postgres.
 
 ### `state/` vs `run/`
 - **`state/`** (sealed into template): `pgdata/` (PGlite data — schema +
@@ -69,16 +75,46 @@ never sees a login page and asset/XHR requests don't loop.
 
 ## Spike results
 
-- **PGlite ✕ Outline migrations — PASSED.** PGlite ships the exact contrib
-  extensions Outline's migrations need — `uuid_ossp`, `pg_trgm`, **`unaccent`**
-  — loaded at instantiation in `pglite-server.mjs`. A direct probe confirmed
-  `CREATE EXTENSION` for all three, a GIN trigram index, the plpgsql `tsvector`
-  search trigger (unaccent applied correctly: `Café résumé` → `'cafe' 'resum'`),
-  and `CREATE INDEX CONCURRENTLY` (accepted, no-op under the single backend) all
-  succeed. This clears the #1 risk that earlier desk research flagged as a
-  blocker.
-- Outline **v1.8.1**, Node 22, Yarn 4.11. `db:migrate` resolves the no-SSL
-  config block via `NODE_ENV=production-ssl-disabled`. 291 migrations.
+Outline **v1.8.1**, Node 22, Yarn 4.11, 291 migrations (`NODE_ENV=production-ssl-disabled`).
+
+**1. PGlite itself — PASSES everything Outline needs.**
+- Ships the exact contrib extensions (`uuid_ossp`, `pg_trgm`, **`unaccent`** —
+  earlier desk research wrongly called `unaccent` a blocker), loaded at
+  instantiation in `pglite-server.mjs`.
+- Direct probe: `CREATE EXTENSION` ×3, GIN trigram index, the plpgsql `tsvector`
+  trigger (unaccent applied: `Café résumé` → `'cafe' 'resum'`), and
+  `CREATE INDEX CONCURRENTLY` all succeed.
+- The specific migration that later wedged over the wire (`user-authentication-
+  expires-at`) runs in **14 ms against the real persisted schema via PGlite's JS
+  API**. PGlite is not the problem.
+
+**2. `pglite-socket` 0.2.5 — the wire bridge FAILS under Sequelize.**
+- Running the real chain through `sequelize db:migrate` over the socket
+  deterministically dies at **migration 129** with `Connection terminated
+  unexpectedly` (every run, same point).
+- Not the SQL, not pool tuning, not a version mismatch (socket 0.2.5
+  peer-depends on pglite exactly 0.5.3, which is installed), not cumulative
+  session state (a fresh server resumed from `SequelizeMeta` re-dies immediately).
+- **Root cause, reduced to ~15 lines:** two client connections where one holds
+  an open transaction and the other runs *any* query → the connection is
+  terminated. This is `pglite-socket`'s own documented caveat ("prevent
+  interleaving messages while a client is mid-transaction"), and its multiplexer
+  doesn't actually prevent it — it dies. Sequelize **requires** ≥2 pooled
+  connections and uses transactions, so there is **no pool size that works**:
+  `pool.max=1` deadlocks (Sequelize needs a second connection for the managed
+  transaction), `pool.max≥2` wedges on the interleave.
+
+Minimal repro (`scratchpad/pglite-probe/concur.mjs`): open two `pg` clients to a
+`PGLiteSocketServer`; `A: START TRANSACTION` then `A: ALTER …` (uncommitted);
+`B: SELECT …` → `Connection terminated unexpectedly`.
+
+**Verdict:** PGlite holds Outline's schema perfectly, but `pglite-socket` cannot
+serve a pooled, transactional client like Sequelize — so it can't carry Outline's
+migrations *or* its runtime. **Use a bundled Postgres** (miniflux's pattern:
+in-grain `initdb` + loopback unix socket, `setpriv` privilege drop under gVisor,
+data + the migrated schema sealed into the template). This is heavier per grain
+than the PGlite dream, but it's the proven path. Reconsider PGlite-over-socket
+only if `pglite-socket` ships transaction-aware multiplexing upstream.
 
 ## Known follow-ups (out of spike scope)
 

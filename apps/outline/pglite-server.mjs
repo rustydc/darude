@@ -1,5 +1,12 @@
 // PGlite-backed Postgres for the Outline grain.
 //
+// !!! SPIKE RESULT — NOT A WORKING CONFIG. PGlite itself holds Outline's full
+// schema (verified via the JS API), but the pglite-socket wire bridge (0.2.5)
+// terminates a connection whenever another connection is mid-transaction, which
+// Sequelize's pool triggers constantly — so this cannot carry Outline's
+// migrations or runtime. Kept as the record of what was tried. The working path
+// is a bundled Postgres (miniflux pattern). See apps/outline/README.md.
+//
 // Outline is Postgres-only (Sequelize + the `pg` driver). Rather than bundle a
 // full PostgreSQL server per grain (a heavyweight, fork-per-connection, shared-
 // memory process that is a poor fit for the gVisor default tier), we run an

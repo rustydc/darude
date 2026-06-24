@@ -16,9 +16,12 @@ version: 1.8.1
 # therefore signaled by the HTTP socket appearing, not session.sock.
 #
 # Datastore shape (the point of the spike):
-#   - Postgres: an embedded PGlite (WASM Postgres) exposed on loopback 5432 via
-#     pglite-socket — no bundled PostgreSQL server. Data under state/, sealed
-#     into the template. See pglite-server.mjs.
+#   - Postgres: SPIKE RESULT — the PGlite-over-pglite-socket approach below was
+#     RULED OUT (pglite-socket terminates a connection whenever another is
+#     mid-transaction; Sequelize's pool hits this constantly — see README "Spike
+#     results"). The working path is a BUNDLED Postgres (miniflux pattern). The
+#     pglite-socket wiring is left as the record of what was tried, NOT a working
+#     config. See pglite-server.mjs.
 #   - Redis: EPHEMERAL. Outline needs Redis for its Bull queue + websocket/collab
 #     pub-sub, but none of it is a source of truth (Postgres is). We run a redis
 #     with persistence off under run/ — quick startup, never templated, wiped on
