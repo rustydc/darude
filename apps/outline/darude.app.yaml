@@ -11,17 +11,19 @@ version: 1.8.1
 # first sight. This is the grist/forgejo forward-auth pattern lifted to
 # workspace granularity.
 #
-# SPIKE STATUS: this is a de-risking spike. It serves only the HTTP UI — there
-# is intentionally NO `provides:` (no outline.v1 capnp bridge yet). Readiness is
-# therefore signaled by the HTTP socket appearing, not session.sock.
+# STATUS: spike. It serves only the HTTP UI — there is intentionally NO
+# `provides:` (no outline.v1 capnp bridge yet), so readiness is signaled by the
+# HTTP socket appearing, not session.sock. The build steps in fetch.sh (a full
+# yarn build of Outline) have not been run end-to-end yet.
 #
-# Datastore shape (the point of the spike):
-#   - Postgres: SPIKE RESULT — the PGlite-over-pglite-socket approach below was
-#     RULED OUT (pglite-socket terminates a connection whenever another is
-#     mid-transaction; Sequelize's pool hits this constantly — see README "Spike
-#     results"). The working path is a BUNDLED Postgres (miniflux pattern). The
-#     pglite-socket wiring is left as the record of what was tried, NOT a working
-#     config. See pglite-server.mjs.
+# Datastore shape:
+#   - Postgres: a BUNDLED PostgreSQL server (the miniflux pattern: in-grain
+#     initdb + a loopback unix socket under state/, with the contrib extensions
+#     Outline needs — uuid-ossp, pg_trgm, unaccent). This replaces the original
+#     PGlite-over-pglite-socket idea, which the spike RULED OUT: pglite-socket
+#     kills a second connection brought up while the first holds a transaction,
+#     which Sequelize's pool triggers constantly (see README "Spike results" +
+#     pglite-socket-repro.mjs).
 #   - Redis: EPHEMERAL. Outline needs Redis for its Bull queue + websocket/collab
 #     pub-sub, but none of it is a source of truth (Postgres is). We run a redis
 #     with persistence off under run/ — quick startup, never templated, wiped on
@@ -33,16 +35,19 @@ version: 1.8.1
 # find-or-creates the matching Outline user in the single team. No SSO env is
 # set, so no real provider loads.
 
-# Pre-built state (PGlite data dir: schema + migrations) sealed at package-build
-# time and cloned per instance, so deployment instances skip the migration chain.
-# Per-instance secrets (SECRET_KEY/UTILS_SECRET, the redis socket) live in run/,
-# never sealed. See docs/grain-templates.md.
-template: template
+# No state template yet. A template seals when the grain reaches Ready, but a
+# no-`provides` grain's readiness is http.sock — bound EARLY by the ingress
+# bridge, before migrations finish — so a seal would capture a half-migrated DB.
+# The other bundled-PG ports seal correctly only because their capnp bridge binds
+# session.sock LAST (post-provisioning). Add `template:` once the outline.v1
+# bridge lands; until then each instance cold-boots initdb + migrations.
 
 # A self-contained OCI image (runtime: image), built daemonlessly by fetch.sh ->
-# scripts/pack-app-image.sh: the node binary, Outline's built tree + node_modules
-# (incl. @electric-sql/pglite + pglite-socket), a static redis-server, bash and
-# busybox. Nothing is bound from the host.
+# scripts/pack-app-image.sh: a whole PostgreSQL server (binaries + pkglibdir
+# contrib modules + share dir + zoneinfo), the node binary, Outline's built tree
+# + node_modules, a redis-server, setpriv (uid-0 -> 999 drop Postgres requires),
+# bash and busybox. A baked /etc/passwd gives uid 999 a real entry. Nothing is
+# bound from the host.
 runtime:
   type: image
   image: "darude.local/outline"
@@ -52,6 +57,16 @@ runtime:
   # bridge binds $DARUDE_HTTP_SOCKET and forwards to it (websocket upgrades for
   # the realtime/collab transport included) — no socat, no /sbin/ip.
   port: 3000
+
+# PostgreSQL refuses euid 0, but a grain starts as uid 0 with an empty cap set,
+# so start.sh can't setpriv down without CAP_SETUID/SETGID — and Postgres' data
+# dir must be OWNED by the drop-target uid 999, so start.sh chowns it (CAP_CHOWN).
+# Under gVisor the sandbox is the boundary; these only let the grain switch uids /
+# reown files WITHIN its own sandbox, never a host escape. (Same as miniflux.)
+caps:
+  - CAP_SETUID
+  - CAP_SETGID
+  - CAP_CHOWN
 
 routes:
   - path: /

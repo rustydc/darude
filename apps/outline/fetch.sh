@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Build the Outline grain image: fetch upstream, graft in the proxy-auth plugin
-# + the PGlite Postgres shim, build, and pack a self-contained OCI image.
+# + the auto-login redirect, build, and pack a self-contained OCI image that
+# bundles a whole PostgreSQL server (the miniflux pattern), node, Outline's built
+# tree, and an ephemeral redis.
 #
-# SPIKE NOTE: Outline is a large yarn/TypeScript app. This script is the
-# productionization path; the empirically-validated core of the spike is the
-# PGlite migration run (see README "Spike results"). Steps marked [unvalidated]
-# below are written by analogy to the other Node ports (hedgedoc) and have not
-# been run end-to-end in the spike environment.
+# SPIKE NOTE: Outline is a large yarn/TypeScript app. The build steps (4) are
+# heavy and were not run end-to-end in the constrained spike environment (the
+# yarn install repeatedly got connections reset by the egress proxy); the
+# datastore + auth design is what the spike validated. Run this where npm/yarn
+# egress is reliable.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -18,9 +20,8 @@ SRC="dist/outline-src"
 UPSTREAM_REPO="outline/outline"
 
 # --- 1. fetch upstream -------------------------------------------------------
-# NB: in the locked-down build/egress environment the git smart-protocol is
-# policy-denied (403), but the codeload release tarball is allowed. So we fetch
-# a pinned release tarball rather than `git clone`.
+# The git smart-protocol is policy-denied in the locked-down build env (403),
+# but the codeload release tarball is allowed — fetch a pinned release tarball.
 if [ -d "$SRC" ] && [ -z "${OUTLINE_CLEAN:-}" ]; then
   echo "outline: $SRC present (re-run with OUTLINE_CLEAN=1 to refetch)."
 else
@@ -30,69 +31,89 @@ else
     | tar xz -C "$SRC" --strip-components=1
 fi
 
-# --- 2. graft the proxy-auth plugin -----------------------------------------
-# A first-class Outline plugin (Hook.AuthProvider); see plugin/proxy. Copied in,
-# not patched, so it survives upstream bumps cleanly.
+# --- 2. graft the proxy-auth plugin + auto-login -----------------------------
 echo "outline: installing proxy-auth plugin..."
 rm -rf "$SRC/plugins/proxy"
 cp -r plugin/proxy "$SRC/plugins/proxy"
-
-# --- 2b. inject the auto-login redirect -------------------------------------
-# Outline has no middleware Hook, so the provider alone leaves the user on the
-# login page. This marker-guarded injector adds a redirect to /auth/proxy for
-# header-authenticated requests with no session cookie. Idempotent.
 echo "outline: injecting auto-login redirect..."
 node patches/0001-proxy-autologin.mjs "$SRC/server/routes/index.ts"
 
-# --- 3. graft the PGlite Postgres shim + deps -------------------------------
-cp pglite-server.mjs "$SRC/pglite-server.mjs"
-
-# --- 4. build [unvalidated] --------------------------------------------------
-# Outline pins Yarn 4 via corepack; node-modules linker.
+# --- 3. build [heavy; see SPIKE NOTE] ----------------------------------------
 export COREPACK_NPM_REGISTRY="${COREPACK_NPM_REGISTRY:-https://registry.npmjs.org}"
 # Throttle network concurrency — the default storm gets connections reset behind
-# the egress proxy.
-export YARN_NETWORK_CONCURRENCY="${YARN_NETWORK_CONCURRENCY:-2}"
-export YARN_HTTP_RETRY="${YARN_HTTP_RETRY:-8}"
-export YARN_HTTP_TIMEOUT="${YARN_HTTP_TIMEOUT:-600000}"
+# an egress proxy. Fail-fast per socket + many retries beats a long per-hang stall.
+export YARN_NETWORK_CONCURRENCY="${YARN_NETWORK_CONCURRENCY:-4}"
+export YARN_HTTP_RETRY="${YARN_HTTP_RETRY:-20}"
+export YARN_HTTP_TIMEOUT="${YARN_HTTP_TIMEOUT:-60000}"
 ( cd "$SRC"
   corepack enable 2>/dev/null || true
   corepack prepare yarn@4.11.0 --activate
   yarn install
-  # PGlite + the wire-protocol socket server, used by pglite-server.mjs.
-  yarn add @electric-sql/pglite@^0.5 @electric-sql/pglite-socket@^0.2
   yarn build
 )
+# .sequelizerc loads @dotenvx/dotenvx from .env; the image rootfs is read-only at
+# runtime, and all config arrives via start.sh's env, so ship an empty .env to
+# keep dotenvx quiet (it warns on a missing file). Real config never lives here.
+: > "$SRC/.env"
 
-# --- 5. pack the OCI image [unvalidated] ------------------------------------
-# Bundle: node, a static redis-server, Outline's built tree + node_modules +
-# server sources needed by the sequelize migrate (server/migrations,
-# server/config, .sequelizerc), pglite-server.mjs, start.sh, busybox.
+# --- 4. resolve the bundled PostgreSQL artifacts -----------------------------
+# Bundle the five server binaries (each with its glibc closure), the pkglibdir
+# modules (incl. the contrib .so's Outline's migrations load: uuid-ossp, pg_trgm,
+# unaccent), the share dir (postgres.bki + extension .control/.sql + unaccent's
+# tsearch_data dictionary that initdb/CREATE EXTENSION read), and the system
+# zoneinfo Postgres was built --with-system-tzdata against.
+PGBIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+[ -x "$PGBIN/initdb" ] || { echo "outline: PostgreSQL not installed on host (need /usr/lib/postgresql/*/bin)." >&2; exit 1; }
+PGVER="$(basename "$(dirname "$PGBIN")")"
+PGLIB="/usr/lib/postgresql/$PGVER/lib"
+PGSHARE="/usr/share/postgresql/$PGVER"
+for ext in uuid-ossp pg_trgm unaccent; do
+  [ -f "$PGSHARE/extension/$ext.control" ] || { echo "outline: missing extension $ext (install postgresql-contrib-$PGVER)." >&2; exit 1; }
+done
+
+# Baked /etc/passwd + /etc/group so Postgres' getpwuid(999) resolves after the
+# setpriv drop (a from-scratch image has neither).
+PWTMP="$(mktemp -d)"; trap 'rm -rf "$PWTMP"' EXIT
+cat > "$PWTMP/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+postgres:x:999:999:postgres:/tmp:/bin/sh
+nobody:x:65534:65534:nobody:/nonexistent:/bin/sh
+EOF
+cat > "$PWTMP/group" <<'EOF'
+root:x:0:
+postgres:x:999:
+nogroup:x:65534:
+EOF
+PG_BINS=()
+for b in initdb postgres pg_ctl createdb pg_isready; do PG_BINS+=( --bin "$PGBIN/$b:$PGBIN/$b" ); done
+
+# --- 5. pack the OCI image ---------------------------------------------------
+# Bundle: Postgres (above), node, redis-server, Outline's built tree
+# (build/ + node_modules + server sources + .sequelizerc that the boot-time
+# sequelize migrate needs), start.sh, setpriv (uid-0 -> 999 drop), bash, busybox.
 echo "outline: packing image..."
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
+  "${PG_BINS[@]}" \
+  --add "$PGLIB:$PGLIB" \
+  --add "$PGSHARE:$PGSHARE" \
+  --add "/usr/share/zoneinfo:/usr/share/zoneinfo" \
+  --add "$PWTMP/passwd:/etc/passwd" \
+  --add "$PWTMP/group:/etc/group" \
   --bin "$(command -v node):/usr/bin/node" \
   --bin "$(command -v redis-server):/usr/bin/redis-server" \
+  --bin "$(command -v setpriv):/usr/bin/setpriv" \
   --bin "$(command -v bash):/bin/bash" \
   --add "$SRC:/app/upstream" \
-  --add "pglite-server.mjs:/app/pglite-server.mjs" \
   --add "start.sh:/app/start.sh" \
   --busybox \
   --name "darude.local/outline" \
   --out "img.tar" >/dev/null
 echo "outline: packed img.tar"
 
-# --- 6. build the state template (schema + migrations) ----------------------
-# Boots the grain capless+egressless, runs the full migration chain into the
-# PGlite data dir under state/, seals it. Deployment instances clone it and the
-# migrate step becomes a no-op. Per-instance secrets are minted into run/ at
-# boot, never sealed.
-PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
-if [ -x "$PLATFORMD" ]; then
-  echo "outline: building state template..."
-  DARUDE_WORKSPACE="$REPO_ROOT" \
-  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
-  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
-    "$PLATFORMD" build-state-template "$ROOT"
-else
-  echo "outline: platformd not built; skipping state template (cold boot will migrate)." >&2
-fi
+# NOTE: no state template yet. A template seals on the grain reaching Ready, but
+# a no-`provides` grain's readiness is http.sock (bound EARLY by the ingress
+# bridge, before migrations finish), so a seal would capture a half-migrated DB.
+# The other bundled-PG ports (miniflux/grist/hedgedoc) seal correctly because
+# their capnp bridge binds session.sock LAST, post-provisioning. Add `template:`
+# once the outline.v1 bridge lands; until then every instance cold-boots initdb +
+# migrations (correct, just slow). See README.

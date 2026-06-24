@@ -3,15 +3,13 @@
 [Outline](https://github.com/outline/outline) — team knowledge base / wiki —
 packaged as a **single multi-user workspace grain**.
 
-> **Status: de-risking spike — Postgres approach REJECTED.** The trusted-header
-> auth (multi-user + roles + auto-login) and ephemeral-Redis decisions stand,
-> but the PGlite-over-`pglite-socket` Postgres strategy was **empirically ruled
-> out**: PGlite holds Outline's schema fine, but the `pglite-socket` wire bridge
-> cannot serve Sequelize's connection workload. **Recommendation: use a bundled
-> Postgres (the miniflux pattern) instead.** See [Spike results](#spike-results)
-> for the root cause. The `pglite-server.mjs` shim and the `DATABASE_URL` wiring
-> in `start.sh` are left in place as the record of what was tried, but are **not
-> a working configuration**.
+> **Status: spike.** Datastore + auth design are settled and implemented; the
+> heavy `fetch.sh` build (a full yarn build of Outline) has not been run
+> end-to-end. **Postgres = bundled PostgreSQL** (the miniflux pattern). The
+> originally-planned PGlite-over-`pglite-socket` approach was empirically **ruled
+> out** — PGlite holds Outline's schema fine, but the `pglite-socket` wire bridge
+> can't serve Sequelize's pooled, transactional workload (see
+> [Spike results](#spike-results); minimal repro in `pglite-socket-repro.mjs`).
 
 ## Grain scope: per-workspace, multi-user
 
@@ -25,26 +23,20 @@ per-doc/per-repo to workspace granularity.
 
 ## Datastore: the point of the spike
 
-Outline normally requires **PostgreSQL + Redis + S3**. None of that is bundled
-per-grain here:
+Outline normally requires **PostgreSQL + Redis + S3**. Here:
 
 | Dependency | Approach | Why |
 |---|---|---|
-| Postgres | ~~embedded PGlite over `pglite-socket`~~ **→ use bundled Postgres** | PGlite itself works, but its wire bridge can't carry Sequelize (see results); fall back to the miniflux bundled-PG pattern |
-| Redis | **ephemeral** redis, persistence off, in `run/` | Outline uses Redis only for the Bull queue + websocket/collab pub-sub — never a source of truth (Postgres is). Wiping it costs only in-flight background jobs. Not templated. |
+| Postgres | **bundled PostgreSQL** (miniflux pattern): in-grain `initdb`, loopback unix socket under `state/`, `setpriv` drop to uid 999, contrib extensions (uuid-ossp, pg_trgm, unaccent) | Outline's `pg`/Sequelize driver needs a real multi-connection backend; the PGlite-over-socket alternative was ruled out (see results) |
+| Redis | **ephemeral** redis on loopback TCP, persistence off (`--save ''`) | Outline uses Redis only for the Bull queue + websocket/collab pub-sub — never a source of truth (Postgres is). Wiping it costs only in-flight background jobs. |
 | S3 | local filesystem (`FILE_STORAGE=local`) rooted in `state/` | same as hedgedoc uploads |
 
-> **This Postgres approach did not survive the spike** — `pglite-socket`'s
-> multiplexer claims to serialize a pool over PGlite's single backend, but in
-> practice it terminates the connection whenever one client is mid-transaction
-> while another queries (see Spike results). Kept here only to document intent;
-> the working choice is a bundled Postgres.
-
 ### `state/` vs `run/`
-- **`state/`** (sealed into template): `pgdata/` (PGlite data — schema +
-  migrations), `uploads/`.
-- **`run/`** (never sealed): per-instance `SECRET_KEY` / `UTILS_SECRET`, the
-  redis socket.
+- **`state/`** (persistent): `pgdata/` (the Postgres cluster — schema +
+  migrations + content), `uploads/`.
+- **`run/`** (per-instance): `SECRET_KEY` / `UTILS_SECRET`.
+
+No state template yet — see [follow-ups](#known-follow-ups).
 
 ## Auth: trusted-header, no SSO
 
@@ -109,22 +101,29 @@ Outline **v1.8.1**, Node 22, Yarn 4.11, 291 migrations (`NODE_ENV=production-ssl
   connection it can never get), `pool.max≥2` hits the kill. This is routine at
   runtime too, not just migrations.
 
-Minimal repro (`scratchpad/pglite-probe/concur.mjs`): open two `pg` clients to a
-`PGLiteSocketServer`; `A: START TRANSACTION` then `A: ALTER …` (uncommitted);
+Minimal repro (`pglite-socket-repro.mjs`, in this dir): open two `pg` clients to
+a `PGLiteSocketServer`; `A: START TRANSACTION` then `A: ALTER …` (uncommitted);
 `B: SELECT …` → `Connection terminated unexpectedly`.
 
-**Verdict:** PGlite holds Outline's schema perfectly, but `pglite-socket` cannot
-serve a pooled, transactional client like Sequelize — so it can't carry Outline's
-migrations *or* its runtime. **Use a bundled Postgres** (miniflux's pattern:
-in-grain `initdb` + loopback unix socket, `setpriv` privilege drop under gVisor,
-data + the migrated schema sealed into the template). This is heavier per grain
-than the PGlite dream, but it's the proven path. Reconsider PGlite-over-socket
-only if `pglite-socket` ships transaction-aware multiplexing upstream.
+**Verdict (and what was done):** PGlite holds Outline's schema perfectly, but
+`pglite-socket` cannot serve a pooled, transactional client like Sequelize — so
+it can't carry Outline's migrations *or* its runtime. The port therefore uses a
+**bundled Postgres** (miniflux's pattern: in-grain `initdb` + loopback unix
+socket, `setpriv` privilege drop under gVisor). Heavier per grain than the PGlite
+dream, but proven. Reconsider PGlite-over-socket only if `pglite-socket` ships
+transaction-aware multiplexing upstream.
 
 ## Known follow-ups (out of spike scope)
 
 1. **No grain API.** Intentionally no `outline.v1` capnp bridge / `provides:`
    yet — HTTP UI only.
-2. **Image build** (`fetch.sh` 4–6) not yet run end-to-end (large Node tree).
-3. **Role reconcile is login-time only.** A permission change on an existing
+2. **No state template** → every instance cold-boots `initdb` + the 291-migration
+   chain (correct, but slow). A `template:` seal needs readiness to mean
+   "provisioned", which for the other bundled-PG ports comes from their capnp
+   bridge binding `session.sock` *last*. So the template lands naturally with the
+   `outline.v1` bridge (follow-up 1); until then, no template.
+3. **Image build** (`fetch.sh` step 3) not yet run end-to-end (large yarn build;
+   in the spike env the yarn install kept getting connections reset by the egress
+   proxy — unrelated to the design).
+4. **Role reconcile is login-time only.** A permission change on an existing
    share takes effect on the user's next login, not live.
