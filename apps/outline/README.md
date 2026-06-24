@@ -95,14 +95,19 @@ Outline **v1.8.1**, Node 22, Yarn 4.11, 291 migrations (`NODE_ENV=production-ssl
 - Not the SQL, not pool tuning, not a version mismatch (socket 0.2.5
   peer-depends on pglite exactly 0.5.3, which is installed), not cumulative
   session state (a fresh server resumed from `SequelizeMeta` re-dies immediately).
-- **Root cause, reduced to ~15 lines:** two client connections where one holds
-  an open transaction and the other runs *any* query → the connection is
-  terminated. This is `pglite-socket`'s own documented caveat ("prevent
-  interleaving messages while a client is mid-transaction"), and its multiplexer
-  doesn't actually prevent it — it dies. Sequelize **requires** ≥2 pooled
-  connections and uses transactions, so there is **no pool size that works**:
-  `pool.max=1` deadlocks (Sequelize needs a second connection for the managed
-  transaction), `pool.max≥2` wedges on the interleave.
+- **Root cause, observed at the wire level:** Sequelize runs migrations through
+  a connection **pool**. A managed transaction pins one pooled connection
+  (`START TRANSACTION`, held open); Sequelize then opens a **second** pooled
+  connection during the same migration (for pg's per-connection type-OID
+  introspection). With only one PGlite backend, `pglite-socket` cannot bring up
+  that second connection while the first is mid-transaction — it **kills conn 2
+  during its startup handshake, before it sends any query** — and Sequelize
+  rolls back with `Connection terminated unexpectedly`. On real Postgres two
+  coexisting connections (one in a transaction) is the normal case, which is
+  why the migration works on real PG and dies here. There is **no pool size
+  that works**: `pool.max=1` deadlocks (the managed transaction needs a second
+  connection it can never get), `pool.max≥2` hits the kill. This is routine at
+  runtime too, not just migrations.
 
 Minimal repro (`scratchpad/pglite-probe/concur.mjs`): open two `pg` clients to a
 `PGLiteSocketServer`; `A: START TRANSACTION` then `A: ALTER …` (uncommitted);
