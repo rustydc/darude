@@ -17,6 +17,7 @@ members = [
     "crates/apps/hedgedoc-bridge",
     "crates/apps/memos-bridge",
     "crates/apps/miniflux-bridge",
+    "crates/apps/mealie-bridge",
     "crates/apps/forgejo-bridge",
     "crates/apps/forgejo-git-shim",
     "crates/apps/workspace-init",

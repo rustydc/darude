@@ -557,6 +557,12 @@ fn maybe_seed_defaults(
         // demo (feed fetches ride the per-grain forward proxy).
         // apps/miniflux/fetch.sh builds the upstream tree on the host.
         "apps/miniflux",
+        // Mealie — self-hosted recipe manager + shared shopping lists
+        // (the "shared grocery list" grain). apps/mealie/build.sh stages
+        // the upstream image on the host; the bridge holds a Bearer token
+        // to the one bundled household. Recipe-import-by-URL is a second
+        // egress consumer (Mealie's httpx honors the per-grain proxy).
+        "apps/mealie",
         // Node-RED — flow-based automation. apps/nodered/fetch.sh
         // stages the upstream runtime on the host.
         "apps/nodered",

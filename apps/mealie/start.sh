@@ -1,0 +1,114 @@
+#!/bin/bash
+# Mealie launcher inside the darude sandbox.
+#
+# Architecture:
+#
+#   1. Mealie (Python/FastAPI + Vue SPA behind Caddy) runs from the
+#      upstream image's own entrypoint, /app/run.sh, on 127.0.0.1:9000.
+#      The DB is bundled SQLite under /darude/state (Sandstorm-style: the
+#      datastore is part of the grain). The image rootfs is overlay-
+#      ephemeral, so we point Mealie's data dir at /darude/state, which
+#      persists across hibernation.
+#   2. mealie-bridge serves session.sock for capnp mealie.v1. It
+#      authenticates to Mealie as ONE household account via a Bearer
+#      token (MEALIE_USERNAME / MEALIE_PASSWORD, seeded below; the bridge
+#      logs in, caches the token, re-mints on 401). Launched LAST, after
+#      Mealie is serving, so session.sock appearing IS the platform's
+#      readiness signal.
+#
+# HTTP ingress is the platform's job: the manifest declares `port: 9000`,
+# so the static ingress bridge binds $DARUDE_HTTP_SOCKET and forwards to
+# Mealie's Caddy — no socat, no /sbin/ip.
+#
+# Authority: no platform secrets. EGRESS is a feature — Mealie's httpx
+# honors the HTTPS_PROXY the supervisor injects, so importRecipeUrl /
+# recipe-image fetches ride the per-grain forward proxy (allowlist +
+# SSRF block + audit). The bridge itself talks only loopback (no_proxy).
+
+set -e
+
+STATE=/darude/state
+DATA="$STATE/mealie"
+BRIDGE=/darude/bin/mealie-bridge
+
+if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
+  echo "mealie: DARUDE_HTTP_SOCKET not set" >&2
+  exit 1
+fi
+if [ ! -x "$BRIDGE" ]; then
+  echo "mealie: bridge binary missing at $BRIDGE. Run apps/mealie/build.sh." >&2
+  exit 1
+fi
+if [ ! -x /app/run.sh ]; then
+  echo "mealie: upstream Mealie entrypoint missing at /app/run.sh — bad image." >&2
+  exit 1
+fi
+
+# Persist Mealie's data dir across hibernation: the image's /app/data is
+# overlay-ephemeral, so bind it to the durable state dir. Belt-and-
+# suspenders: set DATA_DIR too (Mealie honors it where supported).
+mkdir -p "$DATA"
+if [ ! -L /app/data ]; then
+  rm -rf /app/data
+  ln -s "$DATA" /app/data
+fi
+
+# --- Mealie config (env the upstream entrypoint reads) ---
+export DATA_DIR="$DATA"
+export DB_ENGINE=sqlite
+export API_PORT=9000
+export BASE_URL="${DARUDE_PUBLIC_URL:-http://localhost}"
+# The shell owns auth; don't expose Mealie's own signup/SSO surfaces.
+export ALLOW_SIGNUP=false
+export OIDC_AUTH_ENABLED=false
+export LDAP_AUTH_ENABLED=false
+# Long login token so the bridge's cached token + UI sessions are durable
+# across hibernation (hours).
+export TOKEN_TIME="${TOKEN_TIME:-720}"
+export PUID="${PUID:-911}"
+export PGID="${PGID:-911}"
+
+# --- Bridge auth (the household account it logs in as) ---
+# Mealie creates this default admin on first boot. Change the password in
+# the UI and set MEALIE_PASSWORD here to match (or wire a long-lived API
+# token — see README).
+export MEALIE_BASE="http://127.0.0.1:9000"
+export MEALIE_USERNAME="${MEALIE_USERNAME:-changeme@example.com}"
+export MEALIE_PASSWORD="${MEALIE_PASSWORD:-MyPassword}"
+
+# --- 1. launch Mealie (its own entrypoint: Caddy + gunicorn) ---
+/app/run.sh &
+MEALIE_PID=$!
+
+# Wait for Caddy to bind :9000 (first boot also runs DB migrations).
+for _ in $(seq 1 240); do
+  if (echo > /dev/tcp/127.0.0.1/9000) 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 $MEALIE_PID 2>/dev/null; then
+    echo "mealie: process exited before binding :9000" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+# --- 2. launch mealie-bridge (binds $DARUDE_SESSION_SOCKET) ---
+"$BRIDGE" &
+BRIDGE_PID=$!
+
+echo "mealie: up and serving (mealie=$MEALIE_PID bridge=$BRIDGE_PID) on :9000" >&2
+
+cleanup() {
+  kill $MEALIE_PID $BRIDGE_PID 2>/dev/null || true
+}
+# A platform-delivered SIGTERM (hibernation, shutdown) must end in exit 0
+# so the platform doesn't read it as an unclean stop.
+on_term() {
+  cleanup
+  trap - EXIT
+  exit 0
+}
+trap on_term TERM INT
+trap cleanup EXIT
+
+wait -n $MEALIE_PID $BRIDGE_PID
