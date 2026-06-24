@@ -28,7 +28,7 @@ Outline normally requires **PostgreSQL + Redis + S3**. Here:
 | Dependency | Approach | Why |
 |---|---|---|
 | Postgres | **bundled PostgreSQL** (miniflux pattern): in-grain `initdb`, loopback unix socket under `state/`, `setpriv` drop to uid 999, contrib extensions (uuid-ossp, pg_trgm, unaccent) | Outline's `pg`/Sequelize driver needs a real multi-connection backend; the PGlite-over-socket alternative was ruled out (see results) |
-| Redis | **ephemeral** redis on loopback TCP, persistence off (`--save ''`) | Outline uses Redis only for the Bull queue + websocket/collab pub-sub — never a source of truth (Postgres is). Wiping it costs only in-flight background jobs. |
+| Redis | **ephemeral** redis on a unix socket in `run/`, persistence off (`--save ''`) | Outline uses Redis only for the Bull queue + websocket/collab pub-sub — never a source of truth (Postgres is). Wiping it costs only in-flight background jobs. `REDIS_URL` is the bare socket path (ioredis 5 treats it as a unix socket; verified incl. pub/sub). |
 | S3 | local filesystem (`FILE_STORAGE=local`) rooted in `state/` | same as hedgedoc uploads |
 
 ### `state/` vs `run/`

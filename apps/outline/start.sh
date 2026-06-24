@@ -112,18 +112,21 @@ done
 "$PGBIN/createdb" -h "$PGSOCK" -U postgres outline 2>/dev/null || true
 
 # --- 2. ephemeral redis (no persistence) -------------------------------------
-# Loopback TCP (the netns has loopback up, like Postgres/Outline). ioredis parses
-# redis://host:port cleanly; its unix-socket URL handling is not reliable, so we
-# avoid it. --save '' / --appendonly no => nothing touches disk (ephemeral).
+# Unix socket under run/ (faster than loopback TCP, and TCP-disabled with
+# --port 0). Outline passes REDIS_URL straight to `new Redis(url)`; ioredis 5
+# treats a bare socket PATH as a unix socket (sets options.path) — verified incl.
+# pub/sub. Nothing in Outline does new URL(REDIS_URL), so a bare path is safe.
+# Redis runs as the grain's uid 0, so the socket it owns is reachable by Outline
+# (uid 0) with no perm dance. --save '' / --appendonly no => nothing on disk.
 RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
 mkdir -p "$RUN_DIR"
-REDIS_PORT=6379
-redis-server --bind 127.0.0.1 --port "$REDIS_PORT" \
+REDIS_SOCK="$RUN_DIR/redis.sock"
+redis-server --unixsocket "$REDIS_SOCK" --port 0 \
   --save '' --appendonly no --maxmemory-policy noeviction --daemonize no >/dev/null 2>&1 &
 REDIS_PID=$!
 for _ in $(seq 1 60); do
-  (echo > /dev/tcp/127.0.0.1/$REDIS_PORT) 2>/dev/null && break
-  kill -0 $REDIS_PID 2>/dev/null || { echo "outline: redis exited before binding :$REDIS_PORT" >&2; exit 1; }
+  [ -S "$REDIS_SOCK" ] && break
+  kill -0 $REDIS_PID 2>/dev/null || { echo "outline: redis exited before binding socket" >&2; exit 1; }
   sleep 0.25
 done
 
@@ -141,7 +144,7 @@ export PORT NODE_ENV=production
 export SECRET_KEY UTILS_SECRET
 export DATABASE_URL="$PG_URL"
 export PGSSLMODE=disable
-export REDIS_URL="redis://127.0.0.1:$REDIS_PORT"
+export REDIS_URL="$REDIS_SOCK"
 export FILE_STORAGE=local
 export FILE_STORAGE_LOCAL_ROOT_DIR="$STATE/uploads"
 export FILE_STORAGE_UPLOAD_MAX_SIZE="${FILE_STORAGE_UPLOAD_MAX_SIZE:-262144000}"
