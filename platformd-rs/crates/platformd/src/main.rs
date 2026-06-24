@@ -237,7 +237,7 @@ async fn run() -> Result<()> {
                         }
                     }
                     state::SupervisorCmd::StopInstance(instance_id) => {
-                        sup.stop_instance(&instance_id);
+                        sup.stop_instance(&instance_id).await;
                     }
                     state::SupervisorCmd::DeleteInstance {
                         instance_id,

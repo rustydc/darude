@@ -802,7 +802,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
-            )?,
+            ).await?,
             // Host-kernel single binary: exec bwrap directly; it --clearenv's,
             // so the supervisor's host env doesn't reach the grain.
             Runtime::Bwrap => {
@@ -841,7 +841,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
-            )?,
+            ).await?,
             Runtime::PodmanRunsc => {
                 return Err(anyhow!(
                     "instance {}: compose under gVisor (podman --runtime=runsc) is not yet wired",
@@ -981,7 +981,7 @@ impl Supervisor {
     /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
     /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
     #[allow(clippy::too_many_arguments)]
-    fn build_gvisor_command(
+    async fn build_gvisor_command(
         &self,
         row: &AppInstanceRow,
         command: &[String],
@@ -1013,9 +1013,20 @@ impl Supervisor {
         //    merged-usr symlinks; host /usr + workspace + the grain binary
         //    arrive as bind mounts (mirroring bwrap).
         let (mut spec, overlay) = if let Some(image) = image {
-            let rootfs = self
-                .stage_image_rootfs(image, image_archive)
-                .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+            // Staging (skopeo/umoci) is blocking; offload it so the
+            // single-threaded supervisor runtime stays responsive while a
+            // big image stages on first launch.
+            let rootfs = {
+                let data_dir = self.data_dir.clone();
+                let image = image.to_string();
+                let archive = image_archive.map(|p| p.to_path_buf());
+                tokio::task::spawn_blocking(move || {
+                    Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+                })
+                .await
+                .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+                .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+            };
             let spec = gvisor_oci_spec_image(
                 rootfs,
                 command,
@@ -1126,13 +1137,13 @@ impl Supervisor {
         // with "cannot lock container metadata file: container already exists"
         // and the grain enters a relaunch loop. A force-delete is a no-op when
         // there's nothing to remove, so run it unconditionally before launch.
-        let mut reap = std::process::Command::new(&runsc);
+        let mut reap = tokio::process::Command::new(&runsc);
         reap.args(&global_flags)
             .arg("delete")
             .arg("--force")
             .arg(&cid)
             .env_clear();
-        match reap.output() {
+        match reap.output().await {
             // Success means a stale container actually existed and was cleared.
             Ok(out) if out.status.success() => {
                 tracing::info!(instance = %row.id, %cid, "gvisor: reaped stale container before relaunch");
@@ -1183,7 +1194,7 @@ impl Supervisor {
     ///     is non-root, a single-uid user namespace maps container root → the
     ///     host uid (rootless, no newuidmap helper), mirroring runsc `--rootless`.
     #[allow(clippy::too_many_arguments)]
-    fn build_crun_command(
+    async fn build_crun_command(
         &self,
         row: &AppInstanceRow,
         command: &[String],
@@ -1205,13 +1216,32 @@ impl Supervisor {
 
         // Per-instance writable rootfs: reflink-or-copy the shared, digest-
         // verified cache into the bundle so crun has a writable root without
-        // mutating (or overlay-mounting) the cache.
-        let cached = self
-            .stage_image_rootfs(image, image_archive)
-            .with_context(|| format!("instance {}: stage image rootfs", row.id))?;
+        // mutating (or overlay-mounting) the cache. The staging (skopeo/umoci)
+        // and the clone are blocking syscalls/subprocesses; run them on the
+        // blocking pool so the single-threaded supervisor runtime keeps
+        // serving other grains (and the readiness timer) while a big image
+        // stages on first launch.
+        let cached = {
+            let data_dir = self.data_dir.clone();
+            let image = image.to_string();
+            let archive = image_archive.map(|p| p.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+            })
+            .await
+            .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+            .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+        };
         let rootfs = bundle.join("rootfs");
-        crate::state_templates::clone_dir(&cached, &rootfs)
-            .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+        tracing::info!(instance = %row.id, "crun: cloning image rootfs into per-instance bundle");
+        {
+            let cached = cached.clone();
+            let rootfs = rootfs.clone();
+            tokio::task::spawn_blocking(move || crate::state_templates::clone_dir(&cached, &rootfs))
+                .await
+                .with_context(|| format!("instance {}: clone image rootfs task", row.id))?
+                .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+        }
 
         let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, extra_readonly_binds, bridged, caps)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
@@ -1295,7 +1325,11 @@ impl Supervisor {
     /// off by default (it gives the control plane ambient egress, outside the
     /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
     /// Mediating that pull through the forward proxy is a follow-up.
-    fn stage_image_rootfs(&self, image: &str, archive: Option<&std::path::Path>) -> Result<PathBuf> {
+    fn stage_image_rootfs(
+        data_dir: &std::path::Path,
+        image: &str,
+        archive: Option<&std::path::Path>,
+    ) -> Result<PathBuf> {
         // The pin (`repo@sha256:…`), if any. Pinned refs cache-hit without
         // staging and are verified on stage. An *un-pinned* ref is allowed only
         // with a local archive (a first-party grain whose binary — hence image
@@ -1303,7 +1337,7 @@ impl Supervisor {
         // pin): the digest is discovered from the staged archive and used as
         // the cache key. A registry pull still requires a pin.
         let pin = image.rsplit_once('@').map(|(_, d)| d);
-        let images_dir = self.data_dir.join("runsc").join("images");
+        let images_dir = data_dir.join("runsc").join("images");
         let cache_for = |digest: &str| -> PathBuf {
             let safe: String = digest
                 .chars()
@@ -1367,6 +1401,7 @@ impl Supervisor {
             }
         };
 
+        tracing::info!(%image, %src, "stage image: skopeo copy (this can take a while on first launch)");
         let st = std::process::Command::new(&skopeo)
             .arg("copy")
             .arg(&src)
@@ -1376,6 +1411,7 @@ impl Supervisor {
         if !st.success() {
             return Err(anyhow!("skopeo copy of {src} failed ({st})"));
         }
+        tracing::info!(%image, "stage image: skopeo copy done");
 
         // The staged image's actual manifest digest. With a pin, verify against
         // it (fail-closed) — so we run exactly the named bytes, the identity an
@@ -1400,6 +1436,7 @@ impl Supervisor {
             return Ok(rootfs);
         }
 
+        tracing::info!(%image, digest = %got, "stage image: umoci unpack");
         let st = std::process::Command::new(&umoci)
             .arg("unpack")
             .arg("--rootless")
@@ -1416,6 +1453,7 @@ impl Supervisor {
         }
         std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
             .with_context(|| "moving unpacked image rootfs into the cache")?;
+        tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }
 
@@ -1425,15 +1463,18 @@ impl Supervisor {
     /// covers a child that ignores SIGTERM. Idempotent — a grain with
     /// no live pid is just marked Stopped. Unlike delete, the instance
     /// stays installed and can be restarted.
-    pub fn stop_instance(&self, instance_id: &str) {
+    pub async fn stop_instance(&self, instance_id: &str) {
         let Some(s) = self.state.borrow().get(instance_id).cloned() else {
             return;
         };
-        if let Some(pid) = *s.pid.borrow() {
+        // Copy pid out before any await — don't hold the Ref across
+        // sigterm_grain's subprocess wait (the reap task borrow_muts pid).
+        let pid_opt = *s.pid.borrow();
+        if let Some(pid) = pid_opt {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(std::time::Instant::now() + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            sigterm_grain(&s, pid);
+            sigterm_grain(&s, pid).await;
         } else {
             *s.status.borrow_mut() = InstanceStatus::Stopped;
             s.status_change.notify_waiters();
@@ -1609,13 +1650,13 @@ impl Supervisor {
     pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
         loop {
             tokio::time::sleep(check_interval).await;
-            self.hibernation_sweep_once(std::time::Instant::now());
+            self.hibernation_sweep_once(std::time::Instant::now()).await;
         }
     }
 
     /// One sweep iteration. Extracted so tests can drive it without
     /// running the timer loop.
-    pub(crate) fn hibernation_sweep_once(&self, now: std::time::Instant) {
+    pub(crate) async fn hibernation_sweep_once(&self, now: std::time::Instant) {
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
@@ -1702,7 +1743,7 @@ impl Supervisor {
             *s.status.borrow_mut() = InstanceStatus::Stopping;
             *s.kill_deadline.borrow_mut() = Some(now + HIBERNATE_GRACE);
             s.status_change.notify_waiters();
-            sigterm_grain(&s, pid);
+            sigterm_grain(&s, pid).await;
         }
     }
 
@@ -1899,15 +1940,21 @@ impl Supervisor {
 /// Both fall back to the recorded pid if the runtime-specific path can't run.
 /// The sweep's SIGKILL escalation still targets the recorded pid — hard
 /// teardown is exactly what it's for.
-fn sigterm_grain(s: &InstanceState, pid: u32) {
+async fn sigterm_grain(s: &InstanceState, pid: u32) {
     // runsc grains: deliver SIGTERM to pid 1 inside the sandbox via the OCI
     // `kill` subcommand. A raw kill(SIGTERM) to the recorded `runsc run` pid
     // never reaches the entrypoint, so its trap/flush never runs and the grain
     // exits uncleanly (failing a state-template seal). The sweep's SIGKILL
     // escalation still targets the recorded pid directly — hard teardown wants
     // exactly that. Fall back to the direct signal if `runsc kill` can't spawn.
-    if let Some(stop) = s.runsc_stop.borrow().clone() {
-        let out = std::process::Command::new(&stop.runsc)
+    //
+    // Copy the stop descriptor out of the RefCell before the await: holding a
+    // Ref across `.output().await` would collide with a concurrent
+    // borrow_mut (e.g. a relaunch's runsc_stop write) on the single-threaded
+    // runtime.
+    let stop = s.runsc_stop.borrow().clone();
+    if let Some(stop) = stop {
+        let out = tokio::process::Command::new(&stop.runsc)
             .args(&stop.global_flags)
             .arg("kill")
             .arg(&stop.container)
@@ -1915,7 +1962,8 @@ fn sigterm_grain(s: &InstanceState, pid: u32) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .output();
+            .output()
+            .await;
         match out {
             Ok(o) if o.status.success() => return,
             Ok(o) => {
@@ -3166,7 +3214,7 @@ mod tests {
 
             // Tick 1: eligible → SIGTERM + record kill_deadline.
             let t0 = std::time::Instant::now();
-            sup.hibernation_sweep_once(t0);
+            sup.hibernation_sweep_once(t0).await;
             assert!(matches!(
                 *sup.state.borrow()["wedged"].status.borrow(),
                 InstanceStatus::Stopping
@@ -3186,7 +3234,7 @@ mod tests {
             );
 
             // Tick 2 BEFORE grace elapsed → no SIGKILL yet.
-            sup.hibernation_sweep_once(t0 + std::time::Duration::from_secs(1));
+            sup.hibernation_sweep_once(t0 + std::time::Duration::from_secs(1)).await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(
                 sigterm_ignorer.try_wait().unwrap().is_none(),
@@ -3194,7 +3242,7 @@ mod tests {
             );
 
             // Tick 3 PAST grace → SIGKILL.
-            sup.hibernation_sweep_once(t0 + HIBERNATE_GRACE + std::time::Duration::from_secs(1));
+            sup.hibernation_sweep_once(t0 + HIBERNATE_GRACE + std::time::Duration::from_secs(1)).await;
             // The kernel takes a moment to deliver the kill.
             for _ in 0..50 {
                 if sigterm_ignorer.try_wait().unwrap().is_some() {
