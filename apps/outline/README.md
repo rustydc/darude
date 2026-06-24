@@ -3,13 +3,15 @@
 [Outline](https://github.com/outline/outline) — team knowledge base / wiki —
 packaged as a **single multi-user workspace grain**.
 
-> **Status: spike.** Datastore + auth design are settled and implemented; the
-> heavy `fetch.sh` build (a full yarn build of Outline) has not been run
-> end-to-end. **Postgres = bundled PostgreSQL** (the miniflux pattern). The
-> originally-planned PGlite-over-`pglite-socket` approach was empirically **ruled
-> out** — PGlite holds Outline's schema fine, but the `pglite-socket` wire bridge
-> can't serve Sequelize's pooled, transactional workload (see
-> [Spike results](#spike-results); minimal repro in `pglite-socket-repro.mjs`).
+> **Status: spike.** Datastore + auth + the `outline.v1` capnp surface (with a
+> state template) are designed and implemented; the `outline-bridge` crate
+> compiles. The heavy `fetch.sh` build (a full yarn build of Outline + the
+> template seal) has not been run end-to-end. **Postgres = bundled PostgreSQL**
+> (the miniflux pattern). The originally-planned PGlite-over-`pglite-socket`
+> approach was empirically **ruled out** — PGlite holds Outline's schema fine,
+> but the `pglite-socket` wire bridge can't serve Sequelize's pooled,
+> transactional workload (see [Spike results](#spike-results); minimal repro in
+> `pglite-socket-repro.mjs`).
 
 ## Grain scope: per-workspace, multi-user
 
@@ -65,6 +67,29 @@ run by `fetch.sh`) adds a redirect at the application catch-all — a request wi
 which mints the cookie and returns. Top-level HTML navigations only, so the user
 never sees a login page and asset/XHR requests don't loop.
 
+## `outline.v1` (the capnp surface)
+
+A Rust sidecar — `platformd-rs/crates/apps/outline-bridge`, launched last by
+`start.sh` — serves `outline.v1` on `session.sock`. Methods:
+
+- **read** (`read` right): `listCollections`, `listDocuments`, `getDocument`,
+  `search`.
+- **write** (`write` right; rejected on a read-only cap before any REST call):
+  `createDocument`, `updateDocument` (`append=true` to add to a body).
+
+Document bodies are Markdown; timestamps are unix millis. The bridge maps onto
+Outline's REST 1:1 (`collections.list`, `documents.{list,info,search,create,update}`).
+
+**Auth — reuses the proxy plugin.** Per session the bridge `GET`s the grain's own
+`/auth/proxy` with the principal's `X-Darude-*` headers (it's on loopback, so a
+trusted caller), captures the `accessToken` cookie, and sends `Authorization:
+Bearer <token>` on every `/api/*` call (re-minting once on a 401). So the bridge
+and the browser provision + authenticate the **same** Outline user through one
+path — no admin token, no API-key bookkeeping (cf. the memos pattern).
+
+Deferred from v1: `subscribe()` (change events), `createCollection`,
+`deleteDocument`.
+
 ## Spike results
 
 Outline **v1.8.1**, Node 22, Yarn 4.11, 291 migrations (`NODE_ENV=production-ssl-disabled`).
@@ -115,15 +140,13 @@ transaction-aware multiplexing upstream.
 
 ## Known follow-ups (out of spike scope)
 
-1. **No grain API.** Intentionally no `outline.v1` capnp bridge / `provides:`
-   yet — HTTP UI only.
-2. **No state template** → every instance cold-boots `initdb` + the 291-migration
-   chain (correct, but slow). A `template:` seal needs readiness to mean
-   "provisioned", which for the other bundled-PG ports comes from their capnp
-   bridge binding `session.sock` *last*. So the template lands naturally with the
-   `outline.v1` bridge (follow-up 1); until then, no template.
-3. **Image build** (`fetch.sh` step 3) not yet run end-to-end (large yarn build;
-   in the spike env the yarn install kept getting connections reset by the egress
-   proxy — unrelated to the design).
-4. **Role reconcile is login-time only.** A permission change on an existing
+1. **End-to-end build not run** (`fetch.sh`): the yarn build of Outline + the
+   `cargo build` of the bridge + the `build-state-template` seal. In the spike
+   env the yarn install kept getting connections reset by the egress proxy, and
+   the cargo workspace can't fully resolve (a sibling crate has a git dep the
+   proxy blocks) — both unrelated to this design. The `outline-bridge` crate
+   itself compiles (`cargo build -p darude-outline-bridge`).
+2. **`outline.v1` scope** is the core read+write set; `subscribe()` (change
+   events), `createCollection`, and `deleteDocument` are deferred.
+3. **Role reconcile is login-time only.** A permission change on an existing
    share takes effect on the user's next login, not live.

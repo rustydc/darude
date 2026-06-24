@@ -56,6 +56,12 @@ export YARN_HTTP_TIMEOUT="${YARN_HTTP_TIMEOUT:-60000}"
 # keep dotenvx quiet (it warns on a missing file). Real config never lives here.
 : > "$SRC/.env"
 
+# --- 3b. build the outline-bridge sidecar (outline.v1) -----------------------
+echo "outline: building outline-bridge..."
+( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-outline-bridge )
+OUTLINE_BRIDGE="$REPO_ROOT/platformd-rs/target/release/outline-bridge"
+[ -x "$OUTLINE_BRIDGE" ] || { echo "outline: outline-bridge not built at $OUTLINE_BRIDGE." >&2; exit 1; }
+
 # --- 4. resolve the bundled PostgreSQL artifacts -----------------------------
 # Bundle the five server binaries (each with its glibc closure), the pkglibdir
 # modules (incl. the contrib .so's Outline's migrations load: uuid-ossp, pg_trgm,
@@ -101,6 +107,7 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --add "$PWTMP/group:/etc/group" \
   --bin "$(command -v node):/usr/bin/node" \
   --bin "$(command -v redis-server):/usr/bin/redis-server" \
+  --bin "$OUTLINE_BRIDGE:/app/bin/outline-bridge" \
   --bin "$(command -v setpriv):/usr/bin/setpriv" \
   --bin "$(command -v bash):/bin/bash" \
   --add "$SRC:/app/upstream" \
@@ -110,10 +117,18 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --out "img.tar" >/dev/null
 echo "outline: packed img.tar"
 
-# NOTE: no state template yet. A template seals on the grain reaching Ready, but
-# a no-`provides` grain's readiness is http.sock (bound EARLY by the ingress
-# bridge, before migrations finish), so a seal would capture a half-migrated DB.
-# The other bundled-PG ports (miniflux/grist/hedgedoc) seal correctly because
-# their capnp bridge binds session.sock LAST, post-provisioning. Add `template:`
-# once the outline.v1 bridge lands; until then every instance cold-boots initdb +
-# migrations (correct, just slow). See README.
+# --- 6. build the state template (the migrated Postgres cluster) -------------
+# Boots the grain capless+egressless, runs initdb + the 291-migration chain, and
+# seals state/ once outline-bridge binds session.sock (readiness = provisioned).
+# Deployment instances clone it and skip the migration chain. Per-instance
+# secrets are minted into run/ at boot, never sealed.
+PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
+if [ -x "$PLATFORMD" ]; then
+  echo "outline: building state template..."
+  DARUDE_WORKSPACE="$REPO_ROOT" \
+  DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \
+  DARUDE_RUNSC_IGNORE_CGROUPS="${DARUDE_RUNSC_IGNORE_CGROUPS:-1}" \
+    "$PLATFORMD" build-state-template "$ROOT"
+else
+  echo "outline: platformd not built; skipping state template (instances cold-boot migrations)." >&2
+fi

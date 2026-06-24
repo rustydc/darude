@@ -16,6 +16,9 @@
 #      worker + cron) on 127.0.0.1:3000. The static ingress bridge (manifest
 #      `port: 3000`) binds $DARUDE_HTTP_SOCKET and forwards to it, websocket
 #      upgrades included.
+#   5. launch outline-bridge LAST — it binds session.sock for the outline.v1
+#      capnp surface, so its appearance is readiness (and the template seal
+#      trigger), meaning "fully provisioned".
 #
 # Auth: SSO is off (no provider env set); the bundled `proxy` plugin trusts the
 # X-Darude-* identity headers and find-or-creates the matching Outline user in
@@ -169,16 +172,32 @@ for _ in $(seq 1 240); do
 done
 echo "outline: up (pg=$PG_PID redis=$REDIS_PID server=$SERVER_PID) on :$PORT" >&2
 
+# --- 7. launch outline-bridge LAST -------------------------------------------
+# It binds $DARUDE_SESSION_SOCKET for the outline.v1 capnp surface. Because it's
+# launched after migrations + Outline is up, session.sock appearing is the
+# platform's readiness signal AND the template-build seal trigger ("ready" =
+# fully provisioned). Per session it mints an Outline token via /auth/proxy on
+# loopback (Outline is up by now). Optional: if the binary is missing the HTTP UI
+# still works; we just don't provide outline.v1.
+BRIDGE="$APP/bin/outline-bridge"
+if [ -x "$BRIDGE" ]; then
+  "$BRIDGE" &
+  BRIDGE_PID=$!
+else
+  echo "outline: outline-bridge missing at $BRIDGE; outline.v1 will not be provided." >&2
+  BRIDGE_PID=
+fi
+
 # Clean shutdown: stop Postgres in fast mode (clean shutdown record → next boot
 # skips WAL recovery), then the rest. A platform SIGTERM (hibernation) must end
 # in exit 0.
 cleanup() {
   pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
-  kill $SERVER_PID $REDIS_PID $PG_PID 2>/dev/null || true
+  kill $SERVER_PID $REDIS_PID $PG_PID $BRIDGE_PID 2>/dev/null || true
 }
 on_term() { cleanup; trap - EXIT; exit 0; }
 trap on_term TERM INT
 trap cleanup EXIT
-wait -n $SERVER_PID $REDIS_PID $PG_PID
+wait -n $SERVER_PID $REDIS_PID $PG_PID ${BRIDGE_PID:-}
 cleanup
 exit 0
