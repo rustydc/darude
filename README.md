@@ -94,38 +94,93 @@ First-party grains (`platformd-rs/crates/apps/`):
   PhotoPrism process grain (`apps/photoprism`) instead.
 
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
-by a small Rust `*-bridge`):
+by a small Rust `*-bridge`). Each is a *port*: a pinned upstream release
+downloaded by `fetch.sh`, a minimal numbered patch series (usually just
+"trust the proxy identity header instead of a login page"), a `start.sh`
+launcher that boots the app on loopback and execs the bridge sidecar, and
+a `*.v1` Cap'n Proto interface the bridge serves over the grain's
+`session.sock`. The shell owns auth; the bridge stamps the calling
+session's principal on every upstream call and enforces read/write from
+the grant.
 
-- **wave** — real Apache Wave 0.4.0-incubating on OpenJDK 8.
-- **rustpad** — real-time collaborative code editor.
-- **hedgedoc** — collaborative markdown (the maintained CodiMD successor).
-- **grist** — spreadsheet grain.
-- **forgejo** — self-hosted Git forge (the Gitea community fork), one
-  grain *per repository*. Unlike the co-edit bridges it runs
-  per-accessor: every principal is their own Forgejo user, so commits,
-  issues, and comments carry real authorship. `forgejo.v1` lets agents
-  read/write the repo through the broker; sharing the grain reconciles
-  the recipient's collaborator role from the grant (read → clone, write →
-  push). No login page — Forgejo natively trusts the proxy-injected
-  `X-Darude-*` identity.
+- **forgejo** — real self-hosted Git forge (the Gitea community fork),
+  one grain *per repository*, SQLite-backed, `egress: false`. The widest
+  port here: `forgejo.v1` exposes repo browsing (`getRepo`,
+  `listContents`, `getFile`, `listCommits`), issues/PRs (`createIssue`,
+  `commentIssue`, `createPullRequest`, `mergePullRequest`), file writes
+  (`putFile`/`deleteFile` as real commits), *and* git smart-HTTP
+  (`gitInfoRefs`/`gitRpc` via `forgejo-git-shim`) so an unmodified
+  `git clone`/`push` works through the cap. Runs **per-accessor**: the
+  patch reconciles each principal's collaborator role from the grant on
+  every request (read → clone, write → push), so commits and comments
+  carry real authorship. No login page — Forgejo natively trusts the
+  proxy-injected `X-Darude-*` identity.
+- **wave** — real Apache Wave 0.4.0-incubating (the 2016 release) on
+  OpenJDK 8, shipped as a self-contained image. Unpatched upstream (the
+  only "patches" rebrand compiled GXP artifacts); the darude integration
+  is a Java filter that auto-creates a Wave account per
+  `X-Darude-Username` and an in-process robot-op servlet at
+  `/_darude/wave/*`. `wave.v1` is a rich-text surface — `createWave`,
+  `appendBlip`, `openBlipWriter` (token-streaming), `annotate` over
+  plain-text + annotation ranges, plus `subscribe`/`listen` for
+  SSE-backed change events.
+- **rustpad** / **hedgedoc** — the two collaborative-editor ports, each
+  one document per grain, `egress: false`. The bridge holds a persistent
+  WebSocket and an in-memory **operational-transform mirror** in lockstep
+  with the server, so reads are local and edits are real OT ops:
+  `hedgedoc` (collaborative markdown, the maintained CodiMD successor)
+  hand-rolls socket.io v4 + a UTF-16 `ot.js` port; `rustpad` (real-time
+  code editor) tracks per-cap cursor/selection anchored against remote
+  edits and adds `search`/`searchReplace`. Both expose
+  `getText`/`insertText`/`appendText`/`openWriter`/`listen`; patches just
+  pin a single document and inject the editor's display name.
+- **grist** — real spreadsheet/database app, one grain *per document*.
+  `grist.v1` is a structured data surface: `listTables`/`getTable`,
+  `listRecords`/`addRecords`/`updateRecords`/`removeRecords`, read-only
+  `sql`, schema mutation (`addColumn`/`modifyColumn`), and a raw
+  `applyActions` escape hatch. Its standout patch adds a tool surface —
+  a `CALL()` formula function and a `TOOLS.<handle>.<method>()` namespace
+  — so a powerbox-offered cap (accepted via `accept_cap.v1`) becomes
+  callable *from a spreadsheet formula*, dispatched generically through
+  the bridge's tool socket.
 - **nodered** — flow-based low-code automation, one grain per flow
-  workspace. `nodered.v1` lets an agent manage and invoke flows; an
+  workspace, and (with forgejo) the second egress consumer: HTTP Request
+  nodes honor the injected `HTTPS_PROXY`, so flow egress rides the
+  per-grain forward proxy. Needs **no source patch** — its auth is pure
+  `settings.cjs` config. `nodered.v1` manages and invokes flows
+  (`getFlows`, `deployFlows`, `createFlow`, `callEndpoint`); an
   `accept_cap.v1` inlet lets the owner powerbox-offer a tool cap (e.g.
   `web.fetch`) that becomes callable from a "darude call" flow node.
-  Another egress consumer: HTTP Request nodes honor the injected
-  `HTTPS_PROXY`, so flow egress rides the per-grain forward proxy.
-- **memos** — markdown notes / micro-blog.
-- **photoprism** — self-hosted photo library (SQLite index, bundled CPU
-  tensorflow; upstream's prebuilt package, unpatched — the shell's
-  grain boundary is the auth model). `photoprism.v1` lets agents
-  search, fetch, upload, and curate albums through the broker.
+- **memos** — lightweight markdown notes / micro-blog, a self-contained
+  image grain, `egress: false`. **Multi-user**: each principal
+  auto-provisions as a real memos user (the patch maps darude rights to
+  memos roles), and per-memo visibility (private/protected/public) is
+  enforced per principal. `memos.v1` covers `list`/`get`/`create`/
+  `update`/`delete`, `tagList`, and `subscribe` for lifecycle events.
 - **miniflux** — self-hosted RSS reader; the catalog's **egress demo**.
   Its Go feed fetcher honors the injected `HTTPS_PROXY`, so every feed
   poll, discovery, and favicon fetch rides the per-grain forward proxy
   (host allowlist, SSRF block, `net.egress` audit) — `egress: true` is
-  the whole wiring. Bundles its own Postgres inside the grain.
-- **collab-notes** — a small Java app demonstrating the bare
-  `runtime: command` shape and per-user attribution.
+  the whole wiring. Unlike the per-accessor ports it runs **one shared
+  account** (`DARUDE_PROXY_USER` pins every session to it), so the feed
+  list and read/star state are shared by all collaborators. Bundles its
+  own PostgreSQL inside the grain (privilege-dropped via `setpriv` in a
+  nested userns). `miniflux.v1`: `listFeeds`/`createFeed`/`refreshFeed`,
+  `discover`, `listEntries`/`getEntry`, `updateEntryStatus`,
+  `toggleBookmark`.
+- **photoprism** — self-hosted photo library (SQLite index, bundled CPU
+  tensorflow), a `runtime: command` bwrap process grain, `egress: false`.
+  Runs the upstream binary **unpatched** in `AUTH_MODE=public` — the
+  grain boundary *is* the auth model, so it offers only `owner`/`edit`,
+  never a read-only `view` (public mode ignores `X-Darude-Permissions`).
+  `photoprism.v1` lets agents `searchPhotos`, `getThumbnail`/`download`,
+  `uploadPhoto` (written straight to the import dir), curate via
+  `addLabel`/`createAlbum`/`addToAlbum`, and edit metadata.
+- **collab-notes** — the minimal port: a ~250-line single-file Java app
+  with **no bridge and no capability API**, demonstrating the bare
+  `runtime: command` shape. It reads the `X-Darude-*` headers per request
+  and attributes each edit to its author in an append-only log — the
+  smallest thing that shows the platform's identity model end to end.
 
 Workspace grains (`apps/`, single `runtime: image` grains that run under
 the gVisor tier and receive their authority as bound caps):
@@ -141,165 +196,6 @@ the gVisor tier and receive their authority as bound caps):
 > A **target artifact**: live execution awaits the runsc/skopeo
 > image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
 > tracks.
-
-## Grain ports (bridging third-party apps)
-
-A "grain port" wraps an unmodified-as-possible upstream app so it runs as
-a darude grain: the shell owns auth, the network is a held capability,
-and — where it's worth it — the app's data model is re-exposed to agents
-as an ordinary capability. Each lives in `apps/<name>/` and follows the
-same anatomy:
-
-- **`fetch.sh`** pins and downloads the upstream release (binary, JAR,
-  source tarball, or OCI image) and applies the patch series.
-- **`patches/*.patch`** are the *only* edits to upstream — kept minimal,
-  numbered, and almost always limited to (a) accepting the platform's
-  trusted identity header instead of a login page, and (b) repointing
-  avatars at the platform avatar service. Several apps need **no source
-  patch at all**.
-- **`start.sh`** is the launcher (the grain's PID 1): it materialises
-  per-instance config and secrets, boots the upstream process bound to
-  `127.0.0.1`, waits for it to be healthy, then execs the Rust
-  `*-bridge` sidecar. A static **ingress bridge** (declared via `port:`
-  in the manifest) forwards the grain's `$DARUDE_HTTP_SOCKET` UDS to that
-  loopback port — no `socat` except where a long-lived WebSocket needs a
-  custom idle timeout (photoprism).
-- **`darude.app.yaml`** is the manifest: runtime tier, `port`, egress
-  requirement, the `provides:`/`accept_cap.v1` capabilities, and the
-  share roles (`owner`/`read`/`write`, or `view`/`edit`).
-- **`platformd-rs/crates/apps/<name>-bridge/`** is the sidecar: it serves
-  the `*.v1` Cap'n Proto interface over the grain's `session.sock`,
-  translating each capability call into a loopback HTTP/WebSocket call
-  against the upstream app.
-
-### What the patches do
-
-The patch series is deliberately small and falls into a few recurring
-shapes:
-
-- **Trust the proxy-injected identity.** Replace the app's own login with
-  acceptance of `X-Darude-Username` / `X-Darude-Permissions`,
-  auto-provisioning the app-local user on first sight and mapping darude
-  rights onto the app's own roles. `memos` (`AuthenticateByDarudeUsername`,
-  role sync), `miniflux` (`darudeProxyAuth` middleware + `DARUDE_PROXY_USER`
-  pin), `forgejo` (reconciles the accessor's repo-collaborator role on
-  every request), `wave`, `grist`, and `hedgedoc`/`rustpad` (inject the
-  display name into the OT session) all do a variant of this.
-- **Repoint avatars** at `/_darude/avatar/by-handle/<handle>.webp` so the
-  grain never touches avatar bytes (`memos`, `forgejo`, `grist`).
-- **Collapse to a single document/workspace per grain.** `hedgedoc`
-  redirects `/` to one fixed note and hides note-creation; `rustpad` pins
-  the pad id to a constant; `grist` redirects `/` to one doc.
-- **Surface the data model to agents.** `grist`'s tool-call patch adds a
-  `CALL()` formula function and a `TOOLS.<handle>.<method>()` namespace so
-  spreadsheet formulas can invoke powerbox-offered caps through the
-  bridge's tool socket.
-- **None at all.** `nodered` is pure `settings.cjs` config (its auth is
-  pluggable enough); `photoprism` runs the upstream binary unpatched in
-  `AUTH_MODE=public` (the grain boundary *is* the auth model); `wave`'s
-  only "patches" rebrand compiled artifacts, not behaviour; `collab-notes`
-  is a from-scratch demo.
-
-### Extra logic the bridge implements
-
-Beyond mechanically forwarding calls, the sidecars add:
-
-- **Identity stamping.** Every outbound call carries the *calling
-  session's* principal on `X-Darude-Username` (plus comma-joined rights on
-  `X-Darude-Permissions`), so the upstream app attributes the action to
-  the real accessor. Bridges build their HTTP client with `.no_proxy()` —
-  loopback traffic to the app must never ride `HTTPS_PROXY`.
-- **Read/write enforcement up front.** The grant's `can_write` flag is
-  frozen at the session handshake; mutating methods `deny_if_readonly()`
-  for a clean capability error instead of a downstream 403.
-- **Live document mirrors.** The collab-editor bridges (`hedgedoc`,
-  `rustpad`, `wave`) hold a persistent WebSocket and an in-memory
-  operational-transform mirror in lockstep with the server, so reads are
-  local and edits are real OT ops — `hedgedoc` hand-rolls socket.io v4 +
-  a UTF-16 `ot.js` port; `rustpad` keeps per-cap cursor/selection anchored
-  against remote edits.
-- **Generic tool dispatch.** `grist` and `nodered` accept powerbox-offered
-  caps via `accept_cap.v1`, introspect them through
-  `darude_runtime::introspect` (no per-method marshalling), and let
-  formulas / "darude call" flow nodes invoke them — the same reflection
-  machinery the agent's code-exec grain uses.
-- **Git smart-HTTP proxying.** `forgejo`'s `gitInfoRefs`/`gitRpc` tunnel
-  git's stateless protocol so an unmodified `git clone`/`push` works
-  through the capability (`forgejo-git-shim`), with `git-receive-pack`
-  gated on the write right.
-- **Direct-path shortcuts.** `photoprism` writes upload bytes straight to
-  the import dir and triggers an import (no multipart); `wave`'s Java side
-  runs robot operations in-process at `/_darude/wave/*` (no OAuth/WebSocket
-  dance) and the Rust side drops cookies per call so each request is
-  re-attributed.
-
-### Auth & multi-user
-
-Three shapes show up, all driven by the same proxy-injected headers:
-
-- **Per-accessor real users** — `forgejo`, `memos`, `grist`, `wave`,
-  `nodered`: each principal auto-provisions as a distinct app-local user,
-  so commits/notes/edits carry real authorship. `forgejo` additionally
-  reconciles collaborator role from the grant (read → clone, write → push).
-- **Single shared account** — `miniflux`: `DARUDE_PROXY_USER` pins every
-  session to one app-local account, so the feed list and read/star state
-  are shared by all co-editors (state is the point, not identity).
-- **No app identity** — `photoprism` (public mode) and `collab-notes`
-  (reads the headers per request and attributes edits itself) — authority
-  comes entirely from the cap/grant, not an app login.
-
-No app has a login page; the shell session cookie never reaches a grain;
-and read/write is always enforced from the grant. See [Multi-user
-model](#multi-user-model-sandstorm-style) for the platform side.
-
-### Notable config choices
-
-- **One resource per grain.** forgejo = one repo, grist = one doc, nodered
-  = one flow workspace, hedgedoc/rustpad = one document. Sharing the grain
-  is sharing that resource.
-- **Runtime tiers.** Most ship as self-contained `runtime: image` grains
-  (no host `/usr`); `photoprism` and `collab-notes` are ordinary
-  `runtime: command` bwrap processes.
-- **Bundled state.** SQLite in-process for most; `miniflux` bundles its
-  own PostgreSQL inside the grain (privilege-dropped to uid 999 via
-  `setpriv` in a nested userns, requiring `CAP_SETUID/SETGID/CHOWN`).
-- **Egress is opt-in and narrow.** Only `miniflux` (feed fetcher) and
-  `nodered` (HTTP Request nodes) set `egress: true`; both honor the
-  injected `HTTPS_PROXY`, so all outbound traffic rides the per-grain
-  forward proxy (host allowlist, SSRF block, `net.egress` audit). Forges
-  and editors run `egress: false`.
-- **Per-instance secrets** (session keys, Forgejo's `SECRET_KEY` /
-  `INTERNAL_TOKEN`, Node-RED's credential secret) are minted in the
-  RUN dir on each boot and never sealed into the state template.
-- **Build-time templates.** Apps with expensive first-boot provisioning
-  (forgejo's repo bootstrap, grist's doc, miniflux's migrated Postgres
-  cluster) seal a `template/` at package-build time that instances clone.
-- **Auth shortcuts in the manifest env.** e.g. grist's
-  `GRIST_FORWARD_AUTH_HEADER`, `GRIST_IGNORE_SESSION`,
-  `GRIST_SANDBOX_FLAVOR=unsandboxed` (the bwrap + empty-netns boundary is
-  the sandbox); photoprism's `PHOTOPRISM_AUTH_MODE=public` — and, because
-  unpatched public mode ignores `X-Darude-Permissions`, photoprism offers
-  only `owner`/`edit`, never a read-only `view`.
-
-### Grain APIs
-
-Where re-exposing the data model is worth it, the bridge serves a
-`*.v1` interface so agents read and write the app through the broker
-(audited, severable, attenuable). Proxy-only ports (`collab-notes`) expose
-no app API.
-
-| Grain | Interface | Surface |
-| --- | --- | --- |
-| forgejo | `forgejo.v1` | `getRepo`, `listBranches`, `getFile`, `listContents`, `listCommits`, `listIssues`/`getIssue`, `listPullRequests`/`getPullRequest`; writes `putFile`, `deleteFile`, `createIssue`, `commentIssue`, `setIssueState`, `createPullRequest`, `mergePullRequest`; git smart-HTTP via `gitInfoRefs`/`gitRpc` |
-| nodered | `nodered.v1` + `accept_cap.v1` | `getFlows`/`getFlow`, `listNodes`, `getSettings`, `getContext`; writes `deployFlows`, `createFlow`/`updateFlow`/`deleteFlow`, `deleteContext`, `callEndpoint`; `accept_cap.v1.accept` feeds "darude call" nodes |
-| grist | `grist.v1` + `accept_cap.v1` | `listTables`/`getTable`; `listRecords`/`addRecords`/`updateRecords`/`removeRecords`; read-only `sql`; `addColumn`/`modifyColumn`/`removeColumn`; raw `applyActions` escape hatch; caps reachable from formulas via `CALL()`/`TOOLS.<handle>` |
-| memos | `memos.v1` | `list`/`get`, `tagList`, `create`, `update`, `delete`, `subscribe` (per-principal visibility filtering) |
-| miniflux | `miniflux.v1` | `listFeeds`, `createFeed`, `refreshFeed`/`refreshAllFeeds`, `removeFeed`, `discover`, `listCategories`, `listEntries`/`getEntry`, `updateEntryStatus`, `toggleBookmark` (each fetch rides the egress proxy) |
-| photoprism | `photoprism.v1` | `searchPhotos`/`getPhoto`, `getThumbnail`, `download`, `searchAlbums`, `uploadPhoto`, `updatePhoto`, `addLabel`/`removeLabel`, `createAlbum`, `addToAlbum`/`removeFromAlbum` |
-| hedgedoc | `hedgedoc.v1` | `getText`/`getLength`/`getRange`; `insertText`/`deleteRange`/`appendText`/`replaceAll`; `openWriter` (streaming), `listen` (change events) — all over a live OT mirror |
-| rustpad | `rustpad.v1` | text reads; cursor/selection ops (`getCursor`/`setCursor`/`moveCursor`/`jumpToLine`/`getSelection`/`selectLine`/`selectAll`); `insertAtCursor`/`replaceSelection`/`deleteSelection`/`appendText`; `search`/`findNext`/`searchReplace`; `openWriter`, `listen` |
-| wave | `wave.v1` | `search`, `getWave`, `getBlip`, `createWave`, `appendBlip`, `openBlipWriter` (streaming), `annotate`/`clearAnnotation`, `appendMarkup`, `subscribe`/`listen` (SSE-backed change events) |
-| collab-notes | — | proxy-only HTTP demo; no capability API |
 
 ## Multi-user model (Sandstorm-style)
 
