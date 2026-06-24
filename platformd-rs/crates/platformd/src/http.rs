@@ -697,7 +697,7 @@ async fn route_app_proxy(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
-    // Proxy only while Ready (docs/grain-init-simplification.md). http.sock
+    // Proxy only while Ready (docs/grain-templates.md). http.sock
     // is a data plane that may bind before provisioning finishes; Ready
     // (= session.sock for RPC grains) is the gate that means "fully up." A
     // not-Ready instance hibernated or is mid-provisioning — wake it

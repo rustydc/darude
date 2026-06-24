@@ -22,7 +22,7 @@
 // grain's first-boot init), stopped through the SIGTERM hibernation path, and
 // sealed only after a clean stop. Grains are owner-agnostic platform-wide, so
 // there is no identity to withhold. The app runs ONE startup flow and never
-// learns it is a build (docs/grain-init-simplification.md): no
+// learns it is a build (docs/grain-templates.md): no
 // DARUDE_TEMPLATE_BUILD env, no provisioning marker.
 //
 // Clone primitive — reflink-or-copy, no filesystem requirement: FICLONE
@@ -191,7 +191,7 @@ async fn run_build(
 }
 
 /// Boot → readiness → SIGTERM → cleanly stopped, against the synthetic row.
-/// The build is an ORDINARY boot (docs/grain-init-simplification.md): the
+/// The build is an ORDINARY boot (docs/grain-templates.md): the
 /// grain runs its one startup flow, and binds session.sock (its handshake
 /// listener) LAST, after first-boot init — so readiness is the seal trigger
 /// and "ready" means "fully provisioned." No build-mode env, no marker file.

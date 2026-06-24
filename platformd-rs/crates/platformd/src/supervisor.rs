@@ -631,7 +631,7 @@ impl Supervisor {
         // uses (grain lists, open_owner_session) — never the app.
 
         // No DARUDE_TEMPLATE_BUILD env: a template build is an ordinary
-        // boot (docs/grain-init-simplification.md). The platform still
+        // boot (docs/grain-templates.md). The platform still
         // withholds the build's instance inputs — egress is forced off
         // above and the synthetic id has no grant rows — but the app runs
         // ONE flow and never branches on "am I a build?". `is_template_build`
@@ -873,7 +873,7 @@ impl Supervisor {
             tail_lines(s, format!("[{}]", manifest.id), true);
         }
 
-        // 3. readiness — grain-authoritative (docs/grain-init-simplification.md).
+        // 3. readiness — grain-authoritative (docs/grain-templates.md).
         //    - RPC grains: ready when session.sock appears. That is the
         //      grain's handshake listener, which it binds LAST, after
         //      first-boot provisioning — so "ready" means "provisioned."
