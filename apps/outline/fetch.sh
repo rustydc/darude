@@ -37,6 +37,13 @@ echo "outline: installing proxy-auth plugin..."
 rm -rf "$SRC/plugins/proxy"
 cp -r plugin/proxy "$SRC/plugins/proxy"
 
+# --- 2b. inject the auto-login redirect -------------------------------------
+# Outline has no middleware Hook, so the provider alone leaves the user on the
+# login page. This marker-guarded injector adds a redirect to /auth/proxy for
+# header-authenticated requests with no session cookie. Idempotent.
+echo "outline: injecting auto-login redirect..."
+node patches/0001-proxy-autologin.mjs "$SRC/server/routes/index.ts"
+
 # --- 3. graft the PGlite Postgres shim + deps -------------------------------
 cp pglite-server.mjs "$SRC/pglite-server.mjs"
 

@@ -1,5 +1,5 @@
 import Router from "koa-router";
-import { Client } from "@shared/types";
+import { Client, UserRole } from "@shared/types";
 import accountProvisioner from "@server/commands/accountProvisioner";
 import { createContext } from "@server/context";
 import env from "@server/env";
@@ -17,6 +17,27 @@ const router = new Router();
 const H_USERNAME = "x-darude-username";
 const H_USER_ID = "x-darude-user-id";
 const H_DISPLAY = "x-darude-display-name";
+const H_PERMISSIONS = "x-darude-permissions";
+
+// Grant rights (X-Darude-Permissions) -> Outline role. owner->Admin,
+// edit/write->Member, view/read->Viewer.
+function roleFromPermissions(header: string): UserRole | undefined {
+  const perms = header
+    .toLowerCase()
+    .split(",")
+    .map((s) => s.trim());
+  const has = (p: string) => perms.includes(p);
+  if (has("owner")) {
+    return UserRole.Admin;
+  }
+  if (has("edit") || has("write")) {
+    return UserRole.Member;
+  }
+  if (has("view") || has("read")) {
+    return UserRole.Viewer;
+  }
+  return undefined;
+}
 
 const EMAIL_DOMAIN = process.env.PROXY_AUTH_EMAIL_DOMAIN || "grain.darude.local";
 const TEAM_SUBDOMAIN = process.env.PROXY_AUTH_TEAM_SUBDOMAIN || "wiki";
@@ -61,17 +82,33 @@ router.get("proxy", async (ctx: APIContext) => {
     },
   });
 
+  // Reconcile the Outline role from the grant rights on every login. The User
+  // model self-guards the last admin (BeforeUpdate checkRoleChange throws if a
+  // demotion would orphan the team), so a role change that would leave no admin
+  // is rejected there and we simply swallow it. An absent/empty permissions
+  // header leaves the provisioned role (first user Admin, rest Member) untouched.
+  const desiredRole = roleFromPermissions(ctx.get(H_PERMISSIONS));
+  if (desiredRole && result.user.role !== desiredRole) {
+    try {
+      await result.user.update({ role: desiredRole });
+    } catch (err) {
+      Logger.info("authentication", "proxy auth role reconcile skipped", {
+        email,
+        desiredRole,
+        reason: (err as Error).message,
+      });
+    }
+  }
+
   Logger.info("authentication", "proxy auth signed in user", {
     email,
+    role: result.user.role,
     isNewUser: result.isNewUser,
     isNewTeam: result.isNewTeam,
   });
 
   // signIn writes the per-user session cookie (User.jwtSecret-signed) and
-  // redirects into the team. NB: role mapping from X-Darude-Permissions
-  // (owner->Admin, edit->Member, view->Viewer) is a deliberate follow-up — for
-  // the spike, teamProvisioner's default roles apply (first user Admin, rest
-  // Member). See README.
+  // redirects into the team.
   await signIn(ctx, "proxy", {
     user: result.user,
     team: result.team,

@@ -55,6 +55,18 @@ provider loads. Multi-user falls out for free: every distinct
 `X-Darude-User-Id` → external auth id · email synthesized as
 `<username>@grain.darude.local`.
 
+**Roles** are reconciled from `X-Darude-Permissions` on every login —
+`owner`→Admin, `edit`/`write`→Member, `view`/`read`→Viewer. Outline's `User`
+model self-guards the last admin (`BeforeUpdate checkRoleChange` throws if a
+demotion would orphan the team), so an orphaning change is rejected there and
+swallowed.
+
+**Auto-login**: a marker-guarded injector (`patches/0001-proxy-autologin.mjs`,
+run by `fetch.sh`) adds a redirect at the application catch-all — a request with
+`X-Darude-Username` and no `accessToken` cookie is bounced through `/auth/proxy`,
+which mints the cookie and returns. Top-level HTML navigations only, so the user
+never sees a login page and asset/XHR requests don't loop.
+
 ## Spike results
 
 - **PGlite ✕ Outline migrations — PASSED.** PGlite ships the exact contrib
@@ -70,14 +82,8 @@ provider loads. Multi-user falls out for free: every distinct
 
 ## Known follow-ups (out of spike scope)
 
-1. **Role mapping.** `X-Darude-Permissions` (owner/edit/view) is not yet mapped
-   to Outline roles (Admin/Member/Viewer); for now teamProvisioner defaults apply
-   (first user Admin, rest Member). Wire via `userProvisioner` role or a
-   forgejo-style reconcile.
-2. **Auto-login.** Outline's `Hook` set has no middleware hook, so users hit the
-   login page and click the single "Proxy" provider once. A thin core middleware
-   (redirect to `/auth/proxy` when the header is present but no `accessToken`
-   cookie) would make it seamless — a small patch, deferred.
-3. **No grain API.** Intentionally no `outline.v1` capnp bridge / `provides:`
+1. **No grain API.** Intentionally no `outline.v1` capnp bridge / `provides:`
    yet — HTTP UI only.
-4. **Image build** (`fetch.sh` 4–6) not yet run end-to-end (large Node tree).
+2. **Image build** (`fetch.sh` 4–6) not yet run end-to-end (large Node tree).
+3. **Role reconcile is login-time only.** A permission change on an existing
+   share takes effect on the user's next login, not live.
