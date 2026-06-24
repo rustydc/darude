@@ -1,0 +1,65 @@
+id: outline
+name: Outline
+version: 1.8.1
+
+# Outline — team knowledge base / wiki (https://github.com/outline/outline),
+# packaged as a SINGLE multi-user workspace grain. Unlike the personal-notes
+# ports (hedgedoc, memos), Outline's own data model is inherently multi-user
+# (collections → nested documents → backlinks → corpus-wide search → team
+# roles), so the grain is scoped per-WORKSPACE: one Outline instance, one team,
+# many users — each darude principal auto-provisioned as its own Outline user on
+# first sight. This is the grist/forgejo forward-auth pattern lifted to
+# workspace granularity.
+#
+# SPIKE STATUS: this is a de-risking spike. It serves only the HTTP UI — there
+# is intentionally NO `provides:` (no outline.v1 capnp bridge yet). Readiness is
+# therefore signaled by the HTTP socket appearing, not session.sock.
+#
+# Datastore shape (the point of the spike):
+#   - Postgres: an embedded PGlite (WASM Postgres) exposed on loopback 5432 via
+#     pglite-socket — no bundled PostgreSQL server. Data under state/, sealed
+#     into the template. See pglite-server.mjs.
+#   - Redis: EPHEMERAL. Outline needs Redis for its Bull queue + websocket/collab
+#     pub-sub, but none of it is a source of truth (Postgres is). We run a redis
+#     with persistence off under run/ — quick startup, never templated, wiped on
+#     every wake. Worst case on a wipe is a dropped in-flight background job.
+#
+# Auth: Outline's SSO is replaced by a trusted-header provider (the bundled
+# `proxy` auth plugin, copied in by fetch.sh). It reads the X-Darude-* identity
+# headers platformd's reverse proxy injects (and scrubs from clients) and
+# find-or-creates the matching Outline user in the single team. No SSO env is
+# set, so no real provider loads.
+
+# Pre-built state (PGlite data dir: schema + migrations) sealed at package-build
+# time and cloned per instance, so deployment instances skip the migration chain.
+# Per-instance secrets (SECRET_KEY/UTILS_SECRET, the redis socket) live in run/,
+# never sealed. See docs/grain-templates.md.
+template: template
+
+# A self-contained OCI image (runtime: image), built daemonlessly by fetch.sh ->
+# scripts/pack-app-image.sh: the node binary, Outline's built tree + node_modules
+# (incl. @electric-sql/pglite + pglite-socket), a static redis-server, bash and
+# busybox. Nothing is bound from the host.
+runtime:
+  type: image
+  image: "darude.local/outline"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
+  # Outline's web service binds 127.0.0.1:3000; the platform's static ingress
+  # bridge binds $DARUDE_HTTP_SOCKET and forwards to it (websocket upgrades for
+  # the realtime/collab transport included) — no socat, no /sbin/ip.
+  port: 3000
+
+routes:
+  - path: /
+    type: http
+
+# No `provides:` — HTTP UI only for the spike (no capnp grain API yet).
+
+# permission strings the share dialog can attach to share-link rights. These
+# map onto Outline roles by the proxy plugin / a follow-up reconcile:
+#   owner -> Admin, edit -> Member, view -> Viewer
+permissions:
+  - owner
+  - edit
+  - view
