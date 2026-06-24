@@ -1,20 +1,26 @@
 # Grain state templates: skip first-boot init by cloning
 
-**Status:** implemented (capture + clone + the miniflux opt-in):
-migration `0024_state_templates`, broker accessors, the clone
-primitive + build orchestration in `platformd/src/state_templates.rs`,
-the supervisor build mode + trigger, and the clone hook in
-`install::create_instance`. Remaining: the GC sweep for superseded
-digests, an admin surface, and the forgejo/grist/hedgedoc ports
-(build-order list at the bottom).
+**Status:** implemented. State templates are **package-build
+artifacts**: `platformd build-state-template <app-dir>` seals a grain's
+first-boot state into the package's shipped `template/` dir
+(`apps/<x>/fetch.sh` runs it after packing the image), and instance
+creation clones that dir directly (`install::create_instance`). There is
+**no runtime build** and no broker table — migration
+`0029_drop_state_templates` removed the original `state_templates` table.
+miniflux, forgejo, grist, and hedgedoc are ported. Remaining: a GC sweep
+for superseded shipped templates and an admin surface.
 
-(Vocabulary: this note says **template**, not "snapshot" —
-`platformd/src/snapshot.rs` already uses that word for the axum-facing
-mirror of supervisor state, and "snapshot" also suggests process
-checkpointing, which is explicitly out of scope here. In code the
-feature is **state template** — manifest key `state_template`, table
-`state_templates` — because "template grain" already means a
-non-`auto_start` grain instantiated via the Spawn cap.)
+This note is the single source of truth for the template feature **and**
+the one startup flow it rides on (readiness, the `http.sock`/`session.sock`
+split, and where per-instance secrets live). It supersedes the earlier
+`grain-init-simplification.md`.
+
+(Vocabulary: **template**, not "snapshot" — `platformd/src/snapshot.rs`
+already uses that word for the axum-facing mirror of supervisor state, and
+"snapshot" also suggests process checkpointing, which is explicitly out of
+scope. In code the feature is the manifest key `template: <dir>` on a
+grain; "template grain" separately means a non-`auto_start` grain
+instantiated via the Spawn cap — unrelated.)
 
 ## Motivation
 
@@ -31,9 +37,9 @@ full migration chain — several seconds of work whose output is
 grist, and hedgedoc have analogous first-run setup.
 
 The fix: run the package-generic part of first boot **once per package
-version**, seal the resulting state directory as a **template**, and
-create new instances by **cloning** the template instead of
-re-initializing.
+version**, seal the resulting state directory as a **template**, ship it
+inside the package, and create new instances by **cloning** the template
+instead of re-initializing.
 
 What this is *not*: process checkpointing (CRIU / `runsc checkpoint`)
 for faster hibernation wake. That is a separate feature with a separate
@@ -48,7 +54,7 @@ story (below):
 - **Template phase** — everything keyed only to the package: datastore
   init, schema migrations, app-local constant accounts (miniflux's
   pinned `miniflux` account, forgejo's `forgejo.grain` namespace),
-  cache warming. Runs once, into the template.
+  cache warming. Runs once, at package-build time, into the template.
 - **Instance phase** — everything keyed to the instance: per-instance
   generated secrets, and nothing else for most of the catalog. Runs on
   every instance's first boot, against a cloned copy of the template.
@@ -61,62 +67,93 @@ boot scripts package-generic end to end — miniflux's entire first boot
 (initdb, migrations, the constant account) is template phase. And the
 scripts are already idempotent first-boot-or-not (miniflux gates on
 `PG_VERSION` existing), so the instance phase is usually just "the
-existing boot script, which finds the expensive work pre-done." The
-template phase is the new artifact.
+existing boot script, which finds the expensive work pre-done."
+
+Crucially, the app runs **one startup flow** for both phases. It never
+learns whether it is building a template or booting an instance: there
+is no `DARUDE_TEMPLATE_BUILD` env and no build-mode branch. A template
+build is an ordinary boot the platform stops and seals (below); a clone
+boot is the same script finding its work pre-done.
+
+## Where the boundary lives: `state/` vs `run/`
+
+Each instance has two platform-managed dirs, and the split between them
+**is** the template boundary:
+
+- **`state/`** — persistent, **sealed into the template**. The
+  shareable, package-generic provisioned data (the home DB, the repo,
+  the constant account).
+- **`run/`** — per-instance, **never sealed**, holds sockets, pidfiles,
+  and **secrets**. It is recreated empty for every fresh instance
+  (a clone starts with an empty `run/`) but persists across restarts of
+  the same instance.
+
+A per-instance secret only ends up shared across clones if an app writes
+it into `state/`. The rule, therefore: **per-instance secrets live in
+`run/`**, referenced from `state/`-resident config by path. Because
+`run/` is never sealed, such a secret is *never present* in a template —
+not scrubbed out afterward, simply never there. Because `run/` persists
+per instance, a generate-if-absent secret survives restarts; because a
+clone's `run/` starts empty, each clone mints its own.
+
+This dissolves the only hard part of templating. There is no tension
+with "no per-instance authority before the handshake": that rule forbids
+the *platform* from delivering instance **authority** pre-handshake. A
+grain **self-generating** per-instance **entropy** into `run/` at boot is
+local randomness, not platform-delivered authority, and is fine.
 
 ## The trap: per-instance state baked into the template
 
 A naive "boot one instance fully, copy its state dir" risks stamping
 one instance's private material into every clone. The platform closes
-the *identity* half of this structurally: grains are owner-agnostic
-(the generic-ownership rule — no platform identity in a grain's
-environment, ever), and the template build additionally runs **capless
-and egressless**: **no** session bootstrap (no `requires` caps
-delivered) and **no** egress proxy socket, regardless of the manifest.
-Per-instance authority is then not merely "supposed to be" absent from
-templates — it is *unavailable* to the build by construction, the same
-way a no-egress grain doesn't "promise" not to use the network.
+the *identity* half structurally: grains are owner-agnostic (no platform
+identity in a grain's environment, ever), and the template build runs
+**capless and egressless** — **no** session bootstrap (no `requires`
+caps delivered) and **no** egress proxy socket, regardless of the
+manifest. Per-instance authority is then not "supposed to be" absent
+from templates — it is *unavailable* to the build by construction, the
+same way a no-egress grain doesn't "promise" not to use the network.
 
-The residual is *secrets*, and it is procedural — it must stay on a
-checklist: an app that spontaneously generates entropy-derived secrets
-during package-generic init bakes a **shared** secret into the
-template. forgejo is the concrete case: its first config write
-generates `SECRET_KEY` and an internal API token — shared across
-clones, those become a cross-grain impersonation primitive on a
-platform whose entire point is that grains do not share authority.
-Such apps must move secret generation to the instance phase, or the
-instance phase must regenerate them post-clone. This is per-app
-porting work, declared by the app author and reviewable in the start
-script — it cannot be automated away, which is one reason templates
-are **opt-in per grain** (below), never inferred.
+The residual is *secrets*, and the `state/`-vs-`run/` rule handles it
+structurally rather than procedurally. forgejo is the concrete case: its
+first boot generates `SECRET_KEY` and `INTERNAL_TOKEN`. Written inline
+into `app.ini` (which lives in `state/`), those would be **shared**
+across clones — a cross-grain impersonation primitive. The fix is to
+write the secret **values** into `run/` and keep only a `*_URI`
+reference in the `state/` config (worked example below). No scrub, no
+build-mode branch.
 
 (Benign residual, for honesty: non-secret entropy captured at template
 time — Postgres' `system_identifier`, for instance — is shared across
 clones. Single-node, this is harmless.)
 
-## Identity: templates are keyed by content digest
+## Identity: a template is content-addressed by its package
 
-Same rule as privileged-isolation grants, same reason: an author
-controls their manifest, so anything trust-relevant must key on the
-**package `content_digest`**, which they cannot hold fixed while
-changing content. A template is valid for exactly one
-`(content_digest, grain_id)` pair — per *grain*, not per package,
-because a multi-grain package (the agent cluster) has one state shape
-per grain. A package update changes the digest, so its templates
-**fall off** and the next instance creation triggers a fresh template
-build. No staleness class exists.
+An author controls their manifest, so anything trust-relevant must key
+on package **content**, which they cannot hold fixed while changing it.
+The template ships *inside the package* (`apps/<x>/template/`), so it is
+content-addressed by construction: a package change is a package
+rebuild, and `fetch.sh` rebuilds the template in the same step that
+repacks the image. A template is valid for exactly one
+`(package content, grain)` pair — per *grain*, not per package, because
+a multi-grain package has one state shape per grain. No staleness class
+exists: there is no way to ship new code with a stale template, because
+the template is part of the shipped code.
+
+(The build's intermediate seal lands under `data/templates/<digest>/<grain>/`
+in the throwaway build dir; the CLI then clones it into the package's
+`template/` path. Only the in-package copy is shipped.)
 
 ## Mechanism: clone = reflink-or-copy (the filesystem question)
 
-Instantiation is: clone the template directory into
-`instances/<id>/state`, then boot normally. The clone primitive is a
-**ladder**, not a requirement:
+Instantiation is: clone the shipped `template/` dir into
+`instances/<id>/state`, then boot normally. The clone primitive
+(`state_templates::clone_dir`) is a **ladder**, not a requirement:
 
 1. **`FICLONE` reflink** per file, when source and destination sit on a
    filesystem that supports it (btrfs, XFS with `reflink=1`, ZFS 2.2+).
    O(metadata), effectively instant.
-2. **Byte copy** (`copy_file_range`, falling back to read/write)
-   everywhere else — ext4 included.
+2. **Byte copy** everywhere else — ext4 included.
 
 This is `cp --reflink=auto` semantics, and it is the deliberate answer
 to "do we depend on btrfs/XFS?": **no — the dependency is contained to
@@ -132,101 +169,142 @@ rejected:
 - **A loopback btrfs/XFS image for the instances dir** (contain the
   filesystem choice inside a file). Rejected: loop-device attach and
   mount need `CAP_SYS_ADMIN` in the initial namespace, and platformd
-  runs unprivileged by design. FUSE does make unprivileged mounting
-  possible (userns-root FUSE mounts, kernel ≥ 4.18 — how rootless
-  podman does storage), but it doesn't rescue this option: **no
-  reflink-capable filesystem has a production FUSE driver** (btrfs-fuse
-  is experimental/read-only, XFS and ZFS have none worth using, and
-  `fuse2fs` is ext4 — no reflink), so a FUSE-mounted image can't
-  provide the one primitive it exists to provide. The FUSE tool that
-  *is* production-grade, `fuse-overlayfs`, only re-creates overlay
-  semantics for kernels too old for unprivileged kernel overlayfs —
-  on our kernels it's a strictly slower version of the bwrap-native
-  overlay rejected below, inheriting all of those objections. And any
-  FUSE mount puts a userspace daemon in the data path of every grain's
-  database I/O for the life of the grain — paying steady-state latency
-  and fsync-fidelity risk under Postgres to save a few seconds once at
-  boot inverts the trade.
+  runs unprivileged by design. FUSE makes unprivileged mounting possible
+  (userns-root FUSE mounts, kernel ≥ 4.18 — how rootless podman does
+  storage), but it doesn't rescue this option: **no reflink-capable
+  filesystem has a production FUSE driver** (btrfs-fuse is
+  experimental/read-only; XFS and ZFS have none worth using; `fuse2fs`
+  is ext4 — no reflink), so a FUSE-mounted image can't provide the one
+  primitive it exists to provide. And any FUSE mount puts a userspace
+  daemon in the data path of every grain's database I/O for the life of
+  the grain — paying steady-state latency and fsync-fidelity risk under
+  Postgres to save a few seconds once at boot inverts the trade.
 - **overlayfs, mounted by the sandbox** (contain the CoW inside the
-  grain's mount namespace). This one genuinely works unprivileged —
-  bubblewrap ≥ 0.9 has native `--overlay-src`/`--overlay`, and
-  unprivileged overlayfs inside a userns is fine on our kernels — and
-  it is the right tool *if templates ever get huge*. Rejected **for
-  now** because it breaks a quiet invariant the platform currently
-  enjoys: an instance's state dir is **self-contained** (backup = tar
-  the dir; delete = rm the dir; platformd never holds a structural
-  dependency between instances and anything else). With overlay, every
-  instance pins its lowerdir, so templates need refcounting and a GC
-  that can never collect a live lowerdir, the backup story needs a
-  flatten step, and Postgres-on-overlayfs adds copy-up/fsync caveats.
-  Copy keeps instances as plain directories and makes template GC
-  trivial: a template with a superseded digest is deletable the moment
-  no *build* is using it, because no instance references it after
-  clone. Revisit only if a real template outgrows copy.
+  grain's mount namespace). This genuinely works unprivileged
+  (bubblewrap ≥ 0.9 native `--overlay`, unprivileged overlayfs in a
+  userns), and is the right tool *if templates ever get huge*. Rejected
+  **for now** because it breaks a quiet invariant the platform enjoys:
+  an instance's state dir is **self-contained** (backup = tar the dir;
+  delete = rm the dir; no structural dependency between instances and
+  anything else). With overlay, every instance pins its lowerdir, so
+  templates need refcounting and a GC that can never collect a live
+  lowerdir, backup needs a flatten step, and Postgres-on-overlayfs adds
+  copy-up/fsync caveats. Copy keeps instances as plain directories and
+  makes template GC trivial. Revisit only if a real template outgrows
+  copy.
 
 The clone happens **host-side in platformd** at instance creation
-(`install::create_instance`), before any sandbox launches — the
-sandbox layers (bwrap argv, OCI config, runsc) are untouched, which
-also means the mechanism is identical across isolation tiers.
-Compose grains (immich) are out of scope: podman owns their storage.
+(`install::create_instance`), before any sandbox launches — the sandbox
+layers (bwrap argv, OCI config, runsc) are untouched, so the mechanism
+is identical across isolation tiers. Compose grains (immich) are out of
+scope: podman owns their storage.
 
-## The template build: an ordinary boot, denied its instance inputs
+## The template build: one ordinary boot, denied its instance inputs
 
-Opt-in, per grain, declared by the author:
+Opt-in, per grain, by declaring a template directory:
 
 ```yaml
 grains:
   - id: main
     runtime: ...
-    state_template: true   # top-level key on a flat manifest
+    template: template   # path (rel. to the app dir) for the sealed state
 ```
 
-The build needs **no special entrypoint mode**. It is a normal boot
-with the per-instance inputs withheld, stopped cleanly
-(`state_templates.rs::run_build`, through the ordinary
-`start_instance`):
+`platformd build-state-template <app-dir>` (run by `fetch.sh` at package
+build) spins up a throwaway platformd in a temp data dir, installs the
+app, and for each grain that declares `template:` runs the ordinary
+supervisor boot path, sealing the result into the package
+(`build_for_grain` → `run_build` → `drive_build`):
 
 1. Spawn the grain exactly as a normal start would — a synthetic,
-   never-persisted instance row — except: every `requires` cap
-   withheld (no grant rows exist for the synthetic id), egress forced
-   off, and `DARUDE_TEMPLATE_BUILD=1` set (advisory, below). (Nothing
-   identity-shaped needs withholding — grains never receive platform
-   identity at spawn.)
-2. Wait for the grain's normal **readiness** signal — the supervisor's
-   existing socket-appearance check (`http.sock` / `session.sock`),
-   which conveniently requires no caps to have been delivered.
-3. Stop it through the **hibernation path** (SIGTERM + grace). A
-   SIGKILL escalation aborts the build, and sealing additionally
-   requires the entrypoint to have **exited 0** — death by signal
-   means whatever was mid-write is on disk. Never seal an unclean
-   stop.
-4. Seal: move the state dir to
-   `data/templates/<digest>/<grain>/` and flip the row to `ready`.
+   never-persisted instance row — except: every `requires` cap withheld
+   (no grant rows exist for the synthetic id) and egress forced off.
+   (Nothing identity-shaped needs withholding — grains never receive
+   platform identity at spawn.)
+2. Wait for the grain's normal **readiness** signal (next section). For
+   an RPC grain that is `session.sock`, bound *last*, after first-boot
+   provisioning — so "ready" means "fully provisioned," and is the seal
+   trigger with no separate marker. Builds get a 180s readiness budget
+   (provisioning can exceed the normal 30s, e.g. grist).
+3. Stop through the **hibernation path** (SIGTERM + grace). A SIGKILL
+   escalation aborts the build, and sealing additionally requires the
+   entrypoint to have **exited 0** — death by signal means whatever was
+   mid-write is on disk. Never seal an unclean stop.
+4. Seal the `state/` dir; the CLI clones it into the package's
+   `template/` path.
 
-One mechanical discovery made this real: **bwrap does not forward
+One mechanical fact made the clean stop real: **bwrap does not forward
 signals.** A SIGTERM to the recorded pid (the bwrap monitor) just tore
-the pidns down, SIGKILLing the entrypoint before any trap ran — so no
-bwrap grain had ever actually seen the hibernation SIGTERM. The
+the pidns down, SIGKILLing the entrypoint before any trap ran. The
 supervisor now delivers graceful stops to the grain entrypoint itself
-(descending the procfs child chain past bwrap's monitor and its pid-1
-init, `supervisor::sigterm_grain`), which fixes clean shutdown for
-hibernation generally, not just for builds. With that, the shutdown
-half of this contract is one hibernating grains already honor:
-consistent state after SIGTERM (miniflux's cleanup trap runs
-`pg_ctl -m fast stop`, so clones boot without WAL recovery). So
-`state_template: true` asserts a *behavior*, not a code path:
+(descending the procfs child chain past bwrap's monitor and pid-1 init;
+runsc grains use the OCI `kill` subcommand), which fixes clean shutdown
+for hibernation generally, not just builds. With that, the shutdown half
+of the contract is one hibernating grains already honor: consistent
+state after SIGTERM (miniflux's cleanup trap runs `pg_ctl -m fast stop`,
+so clones boot without WAL recovery). So `template:` asserts a
+*behavior*, not a code path:
 
 > Booted with no caps, this grain performs only package-generic init,
-> reaches readiness, and shuts down clean on SIGTERM — and nothing it
-> writes unprompted is a per-instance secret.
+> reaches readiness, shuts down clean on SIGTERM — and nothing it writes
+> into `state/` is a per-instance secret.
 
-`DARUDE_TEMPLATE_BUILD=1` is advisory: a script MAY branch on it to
-skip work that is pointless in a build (serving HTTP, starting
-bridges) or to exit 0 on its own once init lands — an optimization,
-never required.
+No `template:` declaration → no template, cold boot every time — today's
+behavior, byte-for-byte, for every existing package.
 
-No `state_template:` declaration → no template, cold boot every time —
-today's behavior, byte-for-byte, for every existing package.
+## Readiness: grain-authoritative, `session.sock` bound last
+
+Readiness is what the build seals on and what gates HTTP (next section),
+so it must mean "actually, fully ready" — not "a socket appeared early."
+The rule:
+
+> A grain that serves RPC signals readiness by binding `session.sock` —
+> its handshake listener — which it binds **last**, after first-boot
+> provisioning. The supervisor marks the instance `Ready` on
+> `session.sock` appearance. `http.sock` is **not** consulted for an RPC
+> grain's readiness. A pure-HTTP grain with no cap surface keeps
+> `http.sock` as its only readiness signal.
+
+This is already how the bridged apps behave: each launches its in-grain
+bridge (which binds `session.sock`) as the *last* step of `start.sh`,
+after the provisioning curls — forgejo after repo creation, grist after
+the doc bootstrap, miniflux after Postgres init + migrations, hedgedoc
+after the umzug migrations. So `session.sock` appearing is already
+grain-authoritative; keying readiness off it (and *not* off the
+early-bound `http.sock`) is what makes "ready" honest with no separate
+provisioning marker.
+
+(Caveat: this couples an RPC grain's readiness to its bridge actually
+binding `session.sock`. The bridges are bundled in the packaged images,
+so this holds in deployment; a dev build missing the bridge binary would
+never reach `Ready`.)
+
+## `http.sock` is a data plane; HTTP is proxied only while `Ready`
+
+The three per-grain sockets in `<instance>/run/` are three planes, not
+three of a kind:
+
+| socket | binds | dials | role |
+|---|---|---|---|
+| `session.sock` | grain / in-grain bridge | platformd, per session | **control plane** — handshake (= readiness + seal trigger), caps, RPC |
+| `http.sock` | grain, or the static ingress bridge | platformd reverse-proxy | **data plane** — browser bytes |
+| `egress.sock` | platformd (forward proxy) | grain's egress bridge | **outbound plane** — the grain's only network path |
+
+`http.sock` carries no readiness meaning: the ingress bridge may bind it
+as soon as the app's TCP port is up, before provisioning finishes. The
+invariant that makes that early bind safe is in the HTTP dispatch path:
+
+> The platform proxies HTTP to a grain **only while the instance is
+> `Ready`** (read from the Send+Sync snapshot mirror, so a warm grain
+> pays no round-trip). A not-`Ready` instance is woken first
+> (`ensure_running` blocks until `Ready`) — never proxied into.
+
+No deadlock: grains self-provision over **loopback** (grist's doc
+bootstrap is `curl 127.0.0.1:8484`, forgejo's repo create is
+`curl 127.0.0.1:3000`), not through the platform's `http.sock`, so
+gating the platform proxy on `session.sock` readiness never blocks the
+provisioning chain. Pure-HTTP grains are unaffected: with no
+`session.sock`, `Ready` resolves to `http.sock` for them.
 
 ### Why not snapshot an ordinary start "before the handshake"?
 
@@ -236,152 +314,112 @@ everything per-instance arrives only with the handshake — fails on two
 facts:
 
 - **The handshake boundary excludes only caps.** App-generated secrets
-  (forgejo's `SECRET_KEY`) land in state during boot, before readiness,
-  with no platform involvement at all. (Historically the owner's handle
-  also arrived at spawn as `DARUDE_GRAIN_OWNER` env — that hole was
-  closed platform-wide by the generic-ownership change, which is what
-  shrank the leak surface to secrets alone.)
-- **There is no clean capture point inside a running boot.** The
-  platform observes exactly two moments — spawn and ready (and ready
-  is just socket appearance, *after* the entire boot). Capturing
-  between them means copying a live Postgres data dir: torn pages, WAL
-  recovery baked into every clone, and no guarantee generic init has
-  even finished.
+  land in `state/` during boot, before readiness, with no platform
+  involvement. (The `state/`-vs-`run/` rule is what now keeps those out
+  of the template, rather than trying to time a capture around them.)
+- **There is no clean capture point inside a running boot.** Capturing a
+  live grain means copying a live Postgres/SQLite data dir: torn pages,
+  WAL recovery baked into every clone, no guarantee init has finished.
 
-The build above is the repaired form of the same instinct: it keeps
-"no special build mode" but fixes both holes by **withholding** the
-caps instead of trying to outrace them, capturing only after a clean
-stop, and making the secrets residual an explicit author assertion.
+The build above is the repaired form of the same instinct: withhold the
+caps instead of outracing them, and capture only after a clean stop.
+Readiness (`session.sock`, bound last) is the seal *trigger*; the clean
+SIGTERM stop is the *capture* — those are deliberately separate.
 
-### Worked example: miniflux
+## Worked examples
 
-Zero script changes. Since the generic-ownership change, miniflux's
-entire boot is package-generic: `initdb`, Postgres up, `createdb`,
-miniflux migrations, and `CREATE_ADMIN` for the constant app-local
-`miniflux` account (no platform identity involved). The template build
-is the ordinary script run to readiness (socat binds `http.sock`),
-SIGTERM, the cleanup trap stops Postgres cleanly, seal — account
-included. An instance's first boot finds `PG_VERSION` and skips
+### miniflux
+
+Zero secret handling needed. miniflux's entire boot is package-generic:
+`initdb`, Postgres up, `createdb`, migrations, and `CREATE_ADMIN` for the
+constant `miniflux` account. The build runs the ordinary script to
+readiness — `miniflux-bridge` binds `session.sock` last, after Postgres
+is up and migrated — then SIGTERM; the cleanup trap stops Postgres
+cleanly; seal. An instance's first boot finds `PG_VERSION` and skips
 `initdb`, Postgres starts without recovery, migrations are a version
-check, and `CREATE_ADMIN` no-ops (the account is in the template). The
-saved work is the entire init sequence.
+check, `CREATE_ADMIN` no-ops. (Benign residual: Postgres'
+`system_identifier` is shared across clones — harmless single-node.)
 
-## Control plane
+### forgejo (secrets in `run/` via `*_URI`)
 
-Mirror of the established grant-table pattern
-(`0024_state_templates.sql`):
+forgejo generates `SECRET_KEY` and `INTERNAL_TOKEN` on first boot. In our
+locked config they protect nothing that crosses a grain: `SECRET_KEY`
+encrypts at-rest fields that don't exist here (no 2FA, no login sources,
+no mirrors — proxy-auth only, `OFFLINE_MODE`, `egress:false`);
+`INTERNAL_TOKEN` only authenticates the **loopback** git-hook callback
+and is read fresh at hook-exec time. The platform side
+(`forgejo-bridge`, the authz patch) uses neither — it authenticates via
+the `X-Darude-*` forward-auth headers.
 
-```sql
-CREATE TABLE state_templates (
-  id              TEXT PRIMARY KEY,
-  content_digest  TEXT NOT NULL,        -- package version this template is of
-  grain_id        TEXT NOT NULL,        -- which grain within the package
-  state_path      TEXT NOT NULL,        -- sealed template dir ('' until sealed)
-  status          TEXT NOT NULL,        -- 'building' | 'ready' | 'failed'
-  created_at      INTEGER NOT NULL,
-  UNIQUE (content_digest, grain_id)
-);
+So the move is purely "keep them out of the template":
+
+```ini
+[security]
+SECRET_KEY_URI     = file:/darude/run/forgejo-secret-key
+INTERNAL_TOKEN_URI = file:/darude/run/forgejo-internal-token
+[oauth2]
+ENABLE = false        ; unused; stops a self-written JWT_SECRET in app.ini
 ```
 
-Template dirs live under `data/templates/<digest>/<grain_id>/`,
-owned by platformd, **immutable after seal**, never bind-mounted into
-any grain — grains only ever receive clones. (A template is platform
-state derived from running app code; it is not the app's private state
-and no app may reach it.)
+`start.sh` writes those two `run/` files at the top of every boot
+(generate-if-absent), before any forgejo invocation. `app.ini` lives in
+`state/` (and is templated) but carries only the URIs; the secret values
+are per-instance, in `run/`, never sealed. hedgedoc is the same shape:
+its session-signing secret moved from `state/` to `run/`.
 
-Lifecycle — capture is at **first launch, synchronously, and it is
-REQUIRED** (decided: no cold-boot fallback):
+## Where templates live (control plane)
 
-- **Not at install ("seed") time** — install would pay a full app boot
-  per catalog package (dev-setup installs the whole catalog), and an
-  eager build for a never-instantiated package is pure waste.
-- **The first launch builds and waits.** The install/launch handlers
-  dispatch `EnsureStateTemplates` to the supervisor and await it
-  before `create_instance`; the first launcher pays roughly the cold
-  boot it replaces, and **every instance — the first included — is a
-  clone**. Concurrent launches coalesce on the single-flight claim
-  (the `UNIQUE (content_digest, grain_id)` insert) and await the
-  in-flight build.
-- **Build failure → the launch fails, loudly.** A failed build (never
-  ready, nonzero exit, SIGKILL escalation) marks the row `failed` and
-  the launch returns the build error; **no instance is created**. A
-  silent cold-boot fallback would hide template breakage as a mere
-  slowdown — and a cold boot is state-equivalent, so loudness is the
-  entire point of refusing it. Failed rows are **reclaimable**: the
-  next launch attempt re-claims and retries, so recovery is
-  user-driven (fix the app, launch again) with no doomed background
-  boots. A platformd crash mid-build leaves a `building` row, failed
-  by a startup sweep. (Spawn-path creation of a `state_template`
-  grain likewise hard-fails if no sealed template exists yet.)
-- **GC** (not yet wired): rows whose digest no longer matches any
-  installed package are deletable along with their dirs at any time
-  (clones don't reference them). A sweep alongside the hibernation
-  sweep suffices.
+There is **no broker table** (migration 0029 dropped the original
+`state_templates`). A template is a directory:
 
-## Security invariants (summary)
+- **Built** at package-build time by `platformd build-state-template`,
+  which clones the sealed `state/` into the package's `template/` path.
+- **Shipped** inside the package (`apps/<x>/template/`), content-
+  addressed by construction.
+- **Cloned** at instance creation (`install::create_instance`): if a
+  grain declares `template:`, its dir is reflink-or-copied into the new
+  instance's `state/`. Presence of a non-empty dir is the only signal.
+
+Failure modes are loud and build-time, not runtime:
+
+- **Build failure** (never ready, nonzero exit, SIGKILL escalation) fails
+  `build-state-template`, so `fetch.sh` fails and the package isn't
+  produced. No half-built template ships.
+- **Missing/empty template at install** — a grain that declares
+  `template:` but ships no built dir **fails instance creation loudly**
+  ("build the package"). There is no runtime build and no cold-boot
+  fallback: a silent fallback would hide template breakage as a mere
+  slowdown, and a cold boot is state-equivalent, so the refusal buys
+  pure visibility.
+
+Templates are **immutable after seal** and **platform-shipped**; grains
+only ever receive clones, never the shared dir — cloning introduces no
+new cross-grain channel.
+
+## Security invariants
 
 1. Template builds run **capless and egressless** (and ownerless for
-   free — grains never receive platform identity at spawn): authority
-   is structurally absent, not policy-absent. Seal only after a clean,
-   SIGTERM-initiated stop.
-2. Templates are **immutable after seal** and **platform-owned**;
-   grains receive copies, never shared writable state — cloning
-   introduces no new cross-grain channel.
-3. Templates key on **`content_digest`**, never on author-controlled
-   names; package update = automatic invalidation.
-4. Template failure **fails the launch loudly** — no silent cold-boot
-   fallback (decided: a fallback hides breakage as a slowdown; cold
-   boot is state-equivalent, so the refusal buys pure visibility). The
-   build's stdout/stderr land in the normal supervisor logs, the
-   launch error names the cause, and the next launch attempt retries.
-5. App-generated secrets during package-generic init are the named
-   residual: moving them to the instance phase is part of declaring
-   `state_template: true`, reviewable in the start script.
+   free — grains never receive platform identity at spawn): authority is
+   structurally absent, not policy-absent. Seal only after a clean,
+   SIGTERM-initiated, exit-0 stop.
+2. Templates are **immutable after seal** and shipped read-only inside
+   the package; grains receive copies, never shared writable state.
+3. Templates are **content-addressed by their package**: a package change
+   is a package rebuild, which rebuilds the template — no staleness class.
+4. **Per-instance secrets live in `run/`, never `state/`** — so they are
+   *never present* in a template, by construction (not by scrub). An app
+   that cannot move a secret out of `state/` either shares it
+   deliberately (justified per app — forgejo's analysis above) or needs a
+   seal-time scrub; neither requires an app-side build branch.
+5. **`http.sock` is proxied only while `Ready`** (= `session.sock` for
+   RPC grains). Early/whenever `http.sock` binding never exposes a
+   half-provisioned grain.
+6. **Missing template fails loudly** at install — no silent cold-boot
+   fallback.
 
-## Build order
+## Remaining
 
-```text
-1. ✅ migration 0024 + broker accessors (begin/seal/fail/ready +
-   stale-build sweep), unit-tested against the grant-table pattern.
-2. ✅ clone primitive (state_templates::clone_dir): FICLONE-per-file
-   with byte-copy fallback, symlinks + modes preserved; unit-tested.
-3. ✅ supervisor build mode: synthetic row through start_instance
-   (withheld caps / egress, DARUDE_TEMPLATE_BUILD=1), ready → SIGTERM
-   → seal, refuse on SIGKILL escalation or nonzero exit, single-flight
-   per digest. Includes the graceful-stop fix: SIGTERM is delivered to
-   the grain entrypoint (procfs walk past bwrap), not the bwrap
-   monitor — benefiting hibernation platform-wide.
-4. ✅ create_instance: consult state_templates, clone-or-coldboot.
-5. ✅ miniflux opted in (one trap-shape fix: bash exits 143 on an
-   untrapped TERM even when the EXIT trap ran, and sealing requires
-   exit 0 — so the script now traps TERM explicitly and exits 0 after
-   cleanup). Verified live: build sealed after a clean trap-handled
-   SIGTERM; instances clone (identical state marker, no re-init); an
-   unclean-stop build refused to seal and the LAUNCH failed with the
-   build error (zero instances created), and a retry after fixing the
-   app reclaimed the failed row and sealed. Remaining: a checked-in
-   e2e script asserting the same.
-6. ✅ ports for forgejo, grist, hedgedoc — each demonstrates one
-   pattern, all share the trap-TERM-exit-0 shape from (5):
-   - forgejo: the **build-trap scrub** for self-written secrets —
-     app.ini (generated SECRET_KEY / INTERNAL_TOKEN / oauth2 JWT) is
-     deleted by the build's TERM trap and regenerated per instance;
-     nothing in the build-time DB derives from those secrets, and
-     ROOT_URL is per-instance so regeneration is also correct.
-   - grist: **deferred readiness** — normally it binds http.sock the
-     moment the port is up (to dodge the 30s readiness deadline on a
-     30s+ first boot), but in build mode that would seal a
-     mid-bootstrap home DB, so the build defers the socket until
-     provisioning completes; the supervisor gives template builds a
-     180s readiness budget for exactly this.
-   - hedgedoc: the **throwaway secret** — build mode uses an
-     unpersisted session-signing secret, so each instance generates
-     its own on first boot (no shared cookie-forging key).
-   All three patterns verified live through a synthetic app combining
-   them (template sealed with secrets absent/scrubbed; clone
-   re-generated unique per-instance secrets; 35s-deferred readiness
-   sealed fine). The real apps' builds are exercised by dev usage —
-   their dists aren't built in CI.
-7. GC sweep for superseded digests + admin surface (list / clear-
-   failed / privileged count, like the isolation panel).
-```
+- **GC** for superseded shipped templates — trivially deletable (clones
+  don't reference them), but not yet swept.
+- **Admin surface** — list templates / which packages ship them, akin to
+  the isolation panel.

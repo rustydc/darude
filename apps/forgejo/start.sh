@@ -64,6 +64,15 @@ STATE=/darude/state
 WORK_DIR="$STATE/forgejo"
 APPINI="$WORK_DIR/app.ini"
 
+# Per-instance secrets live in the RUN dir, NOT state — so they are never
+# sealed into the state template and never shared across clones. app.ini
+# (which IS in state, and IS templated) references them via *_URI; each
+# instance regenerates its own on first boot. RUN dir = the dir that holds
+# the session socket (a per-instance, never-sealed bind mount).
+RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+SECRET_KEY_FILE="$RUN_DIR/forgejo-secret-key"
+INTERNAL_TOKEN_FILE="$RUN_DIR/forgejo-internal-token"
+
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   echo "forgejo: DARUDE_HTTP_SOCKET not set" >&2
   exit 1
@@ -121,22 +130,18 @@ fi
 FORGEJO() { "$FORGEJO_BIN" --config "$APPINI" --work-path "$WORK_DIR" "$@"; }
 
 # --- 2. generate app.ini on first boot ---
-# INSTALL_LOCK skips the web installer. SECRET_KEY / INTERNAL_TOKEN are
-# generated once and persisted. The reverse-proxy auth block is the whole
-# darude trust wiring; DISABLE_REGISTRATION + REQUIRE_SIGNIN_VIEW mean the
-# only way in is the platform-injected identity header.
+# INSTALL_LOCK skips the web installer. SECRET_KEY / INTERNAL_TOKEN are NOT
+# inlined here — they live in the RUN dir, referenced via *_URI (section
+# 2b), so app.ini can be sealed into the state template without carrying a
+# shared key. The reverse-proxy auth block is the whole darude trust
+# wiring; DISABLE_REGISTRATION + REQUIRE_SIGNIN_VIEW mean the only way in
+# is the platform-injected identity header.
 if [ ! -f "$APPINI" ]; then
   echo "forgejo: writing app.ini (first boot) ..."
   # Diagnostics: confirm the uid resolves (did the passwd synthesis take?)
   # and capture stderr from each forgejo invocation so a silent first-boot
   # exit names the failing command instead of vanishing.
   echo "forgejo: uid=$(id -u) gid=$(id -g) name=$(id -un 2>&1) etc_writable=$([ -w /etc ] && echo yes || echo no)" >&2
-  if ! SECRET_KEY="$("$FORGEJO_BIN" generate secret SECRET_KEY 2>/tmp/fj-err)"; then
-    echo "forgejo: 'generate secret SECRET_KEY' failed:" >&2; cat /tmp/fj-err >&2; exit 1
-  fi
-  if ! INTERNAL_TOKEN="$("$FORGEJO_BIN" generate secret INTERNAL_TOKEN 2>/tmp/fj-err)"; then
-    echo "forgejo: 'generate secret INTERNAL_TOKEN' failed:" >&2; cat /tmp/fj-err >&2; exit 1
-  fi
   ROOT_URL="http://localhost:$PORT/"
   if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
     ROOT_URL="https://$DARUDE_GRAIN_HOST/"
@@ -173,8 +178,8 @@ DEFAULT_BRANCH = main
 
 [security]
 INSTALL_LOCK = true
-SECRET_KEY = $SECRET_KEY
-INTERNAL_TOKEN = $INTERNAL_TOKEN
+SECRET_KEY_URI = file:$SECRET_KEY_FILE
+INTERNAL_TOKEN_URI = file:$INTERNAL_TOKEN_FILE
 REVERSE_PROXY_AUTHENTICATION_USER = X-Darude-Username
 REVERSE_PROXY_TRUSTED_PROXIES = 127.0.0.0/8,::1/128
 
@@ -191,6 +196,14 @@ ENABLE_BASIC_AUTHENTICATION = false
 ENABLE_OPENID_SIGNIN = false
 ENABLE_OPENID_SIGNUP = false
 
+[oauth2]
+# The built-in OAuth2 provider is unused (auth is reverse-proxy headers).
+# Disabling it stops Forgejo from self-generating a [oauth2] JWT_SECRET
+# into app.ini on first run — which, sealed into the template, would be a
+# shared signing key across clones. LFS is also off (server section), so
+# nothing else needs the JWT secret.
+ENABLE = false
+
 [session]
 PROVIDER = file
 
@@ -204,6 +217,28 @@ ROOT_PATH = $WORK_DIR/log
 EOF
   mv "$APPINI.tmp" "$APPINI"
 fi
+
+# --- 2b. per-instance secrets (every boot, in the RUN dir) ---
+# Generate-if-absent: a fresh instance (or a clone of the template, which
+# starts with an empty run dir) mints its own SECRET_KEY / INTERNAL_TOKEN;
+# a restart of the same instance reuses them (run dir persists per
+# instance, but is never sealed into the template). In our locked config
+# these protect nothing persistent — SECRET_KEY encrypts no at-rest rows
+# (no 2FA, no login sources, no mirrors), and INTERNAL_TOKEN only
+# authenticates the loopback git-hook callback — so a per-instance value
+# is both safe and correct.
+mkdir -p "$RUN_DIR"
+if [ ! -s "$SECRET_KEY_FILE" ]; then
+  if ! "$FORGEJO_BIN" generate secret SECRET_KEY > "$SECRET_KEY_FILE" 2>/tmp/fj-err; then
+    echo "forgejo: 'generate secret SECRET_KEY' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
+fi
+if [ ! -s "$INTERNAL_TOKEN_FILE" ]; then
+  if ! "$FORGEJO_BIN" generate secret INTERNAL_TOKEN > "$INTERNAL_TOKEN_FILE" 2>/tmp/fj-err; then
+    echo "forgejo: 'generate secret INTERNAL_TOKEN' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+  fi
+fi
+chmod 600 "$SECRET_KEY_FILE" "$INTERNAL_TOKEN_FILE" 2>/dev/null || true
 
 # --- 3. migrate DB (idempotent) ---
 echo "forgejo: running migrate ..." >&2
@@ -251,17 +286,12 @@ if ! curl -fsS -H "X-Darude-Username: $NS_USER" \
     >/dev/null 2>&1 || echo "forgejo: repo create returned non-2xx (may already exist)" >&2
 fi
 
-# --- 6.5 template build: signal provisioning complete ---
-# Migrate + namespace admin + the grain repo are now created. Tell the
-# package-time build (platformd build-state-template) it can SIGTERM-seal: the
-# TERM trap below flushes SQLite and scrubs app.ini's entropy secrets, so the
-# sealed template/ has a fully provisioned forge with no shared secret.
-# Deployment instances clone it (the repo exists) and skip this whole bootstrap.
-if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  touch "$STATE/.darude-provisioned"
-fi
-
 # --- 7. launch forgejo-bridge ---
+# This binds $DARUDE_SESSION_SOCKET (the capnp forgejo.v1 surface) and is
+# launched LAST, after migrate + the namespace admin + the grain repo are
+# all in place. session.sock appearing is therefore the platform's
+# readiness signal AND the template build's seal trigger: "ready" means
+# "fully provisioned." No separate marker file.
 "$FORGEJO_BRIDGE" &
 BRIDGE_PID=$!
 
@@ -271,22 +301,12 @@ cleanup() {
 # A platform-delivered SIGTERM (hibernation, template-build stop) must
 # end in exit 0 — the platform reads a signal death as an unclean stop,
 # and a state-template build refuses to seal one. Wait for Forgejo so
-# its SQLite store is flushed before we exit.
-#
-# Template-build scrub: app.ini carries entropy secrets generated at
-# first boot (SECRET_KEY, INTERNAL_TOKEN, the oauth2 JWT secret Forgejo
-# self-writes). Baked into a template they'd be SHARED across every
-# clone — a cross-grain impersonation primitive. Delete the file from
-# the build's state: each instance's first boot regenerates it (cheap),
-# and nothing in the build-time DB is derived from those secrets (no
-# 2FA rows, no oauth2 grants — only the namespace admin + the repo).
-# ROOT_URL is per-instance anyway, so regeneration is also *correct*.
+# its SQLite store is flushed before we exit. No secret scrub is needed:
+# the entropy secrets live in the RUN dir (section 2b), which is never
+# sealed, so the template carries none.
 on_term() {
   cleanup
   wait $FORGEJO_PID 2>/dev/null || true
-  if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-    rm -f "$APPINI"
-  fi
   trap - EXIT
   exit 0
 }

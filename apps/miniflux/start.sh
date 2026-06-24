@@ -214,17 +214,12 @@ for i in $(seq 1 120); do
   sleep 0.5
 done
 
-# --- 2.5 template build: signal provisioning complete ---
-# The package-time build (platformd build-state-template) waits for this marker
-# under the state dir, then SIGTERM-stops us (cleanup does a clean `pg_ctl stop`)
-# and seals — so the sealed template has the fully migrated DB + account and a
-# cleanly shut-down cluster. Deployment instances clone it and skip the whole
-# initdb/migration bootstrap.
-if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  touch "$STATE/.darude-provisioned"
-fi
-
 # --- 3. launch miniflux-bridge ---
+# Launched LAST, after Postgres init + migrations + the constant account —
+# it binds $DARUDE_SESSION_SOCKET (the miniflux.v1 capnp surface), so
+# session.sock appearing is the platform's readiness signal AND the
+# template build's seal trigger: "ready" means the DB is fully migrated and
+# the cluster is up. No separate marker file.
 "$MINIFLUX_BRIDGE" &
 BRIDGE_PID=$!
 

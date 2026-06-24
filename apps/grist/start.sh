@@ -209,15 +209,15 @@ GRIST_PID=$!
 # The manifest declares `port: 8484`, so the platform runs this grain behind
 # the static ingress bridge: it binds $DARUDE_HTTP_SOCKET and forwards to
 # 127.0.0.1:8484 (ws upgrades included), retrying the upstream connect during
-# Grist's slow cold boot. No socat, no /sbin/ip. Readiness (http.sock exists)
-# fires as soon as the bridge binds it — independent of Grist's boot — so the
-# old "bind the socket instantly to beat the readiness deadline" dance is gone.
+# Grist's slow cold boot. No socat, no /sbin/ip.
 #
-# Provisioning (section 4) still happens AFTER Grist binds :$PORT, so for the
-# package-time template build we can't seal on readiness; the build instead
-# waits for the .darude-provisioned marker this script touches once the doc is
-# created (see section 4.5). Deployment instances clone that sealed template,
-# so they never re-provision.
+# http.sock is a pure DATA plane: the platform proxies it only while the
+# grain is Ready, and readiness is signalled by session.sock (the
+# grist-bridge, launched last in section 5 — AFTER the doc bootstrap in
+# section 4). So "ready" means "fully provisioned," readiness is also the
+# template build's seal trigger, and there is no provisioning marker.
+# Deployment instances clone the sealed template, so they never
+# re-provision (section 4 finds the doc-id file and no-ops).
 
 # Wait for Grist to actually bind :$PORT before the doc bootstrap below needs
 # the REST API. Allow a generous window for cold-boot migrations; if Grist dies
@@ -354,17 +354,12 @@ if [ ! -s "$DOC_ID_FILE" ]; then
 fi
 DOC_ID="$(cat "$DOC_ID_FILE")"
 
-# --- 4.5 template build: signal provisioning complete ---
-# The package-time build (platformd build-state-template) waits for this marker
-# under the state dir, then SIGTERM-stops us and seals — so the sealed template
-# always has the fully provisioned home DB + doc, never a mid-bootstrap one.
-# Deployment instances clone that template (the doc-id file exists), so they
-# skip the whole section-4 bootstrap and never touch the marker.
-if [ -n "${DARUDE_TEMPLATE_BUILD:-}" ]; then
-  touch "${DARUDE_STATE_DIR:-/darude/state}/.darude-provisioned"
-fi
-
 # --- 5. launch grist-bridge ---
+# Launched LAST, after the doc bootstrap (section 4) — it binds
+# $DARUDE_SESSION_SOCKET (the grist.v1 / accept_cap.v1 capnp surface), so
+# session.sock appearing is the platform's readiness signal AND the
+# template build's seal trigger: "ready" means the home DB + doc are
+# fully provisioned. No separate marker file.
 if [ -x "$GRIST_BRIDGE" ]; then
   DARUDE_GRIST_DOC_ID="$DOC_ID" \
     "$GRIST_BRIDGE" &

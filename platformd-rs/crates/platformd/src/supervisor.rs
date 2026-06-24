@@ -102,10 +102,10 @@ pub struct Supervisor {
     /// read from it.
     pub snapshot: crate::snapshot::SupervisorSnapshot,
     /// Instance ids currently running as state-template builds
-    /// (state_templates.rs). start_instance consults this to force
-    /// egress off and set DARUDE_TEMPLATE_BUILD=1 — the build is an
-    /// ordinary boot denied its instance inputs, never a code path of
-    /// its own.
+    /// (state_templates.rs). start_instance consults this to force egress
+    /// off and grant a longer readiness budget — the build is an ordinary
+    /// boot denied its instance inputs, never a code path of its own, and
+    /// the app never learns it is a build (no DARUDE_TEMPLATE_BUILD env).
     template_builds: RefCell<std::collections::HashSet<String>>,
 }
 
@@ -249,6 +249,16 @@ impl Supervisor {
                 return false;
             }
         }
+    }
+
+    /// Current status of an instance, or None if it isn't in the map.
+    /// Used by the state-template build to tell Ready from Stopped after
+    /// a combined await (Ready-or-Stopped fails fast on an early exit).
+    pub fn status(&self, instance_id: &str) -> Option<InstanceStatus> {
+        self.state
+            .borrow()
+            .get(instance_id)
+            .map(|s| *s.status.borrow())
     }
 
     /// Whether the sweep had to SIGKILL this instance (SIGTERM ignored).
@@ -620,11 +630,12 @@ impl Supervisor {
         // owner is a control-plane fact (instance_owners) the platform
         // uses (grain lists, open_owner_session) — never the app.
 
-        // Advisory flag for state-template builds: a script MAY branch
-        // on it (skip serving, exit early) — never required.
-        if is_template_build {
-            env.push(("DARUDE_TEMPLATE_BUILD".into(), "1".into()));
-        }
+        // No DARUDE_TEMPLATE_BUILD env: a template build is an ordinary
+        // boot (docs/grain-templates.md). The platform still
+        // withholds the build's instance inputs — egress is forced off
+        // above and the synthetic id has no grant rows — but the app runs
+        // ONE flow and never branches on "am I a build?". `is_template_build`
+        // stays a platform-only fact (egress off, longer readiness budget).
 
         // Proxied-egress grains: point standard proxy env vars at the
         // in-netns bridge listener (127.0.0.1:<EGRESS_PROXY_PORT>).
@@ -862,23 +873,26 @@ impl Supervisor {
             tail_lines(s, format!("[{}]", manifest.id), true);
         }
 
-        // 3. readiness. Two signals (whichever fires first):
-        //    - session.sock appears (grain's serve_sessions
-        //      listener is bound; the grain can accept incoming
-        //      dials)
-        //    - http.sock appears (any app with an HTTP route)
-        // Pure consumers without either are rare now that every
-        // grain serves sessions; they still fire on session.sock.
+        // 3. readiness — grain-authoritative (docs/grain-templates.md).
+        //    - RPC grains: ready when session.sock appears. That is the
+        //      grain's handshake listener, which it binds LAST, after
+        //      first-boot provisioning — so "ready" means "provisioned."
+        //      http.sock is a DATA plane (it may be bound early by the
+        //      ingress bridge, before provisioning) and says nothing about
+        //      readiness, so it is deliberately NOT consulted here.
+        //    - Pure-HTTP grains (no cap surface): http.sock is the only
+        //      readiness signal they have.
+        //    - Neither: optimistic ready once spawned (rare).
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
         let http_sock = http_socket_path.clone();
         let session_sock = run_dir.join("session.sock");
         let needs_rpc = grain_needs_rpc(&grain);
-        // Template builds get a longer readiness budget: build-mode
-        // entrypoints may defer their readiness socket until first-boot
-        // provisioning completes (grist), precisely so "ready" means
-        // "init done" for the seal — which can exceed the normal 30s.
+        // Template builds get a longer readiness budget: an app's first
+        // boot runs its full init (initdb, migrations, doc/repo creation)
+        // before binding session.sock, precisely so "ready" means "init
+        // done" for the seal — which can exceed the normal 30s (grist).
         let ready_deadline = if is_template_build {
             Duration::from_secs(180)
         } else {
@@ -887,22 +901,21 @@ impl Supervisor {
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + ready_deadline;
             loop {
-                // http.sock signal
-                if let Some(sock) = &http_sock {
+                if needs_rpc {
+                    // session.sock — the grain bound its SessionBootstrap
+                    // listener (its last startup step, post-provisioning).
+                    if session_sock.exists() {
+                        sup.mark_ready(&id);
+                        return;
+                    }
+                } else if let Some(sock) = &http_sock {
+                    // Pure-HTTP grain: http.sock is its readiness signal.
                     if sock.exists() {
                         sup.mark_ready(&id);
                         return;
                     }
-                }
-                // session.sock signal — the grain bound its
-                // SessionBootstrap listener.
-                if needs_rpc && session_sock.exists() {
-                    sup.mark_ready(&id);
-                    return;
-                }
-                // No-rpc, no-http apps (rare) — mark ready
-                // optimistically once the child has been spawned.
-                if !needs_rpc && http_sock.is_none() {
+                } else {
+                    // No RPC and no HTTP route — optimistic ready once spawned.
                     sup.mark_ready(&id);
                     return;
                 }

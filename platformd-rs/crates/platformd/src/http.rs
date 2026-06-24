@@ -697,15 +697,18 @@ async fn route_app_proxy(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
-    // Wake-on-call: a missing socket means the grain hibernated (or
-    // never started). Bring it up before proxying.
-    if !sock.exists() {
+    // Proxy only while Ready (docs/grain-templates.md). http.sock
+    // is a data plane that may bind before provisioning finishes; Ready
+    // (= session.sock for RPC grains) is the gate that means "fully up." A
+    // not-Ready instance hibernated or is mid-provisioning — wake it
+    // (ensure_running blocks until Ready) before proxying.
+    if !matches!(entry.status, crate::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
             return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
         }
-        if !sock.exists() {
-            return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
-        }
+    }
+    if !sock.exists() {
+        return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
     }
     // Build outbound headers: scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
@@ -3081,16 +3084,17 @@ async fn route_grain_subdomain(
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
-    // Wake-on-call: a missing socket means the grain hibernated.
-    // Bring it up before proxying (same machinery as the path-based
-    // proxy above).
-    if !sock.exists() {
+    // Proxy only while Ready (same gate as the path-based proxy above):
+    // http.sock is a data plane; Ready (= session.sock for RPC grains) is
+    // the readiness signal. A not-Ready instance hibernated or is
+    // mid-provisioning — wake it (ensure_running blocks until Ready) first.
+    if !matches!(entry.status, crate::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
             return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
         }
-        if !sock.exists() {
-            return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
-        }
+    }
+    if !sock.exists() {
+        return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
     }
     // Build the outbound headers — scrub X-Darude-*, inject identity.
     let mut out_headers = axum::http::HeaderMap::new();
