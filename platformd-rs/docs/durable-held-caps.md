@@ -1,9 +1,11 @@
 # Durable held caps: `save()`-forwarding + handshake re-vend
 
-**Status: built and tested in-process (all four policies + the save/forget
-lifecycle + handshake re-vend + the full restore-to-a-grain DeliverNow path); a
-true gVisor sandbox smoke and a real consumer (`outline.watch`) still pending.**
-A platform feature that lets a grain hold a peer's
+**Status: built and tested — all four policies, the save/forget lifecycle, the
+handshake re-vend, and the full restore-to-a-grain DeliverNow path, the last of
+these covered both in-process AND by a real-sandboxed-grain smoke under bwrap
+*and* gVisor (a grain that is SIGTERM-hibernated and woken by the restore to
+receive the notification). A real consumer (`outline.watch`) is the remaining
+forward step.** A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -257,8 +259,10 @@ All of the below is landed behind in-process component tests (real broker +
 capnp + test session listeners), including the full restore-to-a-grain
 DeliverNow path (`fire_durable_delivers_now_through_restore_to_a_grain`: a real
 `SessionPool` dial → `restorable.restore(objectId)` → caretaker-wrapped Trigger
-→ delivery). The only thing not yet covered is that same path against a *real
-gVisor grain* (the in-process fake stands in for the sandbox).
+→ delivery). That same path is *also* covered against a **real sandboxed grain**
+by `tests/durable_gvisor_smoke.rs` (gated on `DARUDE_SMOKE_GRAIN=1`): the grain
+is launched under the supervisor, SIGTERM-hibernated, and woken by the restore
+to receive the notification — passing under both bwrap and gVisor (runsc).
 
 - **Schema.** `persistent.capnp`: `forget` + `WakeupPolicy` (returned from
   `save()`). `session.capnp`: `handshake` gains `restored :List(Restored
