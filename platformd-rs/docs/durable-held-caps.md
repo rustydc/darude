@@ -1,7 +1,9 @@
 # Durable held caps: `save()`-forwarding + handshake re-vend
 
-**Status: built (in-process tested); gVisor end-to-end smoke + a real consumer
-(`outline.watch`) still pending.** A platform feature that lets a grain hold a peer's
+**Status: built and tested in-process (all four policies + the save/forget
+lifecycle + handshake re-vend + the full restore-to-a-grain DeliverNow path); a
+true gVisor sandbox smoke and a real consumer (`outline.watch`) still pending.**
+A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -252,9 +254,11 @@ without removing the primitives, and migrate callers opportunistically.
 ## Implementation status (what's built)
 
 All of the below is landed behind in-process component tests (real broker +
-capnp + test session listeners); only the live restore-to-a-gVisor-grain
-delivery (`immediate`/Defer-drain/piggyback all share it) is not yet covered by
-a sandbox smoke.
+capnp + test session listeners), including the full restore-to-a-grain
+DeliverNow path (`fire_durable_delivers_now_through_restore_to_a_grain`: a real
+`SessionPool` dial → `restorable.restore(objectId)` → caretaker-wrapped Trigger
+→ delivery). The only thing not yet covered is that same path against a *real
+gVisor grain* (the in-process fake stands in for the sandbox).
 
 - **Schema.** `persistent.capnp`: `forget` + `WakeupPolicy` (returned from
   `save()`). `session.capnp`: `handshake` gains `restored :List(Restored
