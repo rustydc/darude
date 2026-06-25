@@ -195,6 +195,23 @@ fn persistent_type_id() -> u64 {
     <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
 }
 
+/// Map a wire WakeupPolicy to the `(policy_kind, policy_interval_ms)` pair
+/// the `saved_caps` table stores. interval applies only to debounce/digest.
+fn policy_to_db(
+    p: darude_wire::persistent_capnp::wakeup_policy::Reader<'_>,
+) -> Result<(&'static str, Option<i64>), Error> {
+    use darude_wire::persistent_capnp::wakeup_policy::Kind;
+    let kind = p
+        .get_kind()
+        .map_err(|_| Error::failed("save: unknown wakeup policy kind".into()))?;
+    Ok(match kind {
+        Kind::Immediate => ("immediate", None),
+        Kind::Debounce => ("debounce", Some(p.get_interval_ms() as i64)),
+        Kind::Digest => ("digest", Some(p.get_interval_ms() as i64)),
+        Kind::Piggyback => ("piggyback", None),
+    })
+}
+
 /// Taggable type id. The generic caretaker intercepts
 /// Taggable.withTag (method 0) for any wrapped interface — the
 /// platform delegation-tagging primitive, handled exactly like
@@ -354,6 +371,47 @@ impl GenericCaretakerHook {
             }
             Err(e) => Promise::err(Error::failed(format!("forget: {e}"))),
         }
+    }
+
+    /// Persistent.save on a CAPTURED (received) cap: forward to the
+    /// provider's own save() — which mints the token and chooses the wakeup
+    /// policy for its sub-object — then record the holder<->token saved_cap
+    /// with that policy, and copy (token, policy) back to the caller.
+    fn handle_captured_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use capnp::capability::FromClientHook;
+        use darude_wire::persistent_capnp::persistent;
+        let me = self.clone();
+        Promise::from_future(async move {
+            let (upstream, _busy) = me.inner.provider.resolve().await.map_err(|e| {
+                Error::failed(format!("captured save: provider resolution failed: {e}"))
+            })?;
+            let client: persistent::Client = FromClientHook::new(upstream);
+            let resp = client.save_request().send().promise.await?;
+            let r = resp.get()?;
+            let token_bytes = r.get_token()?;
+            let token = std::str::from_utf8(token_bytes)
+                .map_err(|e| Error::failed(format!("captured save: token not utf8: {e}")))?
+                .to_string();
+            let policy = r.get_policy()?;
+            let (kind, interval) = policy_to_db(policy)?;
+            me.inner
+                .broker
+                .record_saved_cap(&me.inner.subject_id, &token, kind, interval)
+                .map_err(|e| Error::failed(format!("captured save: record_saved_cap: {e}")))?;
+            // Copy (token, policy) through to the caller.
+            use darude_wire::persistent_capnp::persistent::save_results;
+            let mut results = results;
+            let any = results.get()?;
+            let mut out: save_results::Builder = any.init_as();
+            out.set_token(token_bytes);
+            let kind_enum = policy
+                .get_kind()
+                .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;
+            let mut pout = out.reborrow().init_policy();
+            pout.set_kind(kind_enum);
+            pout.set_interval_ms(policy.get_interval_ms());
+            Ok(())
+        })
     }
 
     /// Taggable.withTag(tag) -> Capability — a platform delegation-
@@ -688,6 +746,17 @@ impl ClientHook for GenericCaretakerHook {
             && self.inner.provider.captured.is_none()
         {
             return self.handle_save(results);
+        }
+        // Persistent.save on a CAPTURED cap: forward to the provider (which
+        // mints the token + chooses the wakeup policy for its own
+        // sub-object), then record the holder<->token saved_cap with that
+        // policy so the platform can re-vend + route deliveries. This is the
+        // durable-held-caps path (docs/durable-held-caps.md).
+        if interface_id == persistent_type_id()
+            && method_id == 0
+            && self.inner.provider.captured.is_some()
+        {
+            return self.handle_captured_save(results);
         }
         // Persistent.forget (method 1): the explicit end of a token's
         // durable lifetime. Delete the sturdy_refs row iff the caller owns
@@ -1975,6 +2044,59 @@ mod tests {
                 broker.list_saved_caps("alice").unwrap().is_empty(),
                 "forget() should drop the saved_cap too"
             );
+        });
+    }
+
+    #[test]
+    fn captured_save_forwards_to_provider_and_records_policy() {
+        use darude_wire::persistent_capnp::wakeup_policy;
+
+        // A provider whose persistable cap (llm.chat.v1 extends Persistent)
+        // returns its own token + a debounce(5m) wakeup policy from save().
+        struct PolicySink;
+        impl llm_chat_v1::Server for PolicySink {}
+        impl persistent::Server for PolicySink {
+            fn save(
+                &mut self,
+                _params: persistent::SaveParams,
+                mut results: persistent::SaveResults,
+            ) -> Promise<(), Error> {
+                let mut r = results.get();
+                r.set_token(b"sink-minted-token");
+                let mut pol = r.init_policy();
+                pol.set_kind(wakeup_policy::Kind::Debounce);
+                pol.set_interval_ms(300_000);
+                Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let cap_id = root_cap(&broker);
+            let sink: llm_chat_v1::Client = capnp_rpc::new_client(PolicySink);
+            // A CAPTURED caretaker over the received cap (the holder is "alice").
+            let hook = caretaker_over(&broker, &cap_id, "llm.chat.v1", sink.into_client_hook());
+            let cap: persistent::Client = FromClientHook::new(hook);
+
+            // save() through the caretaker forwards to the provider...
+            let resp = cap.save_request().send().promise.await.unwrap();
+            let r = resp.get().unwrap();
+            assert_eq!(r.get_token().unwrap(), b"sink-minted-token");
+            let pol = r.get_policy().unwrap();
+            assert!(matches!(pol.get_kind().unwrap(), wakeup_policy::Kind::Debounce));
+            assert_eq!(pol.get_interval_ms(), 300_000);
+
+            // ...and records the holder<->token saved_cap with that policy.
+            let saved = broker.list_saved_caps("alice").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].token, "sink-minted-token");
+            assert_eq!(saved[0].policy_kind, "debounce");
+            assert_eq!(saved[0].policy_interval_ms, Some(300_000));
         });
     }
 
