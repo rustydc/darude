@@ -49,7 +49,74 @@ interface OutlineV1 {
   # wise `title`/`text`, when non-empty, replace.
   updateDocument @5 (req :UpdateRequest) -> (doc :Document);
 
+  # === Change feed (read) ===
+
+  # Idempotent drain: the changes since a cursor, newest-relevant first
+  # filtered. Maps onto Outline's `POST /api/events.list` (sorted by
+  # createdAt; cursor = createdAt millis). The Sink calls this after a
+  # `watch` notification to fetch the actual events the cursor advanced
+  # past — the notification itself is edge-triggered (carries only the
+  # cursor), so changesSince is how a woken Sink learns *what* changed.
+  # At-least-once: a caller dedupes by (documentId, at) if it must.
+  changesSince @6 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # === Durable change notifications (write-ish: needs the `watch` right) ===
+
+  # Subscribe to durable change notifications. `notifyMe` is a persistable
+  # Trigger the CALLER owns (it must implement restorable.v1 so the platform
+  # can rebuild it on wake). The bridge `save()`s it once — getting a durable
+  # token + the caller's wakeup policy — and on each (coalesced) change fires
+  # it with a cursor payload, waking the caller per that policy. This is the
+  # durable-held-caps "receive, save, call, forget" flow
+  # (platformd-rs/docs/durable-held-caps.md); the bridge needs no Deliver or
+  # Saver cap. Returns a `Watch` to stop the subscription.
+  watch @7 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription created by `watch`.
+  interface Watch {
+    # End the subscription: forget the saved Trigger (drops its SturdyRef +
+    # the bridge's saved_caps row) and the bridge's watch state. Idempotent.
+    stop @0 ();
+  }
+
   # === Types ===
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;      # exclusive cursor; 0 = from the beginning
+    collectionId @1 :Text;      # empty = whole workspace
+    limit @2 :UInt32;           # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(Change);
+    # Pass back as the next `sinceMillis`. Equals the max `at` seen (or the
+    # request cursor when nothing changed), so polling is lossless.
+    nextCursor @1 :Int64;
+  }
+
+  struct Change {
+    kind @0 :ChangeKind;
+    documentId @1 :Text;
+    collectionId @2 :Text;
+    at @3 :Int64;               # event createdAt, unix millis
+    actor @4 :Text;            # display name of who made the change
+  }
+
+  enum ChangeKind {
+    other @0;
+    created @1;
+    updated @2;
+    deleted @3;
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it). The membrane captures
+    # it; the bridge saves + later fires it.
+    notifyMe @0 :Capability;
+    collectionId @1 :Text;      # empty = whole workspace
+    sinceMillis @2 :Int64;      # starting cursor; 0 = changes from now
+  }
 
   struct Collection {
     id @0 :Text;

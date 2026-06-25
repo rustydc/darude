@@ -21,14 +21,60 @@ use outline_v1_capnp::outline_v1;
 const OUTLINE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/outline-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_wire::persistent_capnp::persistent;
+use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 const OUTLINE_BASE: &str = "http://127.0.0.1:3000";
 const DEFAULT_PAGE_SIZE: u32 = 25;
 const HARD_PAGE_CAP: u32 = 100;
+/// How often the change-feed poller checks Outline while the grain is awake.
+/// Hibernation pauses it; a woken grain re-arms its watches at handshake and
+/// resumes (the cursor makes the gap lossless).
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Max events.list rows fetched per watch per poll.
+const CHANGES_LIMIT: u32 = 100;
+
+/// In-process registry of live durable subscriptions, keyed by the saved
+/// Trigger's SturdyRef token (hex). Shared by the session factory (which
+/// adds/arms watches) and the background poller (which fires them).
+type Watches = Rc<RefCell<HashMap<String, ActiveWatch>>>;
+
+/// One durable subscription. `fire` is the Trigger to call on a change: the
+/// membrane-captured live wrapper at `watch()` time, upgraded to the re-vended
+/// *durable* wrapper (which wakes a hibernated Sink) at the next handshake.
+/// `None` until a handshake re-arms a watch loaded from disk after a restart.
+struct ActiveWatch {
+    token: String,
+    collection_id: String,
+    cursor: i64,
+    fire: Option<trigger::Client>,
+    // Outline-API identity for polling this watch's events as its subscriber.
+    principal: String,
+    display: String,
+    outline_token: Rc<RefCell<String>>,
+}
+
+/// The on-disk form of a watch (no live caps — those are re-vended at
+/// handshake). Persisted to `$DARUDE_STATE_DIR/run/watches.json` so a watch
+/// survives the bridge grain's hibernation.
+#[derive(Serialize, Deserialize, Clone)]
+struct WatchRow {
+    token: String,
+    #[serde(default)]
+    collection_id: String,
+    #[serde(default)]
+    cursor: i64,
+    #[serde(default)]
+    principal: String,
+    #[serde(default)]
+    display: String,
+}
 
 struct Inner {
     http: reqwest::Client,
@@ -54,6 +100,10 @@ struct OutlineBridge {
     display: String,
     can_write: bool,
     token: Rc<RefCell<String>>,
+    /// Shared durable-subscription registry (process-global, all sessions).
+    watches: Watches,
+    /// `$DARUDE_STATE_DIR/run` — where watches.json lives.
+    run_dir: Rc<std::path::PathBuf>,
 }
 
 fn has_right(rights: &[String], r: &str) -> bool {
@@ -331,6 +381,131 @@ impl outline_v1::Server for OutlineBridge {
             Ok(())
         })
     }
+
+    fn changes_since(
+        &mut self,
+        params: outline_v1::ChangesSinceParams,
+        mut results: outline_v1::ChangesSinceResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let since = req.get_since_millis();
+        let collection_id = pry!(pry!(req.get_collection_id()).to_str()).to_string();
+        let limit = match req.get_limit() {
+            0 => CHANGES_LIMIT,
+            n => n.min(CHANGES_LIMIT),
+        };
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            let (changes, next) =
+                fetch_changes(&inner, &principal, &display, &token, &collection_id, since, limit)
+                    .await?;
+            let mut out = results.get().init_resp();
+            {
+                let mut list = out.reborrow().init_changes(changes.len() as u32);
+                for (i, c) in changes.iter().enumerate() {
+                    let mut b = list.reborrow().get(i as u32);
+                    b.set_kind(c.kind);
+                    b.set_document_id(&c.document_id);
+                    b.set_collection_id(&c.collection_id);
+                    b.set_at(c.at);
+                    b.set_actor(&c.actor);
+                }
+            }
+            out.set_next_cursor(next);
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        params: outline_v1::WatchParams,
+        mut results: outline_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        // notifyMe is a bare Capability; read its hook (we cast it to both
+        // persistent — to save() — and trigger — to fire()).
+        let (since, collection_id, notify_hook) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let since = req.get_since_millis();
+            let collection_id = req.get_collection_id()?.to_str()?.to_string();
+            let hook = req
+                .get_notify_me()
+                .get_as_capability::<persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((since, collection_id, hook))
+        })());
+        let (inner, principal, display, token) = self.read_ctx();
+        let _ = &inner; // poller does the fetching; watch() only registers.
+        let watches = self.watches.clone();
+        let run_dir = self.run_dir.clone();
+        Promise::from_future(async move {
+            // Save the captured Trigger -> a durable token (the caretaker
+            // forwards save() to the Sink, which returns its wakeup policy).
+            let pclient: persistent::Client = FromClientHook::new(notify_hook.add_ref());
+            let saved = pclient.save_request().send().promise.await?;
+            let tok_bytes = saved.get()?.get_token()?;
+            let tok = std::str::from_utf8(tok_bytes)
+                .map_err(|e| capnp::Error::failed(format!("watch: token not utf8: {e}")))?
+                .to_string();
+            // The live captured wrapper fires while the Sink is awake; the next
+            // handshake upgrades `fire` to the durable wrapper from ctx.restored.
+            let fire: trigger::Client = FromClientHook::new(notify_hook);
+            watches.borrow_mut().insert(
+                tok.clone(),
+                ActiveWatch {
+                    token: tok.clone(),
+                    collection_id,
+                    cursor: if since > 0 { since } else { now_millis() },
+                    fire: Some(fire),
+                    principal,
+                    display,
+                    outline_token: token,
+                },
+            );
+            persist_watches(&run_dir, &watches);
+            let watch_cap: outline_v1::watch::Client = capnp_rpc::new_client(WatchImpl {
+                token: tok,
+                watches,
+                run_dir,
+            });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+    run_dir: Rc<std::path::PathBuf>,
+}
+
+impl outline_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: outline_v1::watch::StopParams,
+        _results: outline_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let entry = self.watches.borrow_mut().remove(&self.token);
+        let watches = self.watches.clone();
+        let run_dir = self.run_dir.clone();
+        Promise::from_future(async move {
+            if let Some(w) = entry {
+                if let Some(fire) = w.fire {
+                    // forget(token): drops the SturdyRef + the saved_caps row.
+                    let p: persistent::Client = FromClientHook::new(fire.into_client_hook());
+                    let mut req = p.forget_request();
+                    req.get().set_token(w.token.as_bytes());
+                    // Idempotent end-of-life — a failure here (Sink already gone)
+                    // shouldn't fail stop(); the row is dropped regardless.
+                    let _ = req.send().promise.await;
+                }
+            }
+            persist_watches(&run_dir, &watches);
+            Ok(())
+        })
+    }
 }
 
 impl OutlineBridge {
@@ -423,6 +598,348 @@ fn parse_rfc3339_millis(s: &str) -> i64 {
     (days * 86400 + hour * 3600 + min * 60 + sec) * 1000
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// --- Watch persistence (survives the bridge grain's hibernation) ---
+
+fn watches_file(run_dir: &std::path::Path) -> std::path::PathBuf {
+    run_dir.join("watches.json")
+}
+
+/// Write the registry's rows to `run/watches.json` (best-effort).
+fn persist_watches(run_dir: &std::path::Path, watches: &Watches) {
+    let rows: Vec<WatchRow> = watches
+        .borrow()
+        .values()
+        .map(|w| WatchRow {
+            token: w.token.clone(),
+            collection_id: w.collection_id.clone(),
+            cursor: w.cursor,
+            principal: w.principal.clone(),
+            display: w.display.clone(),
+        })
+        .collect();
+    match serde_json::to_string(&rows) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(watches_file(run_dir), json) {
+                tracing::warn!("persist watches: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("serialize watches: {e}"),
+    }
+}
+
+fn load_watch_rows(run_dir: &std::path::Path) -> Vec<WatchRow> {
+    std::fs::read_to_string(watches_file(run_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+// --- Outline events.list -> Change feed ---
+
+#[derive(Deserialize, Default)]
+struct WireActor {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct WireEvent {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "documentId")]
+    document_id: Option<String>,
+    #[serde(default, rename = "collectionId")]
+    collection_id: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
+    #[serde(default)]
+    actor: Option<WireActor>,
+}
+
+/// A change ready to write into the capnp `Change` struct.
+struct ChangeData {
+    kind: outline_v1::ChangeKind,
+    document_id: String,
+    collection_id: String,
+    at: i64,
+    actor: String,
+}
+
+/// Map an Outline event `name` (e.g. "documents.update") to a ChangeKind.
+fn classify(name: &str) -> outline_v1::ChangeKind {
+    use outline_v1::ChangeKind::*;
+    if name.starts_with("documents.create") {
+        Created
+    } else if name.starts_with("documents.delete") {
+        Deleted
+    } else if name.starts_with("documents.") {
+        // update / publish / move / archive / restore — all "updated" to a watcher.
+        Updated
+    } else {
+        Other
+    }
+}
+
+/// Pure core of changesSince: filter events newer than `since`, oldest-first,
+/// and compute the next cursor (max `at`, or `since` when nothing is newer).
+/// Outline returns events newest-first; we keep only `at > since` and reverse.
+fn parse_changes(events: Vec<WireEvent>, since: i64) -> (Vec<ChangeData>, i64) {
+    let mut kept: Vec<ChangeData> = events
+        .into_iter()
+        .filter_map(|e| {
+            let at = parse_rfc3339_millis(&e.created_at);
+            if at <= since {
+                return None;
+            }
+            Some(ChangeData {
+                kind: classify(&e.name),
+                document_id: e.document_id.unwrap_or_default(),
+                collection_id: e.collection_id.unwrap_or_default(),
+                at,
+                actor: e.actor.map(|a| a.name).unwrap_or_default(),
+            })
+        })
+        .collect();
+    kept.sort_by_key(|c| c.at);
+    let next = kept.last().map(|c| c.at).unwrap_or(since);
+    (kept, next)
+}
+
+/// Fetch the changes since `since` for `collection_id` (empty = workspace),
+/// as the given principal. The cursor (createdAt millis) makes polling
+/// lossless across hibernation gaps.
+async fn fetch_changes(
+    inner: &Inner,
+    principal: &str,
+    display: &str,
+    token: &Rc<RefCell<String>>,
+    collection_id: &str,
+    since: i64,
+    limit: u32,
+) -> Result<(Vec<ChangeData>, i64), capnp::Error> {
+    let mut body = serde_json::json!({
+        "sort": "createdAt",
+        "direction": "DESC",
+        "limit": limit,
+    });
+    if !collection_id.is_empty() {
+        body["collectionId"] = collection_id.into();
+    }
+    let resp: DataEnvelope<Vec<WireEvent>> =
+        api_post(inner, principal, display, token, "/api/events.list", body).await?;
+    Ok(parse_changes(resp.data, since))
+}
+
+/// Build the edge-triggered change payload the bridge fires through a watch's
+/// Trigger: `{ kind: "outline.changed", nextCursor: <millis>, collectionId }`.
+/// The Sink reacts by calling `changesSince(nextCursor)` to drain the actuals.
+fn build_change_payload(builder: trigger_value::Builder, next_cursor: i64, collection_id: &str) {
+    let mut obj = builder.init_object(3);
+    {
+        let mut f = obj.reborrow().get(0);
+        f.set_name("kind");
+        f.init_value().set_text("outline.changed");
+    }
+    {
+        let mut f = obj.reborrow().get(1);
+        f.set_name("nextCursor");
+        f.init_value().set_int(next_cursor);
+    }
+    {
+        let mut f = obj.reborrow().get(2);
+        f.set_name("collectionId");
+        f.init_value().set_text(collection_id);
+    }
+}
+
+/// Background poller: while the grain is awake, check each armed watch's
+/// change feed and fire its Trigger (with the new cursor) on a change. The
+/// platform's wakeup policy — declared by the Sink, applied by the durable
+/// wrapper — decides whether/when that fire actually wakes the Sink, so the
+/// bridge just fires the latest cursor; coalescing is the platform's job.
+async fn poll_loop(inner: Rc<Inner>, watches: Watches, run_dir: Rc<std::path::PathBuf>) {
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        // Snapshot per-watch inputs so we don't hold the RefCell across awaits.
+        struct Job {
+            token: String,
+            collection_id: String,
+            principal: String,
+            display: String,
+            outline_token: Rc<RefCell<String>>,
+            cursor: i64,
+            fire: trigger::Client,
+        }
+        let jobs: Vec<Job> = watches
+            .borrow()
+            .values()
+            .filter_map(|w| {
+                w.fire.clone().map(|fire| Job {
+                    token: w.token.clone(),
+                    collection_id: w.collection_id.clone(),
+                    principal: w.principal.clone(),
+                    display: w.display.clone(),
+                    outline_token: w.outline_token.clone(),
+                    cursor: w.cursor,
+                    fire,
+                })
+            })
+            .collect();
+        for job in jobs {
+            let res = fetch_changes(
+                &inner,
+                &job.principal,
+                &job.display,
+                &job.outline_token,
+                &job.collection_id,
+                job.cursor,
+                CHANGES_LIMIT,
+            )
+            .await;
+            let (changes, next) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(token = %job.token, "poll events.list: {e}");
+                    continue;
+                }
+            };
+            if changes.is_empty() || next <= job.cursor {
+                continue;
+            }
+            let mut req = job.fire.trigger_request();
+            build_change_payload(req.get().init_payload(), next, &job.collection_id);
+            if let Err(e) = req.send().promise.await {
+                // Keep the cursor and retry next tick (e.g. Sink transiently gone).
+                tracing::warn!(token = %job.token, "fire watch trigger: {e}");
+                continue;
+            }
+            if let Some(w) = watches.borrow_mut().get_mut(&job.token) {
+                w.cursor = next;
+            }
+            persist_watches(&run_dir, &watches);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use outline_v1_capnp::outline_v1::ChangeKind;
+
+    fn ev(name: &str, doc: &str, at: &str) -> WireEvent {
+        WireEvent {
+            name: name.into(),
+            document_id: Some(doc.into()),
+            collection_id: Some("col-1".into()),
+            created_at: at.into(),
+            actor: Some(WireActor { name: "Alice".into() }),
+        }
+    }
+
+    #[test]
+    fn classify_maps_event_names() {
+        assert_eq!(classify("documents.create"), ChangeKind::Created);
+        assert_eq!(classify("documents.update"), ChangeKind::Updated);
+        assert_eq!(classify("documents.publish"), ChangeKind::Updated);
+        assert_eq!(classify("documents.delete"), ChangeKind::Deleted);
+        assert_eq!(classify("collections.create"), ChangeKind::Other);
+    }
+
+    #[test]
+    fn parse_rfc3339_millis_basics() {
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:01Z"), 1000);
+        assert!(parse_rfc3339_millis("bad") == 0);
+        assert!(
+            parse_rfc3339_millis("2024-06-25T12:00:00Z")
+                > parse_rfc3339_millis("2024-06-25T11:59:59Z")
+        );
+    }
+
+    #[test]
+    fn parse_changes_filters_orders_and_cursors() {
+        // Outline returns newest-first; we keep at > since, oldest-first.
+        let events = vec![
+            ev("documents.update", "d3", "2024-01-01T00:00:30Z"),
+            ev("documents.create", "d2", "2024-01-01T00:00:20Z"),
+            ev("documents.update", "d1", "2024-01-01T00:00:10Z"),
+        ];
+        let since = parse_rfc3339_millis("2024-01-01T00:00:15Z");
+        let (changes, next) = parse_changes(events, since);
+        // Only d2 (20s) and d3 (30s) survive; ordered oldest-first.
+        let ids: Vec<&str> = changes.iter().map(|c| c.document_id.as_str()).collect();
+        assert_eq!(ids, ["d2", "d3"]);
+        assert_eq!(changes[0].kind, ChangeKind::Created);
+        assert_eq!(changes[0].actor, "Alice");
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30Z"));
+        // Nothing newer than the latest -> cursor unchanged, no changes.
+        let (none, n2) = parse_changes(vec![], next);
+        assert!(none.is_empty());
+        assert_eq!(n2, next);
+    }
+
+    #[test]
+    fn watch_rows_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ol-watch-{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watches: Watches = Rc::new(RefCell::new(HashMap::new()));
+        watches.borrow_mut().insert(
+            "tok-1".into(),
+            ActiveWatch {
+                token: "tok-1".into(),
+                collection_id: "col-1".into(),
+                cursor: 4242,
+                fire: None,
+                principal: "alice".into(),
+                display: "Alice".into(),
+                outline_token: Rc::new(RefCell::new(String::new())),
+            },
+        );
+        persist_watches(&dir, &watches);
+        let rows = load_watch_rows(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].token, "tok-1");
+        assert_eq!(rows[0].collection_id, "col-1");
+        assert_eq!(rows[0].cursor, 4242);
+        assert_eq!(rows[0].principal, "alice");
+        // Missing file -> empty, not an error.
+        assert!(load_watch_rows(&dir.join("nope")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_payload_round_trips() {
+        let mut msg = capnp::message::Builder::new_default();
+        build_change_payload(msg.init_root::<trigger_value::Builder>(), 9999, "col-7");
+        let reader = msg.get_root_as_reader::<trigger_value::Reader>().unwrap();
+        let v = darude_runtime::trigger::read_trigger_value(reader).unwrap();
+        // Object with kind/nextCursor/collectionId.
+        let darude_runtime::introspect::Value::Struct(fields) = v else {
+            panic!("expected object payload");
+        };
+        let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        assert!(matches!(
+            get("kind"),
+            Some(darude_runtime::introspect::Value::Text(s)) if s == "outline.changed"
+        ));
+        assert!(matches!(
+            get("nextCursor"),
+            Some(darude_runtime::introspect::Value::Int(9999))
+        ));
+        assert!(matches!(
+            get("collectionId"),
+            Some(darude_runtime::introspect::Value::Text(s)) if s == "col-7"
+        ));
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -436,14 +953,66 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+
+        // run/ dir for durable-watch state. Default to a sane relative path if
+        // the platform didn't set DARUDE_STATE_DIR (e.g. a bare local run).
+        let run_dir = Rc::new(
+            std::path::PathBuf::from(
+                std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| ".".into()),
+            )
+            .join("run"),
+        );
+        let _ = std::fs::create_dir_all(run_dir.as_path());
+
+        // Restore persisted watches (without live caps — those re-arm from
+        // ctx.restored at the next handshake).
+        let watches: Watches = Rc::new(RefCell::new(HashMap::new()));
+        for row in load_watch_rows(run_dir.as_path()) {
+            watches.borrow_mut().insert(
+                row.token.clone(),
+                ActiveWatch {
+                    token: row.token,
+                    collection_id: row.collection_id,
+                    cursor: row.cursor,
+                    fire: None,
+                    principal: row.principal,
+                    display: row.display,
+                    // Empty token cell — the first events.list 401s and re-mints.
+                    outline_token: Rc::new(RefCell::new(String::new())),
+                },
+            );
+        }
+        tracing::info!(watches = watches.borrow().len(), "outline-bridge: loaded watches");
+
+        // Background change poller (fires armed watches while the grain is awake).
+        tokio::task::spawn_local(poll_loop(inner.clone(), watches.clone(), run_dir.clone()));
+
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let inner = inner.clone();
+            let watches = watches.clone();
+            let run_dir = run_dir.clone();
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
+                let run_dir = run_dir.clone();
                 Box::pin(async move {
                     let principal = ctx.principal.username.clone();
                     let display = ctx.principal.display().to_string();
                     let can_write =
                         has_right(&ctx.rights, "write") || has_right(&ctx.rights, "owner");
+
+                    // Re-arm: the platform re-vends a durable Trigger per saved
+                    // token (Mechanism 2). Bind each back to its watch so the
+                    // poller can fire it (and wake a hibernated Sink).
+                    let tokens: Vec<String> = ctx.restored.tokens().map(|s| s.to_string()).collect();
+                    for t in tokens {
+                        if let Some(cap) = ctx.restored.take::<trigger::Client>(&t) {
+                            if let Some(w) = watches.borrow_mut().get_mut(&t) {
+                                w.fire = Some(cap);
+                            }
+                        }
+                    }
+
                     // Mint the session token at handshake so the first call is
                     // already authenticated.
                     let token = mint_token(&inner, &principal, &display)
@@ -455,6 +1024,8 @@ fn main() -> Result<()> {
                         display,
                         can_write,
                         token: Rc::new(RefCell::new(token)),
+                        watches: watches.clone(),
+                        run_dir: run_dir.clone(),
                     };
                     let cap: outline_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -464,7 +1035,8 @@ fn main() -> Result<()> {
                         OUTLINE_V1_SCHEMA.to_vec(),
                     ))
                 })
-            });
+            })
+        };
         tracing::info!("outline-bridge: ready");
         serve_sessions(factory)
             .await

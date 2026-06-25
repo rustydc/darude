@@ -1,18 +1,33 @@
-# `outline.v1` change notification — design draft
+# `outline.v1` change notification — design + as-built
 
-Status: **draft for review.** Adds hibernation-correct change notification to
-`outline.v1`. Builds on existing platform primitives — SturdyRefs via `Saver`
-(`saver.v1`) + `restorable.v1`, firing via `Deliver` (`deliver.v1`), the generic
-`Trigger`, and `ChangeListener`. Nothing new in the broker; the one prerequisite
-is an install-time auto-grant for the platform-vended caps (see below).
+Status: **implemented (source/bridge side) via the durable-held-caps sugar.**
+Adds hibernation-correct change notification to `outline.v1`. The proposed
+platform feature this doc anticipated — `platformd-rs/docs/durable-held-caps.md`
+— **landed**, so `outline.watch` is its first consumer and the explicit
+`Saver`/`Deliver`/token bookkeeping sketched below has collapsed into "receive a
+persistable cap → `save()` it → call it → `forget()`."
 
-> This doc uses the **explicit** primitives directly. A proposed platform
-> feature, `platformd-rs/docs/durable-held-caps.md`, would wrap them in a
-> "receive a persistable cap → `save()` it → call it → `forget()`" sugar
-> (`save()`-forwarding + handshake re-vend + a `save`/`forget` lifecycle). If
-> that lands, `watch` becomes its first consumer and most of the `Saver`/
-> `Deliver`/token bookkeeping below collapses; the wire-level behaviour is the
-> same.
+> **As built** (`crates/apps/outline-bridge/`, `outline-v1.capnp`):
+> - `watch(notifyMe :Capability, collectionId, sinceMillis) -> (watch :Watch)`
+>   — the caller passes its own persistable `Trigger`; the bridge `save()`s it
+>   (the caretaker forwards to the caller, returning its **wakeup policy**),
+>   persists a row to `run/watches.json`, and registers it.
+> - `Watch.stop()` — `forget(token)`, drops the row. Idempotent.
+> - `changesSince(req) -> (resp)` — the idempotent drain a woken Sink calls.
+> - A background poller (`poll_loop`) checks `events.list` while the grain is
+>   awake and fires each watch's `Trigger` with the new cursor; the **platform**
+>   applies the Sink's wakeup policy (immediate/debounce/digest/piggyback), so
+>   the bridge just fires the latest cursor — no `Deliver`, no `Saver`, no
+>   install-time `deliver.v1` auto-grant (the old prerequisite is **gone**).
+> - On the bridge's own wake, `ctx.restored` re-vends a durable `Trigger` per
+>   saved token; the factory re-arms each persisted watch with it.
+>
+> The remaining unbuilt piece is the **Sink side** (an agent grain that owns a
+> `Trigger`, implements `restorable.v1`, calls `watch`, and drains via
+> `changesSince`) and a live end-to-end run against a booted Outline. The
+> sections below are the original explicit-primitives design, kept for the
+> rationale (tiers, coalescing, cursor model); read them as the *why*, with the
+> bullet list above as the *what shipped*.
 
 ## The problem (recap)
 
