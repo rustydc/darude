@@ -1808,17 +1808,35 @@ impl Supervisor {
         let starter: Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
             Rc::new(SupervisorStarter { sup: self.clone() });
         for row in due {
-            let payload = decode_trigger_payload(row.payload.as_deref());
-            let fired = crate::rpc::triggers::invoke_saved(
-                &row.token,
-                row.method.as_deref(),
-                &payload,
-                &self.db,
-                &self.broker,
-                self.sessions.clone(),
-                starter.clone(),
-            )
-            .await;
+            // A durable-cap drain (debounce/digest Defer) delivers the
+            // COALESCED pending, not the row's stale payload — route it
+            // through drain_durable. Everything else is an ordinary
+            // scheduled call.
+            let fired = if row.method.as_deref()
+                == Some(crate::rpc::triggers::DURABLE_DRAIN_METHOD)
+            {
+                crate::rpc::triggers::drain_durable(
+                    &row.owner_subject,
+                    &row.token,
+                    &self.db,
+                    &self.broker,
+                    self.sessions.clone(),
+                    starter.clone(),
+                )
+                .await
+            } else {
+                let payload = decode_trigger_payload(row.payload.as_deref());
+                crate::rpc::triggers::invoke_saved(
+                    &row.token,
+                    row.method.as_deref(),
+                    &payload,
+                    &self.db,
+                    &self.broker,
+                    self.sessions.clone(),
+                    starter.clone(),
+                )
+                .await
+            };
             let alive = matches!(fired, Ok(true));
             if !alive {
                 // Dead token (unknown / severed / target gone) — drop
@@ -1876,13 +1894,49 @@ impl Supervisor {
                 &sup.db,
                 &sup.broker,
                 sup.sessions.clone(),
-                starter,
+                starter.clone(),
             )
             .await
             {
                 tracing::warn!(target = %id, "replay auto-offers: {e}");
             }
+            // Piggyback drain: this grain is the target of any `piggyback`
+            // durable caps. It's waking anyway, so deliver anything pending
+            // now — "store-and-forward for free," zero extra wakes
+            // (docs/durable-held-caps.md).
+            sup.drain_piggyback_for_target(&id, &starter).await;
         });
+    }
+
+    /// Deliver any pending `piggyback` durable notifications owed to
+    /// `target_grain`, which is waking naturally. Best-effort: a dead saved
+    /// cap is GC'd by `drain_durable`; a failed delivery is logged.
+    async fn drain_piggyback_for_target(
+        self: &Rc<Self>,
+        target_grain: &str,
+        starter: &Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
+    ) {
+        let owed = match self.broker.pending_piggyback_for_target(target_grain) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(target = %target_grain, "piggyback drain query: {e}");
+                return;
+            }
+        };
+        for (holder, token) in owed {
+            if let Err(e) = crate::rpc::triggers::drain_durable(
+                &holder,
+                &token,
+                &self.db,
+                &self.broker,
+                self.sessions.clone(),
+                starter.clone(),
+            )
+            .await
+            {
+                tracing::warn!(target = %target_grain, "piggyback drain: {e}");
+            }
+        }
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {

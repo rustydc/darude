@@ -226,10 +226,15 @@ pub async fn fire_durable(
         FireAction::Unknown => Ok(false),
         FireAction::Hold => Ok(true),
         FireAction::Defer { fire_at, repeat_ms } => {
+            // Mark the row a durable drain so the schedule sweep delivers the
+            // COALESCED pending (latest wins) at fire time, not this payload
+            // captured at schedule time. `holder` is the owner_subject — the
+            // saved_caps key drain_durable drains. The stored payload is a
+            // fallback only if pending was somehow cleared.
             broker.schedule_trigger(
                 token,
                 Some(payload),
-                None,
+                Some(DURABLE_DRAIN_METHOD),
                 fire_at,
                 repeat_ms,
                 holder,
@@ -515,6 +520,50 @@ impl ClientHook for DurableTriggerHook {
     }
 }
 
+/// Sentinel `method` marking a `scheduled_triggers` row as a durable-cap
+/// drain (a debounce/digest Defer), routed through `drain_durable` instead
+/// of `invoke_saved`. Not a real interface method — the schedule sweep
+/// intercepts it before any dynamic dispatch.
+pub const DURABLE_DRAIN_METHOD: &str = "@durable-drain";
+
+/// Drain a deferred durable fire when its scheduled time arrives: deliver
+/// the COALESCED pending payload (latest wins), not the stale payload
+/// captured when the drain was first scheduled. This is what makes
+/// debounce/digest actually coalesce — a burst writes one pending and one
+/// drain, and the drain delivers the final cursor.
+///
+/// Returns Ok(false) — prune the schedule row — only when the saved cap is
+/// gone (forgotten/severed) or its target is dead. When nothing is pending
+/// (a digest period with no activity) returns Ok(true) so a repeating row
+/// re-arms cheaply without waking the target.
+pub async fn drain_durable(
+    holder: &str,
+    token: &str,
+    db: &Db,
+    broker: &Arc<Broker>,
+    sessions: Rc<SessionPool>,
+    starter: Rc<dyn InstanceStarter>,
+) -> Result<bool> {
+    // Saved cap gone (forgotten / severed out) — let the caller prune the
+    // now-orphaned schedule row instead of firing forever.
+    let exists = broker
+        .list_saved_caps(holder)?
+        .into_iter()
+        .any(|c| c.token == token);
+    if !exists {
+        return Ok(false);
+    }
+    match broker.take_saved_cap_pending(holder, token)? {
+        Some(bytes) => {
+            let value = decode_trigger_payload(&bytes)?;
+            deliver(token, &value, db, broker, sessions, starter).await
+        }
+        // Nothing pending this period — alive, nothing to deliver (the row
+        // re-arms if it's a digest, or is deleted if it was a one-shot).
+        None => Ok(true),
+    }
+}
+
 /// Platform-side server for the deliver.v1 cap. A source grain holds
 /// this and calls `deliver(token, payload)` when its object changes, to
 /// fire each subscriber's saved Trigger. Thin wrapper over `deliver` —
@@ -630,6 +679,33 @@ mod tests {
             // unknown token -> false (caller may drop the wrapper).
             assert!(!fire_durable(
                 "h", "nope", b"x", 0, None, &db, &broker, sessions, starter
+            ).await.unwrap());
+        });
+    }
+
+    // drain_durable's non-delivery branches (the delivery branch is the
+    // gVisor restore path): nothing pending -> alive (Ok(true)); saved cap
+    // gone -> prune (Ok(false)).
+    #[test]
+    fn drain_durable_holds_when_empty_and_prunes_when_gone() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (db, broker, sessions, starter) = deps();
+            broker.record_saved_cap("h", "tok", "digest", Some(60_000)).unwrap();
+
+            // Registered but nothing pending -> alive, nothing delivered.
+            assert!(drain_durable(
+                "h", "tok", &db, &broker, sessions.clone(), starter.clone()
+            ).await.unwrap());
+
+            // Saved cap forgotten -> prune the orphaned schedule row.
+            broker.delete_saved_cap("h", "tok").unwrap();
+            assert!(!drain_durable(
+                "h", "tok", &db, &broker, sessions, starter
             ).await.unwrap());
         });
     }

@@ -1047,6 +1047,31 @@ impl Broker {
         })
     }
 
+    /// Piggyback drains owed to a grain that is waking naturally: every
+    /// `(holder, token)` whose token targets `target_grain` and carries a
+    /// `piggyback` policy with something pending. Joined saved_caps ->
+    /// sturdy_refs by token (the token's `provider_id` is the target).
+    /// Returns the keys to drain; the caller delivers + clears each.
+    /// "Store-and-forward for free" — see docs/durable-held-caps.md.
+    pub fn pending_piggyback_for_target(
+        &self,
+        target_grain: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.db.with(|c| -> Result<Vec<(String, String)>> {
+            let mut stmt = c.prepare(
+                "SELECT s.holder_id, s.token
+                 FROM saved_caps s JOIN sturdy_refs r ON r.token = s.token
+                 WHERE r.provider_id = ?1
+                   AND s.policy_kind = 'piggyback'
+                   AND s.pending_payload IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![target_grain], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Drop a holder's saved cap (on Persistent.forget, or when the
     /// underlying sturdy_ref is gone). Idempotent.
     pub fn delete_saved_cap(&self, holder: &str, token: &str) -> Result<()> {
@@ -1596,6 +1621,38 @@ mod tests {
         assert_eq!(caps.len(), 1);
         assert_eq!(caps[0].token, "tokB");
         assert_eq!(caps[0].policy_interval_ms, Some(300_000));
+    }
+
+    #[test]
+    fn piggyback_pending_for_target_joins_by_token_provider() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // Two piggyback tokens targeting grain "sink", one targeting "other".
+        let t1 = b.mint_sturdy_ref("sink", "trigger.v1", Some("a"), "sink", Some(&parent)).unwrap();
+        let t2 = b.mint_sturdy_ref("sink", "trigger.v1", Some("b"), "sink", Some(&parent)).unwrap();
+        let t3 = b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
+        b.record_saved_cap("src1", &t1, "piggyback", None).unwrap();
+        b.record_saved_cap("src2", &t2, "piggyback", None).unwrap();
+        b.record_saved_cap("src3", &t3, "piggyback", None).unwrap();
+
+        // Nothing pending yet -> nothing to drain.
+        assert!(b.pending_piggyback_for_target("sink").unwrap().is_empty());
+
+        // Pending on t1 (sink) and t3 (other): only t1 is owed to "sink".
+        b.set_saved_cap_pending("src1", &t1, b"x").unwrap();
+        b.set_saved_cap_pending("src3", &t3, b"y").unwrap();
+        let owed = b.pending_piggyback_for_target("sink").unwrap();
+        assert_eq!(owed, vec![("src1".to_string(), t1.clone())]);
+
+        // A non-piggyback pending targeting sink is NOT returned here (it
+        // drains via immediate/Defer, not the natural-wake path).
+        let t4 = b.mint_sturdy_ref("sink", "trigger.v1", Some("d"), "sink", Some(&parent)).unwrap();
+        b.record_saved_cap("src4", &t4, "debounce", Some(1000)).unwrap();
+        b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
+        assert_eq!(
+            b.pending_piggyback_for_target("sink").unwrap(),
+            vec![("src1".to_string(), t1)]
+        );
     }
 
     #[test]
