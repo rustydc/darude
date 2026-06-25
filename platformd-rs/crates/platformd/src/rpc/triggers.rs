@@ -637,8 +637,8 @@ mod tests {
     }
 
     // The Defer/Hold/Unknown branches of fire_durable are exercised purely at
-    // the broker level (no session). DeliverNow's restore-to-a-grain is the
-    // gVisor smoke path.
+    // the broker level here; DeliverNow's full restore-to-a-grain path has its
+    // own end-to-end test below (fire_durable_delivers_now_through_restore_to_a_grain).
     #[test]
     fn fire_durable_holds_piggyback_and_defers_debounce() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -782,6 +782,148 @@ mod tests {
             );
             let client2: persistent::Client = FromClientHook::new(hook2);
             client2.forget_request().send().promise.await.expect("idempotent forget");
+        });
+    }
+
+    // End-to-end DeliverNow: fire_durable on an `immediate` saved cap restores
+    // the token through a REAL SessionPool dial to a (fake) grain that serves
+    // restorable.v1, reconstitutes the target Trigger via restore(objectId),
+    // and delivers the coalesced payload to it. This drives the whole
+    // restore-to-a-grain path the broker-level tests skip — the same path a
+    // gVisor grain would take, minus the sandbox.
+    #[test]
+    fn fire_durable_delivers_now_through_restore_to_a_grain() {
+        use darude_wire::restorable_capnp::restorable;
+        use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
+
+        // The grain's target Trigger: records the text it's fired with.
+        struct RecordingTrigger {
+            got: Rc<std::cell::RefCell<Option<String>>>,
+        }
+        impl darude_wire::persistent_capnp::persistent::Server for RecordingTrigger {}
+        impl trigger::Server for RecordingTrigger {
+            fn trigger(
+                &mut self,
+                params: trigger::TriggerParams,
+                _results: trigger::TriggerResults,
+            ) -> Promise<(), Error> {
+                let text = (|| -> Result<String, Error> {
+                    let p = params.get()?;
+                    match p.get_payload()?.which()? {
+                        trigger_value::Which::Text(t) => Ok(t?.to_str()?.to_string()),
+                        _ => Ok(String::new()),
+                    }
+                })();
+                match text {
+                    Ok(t) => {
+                        *self.got.borrow_mut() = Some(t);
+                        Promise::ok(())
+                    }
+                    Err(e) => Promise::err(e),
+                }
+            }
+        }
+
+        // The grain's restorable.v1: hands back the target Trigger for any
+        // objectId (the test uses one object).
+        struct Restorer {
+            got: Rc<std::cell::RefCell<Option<String>>>,
+        }
+        impl darude_wire::persistent_capnp::persistent::Server for Restorer {}
+        impl restorable::Server for Restorer {
+            fn restore(
+                &mut self,
+                _params: restorable::RestoreParams,
+                mut results: restorable::RestoreResults,
+            ) -> Promise<(), Error> {
+                let trig: trigger::Client = capnp_rpc::new_client(RecordingTrigger {
+                    got: self.got.clone(),
+                });
+                results.get().get_cap().set_as_capability(trig.into_client_hook());
+                Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
+
+            let db = Db::memory().unwrap();
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
+
+            // Fake "sink" grain with a session.sock under the pool's data dir.
+            let data_dir = std::env::temp_dir()
+                .join(format!("darude-deliver-{}", uuid::Uuid::new_v4()));
+            let run = data_dir.join("instances").join("sink").join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let sock = run.join("session.sock");
+
+            let got: Rc<std::cell::RefCell<Option<String>>> =
+                Rc::new(std::cell::RefCell::new(None));
+            let got_f = got.clone();
+            let factory: SessionFactory = Rc::new(move |_ctx| {
+                let got_f = got_f.clone();
+                Box::pin(async move {
+                    let r: restorable::Client =
+                        capnp_rpc::new_client(Restorer { got: got_f.clone() });
+                    Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            let sessions = Rc::new(SessionPool::new(data_dir));
+            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
+
+            // A sub-object SturdyRef on the sink grain (objectId set => restore
+            // path), plus an `immediate` saved_cap so fire_durable delivers now.
+            let parent = broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: "holder".into(),
+                    object_id: "sink".into(),
+                    rights: Vec::new(),
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                })
+                .unwrap();
+            let obj_b64 =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"doc-1");
+            let token = broker
+                .mint_sturdy_ref("sink", "trigger.v1", Some(&obj_b64), "sink", Some(&parent))
+                .unwrap();
+            broker.record_saved_cap("holder", &token, "immediate", None).unwrap();
+
+            // Serialize a TriggerValue { text } and fire.
+            let payload = {
+                let mut msg = capnp::message::Builder::new_default();
+                msg.init_root::<trigger_value::Builder>().set_text("changed!");
+                capnp::serialize::write_message_to_words(&msg)
+            };
+            let delivered = fire_durable(
+                "holder", &token, &payload, 1_000, Some(&parent),
+                &db, &broker, sessions, starter,
+            )
+            .await
+            .unwrap();
+
+            assert!(delivered, "immediate fire should DeliverNow");
+            assert_eq!(got.borrow().as_deref(), Some("changed!"),
+                "the grain's Trigger must receive the coalesced payload");
         });
     }
 }
