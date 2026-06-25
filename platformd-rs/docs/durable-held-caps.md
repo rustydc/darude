@@ -1,6 +1,7 @@
 # Durable held caps: `save()`-forwarding + handshake re-vend
 
-**Status: design draft.** A platform feature that lets a grain hold a peer's
+**Status: built (in-process tested); gVisor end-to-end smoke + a real consumer
+(`outline.watch`) still pending.** A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -247,6 +248,42 @@ without removing the primitives, and migrate callers opportunistically.
 5. **First consumer.** Light this up directly with `outline.watch`, or prove it on
    a throwaway `cap-echo`-style pair first (it's a dormant subsystem — expect
    first-use rough edges).
+
+## Implementation status (what's built)
+
+All of the below is landed behind in-process component tests (real broker +
+capnp + test session listeners); only the live restore-to-a-gVisor-grain
+delivery (`immediate`/Defer-drain/piggyback all share it) is not yet covered by
+a sandbox smoke.
+
+- **Schema.** `persistent.capnp`: `forget` + `WakeupPolicy` (returned from
+  `save()`). `session.capnp`: `handshake` gains `restored :List(Restored
+  {token, cap})`.
+- **Broker.** `saved_caps` table (holder, token, policy, pending, timestamps) +
+  `record/list/set_pending/take_pending/route_saved_cap_fire/delete`;
+  `forget_sturdy_ref` (owner-checked) and `forget_sturdy_ref_privileged` (the
+  1a holder-teardown path); `pending_piggyback_for_target` (the natural-wake
+  join).
+- **Caretaker** (`generic_caretaker.rs`). `handle_save` records the saved_cap
+  (direct = `immediate`); `handle_captured_save` forwards `save()` to the
+  provider and records its returned policy; `handle_forget` (direct) +
+  captured/forget dispatch.
+- **Durable wrapper** (`triggers.rs`). `DurableTriggerHook` — the cap a Source
+  holds and *calls*; `trigger()` routes through `fire_durable` (policy →
+  DeliverNow / Defer / Hold); `forget()` drops both rows. `drain_durable`
+  delivers the coalesced pending for a Defer drain. `DURABLE_DRAIN_METHOD`
+  marks those rows for the schedule sweep.
+- **Handshake re-vend** (`session_pool.rs` + supervisor). `RestoredResolver`
+  vends one `DurableTriggerHook` per saved_cap at the holder's handshake, keyed
+  by token; the runtime surfaces them as `SessionContext.restored`.
+- **Delivery sweeps** (supervisor). The schedule sweep routes
+  `DURABLE_DRAIN_METHOD` rows through `drain_durable`; `mark_ready` drains
+  piggyback pending for the waking target.
+
+Resolved open questions: #1 (1a chosen), #2 (dedicated `saved_caps` table), #3
+(wakeup policy). Still open: #4 (handshake bloat / lazy re-vend), #5 (first
+consumer), and the crash-without-`forget` backstops under "leak backstops"
+(cascade-sever-on-uninstall / failure-count TTL — not yet implemented).
 
 ## Sizing
 
