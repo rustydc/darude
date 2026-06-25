@@ -186,6 +186,66 @@ pub async fn invoke_saved(
     }
 }
 
+/// Decode a serialized TriggerValue payload (as stored in saved_caps /
+/// scheduled_triggers) back to a runtime `Value`.
+fn decode_trigger_payload(bytes: &[u8]) -> Result<Value> {
+    use darude_wire::trigger_v1_capnp::trigger_value;
+    let reader = capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new())?;
+    let tv: trigger_value::Reader = reader.get_root()?;
+    darude_runtime::trigger::read_trigger_value(tv).map_err(|e| anyhow!("decode payload: {e}"))
+}
+
+/// Fire a durable held cap through its wakeup policy (docs/durable-held-
+/// caps.md). Always coalesces `payload` into the saved_cap, then acts on the
+/// `FireAction`:
+///   - DeliverNow → drain the coalesced pending and `deliver` it (restore +
+///     wake the target + Trigger.trigger),
+///   - Defer{fire_at, repeat_ms} → write a scheduled_trigger drain (the
+///     supervisor's schedule sweep fires it; digest repeats),
+///   - Hold → nothing (a drain is already pending, or piggyback waits for the
+///     holder's next handshake).
+/// `payload` is a serialized TriggerValue. Returns false (caller may drop the
+/// wrapper) when the token isn't a registered saved cap.
+#[allow(clippy::too_many_arguments)]
+pub async fn fire_durable(
+    holder: &str,
+    token: &str,
+    payload: &[u8],
+    now: i64,
+    parent_cap_id: Option<&str>,
+    db: &Db,
+    broker: &Arc<Broker>,
+    sessions: Rc<SessionPool>,
+    starter: Rc<dyn InstanceStarter>,
+) -> Result<bool> {
+    use darude_broker::FireAction;
+    match broker.route_saved_cap_fire(holder, token, payload, now)? {
+        FireAction::Unknown => Ok(false),
+        FireAction::Hold => Ok(true),
+        FireAction::Defer { fire_at, repeat_ms } => {
+            broker.schedule_trigger(
+                token,
+                Some(payload),
+                None,
+                fire_at,
+                repeat_ms,
+                holder,
+                parent_cap_id,
+            )?;
+            Ok(true)
+        }
+        FireAction::DeliverNow => {
+            // Drain the coalesced pending (falling back to this payload if a
+            // concurrent drain already took it), decode, and deliver.
+            let bytes = broker
+                .take_saved_cap_pending(holder, token)?
+                .unwrap_or_else(|| payload.to_vec());
+            let value = decode_trigger_payload(&bytes)?;
+            deliver(token, &value, db, broker, sessions, starter).await
+        }
+    }
+}
+
 /// Platform-side server for the deliver.v1 cap. A source grain holds
 /// this and calls `deliver(token, payload)` when its object changes, to
 /// fire each subscriber's saved Trigger. Thin wrapper over `deliver` —
@@ -240,6 +300,69 @@ impl deliver::Server for DeliverImpl {
             results.get().set_delivered(delivered);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::lazy_provider::NoopStarter;
+    use darude_broker::Broker;
+    use std::path::PathBuf;
+
+    fn deps() -> (Db, Arc<Broker>, Rc<SessionPool>, Rc<dyn InstanceStarter>) {
+        let db = Db::memory().unwrap();
+        let broker = Arc::new(Broker::new(db.clone()).unwrap());
+        let sessions = Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir())));
+        let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
+        (db, broker, sessions, starter)
+    }
+
+    // The Defer/Hold/Unknown branches of fire_durable are exercised purely at
+    // the broker level (no session). DeliverNow's restore-to-a-grain is the
+    // gVisor smoke path.
+    #[test]
+    fn fire_durable_holds_piggyback_and_defers_debounce() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (db, broker, sessions, starter) = deps();
+
+            // piggyback -> Hold: coalesce, schedule nothing.
+            broker.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+            assert!(fire_durable(
+                "h", "pig", b"c1", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
+            ).await.unwrap());
+            assert!(broker.list_scheduled_triggers_for_owner("h").unwrap().is_empty());
+            let pending = broker
+                .list_saved_caps("h").unwrap()
+                .into_iter().find(|c| c.token == "pig").unwrap().pending_payload;
+            assert_eq!(pending.as_deref(), Some(&b"c1"[..]));
+
+            // debounce -> Defer: a one-shot drain at now + interval.
+            broker.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+            assert!(fire_durable(
+                "h", "deb", b"c2", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
+            ).await.unwrap());
+            let sched = broker.list_scheduled_triggers_for_owner("h").unwrap();
+            assert_eq!(sched.len(), 1);
+            assert_eq!(sched[0].token, "deb");
+            assert_eq!(sched[0].fire_at, 301_000);
+            assert_eq!(sched[0].repeat_ms, None);
+            // A second fire inside the window coalesces (Hold) — no new drain.
+            assert!(fire_durable(
+                "h", "deb", b"c3", 1_200, None, &db, &broker, sessions.clone(), starter.clone()
+            ).await.unwrap());
+            assert_eq!(broker.list_scheduled_triggers_for_owner("h").unwrap().len(), 1);
+
+            // unknown token -> false (caller may drop the wrapper).
+            assert!(!fire_durable(
+                "h", "nope", b"x", 0, None, &db, &broker, sessions, starter
+            ).await.unwrap());
+        });
     }
 }
 
