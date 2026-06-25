@@ -127,6 +127,38 @@ The two teardown authorities reconcile with no coordination:
 
 The row dies on the *first* of those.
 
+### Wakeup policy — the Sink decides how disruptable it is
+
+Waking a hibernated grain is a cold boot. The naive model wakes the Sink on every
+fire, so coalescing is mandatory — but it belongs to the **Sink**, not the
+source: the Sink bears the wake cost, so the Sink declares its tolerance, and the
+**platform enforces it**. The source just fires; it carries no debounce logic.
+
+The Sink attaches a **wakeup policy** to the persistable ref when it registers it
+(a field on the `saved_caps` row). On a fire, the platform updates a
+`pending_payload` (the latest cursor — coalescing falls out: each fire overwrites
+it) and routes per policy:
+
+| policy | on fire | wakes the Sink |
+|---|---|---|
+| `immediate` (default) | wake + deliver now | every coalesced batch |
+| `debounce(d)` | set pending; schedule a drain at `last_delivered + d` | ≤ once per `d` |
+| `digest(p)` | set pending; a periodic sweep drains every `p` | once per `p`, only if pending |
+| `piggyback` | set pending; **never** wake | **zero extra** — drains on the Sink's next handshake |
+
+This composes with exactly the two mechanisms A already needs:
+
+- **`piggyback` drains on the handshake re-vend** (Mechanism 2): when the Sink
+  wakes for *any* reason, the platform is already enumerating its `saved_caps` —
+  deliver anything `pending` then. Store-and-forward for free, no extra wakes.
+- **`debounce`/`digest` ride the existing `schedule.v1` sweep** — the same
+  clock-driven trigger machinery, scheduling a future drain instead of waking now.
+
+So the durable-wrapper "fire" never directly wakes the Sink; it writes
+`pending_payload` and applies the policy. `immediate` is the only path that wakes
+synchronously. This turns the doc's old open question #3 ("per-call cost / live vs
+durable") into a first-class, Sink-controlled knob.
+
 ## End-to-end, with the new model
 
 Source (`outline`) provides a `watch` method; Sink (an agent) holds `source.v1`.
@@ -198,14 +230,17 @@ without removing the primitives, and migrate callers opportunistically.
 ## Open questions
 
 1. **Mechanism 1a vs 1b** (forward `save()` at save-time vs. tag `objectId` at
-   pass-time). 1b is less machinery; 1a is lazier and lets the provider refuse.
+   pass-time). 1a is decided (forward at save-time). The real trade is
+   round-trip-on-save (1a) vs. a new export-tag channel (1b); 1a reuses the
+   caretaker's existing method-forwarding, so it's the cheaper *protocol* change.
 2. **`saved_caps` storage** — new table vs. a `holder_id` column on `sturdy_refs`
-   plus a "re-vend at handshake" flag.
-3. **Per-call cost.** A durable wrapper does a broker lookup (and maybe a wake)
-   per call. Fine for coalesced notifies; for a hot path a holder should keep a
-   live (non-durable) wrapper while both ends are awake and fall back to the
-   durable one. Worth an explicit "live vs durable" choice rather than making
-   *every* saved cap pay restore-per-call.
+   plus a "re-vend at handshake" flag. (In 1a the token's `owner_subject` is the
+   *provider*, so the holder↔token link is not already recorded — leaning toward a
+   dedicated `saved_caps` table carrying the holder, policy, and pending state.)
+3. **Per-call cost — resolved by the wakeup policy** (above): the Sink declares
+   `immediate`/`debounce`/`digest`/`piggyback`, so a fire only wakes per the
+   Sink's tolerance. A holder may still keep a live (non-durable) wrapper while
+   both ends are awake as a latency optimization, falling back to the durable one.
 4. **Handshake bloat.** A holder with many saved caps re-vends them all at every
    handshake. Lazy re-vend (vend a token list; the holder asks for the ones it
    needs) may be better than eager.

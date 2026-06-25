@@ -58,6 +58,20 @@ pub struct SturdyRefRow {
     pub last_used_at: Option<i64>,
 }
 
+/// A holder's durable held cap (docs/durable-held-caps.md): the holder
+/// holds `token`, re-vended at its handshake, with the Sink's wakeup
+/// policy and the latest coalesced pending payload.
+#[derive(Debug, Clone)]
+pub struct SavedCapRow {
+    pub holder_id: String,
+    pub token: String,
+    pub policy_kind: String,
+    pub policy_interval_ms: Option<i64>,
+    pub pending_payload: Option<Vec<u8>>,
+    pub last_delivered_at: Option<i64>,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditInput {
     pub caretaker_id: String,
@@ -848,6 +862,131 @@ impl Broker {
         Ok(n > 0)
     }
 
+    // --- Saved caps: the holder<->token registry for durable held caps
+    // (docs/durable-held-caps.md). ---
+
+    /// Record that `holder` holds `token`. Idempotent per (holder, token):
+    /// a repeat updates the wakeup policy. `policy_kind` is one of
+    /// immediate|debounce|digest|piggyback; `policy_interval_ms` applies to
+    /// debounce/digest.
+    pub fn record_saved_cap(
+        &self,
+        holder: &str,
+        token: &str,
+        policy_kind: &str,
+        policy_interval_ms: Option<i64>,
+    ) -> Result<()> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO saved_caps
+                   (holder_id, token, policy_kind, policy_interval_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(holder_id, token) DO UPDATE SET
+                   policy_kind = excluded.policy_kind,
+                   policy_interval_ms = excluded.policy_interval_ms",
+                params![holder, token, policy_kind, policy_interval_ms, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The durable caps a holder holds — re-vended at its handshake.
+    pub fn list_saved_caps(&self, holder: &str) -> Result<Vec<SavedCapRow>> {
+        self.db.with(|c| -> Result<Vec<SavedCapRow>> {
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 ORDER BY created_at",
+            )?;
+            let rows = stmt
+                .query_map(params![holder], Self::map_saved_cap)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Coalesce a fire: overwrite `pending_payload` (latest wins). Returns
+    /// the row (carrying its policy) so the caller can route delivery, or
+    /// None if (holder, token) isn't registered.
+    pub fn set_saved_cap_pending(
+        &self,
+        holder: &str,
+        token: &str,
+        payload: &[u8],
+    ) -> Result<Option<SavedCapRow>> {
+        self.db.with(|c| -> Result<Option<SavedCapRow>> {
+            let n = c.execute(
+                "UPDATE saved_caps SET pending_payload = ?3
+                 WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token, payload],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+            )?;
+            let mut q = stmt.query(params![holder, token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(Self::map_saved_cap(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Take + clear the pending payload on delivery, stamping
+    /// `last_delivered_at`. Returns the payload that was pending (None if
+    /// nothing was pending or the row is gone).
+    pub fn take_saved_cap_pending(&self, holder: &str, token: &str) -> Result<Option<Vec<u8>>> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<Option<Vec<u8>>> {
+            let payload: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT pending_payload FROM saved_caps
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if payload.is_some() {
+                c.execute(
+                    "UPDATE saved_caps SET pending_payload = NULL, last_delivered_at = ?3
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token, now],
+                )?;
+            }
+            Ok(payload)
+        })
+    }
+
+    /// Drop a holder's saved cap (on Persistent.forget, or when the
+    /// underlying sturdy_ref is gone). Idempotent.
+    pub fn delete_saved_cap(&self, holder: &str, token: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "DELETE FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn map_saved_cap(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedCapRow> {
+        Ok(SavedCapRow {
+            holder_id: r.get(0)?,
+            token: r.get(1)?,
+            policy_kind: r.get(2)?,
+            policy_interval_ms: r.get(3)?,
+            pending_payload: r.get(4)?,
+            last_delivered_at: r.get(5)?,
+            created_at: r.get(6)?,
+        })
+    }
+
     /// Record a scheduled trigger: fire `token` (a saved-Trigger
     /// SturdyRef) with `payload` at `fire_at` epoch millis, repeating
     /// every `repeat_ms` if set. `owner_subject` is the scheduling
@@ -1316,6 +1455,47 @@ mod tests {
         // Idempotent: forgetting again (or an unknown token) is a no-op, not an error.
         assert!(!b.forget_sturdy_ref(&token, "owner").unwrap());
         assert!(!b.forget_sturdy_ref("never-existed", "owner").unwrap());
+    }
+
+    #[test]
+    fn saved_caps_record_list_pending_and_forget() {
+        let b = fresh();
+        b.record_saved_cap("source", "tokA", "piggyback", None).unwrap();
+        b.record_saved_cap("source", "tokB", "debounce", Some(300_000)).unwrap();
+        assert_eq!(b.list_saved_caps("source").unwrap().len(), 2);
+
+        // Dedup per (holder, token): re-record updates the policy in place.
+        b.record_saved_cap("source", "tokA", "immediate", None).unwrap();
+        let caps = b.list_saved_caps("source").unwrap();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(
+            caps.iter().find(|c| c.token == "tokA").unwrap().policy_kind,
+            "immediate"
+        );
+
+        // Pending coalesces — latest payload wins.
+        assert!(b.set_saved_cap_pending("source", "tokA", b"cur1").unwrap().is_some());
+        let row = b
+            .set_saved_cap_pending("source", "tokA", b"cur2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.pending_payload.as_deref(), Some(&b"cur2"[..]));
+        // ...firing an unregistered (holder, token) is a no-op.
+        assert!(b.set_saved_cap_pending("source", "nope", b"x").unwrap().is_none());
+
+        // take drains + clears, stamping last_delivered_at.
+        assert_eq!(
+            b.take_saved_cap_pending("source", "tokA").unwrap().as_deref(),
+            Some(&b"cur2"[..])
+        );
+        assert!(b.take_saved_cap_pending("source", "tokA").unwrap().is_none());
+
+        // forget drops just that row.
+        b.delete_saved_cap("source", "tokA").unwrap();
+        let caps = b.list_saved_caps("source").unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].token, "tokB");
+        assert_eq!(caps[0].policy_interval_ms, Some(300_000));
     }
 
     #[test]
