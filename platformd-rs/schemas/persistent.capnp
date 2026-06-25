@@ -47,6 +47,16 @@ interface Persistent {
   # calls return distinct tokens unless the implementation dedupes. The
   # token itself carries no entropy of meaning — it's an index into
   # platformd's durable record.
+  #
+  # Dual role of `token` (docs/durable-held-caps.md, Mechanism 1a): when a
+  # holder calls save() on a cap it RECEIVED through the membrane, the
+  # caretaker forwards save() to the cap's PROVIDER. In that forward the
+  # provider returns, in `token`, its sub-object's opaque RECREATE KEY
+  # (objectId) — not a SturdyRef — and the platform mints the real token
+  # from (provider, interface, objectId). So a provider implementing save()
+  # for one of its sub-objects needs no Saver: it just hands back the bytes
+  # its `restorable.restore` will rebuild from. The holder always receives a
+  # real platform token.
   save @0 () -> (token :Data, policy :WakeupPolicy);
 
   # Drop a token minted by save(): delete its sturdy_refs row so the

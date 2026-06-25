@@ -374,10 +374,16 @@ impl GenericCaretakerHook {
     }
 
     /// Persistent.save on a CAPTURED (received) cap: forward to the
-    /// provider's own save() — which mints the token and chooses the wakeup
-    /// policy for its sub-object — then record the holder<->token saved_cap
-    /// with that policy, and copy (token, policy) back to the caller.
+    /// provider's own save() — which hands back the **objectId** (recreate
+    /// key) for its sub-object and the wakeup policy it wants — then the
+    /// PLATFORM mints the SturdyRef (exactly like the direct `handle_save`,
+    /// only with the provider-supplied objectId), records the holder<->token
+    /// saved_cap with that policy, and copies (token, policy) back to the
+    /// holder. The provider needs no `Saver`: it returns opaque recreate bytes,
+    /// and the caretaker — which holds the broker — does the minting. This is
+    /// Mechanism 1a of docs/durable-held-caps.md.
     fn handle_captured_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use base64::Engine;
         use capnp::capability::FromClientHook;
         use darude_wire::persistent_capnp::persistent;
         let me = self.clone();
@@ -388,22 +394,39 @@ impl GenericCaretakerHook {
             let client: persistent::Client = FromClientHook::new(upstream);
             let resp = client.save_request().send().promise.await?;
             let r = resp.get()?;
-            let token_bytes = r.get_token()?;
-            let token = std::str::from_utf8(token_bytes)
-                .map_err(|e| Error::failed(format!("captured save: token not utf8: {e}")))?
-                .to_string();
+            // The provider returns its sub-object's RECREATE KEY (objectId) in
+            // the `token` Data field — NOT a SturdyRef token. The platform mints
+            // the real token below, binding (provider, interface, objectId).
+            let object_id = r.get_token()?;
             let policy = r.get_policy()?;
             let (kind, interval) = policy_to_db(policy)?;
+            let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
+            let token = me
+                .inner
+                .broker
+                .mint_sturdy_ref(
+                    &me.inner.provider.provider_id,
+                    &me.inner.provider.interface,
+                    Some(&object_id_b64),
+                    // The sub-object's owner is the provider (1a); the durable
+                    // wrapper's forget()/restore use the privileged paths, so
+                    // owner_subject only gates a non-privileged forget.
+                    &me.inner.provider.provider_id,
+                    // Parent = the membrane cap row of the shared cap (the
+                    // offer), so a sever of the offer kills the token.
+                    Some(&me.inner.capability_id),
+                )
+                .map_err(|e| Error::failed(format!("captured save: mint: {e}")))?;
             me.inner
                 .broker
                 .record_saved_cap(&me.inner.subject_id, &token, kind, interval)
                 .map_err(|e| Error::failed(format!("captured save: record_saved_cap: {e}")))?;
-            // Copy (token, policy) through to the caller.
+            // Copy (token, policy) through to the holder.
             use darude_wire::persistent_capnp::persistent::save_results;
             let mut results = results;
             let any = results.get()?;
             let mut out: save_results::Builder = any.init_as();
-            out.set_token(token_bytes);
+            out.set_token(token.as_bytes());
             let kind_enum = policy
                 .get_kind()
                 .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;
@@ -2052,7 +2075,8 @@ mod tests {
         use darude_wire::persistent_capnp::wakeup_policy;
 
         // A provider whose persistable cap (llm.chat.v1 extends Persistent)
-        // returns its own token + a debounce(5m) wakeup policy from save().
+        // returns its sub-object's RECREATE KEY (objectId) + a debounce(5m)
+        // wakeup policy from save(). It mints NO token — the platform does.
         struct PolicySink;
         impl llm_chat_v1::Server for PolicySink {}
         impl persistent::Server for PolicySink {
@@ -2062,7 +2086,7 @@ mod tests {
                 mut results: persistent::SaveResults,
             ) -> Promise<(), Error> {
                 let mut r = results.get();
-                r.set_token(b"sink-minted-token");
+                r.set_token(b"obj-key"); // the recreate key, NOT a SturdyRef
                 let mut pol = r.init_policy();
                 pol.set_kind(wakeup_policy::Kind::Debounce);
                 pol.set_interval_ms(300_000);
@@ -2076,6 +2100,7 @@ mod tests {
             .unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
+            use base64::Engine;
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let cap_id = root_cap(&broker);
             let sink: llm_chat_v1::Client = capnp_rpc::new_client(PolicySink);
@@ -2083,20 +2108,32 @@ mod tests {
             let hook = caretaker_over(&broker, &cap_id, "llm.chat.v1", sink.into_client_hook());
             let cap: persistent::Client = FromClientHook::new(hook);
 
-            // save() through the caretaker forwards to the provider...
+            // save() forwards to the provider for its objectId, then the
+            // PLATFORM mints the real token (not the provider's recreate key).
             let resp = cap.save_request().send().promise.await.unwrap();
             let r = resp.get().unwrap();
-            assert_eq!(r.get_token().unwrap(), b"sink-minted-token");
+            let token = std::str::from_utf8(r.get_token().unwrap()).unwrap().to_string();
+            assert_ne!(token, "obj-key", "platform mints a real token, not the recreate key");
             let pol = r.get_policy().unwrap();
             assert!(matches!(pol.get_kind().unwrap(), wakeup_policy::Kind::Debounce));
             assert_eq!(pol.get_interval_ms(), 300_000);
 
-            // ...and records the holder<->token saved_cap with that policy.
+            // The holder<->token saved_cap is recorded with that policy...
             let saved = broker.list_saved_caps("alice").unwrap();
             assert_eq!(saved.len(), 1);
-            assert_eq!(saved[0].token, "sink-minted-token");
+            assert_eq!(saved[0].token, token);
             assert_eq!(saved[0].policy_kind, "debounce");
             assert_eq!(saved[0].policy_interval_ms, Some(300_000));
+
+            // ...and the minted SturdyRef binds (provider, interface, objectId)
+            // and is restorable — proving the platform minted it (no Saver).
+            let row = broker.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
+            assert_eq!(row.interface, "llm.chat.v1");
+            assert_eq!(row.provider_id, "grain");
+            let obj_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"obj-key");
+            assert_eq!(row.object_id.as_deref(), Some(obj_b64.as_str()));
+            // Parented to the membrane cap row of the offer -> sever kills it.
+            assert_eq!(row.parent_cap_id.as_deref(), Some(cap_id.as_str()));
         });
     }
 
