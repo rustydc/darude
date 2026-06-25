@@ -298,6 +298,13 @@ impl Supervisor {
     pub fn sessions(&self) -> Rc<SessionPool> {
         self.sessions.clone()
     }
+    /// An `InstanceStarter` backed by this supervisor — wakes a hibernated
+    /// grain via `ensure_running`. The fire/restore paths take one of these;
+    /// exposed so an out-of-crate integration test can drive a real
+    /// restore-to-a-grain delivery.
+    pub fn starter(self: &Rc<Self>) -> Rc<dyn InstanceStarter> {
+        Rc::new(SupervisorStarter { sup: self.clone() })
+    }
 
     /// Install the SupervisorRequiresResolver on the SessionPool.
     /// Called once at startup, after the supervisor is wrapped in
@@ -1659,8 +1666,9 @@ impl Supervisor {
     }
 
     /// One sweep iteration. Extracted so tests can drive it without
-    /// running the timer loop.
-    pub(crate) async fn hibernation_sweep_once(&self, now: std::time::Instant) {
+    /// running the timer loop. `pub` so out-of-crate integration tests
+    /// (the durable-held-caps gVisor smoke) can force a hibernation.
+    pub async fn hibernation_sweep_once(&self, now: std::time::Instant) {
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).

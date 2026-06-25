@@ -246,14 +246,24 @@ impl SessionPool {
         // Poll briefly for the grain to bring the listener up. The
         // grain's serve_sessions task may start a beat after
         // mark_ready fires.
+        // Poll for a listener that actually ACCEPTS, not just a sock file
+        // that exists. On a wake-from-hibernation restart the previous run's
+        // session.sock file lingers until the new grain removes+rebinds it, so
+        // a bare `exists()` check would connect to a stale path and get
+        // ECONNREFUSED. A successful test-connect is the real readiness signal
+        // (the stream is dropped; open_session dials its own below).
         let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
         loop {
             if sock_path.exists() {
-                break;
+                match tokio::net::UnixStream::connect(&sock_path).await {
+                    Ok(_) => break,
+                    // Stale sock / not-yet-rebound listener — keep polling.
+                    Err(_) => {}
+                }
             }
             if std::time::Instant::now() >= deadline {
                 return Err(anyhow!(
-                    "session.sock for {grain_id} not bound within {:?} after ensure_running",
+                    "session.sock for {grain_id} not accepting within {:?} after ensure_running",
                     SESSION_SOCK_WAIT
                 ));
             }
