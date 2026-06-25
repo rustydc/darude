@@ -19,12 +19,35 @@
 # Caretakers downcast freely because capnp dispatches by interface
 # id, not by static type.
 
+# The Sink's tolerance for being woken to receive a notification on a
+# token it owns (docs/durable-held-caps.md). The Sink bears the cold-boot
+# cost, so it declares the policy; the platform enforces it. Returned from
+# save() (the provider chooses it for the cap being saved) and recorded on
+# the holder's saved_caps row.
+struct WakeupPolicy {
+  kind @0 :Kind;
+  # Period for debounce/digest, in milliseconds; ignored otherwise.
+  intervalMs @1 :UInt32;
+  enum Kind {
+    # Wake + deliver on every (coalesced) fire. The default.
+    immediate @0;
+    # Wake at most once per intervalMs.
+    debounce @1;
+    # Wake once per intervalMs, only if something is pending.
+    digest @2;
+    # Never wake proactively; deliver pending on the holder's next
+    # natural wake (handshake). Zero extra wakes.
+    piggyback @3;
+  }
+}
+
 interface Persistent {
-  # Mint a SturdyRef token for this capability. Subsequent calls
-  # return distinct tokens unless the implementation chooses to
-  # dedupe. The token itself carries no entropy of meaning — it's
-  # an index into platformd's durable record.
-  save @0 () -> (token :Data);
+  # Mint a SturdyRef token for this capability, plus the wakeup policy
+  # the platform should apply when delivering through it. Subsequent
+  # calls return distinct tokens unless the implementation dedupes. The
+  # token itself carries no entropy of meaning — it's an index into
+  # platformd's durable record.
+  save @0 () -> (token :Data, policy :WakeupPolicy);
 
   # Drop a token minted by save(): delete its sturdy_refs row so the
   # cap is no longer restorable through it. This is the explicit end

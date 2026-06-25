@@ -279,12 +279,23 @@ impl GenericCaretakerHook {
             Ok(t) => t,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
-        // Build the SaveResults shape. We use the typed Builder
-        // even though we're operating untyped — easier than poking
-        // raw AnyPointer field offsets. init_as<Builder> allocates
-        // the struct in the response message, then set_token writes
-        // the field.
+        // Register the holder<->token link so the platform can re-vend a
+        // durable wrapper at this holder's handshake and route deliveries.
+        // A direct caretaker has no upstream provider to choose a policy,
+        // so it defaults to `immediate`. (The captured path forwards save()
+        // to the provider, which returns its own policy — recorded there.)
+        if let Err(e) = self
+            .inner
+            .broker
+            .record_saved_cap(&self.inner.subject_id, &token, "immediate", None)
+        {
+            return Promise::err(Error::failed(format!("save: record_saved_cap: {e}")));
+        }
+        // Build the SaveResults shape (token + policy). We use the typed
+        // Builder even though we're operating untyped — easier than poking
+        // raw AnyPointer field offsets.
         use darude_wire::persistent_capnp::persistent::save_results;
+        use darude_wire::persistent_capnp::wakeup_policy;
         let mut results = results;
         let any = match results.get() {
             Ok(a) => a,
@@ -292,6 +303,7 @@ impl GenericCaretakerHook {
         };
         let mut typed: save_results::Builder = any.init_as();
         typed.set_token(token.as_bytes());
+        typed.init_policy().set_kind(wakeup_policy::Kind::Immediate);
         Promise::ok(())
     }
 
@@ -328,7 +340,18 @@ impl GenericCaretakerHook {
             .broker
             .forget_sturdy_ref(&token, &self.inner.subject_id)
         {
-            Ok(_) => Promise::ok(()),
+            Ok(_) => {
+                // Also drop the holder<->token registry row (idempotent), so
+                // a forgotten cap isn't re-vended at the next handshake.
+                if let Err(e) = self
+                    .inner
+                    .broker
+                    .delete_saved_cap(&self.inner.subject_id, &token)
+                {
+                    return Promise::err(Error::failed(format!("forget: delete_saved_cap: {e}")));
+                }
+                Promise::ok(())
+            }
             Err(e) => Promise::err(Error::failed(format!("forget: {e}"))),
         }
     }
@@ -1934,13 +1957,23 @@ mod tests {
                 broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_some(),
                 "token should be restorable before forget"
             );
-            // ...and forget() deletes it.
+            // save() also registered the holder<->token link (immediate policy
+            // for a direct caretaker).
+            let saved = broker.list_saved_caps("alice").unwrap();
+            assert_eq!(saved.len(), 1, "save() should register a saved_cap");
+            assert_eq!(saved[0].token, token_str);
+            assert_eq!(saved[0].policy_kind, "immediate");
+            // ...and forget() deletes both the sturdy_ref and the saved_cap.
             let mut req = cap.forget_request();
             req.get().set_token(&token);
             req.send().promise.await.unwrap();
             assert!(
                 broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_none(),
                 "token should be gone after forget"
+            );
+            assert!(
+                broker.list_saved_caps("alice").unwrap().is_empty(),
+                "forget() should drop the saved_cap too"
             );
         });
     }
