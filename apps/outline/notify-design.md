@@ -1,9 +1,10 @@
 # `outline.v1` change notification — design draft
 
 Status: **draft for review.** Adds hibernation-correct change notification to
-`outline.v1`. Builds entirely on existing platform primitives (SturdyRefs via
-`BootstrapApi.saveSubObject`/`restore`, the generic `Trigger`, `restorable.v1`,
-`ChangeListener`); nothing new in the broker.
+`outline.v1`. Builds on existing platform primitives — SturdyRefs via `Saver`
+(`saver.v1`) + `restorable.v1`, firing via `Deliver` (`deliver.v1`), the generic
+`Trigger`, and `ChangeListener`. Nothing new in the broker; the one prerequisite
+is an install-time auto-grant for the platform-vended caps (see below).
 
 ## The problem (recap)
 
