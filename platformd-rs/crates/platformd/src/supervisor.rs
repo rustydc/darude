@@ -307,6 +307,10 @@ impl Supervisor {
             .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
                 sup: self.clone(),
             }));
+        self.sessions
+            .set_restored_resolver(Rc::new(SupervisorRestoredResolver {
+                sup: self.clone(),
+            }));
     }
 
     /// Open the grain's "owner session" — a session keyed by
@@ -3631,6 +3635,59 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 ) {
                     out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
                 }
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Re-vends durable held caps at a grain's handshake (Mechanism 2,
+/// docs/durable-held-caps.md). For each `saved_caps` row whose holder is
+/// this grain, hands back a `DurableTriggerHook` keyed by the saved-cap
+/// token: calling it re-derives a live cap from the token and applies the
+/// Sink's wakeup policy, so the grain just calls its saved caps again
+/// after its own hibernation. Rows whose underlying sturdy_ref is gone
+/// (forgotten/severed) are skipped and GC'd.
+pub struct SupervisorRestoredResolver {
+    pub sup: Rc<Supervisor>,
+}
+
+impl crate::rpc::session_pool::RestoredResolver for SupervisorRestoredResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        starter: &'a Rc<dyn InstanceStarter>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RestoredCap>>> + 'a>>
+    {
+        Box::pin(async move {
+            let saved = self.sup.broker.list_saved_caps(grain_id)?;
+            let db = self.sup.broker.db();
+            let mut out = Vec::new();
+            for row in saved {
+                // A saved_cap whose sturdy_ref no longer resolves (the
+                // provider forgot it, or a parent grant was severed) is
+                // dead — drop the registry row and don't re-vend it.
+                let parent_cap_id = match self
+                    .sup
+                    .broker
+                    .restore_sturdy_ref_privileged(&row.token)?
+                {
+                    Some(sr) => sr.parent_cap_id,
+                    None => {
+                        let _ = self.sup.broker.delete_saved_cap(grain_id, &row.token);
+                        continue;
+                    }
+                };
+                let hook = crate::rpc::triggers::DurableTriggerHook::new(
+                    grain_id.to_string(),
+                    row.token.clone(),
+                    parent_cap_id,
+                    db.clone(),
+                    self.sup.broker.clone(),
+                    self.sup.sessions.clone(),
+                    starter.clone(),
+                );
+                out.push(crate::rpc::session_pool::RestoredCap { token: row.token, hook });
             }
             Ok(out)
         })
