@@ -877,6 +877,24 @@ impl Broker {
         Ok(n > 0)
     }
 
+    /// Forget a SturdyRef on behalf of the token holder, skipping the
+    /// owner check — the platform-core analogue of
+    /// `restore_sturdy_ref_privileged`. Used by the durable-held-cap
+    /// wrapper's `forget()`: in mechanism 1a the token's `owner_subject`
+    /// is the *provider* (it minted the ref through its own `save()`), so
+    /// the *holder* — the legitimate party tearing down its own
+    /// subscription — would fail the ownership check in
+    /// `forget_sturdy_ref`. The platform deletes on its behalf; the
+    /// `parent_cap_id` sever chain remains the real authorization (a
+    /// holder can only have obtained the token by holding the offered
+    /// cap). Idempotent.
+    pub fn forget_sturdy_ref_privileged(&self, token: &str) -> Result<bool> {
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute("DELETE FROM sturdy_refs WHERE token = ?1", params![token])?)
+        })?;
+        Ok(n > 0)
+    }
+
     // --- Saved caps: the holder<->token registry for durable held caps
     // (docs/durable-held-caps.md). ---
 
@@ -1521,6 +1539,22 @@ mod tests {
         // Idempotent: forgetting again (or an unknown token) is a no-op, not an error.
         assert!(!b.forget_sturdy_ref(&token, "owner").unwrap());
         assert!(!b.forget_sturdy_ref("never-existed", "owner").unwrap());
+    }
+
+    #[test]
+    fn forget_privileged_deletes_regardless_of_owner() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // The provider owns the ref (1a: the holder isn't the owner), yet the
+        // platform forgets it on the holder's behalf.
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "provider", Some(&parent))
+            .unwrap();
+        assert!(b.forget_sturdy_ref_privileged(&token).unwrap());
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+        // Idempotent.
+        assert!(!b.forget_sturdy_ref_privileged(&token).unwrap());
+        assert!(!b.forget_sturdy_ref_privileged("never-existed").unwrap());
     }
 
     #[test]

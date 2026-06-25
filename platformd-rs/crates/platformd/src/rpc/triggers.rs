@@ -21,11 +21,14 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use capnp::capability::{FromClientHook, Promise};
-use capnp_rpc::pry;
+use capnp::private::capability::{ClientHook, ParamsHook, ResultsHook};
+use capnp::traits::HasTypeId;
+use capnp::Error;
+use capnp_rpc::{local, pry};
 use darude_broker::{Broker, CapabilityRow, Db};
 use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
 use darude_wire::schedule_v1_capnp::deliver;
-use darude_wire::trigger_v1_capnp::trigger;
+use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
 
 use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
@@ -246,6 +249,272 @@ pub async fn fire_durable(
     }
 }
 
+/// Current epoch millis. Mirrors `schedule::now_millis` / the broker's
+/// `chrono_millis`; duplicated to keep those modules' surfaces unchanged.
+fn now_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The trigger.v1 `Trigger` interface id, for routing a `trigger()` call
+/// without typed dispatch.
+fn trigger_type_id() -> u64 {
+    <trigger::Client as HasTypeId>::TYPE_ID
+}
+
+/// The Persistent interface id, for routing `forget()` (and a no-op
+/// `save()`) on a durable wrapper.
+fn persistent_type_id() -> u64 {
+    <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
+}
+
+/// Serialize a `trigger()` call's `payload` (a TriggerValue reader) to the
+/// canonical message bytes stored in `saved_caps.pending_payload` /
+/// `scheduled_triggers.payload` and decoded back by
+/// `decode_trigger_payload`. A payload carrying live caps (OpaqueCap) can't
+/// survive deferred delivery — the caps go stale once the calling grain
+/// hibernates — so durable notifications carry plain metadata (a cursor);
+/// this is the same constraint the scheduled-trigger path already has.
+fn serialize_trigger_payload(payload: trigger_value::Reader) -> Result<Vec<u8>> {
+    let mut msg = capnp::message::Builder::new_default();
+    msg.set_root(payload)
+        .map_err(|e| anyhow!("serialize trigger payload: {e}"))?;
+    Ok(capnp::serialize::write_message_to_words(&msg))
+}
+
+/// The durable-held-cap wrapper a Source grain holds and *calls*
+/// (docs/durable-held-caps.md, Mechanism 2). It is re-vended into the
+/// Source's session at handshake, keyed by its saved-cap `token`. To the
+/// Source it looks like an ordinary `trigger.v1.Trigger` (plus Persistent):
+///
+///   - `trigger(payload)` → serialize the payload and route it through
+///     `fire_durable`, which applies the Sink's wakeup policy: deliver now
+///     (waking the Sink), defer a drain (debounce/digest), or hold for the
+///     Sink's next handshake (piggyback). The Source never sees any of this
+///     — it just calls the cap.
+///   - `Persistent.forget(token)` → end the subscription: drop the
+///     `saved_caps` registry row (stops re-vend + routing) and the
+///     `sturdy_refs` row (privileged, since in 1a the token's owner is the
+///     *provider*, not this holder). Idempotent.
+///   - `Persistent.save()` → idempotent no-op returning the same token: the
+///     cap is already durable. Lets a Source that re-saves a re-vended cap
+///     get its token back without minting a duplicate.
+///
+/// Unlike `GenericCaretaker`'s captured wrapper, a durable wrapper carries
+/// no live upstream session — every fire re-derives one from the token
+/// inside `fire_durable`/`deliver`, which is what survives the Sink's
+/// hibernation.
+pub struct DurableTriggerHook {
+    inner: Rc<DurableTriggerInner>,
+}
+
+struct DurableTriggerInner {
+    /// The Source grain that holds (and calls) this cap — the `holder_id`
+    /// of the `saved_caps` row.
+    holder: String,
+    token: String,
+    /// Anchors a deferred drain's sever walk (the offer grant). None falls
+    /// back to a synthetic id inside `restore_for_fire`.
+    parent_cap_id: Option<String>,
+    db: Db,
+    broker: Arc<Broker>,
+    sessions: Rc<SessionPool>,
+    starter: Rc<dyn InstanceStarter>,
+}
+
+impl DurableTriggerHook {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        holder: String,
+        token: String,
+        parent_cap_id: Option<String>,
+        db: Db,
+        broker: Arc<Broker>,
+        sessions: Rc<SessionPool>,
+        starter: Rc<dyn InstanceStarter>,
+    ) -> Box<dyn ClientHook> {
+        Box::new(DurableTriggerHook {
+            inner: Rc::new(DurableTriggerInner {
+                holder,
+                token,
+                parent_cap_id,
+                db,
+                broker,
+                sessions,
+                starter,
+            }),
+        })
+    }
+
+    fn clone_hook(&self) -> DurableTriggerHook {
+        DurableTriggerHook { inner: self.inner.clone() }
+    }
+
+    /// trigger.v1 `trigger(payload)`: serialize + route through the policy.
+    fn handle_trigger(&self, params: Box<dyn ParamsHook>) -> Promise<(), Error> {
+        let payload = {
+            let read = (|| -> Result<Vec<u8>, Error> {
+                let p = params.get()?;
+                let typed: trigger::trigger_params::Reader = p.get_as()?;
+                serialize_trigger_payload(typed.get_payload()?)
+                    .map_err(|e| Error::failed(format!("durable trigger: {e}")))
+            })();
+            match read {
+                Ok(b) => b,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        let inner = self.inner.clone();
+        let now = now_millis();
+        Promise::from_future(async move {
+            match fire_durable(
+                &inner.holder,
+                &inner.token,
+                &payload,
+                now,
+                inner.parent_cap_id.as_deref(),
+                &inner.db,
+                &inner.broker,
+                inner.sessions.clone(),
+                inner.starter.clone(),
+            )
+            .await
+            {
+                Ok(true) => Ok(()),
+                // The token is no longer a registered saved cap — it was
+                // forgotten or severed out from under this wrapper. Surface
+                // it so the Source can drop the stale handle.
+                Ok(false) => Err(Error::failed(
+                    "durable trigger: token no longer registered".into(),
+                )),
+                Err(e) => Err(Error::failed(format!("durable trigger: {e}"))),
+            }
+        })
+    }
+
+    /// Persistent.forget(token): end the subscription. Drops both the
+    /// holder<->token registry row and the sturdy_ref (privileged — 1a's
+    /// token owner is the provider). Idempotent. `forget()` returns nothing.
+    fn handle_forget(&self) -> Promise<(), Error> {
+        if let Err(e) = self
+            .inner
+            .broker
+            .delete_saved_cap(&self.inner.holder, &self.inner.token)
+        {
+            return Promise::err(Error::failed(format!("durable forget: {e}")));
+        }
+        if let Err(e) = self
+            .inner
+            .broker
+            .forget_sturdy_ref_privileged(&self.inner.token)
+        {
+            return Promise::err(Error::failed(format!("durable forget: {e}")));
+        }
+        Promise::ok(())
+    }
+
+    /// Persistent.save(): idempotent no-op — the cap is already durable.
+    /// Return the existing token + the registered wakeup policy.
+    fn handle_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use darude_wire::persistent_capnp::persistent::save_results;
+        use darude_wire::persistent_capnp::wakeup_policy;
+        let row = match self.inner.broker.list_saved_caps(&self.inner.holder) {
+            Ok(rows) => rows.into_iter().find(|r| r.token == self.inner.token),
+            Err(e) => return Promise::err(Error::failed(format!("durable save: {e}"))),
+        };
+        let Some(row) = row else {
+            return Promise::err(Error::failed(
+                "durable save: token no longer registered".into(),
+            ));
+        };
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        let mut typed: save_results::Builder = any.init_as();
+        typed.set_token(self.inner.token.as_bytes());
+        let mut pol = typed.init_policy();
+        let kind = match row.policy_kind.as_str() {
+            "debounce" => wakeup_policy::Kind::Debounce,
+            "digest" => wakeup_policy::Kind::Digest,
+            "piggyback" => wakeup_policy::Kind::Piggyback,
+            _ => wakeup_policy::Kind::Immediate,
+        };
+        pol.set_kind(kind);
+        if let Some(ms) = row.policy_interval_ms {
+            pol.set_interval_ms(ms as u32);
+        }
+        Promise::ok(())
+    }
+}
+
+impl ClientHook for DurableTriggerHook {
+    fn add_ref(&self) -> Box<dyn ClientHook> {
+        Box::new(self.clone_hook())
+    }
+
+    fn new_call(
+        &self,
+        interface_id: u64,
+        method_id: u16,
+        size_hint: Option<capnp::MessageSize>,
+    ) -> capnp::capability::Request<capnp::any_pointer::Owned, capnp::any_pointer::Owned> {
+        // Route send() back into our call() (same trick as GenericCaretaker).
+        capnp::capability::Request::new(Box::new(local::Request::new(
+            interface_id,
+            method_id,
+            size_hint,
+            self.add_ref(),
+        )))
+    }
+
+    fn call(
+        &self,
+        interface_id: u64,
+        method_id: u16,
+        params: Box<dyn ParamsHook>,
+        results: Box<dyn ResultsHook>,
+    ) -> Promise<(), Error> {
+        if interface_id == trigger_type_id() && method_id == 0 {
+            return self.handle_trigger(params);
+        }
+        if interface_id == persistent_type_id() {
+            match method_id {
+                0 => return self.handle_save(results),
+                1 => return self.handle_forget(),
+                _ => {}
+            }
+        }
+        Promise::err(Error::unimplemented(format!(
+            "durable trigger wrapper: unsupported call {interface_id:#x}#{method_id}"
+        )))
+    }
+
+    fn get_brand(&self) -> usize {
+        0
+    }
+
+    fn get_ptr(&self) -> usize {
+        Rc::as_ptr(&self.inner) as usize
+    }
+
+    fn get_resolved(&self) -> Option<Box<dyn ClientHook>> {
+        None
+    }
+
+    fn when_more_resolved(&self) -> Option<Promise<Box<dyn ClientHook>, Error>> {
+        None
+    }
+
+    fn when_resolved(&self) -> Promise<(), Error> {
+        Promise::ok(())
+    }
+}
+
 /// Platform-side server for the deliver.v1 cap. A source grain holds
 /// this and calls `deliver(token, payload)` when its object changes, to
 /// fire each subscriber's saved Trigger. Thin wrapper over `deliver` —
@@ -362,6 +631,81 @@ mod tests {
             assert!(!fire_durable(
                 "h", "nope", b"x", 0, None, &db, &broker, sessions, starter
             ).await.unwrap());
+        });
+    }
+
+    // A trigger() call on the durable wrapper routes through the saved-cap
+    // policy: a debounce cap schedules a drain instead of waking now. Drives
+    // the ClientHook end-to-end (new_call -> local::Request -> call), the
+    // surface a re-vended Source actually uses.
+    #[test]
+    fn durable_trigger_hook_routes_call_through_policy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (db, broker, sessions, starter) = deps();
+            broker.record_saved_cap("src", "tok", "debounce", Some(60_000)).unwrap();
+
+            let hook = DurableTriggerHook::new(
+                "src".into(), "tok".into(), None,
+                db, broker.clone(), sessions, starter,
+            );
+            let client: trigger::Client = FromClientHook::new(hook);
+            let mut req = client.trigger_request();
+            req.get().init_payload().set_text("cursor-1");
+            req.send().promise.await.expect("durable trigger() must succeed");
+
+            // Debounce -> a deferred drain was scheduled (no synchronous wake).
+            let sched = broker.list_scheduled_triggers_for_owner("src").unwrap();
+            assert_eq!(sched.len(), 1, "debounce fire should schedule one drain");
+            assert_eq!(sched[0].token, "tok");
+            assert_eq!(sched[0].repeat_ms, None);
+        });
+    }
+
+    // Persistent.forget on the durable wrapper tears down BOTH the saved_caps
+    // registry row and the sturdy_ref (privileged, since 1a's token owner is
+    // the provider, not this holder). Idempotent.
+    #[test]
+    fn durable_trigger_hook_forget_drops_both_rows() {
+        use darude_wire::persistent_capnp::persistent;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (db, broker, sessions, starter) = deps();
+            // Provider owns the token (1a); the Source holds it.
+            let token = broker
+                .mint_sturdy_ref("provider", "trigger.v1", Some("obj"), "provider", None)
+                .unwrap();
+            broker.record_saved_cap("src", &token, "immediate", None).unwrap();
+
+            let hook = DurableTriggerHook::new(
+                "src".into(), token.clone(), None,
+                db, broker.clone(), sessions, starter,
+            );
+            let client: persistent::Client = FromClientHook::new(hook);
+            client.forget_request().send().promise.await.expect("forget must succeed");
+
+            assert!(broker.list_saved_caps("src").unwrap().is_empty(), "saved_cap gone");
+            assert!(
+                broker.restore_sturdy_ref_privileged(&token).unwrap().is_none(),
+                "sturdy_ref gone"
+            );
+            // Idempotent: a second forget on a now-dead token still succeeds.
+            let hook2 = DurableTriggerHook::new(
+                "src".into(), token.clone(), None,
+                Db::memory().unwrap(), broker.clone(),
+                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                Rc::new(NoopStarter),
+            );
+            let client2: persistent::Client = FromClientHook::new(hook2);
+            client2.forget_request().send().promise.await.expect("idempotent forget");
         });
     }
 }
