@@ -1,0 +1,226 @@
+# Durable held caps: `save()`-forwarding + handshake re-vend
+
+**Status: design draft.** A platform feature that lets a grain hold a peer's
+capability across hibernation of *both* grains by writing the obvious code —
+receive a persistable cap, `save()` it, later just *call* it — with the platform
+owning the token/restore/wake machinery underneath. The first consumer is
+`outline.watch` (see `apps/outline/notify-design.md`), but nothing here is
+Outline-specific: any grain that wants durable cross-grain callbacks gets it.
+
+## Why
+
+A capability received through the membrane is a `GenericCaretaker` wrapper
+**captured to the provider's session** (generic_caretaker.rs:64-68): when the
+provider hibernates, the session dies and the wrapper is dead. To survive, the
+holder must `save()` it to a SturdyRef token and `restore()` it later. The
+plumbing for that exists and works — `Saver` (`saver.v1`), `restorable.v1`,
+`Deliver` (`deliver.v1`), the broker `sturdy_refs` table — but it exposes a lot
+of mechanism to every grain that wants a durable callback:
+
+- the holder must hold a `Deliver` cap and call `deliver.deliver(token, …)`;
+- the provider must hold a `Saver`, mint a token, name a sub-object by `objectId`,
+  and implement `restorable.restore(objectId)`;
+- the holder must persist the token itself and re-acquire it on its own wake;
+- and there is **no lifecycle answer**: a hibernated holder's dropped wrapper is
+  indistinguishable from an unsubscribe, so nothing can be GC'd safely.
+
+The goal: collapse the app-visible model to **"receive a persistable cap,
+`save()` it, later call it"** and answer the lifecycle question once, in the
+platform.
+
+## What changes (two mechanisms + one rule)
+
+### Mechanism 1 — `save()` forwards to the provider for an `objectId`
+
+Today `GenericCaretaker::handle_save` (generic_caretaker.rs:261) mints a SturdyRef
+from the `(provider, interface, object_id)` the caretaker was *already* built
+with. A cap passed as a call **argument** is captured with `object_id = None`, so
+`save()` on it yields a token to the provider's *whole* bootstrap object — not to
+the specific sub-object that was passed. That can't restore back to "this
+particular `notifyMe`."
+
+Change: when the holder calls `save()` on a captured wrapper with no `object_id`,
+the caretaker **forwards `save()` to the provider's own `Persistent.save()`**, and
+the provider returns the `objectId` (recreate key) for that sub-object. The
+caretaker then mints **one** SturdyRef binding `(provider, interface, objectId)`,
+parented to the membrane cap row of the shared cap. On restore, the existing path
+(`restore_for_fire` → `LazyProvider::sub_object` → `restorable.restore(objectId)`)
+reconstitutes it.
+
+So the provider implements `Persistent.save()` to mean "hand back the bytes I need
+to rebuild *this* sub-object," and `restorable.restore(objectId)` to rebuild it.
+The holder never sees `objectId` — it just gets a token. This **unifies `Saver`
+into `Persistent.save()`**: there is no longer a separate "save my own sub-object"
+cap; the holder saves the cap it was given, and the forward fetches the key from
+the owner.
+
+> **Simpler alternative (Mechanism 1b):** instead of forwarding `save()` at
+> save-time, the *provider* tags the `objectId` when it **passes** the cap (the
+> runtime attaches it as the wrapper is created), so the captured caretaker
+> carries a non-`None` `object_id` and today's `handle_save` already mints the
+> right token — no new forward RPC. 1b is eager (every pass carries a key) and
+> needs no provider-side `save()` impl; 1a is lazy (key computed only if/when
+> saved) and lets the provider refuse. Pick one; 1b is less machinery, 1a matches
+> "the cap knows how to save itself."
+
+### Mechanism 2 — `saved_caps` registry, re-vended at the holder's handshake
+
+Today the holder must persist its tokens and re-`restore` them on its own wake.
+Change: when a holder `save()`s a cap, the platform records
+`saved_caps(holder_grain, token)` (a new broker table, or a column on
+`sturdy_refs`). At the holder's **next handshake**, the platform re-vends — in the
+session, alongside `requires` — a **durable wrapper** for each of the holder's
+saved tokens, keyed by token so the holder can correlate.
+
+A *durable* wrapper differs from today's captured wrapper in one way: **on each
+call it runs `restore_for_fire`** (token → `LazyProvider` → wake the provider →
+fresh capture → forward the call), instead of using a dead session capture. So
+calling a durable wrapper transparently wakes a hibernated provider
+(Mechanism: this is exactly what `Deliver.deliver` does today, surfaced as an
+ordinary method call). This **unifies `Deliver`** away: the holder doesn't call
+`deliver.deliver(token, …)`; it calls the re-vended cap directly.
+
+Net for the holder: across its own hibernation, it gets its durable caps back at
+handshake and just calls them. Across the provider's hibernation, each call wakes
+the provider. The holder still persists the *association* (which token is for
+which of its own concerns — see "Irreducible residue").
+
+### The rule — `save` creates durability, `forget` ends it
+
+The lifecycle question — *a hibernated grain's dropped cap looks identical to an
+unsubscribe* — is resolved by splitting a cap into **two independent lifetimes**:
+
+- **Liveness** — capnp refcount / session capture. Drop it, it's gone; a
+  hibernated holder's dying session GCs it. Normal, and unreliable across naps.
+- **Durability** — the `sturdy_ref` row. Created **only** by `save()`, destroyed
+  **only** by `forget()` (or sever).
+
+> A cap is live and GC-able as usual **until `save()` is called.** `save()` mints
+> the token *and* flips the wrapper from captured to durable. From then on,
+> dropping the wrapper (or hibernating) does **not** end the subscription — only
+> `forget(token)` (or a sever) does.
+
+`forget` goes on `Persistent`, symmetric with `save`, intercepted by the same
+caretaker:
+
+```capnp
+interface Persistent {
+  save   @0 () -> (token :Data);
+  forget @1 (token :Data) -> ();
+}
+```
+
+- **`forget(token)` takes the token** (not bare): a cap may be saved more than
+  once, so a no-arg form is ambiguous. The holder always has the token. The
+  caretaker authorizes deletion the same way it minted — delete the row iff its
+  `parent_cap_id == this caretaker's capability_id`.
+- **`save()` dedups per `(cap, holder)`** — return the existing token if this
+  wrapper already minted one for this holder, so it's 1:1 and `forget` is
+  unambiguous (and a chatty caller doesn't sprawl rows).
+- **`forget()` is idempotent** — unknown/already-forgotten token is a no-op, not
+  an error (robust to retries across a crash).
+
+The two teardown authorities reconcile with no coordination:
+
+- **holder side:** `forget(token)` — "I'm done."
+- **provider side:** **sever** the offer grant — "I revoke you." (existing path)
+
+The row dies on the *first* of those.
+
+## End-to-end, with the new model
+
+Source (`outline`) provides a `watch` method; Sink (an agent) holds `source.v1`.
+
+1. Sink calls `source.watch(notifyMe)`, passing a persistable `Trigger` it owns.
+   The membrane captures it; Source receives a wrapper.
+2. Source calls `notifyMe.save()` → caretaker forwards to Sink's `Persistent.save()`
+   → Sink returns its `objectId` → caretaker mints one SturdyRef (parented to the
+   `notifyMe` offer), records `saved_caps(Source, token)`, returns `token` to
+   Source. **The wrapper is now durable.**
+3. Source persists `(subscription → token)` in `run/` (the association — see
+   below) and drops the live wrapper if it likes; durability is the row now.
+4. **On a change:** Source calls the durable cap — `notifyMe.trigger(payload)`.
+   If Sink is asleep, the call's `restore_for_fire` **wakes** it and reconstitutes
+   `notifyMe` via Sink's `restorable.restore(objectId)`, then delivers. (Coalesced
+   — see notify-design.md; waking is a cold boot.)
+5. **On Source's own wake:** the platform re-vends the durable cap in Source's
+   handshake, keyed by token; Source matches it to its persisted association and
+   carries on.
+6. **Teardown:** Source calls `notifyMe.forget(token)` (or `Watch.stop()` lowers
+   to it) → row deleted, `saved_caps` row deleted. Or Sink severs the offer.
+
+App-visible surface: **receive, `save()`, call, `forget()`.** No `Saver`, no
+`Deliver`, no manual `restore`, no token-restore bookkeeping.
+
+## Irreducible residue (what the platform still can't invent)
+
+1. **The holder persists the association.** The platform re-vends caps *keyed by
+   token*, but only the holder knows *which* token is for *which* of its concerns
+   (which doc/cursor/subscription). That mapping is app state. The platform
+   relieves the holder of restore *mechanics*, not of knowing which cap is which.
+2. **The provider's rebuild logic.** "Given `objectId` K, reconstruct *this*
+   callback" is the provider's own code (`restorable.restore`), whether invoked
+   lazily per-fire or at handshake. Can't be magicked.
+3. **Explicit `forget` / sever.** Because durability means *unreachable ≠ gone*,
+   GC-on-drop is unavailable by construction; teardown is explicit. Backstops for
+   abnormal exits (below) bound the leak but don't replace `forget`.
+
+## Authorization, sever, leak backstops
+
+- **Token parenting.** The minted token's `parent_cap_id` is the membrane cap row
+  of the shared cap (the offer). Severing that — provider revokes the offer, or
+  the holder's grant is torn down — kills the token via the existing
+  `restore_sturdy_ref_privileged` sever walk. So both ends' revocation is one
+  mechanism.
+- **Crash-without-`forget` leak.** Two backstops: (a) **cascade-sever on grain
+  uninstall** — if tearing down a grain severs its grants, every token parented to
+  them dies (confirm the platform cascades; if so, holder-crash is handled for
+  free); (b) **failure-count TTL** — a durable cap whose calls fail K times
+  (provider gone) is dropped and its `saved_caps` row GC'd.
+- **No new ambient authority.** A durable wrapper fires nothing the holder wasn't
+  already given — it's the *same* cap, now persistent. `save()` is gated by the
+  membrane cap (you can only save a cap you legitimately hold); `forget`/sever are
+  gated by the same chain.
+
+## Relationship to the existing primitives
+
+This does **not** delete `Saver`/`Deliver`/`restorable` — it *wraps* them:
+
+- `Persistent.save()`-forwarding subsumes the *holder-facing* role of `Saver`
+  (mint a sub-object ref) by sourcing the `objectId` from the provider.
+- The durable wrapper subsumes `Deliver` (call-instead-of-`deliver.deliver`).
+- `restorable.v1` stays as the provider's rebuild hook.
+
+So the lower-level caps remain available for grains that want explicit control;
+"receive, save, call, forget" is the sugar most grains use. We can ship the sugar
+without removing the primitives, and migrate callers opportunistically.
+
+## Open questions
+
+1. **Mechanism 1a vs 1b** (forward `save()` at save-time vs. tag `objectId` at
+   pass-time). 1b is less machinery; 1a is lazier and lets the provider refuse.
+2. **`saved_caps` storage** — new table vs. a `holder_id` column on `sturdy_refs`
+   plus a "re-vend at handshake" flag.
+3. **Per-call cost.** A durable wrapper does a broker lookup (and maybe a wake)
+   per call. Fine for coalesced notifies; for a hot path a holder should keep a
+   live (non-durable) wrapper while both ends are awake and fall back to the
+   durable one. Worth an explicit "live vs durable" choice rather than making
+   *every* saved cap pay restore-per-call.
+4. **Handshake bloat.** A holder with many saved caps re-vends them all at every
+   handshake. Lazy re-vend (vend a token list; the holder asks for the ones it
+   needs) may be better than eager.
+5. **First consumer.** Light this up directly with `outline.watch`, or prove it on
+   a throwaway `cap-echo`-style pair first (it's a dormant subsystem — expect
+   first-use rough edges).
+
+## Sizing
+
+- Schema: add `forget` to `persistent.capnp`.
+- Caretaker: `handle_forget`; `handle_save` dedup + (1a) the provider forward or
+  (1b) carry a passed-in `object_id`; the durable-wrapper call path
+  (`restore_for_fire` per call) — much of which `Deliver` already implements.
+- Broker: `saved_caps` table + GC; cascade-sever-on-uninstall if not already.
+- Handshake: re-vend durable wrappers for the holder's `saved_caps`, keyed by
+  token, alongside `requires` resolution.
+- Runtime: a thin grain-side helper so the app writes `receive → save → call →
+  forget` without touching tokens directly.

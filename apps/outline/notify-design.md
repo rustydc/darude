@@ -6,6 +6,14 @@ Status: **draft for review.** Adds hibernation-correct change notification to
 `Trigger`, and `ChangeListener`. Nothing new in the broker; the one prerequisite
 is an install-time auto-grant for the platform-vended caps (see below).
 
+> This doc uses the **explicit** primitives directly. A proposed platform
+> feature, `platformd-rs/docs/durable-held-caps.md`, would wrap them in a
+> "receive a persistable cap → `save()` it → call it → `forget()`" sugar
+> (`save()`-forwarding + handshake re-vend + a `save`/`forget` lifecycle). If
+> that lands, `watch` becomes its first consumer and most of the `Saver`/
+> `Deliver`/token bookkeeping below collapses; the wire-level behaviour is the
+> same.
+
 ## The problem (recap)
 
 A live `subscribe(ChangeListener)` cap is transient: the hibernation sweep
@@ -48,8 +56,8 @@ interface OutlineV1 {
   # (caller-side: saver.save("trigger.v1", objectId)). The bridge persists it;
   # on a coalesced change it fires the token via its Deliver cap
   # (deliver.deliver(token, payload)) — the platform restores it, waking the
-  # caller, and calls Trigger.trigger(). Drop the returned Watch (or sever) to
-  # stop and delete the persisted token. (require: read)
+  # caller, and calls Trigger.trigger(). Call Watch.stop() (or sever the token's
+  # grant) to end it and delete the persisted token. (require: read)
   watch @7 (req :WatchRequest) -> (watch :Watch);
 
   # --- live notify: low-latency while both ends are awake -----------------
@@ -81,9 +89,14 @@ interface OutlineV1 {
     sinceMillis  @1 :Int64;   # cursor the caller has drained to
     collectionId @2 :Text;    # optional scope
   }
-  # Methodless handle: its lifetime IS the durable watch. Dropping it (capnp
-  # release reaches the bridge) deletes the persisted token row.
-  interface Watch {}
+  # Explicit teardown. The watch is DURABLE (a saved token survives both grains
+  # hibernating), so drop-to-cancel is unreliable — a hibernated caller's dropped
+  # cap is indistinguishable from an unsubscribe. stop() is the deliberate end:
+  # the bridge forgets the token and deletes the run/ row. (Severing the token's
+  # grant is the provider-side equivalent.) See platformd-rs/docs/durable-held-caps.md.
+  interface Watch {
+    stop @0 () -> ();
+  }
 }
 ```
 
@@ -134,8 +147,12 @@ and the consumer dedupes by `(documentId, at)`. Cheap and correct.
    `pending` when it next observes the consumer has caught up, or after a min
    interval).
 
-**Teardown:** drop the `Watch` cap → bridge deletes the `run/` row. Defensive:
-if `deliver` returns `false` K times (consumer gone/severed), drop the watch.
+**Teardown:** call `Watch.stop()` → the bridge forgets the token and deletes the
+`run/` row. (Drop-to-cancel is *not* used: the watch is durable, so a hibernated
+consumer's dropped cap can't be told apart from an unsubscribe — see the
+`save`/`forget` lifecycle in `platformd-rs/docs/durable-held-caps.md`.) Provider-
+side equivalent: sever the token's grant. Defensive backstop: if `deliver`
+returns `false` K times (consumer gone/severed), drop the watch.
 
 ## `Persistent` vs `Saver` — why the consumer uses `Saver`
 
