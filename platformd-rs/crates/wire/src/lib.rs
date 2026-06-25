@@ -47,6 +47,9 @@ pub mod principal_capnp {
 pub mod restorable_capnp {
     include!(concat!(env!("OUT_DIR"), "/restorable_capnp.rs"));
 }
+pub mod self_notify_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/self_notify_v1_capnp.rs"));
+}
 pub mod session_capnp {
     include!(concat!(env!("OUT_DIR"), "/session_capnp.rs"));
 }
@@ -119,6 +122,8 @@ pub const BYTE_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/byte-writer.schema.bin"));
 pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
+pub const SELF_NOTIFY_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/self-notify-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
@@ -175,6 +180,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
         compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
+        compiled!("self_notify.v1", self_notify_v1_capnp::self_notify::Client, SELF_NOTIFY_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
