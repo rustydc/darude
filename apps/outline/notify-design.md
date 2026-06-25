@@ -44,10 +44,11 @@ interface OutlineV1 {
 
   # --- durable notify: "wake me when there are changes" -------------------
   # `triggerToken` is a SturdyRef the CALLER minted for a Trigger it owns
-  # (caller-side: bootstrap.saveSubObject("trigger.v1", objectId)). The bridge
-  # persists it; on a coalesced change it restore()s the token — waking the
-  # caller — and fires the Trigger. Drop the returned Watch (or sever) to stop
-  # and delete the persisted token. (require: read)
+  # (caller-side: saver.save("trigger.v1", objectId)). The bridge persists it;
+  # on a coalesced change it fires the token via its Deliver cap
+  # (deliver.deliver(token, payload)) — the platform restores it, waking the
+  # caller, and calls Trigger.trigger(). Drop the returned Watch (or sever) to
+  # stop and delete the persisted token. (require: read)
   watch @7 (req :WatchRequest) -> (watch :Watch);
 
   # --- live notify: low-latency while both ends are awake -----------------
@@ -94,12 +95,14 @@ and the consumer dedupes by `(documentId, at)`. Cheap and correct.
 ## The durable flow — exact call trace
 
 **Subscribe (consumer = an agent grain):**
-1. Consumer owns a `Trigger` sub-object and `provides: restorable.v1`, with
-   `restore("outline-watch") -> that Trigger`.
-2. `token = bootstrap.saveSubObject("trigger.v1", "outline-watch")` — broker
-   mints a SturdyRef row `(provider = consumer grain, interface, objectId)`;
-   parent_cap_id is bound to the consumer's Saver grant, so sever revokes it.
-   The token is **plain bytes** (no live cap crosses).
+1. Consumer `provides: restorable.v1` and `requires: saver.v1`. It owns a
+   `Trigger` sub-object named by opaque bytes (`objectId = "outline-watch"`),
+   with `restore("outline-watch") -> that Trigger`.
+2. `token = saver.save("trigger.v1", "outline-watch")` — the broker mints a
+   SturdyRef row `(provider = consumer, interface = "trigger.v1", objectId)`;
+   `parent_cap_id` is the consumer's Saver grant, so severing it revokes every
+   token it minted. The token is **plain bytes — no live cap crosses** (this is
+   why it's `Saver`, not `Persistent.save()`; see "Persistent vs Saver" below).
 3. `watch = outline.watch({ triggerToken: token, sinceMillis: lastCursor,
    collectionId })`.
 4. Bridge persists `(watchId, token, sinceMillis, collectionId)` in **`run/`**
@@ -111,14 +114,19 @@ and the consumer dedupes by `(documentId, at)`. Cheap and correct.
 5. The bridge watches Outline's events (poll `events.list` since its own
    last-seen cursor on a short timer, or tail the collab websocket). It
    **coalesces**: a per-watch `pending` flag, debounced ~2–5 s.
-6. For each watch whose scope matched new events and isn't already `pending`:
-   `cap = bootstrap.restore(token)` → the platform routes to the **consumer's**
-   `restorable.restore("outline-watch")`, **waking the consumer grain** if
-   hibernated, and returns the live Trigger wrapped in a caretaker (audit +
-   sever still apply).
-7. `cap.trigger({ object: [("kind", "outline.changed"),
-   ("nextCursor", uint <newMillis>), ("collectionId", text)] })`. **Edge-
-   triggered** — just "you have changes up to N," no per-event payload.
+6. For each watch whose scope matched new events and isn't already `pending`,
+   the bridge calls its **`Deliver`** cap (held via `requires: deliver.v1`):
+   `deliver.deliver(token, payload)`. **The bridge never touches restore/wake.**
+   Internally the platform (`triggers::deliver` → `restore_for_fire`) does a
+   privileged SturdyRef lookup (sever-checked), builds a `LazyProvider` that
+   **wakes the consumer grain** and reconstitutes the Trigger via the consumer's
+   `restorable.restore("outline-watch")`, wraps it in a caretaker (audit + sever
+   apply), and calls `Trigger.trigger(payload)` on it.
+7. `payload = { object: [("kind", "outline.changed"),
+   ("nextCursor", uint <newMillis>), ("collectionId", text)] }`. **Edge-
+   triggered** — just "you have changes up to N," no per-event payload. If
+   `deliver` returns `delivered = false` (token unknown / severed / consumer
+   can't reconstitute), the bridge drops the watch.
 8. Consumer's Trigger handler fires on wake → it calls
    `outline.changesSince({ sinceMillis: itsCursor })`, drains the real changes,
    advances its cursor, clears nothing on the bridge (the bridge clears
@@ -126,7 +134,29 @@ and the consumer dedupes by `(documentId, at)`. Cheap and correct.
    interval).
 
 **Teardown:** drop the `Watch` cap → bridge deletes the `run/` row. Defensive:
-if `restore(token)` fails K times (consumer gone/severed), drop the watch.
+if `deliver` returns `false` K times (consumer gone/severed), drop the watch.
+
+## `Persistent` vs `Saver` — why the consumer uses `Saver`
+
+darude has two ways to mint a SturdyRef, for opposite directions:
+
+- **`Persistent.save()`** (`schemas/persistent.capnp`; interfaces opt in with
+  `extends(Persistent)`) — for persisting a cap you **hold** (a *foreign* object
+  you received through the membrane). The `GenericCaretaker` intercepts `save()`
+  and mints a ref to that whole object, no per-interface plumbing. A live cap
+  already crossed; you're saving the wrapper.
+- **`Saver.save(interface, objectId)`** (`schemas/saver.capnp`, `requires:
+  saver.v1`) — for minting a ref to one of your **own** sub-objects. Your own
+  caps are *local* — there's no caretaker on them to intercept `save()` — so this
+  is the explicit broker endpoint, and `objectId` names the thing (reconstituted
+  later via your `restorable.v1`). **No live cap crosses; only bytes.**
+
+The watch flow is the own-sub-object case: the consumer persists a ref to *its
+own* Trigger and hands the source opaque bytes. That can't be `Persistent.save()`
+(the Trigger is the consumer's local server object — nothing membrane-wrapped to
+call `.save()` on), and `Saver`'s "no live cap crosses" is exactly what makes the
+token clean to stash and hibernation-proof. So: consumer → `Saver`; a grain
+saving a cap it *received* → `Persistent.save()`.
 
 ## Coalescing is mandatory, not optional
 
@@ -151,24 +181,50 @@ well inside that window.
 ## Manifest / requires implications
 
 - **outline grain**: `outline.v1` gains `changesSince`/`watch`/`listen` (all
-  `read`). The bridge needs `BootstrapApi.restore` — confirm the runtime exposes
-  `restore`/`saveSubObject` to a grain process (restorable.capnp says "any grain
-  calls `BootstrapApi.restore(token)`", so it's ambient on the bootstrap surface
-  — verify `darude-runtime` hands the bridge that handle).
-- **consumer grain** (not ours): must `provides: restorable.v1`, hold a `Saver`
-  (or the `saveSubObject` bootstrap method), and implement a `Trigger` whose
-  `restore` re-vends it. That's the agent author's side, not the Outline port.
+  `read`), and the manifest declares **`requires: deliver.v1`**. The platform
+  vends `Deliver` directly (the resolver synthesizes `DeliverImpl`,
+  `supervisor.rs:3537`) — no other grain has to offer it. The bridge just calls
+  `deliver.deliver(token, payload)`; restore + wake + caretaker are the
+  platform's job.
+- **consumer grain** (not ours): `provides: restorable.v1`, `requires: saver.v1`,
+  and implements a `Trigger` whose `restore(objectId)` re-vends it. The agent
+  author's side, not the Outline port.
+
+## Prerequisite: auto-grant for the platform-vended caps
+
+`requires: deliver.v1` resolves only if a **grant row** exists for the grain —
+the resolver loops over `list_capabilities_for_subject` keyed by the `requires`
+logical name and uses `cap.id` as the `authority_cap_id` (the sever/audit
+handle). Today **only `spawn.v1` is auto-granted at install** (`grant_spawn_caps`,
+`install.rs:539`, which `continue`s on anything else); `schedule`/`saver`/
+`deliver` have resolver support but **no auto-grant**, and **no shipped manifest
+uses them** — this whole path is built but not yet exercised. So before `watch`
+works, generalize `grant_spawn_caps` → a `grant_platform_caps` that auto-grants
+the platform interfaces, with per-interface scope:
+- `spawn.v1` → sibling-scoped (unchanged — dangerous on its own),
+- `saver.v1` / `deliver.v1` / `schedule.v1` → **unscoped** (safe: inert without
+  tokens; the real authority is in the tokens, which require consumer consent to
+  obtain and are severable via the consumer's Saver grant).
+
+Outline would be the **first consumer** of the trigger/saver path — lighting up a
+dormant subsystem, so expect first-use rough edges.
 
 ## Open questions for review
 
-1. **Token store**: hand-rolled `run/` table in the bridge, or is a
-   platform-managed "event watch" registry worth adding to the broker (parallel
-   to `scheduled_trigger`, but edge- not time-driven)? Hand-rolled is less code
-   now; a registry would let the platform GC orphaned watches centrally.
-2. **Detection**: poll `events.list` (simple, ~1–5 s granularity, no extra
+1. **Auto-grant scope** (see prerequisite above): `saver.v1`/`deliver.v1`
+   unscoped from the manifest, or behind an explicit admin grant? Unscoped makes
+   `watch` "just work"; admin-gated is more conservative but breaks the
+   self-serve manifest.
+2. **First-consumer risk**: wire the dormant trigger/saver path straight into
+   Outline, or prove it on a throwaway `cap-echo`-style grain first?
+3. **Token store**: hand-rolled `run/` table in the bridge, or a platform-managed
+   "event watch" registry in the broker (parallel to `scheduled_trigger`, but
+   edge- not time-driven)? Hand-rolled is less code now; a registry would let the
+   platform GC orphaned watches centrally.
+4. **Detection**: poll `events.list` (simple, ~1–5 s granularity, no extra
    connection) vs. tail the collab websocket (instant, but a second long-lived
    connection in the grain). Start with polling; the cursor makes it lossless
    regardless.
-3. **`changesSince` without `watch`** is independently useful (an agent that
-   just polls on its own schedule). Ship `changesSince` first; `watch`/`listen`
-   can follow.
+5. **`changesSince` without `watch`** is independently useful (an agent that
+   just polls on its own schedule), and has **no `deliver.v1`/auto-grant
+   dependency**. Ship `changesSince` first; `watch`/`listen` follow.
