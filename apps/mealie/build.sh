@@ -34,9 +34,10 @@ command -v umoci  >/dev/null || { echo "build: need umoci"; exit 1; }
 command -v x86_64-linux-musl-gcc >/dev/null \
   || { echo "build: need musl-tools (x86_64-linux-musl-gcc)"; exit 1; }
 
-echo "build: compiling mealie-bridge ($T)…"
+echo "build: compiling mealie-bridge + mealie-sso ($T)…"
 rustup target add "$T" >/dev/null 2>&1 || true
-( cd "$ROOT/platformd-rs" && cargo build --release --target "$T" -p darude-mealie-bridge )
+( cd "$ROOT/platformd-rs" \
+    && cargo build --release --target "$T" -p darude-mealie-bridge -p darude-mealie-sso )
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
@@ -48,12 +49,14 @@ echo "build: unpacking base rootfs…"
 umoci unpack --rootless --image "$TMP/oci:base" "$TMP/bundle"
 R="$TMP/bundle/rootfs"
 
-echo "build: dropping in mealie-bridge + start.sh…"
-# The capnp bridge (mealie.v1) and the in-grain launcher. /darude is a
-# darude-owned path, separate from Mealie's /app, so we never clobber the
-# upstream tree.
+echo "build: dropping in mealie-bridge + mealie-sso + start.sh…"
+# The capnp bridge (mealie.v1), the UI SSO shim, and the in-grain launcher.
+# /darude is a darude-owned path, separate from Mealie's /app, so we never
+# clobber the upstream tree.
 install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/mealie-bridge" \
   "$R/darude/bin/mealie-bridge"
+install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/mealie-sso" \
+  "$R/darude/bin/mealie-sso"
 install -D -m 0755 "$HERE/start.sh" "$R/darude/start.sh"
 
 echo "build: repacking → $OUT…"

@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd ../.. && pwd)"
 
-echo "mealie-test: building darude-mealie-bridge…"
-( cd "$ROOT/platformd-rs" && cargo build -p darude-mealie-bridge )
+echo "mealie-test: building darude-mealie-bridge + darude-mealie-sso…"
+( cd "$ROOT/platformd-rs" && cargo build -p darude-mealie-bridge -p darude-mealie-sso )
 
 echo "mealie-test: OK"

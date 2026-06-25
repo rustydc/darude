@@ -9,36 +9,38 @@
 #      datastore is part of the grain). The image rootfs is overlay-
 #      ephemeral, so we point Mealie's data dir at /darude/state, which
 #      persists across hibernation.
-#   2. mealie-bridge serves session.sock for capnp mealie.v1. It
-#      authenticates to Mealie as ONE household account via a Bearer
-#      token (MEALIE_USERNAME / MEALIE_PASSWORD, seeded below; the bridge
-#      logs in, caches the token, re-mints on 401). Launched LAST, after
-#      Mealie is serving, so session.sock appearing IS the platform's
+#   2. mealie-sso binds $DARUDE_HTTP_SOCKET and reverse-proxies the human
+#      web UI to Caddy, injecting the household Bearer on /api and stamping
+#      the Nuxt SPA's auth cookie — so the UI auto-authenticates from the
+#      shell, no Mealie login page. (We don't declare `port:` in the
+#      manifest precisely so we can bind http.sock ourselves here.)
+#   3. mealie-bridge serves session.sock for capnp mealie.v1, as the same
+#      ONE household account (MEALIE_USERNAME / MEALIE_PASSWORD, seeded
+#      below). Launched LAST; session.sock appearing IS the platform's
 #      readiness signal.
-#
-# HTTP ingress is the platform's job: the manifest declares `port: 9000`,
-# so the static ingress bridge binds $DARUDE_HTTP_SOCKET and forwards to
-# Mealie's Caddy — no socat, no /sbin/ip.
 #
 # Authority: no platform secrets. EGRESS is a feature — Mealie's httpx
 # honors the HTTPS_PROXY the supervisor injects, so importRecipeUrl /
 # recipe-image fetches ride the per-grain forward proxy (allowlist +
-# SSRF block + audit). The bridge itself talks only loopback (no_proxy).
+# SSRF block + audit). The shim + bridge talk only loopback (no_proxy).
 
 set -e
 
 STATE=/darude/state
 DATA="$STATE/mealie"
 BRIDGE=/darude/bin/mealie-bridge
+SSO=/darude/bin/mealie-sso
 
 if [ -z "${DARUDE_HTTP_SOCKET:-}" ]; then
   echo "mealie: DARUDE_HTTP_SOCKET not set" >&2
   exit 1
 fi
-if [ ! -x "$BRIDGE" ]; then
-  echo "mealie: bridge binary missing at $BRIDGE. Run apps/mealie/build.sh." >&2
-  exit 1
-fi
+for bin in "$BRIDGE" "$SSO"; do
+  if [ ! -x "$bin" ]; then
+    echo "mealie: binary missing at $bin. Run apps/mealie/build.sh." >&2
+    exit 1
+  fi
+done
 if [ ! -x /app/run.sh ]; then
   echo "mealie: upstream Mealie entrypoint missing at /app/run.sh — bad image." >&2
   exit 1
@@ -92,14 +94,21 @@ for _ in $(seq 1 240); do
   sleep 0.5
 done
 
-# --- 2. launch mealie-bridge (binds $DARUDE_SESSION_SOCKET) ---
+# --- 2. launch mealie-sso (binds $DARUDE_HTTP_SOCKET, the human UI) ---
+# It logs into Mealie at startup; Mealie is already serving (waited above),
+# so the login succeeds before it begins accepting UI traffic.
+export MEALIE_UPSTREAM="127.0.0.1:9000"
+"$SSO" &
+SSO_PID=$!
+
+# --- 3. launch mealie-bridge (binds $DARUDE_SESSION_SOCKET, the agent API) ---
 "$BRIDGE" &
 BRIDGE_PID=$!
 
-echo "mealie: up and serving (mealie=$MEALIE_PID bridge=$BRIDGE_PID) on :9000" >&2
+echo "mealie: up and serving (mealie=$MEALIE_PID sso=$SSO_PID bridge=$BRIDGE_PID) on :9000" >&2
 
 cleanup() {
-  kill $MEALIE_PID $BRIDGE_PID 2>/dev/null || true
+  kill $MEALIE_PID $SSO_PID $BRIDGE_PID 2>/dev/null || true
 }
 # A platform-delivered SIGTERM (hibernation, shutdown) must end in exit 0
 # so the platform doesn't read it as an unclean stop.
@@ -111,4 +120,4 @@ on_term() {
 trap on_term TERM INT
 trap cleanup EXIT
 
-wait -n $MEALIE_PID $BRIDGE_PID
+wait -n $MEALIE_PID $SSO_PID $BRIDGE_PID

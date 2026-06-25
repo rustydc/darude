@@ -32,14 +32,13 @@ version: 2.8.0
 # the grant's rights. Per-call attribution still lives in the darude
 # audit log (every call crosses a caretaker).
 #
-# STATUS: target artifact. The bridge (the mealie.v1 capnp surface) is
-# complete and compiles. Live run needs the runsc + skopeo image-tier
-# rollout docs/isolation-tiers.md tracks, plus the image staged by
-# ./build.sh. Two things to verify on first live boot, called out in
-# README.md: (1) Mealie's data dir / SQLite persistence path under
-# /darude/state, and (2) the no-login-page SSO for the *human* UI — the
-# capnp/agent surface is done; the human UI currently logs in once with
-# the household account (an in-grain auth shim is the remaining step).
+# STATUS: target artifact. The bridge (mealie.v1) and the mealie-sso shim
+# (no-login-page UI) are complete and compile. Live run needs the runsc +
+# skopeo image-tier rollout docs/isolation-tiers.md tracks, plus the image
+# staged by ./build.sh. Things to verify on first live boot, called out in
+# README.md: (1) Mealie's data dir / SQLite persistence under /darude/state,
+# and (2) that stamping the `mealie.access_token` cookie boots the Nuxt SPA
+# logged-in (the /api auth injection is frontend-independent regardless).
 
 # Packaging: a self-contained OCI image (runtime: image), built
 # daemonlessly by ./build.sh (skopeo + umoci, FROM the upstream Mealie
@@ -48,15 +47,18 @@ version: 2.8.0
 # and drop in two static artifacts: the mealie-bridge binary and
 # start.sh. No host /usr is bound.
 #
-# Networking: Mealie's Caddy serves the SPA + /api on 127.0.0.1:9000. We
-# declare `port: 9000`, so the platform runs the grain behind the static
-# ingress bridge that binds $DARUDE_HTTP_SOCKET and forwards to it.
+# Networking + SSO: Mealie's Caddy serves the SPA + /api on
+# 127.0.0.1:9000. We do NOT declare `port:` (which would make the platform
+# bind $DARUDE_HTTP_SOCKET with a dumb passthrough); instead the grain
+# binds it itself via the `mealie-sso` shim, a tiny reverse proxy that
+# injects the household Bearer token on /api and stamps the Nuxt SPA's
+# auth cookie — so the human web UI auto-authenticates from the shell with
+# no Mealie login page. start.sh launches it after Mealie is up.
 runtime:
   type: image
   image: "darude.local/mealie"
   archive: "img.tar"
   command: ["/bin/bash", "/darude/start.sh"]
-  port: 9000
 
 # Mealie's upstream entrypoint drops from uid 0 to the bundled `abc`
 # user (uid 911) and chowns its data dir on boot. A grain starts as uid 0

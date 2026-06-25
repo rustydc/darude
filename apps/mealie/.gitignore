@@ -1,7 +1,8 @@
 # Self-contained OCI image staged by build.sh (skopeo + umoci).
 img.tar
 
-# Static bridge binary copied next to the Dockerfile by build.sh just
-# before a docker-based build (build.sh itself installs straight into the
-# unpacked rootfs, but the Dockerfile path drops it here).
+# Static binaries copied next to the Dockerfile by build.sh just before a
+# docker-based build (build.sh itself installs straight into the unpacked
+# rootfs, but the Dockerfile path drops them here).
 mealie-bridge
+mealie-sso
