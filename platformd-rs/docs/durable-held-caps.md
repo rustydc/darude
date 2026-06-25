@@ -274,8 +274,13 @@ to receive the notification — passing under both bwrap and gVisor (runsc).
   join).
 - **Caretaker** (`generic_caretaker.rs`). `handle_save` records the saved_cap
   (direct = `immediate`); `handle_captured_save` forwards `save()` to the
-  provider and records its returned policy; `handle_forget` (direct) +
-  captured/forget dispatch.
+  provider for its **objectId** (recreate key) and **mints the SturdyRef
+  platform-side** (`mint_sturdy_ref(provider, interface, objectId, owner=
+  provider, parent=offer)`) — so a Sink needs **no `Saver`**, it just returns
+  recreate bytes; `handle_forget` (direct) + captured/forget dispatch.
+- **Trigger is `Persistent`.** `trigger-v1.capnp` has `Trigger
+  extends(Persistent)`, so a `trigger::Client` dispatches `save`/`forget` to the
+  Sink — required for the captured-save forward to reach the Sink's Trigger.
 - **Durable wrapper** (`triggers.rs`). `DurableTriggerHook` — the cap a Source
   holds and *calls*; `trigger()` routes through `fire_durable` (policy →
   DeliverNow / Defer / Hold); `forget()` drops both rows. `drain_durable`
@@ -287,11 +292,21 @@ to receive the notification — passing under both bwrap and gVisor (runsc).
 - **Delivery sweeps** (supervisor). The schedule sweep routes
   `DURABLE_DRAIN_METHOD` rows through `drain_durable`; `mark_ready` drains
   piggyback pending for the waking target.
+- **Consumers.** *Source side:* `outline.watch`/`changesSince`/`Watch.stop`
+  (`apps/outline-bridge`) — receives a Trigger, saves it, polls + fires it.
+  *Sink side:* `basic-chat` (`apps/basic-chat/src/notify.rs`) — a generic
+  `self_notify.v1` mint tool (`notifyMe(memo, wake) -> Trigger`) the LLM calls
+  to mint a memo-carrying `SelfTrigger`; it hands the resulting cap-ref to any
+  sink (e.g. `outline.watch`), and `restorable.v1` rebuilds it on wake to
+  re-enter a chat turn. The Sink needs no `Saver` (see caretaker above).
 
 Resolved open questions: #1 (1a chosen), #2 (dedicated `saved_caps` table), #3
-(wakeup policy). Still open: #4 (handshake bloat / lazy re-vend), #5 (first
-consumer), and the crash-without-`forget` backstops under "leak backstops"
-(cascade-sever-on-uninstall / failure-count TTL — not yet implemented).
+(wakeup policy), #5 (first consumer — `outline.watch` source side +
+`basic-chat` sink side). Still open: #4 (handshake bloat / lazy re-vend) and
+the crash-without-`forget` backstops under "leak backstops"
+(cascade-sever-on-uninstall / failure-count TTL — not yet implemented). A live
+end-to-end (booted LLM + Outline) is the remaining validation; the RPC wiring
+is compile-verified and the restore-to-grain path is gVisor-smoked.
 
 ## Sizing
 
