@@ -295,6 +295,44 @@ impl GenericCaretakerHook {
         Promise::ok(())
     }
 
+    /// Persistent.forget(token): delete the sturdy_refs row this caller
+    /// owns, ending the token's durable lifetime. Authorized by ownership
+    /// (the grain that saved it) — `forget_sturdy_ref` is the gate.
+    /// Idempotent: an unknown / already-forgotten / not-owned token is a
+    /// no-op success, so a crash-retry is safe. `forget()` returns nothing,
+    /// so the empty result builder is left as-is.
+    fn handle_forget(&self, params: Box<dyn ParamsHook>) -> Promise<(), Error> {
+        if self.inner.broker.is_severed(&self.inner.capability_id) {
+            return Promise::err(Error::failed(format!(
+                "forget: capability {} has been revoked",
+                self.inner.capability_id
+            )));
+        }
+        use darude_wire::persistent_capnp::persistent::forget_params;
+        let token = {
+            let read = (|| -> Result<String, Error> {
+                let p = params.get()?;
+                let typed: forget_params::Reader = p.get_as()?;
+                let bytes = typed.get_token()?;
+                std::str::from_utf8(bytes)
+                    .map(|s| s.to_string())
+                    .map_err(|e| Error::failed(format!("forget: token not utf8: {e}")))
+            })();
+            match read {
+                Ok(t) => t,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        match self
+            .inner
+            .broker
+            .forget_sturdy_ref(&token, &self.inner.subject_id)
+        {
+            Ok(_) => Promise::ok(()),
+            Err(e) => Promise::err(Error::failed(format!("forget: {e}"))),
+        }
+    }
+
     /// Taggable.withTag(tag) -> Capability — a platform delegation-
     /// tagging primitive, NOT a provider call. Mints a broker
     /// tagged-child cap (parent = this caretaker) and returns a
@@ -627,6 +665,17 @@ impl ClientHook for GenericCaretakerHook {
             && self.inner.provider.captured.is_none()
         {
             return self.handle_save(results);
+        }
+        // Persistent.forget (method 1): the explicit end of a token's
+        // durable lifetime. Delete the sturdy_refs row iff the caller owns
+        // it. Same captured/non-captured split as save: a CAPTURED cap
+        // (saved via the provider's own save()) forwards forget() to the
+        // provider; a direct caretaker forgets in-broker here.
+        if interface_id == persistent_type_id()
+            && method_id == 1
+            && self.inner.provider.captured.is_none()
+        {
+            return self.handle_forget(params);
         }
         // Taggable.withTag — platform delegation tagging, handled
         // here (not forwarded) for any wrapped interface, captured or
@@ -1836,6 +1885,63 @@ mod tests {
                 .unwrap()
                 .to_vec();
             assert!(!token.is_empty(), "in-broker save() should mint a sturdyref token");
+        });
+    }
+
+    #[test]
+    fn direct_caretaker_forget_deletes_the_token() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let provider = LazyProvider::direct(
+                "llm-grain",
+                "llm.chat.v1",
+                Rc::new(NoopStarter),
+                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                PrincipalKey::anonymous(),
+                Vec::new(),
+            );
+            let hook = GenericCaretaker {
+                broker: broker.clone(),
+                capability_id: root.clone(),
+                subject_id: "alice".into(),
+                session_id: Some("sess".into()),
+                interface: "llm.chat.v1".into(),
+                provider,
+                wrap_cache: RefCell::new(HashMap::new()),
+            }
+            .into_client_hook();
+            let cap: persistent::Client = FromClientHook::new(hook);
+            // save() mints a token...
+            let token = cap
+                .save_request()
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_token()
+                .unwrap()
+                .to_vec();
+            let token_str = std::str::from_utf8(&token).unwrap().to_string();
+            assert!(
+                broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_some(),
+                "token should be restorable before forget"
+            );
+            // ...and forget() deletes it.
+            let mut req = cap.forget_request();
+            req.get().set_token(&token);
+            req.send().promise.await.unwrap();
+            assert!(
+                broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_none(),
+                "token should be gone after forget"
+            );
         });
     }
 

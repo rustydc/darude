@@ -829,6 +829,25 @@ impl Broker {
         Ok(Some(row))
     }
 
+    /// Forget (delete) a SturdyRef the requesting subject owns. The
+    /// explicit end of a token's durable lifetime (`Persistent.forget`).
+    /// Returns `true` if a row was deleted, `false` if there was nothing
+    /// to delete (unknown / already-forgotten token) or the requester is
+    /// not the owner. **Idempotent** — a redundant forget is a no-op, not
+    /// an error, so a crash-retry is safe. Ownership is per-instance, the
+    /// same check `restore_sturdy_ref` applies.
+    pub fn forget_sturdy_ref(&self, token: &str, requesting_subject: &str) -> Result<bool> {
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(false) };
+        if row.owner_subject != requesting_subject {
+            return Ok(false);
+        }
+        let token = row.token;
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute("DELETE FROM sturdy_refs WHERE token = ?1", params![token])?)
+        })?;
+        Ok(n > 0)
+    }
+
     /// Record a scheduled trigger: fire `token` (a saved-Trigger
     /// SturdyRef) with `payload` at `fire_at` epoch millis, repeating
     /// every `repeat_ms` if set. `owner_subject` is the scheduling
@@ -1278,6 +1297,25 @@ mod tests {
         let b = fresh();
         let r = b.restore_sturdy_ref("nope", "owner").unwrap();
         assert!(r.is_none());
+    }
+
+    #[test]
+    fn forget_deletes_for_owner_and_is_idempotent() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "owner", Some(&parent))
+            .unwrap();
+        // A non-owner can't forget it.
+        assert!(!b.forget_sturdy_ref(&token, "mallory").unwrap());
+        assert!(b.restore_sturdy_ref(&token, "owner").unwrap().is_some());
+        // The owner forgets it: deleted, and no longer restorable.
+        assert!(b.forget_sturdy_ref(&token, "owner").unwrap());
+        assert!(b.restore_sturdy_ref(&token, "owner").unwrap().is_none());
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+        // Idempotent: forgetting again (or an unknown token) is a no-op, not an error.
+        assert!(!b.forget_sturdy_ref(&token, "owner").unwrap());
+        assert!(!b.forget_sturdy_ref("never-existed", "owner").unwrap());
     }
 
     #[test]
