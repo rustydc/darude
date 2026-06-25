@@ -72,6 +72,21 @@ pub struct SavedCapRow {
     pub created_at: i64,
 }
 
+/// What `route_saved_cap_fire` tells the caller to do after coalescing a fire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FireAction {
+    /// Wake + deliver now (immediate, or the first fire of a debounce/digest
+    /// burst is handled via Defer, so this is the immediate path).
+    DeliverNow,
+    /// Schedule a drain at `fire_at`; `repeat_ms` set => periodic (digest).
+    Defer { fire_at: i64, repeat_ms: Option<i64> },
+    /// Do nothing now — a drain is already pending, or piggyback waits for
+    /// the holder's next handshake.
+    Hold,
+    /// (holder, token) isn't a registered saved cap.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditInput {
     pub caretaker_id: String,
@@ -963,6 +978,57 @@ impl Broker {
         })
     }
 
+    /// Apply the saved-cap's wakeup policy to a fire. Always coalesces the
+    /// payload into `pending_payload` (latest wins), then returns what the
+    /// caller should do. State is the pending-emptiness, not a wall clock,
+    /// so a burst schedules ONE drain on its first fire and coalesces the
+    /// rest. The caller (durable wrapper) acts on the action: DeliverNow =
+    /// take_pending + restore + fire; Defer = schedule a drain; Hold =
+    /// nothing (a drain is already pending, or piggyback waits for handshake).
+    pub fn route_saved_cap_fire(
+        &self,
+        holder: &str,
+        token: &str,
+        payload: &[u8],
+        now: i64,
+    ) -> Result<FireAction> {
+        let Some(before) = self.db.with(|c| -> Result<Option<SavedCapRow>> {
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+            )?;
+            let mut q = stmt.query(params![holder, token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(Self::map_saved_cap(r)?)),
+                None => Ok(None),
+            }
+        })?
+        else {
+            return Ok(FireAction::Unknown);
+        };
+        let was_pending = before.pending_payload.is_some();
+        // Coalesce the payload.
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE saved_caps SET pending_payload = ?3
+                 WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token, payload],
+            )?;
+            Ok(())
+        })?;
+        let interval = before.policy_interval_ms.unwrap_or(0);
+        Ok(match before.policy_kind.as_str() {
+            "piggyback" => FireAction::Hold,
+            "debounce" if was_pending => FireAction::Hold,
+            "debounce" => FireAction::Defer { fire_at: now + interval, repeat_ms: None },
+            "digest" if was_pending => FireAction::Hold,
+            "digest" => FireAction::Defer { fire_at: now + interval, repeat_ms: Some(interval) },
+            // "immediate" and any unknown kind deliver synchronously.
+            _ => FireAction::DeliverNow,
+        })
+    }
+
     /// Drop a holder's saved cap (on Persistent.forget, or when the
     /// underlying sturdy_ref is gone). Idempotent.
     pub fn delete_saved_cap(&self, holder: &str, token: &str) -> Result<()> {
@@ -1496,6 +1562,48 @@ mod tests {
         assert_eq!(caps.len(), 1);
         assert_eq!(caps[0].token, "tokB");
         assert_eq!(caps[0].policy_interval_ms, Some(300_000));
+    }
+
+    #[test]
+    fn route_fire_applies_each_wakeup_policy() {
+        let b = fresh();
+        let p = b"cursor";
+
+        // immediate -> deliver synchronously every fire.
+        b.record_saved_cap("h", "imm", "immediate", None).unwrap();
+        assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1000).unwrap(), FireAction::DeliverNow);
+        assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1100).unwrap(), FireAction::DeliverNow);
+
+        // piggyback -> never wake; just coalesce.
+        b.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+        assert_eq!(b.route_saved_cap_fire("h", "pig", p, 1000).unwrap(), FireAction::Hold);
+
+        // debounce -> first fire of a burst schedules a one-shot drain;
+        // subsequent fires coalesce (Hold); after a drain, the next burst
+        // schedules again.
+        b.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+        assert_eq!(
+            b.route_saved_cap_fire("h", "deb", p, 1_000).unwrap(),
+            FireAction::Defer { fire_at: 301_000, repeat_ms: None }
+        );
+        assert_eq!(b.route_saved_cap_fire("h", "deb", p, 1_500).unwrap(), FireAction::Hold);
+        // a drain clears pending...
+        assert_eq!(b.take_saved_cap_pending("h", "deb").unwrap().as_deref(), Some(&p[..]));
+        // ...so the next fire opens a new window.
+        assert_eq!(
+            b.route_saved_cap_fire("h", "deb", p, 5_000).unwrap(),
+            FireAction::Defer { fire_at: 305_000, repeat_ms: None }
+        );
+
+        // digest -> like debounce but periodic (repeat_ms set).
+        b.record_saved_cap("h", "dig", "digest", Some(86_400_000)).unwrap();
+        assert_eq!(
+            b.route_saved_cap_fire("h", "dig", p, 0).unwrap(),
+            FireAction::Defer { fire_at: 86_400_000, repeat_ms: Some(86_400_000) }
+        );
+
+        // unregistered (holder, token).
+        assert_eq!(b.route_saved_cap_fire("h", "nope", p, 0).unwrap(), FireAction::Unknown);
     }
 
     #[test]
