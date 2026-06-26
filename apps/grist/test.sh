@@ -44,13 +44,14 @@ for p in "$PWD"/patches/*.patch; do
 done
 
 # 3. python env for the data engine (grist's sandbox requirements).
-#    Reference bin/python3, not a bare bin/python: actions/setup-python's
-#    interpreter creates a venv with bin/python3 (+ bin/python3.11) but NOT a
-#    bare bin/python symlink, so the old bin/python reference hit ENOENT on CI
-#    (exit 127) — and the guard below never matched, rebuilding the venv every
-#    run. bin/python3 is the canonical venv interpreter and always present.
+#    PY is an ABSOLUTE path: step 4 runs the interpreter after `cd`-ing into
+#    grist's sandbox dir, and SRC/VENV are relative (to apps/grist), so a
+#    relative interpreter path resolves against the wrong cwd there and fails
+#    with "No such file or directory" (exit 127). That — not a missing
+#    interpreter — was the engine-tests break; pip above worked only because
+#    it runs before the cd. $PWD is apps/grist here (set by the cd on line 21).
 VENV="$SRC/.venv-test"
-PY="$VENV/bin/python3"
+PY="$PWD/$VENV/bin/python3"
 if [ ! -x "$PY" ]; then
   echo "grist-test: creating venv + installing sandbox deps (slow first time)..."
   python3 -m venv "$VENV"
