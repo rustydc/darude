@@ -116,13 +116,24 @@ impl trigger::Server for SelfTrigger {
         params: trigger::TriggerParams,
         _results: trigger::TriggerResults,
     ) -> Promise<(), Error> {
-        let value = pry!(darude_runtime::trigger::read_trigger_value(pry!(pry!(params.get())
-            .get_payload()))
-        .map_err(|e| Error::failed(format!("self-trigger: read payload: {e}"))));
+        // A batch of pokes (length-1 today; Stage 2 fills it per inbox). Decode
+        // each and re-enter once per poke.
+        let values = pry!((|| -> Result<Vec<Value>, Error> {
+            let mut out = Vec::new();
+            for tv in params.get()?.get_payloads()?.iter() {
+                out.push(
+                    darude_runtime::trigger::read_trigger_value(tv)
+                        .map_err(|e| Error::failed(format!("self-trigger: read payload: {e}")))?,
+                );
+            }
+            Ok(out)
+        })());
         let memo_id = self.memo_id.clone();
         let fire = self.fire.clone();
         Promise::from_future(async move {
-            fire.fire(memo_id, value).await;
+            for value in values {
+                fire.fire(memo_id.clone(), value).await;
+            }
             Ok(())
         })
     }
@@ -275,7 +286,7 @@ mod tests {
 
             // trigger() re-enters via SelfFire with the memo_id + payload.
             let mut treq = callback.trigger_request();
-            treq.get().init_payload().set_text("cursor-42");
+            treq.get().init_payloads(1).get(0).set_text("cursor-42");
             treq.send().promise.await.unwrap();
             let fired = log.borrow();
             assert_eq!(fired.len(), 1);
@@ -311,7 +322,7 @@ mod tests {
             let resp = req.send().promise.await.unwrap();
             let cap: trigger::Client = resp.get().unwrap().get_cap().get_as_capability().unwrap();
             let mut treq = cap.trigger_request();
-            treq.get().init_payload().set_text("x");
+            treq.get().init_payloads(1).get(0).set_text("x");
             treq.send().promise.await.unwrap();
             assert_eq!(log.borrow()[0].0, "m-1");
         });

@@ -81,15 +81,18 @@ struct TriggerValue {
 # being saved inherits Persistent's default methods (which error), so this is
 # backward-compatible for triggers that are only ever fired live.
 interface Trigger extends(Persistent) {
-  # Fire-and-forget. `payload` is the open-ended metadata, possibly
-  # carrying caps; the receiver decides what to do with it (launch a
-  # script, ask an agent, surface a notification). Any type/routing
-  # discriminator a receiver needs lives inside the payload itself.
+  # Fire-and-forget, now BATCH-capable. `payloads` is a list of pokes
+  # delivered in one call: the platform coalesces a Sink's pending pokes
+  # (across all the watches sharing an inbox) and hands them over together,
+  # so the receiver does one re-entry for the whole batch rather than one per
+  # poke (docs/durable-held-caps.md — "batch the poke summaries"). A live
+  # single fire is just a 1-element list. Each element is the open-ended
+  # metadata for one poke (a cursor, a change summary); the receiver drains
+  # specifics via the source's own `changesSince`.
   #
-  # Returns nothing: this is a notification, not a request/response. A
-  # caller wanting a result puts a callback cap in `payload` and waits
-  # for the receiver to call back through it. As with ChangeListener,
-  # capnp-rpc serialises concurrent calls FIFO per cap, so a receiver
-  # sees triggers in send order.
-  trigger @0 (payload :TriggerValue) -> ();
+  # Returns nothing: a notification, not a request/response. A caller wanting
+  # a result puts a callback cap in a payload and waits for the receiver to
+  # call back. capnp-rpc serialises concurrent calls FIFO per cap, so a
+  # receiver sees batches in send order.
+  trigger @0 (payloads :List(TriggerValue)) -> ();
 }

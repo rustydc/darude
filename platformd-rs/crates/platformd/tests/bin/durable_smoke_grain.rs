@@ -48,16 +48,23 @@ impl trigger::Server for RecordingTrigger {
         params: trigger::TriggerParams,
         _results: trigger::TriggerResults,
     ) -> Promise<(), capnp::Error> {
-        let text = (|| -> Result<String, capnp::Error> {
+        // Record each poke in the batch (length-1 today).
+        let texts = (|| -> Result<Vec<String>, capnp::Error> {
             let p = params.get()?;
-            match p.get_payload()?.which()? {
-                trigger_value::Which::Text(t) => Ok(t?.to_str()?.to_string()),
-                _ => Ok("<non-text>".to_string()),
+            let mut out = Vec::new();
+            for tv in p.get_payloads()?.iter() {
+                out.push(match tv.which()? {
+                    trigger_value::Which::Text(t) => t?.to_str()?.to_string(),
+                    _ => "<non-text>".to_string(),
+                });
             }
+            Ok(out)
         })();
-        match text {
-            Ok(t) => {
-                append_state("notified.txt", &t);
+        match texts {
+            Ok(ts) => {
+                for t in ts {
+                    append_state("notified.txt", &t);
+                }
                 Promise::ok(())
             }
             Err(e) => Promise::err(e),

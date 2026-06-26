@@ -727,7 +727,7 @@ async fn poll_loop(inner: Rc<Inner>, watches: Watches, run_dir: Rc<std::path::Pa
                 continue;
             }
             let mut req = job.fire.trigger_request();
-            build_change_payload(req.get().init_payload(), next);
+            build_change_payload(req.get().init_payloads(1).get(0), next);
             if let Err(e) = req.send().promise.await {
                 tracing::warn!(token = %job.token, "fire watch trigger: {e}");
                 continue;

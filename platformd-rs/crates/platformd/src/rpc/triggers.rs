@@ -110,7 +110,7 @@ pub async fn restore_for_fire(
 /// reconstruct or accept the call. Fire-and-forget on success.
 pub async fn deliver(
     token: &str,
-    payload: &Value,
+    payloads: &[Value],
     db: &Db,
     broker: &Arc<Broker>,
     sessions: Rc<SessionPool>,
@@ -121,7 +121,10 @@ pub async fn deliver(
     };
     let client: trigger::Client = FromClientHook::new(hook);
     let mut req = client.trigger_request();
-    darude_runtime::trigger::build_trigger_value(req.get().init_payload(), payload)?;
+    let mut list = req.get().init_payloads(payloads.len() as u32);
+    for (i, p) in payloads.iter().enumerate() {
+        darude_runtime::trigger::build_trigger_value(list.reborrow().get(i as u32), p)?;
+    }
     match req.send().promise.await {
         Ok(_) => Ok(true),
         Err(e) => {
@@ -149,7 +152,8 @@ pub async fn invoke_saved(
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<bool> {
     let Some(method) = method else {
-        return deliver(token, params, db, broker, sessions, starter).await;
+        // Legacy trigger.v1 row: one payload -> a 1-element batch.
+        return deliver(token, std::slice::from_ref(params), db, broker, sessions, starter).await;
     };
     let Some(row) = broker.restore_sturdy_ref_privileged(token)? else {
         return Ok(false);
@@ -189,13 +193,30 @@ pub async fn invoke_saved(
     }
 }
 
-/// Decode a serialized TriggerValue payload (as stored in saved_caps /
-/// scheduled_triggers) back to a runtime `Value`.
+/// Decode a single serialized TriggerValue payload (legacy schedule.v1 rows,
+/// which carry one value) back to a runtime `Value`.
 fn decode_trigger_payload(bytes: &[u8]) -> Result<Value> {
     use darude_wire::trigger_v1_capnp::trigger_value;
     let reader = capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new())?;
     let tv: trigger_value::Reader = reader.get_root()?;
     darude_runtime::trigger::read_trigger_value(tv).map_err(|e| anyhow!("decode payload: {e}"))
+}
+
+/// Decode a serialized batch payload (a `trigger.v1.trigger` params message,
+/// root = the `payloads` list) back to a `Vec<Value>` — the durable-held-cap
+/// pending/scheduled format. The list is length-1 today (one poke per fire);
+/// inbox-keyed delivery (Stage 2) is what fills it with multiple.
+fn decode_trigger_payloads(bytes: &[u8]) -> Result<Vec<Value>> {
+    let reader = capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new())?;
+    let params: trigger::trigger_params::Reader = reader.get_root()?;
+    let mut out = Vec::new();
+    for tv in params.get_payloads()?.iter() {
+        out.push(
+            darude_runtime::trigger::read_trigger_value(tv)
+                .map_err(|e| anyhow!("decode payloads: {e}"))?,
+        );
+    }
+    Ok(out)
 }
 
 /// Fire a durable held cap through its wakeup policy (docs/durable-held-
@@ -244,12 +265,12 @@ pub async fn fire_durable(
         }
         FireAction::DeliverNow => {
             // Drain the coalesced pending (falling back to this payload if a
-            // concurrent drain already took it), decode, and deliver.
+            // concurrent drain already took it), decode the batch, and deliver.
             let bytes = broker
                 .take_saved_cap_pending(holder, token)?
                 .unwrap_or_else(|| payload.to_vec());
-            let value = decode_trigger_payload(&bytes)?;
-            deliver(token, &value, db, broker, sessions, starter).await
+            let values = decode_trigger_payloads(&bytes)?;
+            deliver(token, &values, db, broker, sessions, starter).await
         }
     }
 }
@@ -283,10 +304,10 @@ fn persistent_type_id() -> u64 {
 /// survive deferred delivery — the caps go stale once the calling grain
 /// hibernates — so durable notifications carry plain metadata (a cursor);
 /// this is the same constraint the scheduled-trigger path already has.
-fn serialize_trigger_payload(payload: trigger_value::Reader) -> Result<Vec<u8>> {
+fn serialize_trigger_payloads(params: trigger::trigger_params::Reader) -> Result<Vec<u8>> {
     let mut msg = capnp::message::Builder::new_default();
-    msg.set_root(payload)
-        .map_err(|e| anyhow!("serialize trigger payload: {e}"))?;
+    msg.set_root(params)
+        .map_err(|e| anyhow!("serialize trigger payloads: {e}"))?;
     Ok(capnp::serialize::write_message_to_words(&msg))
 }
 
@@ -358,13 +379,14 @@ impl DurableTriggerHook {
         DurableTriggerHook { inner: self.inner.clone() }
     }
 
-    /// trigger.v1 `trigger(payload)`: serialize + route through the policy.
+    /// trigger.v1 `trigger(payloads)`: serialize the batch + route through the
+    /// policy.
     fn handle_trigger(&self, params: Box<dyn ParamsHook>) -> Promise<(), Error> {
         let payload = {
             let read = (|| -> Result<Vec<u8>, Error> {
                 let p = params.get()?;
                 let typed: trigger::trigger_params::Reader = p.get_as()?;
-                serialize_trigger_payload(typed.get_payload()?)
+                serialize_trigger_payloads(typed)
                     .map_err(|e| Error::failed(format!("durable trigger: {e}")))
             })();
             match read {
@@ -555,8 +577,8 @@ pub async fn drain_durable(
     }
     match broker.take_saved_cap_pending(holder, token)? {
         Some(bytes) => {
-            let value = decode_trigger_payload(&bytes)?;
-            deliver(token, &value, db, broker, sessions, starter).await
+            let values = decode_trigger_payloads(&bytes)?;
+            deliver(token, &values, db, broker, sessions, starter).await
         }
         // Nothing pending this period — alive, nothing to deliver (the row
         // re-arms if it's a digest, or is deleted if it was a one-shot).
@@ -612,7 +634,8 @@ impl deliver::Server for DeliverImpl {
         let sessions = self.sessions.clone();
         let starter = self.starter.clone();
         Promise::from_future(async move {
-            let delivered = deliver(&token, &payload, &db, &broker, sessions, starter)
+            // deliver.v1 carries one payload -> a 1-element trigger batch.
+            let delivered = deliver(&token, std::slice::from_ref(&payload), &db, &broker, sessions, starter)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("deliver: {e}")))?;
             results.get().set_delivered(delivered);
@@ -731,7 +754,7 @@ mod tests {
             );
             let client: trigger::Client = FromClientHook::new(hook);
             let mut req = client.trigger_request();
-            req.get().init_payload().set_text("cursor-1");
+            req.get().init_payloads(1).get(0).set_text("cursor-1");
             req.send().promise.await.expect("durable trigger() must succeed");
 
             // Debounce -> a deferred drain was scheduled (no synchronous wake).
@@ -809,7 +832,12 @@ mod tests {
             ) -> Promise<(), Error> {
                 let text = (|| -> Result<String, Error> {
                     let p = params.get()?;
-                    match p.get_payload()?.which()? {
+                    // Record the first poke's text (the batch is length-1 here).
+                    let payloads = p.get_payloads()?;
+                    if payloads.is_empty() {
+                        return Ok(String::new());
+                    }
+                    match payloads.get(0).which()? {
                         trigger_value::Which::Text(t) => Ok(t?.to_str()?.to_string()),
                         _ => Ok(String::new()),
                     }
@@ -908,10 +936,12 @@ mod tests {
                 .unwrap();
             broker.record_saved_cap("holder", &token, "immediate", None).unwrap();
 
-            // Serialize a TriggerValue { text } and fire.
+            // Serialize a trigger batch (root = TriggerParams { payloads }) with
+            // one text poke — the durable pending/scheduled format.
             let payload = {
                 let mut msg = capnp::message::Builder::new_default();
-                msg.init_root::<trigger_value::Builder>().set_text("changed!");
+                let params = msg.init_root::<trigger::trigger_params::Builder>();
+                params.init_payloads(1).get(0).set_text("changed!");
                 capnp::serialize::write_message_to_words(&msg)
             };
             let delivered = fire_durable(

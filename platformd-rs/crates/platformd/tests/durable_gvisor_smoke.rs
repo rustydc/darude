@@ -239,9 +239,11 @@ fn durable_gvisor_smoke() {
 
         // Fire: restore_for_fire must WAKE the hibernated grain and deliver.
         let payload = {
-            use darude_wire::trigger_v1_capnp::trigger_value;
+            use darude_wire::trigger_v1_capnp::trigger;
+            // Durable pending/scheduled format: root = TriggerParams { payloads }.
             let mut msg = capnp::message::Builder::new_default();
-            msg.init_root::<trigger_value::Builder>().set_text("hello-durable");
+            let params = msg.init_root::<trigger::trigger_params::Builder>();
+            params.init_payloads(1).get(0).set_text("hello-durable");
             capnp::serialize::write_message_to_words(&msg)
         };
         let now = std::time::SystemTime::now()
