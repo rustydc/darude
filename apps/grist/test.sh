@@ -44,16 +44,22 @@ for p in "$PWD"/patches/*.patch; do
 done
 
 # 3. python env for the data engine (grist's sandbox requirements).
+#    Reference bin/python3, not a bare bin/python: actions/setup-python's
+#    interpreter creates a venv with bin/python3 (+ bin/python3.11) but NOT a
+#    bare bin/python symlink, so the old bin/python reference hit ENOENT on CI
+#    (exit 127) — and the guard below never matched, rebuilding the venv every
+#    run. bin/python3 is the canonical venv interpreter and always present.
 VENV="$SRC/.venv-test"
-if [ ! -x "$VENV/bin/python" ]; then
+PY="$VENV/bin/python3"
+if [ ! -x "$PY" ]; then
   echo "grist-test: creating venv + installing sandbox deps (slow first time)..."
   python3 -m venv "$VENV"
-  "$VENV/bin/pip" install --quiet --upgrade pip
-  "$VENV/bin/pip" install --quiet -r "$SRC/sandbox/requirements.txt"
+  "$PY" -m pip install --quiet --upgrade pip
+  "$PY" -m pip install --quiet -r "$SRC/sandbox/requirements.txt"
 fi
 
 # 4. run the CALL data-engine tests.
 echo "grist-test: running CALL() data-engine tests..."
-( cd "$SRC/sandbox/grist" && "$VENV/bin/python" -m unittest test_tool_calls -v )
+( cd "$SRC/sandbox/grist" && "$PY" -m unittest test_tool_calls -v )
 
 echo "grist-test: OK"
