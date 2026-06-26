@@ -137,6 +137,14 @@ NEED_INITDB=0
 # The userns tier maps PG_UID back to the grain's real uid on disk, so it must
 # NOT be chowned — skip it there.
 if [ "$PG_METHOD" = "setpriv" ]; then
+  # $STATE is a bind mount whose mode follows the host dir's (created by
+  # platformd with `0777 & ~umask`); under a tight platformd umask it lands
+  # 0700 root:root. Postgres runs as uid 999 and must TRAVERSE $STATE to reach
+  # pgdata/ and pg-run/, so without the search bit initdb fails with `could not
+  # access directory ".../pgdata": Permission denied` before it ever looks at
+  # pgdata's own perms. Grant traverse-only (711, no listing) regardless of the
+  # grain's umask. Safe: the sandbox is the boundary, uid 999 the only other uid.
+  chmod 711 "$STATE" 2>/dev/null || true
   chmod 700 "$PGDATA" 2>/dev/null || true
   chown -R "$PG_UID:$PG_GID" "$PGDATA" "$PGSOCK" 2>/dev/null || true
 fi

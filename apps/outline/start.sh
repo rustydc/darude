@@ -89,6 +89,15 @@ mkdir -p "$STATE" "$PGSOCK" "$PGDATA"
 NEED_INITDB=0
 [ -s "$PGDATA/PG_VERSION" ] || NEED_INITDB=1
 if [ "$PG_METHOD" = "setpriv" ]; then
+  # $STATE is a bind mount whose mode follows the host dir's (created by
+  # platformd with `0777 & ~umask`); under a tight platformd umask it lands
+  # 0700 root:root. But Postgres runs as uid 999, which must TRAVERSE $STATE to
+  # reach pgdata/ and pg-run/ inside it — without the search bit, initdb fails
+  # with `could not access directory ".../pgdata": Permission denied` before it
+  # ever looks at pgdata's own (correct) perms. Grant traverse-only (711, not
+  # 755 — no listing) regardless of the grain's umask. Safe: the sandbox is the
+  # boundary and uid 999 is the only other uid in it.
+  chmod 711 "$STATE" 2>/dev/null || true
   chmod 700 "$PGDATA" 2>/dev/null || true
   # PGSOCK is owned by uid 999 (Postgres) but the uid-0 Outline/migrate process
   # must traverse it to reach the 0777 socket; keep it world-traversable
