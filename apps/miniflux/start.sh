@@ -137,14 +137,6 @@ NEED_INITDB=0
 # The userns tier maps PG_UID back to the grain's real uid on disk, so it must
 # NOT be chowned — skip it there.
 if [ "$PG_METHOD" = "setpriv" ]; then
-  # $STATE is a bind mount whose mode follows the host dir's (created by
-  # platformd with `0777 & ~umask`); under a tight platformd umask it lands
-  # 0700 root:root. Postgres runs as uid 999 and must TRAVERSE $STATE to reach
-  # pgdata/ and pg-run/, so without the search bit initdb fails with `could not
-  # access directory ".../pgdata": Permission denied` before it ever looks at
-  # pgdata's own perms. Grant traverse-only (711, no listing) regardless of the
-  # grain's umask. Safe: the sandbox is the boundary, uid 999 the only other uid.
-  chmod 711 "$STATE" 2>/dev/null || true
   chmod 700 "$PGDATA" 2>/dev/null || true
   chown -R "$PG_UID:$PG_GID" "$PGDATA" "$PGSOCK" 2>/dev/null || true
 fi
@@ -238,6 +230,14 @@ echo "miniflux: up and serving (pg=$PG_PID miniflux=$MINIFLUX_PID bridge=$BRIDGE
 # down.
 cleanup() {
   pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  # Normalize ownership back to the grain's root uid (uid 0) on clean shutdown.
+  # When we dropped Postgres to uid 999, its data dir is owned by 999 — under a
+  # rootless range-mapped userns that's a host SUB-uid the platform's own uid
+  # can't read, which would break the state-template seal/export and per-instance
+  # clone (both run as platformd, outside the userns). Resetting to uid 0 (= the
+  # platform uid on the host) keeps the at-rest state readable/cloneable; the
+  # next boot re-applies the uid-999 chown. Idempotent; no-op when not dropping.
+  [ "$PG_METHOD" = setpriv ] && chown -R 0:0 "$PGDATA" "$PGSOCK" 2>/dev/null || true
   kill $MINIFLUX_PID $BRIDGE_PID $PG_PID 2>/dev/null || true
 }
 # A platform-delivered SIGTERM (hibernation, template-build stop) must end in
