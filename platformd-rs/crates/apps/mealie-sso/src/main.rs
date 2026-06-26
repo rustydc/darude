@@ -1,0 +1,338 @@
+// Mealie SSO shim — the grain's HTTP entrypoint that makes Mealie's web
+// UI auto-authenticate from the darude shell, with no Mealie login page.
+//
+// The problem: Mealie's frontend is a Nuxt SPA that holds its JWT
+// client-side and shows a login page until it finds one. There's no
+// trusted-header hook (unlike the patched memos/miniflux), and the
+// upstream Python/Vue image isn't rebuilt from source here. So instead
+// of patching Mealie, this shim sits in front of Mealie's Caddy and
+// turns every accessor into the one household account:
+//
+//   1. At boot it logs in once as the household account (the same
+//      MEALIE_USERNAME / MEALIE_PASSWORD the bridge uses) and holds the
+//      Bearer token.
+//   2. It binds the grain's $DARUDE_HTTP_SOCKET and reverse-proxies
+//      every request to Mealie's Caddy on 127.0.0.1:9000.
+//   3. On `/api/*` requests it injects `Authorization: Bearer <token>`
+//      (overriding whatever the browser sent) — so the API is always
+//      authenticated regardless of what the SPA holds. This half is
+//      completely independent of Mealie's frontend internals.
+//   4. On every response it sets the cookie the Nuxt SPA reads its token
+//      from — `mealie.access_token` (the AUTH_TOKEN constant in Mealie's
+//      nuxt.config). The browser then boots straight into the app, no
+//      login page. The SPA's own /api calls carry that token; step 3
+//      re-stamps a fresh one anyway, so a stale cookie never matters.
+//
+// WHO may reach the grain is still the darude shell's job (the platform
+// reverse proxy gates access and injects identity upstream of us); this
+// shim only fixes the identity *inside* the grain — exactly the role the
+// DARUDE_PROXY_USER pin plays for miniflux. Single-account by design:
+// you, your partner, and any bound agent all land on the one household
+// and co-edit the same shopping lists.
+//
+// Token lifetime: start.sh sets TOKEN_TIME high (default 30 days), so the
+// boot token is effectively long-lived; hibernation / restart re-logs-in.
+
+use anyhow::{anyhow, Result};
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::Service as _;
+
+const DEFAULT_BASE: &str = "http://127.0.0.1:9000";
+const DEFAULT_UPSTREAM: &str = "127.0.0.1:9000";
+const DEFAULT_USER: &str = "changeme@example.com";
+const DEFAULT_PASSWORD: &str = "MyPassword";
+// The cookie Mealie's Nuxt SPA reads its access token from
+// (frontend/nuxt.config.ts: `const AUTH_TOKEN = "mealie.access_token"`).
+const AUTH_COOKIE: &str = "mealie.access_token";
+
+struct AppState {
+    /// "127.0.0.1:9000" — Mealie's Caddy.
+    upstream: String,
+    /// Precomputed `Bearer <token>` for /api/* injection.
+    bearer: HeaderValue,
+    /// Precomputed `mealie.access_token=<token>; ...` for the SPA.
+    set_cookie: HeaderValue,
+}
+
+#[derive(Deserialize)]
+struct WireToken {
+    access_token: String,
+}
+
+/// Log in as the household account, retrying while Mealie warms up (first
+/// boot runs migrations + creates the default user before /api/auth/token
+/// will succeed).
+async fn login(base: &str, user: &str, pass: &str) -> Result<String> {
+    // no_proxy(): loopback to Mealie; the per-grain HTTPS_PROXY is for
+    // Mealie's own recipe-scraping egress, never us.
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let mut last = String::new();
+    for attempt in 0..60 {
+        match http
+            .post(format!("{base}/api/auth/token"))
+            .form(&[("username", user), ("password", pass)])
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(resp) => match resp.json::<WireToken>().await {
+                Ok(t) => return Ok(t.access_token),
+                Err(e) => last = format!("parse: {e}"),
+            },
+            Err(e) => last = e.to_string(),
+        }
+        if attempt == 0 {
+            tracing::info!("mealie-sso: waiting for Mealie to accept login…");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err(anyhow!(
+        "mealie-sso: could not log in after retries: {last}"
+    ))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let http_sock = std::env::var("DARUDE_HTTP_SOCKET")
+        .map_err(|_| anyhow!("mealie-sso: DARUDE_HTTP_SOCKET not set"))?;
+    let base = std::env::var("MEALIE_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
+    let upstream =
+        std::env::var("MEALIE_UPSTREAM").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string());
+    let user = std::env::var("MEALIE_USERNAME").unwrap_or_else(|_| DEFAULT_USER.to_string());
+    let pass = std::env::var("MEALIE_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_string());
+
+    let token = login(&base, &user, &pass).await?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|e| anyhow!("mealie-sso: bad token for header: {e}"))?;
+    // Not HttpOnly: the SPA's JS reads this cookie. SameSite=Lax is enough
+    // — the grain is same-origin behind the platform proxy.
+    let set_cookie = HeaderValue::from_str(&format!("{AUTH_COOKIE}={token}; Path=/; SameSite=Lax"))
+        .map_err(|e| anyhow!("mealie-sso: bad cookie value: {e}"))?;
+    let state = Arc::new(AppState {
+        upstream,
+        bearer,
+        set_cookie,
+    });
+
+    let app = Router::new().fallback(proxy).with_state(state);
+
+    // Bind the grain's http.sock (clear any stale socket first). Binding it
+    // is the platform's ingress contract; its appearance is also a readiness
+    // signal. Mealie is already up (start.sh waited on :9000 before us), so
+    // the login above succeeded before we start serving.
+    //
+    // axum::serve only accepts a TcpListener, so we serve the UnixListener
+    // by hand — the upstream axum "unix domain socket" recipe: accept, wrap
+    // the router as a hyper service, and serve each connection with upgrades
+    // (so websockets pass through).
+    let _ = std::fs::remove_file(&http_sock);
+    let listener = tokio::net::UnixListener::bind(&http_sock)
+        .map_err(|e| anyhow!("mealie-sso: bind {http_sock}: {e}"))?;
+    tracing::info!(sock = %http_sock, "mealie-sso: serving");
+    let mut make_service = app.into_make_service();
+    loop {
+        let (socket, _addr) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("mealie-sso: accept failed: {e}");
+                continue;
+            }
+        };
+        // IntoMakeService is always ready and infallible; yields a Router clone.
+        let tower_service = match make_service.call(&socket).await {
+            Ok(s) => s,
+            Err(e) => match e {},
+        };
+        tokio::spawn(async move {
+            let io = TokioIo::new(socket);
+            let hyper_service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                tower_service.clone().call(req)
+            });
+            if let Err(e) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(io, hyper_service)
+                .await
+            {
+                tracing::debug!("mealie-sso: connection ended: {e}");
+            }
+        });
+    }
+}
+
+/// Reverse-proxy every request to Mealie's Caddy, injecting the household
+/// Bearer on /api/* and stamping the SPA's auth cookie on the response.
+async fn proxy(State(st): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map(|x| x.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let is_api = path.starts_with("/api/");
+
+    // Build the upstream request headers: copy the client's, then override
+    // Authorization on /api with our household token (drop the client's
+    // first so it can't shadow ours).
+    let mut out_headers = req.headers().clone();
+    if is_api {
+        out_headers.remove(header::AUTHORIZATION);
+        out_headers.insert(header::AUTHORIZATION, st.bearer.clone());
+    }
+
+    let result = if is_websocket_upgrade(req.headers()) {
+        proxy_ws(&st, &pq, req, out_headers).await
+    } else {
+        proxy_http(&st, &pq, req, out_headers).await
+    };
+
+    match result {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::warn!("mealie-sso: proxy error: {e}");
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(format!("mealie-sso: {e}")))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }
+    }
+}
+
+/// Plain HTTP request: open a fresh upstream connection, forward, stream
+/// the response back, and append the SPA auth cookie.
+async fn proxy_http(
+    st: &AppState,
+    pq: &str,
+    req: Request<Body>,
+    out_headers: HeaderMap,
+) -> Result<Response> {
+    let stream = tokio::net::TcpStream::connect(&st.upstream).await?;
+    let io = TokioIo::new(stream);
+    let (mut send, conn) = hyper::client::conn::http1::handshake(io).await?;
+    // Keep the connection task alive for the streamed response body.
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let (parts, body) = req.into_parts();
+    let mut out_req = Request::builder().method(parts.method).uri(pq);
+    for (k, v) in out_headers.iter() {
+        out_req = out_req.header(k, v);
+    }
+    if !out_headers.contains_key(header::HOST) {
+        out_req = out_req.header(header::HOST, "localhost");
+    }
+    let out_req = out_req.body(body)?;
+
+    let upstream = send.send_request(out_req).await?;
+    let (mut parts, upstream_body) = upstream.into_parts();
+    // Stamp the cookie the SPA reads its token from, so it boots logged-in.
+    // append (not insert) to coexist with any Set-Cookie Mealie sent.
+    parts
+        .headers
+        .append(header::SET_COOKIE, st.set_cookie.clone());
+    Ok(Response::from_parts(parts, Body::new(upstream_body)))
+}
+
+/// WebSocket-aware path: forward the upgrade and, once both sides agree,
+/// splice the raw bytes. Mirrors the platform's own grain proxy. Mealie
+/// may use websockets for realtime; this keeps the shim transparent.
+async fn proxy_ws(
+    st: &AppState,
+    pq: &str,
+    mut req: Request<Body>,
+    out_headers: HeaderMap,
+) -> Result<Response> {
+    let client_upgrade = req
+        .extensions_mut()
+        .remove::<hyper::upgrade::OnUpgrade>()
+        .ok_or_else(|| anyhow!("no OnUpgrade on incoming request"))?;
+    let method = req.method().clone();
+
+    let stream = tokio::net::TcpStream::connect(&st.upstream).await?;
+    let io = TokioIo::new(stream);
+    let (mut send, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let mut out_req = Request::builder().method(method).uri(pq);
+    for (k, v) in out_headers.iter() {
+        out_req = out_req.header(k, v);
+    }
+    if !out_headers.contains_key(header::HOST) {
+        out_req = out_req.header(header::HOST, "localhost");
+    }
+    let out_req = out_req.body(Body::empty())?;
+
+    let upstream_resp = send.send_request(out_req).await?;
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        // Upstream declined the upgrade — forward its response straight through.
+        let (_p, body) = upstream_resp.into_parts();
+        let mut builder = Response::builder().status(status);
+        for (k, v) in resp_headers.iter() {
+            builder = builder.header(k, v);
+        }
+        return Ok(builder.body(Body::new(body))?);
+    }
+
+    let upstream_upgrade = hyper::upgrade::on(upstream_resp);
+    tokio::spawn(async move {
+        let (client_up, upstream_up) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("mealie-sso: ws upgrade join failed: {e}");
+                return;
+            }
+        };
+        let mut client_io = TokioIo::new(client_up);
+        let mut upstream_io = TokioIo::new(upstream_up);
+        if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await {
+            tracing::debug!("mealie-sso: ws copy ended: {e}");
+        }
+    });
+
+    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (k, v) in resp_headers.iter() {
+        builder = builder.header(k, v);
+    }
+    Ok(builder.body(Body::empty())?)
+}
+
+/// True iff the request is a WebSocket protocol-upgrade (both
+/// `Upgrade: websocket` and a `Connection: upgrade` token).
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let is_ws = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if !is_ws {
+        return false;
+    }
+    headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        .unwrap_or(false)
+}

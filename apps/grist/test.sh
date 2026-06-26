@@ -44,16 +44,23 @@ for p in "$PWD"/patches/*.patch; do
 done
 
 # 3. python env for the data engine (grist's sandbox requirements).
+#    PY is an ABSOLUTE path: step 4 runs the interpreter after `cd`-ing into
+#    grist's sandbox dir, and SRC/VENV are relative (to apps/grist), so a
+#    relative interpreter path resolves against the wrong cwd there and fails
+#    with "No such file or directory" (exit 127). That — not a missing
+#    interpreter — was the engine-tests break; pip above worked only because
+#    it runs before the cd. $PWD is apps/grist here (set by the cd on line 21).
 VENV="$SRC/.venv-test"
-if [ ! -x "$VENV/bin/python" ]; then
+PY="$PWD/$VENV/bin/python3"
+if [ ! -x "$PY" ]; then
   echo "grist-test: creating venv + installing sandbox deps (slow first time)..."
   python3 -m venv "$VENV"
-  "$VENV/bin/pip" install --quiet --upgrade pip
-  "$VENV/bin/pip" install --quiet -r "$SRC/sandbox/requirements.txt"
+  "$PY" -m pip install --quiet --upgrade pip
+  "$PY" -m pip install --quiet -r "$SRC/sandbox/requirements.txt"
 fi
 
 # 4. run the CALL data-engine tests.
 echo "grist-test: running CALL() data-engine tests..."
-( cd "$SRC/sandbox/grist" && "$VENV/bin/python" -m unittest test_tool_calls -v )
+( cd "$SRC/sandbox/grist" && "$PY" -m unittest test_tool_calls -v )
 
 echo "grist-test: OK"

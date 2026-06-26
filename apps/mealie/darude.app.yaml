@@ -1,0 +1,104 @@
+id: mealie
+name: Mealie
+version: 2.8.0
+
+# Mealie (mealie-recipes/mealie) — a self-hosted recipe manager + meal
+# planner with shared shopping lists (https://mealie.io). Packaged as a
+# darude grain: the upstream OCI image (Python/FastAPI backend + Vue SPA
+# behind Caddy, SQLite) + a static Rust bridge that exposes mealie.v1
+# over capnp.
+#
+# Why it's in the catalog — the "shared grocery list" grain:
+#   The headline use case is replacing a shared Google-Keep grocery list.
+#   The grain is ONE Mealie household; you and your partner (and any
+#   bound agent) all act on the same shopping list. Sharing is a darude
+#   cap, not a Mealie ACL — share the grain (web UI co-editing) or offer
+#   the mealie.v1 cap (an agent adds items, checks things off, or expands
+#   "everything for Thursday's chicken parm" onto the list).
+#
+# Egress, a second time over: importRecipeUrl scrapes an arbitrary
+# user/agent-supplied page. Mealie's Python httpx honors the HTTPS_PROXY
+# the supervisor injects, so that fetch rides the per-grain forward proxy
+# (host allowlist, SSRF/metadata block, net.egress audit) — the same
+# egress-as-a-held-capability story as miniflux. `requires.net.egress:
+# true` below is the whole wiring.
+#
+# Auth model (single-account, held token): Mealie has no proxy-trust hook
+# like the patched memos/miniflux, and its Python image isn't rebuilt
+# from source here, so the bridge authenticates as ONE household account
+# via a Bearer token it mints at boot (start.sh seeds MEALIE_USERNAME /
+# MEALIE_PASSWORD; the bridge logs in, caches the token, re-mints on
+# 401). The read/write split is the cap's, enforced in the bridge from
+# the grant's rights. Per-call attribution still lives in the darude
+# audit log (every call crosses a caretaker).
+#
+# STATUS: target artifact. The bridge (mealie.v1) and the mealie-sso shim
+# (no-login-page UI) are complete and compile. Live run needs the runsc +
+# skopeo image-tier rollout docs/isolation-tiers.md tracks, plus the image
+# staged by ./build.sh. Things to verify on first live boot, called out in
+# README.md: (1) Mealie's data dir / SQLite persistence under /darude/state,
+# and (2) that stamping the `mealie.access_token` cookie boots the Nuxt SPA
+# logged-in (the /api auth injection is frontend-independent regardless).
+
+# Packaging: a self-contained OCI image (runtime: image), built
+# daemonlessly by ./build.sh (skopeo + umoci, FROM the upstream Mealie
+# image) — the same toolchain as apps/workspace. We keep the upstream
+# rootfs (so Mealie's own /app/run.sh, Caddy and gunicorn are present)
+# and drop in two static artifacts: the mealie-bridge binary and
+# start.sh. No host /usr is bound.
+#
+# Networking + SSO: Mealie's Caddy serves the SPA + /api on
+# 127.0.0.1:9000. We do NOT declare `port:` (which would make the platform
+# bind $DARUDE_HTTP_SOCKET with a dumb passthrough); instead the grain
+# binds it itself via the `mealie-sso` shim, a tiny reverse proxy that
+# injects the household Bearer token on /api and stamps the Nuxt SPA's
+# auth cookie — so the human web UI auto-authenticates from the shell with
+# no Mealie login page. start.sh launches it after Mealie is up.
+runtime:
+  type: image
+  image: "darude.local/mealie"
+  archive: "img.tar"
+  command: ["/bin/bash", "/darude/start.sh"]
+
+# Mealie's upstream entrypoint drops from uid 0 to the bundled `abc`
+# user (uid 911) and chowns its data dir on boot. A grain starts as uid 0
+# with an empty capability set, so grant exactly the three the drop +
+# chown need. Under gVisor the sandbox is the security boundary, so these
+# only let the grain switch uids / reown files WITHIN its own sandbox.
+caps:
+  - CAP_SETUID
+  - CAP_SETGID
+  - CAP_CHOWN
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: mealie.v1
+    # read  → list/get shopping lists + items, search/get recipes.
+    # write → create/delete lists, add/update/check/delete items, add a
+    #         recipe's ingredients to a list, import a recipe by URL.
+    # The bridge enforces this split; the grant's rights select it.
+    rights: [read, write]
+
+requires:
+  net:
+    # importRecipeUrl fetches arbitrary user/agent-supplied pages, so it
+    # can't be pinned to a host list — stays `true` (any host). Still
+    # proxied: SSRF/metadata targets are blocked and every fetch is a
+    # net.egress audit row.
+    egress: true
+
+# Single-household grain: one bundled SQLite DB holds the lists +
+# recipes. State lives under /darude/state; hibernation evicts the whole
+# app cleanly and HTTP wake-on-call brings it back.
+permissions:
+  - owner
+  - edit
+  - view
+
+# Mealie is a Python web app behind Caddy (heavier than a single Go
+# binary). Sleep it after 10 min idle; the next request wakes it.
+hibernate:
+  idle_secs: 600

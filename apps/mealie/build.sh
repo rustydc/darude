@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build the Mealie grain image and stage it to img.tar — the egress-free
+# `archive:` source an Image grain prefers.
+#
+# Daemonless: no docker/podman needed. We pull the upstream Mealie image
+# with skopeo, unpack it, drop in two static artifacts — the mealie-bridge
+# binary and start.sh — and repack with umoci. The same toolchain the rest
+# of the catalog uses (apps/workspace/build.sh, scripts/pack-app-image.sh).
+# This is what lets the image build in a locked-down, daemonless environment.
+#
+# We keep the upstream rootfs intact (Mealie's own /app/run.sh, Caddy and
+# gunicorn launch the app); the manifest `command` runs our /darude/start.sh,
+# which sets the data dir + the bridge's account env, launches /app/run.sh,
+# then launches the bridge.
+#
+# The bridge is built static-musl so it runs in the upstream glibc image
+# without libc matching (same trick as workspace-init). It speaks only
+# loopback HTTP to Mealie, so it needs no TLS backend.
+#
+# Needs: skopeo + umoci, musl-tools (x86_64-linux-musl-gcc) for the static
+# bridge, and network reach to ghcr.io. Overridable: MEALIE_VERSION, BASE, TAG.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+T=x86_64-unknown-linux-musl
+TAG="${TAG:-darude.local/mealie}"
+MEALIE_VERSION="${MEALIE_VERSION:-v2.8.0}"
+BASE="${BASE:-ghcr.io/mealie-recipes/mealie:${MEALIE_VERSION}}"
+OUT="$HERE/img.tar"
+
+command -v skopeo >/dev/null || { echo "build: need skopeo"; exit 1; }
+command -v umoci  >/dev/null || { echo "build: need umoci"; exit 1; }
+command -v x86_64-linux-musl-gcc >/dev/null \
+  || { echo "build: need musl-tools (x86_64-linux-musl-gcc)"; exit 1; }
+
+echo "build: compiling mealie-bridge + mealie-sso ($T)…"
+rustup target add "$T" >/dev/null 2>&1 || true
+( cd "$ROOT/platformd-rs" \
+    && cargo build --release --target "$T" -p darude-mealie-bridge -p darude-mealie-sso )
+
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+
+echo "build: pulling base $BASE (daemonless, skopeo)…"
+skopeo copy --override-os linux --override-arch amd64 \
+  "docker://$BASE" "oci:$TMP/oci:base"
+
+echo "build: unpacking base rootfs…"
+umoci unpack --rootless --image "$TMP/oci:base" "$TMP/bundle"
+R="$TMP/bundle/rootfs"
+
+echo "build: dropping in mealie-bridge + mealie-sso + start.sh…"
+# The capnp bridge (mealie.v1), the UI SSO shim, and the in-grain launcher.
+# /darude is a darude-owned path, separate from Mealie's /app, so we never
+# clobber the upstream tree.
+install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/mealie-bridge" \
+  "$R/darude/bin/mealie-bridge"
+install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/mealie-sso" \
+  "$R/darude/bin/mealie-sso"
+install -D -m 0755 "$HERE/start.sh" "$R/darude/start.sh"
+
+echo "build: repacking → $OUT…"
+umoci repack --image "$TMP/oci:base" "$TMP/bundle"
+rm -f "$OUT"
+skopeo copy "oci:$TMP/oci:base" "oci-archive:$OUT"
+
+DIGEST="$(skopeo inspect "oci-archive:$OUT" 2>/dev/null \
+  | sed -n 's#.*"Digest": *"\(sha256:[a-f0-9]*\)".*#\1#p' | head -1)"
+echo "build: done ($(du -h "$OUT" | cut -f1), $DIGEST)."
+# No digest to pin: darude.app.yaml uses a bare `darude.local/mealie` ref and
+# the platform discovers this archive's digest at launch (a local archive's
+# digest changes every build, so a checked-in pin can't match).
