@@ -183,6 +183,7 @@ fn durable_gvisor_smoke() {
         let pkg = install::install_app(&db, &ws, &app_dir).expect("install");
         let inst =
             install::create_instance(&db, &pkg, &data_dir, Some("smoke"), "main", None)
+                .await
                 .expect("create_instance");
         let id = inst.instance_id.clone();
         let boot_log = inst.state_dir.join("boot.log");
