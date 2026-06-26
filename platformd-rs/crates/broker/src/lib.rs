@@ -996,6 +996,64 @@ impl Broker {
         })
     }
 
+    // --- Inbox-keyed batched delivery (docs/durable-held-caps.md). ---
+    //
+    // An "inbox" is a Sink Trigger sub-object = `(provider_id, object_id)` —
+    // the cap a `notifyMe` returned. A Sink can hand that one cap to several
+    // sources; each source `save()`s it, minting a distinct token, but all the
+    // tokens share the inbox. Coalescing/policy stay per-token (the cap's
+    // save() returns one policy, so an inbox's tokens agree), but DELIVERY
+    // gathers the inbox: when any token drains, it sweeps every token's pending
+    // for the same inbox and delivers them as one batch. The other tokens'
+    // later drains then find nothing pending and no-op.
+
+    /// The inbox `(provider_id, object_id)` a token targets, from its
+    /// sturdy_ref. None if the token is unknown or has no object_id (a
+    /// whole-bootstrap ref, not a sub-object inbox).
+    pub fn inbox_for_token(&self, token: &str) -> Result<Option<(String, String)>> {
+        Ok(self.lookup_sturdy_ref(token)?.and_then(|r| {
+            r.object_id.map(|oid| (r.provider_id, oid))
+        }))
+    }
+
+    /// Take + clear the pending payload of EVERY token in the inbox
+    /// `(provider_id, object_id)`, newest-cap-first, stamping
+    /// `last_delivered_at`. Returns each non-empty pending blob — the caller
+    /// (platformd) decodes + concatenates them into one batch. Empty when
+    /// nothing is pending across the inbox.
+    pub fn take_inbox_pending(
+        &self,
+        provider_id: &str,
+        object_id: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<Vec<Vec<u8>>> {
+            // Gather the inbox's tokens with pending, via the sturdy_ref join.
+            let mut stmt = c.prepare(
+                "SELECT s.holder_id, s.token, s.pending_payload
+                 FROM saved_caps s JOIN sturdy_refs r ON r.token = s.token
+                 WHERE r.provider_id = ?1 AND r.object_id = ?2
+                   AND s.pending_payload IS NOT NULL
+                 ORDER BY s.created_at",
+            )?;
+            let rows: Vec<(String, String, Vec<u8>)> = stmt
+                .query_map(params![provider_id, object_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (holder, token, bytes) in rows {
+                c.execute(
+                    "UPDATE saved_caps SET pending_payload = NULL, last_delivered_at = ?3
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token, now],
+                )?;
+                out.push(bytes);
+            }
+            Ok(out)
+        })
+    }
+
     /// Apply the saved-cap's wakeup policy to a fire. Always coalesces the
     /// payload into `pending_payload` (latest wins), then returns what the
     /// caller should do. State is the pending-emptiness, not a wall clock,
@@ -1653,6 +1711,47 @@ mod tests {
             b.pending_piggyback_for_target("sink").unwrap(),
             vec![("src1".to_string(), t1)]
         );
+    }
+
+    #[test]
+    fn take_inbox_pending_gathers_across_tokens_sharing_an_inbox() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // One inbox: provider "sink", object "inbox-1". Two sources save the
+        // same cap -> two tokens, same (provider, object_id).
+        let t_out = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        let t_mem = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        // A different inbox on the same sink (object "inbox-2").
+        let t_other = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-2"), "sink", Some(&parent))
+            .unwrap();
+        b.record_saved_cap("outline", &t_out, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("outline", &t_other, "debounce", Some(1000)).unwrap();
+
+        // inbox_for_token resolves the (provider, object_id).
+        assert_eq!(
+            b.inbox_for_token(&t_out).unwrap(),
+            Some(("sink".to_string(), "inbox-1".to_string()))
+        );
+
+        // Both sources fire inbox-1; the other inbox has its own pending.
+        b.set_saved_cap_pending("outline", &t_out, b"out-poke").unwrap();
+        b.set_saved_cap_pending("memos", &t_mem, b"mem-poke").unwrap();
+        b.set_saved_cap_pending("outline", &t_other, b"other").unwrap();
+
+        // Draining inbox-1 sweeps BOTH its tokens (ordered by created_at),
+        // leaves inbox-2 alone.
+        let batch = b.take_inbox_pending("sink", "inbox-1").unwrap();
+        assert_eq!(batch, vec![b"out-poke".to_vec(), b"mem-poke".to_vec()]);
+        // A second drain finds nothing (the other token's later drain no-ops).
+        assert!(b.take_inbox_pending("sink", "inbox-1").unwrap().is_empty());
+        // inbox-2 untouched.
+        assert_eq!(b.take_inbox_pending("sink", "inbox-2").unwrap(), vec![b"other".to_vec()]);
     }
 
     #[test]

@@ -35,7 +35,9 @@ use crate::store::{ReminderRow, Store};
 /// (main.rs) over its conversation state; abstracted here so the cap machinery
 /// is testable without the HTTP/LLM stack.
 pub trait SelfFire {
-    fn fire(&self, memo_id: String, payload: Value) -> LocalBoxFuture<'static, ()>;
+    /// Re-enter the chat once for a whole batch of pokes that fired on this
+    /// inbox (one `trigger(List)` call coalesces them per the cap's policy).
+    fn fire(&self, memo_id: String, payloads: Vec<Value>) -> LocalBoxFuture<'static, ()>;
 }
 
 fn now_millis() -> i64 {
@@ -116,8 +118,8 @@ impl trigger::Server for SelfTrigger {
         params: trigger::TriggerParams,
         _results: trigger::TriggerResults,
     ) -> Promise<(), Error> {
-        // A batch of pokes (length-1 today; Stage 2 fills it per inbox). Decode
-        // each and re-enter once per poke.
+        // A batch of pokes gathered across this inbox's tokens (coalesced per
+        // the cap's policy). Decode them all and re-enter the chat once.
         let values = pry!((|| -> Result<Vec<Value>, Error> {
             let mut out = Vec::new();
             for tv in params.get()?.get_payloads()?.iter() {
@@ -131,9 +133,7 @@ impl trigger::Server for SelfTrigger {
         let memo_id = self.memo_id.clone();
         let fire = self.fire.clone();
         Promise::from_future(async move {
-            for value in values {
-                fire.fire(memo_id.clone(), value).await;
-            }
+            fire.fire(memo_id, values).await;
             Ok(())
         })
     }
@@ -214,15 +214,15 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// Records what it was fired with.
+    /// Records the batches it was fired with.
     struct RecordingFire {
-        log: Rc<RefCell<Vec<(String, Value)>>>,
+        log: Rc<RefCell<Vec<(String, Vec<Value>)>>>,
     }
     impl SelfFire for RecordingFire {
-        fn fire(&self, memo_id: String, payload: Value) -> LocalBoxFuture<'static, ()> {
+        fn fire(&self, memo_id: String, payloads: Vec<Value>) -> LocalBoxFuture<'static, ()> {
             let log = self.log.clone();
             Box::pin(async move {
-                log.borrow_mut().push((memo_id, payload));
+                log.borrow_mut().push((memo_id, payloads));
             })
         }
     }
@@ -238,7 +238,7 @@ mod tests {
         assert!(matches!(parse_wake("garbage"), (Kind::Immediate, 0)));
     }
 
-    fn deps() -> (Rc<Store>, Rc<RefCell<Vec<(String, Value)>>>, Rc<dyn SelfFire>) {
+    fn deps() -> (Rc<Store>, Rc<RefCell<Vec<(String, Vec<Value>)>>>, Rc<dyn SelfFire>) {
         let store = Rc::new(Store::open(None).unwrap());
         let log = Rc::new(RefCell::new(Vec::new()));
         let fire: Rc<dyn SelfFire> = Rc::new(RecordingFire { log: log.clone() });
@@ -291,7 +291,46 @@ mod tests {
             let fired = log.borrow();
             assert_eq!(fired.len(), 1);
             assert_eq!(fired[0].0, memo_id);
-            assert!(matches!(&fired[0].1, Value::Text(t) if t == "cursor-42"));
+            assert_eq!(fired[0].1.len(), 1);
+            assert!(matches!(&fired[0].1[0], Value::Text(t) if t == "cursor-42"));
+        });
+    }
+
+    // A trigger carrying a batch of pokes re-enters the chat exactly once,
+    // handing the whole batch to SelfFire (one turn per inbox drain).
+    #[test]
+    fn trigger_batch_fires_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (store, log, fire) = deps();
+            store
+                .insert_reminder(&ReminderRow {
+                    memo_id: "m-batch".into(),
+                    memo: "ping".into(),
+                    wake: "digest:1000".into(),
+                    conversation_id: "c1".into(),
+                    user_id: "u1".into(),
+                    user_name: "Alice".into(),
+                    created_at: 0,
+                })
+                .unwrap();
+            let t: trigger::Client = capnp_rpc::new_client(SelfTrigger {
+                memo_id: "m-batch".into(),
+                store,
+                fire,
+            });
+            let mut treq = t.trigger_request();
+            let mut ps = treq.get().init_payloads(3);
+            ps.reborrow().get(0).set_text("a");
+            ps.reborrow().get(1).set_text("b");
+            ps.reborrow().get(2).set_text("c");
+            treq.send().promise.await.unwrap();
+
+            let fired = log.borrow();
+            assert_eq!(fired.len(), 1, "one fire for the whole batch");
+            assert_eq!(fired[0].0, "m-batch");
+            assert_eq!(fired[0].1.len(), 3, "all three pokes in one batch");
         });
     }
 

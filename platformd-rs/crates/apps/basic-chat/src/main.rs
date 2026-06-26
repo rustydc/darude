@@ -416,7 +416,7 @@ impl AppCtx {
     /// turn and post the reply. Best-effort — a missing reminder/LLM just
     /// leaves the notification in the thread. This is `notify::SelfFire`,
     /// reached via the re-vended/ restored SelfTrigger.
-    async fn run_fired_turn(&self, memo_id: &str, payload: Value) {
+    async fn run_fired_turn(&self, memo_id: &str, payloads: &[Value]) {
         self.ensure_room_loaded();
         let Some(rem) = self.store.get_reminder(memo_id).ok().flatten() else {
             tracing::warn!(memo_id, "fired trigger: no reminder row");
@@ -433,7 +433,7 @@ impl AppCtx {
             .iter()
             .position(|c| c.id == rem.conversation_id)
             .unwrap_or(0);
-        let prompt = format!("[notification] {}\n{}", rem.memo, describe_payload(&payload));
+        let prompt = format!("[notification] {}\n{}", rem.memo, describe_payloads(payloads));
         self.push_message(idx, "user", &rem.user_name, &rem.user_id, &prompt);
         let conv_id = self.room.borrow().conversations[idx].id.clone();
         self.broadcast_message(
@@ -901,11 +901,25 @@ impl notify::SelfFire for ChatFire {
     fn fire(
         &self,
         memo_id: String,
-        payload: Value,
+        payloads: Vec<Value>,
     ) -> futures::future::LocalBoxFuture<'static, ()> {
         let app = self.app.clone();
-        Box::pin(async move { app.run_fired_turn(&memo_id, payload).await })
+        Box::pin(async move { app.run_fired_turn(&memo_id, &payloads).await })
     }
+}
+
+/// Render a batch of coalesced pokes to a short block for the re-entered turn:
+/// one line per poke (deduped), or empty when they carry no metadata. A single
+/// inbox drain hands the whole batch in; the agent drains specifics itself.
+fn describe_payloads(vs: &[Value]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for v in vs {
+        let line = describe_payload(v);
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 /// Render a trigger payload to a short human/LLM-readable line for the

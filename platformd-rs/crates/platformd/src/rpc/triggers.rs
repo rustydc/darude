@@ -219,6 +219,25 @@ fn decode_trigger_payloads(bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Take + merge the pending pokes for `token`'s INBOX into one batch
+/// (docs/durable-held-caps.md — "every fire on the cap, batched per policy").
+/// A token whose ref names a sub-object shares its inbox `(provider, objectId)`
+/// with every other token a Sink handed the same cap to; draining one sweeps
+/// them all, so the delivery carries every source's latest poke in one
+/// `trigger(List)`. The siblings' own later drains then find nothing and no-op.
+/// A token with no objectId (a direct cap) falls back to its own pending.
+fn take_batch(broker: &Arc<Broker>, holder: &str, token: &str) -> Result<Vec<Value>> {
+    let blobs = match broker.inbox_for_token(token)? {
+        Some((provider, object_id)) => broker.take_inbox_pending(&provider, &object_id)?,
+        None => broker.take_saved_cap_pending(holder, token)?.into_iter().collect(),
+    };
+    let mut out = Vec::new();
+    for bytes in blobs {
+        out.extend(decode_trigger_payloads(&bytes)?);
+    }
+    Ok(out)
+}
+
 /// Fire a durable held cap through its wakeup policy (docs/durable-held-
 /// caps.md). Always coalesces `payload` into the saved_cap, then acts on the
 /// `FireAction`:
@@ -264,12 +283,14 @@ pub async fn fire_durable(
             Ok(true)
         }
         FireAction::DeliverNow => {
-            // Drain the coalesced pending (falling back to this payload if a
-            // concurrent drain already took it), decode the batch, and deliver.
-            let bytes = broker
-                .take_saved_cap_pending(holder, token)?
-                .unwrap_or_else(|| payload.to_vec());
-            let values = decode_trigger_payloads(&bytes)?;
+            // Gather + drain the inbox's pending across all its tokens, decode
+            // the merged batch, and deliver it as one trigger(List). Fall back
+            // to this fire's payload if a sibling token's drain already swept
+            // the inbox empty.
+            let mut values = take_batch(broker, holder, token)?;
+            if values.is_empty() {
+                values = decode_trigger_payloads(payload)?;
+            }
             deliver(token, &values, db, broker, sessions, starter).await
         }
     }
@@ -575,14 +596,12 @@ pub async fn drain_durable(
     if !exists {
         return Ok(false);
     }
-    match broker.take_saved_cap_pending(holder, token)? {
-        Some(bytes) => {
-            let values = decode_trigger_payloads(&bytes)?;
-            deliver(token, &values, db, broker, sessions, starter).await
-        }
+    let values = take_batch(broker, holder, token)?;
+    match values.is_empty() {
+        false => deliver(token, &values, db, broker, sessions, starter).await,
         // Nothing pending this period — alive, nothing to deliver (the row
         // re-arms if it's a digest, or is deleted if it was a one-shot).
-        None => Ok(true),
+        true => Ok(true),
     }
 }
 
@@ -731,6 +750,58 @@ mod tests {
                 "h", "tok", &db, &broker, sessions, starter
             ).await.unwrap());
         });
+    }
+
+    // take_batch gathers + decodes the whole inbox: two tokens a Sink handed
+    // the same cap to (same provider+objectId) merge into one payload list, and
+    // a sibling's later drain finds the inbox already swept.
+    #[test]
+    fn take_batch_gathers_and_merges_the_inbox() {
+        let (_db, broker, _sessions, _starter) = deps();
+        // A pending payload for one source, as the durable TriggerParams blob.
+        let blob = |text: &str| {
+            let mut msg = capnp::message::Builder::new_default();
+            let params = msg.init_root::<trigger::trigger_params::Builder>();
+            params.init_payloads(1).get(0).set_text(text);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+        // Two tokens, same inbox (provider "sink", objectId "inbox-1").
+        let parent = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "sink".into(),
+                object_id: "obj".into(),
+                rights: Vec::new(),
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+        let t1 = broker
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        let t2 = broker
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        broker.record_saved_cap("srcA", &t1, "immediate", None).unwrap();
+        broker.record_saved_cap("srcB", &t2, "immediate", None).unwrap();
+        broker.set_saved_cap_pending("srcA", &t1, &blob("cur-A")).unwrap();
+        broker.set_saved_cap_pending("srcB", &t2, &blob("cur-B")).unwrap();
+
+        // Draining either token gathers both sources, ordered by created_at.
+        let got = take_batch(&broker, "srcA", &t1).unwrap();
+        let texts: Vec<String> = got
+            .iter()
+            .map(|v| match v {
+                Value::Text(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(texts, vec!["cur-A".to_string(), "cur-B".to_string()]);
+
+        // The sibling's own later drain finds the inbox already empty.
+        assert!(take_batch(&broker, "srcB", &t2).unwrap().is_empty());
     }
 
     // A trigger() call on the durable wrapper routes through the saved-cap
