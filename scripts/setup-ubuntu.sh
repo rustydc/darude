@@ -59,7 +59,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci x86_64-linux-musl-gcc socat postgres java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -112,6 +112,7 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   capnproto \
   skopeo \
   crun \
+  uidmap \
   musl-tools \
   busybox-static \
   postgresql \

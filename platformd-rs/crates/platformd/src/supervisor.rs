@@ -1120,10 +1120,53 @@ impl Supervisor {
             cgroups_path = ?spec.cgroups_path, "gvisor: runsc launch"
         );
 
-        let cfg = build_oci_config(&spec);
+        let mut cfg = build_oci_config(&spec);
+        // Multi-uid grains: a grain that declares CAP_SETUID does so to drop a
+        // bundled server to a *second* uid (the manifest's self-service caps are
+        // exactly the privilege-drop set — e.g. Postgres at uid 999). Under
+        // rootless runsc the default single-uid map leaves that second uid
+        // unmapped, so the gofer can't `chown` host-backed state to it and
+        // `initdb` fails with EACCES. Give these grains a range-mapped userns
+        // (via /etc/subuid delegation + newuidmap, which runsc honors from the
+        // spec) instead of the `--rootless` single-uid map. Root platformd needs
+        // none of this — its gofer is real root and can reown freely — so this
+        // only applies on the rootless (non-root) path.
+        let mut flag_rootless = rootless;
+        let needs_uid_range = rootless && caps.iter().any(|c| c == "CAP_SETUID");
+        if needs_uid_range {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            let name = username_for_uid(uid);
+            let (sub_uid_base, sub_uid_count) = resolve_subid_range(
+                "/etc/subuid", "DARUDE_SUBUID_BASE", "DARUDE_SUBUID_COUNT", uid, name.as_deref(),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "instance {}: grain declares CAP_SETUID (drops to a second uid) but no \
+                     /etc/subuid range is delegated to uid {uid}. Add `<user>:100000:65536` to \
+                     /etc/subuid and /etc/subgid and install the uidmap package (newuidmap/\
+                     newgidmap), or run platformd as root.",
+                    row.id
+                )
+            })?;
+            let (sub_gid_base, sub_gid_count) = resolve_subid_range(
+                "/etc/subgid", "DARUDE_SUBGID_BASE", "DARUDE_SUBGID_COUNT", gid, name.as_deref(),
+            )
+            .unwrap_or((sub_uid_base, sub_uid_count));
+            apply_range_userns(
+                &mut cfg, uid, gid, sub_uid_base, sub_uid_count, sub_gid_base, sub_gid_count,
+            );
+            // runsc honors the spec's range userns via newuidmap; the --rootless
+            // flag would override it back to a single-uid map.
+            flag_rootless = false;
+            tracing::info!(
+                instance = %row.id, uid, sub_uid_base, sub_uid_count,
+                "gvisor: range-mapped userns (multi-uid grain)"
+            );
+        }
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
-        let global_flags = runsc_global_flags(&state_root, &platform, ignore_cgroups, rootless, &overlay);
+        let global_flags = runsc_global_flags(&state_root, &platform, ignore_cgroups, flag_rootless, &overlay);
         let cid = format!("grain-{}", row.id);
 
         // Record how to graceful-stop this grain via the OCI `kill` subcommand.
@@ -2375,6 +2418,88 @@ fn apply_rootless_userns(cfg: &mut serde_json::Value, uid: u32, gid: u32) {
         serde_json::json!([{ "containerID": 0, "hostID": gid, "size": 1 }]);
 }
 
+/// Add a **range-mapped** user namespace to an OCI spec for a rootless grain
+/// that drops to a *second* uid inside the sandbox (a bundled server which
+/// refuses to run as root — e.g. Outline/miniflux's PostgreSQL drops to uid
+/// 999). The single-uid `apply_rootless_userns` maps only container-root → the
+/// host uid, so any other container uid is unmapped: the gofer cannot `chown` a
+/// host-backed state file to it, and Postgres' `initdb`/server (which require
+/// the data dir to be *owned* by the running uid) fail with EACCES. This maps
+/// container-root → the host uid (size 1) **plus** container ids `1..=count` →
+/// the host's delegated sub-id range, so container uid 999 lands on a real
+/// (unprivileged) host sub-uid the gofer can reown. Container-root still maps to
+/// the platform uid, so at-rest state owned by container-root stays readable by
+/// platformd (the grain normalizes the drop-uid files back to root on clean
+/// shutdown). Mirrors how compose grains get multi-uid via podman's
+/// range-mapped userns; requires `/etc/subuid`+`/etc/subgid` delegation and the
+/// `newuidmap`/`newgidmap` setuid helpers (which runsc invokes).
+fn apply_range_userns(
+    cfg: &mut serde_json::Value,
+    uid: u32,
+    gid: u32,
+    sub_uid_base: u32,
+    sub_uid_count: u32,
+    sub_gid_base: u32,
+    sub_gid_count: u32,
+) {
+    if let Some(ns) = cfg["linux"]["namespaces"].as_array_mut() {
+        if !ns.iter().any(|n| n.get("type").and_then(|t| t.as_str()) == Some("user")) {
+            ns.push(serde_json::json!({ "type": "user" }));
+        }
+    }
+    cfg["linux"]["uidMappings"] = serde_json::json!([
+        { "containerID": 0, "hostID": uid, "size": 1 },
+        { "containerID": 1, "hostID": sub_uid_base, "size": sub_uid_count },
+    ]);
+    cfg["linux"]["gidMappings"] = serde_json::json!([
+        { "containerID": 0, "hostID": gid, "size": 1 },
+        { "containerID": 1, "hostID": sub_gid_base, "size": sub_gid_count },
+    ]);
+}
+
+/// Look up the login name for a uid via `/etc/passwd` (no libc/unsafe). Used to
+/// match a `/etc/subuid` line, which may be keyed by name or by uid.
+fn username_for_uid(uid: u32) -> Option<String> {
+    let id = uid.to_string();
+    for line in std::fs::read_to_string("/etc/passwd").ok()?.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 3 && f[2] == id {
+            return Some(f[0].to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the contiguous sub-id range delegated to a uid/gid from
+/// `/etc/subuid` or `/etc/subgid` (the same files `newuidmap`/`newgidmap`
+/// authorize against). Lines are `name-or-id:base:count`. Env overrides win for
+/// hosts that delegate ranges differently: `DARUDE_SUBUID_BASE`+
+/// `DARUDE_SUBUID_COUNT` (and the `_SUBGID_` pair). Returns `(base, count)`.
+fn resolve_subid_range(
+    path: &str,
+    env_base: &str,
+    env_count: &str,
+    id: u32,
+    name: Option<&str>,
+) -> Option<(u32, u32)> {
+    if let (Ok(b), Ok(c)) = (std::env::var(env_base), std::env::var(env_count)) {
+        if let (Ok(b), Ok(c)) = (b.parse::<u32>(), c.parse::<u32>()) {
+            return Some((b, c));
+        }
+    }
+    let id_s = id.to_string();
+    for line in std::fs::read_to_string(path).ok()?.lines() {
+        let mut it = line.split(':');
+        let who = it.next()?;
+        let base: u32 = it.next()?.parse().ok()?;
+        let count: u32 = it.next()?.parse().ok()?;
+        if who == id_s || Some(who) == name {
+            return Some((base, count));
+        }
+    }
+    None
+}
+
 /// The skopeo source string for a local image: an OCI layout *directory* is
 /// `oci:<path>`, a *file* (a `.tar` archive) is `oci-archive:<path>`. Both are
 /// copied into a fresh layout we can verify + unpack.
@@ -2847,6 +2972,58 @@ mod tests {
             .filter(|n| n["type"].as_str() == Some("user"))
             .count();
         assert_eq!(users, 1, "user ns not duplicated");
+    }
+
+    #[test]
+    fn range_userns_maps_second_uid_into_subid_range() {
+        // Multi-uid grain (CAP_SETUID): container-root → host uid (size 1) plus
+        // container 1.. → the delegated sub-id range, so a drop-uid like 999
+        // lands on a real host sub-uid the gofer can chown.
+        let spec = ispec(&["/bin/true"], &[]);
+        let mut cfg = darude_sandbox::build_oci_config(&spec);
+        apply_range_userns(&mut cfg, 1000, 1000, 100_000, 65_536, 200_000, 65_536);
+        let ns: Vec<&str> = cfg["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["type"].as_str().unwrap())
+            .collect();
+        assert!(ns.contains(&"user"), "user ns added: {ns:?}");
+        let um = cfg["linux"]["uidMappings"].as_array().unwrap();
+        assert_eq!(um.len(), 2, "root map + sub-uid range");
+        assert_eq!(um[0]["containerID"], 0);
+        assert_eq!(um[0]["hostID"], 1000);
+        assert_eq!(um[0]["size"], 1);
+        assert_eq!(um[1]["containerID"], 1);
+        assert_eq!(um[1]["hostID"], 100_000);
+        assert_eq!(um[1]["size"], 65_536);
+        // container uid 999 resolves to host 100_000 + (999 - 1) = 100_998.
+        assert_eq!(cfg["linux"]["gidMappings"][1]["hostID"], 200_000);
+    }
+
+    #[test]
+    fn subid_range_parses_by_name_or_uid_and_env_override() {
+        let dir = std::env::temp_dir().join(format!("darude-subid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("subuid");
+        std::fs::write(&f, "ubuntu:100000:65536\n1000:500000:1000\n").unwrap();
+        let p = f.to_string_lossy();
+        // Match by name.
+        assert_eq!(
+            resolve_subid_range(&p, "DARUDE_NOPE_BASE", "DARUDE_NOPE_COUNT", 1234, Some("ubuntu")),
+            Some((100_000, 65_536))
+        );
+        // Match by uid string when the name doesn't match.
+        assert_eq!(
+            resolve_subid_range(&p, "DARUDE_NOPE_BASE", "DARUDE_NOPE_COUNT", 1000, Some("nobody")),
+            Some((500_000, 1000))
+        );
+        // No match → None.
+        assert_eq!(
+            resolve_subid_range(&p, "DARUDE_NOPE_BASE", "DARUDE_NOPE_COUNT", 4242, Some("ghost")),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---- cgroup-v2 enforcement detection ------------------------------

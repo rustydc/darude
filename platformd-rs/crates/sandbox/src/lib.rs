@@ -561,6 +561,14 @@ pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
 /// effective uid (overridable via `DARUDE_RUNSC_ROOTLESS`). Note rootless
 /// can't write the host cgroup root, so it pairs with `ignore_cgroups` until a
 /// delegated cgroup-v2 subtree is wired (docs/isolation-tiers.md).
+///
+/// Exception — multi-uid grains: a grain that drops a bundled server to a
+/// *second* uid (declares `CAP_SETUID`, e.g. Postgres at 999) can't use the
+/// single-uid map — the gofer couldn't `chown` host-backed state to the unmapped
+/// drop-uid. For those the supervisor injects a *range*-mapped userns into the
+/// OCI spec (`apply_range_userns`, via `/etc/subuid` + `newuidmap`) and passes
+/// `rootless = false` here so runsc honors the spec map instead of forcing
+/// single-uid.
 pub fn runsc_global_flags(
     state_root: &str,
     platform: &str,

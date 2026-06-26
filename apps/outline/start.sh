@@ -193,6 +193,14 @@ fi
 # in exit 0.
 cleanup() {
   pg_run "$PGBIN/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  # Normalize ownership back to the grain's root uid (uid 0) on clean shutdown.
+  # When we dropped Postgres to uid 999, its data dir is owned by 999 — under a
+  # rootless range-mapped userns that's a host SUB-uid the platform's own uid
+  # can't read, which would break the state-template seal/export and per-instance
+  # clone (both run as platformd, outside the userns). Resetting to uid 0 (= the
+  # platform uid on the host) keeps the at-rest state readable/cloneable; the
+  # next boot re-applies the uid-999 chown. Idempotent; no-op when not dropping.
+  [ "$PG_METHOD" = setpriv ] && chown -R 0:0 "$PGDATA" "$PGSOCK" 2>/dev/null || true
   kill $SERVER_PID $REDIS_PID $PG_PID $BRIDGE_PID 2>/dev/null || true
 }
 on_term() { cleanup; trap - EXIT; exit 0; }
