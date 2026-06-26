@@ -1,11 +1,13 @@
 # Durable held caps: `save()`-forwarding + handshake re-vend
 
 **Status: built and tested — all four policies, the save/forget lifecycle, the
-handshake re-vend, and the full restore-to-a-grain DeliverNow path, the last of
-these covered both in-process AND by a real-sandboxed-grain smoke under bwrap
-*and* gVisor (a grain that is SIGTERM-hibernated and woken by the restore to
-receive the notification). A real consumer (`outline.watch`) is the remaining
-forward step.** A platform feature that lets a grain hold a peer's
+handshake re-vend, the full restore-to-a-grain DeliverNow path (covered both
+in-process AND by a real-sandboxed-grain smoke under bwrap *and* gVisor: a grain
+SIGTERM-hibernated and woken by the restore to receive the notification), and
+inbox-keyed batched delivery (one `trigger(List)` per inbox per drain). Two
+Sources (`outline.watch`, `memos.watch`) and one Sink (`basic-chat`
+self-notify) are wired. A live end-to-end (booted LLM + a real backend) is the
+remaining validation.** A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -164,6 +166,45 @@ So the durable-wrapper "fire" never directly wakes the Sink; it writes
 synchronously. This turns the doc's old open question #3 ("per-call cost / live vs
 durable") into a first-class, Sink-controlled knob.
 
+### Inboxes — one batch per `notifyMe` cap, across all its sources
+
+The Sink mints a callback by calling `SelfNotify.notifyMe(memo, wake)`; the cap
+it gets back **is an inbox**. Concretely an inbox is the Sink-side Trigger
+sub-object `(provider_id, object_id)` — the `object_id` is the `memo_id` the
+mint tool generated. The Sink can hand that *one* cap to *several* sources
+(`outline.watch(cb)`, `memos.watch(cb)`, …); each source independently
+`save()`s it, which mints a **distinct token per source**, but all those tokens
+share the same `(provider_id, object_id)` inbox. Calling `notifyMe` again gives
+a *different* `memo_id` — an independent inbox.
+
+Two consequences fall out of "the cap is the inbox":
+
+- **One policy per inbox.** `save()` returns the Sink's wakeup policy for *this*
+  cap, so every source that saves the same cap registers the same policy.
+  Coalescing/scheduling therefore stay **per-token** (each source overwrites its
+  own `pending_payload`, latest-cursor-wins) with no cross-source contention —
+  the tokens already agree on cadence.
+- **One batch per inbox at delivery.** When any token in the inbox drains
+  (DeliverNow, a scheduled `debounce`/`digest` drain, or a `piggyback` handshake
+  drain), the platform **gathers the whole inbox**: it sweeps *every* token's
+  pending for the same `(provider_id, object_id)`, concatenates them, and
+  delivers them as a single `trigger(List(TriggerValue))` call. The sibling
+  tokens' own later drains then find nothing pending and no-op.
+
+So a Sink that subscribed one callback to three sources is re-entered **once**
+per drain with all three sources' latest cursors in one batch — not three
+separate wakes, and not three turns. The Sink's `trigger(payloads)` handler
+runs a single turn over the batch (basic-chat renders the deduped pokes into one
+`[notification]` turn and lets the agent drain each source's specifics itself).
+
+Mechanically: `trigger` takes `List(TriggerValue)` (so one call carries the
+batch); the broker exposes `inbox_for_token(token) -> (provider, object_id)` and
+`take_inbox_pending(provider, object_id)` (sweep + clear every token in the
+inbox); platformd's `take_batch` resolves the inbox, decodes the blobs, and
+hands the merged list to `deliver`. A token with no `object_id` (a whole-
+bootstrap ref, not a sub-object inbox) falls back to draining just its own
+pending.
+
 ## End-to-end, with the new model
 
 Source (`outline`) provides a `watch` method; Sink (an agent) holds `source.v1`.
@@ -292,13 +333,23 @@ to receive the notification — passing under both bwrap and gVisor (runsc).
 - **Delivery sweeps** (supervisor). The schedule sweep routes
   `DURABLE_DRAIN_METHOD` rows through `drain_durable`; `mark_ready` drains
   piggyback pending for the waking target.
+- **Batched delivery (the inbox).** `trigger.v1`'s method takes
+  `List(TriggerValue)`, so one call carries a batch. The broker's
+  `inbox_for_token` + `take_inbox_pending` sweep every token sharing an inbox
+  `(provider_id, object_id)`; platformd's `take_batch` resolves the inbox,
+  decodes + merges the blobs, and `fire_durable`/`drain_durable` deliver them as
+  one `trigger(List)`. So a callback subscribed to N sources is re-entered once
+  per drain with all N latest cursors; sibling tokens' later drains no-op.
 - **Consumers.** *Source side:* `outline.watch`/`changesSince`/`Watch.stop`
-  (`apps/outline-bridge`) — receives a Trigger, saves it, polls + fires it.
+  (`apps/outline-bridge`) and `memos.watch`/`changesSince`/`Watch.stop`
+  (`apps/memos-bridge`) — each receives a Trigger, saves it, polls + fires it.
   *Sink side:* `basic-chat` (`apps/basic-chat/src/notify.rs`) — a generic
   `self_notify.v1` mint tool (`notifyMe(memo, wake) -> Trigger`) the LLM calls
-  to mint a memo-carrying `SelfTrigger`; it hands the resulting cap-ref to any
-  sink (e.g. `outline.watch`), and `restorable.v1` rebuilds it on wake to
-  re-enter a chat turn. The Sink needs no `Saver` (see caretaker above).
+  to mint a memo-carrying `SelfTrigger` (its `memo_id` is the inbox's
+  `object_id`); it hands the resulting cap-ref to any sink (e.g.
+  `outline.watch`, `memos.watch`), and `restorable.v1` rebuilds it on wake to
+  re-enter **one** chat turn over the whole batch. The Sink needs no `Saver`
+  (see caretaker above).
 
 Resolved open questions: #1 (1a chosen), #2 (dedicated `saved_caps` table), #3
 (wakeup policy), #5 (first consumer — `outline.watch` source side +
