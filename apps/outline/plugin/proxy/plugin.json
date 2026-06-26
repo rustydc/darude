@@ -1,0 +1,6 @@
+{
+  "id": "proxy",
+  "name": "Proxy",
+  "priority": 100,
+  "description": "Trusted-header (forward-auth) authentication for the darude grain. Reads the X-Darude-* identity headers injected by platformd's reverse proxy and find-or-creates the matching Outline user in the single workspace team."
+}

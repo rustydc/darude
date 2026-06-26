@@ -1,0 +1,93 @@
+id: outline
+name: Outline
+version: 1.8.1
+
+# Outline — team knowledge base / wiki (https://github.com/outline/outline),
+# packaged as a SINGLE multi-user workspace grain. Unlike the personal-notes
+# ports (hedgedoc, memos), Outline's own data model is inherently multi-user
+# (collections → nested documents → backlinks → corpus-wide search → team
+# roles), so the grain is scoped per-WORKSPACE: one Outline instance, one team,
+# many users — each darude principal auto-provisioned as its own Outline user on
+# first sight. This is the grist/forgejo forward-auth pattern lifted to
+# workspace granularity.
+#
+# STATUS: spike. Serves the HTTP UI plus the outline.v1 capnp surface (the
+# outline-bridge sidecar). The build steps in fetch.sh (a full yarn build of
+# Outline + a cargo build of the bridge + the state-template seal) have not been
+# run end-to-end yet; the bridge crate compiles.
+#
+# Datastore shape:
+#   - Postgres: a BUNDLED PostgreSQL server (the miniflux pattern: in-grain
+#     initdb + a loopback unix socket under state/, with the contrib extensions
+#     Outline needs — uuid-ossp, pg_trgm, unaccent). This replaces the original
+#     PGlite-over-pglite-socket idea, which the spike RULED OUT: pglite-socket
+#     kills a second connection brought up while the first holds a transaction,
+#     which Sequelize's pool triggers constantly (see README "Spike results" +
+#     pglite-socket-repro.mjs).
+#   - Redis: EPHEMERAL. Outline needs Redis for its Bull queue + websocket/collab
+#     pub-sub, but none of it is a source of truth (Postgres is). We run a redis
+#     with persistence off under run/ — quick startup, never templated, wiped on
+#     every wake. Worst case on a wipe is a dropped in-flight background job.
+#
+# Auth: Outline's SSO is replaced by a trusted-header provider (the bundled
+# `proxy` auth plugin, copied in by fetch.sh). It reads the X-Darude-* identity
+# headers platformd's reverse proxy injects (and scrubs from clients) and
+# find-or-creates the matching Outline user in the single team. No SSO env is
+# set, so no real provider loads.
+
+# Pre-built state (the migrated Postgres cluster) sealed at package-build time
+# and cloned per instance, so deployment instances skip the 291-migration chain.
+# This is correct now that outline-bridge provides outline.v1: readiness is
+# session.sock, which the bridge binds LAST (after migrations + Outline is up),
+# so "Ready" means "fully provisioned" and the seal captures a migrated DB — not
+# the half-migrated DB an http.sock seal would have. Per-instance secrets
+# (SECRET_KEY/UTILS_SECRET) live in run/, never sealed (docs/grain-templates.md).
+template: template
+
+# A self-contained OCI image (runtime: image), built daemonlessly by fetch.sh ->
+# scripts/pack-app-image.sh: a whole PostgreSQL server (binaries + pkglibdir
+# contrib modules + share dir + zoneinfo), the node binary, Outline's built tree
+# + node_modules, a redis-server, the outline-bridge sidecar, setpriv (uid-0 ->
+# 999 drop Postgres requires), bash and busybox. A baked /etc/passwd gives uid
+# 999 a real entry. Nothing is bound from the host.
+runtime:
+  type: image
+  image: "darude.local/outline"
+  archive: "img.tar"
+  command: ["/bin/bash", "/app/start.sh"]
+  # Outline's web service binds 127.0.0.1:3000; the platform's static ingress
+  # bridge binds $DARUDE_HTTP_SOCKET and forwards to it (websocket upgrades for
+  # the realtime/collab transport included) — no socat, no /sbin/ip.
+  port: 3000
+
+# PostgreSQL refuses euid 0, but a grain starts as uid 0 with an empty cap set,
+# so start.sh can't setpriv down without CAP_SETUID/SETGID — and Postgres' data
+# dir must be OWNED by the drop-target uid 999, so start.sh chowns it (CAP_CHOWN).
+# Under gVisor the sandbox is the boundary; these only let the grain switch uids /
+# reown files WITHIN its own sandbox, never a host escape. (Same as miniflux.)
+caps:
+  - CAP_SETUID
+  - CAP_SETGID
+  - CAP_CHOWN
+
+routes:
+  - path: /
+    type: http
+
+# outline.v1: a Rust sidecar (platformd-rs/crates/apps/outline-bridge, launched
+# last by start.sh) serves the capnp surface on session.sock. Per session it
+# mints an Outline token via the grain's own /auth/proxy route (the same trusted-
+# header path the browser uses) and calls /api/* as the principal. The grant's
+# rights select the read/write split — a read-only cap rejects createDocument /
+# updateDocument in the bridge.
+provides:
+  - interface: outline.v1
+    rights: [read, write]
+
+# permission strings the share dialog can attach to share-link rights. The proxy
+# plugin maps these onto Outline roles: owner -> Admin, edit -> Member,
+# view -> Viewer.
+permissions:
+  - owner
+  - edit
+  - view

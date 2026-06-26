@@ -195,6 +195,23 @@ fn persistent_type_id() -> u64 {
     <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
 }
 
+/// Map a wire WakeupPolicy to the `(policy_kind, policy_interval_ms)` pair
+/// the `saved_caps` table stores. interval applies only to debounce/digest.
+fn policy_to_db(
+    p: darude_wire::persistent_capnp::wakeup_policy::Reader<'_>,
+) -> Result<(&'static str, Option<i64>), Error> {
+    use darude_wire::persistent_capnp::wakeup_policy::Kind;
+    let kind = p
+        .get_kind()
+        .map_err(|_| Error::failed("save: unknown wakeup policy kind".into()))?;
+    Ok(match kind {
+        Kind::Immediate => ("immediate", None),
+        Kind::Debounce => ("debounce", Some(p.get_interval_ms() as i64)),
+        Kind::Digest => ("digest", Some(p.get_interval_ms() as i64)),
+        Kind::Piggyback => ("piggyback", None),
+    })
+}
+
 /// Taggable type id. The generic caretaker intercepts
 /// Taggable.withTag (method 0) for any wrapped interface — the
 /// platform delegation-tagging primitive, handled exactly like
@@ -279,12 +296,23 @@ impl GenericCaretakerHook {
             Ok(t) => t,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
-        // Build the SaveResults shape. We use the typed Builder
-        // even though we're operating untyped — easier than poking
-        // raw AnyPointer field offsets. init_as<Builder> allocates
-        // the struct in the response message, then set_token writes
-        // the field.
+        // Register the holder<->token link so the platform can re-vend a
+        // durable wrapper at this holder's handshake and route deliveries.
+        // A direct caretaker has no upstream provider to choose a policy,
+        // so it defaults to `immediate`. (The captured path forwards save()
+        // to the provider, which returns its own policy — recorded there.)
+        if let Err(e) = self
+            .inner
+            .broker
+            .record_saved_cap(&self.inner.subject_id, &token, "immediate", None)
+        {
+            return Promise::err(Error::failed(format!("save: record_saved_cap: {e}")));
+        }
+        // Build the SaveResults shape (token + policy). We use the typed
+        // Builder even though we're operating untyped — easier than poking
+        // raw AnyPointer field offsets.
         use darude_wire::persistent_capnp::persistent::save_results;
+        use darude_wire::persistent_capnp::wakeup_policy;
         let mut results = results;
         let any = match results.get() {
             Ok(a) => a,
@@ -292,7 +320,121 @@ impl GenericCaretakerHook {
         };
         let mut typed: save_results::Builder = any.init_as();
         typed.set_token(token.as_bytes());
+        typed.init_policy().set_kind(wakeup_policy::Kind::Immediate);
         Promise::ok(())
+    }
+
+    /// Persistent.forget(token): delete the sturdy_refs row this caller
+    /// owns, ending the token's durable lifetime. Authorized by ownership
+    /// (the grain that saved it) — `forget_sturdy_ref` is the gate.
+    /// Idempotent: an unknown / already-forgotten / not-owned token is a
+    /// no-op success, so a crash-retry is safe. `forget()` returns nothing,
+    /// so the empty result builder is left as-is.
+    fn handle_forget(&self, params: Box<dyn ParamsHook>) -> Promise<(), Error> {
+        if self.inner.broker.is_severed(&self.inner.capability_id) {
+            return Promise::err(Error::failed(format!(
+                "forget: capability {} has been revoked",
+                self.inner.capability_id
+            )));
+        }
+        use darude_wire::persistent_capnp::persistent::forget_params;
+        let token = {
+            let read = (|| -> Result<String, Error> {
+                let p = params.get()?;
+                let typed: forget_params::Reader = p.get_as()?;
+                let bytes = typed.get_token()?;
+                std::str::from_utf8(bytes)
+                    .map(|s| s.to_string())
+                    .map_err(|e| Error::failed(format!("forget: token not utf8: {e}")))
+            })();
+            match read {
+                Ok(t) => t,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        match self
+            .inner
+            .broker
+            .forget_sturdy_ref(&token, &self.inner.subject_id)
+        {
+            Ok(_) => {
+                // Also drop the holder<->token registry row (idempotent), so
+                // a forgotten cap isn't re-vended at the next handshake.
+                if let Err(e) = self
+                    .inner
+                    .broker
+                    .delete_saved_cap(&self.inner.subject_id, &token)
+                {
+                    return Promise::err(Error::failed(format!("forget: delete_saved_cap: {e}")));
+                }
+                Promise::ok(())
+            }
+            Err(e) => Promise::err(Error::failed(format!("forget: {e}"))),
+        }
+    }
+
+    /// Persistent.save on a CAPTURED (received) cap: forward to the
+    /// provider's own save() — which hands back the **objectId** (recreate
+    /// key) for its sub-object and the wakeup policy it wants — then the
+    /// PLATFORM mints the SturdyRef (exactly like the direct `handle_save`,
+    /// only with the provider-supplied objectId), records the holder<->token
+    /// saved_cap with that policy, and copies (token, policy) back to the
+    /// holder. The provider needs no `Saver`: it returns opaque recreate bytes,
+    /// and the caretaker — which holds the broker — does the minting. This is
+    /// Mechanism 1a of docs/durable-held-caps.md.
+    fn handle_captured_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use base64::Engine;
+        use capnp::capability::FromClientHook;
+        use darude_wire::persistent_capnp::persistent;
+        let me = self.clone();
+        Promise::from_future(async move {
+            let (upstream, _busy) = me.inner.provider.resolve().await.map_err(|e| {
+                Error::failed(format!("captured save: provider resolution failed: {e}"))
+            })?;
+            let client: persistent::Client = FromClientHook::new(upstream);
+            let resp = client.save_request().send().promise.await?;
+            let r = resp.get()?;
+            // The provider returns its sub-object's RECREATE KEY (objectId) in
+            // the `token` Data field — NOT a SturdyRef token. The platform mints
+            // the real token below, binding (provider, interface, objectId).
+            let object_id = r.get_token()?;
+            let policy = r.get_policy()?;
+            let (kind, interval) = policy_to_db(policy)?;
+            let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
+            let token = me
+                .inner
+                .broker
+                .mint_sturdy_ref(
+                    &me.inner.provider.provider_id,
+                    &me.inner.provider.interface,
+                    Some(&object_id_b64),
+                    // The sub-object's owner is the provider (1a); the durable
+                    // wrapper's forget()/restore use the privileged paths, so
+                    // owner_subject only gates a non-privileged forget.
+                    &me.inner.provider.provider_id,
+                    // Parent = the membrane cap row of the shared cap (the
+                    // offer), so a sever of the offer kills the token.
+                    Some(&me.inner.capability_id),
+                )
+                .map_err(|e| Error::failed(format!("captured save: mint: {e}")))?;
+            me.inner
+                .broker
+                .record_saved_cap(&me.inner.subject_id, &token, kind, interval)
+                .map_err(|e| Error::failed(format!("captured save: record_saved_cap: {e}")))?;
+            // Copy (token, policy) through to the holder.
+            use darude_wire::persistent_capnp::persistent::save_results;
+            let mut results = results;
+            let any = results.get()?;
+            let mut out: save_results::Builder = any.init_as();
+            out.set_token(token.as_bytes());
+            let kind_enum = policy
+                .get_kind()
+                .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;
+            let mut pout = out.reborrow().init_policy();
+            pout.set_kind(kind_enum);
+            pout.set_interval_ms(policy.get_interval_ms());
+            Ok(())
+        })
     }
 
     /// Taggable.withTag(tag) -> Capability — a platform delegation-
@@ -627,6 +769,28 @@ impl ClientHook for GenericCaretakerHook {
             && self.inner.provider.captured.is_none()
         {
             return self.handle_save(results);
+        }
+        // Persistent.save on a CAPTURED cap: forward to the provider (which
+        // mints the token + chooses the wakeup policy for its own
+        // sub-object), then record the holder<->token saved_cap with that
+        // policy so the platform can re-vend + route deliveries. This is the
+        // durable-held-caps path (docs/durable-held-caps.md).
+        if interface_id == persistent_type_id()
+            && method_id == 0
+            && self.inner.provider.captured.is_some()
+        {
+            return self.handle_captured_save(results);
+        }
+        // Persistent.forget (method 1): the explicit end of a token's
+        // durable lifetime. Delete the sturdy_refs row iff the caller owns
+        // it. Same captured/non-captured split as save: a CAPTURED cap
+        // (saved via the provider's own save()) forwards forget() to the
+        // provider; a direct caretaker forgets in-broker here.
+        if interface_id == persistent_type_id()
+            && method_id == 1
+            && self.inner.provider.captured.is_none()
+        {
+            return self.handle_forget(params);
         }
         // Taggable.withTag — platform delegation tagging, handled
         // here (not forwarded) for any wrapped interface, captured or
@@ -1836,6 +2000,140 @@ mod tests {
                 .unwrap()
                 .to_vec();
             assert!(!token.is_empty(), "in-broker save() should mint a sturdyref token");
+        });
+    }
+
+    #[test]
+    fn direct_caretaker_forget_deletes_the_token() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let provider = LazyProvider::direct(
+                "llm-grain",
+                "llm.chat.v1",
+                Rc::new(NoopStarter),
+                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                PrincipalKey::anonymous(),
+                Vec::new(),
+            );
+            let hook = GenericCaretaker {
+                broker: broker.clone(),
+                capability_id: root.clone(),
+                subject_id: "alice".into(),
+                session_id: Some("sess".into()),
+                interface: "llm.chat.v1".into(),
+                provider,
+                wrap_cache: RefCell::new(HashMap::new()),
+            }
+            .into_client_hook();
+            let cap: persistent::Client = FromClientHook::new(hook);
+            // save() mints a token...
+            let token = cap
+                .save_request()
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_token()
+                .unwrap()
+                .to_vec();
+            let token_str = std::str::from_utf8(&token).unwrap().to_string();
+            assert!(
+                broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_some(),
+                "token should be restorable before forget"
+            );
+            // save() also registered the holder<->token link (immediate policy
+            // for a direct caretaker).
+            let saved = broker.list_saved_caps("alice").unwrap();
+            assert_eq!(saved.len(), 1, "save() should register a saved_cap");
+            assert_eq!(saved[0].token, token_str);
+            assert_eq!(saved[0].policy_kind, "immediate");
+            // ...and forget() deletes both the sturdy_ref and the saved_cap.
+            let mut req = cap.forget_request();
+            req.get().set_token(&token);
+            req.send().promise.await.unwrap();
+            assert!(
+                broker.restore_sturdy_ref(&token_str, "alice").unwrap().is_none(),
+                "token should be gone after forget"
+            );
+            assert!(
+                broker.list_saved_caps("alice").unwrap().is_empty(),
+                "forget() should drop the saved_cap too"
+            );
+        });
+    }
+
+    #[test]
+    fn captured_save_forwards_to_provider_and_records_policy() {
+        use darude_wire::persistent_capnp::wakeup_policy;
+
+        // A provider whose persistable cap (llm.chat.v1 extends Persistent)
+        // returns its sub-object's RECREATE KEY (objectId) + a debounce(5m)
+        // wakeup policy from save(). It mints NO token — the platform does.
+        struct PolicySink;
+        impl llm_chat_v1::Server for PolicySink {}
+        impl persistent::Server for PolicySink {
+            fn save(
+                &mut self,
+                _params: persistent::SaveParams,
+                mut results: persistent::SaveResults,
+            ) -> Promise<(), Error> {
+                let mut r = results.get();
+                r.set_token(b"obj-key"); // the recreate key, NOT a SturdyRef
+                let mut pol = r.init_policy();
+                pol.set_kind(wakeup_policy::Kind::Debounce);
+                pol.set_interval_ms(300_000);
+                Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            use base64::Engine;
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let cap_id = root_cap(&broker);
+            let sink: llm_chat_v1::Client = capnp_rpc::new_client(PolicySink);
+            // A CAPTURED caretaker over the received cap (the holder is "alice").
+            let hook = caretaker_over(&broker, &cap_id, "llm.chat.v1", sink.into_client_hook());
+            let cap: persistent::Client = FromClientHook::new(hook);
+
+            // save() forwards to the provider for its objectId, then the
+            // PLATFORM mints the real token (not the provider's recreate key).
+            let resp = cap.save_request().send().promise.await.unwrap();
+            let r = resp.get().unwrap();
+            let token = std::str::from_utf8(r.get_token().unwrap()).unwrap().to_string();
+            assert_ne!(token, "obj-key", "platform mints a real token, not the recreate key");
+            let pol = r.get_policy().unwrap();
+            assert!(matches!(pol.get_kind().unwrap(), wakeup_policy::Kind::Debounce));
+            assert_eq!(pol.get_interval_ms(), 300_000);
+
+            // The holder<->token saved_cap is recorded with that policy...
+            let saved = broker.list_saved_caps("alice").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].token, token);
+            assert_eq!(saved[0].policy_kind, "debounce");
+            assert_eq!(saved[0].policy_interval_ms, Some(300_000));
+
+            // ...and the minted SturdyRef binds (provider, interface, objectId)
+            // and is restorable — proving the platform minted it (no Saver).
+            let row = broker.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
+            assert_eq!(row.interface, "llm.chat.v1");
+            assert_eq!(row.provider_id, "grain");
+            let obj_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"obj-key");
+            assert_eq!(row.object_id.as_deref(), Some(obj_b64.as_str()));
+            // Parented to the membrane cap row of the offer -> sever kills it.
+            assert_eq!(row.parent_cap_id.as_deref(), Some(cap_id.as_str()));
         });
     }
 

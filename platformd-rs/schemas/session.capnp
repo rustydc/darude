@@ -48,6 +48,7 @@ interface SessionBootstrap {
     principal :Principal,
     rights    :List(Text),
     requires  :List(Required),
+    restored  :List(Restored),
   ) -> (provides :List(Provided));
 
   struct Provided {
@@ -63,6 +64,19 @@ interface SessionBootstrap {
     # interface is seen.
     interfaceId @2 :UInt64;
     schema      @3 :Data;
+  }
+  # A durable held cap the platform re-vends at the holder's handshake
+  # (docs/durable-held-caps.md, Mechanism 2). When a grain `save()`d a
+  # peer's cap, the platform recorded the holder<->token link; on the
+  # holder's next wake it hands the cap back here so the grain can just
+  # *call* it again — no token-restore bookkeeping. Across the provider's
+  # hibernation, each call wakes the provider; the holder sees an ordinary
+  # cap. `token` is the saved-cap token the grain persisted, so it can
+  # correlate the cap back to its own subscription record (the one piece of
+  # state the platform can't invent — see the doc's "irreducible residue").
+  struct Restored {
+    token @0 :Text;
+    cap   @1 :Capability;
   }
   struct Required {
     name @0 :Text;

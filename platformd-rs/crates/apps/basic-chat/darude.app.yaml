@@ -25,6 +25,12 @@ provides:
   # AcceptCap.accept and gets stashed for the next agent() turn.
   - interface: accept_cap.v1
     rights: []
+  # Durable self-notifications: the platform calls restore() to rebuild a
+  # SelfTrigger on wake, so a fired reminder/watch re-enters the chat. (The
+  # self_notify mint tool is vended per-turn as an OpaqueCap, not provided
+  # here.) See platformd-rs/docs/durable-held-caps.md.
+  - interface: restorable.v1
+    rights: []
 
 requires:
   llm:
