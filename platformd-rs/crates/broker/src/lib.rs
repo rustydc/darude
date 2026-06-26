@@ -58,6 +58,35 @@ pub struct SturdyRefRow {
     pub last_used_at: Option<i64>,
 }
 
+/// A holder's durable held cap (docs/durable-held-caps.md): the holder
+/// holds `token`, re-vended at its handshake, with the Sink's wakeup
+/// policy and the latest coalesced pending payload.
+#[derive(Debug, Clone)]
+pub struct SavedCapRow {
+    pub holder_id: String,
+    pub token: String,
+    pub policy_kind: String,
+    pub policy_interval_ms: Option<i64>,
+    pub pending_payload: Option<Vec<u8>>,
+    pub last_delivered_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// What `route_saved_cap_fire` tells the caller to do after coalescing a fire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FireAction {
+    /// Wake + deliver now (immediate, or the first fire of a debounce/digest
+    /// burst is handled via Defer, so this is the immediate path).
+    DeliverNow,
+    /// Schedule a drain at `fire_at`; `repeat_ms` set => periodic (digest).
+    Defer { fire_at: i64, repeat_ms: Option<i64> },
+    /// Do nothing now — a drain is already pending, or piggyback waits for
+    /// the holder's next handshake.
+    Hold,
+    /// (holder, token) isn't a registered saved cap.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditInput {
     pub caretaker_id: String,
@@ -829,6 +858,302 @@ impl Broker {
         Ok(Some(row))
     }
 
+    /// Forget (delete) a SturdyRef the requesting subject owns. The
+    /// explicit end of a token's durable lifetime (`Persistent.forget`).
+    /// Returns `true` if a row was deleted, `false` if there was nothing
+    /// to delete (unknown / already-forgotten token) or the requester is
+    /// not the owner. **Idempotent** — a redundant forget is a no-op, not
+    /// an error, so a crash-retry is safe. Ownership is per-instance, the
+    /// same check `restore_sturdy_ref` applies.
+    pub fn forget_sturdy_ref(&self, token: &str, requesting_subject: &str) -> Result<bool> {
+        let Some(row) = self.lookup_sturdy_ref(token)? else { return Ok(false) };
+        if row.owner_subject != requesting_subject {
+            return Ok(false);
+        }
+        let token = row.token;
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute("DELETE FROM sturdy_refs WHERE token = ?1", params![token])?)
+        })?;
+        Ok(n > 0)
+    }
+
+    /// Forget a SturdyRef on behalf of the token holder, skipping the
+    /// owner check — the platform-core analogue of
+    /// `restore_sturdy_ref_privileged`. Used by the durable-held-cap
+    /// wrapper's `forget()`: in mechanism 1a the token's `owner_subject`
+    /// is the *provider* (it minted the ref through its own `save()`), so
+    /// the *holder* — the legitimate party tearing down its own
+    /// subscription — would fail the ownership check in
+    /// `forget_sturdy_ref`. The platform deletes on its behalf; the
+    /// `parent_cap_id` sever chain remains the real authorization (a
+    /// holder can only have obtained the token by holding the offered
+    /// cap). Idempotent.
+    pub fn forget_sturdy_ref_privileged(&self, token: &str) -> Result<bool> {
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute("DELETE FROM sturdy_refs WHERE token = ?1", params![token])?)
+        })?;
+        Ok(n > 0)
+    }
+
+    // --- Saved caps: the holder<->token registry for durable held caps
+    // (docs/durable-held-caps.md). ---
+
+    /// Record that `holder` holds `token`. Idempotent per (holder, token):
+    /// a repeat updates the wakeup policy. `policy_kind` is one of
+    /// immediate|debounce|digest|piggyback; `policy_interval_ms` applies to
+    /// debounce/digest.
+    pub fn record_saved_cap(
+        &self,
+        holder: &str,
+        token: &str,
+        policy_kind: &str,
+        policy_interval_ms: Option<i64>,
+    ) -> Result<()> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO saved_caps
+                   (holder_id, token, policy_kind, policy_interval_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(holder_id, token) DO UPDATE SET
+                   policy_kind = excluded.policy_kind,
+                   policy_interval_ms = excluded.policy_interval_ms",
+                params![holder, token, policy_kind, policy_interval_ms, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The durable caps a holder holds — re-vended at its handshake.
+    pub fn list_saved_caps(&self, holder: &str) -> Result<Vec<SavedCapRow>> {
+        self.db.with(|c| -> Result<Vec<SavedCapRow>> {
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 ORDER BY created_at",
+            )?;
+            let rows = stmt
+                .query_map(params![holder], Self::map_saved_cap)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Coalesce a fire: overwrite `pending_payload` (latest wins). Returns
+    /// the row (carrying its policy) so the caller can route delivery, or
+    /// None if (holder, token) isn't registered.
+    pub fn set_saved_cap_pending(
+        &self,
+        holder: &str,
+        token: &str,
+        payload: &[u8],
+    ) -> Result<Option<SavedCapRow>> {
+        self.db.with(|c| -> Result<Option<SavedCapRow>> {
+            let n = c.execute(
+                "UPDATE saved_caps SET pending_payload = ?3
+                 WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token, payload],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+            )?;
+            let mut q = stmt.query(params![holder, token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(Self::map_saved_cap(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Take + clear the pending payload on delivery, stamping
+    /// `last_delivered_at`. Returns the payload that was pending (None if
+    /// nothing was pending or the row is gone).
+    pub fn take_saved_cap_pending(&self, holder: &str, token: &str) -> Result<Option<Vec<u8>>> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<Option<Vec<u8>>> {
+            let payload: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT pending_payload FROM saved_caps
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if payload.is_some() {
+                c.execute(
+                    "UPDATE saved_caps SET pending_payload = NULL, last_delivered_at = ?3
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token, now],
+                )?;
+            }
+            Ok(payload)
+        })
+    }
+
+    // --- Inbox-keyed batched delivery (docs/durable-held-caps.md). ---
+    //
+    // An "inbox" is a Sink Trigger sub-object = `(provider_id, object_id)` —
+    // the cap a `notifyMe` returned. A Sink can hand that one cap to several
+    // sources; each source `save()`s it, minting a distinct token, but all the
+    // tokens share the inbox. Coalescing/policy stay per-token (the cap's
+    // save() returns one policy, so an inbox's tokens agree), but DELIVERY
+    // gathers the inbox: when any token drains, it sweeps every token's pending
+    // for the same inbox and delivers them as one batch. The other tokens'
+    // later drains then find nothing pending and no-op.
+
+    /// The inbox `(provider_id, object_id)` a token targets, from its
+    /// sturdy_ref. None if the token is unknown or has no object_id (a
+    /// whole-bootstrap ref, not a sub-object inbox).
+    pub fn inbox_for_token(&self, token: &str) -> Result<Option<(String, String)>> {
+        Ok(self.lookup_sturdy_ref(token)?.and_then(|r| {
+            r.object_id.map(|oid| (r.provider_id, oid))
+        }))
+    }
+
+    /// Take + clear the pending payload of EVERY token in the inbox
+    /// `(provider_id, object_id)`, newest-cap-first, stamping
+    /// `last_delivered_at`. Returns each non-empty pending blob — the caller
+    /// (platformd) decodes + concatenates them into one batch. Empty when
+    /// nothing is pending across the inbox.
+    pub fn take_inbox_pending(
+        &self,
+        provider_id: &str,
+        object_id: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<Vec<Vec<u8>>> {
+            // Gather the inbox's tokens with pending, via the sturdy_ref join.
+            let mut stmt = c.prepare(
+                "SELECT s.holder_id, s.token, s.pending_payload
+                 FROM saved_caps s JOIN sturdy_refs r ON r.token = s.token
+                 WHERE r.provider_id = ?1 AND r.object_id = ?2
+                   AND s.pending_payload IS NOT NULL
+                 ORDER BY s.created_at",
+            )?;
+            let rows: Vec<(String, String, Vec<u8>)> = stmt
+                .query_map(params![provider_id, object_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (holder, token, bytes) in rows {
+                c.execute(
+                    "UPDATE saved_caps SET pending_payload = NULL, last_delivered_at = ?3
+                     WHERE holder_id = ?1 AND token = ?2",
+                    params![holder, token, now],
+                )?;
+                out.push(bytes);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Apply the saved-cap's wakeup policy to a fire. Always coalesces the
+    /// payload into `pending_payload` (latest wins), then returns what the
+    /// caller should do. State is the pending-emptiness, not a wall clock,
+    /// so a burst schedules ONE drain on its first fire and coalesces the
+    /// rest. The caller (durable wrapper) acts on the action: DeliverNow =
+    /// take_pending + restore + fire; Defer = schedule a drain; Hold =
+    /// nothing (a drain is already pending, or piggyback waits for handshake).
+    pub fn route_saved_cap_fire(
+        &self,
+        holder: &str,
+        token: &str,
+        payload: &[u8],
+        now: i64,
+    ) -> Result<FireAction> {
+        let Some(before) = self.db.with(|c| -> Result<Option<SavedCapRow>> {
+            let mut stmt = c.prepare(
+                "SELECT holder_id, token, policy_kind, policy_interval_ms,
+                        pending_payload, last_delivered_at, created_at
+                 FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+            )?;
+            let mut q = stmt.query(params![holder, token])?;
+            match q.next()? {
+                Some(r) => Ok(Some(Self::map_saved_cap(r)?)),
+                None => Ok(None),
+            }
+        })?
+        else {
+            return Ok(FireAction::Unknown);
+        };
+        let was_pending = before.pending_payload.is_some();
+        // Coalesce the payload.
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE saved_caps SET pending_payload = ?3
+                 WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token, payload],
+            )?;
+            Ok(())
+        })?;
+        let interval = before.policy_interval_ms.unwrap_or(0);
+        Ok(match before.policy_kind.as_str() {
+            "piggyback" => FireAction::Hold,
+            "debounce" if was_pending => FireAction::Hold,
+            "debounce" => FireAction::Defer { fire_at: now + interval, repeat_ms: None },
+            "digest" if was_pending => FireAction::Hold,
+            "digest" => FireAction::Defer { fire_at: now + interval, repeat_ms: Some(interval) },
+            // "immediate" and any unknown kind deliver synchronously.
+            _ => FireAction::DeliverNow,
+        })
+    }
+
+    /// Piggyback drains owed to a grain that is waking naturally: every
+    /// `(holder, token)` whose token targets `target_grain` and carries a
+    /// `piggyback` policy with something pending. Joined saved_caps ->
+    /// sturdy_refs by token (the token's `provider_id` is the target).
+    /// Returns the keys to drain; the caller delivers + clears each.
+    /// "Store-and-forward for free" — see docs/durable-held-caps.md.
+    pub fn pending_piggyback_for_target(
+        &self,
+        target_grain: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.db.with(|c| -> Result<Vec<(String, String)>> {
+            let mut stmt = c.prepare(
+                "SELECT s.holder_id, s.token
+                 FROM saved_caps s JOIN sturdy_refs r ON r.token = s.token
+                 WHERE r.provider_id = ?1
+                   AND s.policy_kind = 'piggyback'
+                   AND s.pending_payload IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![target_grain], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Drop a holder's saved cap (on Persistent.forget, or when the
+    /// underlying sturdy_ref is gone). Idempotent.
+    pub fn delete_saved_cap(&self, holder: &str, token: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "DELETE FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
+                params![holder, token],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn map_saved_cap(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedCapRow> {
+        Ok(SavedCapRow {
+            holder_id: r.get(0)?,
+            token: r.get(1)?,
+            policy_kind: r.get(2)?,
+            policy_interval_ms: r.get(3)?,
+            pending_payload: r.get(4)?,
+            last_delivered_at: r.get(5)?,
+            created_at: r.get(6)?,
+        })
+    }
+
     /// Record a scheduled trigger: fire `token` (a saved-Trigger
     /// SturdyRef) with `payload` at `fire_at` epoch millis, repeating
     /// every `repeat_ms` if set. `owner_subject` is the scheduling
@@ -1278,6 +1603,197 @@ mod tests {
         let b = fresh();
         let r = b.restore_sturdy_ref("nope", "owner").unwrap();
         assert!(r.is_none());
+    }
+
+    #[test]
+    fn forget_deletes_for_owner_and_is_idempotent() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "owner", Some(&parent))
+            .unwrap();
+        // A non-owner can't forget it.
+        assert!(!b.forget_sturdy_ref(&token, "mallory").unwrap());
+        assert!(b.restore_sturdy_ref(&token, "owner").unwrap().is_some());
+        // The owner forgets it: deleted, and no longer restorable.
+        assert!(b.forget_sturdy_ref(&token, "owner").unwrap());
+        assert!(b.restore_sturdy_ref(&token, "owner").unwrap().is_none());
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+        // Idempotent: forgetting again (or an unknown token) is a no-op, not an error.
+        assert!(!b.forget_sturdy_ref(&token, "owner").unwrap());
+        assert!(!b.forget_sturdy_ref("never-existed", "owner").unwrap());
+    }
+
+    #[test]
+    fn forget_privileged_deletes_regardless_of_owner() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // The provider owns the ref (1a: the holder isn't the owner), yet the
+        // platform forgets it on the holder's behalf.
+        let token = b
+            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "provider", Some(&parent))
+            .unwrap();
+        assert!(b.forget_sturdy_ref_privileged(&token).unwrap());
+        assert!(b.restore_sturdy_ref_privileged(&token).unwrap().is_none());
+        // Idempotent.
+        assert!(!b.forget_sturdy_ref_privileged(&token).unwrap());
+        assert!(!b.forget_sturdy_ref_privileged("never-existed").unwrap());
+    }
+
+    #[test]
+    fn saved_caps_record_list_pending_and_forget() {
+        let b = fresh();
+        b.record_saved_cap("source", "tokA", "piggyback", None).unwrap();
+        b.record_saved_cap("source", "tokB", "debounce", Some(300_000)).unwrap();
+        assert_eq!(b.list_saved_caps("source").unwrap().len(), 2);
+
+        // Dedup per (holder, token): re-record updates the policy in place.
+        b.record_saved_cap("source", "tokA", "immediate", None).unwrap();
+        let caps = b.list_saved_caps("source").unwrap();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(
+            caps.iter().find(|c| c.token == "tokA").unwrap().policy_kind,
+            "immediate"
+        );
+
+        // Pending coalesces — latest payload wins.
+        assert!(b.set_saved_cap_pending("source", "tokA", b"cur1").unwrap().is_some());
+        let row = b
+            .set_saved_cap_pending("source", "tokA", b"cur2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.pending_payload.as_deref(), Some(&b"cur2"[..]));
+        // ...firing an unregistered (holder, token) is a no-op.
+        assert!(b.set_saved_cap_pending("source", "nope", b"x").unwrap().is_none());
+
+        // take drains + clears, stamping last_delivered_at.
+        assert_eq!(
+            b.take_saved_cap_pending("source", "tokA").unwrap().as_deref(),
+            Some(&b"cur2"[..])
+        );
+        assert!(b.take_saved_cap_pending("source", "tokA").unwrap().is_none());
+
+        // forget drops just that row.
+        b.delete_saved_cap("source", "tokA").unwrap();
+        let caps = b.list_saved_caps("source").unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].token, "tokB");
+        assert_eq!(caps[0].policy_interval_ms, Some(300_000));
+    }
+
+    #[test]
+    fn piggyback_pending_for_target_joins_by_token_provider() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // Two piggyback tokens targeting grain "sink", one targeting "other".
+        let t1 = b.mint_sturdy_ref("sink", "trigger.v1", Some("a"), "sink", Some(&parent)).unwrap();
+        let t2 = b.mint_sturdy_ref("sink", "trigger.v1", Some("b"), "sink", Some(&parent)).unwrap();
+        let t3 = b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
+        b.record_saved_cap("src1", &t1, "piggyback", None).unwrap();
+        b.record_saved_cap("src2", &t2, "piggyback", None).unwrap();
+        b.record_saved_cap("src3", &t3, "piggyback", None).unwrap();
+
+        // Nothing pending yet -> nothing to drain.
+        assert!(b.pending_piggyback_for_target("sink").unwrap().is_empty());
+
+        // Pending on t1 (sink) and t3 (other): only t1 is owed to "sink".
+        b.set_saved_cap_pending("src1", &t1, b"x").unwrap();
+        b.set_saved_cap_pending("src3", &t3, b"y").unwrap();
+        let owed = b.pending_piggyback_for_target("sink").unwrap();
+        assert_eq!(owed, vec![("src1".to_string(), t1.clone())]);
+
+        // A non-piggyback pending targeting sink is NOT returned here (it
+        // drains via immediate/Defer, not the natural-wake path).
+        let t4 = b.mint_sturdy_ref("sink", "trigger.v1", Some("d"), "sink", Some(&parent)).unwrap();
+        b.record_saved_cap("src4", &t4, "debounce", Some(1000)).unwrap();
+        b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
+        assert_eq!(
+            b.pending_piggyback_for_target("sink").unwrap(),
+            vec![("src1".to_string(), t1)]
+        );
+    }
+
+    #[test]
+    fn take_inbox_pending_gathers_across_tokens_sharing_an_inbox() {
+        let b = fresh();
+        let parent = grant(&b, None);
+        // One inbox: provider "sink", object "inbox-1". Two sources save the
+        // same cap -> two tokens, same (provider, object_id).
+        let t_out = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        let t_mem = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
+            .unwrap();
+        // A different inbox on the same sink (object "inbox-2").
+        let t_other = b
+            .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-2"), "sink", Some(&parent))
+            .unwrap();
+        b.record_saved_cap("outline", &t_out, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("outline", &t_other, "debounce", Some(1000)).unwrap();
+
+        // inbox_for_token resolves the (provider, object_id).
+        assert_eq!(
+            b.inbox_for_token(&t_out).unwrap(),
+            Some(("sink".to_string(), "inbox-1".to_string()))
+        );
+
+        // Both sources fire inbox-1; the other inbox has its own pending.
+        b.set_saved_cap_pending("outline", &t_out, b"out-poke").unwrap();
+        b.set_saved_cap_pending("memos", &t_mem, b"mem-poke").unwrap();
+        b.set_saved_cap_pending("outline", &t_other, b"other").unwrap();
+
+        // Draining inbox-1 sweeps BOTH its tokens (ordered by created_at),
+        // leaves inbox-2 alone.
+        let batch = b.take_inbox_pending("sink", "inbox-1").unwrap();
+        assert_eq!(batch, vec![b"out-poke".to_vec(), b"mem-poke".to_vec()]);
+        // A second drain finds nothing (the other token's later drain no-ops).
+        assert!(b.take_inbox_pending("sink", "inbox-1").unwrap().is_empty());
+        // inbox-2 untouched.
+        assert_eq!(b.take_inbox_pending("sink", "inbox-2").unwrap(), vec![b"other".to_vec()]);
+    }
+
+    #[test]
+    fn route_fire_applies_each_wakeup_policy() {
+        let b = fresh();
+        let p = b"cursor";
+
+        // immediate -> deliver synchronously every fire.
+        b.record_saved_cap("h", "imm", "immediate", None).unwrap();
+        assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1000).unwrap(), FireAction::DeliverNow);
+        assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1100).unwrap(), FireAction::DeliverNow);
+
+        // piggyback -> never wake; just coalesce.
+        b.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+        assert_eq!(b.route_saved_cap_fire("h", "pig", p, 1000).unwrap(), FireAction::Hold);
+
+        // debounce -> first fire of a burst schedules a one-shot drain;
+        // subsequent fires coalesce (Hold); after a drain, the next burst
+        // schedules again.
+        b.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+        assert_eq!(
+            b.route_saved_cap_fire("h", "deb", p, 1_000).unwrap(),
+            FireAction::Defer { fire_at: 301_000, repeat_ms: None }
+        );
+        assert_eq!(b.route_saved_cap_fire("h", "deb", p, 1_500).unwrap(), FireAction::Hold);
+        // a drain clears pending...
+        assert_eq!(b.take_saved_cap_pending("h", "deb").unwrap().as_deref(), Some(&p[..]));
+        // ...so the next fire opens a new window.
+        assert_eq!(
+            b.route_saved_cap_fire("h", "deb", p, 5_000).unwrap(),
+            FireAction::Defer { fire_at: 305_000, repeat_ms: None }
+        );
+
+        // digest -> like debounce but periodic (repeat_ms set).
+        b.record_saved_cap("h", "dig", "digest", Some(86_400_000)).unwrap();
+        assert_eq!(
+            b.route_saved_cap_fire("h", "dig", p, 0).unwrap(),
+            FireAction::Defer { fire_at: 86_400_000, repeat_ms: Some(86_400_000) }
+        );
+
+        // unregistered (holder, token).
+        assert_eq!(b.route_saved_cap_fire("h", "nope", p, 0).unwrap(), FireAction::Unknown);
     }
 
     #[test]

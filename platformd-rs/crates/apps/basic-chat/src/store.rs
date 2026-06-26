@@ -137,6 +137,15 @@ impl Store {
                user_id  TEXT NOT NULL PRIMARY KEY,
                selected TEXT NOT NULL,
                recents  TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS reminders (
+               memo_id         TEXT NOT NULL PRIMARY KEY,
+               memo            TEXT NOT NULL,
+               wake            TEXT NOT NULL,
+               conversation_id TEXT NOT NULL,
+               user_id         TEXT NOT NULL,
+               user_name       TEXT NOT NULL,
+               created_at      INTEGER NOT NULL
              );",
         )?;
         // Migrate older databases: `author` (message attribution for the
@@ -398,6 +407,83 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    // --- Durable self-notifications (reminders) ------------------------
+    // A reminder is the agent-side half of a durable held cap: it maps a
+    // restore key (`memo_id`, == the SturdyRef objectId) to the instruction
+    // (`memo`) to replay when the callback fires, plus where to replay it.
+    // See platformd-rs/docs/durable-held-caps.md ("irreducible residue").
+
+    pub fn insert_reminder(&self, r: &ReminderRow) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT OR REPLACE INTO reminders
+               (memo_id, memo, wake, conversation_id, user_id, user_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                r.memo_id, r.memo, r.wake, r.conversation_id, r.user_id, r.user_name,
+                r.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_reminder(&self, memo_id: &str) -> rusqlite::Result<Option<ReminderRow>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT memo_id, memo, wake, conversation_id, user_id, user_name, created_at
+             FROM reminders WHERE memo_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![memo_id], ReminderRow::from_row)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Drop a reminder (on Watch.stop / forget). Idempotent.
+    pub fn delete_reminder(&self, memo_id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .borrow()
+            .execute("DELETE FROM reminders WHERE memo_id = ?1", params![memo_id])?;
+        Ok(())
+    }
+
+    /// All reminders, newest first (for a /reminders listing / debugging).
+    pub fn all_reminders(&self) -> rusqlite::Result<Vec<ReminderRow>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT memo_id, memo, wake, conversation_id, user_id, user_name, created_at
+             FROM reminders ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], ReminderRow::from_row)?;
+        rows.collect()
+    }
+}
+
+/// A durable self-notification's stored half.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReminderRow {
+    pub memo_id: String,
+    pub memo: String,
+    pub wake: String,
+    pub conversation_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub created_at: i64,
+}
+
+impl ReminderRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(ReminderRow {
+            memo_id: r.get(0)?,
+            memo: r.get(1)?,
+            wake: r.get(2)?,
+            conversation_id: r.get(3)?,
+            user_id: r.get(4)?,
+            user_name: r.get(5)?,
+            created_at: r.get(6)?,
+        })
     }
 }
 

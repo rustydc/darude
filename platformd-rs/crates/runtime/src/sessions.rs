@@ -139,6 +139,35 @@ impl SessionRequires {
     }
 }
 
+/// The durable held caps the platform re-vends at this handshake
+/// (docs/durable-held-caps.md, Mechanism 2), keyed by the saved-cap
+/// `token` the grain persisted. A grain that `save()`d a peer's cap gets
+/// it back here on its own wake and just *calls* it — the platform owns
+/// the token/restore/wake machinery. The grain correlates each token to
+/// its own subscription record (the irreducible app-side residue).
+///
+/// Empty for the common case (a grain that never saved a peer cap).
+#[derive(Default)]
+pub struct SessionRestored {
+    inner: HashMap<String, Box<dyn ClientHook>>,
+}
+
+impl SessionRestored {
+    /// Take the re-vended cap for `token`, typed as `T`. None if the
+    /// platform didn't re-vend that token this handshake (forgotten,
+    /// severed, or never saved).
+    pub fn take<T: FromClientHook>(&mut self, token: &str) -> Option<T> {
+        self.inner.remove(token).map(FromClientHook::new)
+    }
+    /// The tokens re-vended this handshake, in arbitrary order.
+    pub fn tokens(&self) -> impl Iterator<Item = &str> {
+        self.inner.keys().map(|s| s.as_str())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
 /// The Principal struct the factory receives, as plain Rust strings.
 /// Mirrors the schema's Principal — the helper does the wire
 /// extraction once so each grain doesn't have to.
@@ -166,6 +195,7 @@ pub struct SessionContext {
     pub principal: PrincipalInfo,
     pub rights: Vec<String>,
     pub requires: SessionRequires,
+    pub restored: SessionRestored,
 }
 
 /// Factory closure: given a SessionContext, return a future that
@@ -285,12 +315,27 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
                 .or_default()
                 .push((label, cap.into_client_hook()));
         }
+        // Durable held caps the platform is re-vending for this grain's
+        // saved tokens (Mechanism 2). Absent for grains that never saved a
+        // peer cap; the field is also absent on dialers minted before it
+        // existed, so a read error is treated as "none".
+        let mut restored = SessionRestored::default();
+        if let Ok(restored_reader) = p.get_restored() {
+            for i in 0..restored_reader.len() {
+                let r = restored_reader.get(i);
+                let token = pry!(pry!(r.get_token()).to_str()).to_string();
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+                    pry!(r.get_cap().get_as_capability());
+                restored.inner.insert(token, cap.into_client_hook());
+            }
+        }
         tracing::debug!(
             user = %principal.username, rights = ?rights,
             requires = ?requires.logical_names().collect::<Vec<_>>(),
+            restored = ?restored.tokens().collect::<Vec<_>>(),
             "SessionBootstrap.handshake"
         );
-        let ctx = SessionContext { principal, rights, requires };
+        let ctx = SessionContext { principal, rights, requires, restored };
         // Kick the factory's future, then write its provides into
         // the response. Factory failures propagate as
         // capnp::Error::failed so the dialer's handshake call
@@ -362,5 +407,18 @@ mod tests {
         assert!(r.take::<accept_cap::Client>("llm").is_some());
         assert!(r.take::<accept_cap::Client>("llm").is_none());
         assert!(r.take::<accept_cap::Client>("absent").is_none());
+    }
+
+    #[test]
+    fn restored_take_is_keyed_by_token_and_consuming() {
+        let mut r = SessionRestored::default();
+        r.inner.insert("tok-a".to_string(), hook());
+        assert!(!r.is_empty());
+        assert_eq!(r.tokens().collect::<Vec<_>>(), ["tok-a"]);
+        assert!(r.take::<accept_cap::Client>("tok-a").is_some());
+        // Consumed: a second take is None, and an unknown token is None.
+        assert!(r.take::<accept_cap::Client>("tok-a").is_none());
+        assert!(r.take::<accept_cap::Client>("absent").is_none());
+        assert!(r.is_empty());
     }
 }

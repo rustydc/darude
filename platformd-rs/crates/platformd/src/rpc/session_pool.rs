@@ -50,6 +50,40 @@ pub struct RequiredCap {
     pub hook: Box<dyn ClientHook>,
 }
 
+/// One durable held cap the platform re-vends at a holder's handshake
+/// (docs/durable-held-caps.md, Mechanism 2): the saved-cap `token` the
+/// holder persisted, plus the durable wrapper to hand back (a
+/// `DurableTriggerHook`, which routes each call through the saved cap's
+/// wakeup policy).
+pub struct RestoredCap {
+    pub token: String,
+    pub hook: Box<dyn ClientHook>,
+}
+
+/// Resolves the durable held caps to re-vend at a grain's handshake — one
+/// per `saved_caps` row whose holder is this grain. The supervisor
+/// implements it (it owns the broker + the deps a durable wrapper needs);
+/// the default `EmptyRestoredResolver` re-vends nothing.
+pub trait RestoredResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        starter: &'a Rc<dyn InstanceStarter>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>>;
+}
+
+/// Default: re-vend nothing (tests, and grains that never saved a cap).
+pub struct EmptyRestoredResolver;
+impl RestoredResolver for EmptyRestoredResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        _grain_id: &'a str,
+        _starter: &'a Rc<dyn InstanceStarter>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Resolves the per-session `requires` list a given grain needs:
 /// for each entry in the grain's manifest `requires:` map, return
 /// every bound cap (one for singular requires, 0..N for `many:`),
@@ -139,6 +173,7 @@ pub struct SessionPool {
     data_dir: PathBuf,
     entries: RefCell<HashMap<SessionKey, Rc<SessionEntry>>>,
     requires_resolver: RefCell<Rc<dyn RequiresResolver>>,
+    restored_resolver: RefCell<Rc<dyn RestoredResolver>>,
     /// Broker handle, used to persist interface schemas a grain declares
     /// at handshake so the wire registry can rehydrate at boot. None in
     /// standalone test pools that don't exercise schema persistence.
@@ -151,6 +186,7 @@ impl SessionPool {
             data_dir,
             entries: RefCell::new(HashMap::new()),
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+            restored_resolver: RefCell::new(Rc::new(EmptyRestoredResolver)),
             broker: None,
         }
     }
@@ -161,6 +197,7 @@ impl SessionPool {
             data_dir,
             entries: RefCell::new(HashMap::new()),
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
+            restored_resolver: RefCell::new(Rc::new(EmptyRestoredResolver)),
             broker: Some(broker),
         }
     }
@@ -170,6 +207,14 @@ impl SessionPool {
     /// then every handshake sends an empty requires list.
     pub fn set_requires_resolver(&self, r: Rc<dyn RequiresResolver>) {
         *self.requires_resolver.borrow_mut() = r;
+    }
+
+    /// Install the resolver for durable held caps to re-vend at handshake
+    /// (Mechanism 2). Like `set_requires_resolver`, the supervisor calls
+    /// this once it can build durable wrappers; until then no caps are
+    /// re-vended.
+    pub fn set_restored_resolver(&self, r: Rc<dyn RestoredResolver>) {
+        *self.restored_resolver.borrow_mut() = r;
     }
 
     /// Get an existing session or open a new one. Ensures the grain
@@ -201,14 +246,24 @@ impl SessionPool {
         // Poll briefly for the grain to bring the listener up. The
         // grain's serve_sessions task may start a beat after
         // mark_ready fires.
+        // Poll for a listener that actually ACCEPTS, not just a sock file
+        // that exists. On a wake-from-hibernation restart the previous run's
+        // session.sock file lingers until the new grain removes+rebinds it, so
+        // a bare `exists()` check would connect to a stale path and get
+        // ECONNREFUSED. A successful test-connect is the real readiness signal
+        // (the stream is dropped; open_session dials its own below).
         let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
         loop {
             if sock_path.exists() {
-                break;
+                match tokio::net::UnixStream::connect(&sock_path).await {
+                    Ok(_) => break,
+                    // Stale sock / not-yet-rebound listener — keep polling.
+                    Err(_) => {}
+                }
             }
             if std::time::Instant::now() >= deadline {
                 return Err(anyhow!(
-                    "session.sock for {grain_id} not bound within {:?} after ensure_running",
+                    "session.sock for {grain_id} not accepting within {:?} after ensure_running",
                     SESSION_SOCK_WAIT
                 ));
             }
@@ -221,8 +276,32 @@ impl SessionPool {
             .resolve_for(grain_id, principal, rights)
             .await
             .with_context(|| format!("resolve requires for {grain_id}"))?;
-        let entry = open_session(&sock_path, principal, rights, requires, self.broker.as_ref())
+        // Durable held caps to re-vend at this handshake (Mechanism 2). A
+        // resolve failure shouldn't sink the whole session — log and offer
+        // none, so a grain with a broken saved_cap row still gets its
+        // requires and provides.
+        let restored = match self
+            .restored_resolver
+            .borrow()
+            .clone()
+            .resolve_for(grain_id, starter)
             .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(grain = %grain_id, "resolve restored caps: {e}");
+                Vec::new()
+            }
+        };
+        let entry = open_session(
+            &sock_path,
+            principal,
+            rights,
+            requires,
+            restored,
+            self.broker.as_ref(),
+        )
+        .await
             .with_context(|| {
                 format!(
                     "open session for grain {grain_id} as `{}`",
@@ -255,6 +334,7 @@ async fn open_session(
     principal: &PrincipalKey,
     rights: &[String],
     requires: Vec<RequiredCap>,
+    restored: Vec<RestoredCap>,
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
 ) -> Result<SessionEntry> {
     let stream = tokio::net::UnixStream::connect(sock_path)
@@ -295,6 +375,15 @@ async fn open_session(
                 entry.get_cap().set_as_capability(rc.hook);
             }
         }
+        {
+            // Re-vended durable held caps, keyed by saved-cap token.
+            let mut rst = p.reborrow().init_restored(restored.len() as u32);
+            for (i, rc) in restored.into_iter().enumerate() {
+                let mut entry = rst.reborrow().get(i as u32);
+                entry.set_token(&rc.token);
+                entry.get_cap().set_as_capability(rc.hook);
+            }
+        }
     }
     let resp = req.send().promise.await.map_err(|e| anyhow!("handshake: {e}"))?;
     let provides_reader = resp.get()?.get_provides()?;
@@ -331,4 +420,87 @@ async fn open_session(
         "session opened"
     );
     Ok(SessionEntry { provides, _driver: driver })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::lazy_provider::NoopStarter;
+    use darude_runtime::sessions::{serve_sessions_at, SessionContext, SessionFactory, SessionProvides};
+
+    /// A restored resolver that hands back one stub cap under a fixed token.
+    struct OneTokenResolver {
+        token: String,
+    }
+    impl RestoredResolver for OneTokenResolver {
+        fn resolve_for<'a>(
+            &'a self,
+            _grain_id: &'a str,
+            _starter: &'a Rc<dyn InstanceStarter>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>> {
+            Box::pin(async move {
+                struct Stub;
+                impl darude_wire::persistent_capnp::persistent::Server for Stub {}
+                let client: darude_wire::persistent_capnp::persistent::Client =
+                    capnp_rpc::new_client(Stub);
+                Ok(vec![RestoredCap {
+                    token: self.token.clone(),
+                    hook: client.into_client_hook(),
+                }])
+            })
+        }
+    }
+
+    // End-to-end: a grain's handshake receives the durable caps the
+    // RestoredResolver re-vends, keyed by token, in ctx.restored. Drives the
+    // real SessionPool dial against a real serve_sessions_at listener.
+    #[test]
+    fn handshake_re_vends_restored_caps_keyed_by_token() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let data_dir = std::env::temp_dir()
+                .join(format!("darude-revend-{}", uuid::Uuid::new_v4()));
+            let run = data_dir.join("instances").join("g1").join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let sock = run.join("session.sock");
+
+            // Grain side: a factory that records the restored tokens it sees.
+            let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let seen_f = seen.clone();
+            let factory: SessionFactory = Rc::new(move |ctx: SessionContext| {
+                let seen_f = seen_f.clone();
+                Box::pin(async move {
+                    seen_f
+                        .borrow_mut()
+                        .extend(ctx.restored.tokens().map(|t| t.to_string()));
+                    Ok(SessionProvides::new())
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            // Wait for the listener to bind.
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            // Platform side: a pool whose restored resolver re-vends token "t1".
+            let pool = SessionPool::new(data_dir);
+            pool.set_restored_resolver(Rc::new(OneTokenResolver { token: "t1".into() }));
+            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
+            pool.get_or_open("g1", &PrincipalKey::anonymous(), &[], &starter)
+                .await
+                .expect("session opens");
+
+            assert_eq!(seen.borrow().as_slice(), ["t1".to_string()]);
+        });
+    }
 }

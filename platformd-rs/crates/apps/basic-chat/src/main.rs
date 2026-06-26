@@ -27,16 +27,19 @@
 // LlmChatV1.with_tag is added to llm-chat-v1.capnp and the caretaker
 // impl on the platform side ports the TS withTag pattern.
 
+mod notify;
 mod store;
 
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
-use darude_runtime::introspect::SchemaCache;
+use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::{accept_cap, llm_chat_v1, taggable};
+use darude_wire::restorable_capnp::restorable;
+use darude_wire::self_notify_v1_capnp::self_notify;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::StreamExt;
 use http_body_util::combinators::BoxBody;
@@ -382,6 +385,90 @@ impl AppCtx {
         let conv_id = self.room.borrow().conversations[idx].id.clone();
         if let Err(e) = self.store.insert_steps(ROOM_KEY, &conv_id, message_idx, steps) {
             tracing::warn!("chat store: insert_steps failed: {e}");
+        }
+    }
+
+    /// Build the per-turn `self_notify` mint tool, bound to the conversation
+    /// + user a fired reminder should replay into. Vended as an OpaqueCap tool
+    /// alongside the user's stashed caps (see the send handler).
+    fn self_notify_tool(&self, conv_id: &str, u: &HeaderUser) -> StashedCap {
+        let fire: Rc<dyn notify::SelfFire> = Rc::new(ChatFire { app: self.clone() });
+        let sn = notify::SelfNotifyImpl {
+            store: self.store.clone(),
+            fire,
+            conversation_id: conv_id.to_string(),
+            user_id: u.user_id.clone(),
+            user_name: u.display_name.clone(),
+        };
+        let client: self_notify::Client = capnp_rpc::new_client(sn);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("self_notify.v1")
+            .expect("self_notify.v1 schema is compiled into darude_wire");
+        StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "self_notify".into(),
+            schema: schema.to_vec(),
+        }
+    }
+
+    /// Re-enter the chat when a durable callback fires: inject the reminder's
+    /// memo + the firer's payload as a turn (shown live), then run an agent
+    /// turn and post the reply. Best-effort — a missing reminder/LLM just
+    /// leaves the notification in the thread. This is `notify::SelfFire`,
+    /// reached via the re-vended/ restored SelfTrigger.
+    async fn run_fired_turn(&self, memo_id: &str, payloads: &[Value]) {
+        self.ensure_room_loaded();
+        let Some(rem) = self.store.get_reminder(memo_id).ok().flatten() else {
+            tracing::warn!(memo_id, "fired trigger: no reminder row");
+            return;
+        };
+        self.ensure_prefs_loaded(&rem.user_id);
+        if self.room.borrow().conversations.is_empty() {
+            return;
+        }
+        let idx = self
+            .room
+            .borrow()
+            .conversations
+            .iter()
+            .position(|c| c.id == rem.conversation_id)
+            .unwrap_or(0);
+        let prompt = format!("[notification] {}\n{}", rem.memo, describe_payloads(payloads));
+        self.push_message(idx, "user", &rem.user_name, &rem.user_id, &prompt);
+        let conv_id = self.room.borrow().conversations[idx].id.clone();
+        self.broadcast_message(
+            &conv_id,
+            "",
+            &Message {
+                role: "user".into(),
+                content: prompt,
+                author: rem.user_name.clone(),
+                author_id: rem.user_id.clone(),
+            },
+        );
+        let Some(llm) = self.llm.borrow().clone() else {
+            tracing::warn!("fired trigger: llm not bound; left the notification in the thread");
+            return;
+        };
+        let mut context_msgs = self.build_context(&llm, idx).await;
+        self.prepend_personality(&rem.user_id, &mut context_msgs);
+        let model = self.selected_model(&rem.user_id);
+        match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
+            Ok((text, _inp, _out, steps)) => {
+                let mi = self.push_message(idx, "assistant", "", "", &text);
+                self.record_steps(idx, mi, &steps);
+                self.broadcast_message(
+                    &conv_id,
+                    "",
+                    &Message {
+                        role: "assistant".into(),
+                        content: text,
+                        author: String::new(),
+                        author_id: String::new(),
+                    },
+                );
+            }
+            Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
         }
     }
 
@@ -762,6 +849,7 @@ async fn send_chat(
 async fn send_agent(
     llm: &llm_chat_v1::Client,
     stash: &Rc<RefCell<Vec<StashedCap>>>,
+    extra: &[StashedCap],
     messages: &[Message],
     model: &str,
 ) -> Result<(String, u32, u32, Vec<Step>), String> {
@@ -776,10 +864,11 @@ async fn send_agent(
             entry.set_role(role_for(m));
             entry.set_content(&m.content);
         }
-        // Tools: one OpaqueCap per stashed cap.
+        // Tools: one OpaqueCap per stashed cap, plus any per-turn `extra`
+        // tools (e.g. the self_notify mint tool — see the send handler).
         let s = stash.borrow();
-        let mut tools_b = req_b.reborrow().init_tools(s.len() as u32);
-        for (i, sc) in s.iter().enumerate() {
+        let mut tools_b = req_b.reborrow().init_tools((s.len() + extra.len()) as u32);
+        for (i, sc) in s.iter().chain(extra.iter()).enumerate() {
             let mut oc = tools_b.reborrow().get(i as u32);
             oc.set_interface_id(sc.iface_id);
             oc.set_label(&sc.label);
@@ -800,6 +889,70 @@ async fn send_agent(
     }
     let (steps, input_tokens, output_tokens) = collect_steps(inner)?;
     Ok((text, input_tokens, output_tokens, steps))
+}
+
+/// Adapts the grain's `run_fired_turn` to the `notify::SelfFire` seam so the
+/// self-notify cap machinery stays decoupled from the HTTP/LLM stack.
+#[derive(Clone)]
+struct ChatFire {
+    app: AppCtx,
+}
+impl notify::SelfFire for ChatFire {
+    fn fire(
+        &self,
+        memo_id: String,
+        payloads: Vec<Value>,
+    ) -> futures::future::LocalBoxFuture<'static, ()> {
+        let app = self.app.clone();
+        Box::pin(async move { app.run_fired_turn(&memo_id, &payloads).await })
+    }
+}
+
+/// Render a batch of coalesced pokes to a short block for the re-entered turn:
+/// one line per poke (deduped), or empty when they carry no metadata. A single
+/// inbox drain hands the whole batch in; the agent drains specifics itself.
+fn describe_payloads(vs: &[Value]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for v in vs {
+        let line = describe_payload(v);
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Render a trigger payload to a short human/LLM-readable line for the
+/// re-entered turn. The payload is edge-triggered metadata (e.g. a cursor),
+/// not the change itself — the agent drains specifics via the sink's own read.
+fn describe_payload(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Text(s) => s.clone(),
+        Value::Struct(fields) => fields
+            .iter()
+            .map(|(k, val)| format!("{k}={}", scalar_str(val)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => scalar_str(other),
+    }
+}
+
+/// A scalar `Value` as a compact string (non-scalars get a debug-ish form).
+fn scalar_str(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Text(s) => s.clone(),
+        Value::Enum(s) => s.clone(),
+        Value::Data(d) => format!("<{} bytes>", d.len()),
+        Value::List(items) => format!("[{} items]", items.len()),
+        Value::Struct(_) => "{…}".into(),
+        Value::Cap(_) => "<cap>".into(),
+    }
 }
 
 /// A capnp Text field as an owned String, empty on any error.
@@ -1593,8 +1746,18 @@ async fn handle(
                 // back to plain chat() — same wire shape, lower
                 // overhead, preserves the existing e2e behavior.
                 let has_tools = !ctx.stash.borrow().is_empty();
+                // When the user has offered a sink tool (so we're in agent
+                // mode), also vend the self_notify mint tool, bound to THIS
+                // conversation + user — the model can mint a durable callback
+                // and hand it to any sink (e.g. outline.watch). Pure-chat turns
+                // stay on send_chat, unchanged.
+                let extra_tools = if has_tools {
+                    vec![ctx.self_notify_tool(id, &u)]
+                } else {
+                    Vec::new()
+                };
                 let (text, model, inp, out, steps) = if has_tools {
-                    match send_agent(&llm, &ctx.stash, &context_msgs, &req_model).await {
+                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
                         Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
                         Err(msg) => {
                             if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
@@ -1740,8 +1903,16 @@ fn main() -> Result<()> {
                         subscribers: ctx_for_factory.subscribers.clone(),
                     };
                     let cap: accept_cap::Client = capnp_rpc::new_client(accept);
+                    // restorable.v1: lets the platform rebuild a durable
+                    // self-callback (SelfTrigger) on wake, keyed by the
+                    // reminder's memo_id (the SturdyRef objectId).
+                    let restorer: restorable::Client = capnp_rpc::new_client(notify::Restorer {
+                        store: ctx_for_factory.store.clone(),
+                        fire: Rc::new(ChatFire { app: ctx_for_factory.clone() }),
+                    });
                     Ok(SessionProvides::new()
-                        .add("accept_cap.v1", cap.into_client_hook()))
+                        .add("accept_cap.v1", cap.into_client_hook())
+                        .add("restorable.v1", restorer.into_client_hook()))
                 })
             });
         tokio::task::spawn_local(async move {

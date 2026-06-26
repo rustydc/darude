@@ -28,6 +28,7 @@ fn main() {
         "restorable.capnp",
         "saver.capnp",
         "schedule-v1.capnp",
+        "self-notify-v1.capnp",
         "session.capnp",
         "shelf.capnp",
         "spawn.capnp",

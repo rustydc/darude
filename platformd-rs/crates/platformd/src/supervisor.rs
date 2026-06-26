@@ -298,6 +298,13 @@ impl Supervisor {
     pub fn sessions(&self) -> Rc<SessionPool> {
         self.sessions.clone()
     }
+    /// An `InstanceStarter` backed by this supervisor — wakes a hibernated
+    /// grain via `ensure_running`. The fire/restore paths take one of these;
+    /// exposed so an out-of-crate integration test can drive a real
+    /// restore-to-a-grain delivery.
+    pub fn starter(self: &Rc<Self>) -> Rc<dyn InstanceStarter> {
+        Rc::new(SupervisorStarter { sup: self.clone() })
+    }
 
     /// Install the SupervisorRequiresResolver on the SessionPool.
     /// Called once at startup, after the supervisor is wrapped in
@@ -305,6 +312,10 @@ impl Supervisor {
     pub fn install_requires_resolver(self: &Rc<Self>) {
         self.sessions
             .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
+                sup: self.clone(),
+            }));
+        self.sessions
+            .set_restored_resolver(Rc::new(SupervisorRestoredResolver {
                 sup: self.clone(),
             }));
     }
@@ -1655,8 +1666,9 @@ impl Supervisor {
     }
 
     /// One sweep iteration. Extracted so tests can drive it without
-    /// running the timer loop.
-    pub(crate) async fn hibernation_sweep_once(&self, now: std::time::Instant) {
+    /// running the timer loop. `pub` so out-of-crate integration tests
+    /// (the durable-held-caps gVisor smoke) can force a hibernation.
+    pub async fn hibernation_sweep_once(&self, now: std::time::Instant) {
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
@@ -1804,17 +1816,35 @@ impl Supervisor {
         let starter: Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
             Rc::new(SupervisorStarter { sup: self.clone() });
         for row in due {
-            let payload = decode_trigger_payload(row.payload.as_deref());
-            let fired = crate::rpc::triggers::invoke_saved(
-                &row.token,
-                row.method.as_deref(),
-                &payload,
-                &self.db,
-                &self.broker,
-                self.sessions.clone(),
-                starter.clone(),
-            )
-            .await;
+            // A durable-cap drain (debounce/digest Defer) delivers the
+            // COALESCED pending, not the row's stale payload — route it
+            // through drain_durable. Everything else is an ordinary
+            // scheduled call.
+            let fired = if row.method.as_deref()
+                == Some(crate::rpc::triggers::DURABLE_DRAIN_METHOD)
+            {
+                crate::rpc::triggers::drain_durable(
+                    &row.owner_subject,
+                    &row.token,
+                    &self.db,
+                    &self.broker,
+                    self.sessions.clone(),
+                    starter.clone(),
+                )
+                .await
+            } else {
+                let payload = decode_trigger_payload(row.payload.as_deref());
+                crate::rpc::triggers::invoke_saved(
+                    &row.token,
+                    row.method.as_deref(),
+                    &payload,
+                    &self.db,
+                    &self.broker,
+                    self.sessions.clone(),
+                    starter.clone(),
+                )
+                .await
+            };
             let alive = matches!(fired, Ok(true));
             if !alive {
                 // Dead token (unknown / severed / target gone) — drop
@@ -1872,13 +1902,49 @@ impl Supervisor {
                 &sup.db,
                 &sup.broker,
                 sup.sessions.clone(),
-                starter,
+                starter.clone(),
             )
             .await
             {
                 tracing::warn!(target = %id, "replay auto-offers: {e}");
             }
+            // Piggyback drain: this grain is the target of any `piggyback`
+            // durable caps. It's waking anyway, so deliver anything pending
+            // now — "store-and-forward for free," zero extra wakes
+            // (docs/durable-held-caps.md).
+            sup.drain_piggyback_for_target(&id, &starter).await;
         });
+    }
+
+    /// Deliver any pending `piggyback` durable notifications owed to
+    /// `target_grain`, which is waking naturally. Best-effort: a dead saved
+    /// cap is GC'd by `drain_durable`; a failed delivery is logged.
+    async fn drain_piggyback_for_target(
+        self: &Rc<Self>,
+        target_grain: &str,
+        starter: &Rc<dyn crate::rpc::lazy_provider::InstanceStarter>,
+    ) {
+        let owed = match self.broker.pending_piggyback_for_target(target_grain) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(target = %target_grain, "piggyback drain query: {e}");
+                return;
+            }
+        };
+        for (holder, token) in owed {
+            if let Err(e) = crate::rpc::triggers::drain_durable(
+                &holder,
+                &token,
+                &self.db,
+                &self.broker,
+                self.sessions.clone(),
+                starter.clone(),
+            )
+            .await
+            {
+                tracing::warn!(target = %target_grain, "piggyback drain: {e}");
+            }
+        }
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
@@ -3631,6 +3697,59 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 ) {
                     out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
                 }
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Re-vends durable held caps at a grain's handshake (Mechanism 2,
+/// docs/durable-held-caps.md). For each `saved_caps` row whose holder is
+/// this grain, hands back a `DurableTriggerHook` keyed by the saved-cap
+/// token: calling it re-derives a live cap from the token and applies the
+/// Sink's wakeup policy, so the grain just calls its saved caps again
+/// after its own hibernation. Rows whose underlying sturdy_ref is gone
+/// (forgotten/severed) are skipped and GC'd.
+pub struct SupervisorRestoredResolver {
+    pub sup: Rc<Supervisor>,
+}
+
+impl crate::rpc::session_pool::RestoredResolver for SupervisorRestoredResolver {
+    fn resolve_for<'a>(
+        &'a self,
+        grain_id: &'a str,
+        starter: &'a Rc<dyn InstanceStarter>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RestoredCap>>> + 'a>>
+    {
+        Box::pin(async move {
+            let saved = self.sup.broker.list_saved_caps(grain_id)?;
+            let db = self.sup.broker.db();
+            let mut out = Vec::new();
+            for row in saved {
+                // A saved_cap whose sturdy_ref no longer resolves (the
+                // provider forgot it, or a parent grant was severed) is
+                // dead — drop the registry row and don't re-vend it.
+                let parent_cap_id = match self
+                    .sup
+                    .broker
+                    .restore_sturdy_ref_privileged(&row.token)?
+                {
+                    Some(sr) => sr.parent_cap_id,
+                    None => {
+                        let _ = self.sup.broker.delete_saved_cap(grain_id, &row.token);
+                        continue;
+                    }
+                };
+                let hook = crate::rpc::triggers::DurableTriggerHook::new(
+                    grain_id.to_string(),
+                    row.token.clone(),
+                    parent_cap_id,
+                    db.clone(),
+                    self.sup.broker.clone(),
+                    self.sup.sessions.clone(),
+                    starter.clone(),
+                );
+                out.push(crate::rpc::session_pool::RestoredCap { token: row.token, hook });
             }
             Ok(out)
         })

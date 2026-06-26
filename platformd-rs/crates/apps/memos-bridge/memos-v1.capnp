@@ -54,9 +54,56 @@ interface MemosV1 {
   # Returns a Subscription cap; dropping it cancels the stream.
   # The bridge polls the list endpoint (memos has no native push
   # surface in v1), so events have ~1-2s latency by default.
+  #
+  # This is the LIVE tier — it dies on either grain's hibernation.
+  # For a hibernation-correct subscription use `watch` (durable held
+  # caps), with `changesSince` as the idempotent drain.
   subscribe @6 (subscriber :Subscriber) -> (subscription :ChangeSubscription);
 
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Idempotent drain: the memo events since a cursor (createTime/updateTime
+  # millis), oldest-first. The Sink calls this after a `watch` notification
+  # to learn WHAT changed (the notification carries only the cursor). Maps
+  # onto the same list endpoint, filtered client-side by `updatedAt > since`.
+  changesSince @7 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER owns
+  # (it implements restorable.v1 so the platform can rebuild it on wake). The
+  # bridge `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor) on each coalesced change, waking the
+  # caller per that policy. No Deliver/Saver needed. Returns a `Watch` to stop.
+  watch @8 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
   # === Types ===
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;      # exclusive cursor; 0 = from the beginning
+    includeOthers @1 :Bool;     # include others' PROTECTED/PUBLIC memos
+    limit @2 :UInt32;           # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(ChangeEvent);
+    # Pass back as the next `sinceMillis` (max event time seen, or the
+    # request cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+    includeOthers @1 :Bool;
+    sinceMillis @2 :Int64;      # starting cursor; 0 = changes from now
+  }
 
   struct ListRequest {
     # Memos per page. Default 20, server-capped at 100. The
