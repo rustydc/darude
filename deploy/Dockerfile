@@ -13,10 +13,16 @@
 FROM rust:1.83-slim-bookworm AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
+# JDK 21 (collab-notes javac) isn't in bookworm's main repo — it lands in
+# Debian trixie. Pull it from bookworm-backports; everything else is in main.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils git python3 build-essential pkg-config \
       capnproto libcapnp-dev \
-      openjdk-21-jdk-headless \
+    && echo 'deb http://deb.debian.org/debian bookworm-backports main' \
+         > /etc/apt/sources.list.d/backports.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends -t bookworm-backports \
+         openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
