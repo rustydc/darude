@@ -204,6 +204,16 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
+      # Add the musl target to the PINNED toolchain. Each build.sh runs its own
+      # `rustup target add` from the repo root, which lands on the default
+      # toolchain — but cargo builds inside platformd-rs under rust-toolchain.toml
+      # (1.95.0), so the target must be added there or the static sidecar build
+      # fails with "can't find crate for `core`" (same footgun pack-first-party
+      # documents).
+      - name: Add musl target (pinned toolchain)
+        working-directory: platformd-rs
+        run: rustup target add x86_64-unknown-linux-musl
+
       - name: Build workspace image
         run: bash apps/workspace/build.sh
 
@@ -271,10 +281,13 @@ jobs:
       - name: Install grain build toolchain
         run: bash scripts/setup-ubuntu.sh
 
-      # outline's pack pulls Postgres extensions (e.g. pg_trgm) from -contrib;
-      # the base postgresql package doesn't ship them. Harmless for other apps.
-      - name: Install postgresql-contrib
-        run: sudo apt-get install -y postgresql-contrib
+      # outline-specific host deps the toolchain script doesn't cover:
+      #   postgresql-contrib — its pack pulls Postgres extensions (e.g. pg_trgm).
+      #   redis-server       — its pack bundles `$(command -v redis-server)`; if
+      #                        absent the path expands empty and `install` fails.
+      # Harmless for the other apps.
+      - name: Install outline host deps (postgresql-contrib + redis-server)
+        run: sudo apt-get install -y postgresql-contrib redis-server
 
       - name: Cargo cache
         uses: actions/cache@v4
