@@ -1,6 +1,6 @@
 name: ci
 
-# Primary CI gate for the workspace. Four jobs:
+# Primary CI gate for the workspace. Five jobs:
 #
 #   unit — `cargo test --workspace`. Fast, deterministic, no sandbox
 #          needed (in-memory SQLite, OCI-config-as-data, etc.). Covers the
@@ -27,6 +27,20 @@ name: ci
 #          container users actually deploy (Rust workspace + JDK 21/8 +
 #          Wave fetch). Heavy, so build-only (no push) with a buildx GHA
 #          layer cache. Catches a broken Dockerfile before a deploy does.
+#
+#   grain-images — the third-party grains that build their image from
+#          UPSTREAM SOURCE (apps/<x>/fetch.sh): forgejo, grist, hedgedoc,
+#          memos, miniflux, nodered, outline, rustpad, wave. (photoprism is
+#          excluded — it's a `runtime: command` grain that fetches a prebuilt
+#          package, not an image build.) One matrix leg per app; each installs
+#          the full toolchain (scripts/setup-ubuntu.sh) and runs fetch.sh,
+#          which clones + patches + builds upstream and packs img.tar.
+#          This is PACK-ONLY:
+#          we deliberately don't build platformd, so each fetch.sh skips
+#          the gVisor state-template seal (it guards on `[ -x platformd ]`
+#          and only warns when absent) — the seal needs runsc, which hosted
+#          runners can't run reliably (see the e2e job). fail-fast: false so
+#          one app's upstream hiccup doesn't mask the others; non-required.
 
 on:
   pull_request:
@@ -227,3 +241,65 @@ jobs:
           tags: darude:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Build each from-source third-party grain image (apps/<x>/fetch.sh). One
+  # matrix leg per app; pack-only (no platformd → no gVisor state-template
+  # seal, which hosted runners can't run reliably). fail-fast: false so a
+  # single upstream hiccup doesn't mask the rest. Not a required check.
+  grain-images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - forgejo
+          - grist
+          - hedgedoc
+          - memos
+          - miniflux
+          - nodered
+          - outline
+          - rustpad
+          - wave
+    steps:
+      - uses: actions/checkout@v4
+
+      # The full grain-build toolchain (go, node 24, postgres, jdk8, rust,
+      # umoci, skopeo, …). Idempotent and non-interactive; degrades gracefully
+      # if an optional upstream is unreachable. This is the documented "make a
+      # host that can build every grain" path.
+      - name: Install grain build toolchain
+        run: bash scripts/setup-ubuntu.sh
+
+      # outline's pack pulls Postgres extensions (e.g. pg_trgm) from -contrib;
+      # the base postgresql package doesn't ship them. Harmless for other apps.
+      - name: Install postgresql-contrib
+        run: sudo apt-get install -y postgresql-contrib
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            platformd-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Build upstream from source + pack img.tar. We do NOT build platformd, so
+      # fetch.sh's state-template seal self-skips (it guards on `[ -x platformd
+      # ]`) — keeping this leg off the flaky gVisor path. setup-ubuntu.sh put
+      # go + rust on PATH via /etc/profile.d; source it so this step sees them.
+      - name: Build ${{ matrix.app }} image
+        run: |
+          set -euo pipefail
+          [ -f /etc/profile.d/go.sh ] && . /etc/profile.d/go.sh || true
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env" || true
+          bash apps/${{ matrix.app }}/fetch.sh
+
+      - name: Assert ${{ matrix.app }} image archive staged
+        run: |
+          set -euo pipefail
+          f="apps/${{ matrix.app }}/img.tar"
+          [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
+          echo "ok: $f ($(du -h "$f" | cut -f1))"
