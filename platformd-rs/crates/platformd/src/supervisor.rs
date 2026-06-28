@@ -885,14 +885,25 @@ impl Supervisor {
         }
 
         // 3. readiness — grain-authoritative (docs/grain-templates.md).
-        //    - RPC grains: ready when session.sock appears. That is the
-        //      grain's handshake listener, which it binds LAST, after
-        //      first-boot provisioning — so "ready" means "provisioned."
-        //      http.sock is a DATA plane (it may be bound early by the
-        //      ingress bridge, before provisioning) and says nothing about
-        //      readiness, so it is deliberately NOT consulted here.
-        //    - Pure-HTTP grains (no cap surface): http.sock is the only
-        //      readiness signal they have.
+        //    A grain is ready once *every* surface it declares is up:
+        //    - RPC grains: session.sock appears. That is the grain's
+        //      handshake listener, which it binds LAST, after first-boot
+        //      provisioning — so "ready" means "provisioned."
+        //    - HTTP grains: http.sock appears. For image grains the ingress
+        //      bridge binds it only once the app's TCP port answers
+        //      (egress-bridge serve_ingress), so it tracks real HTTP
+        //      readiness; native grains bind it themselves.
+        //    - Hybrid grains (RPC *and* HTTP — e.g. rustpad: a capnp bridge
+        //      sidecar plus an HTTP server behind the ingress bridge) must
+        //      satisfy BOTH. The two sockets are bound by independent
+        //      processes with no ordering guarantee: serve_sessions binds
+        //      session.sock the moment the bridge starts (the factory dials
+        //      the app lazily, per session), while http.sock waits on the
+        //      app's port. Gating on session.sock alone marks the grain
+        //      Ready before http.sock exists, and the HTTP proxy then fails
+        //      its post-wake sock.exists() check with "socket missing after
+        //      wake". Requiring both never fires earlier than session.sock
+        //      did before, so the provisioning guarantee is preserved.
         //    - Neither: optimistic ready once spawned (rare).
         let sup = self.clone();
         let id = row.id.clone();
@@ -912,21 +923,11 @@ impl Supervisor {
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + ready_deadline;
             loop {
-                if needs_rpc {
-                    // session.sock — the grain bound its SessionBootstrap
-                    // listener (its last startup step, post-provisioning).
-                    if session_sock.exists() {
-                        sup.mark_ready(&id);
-                        return;
-                    }
-                } else if let Some(sock) = &http_sock {
-                    // Pure-HTTP grain: http.sock is its readiness signal.
-                    if sock.exists() {
-                        sup.mark_ready(&id);
-                        return;
-                    }
-                } else {
-                    // No RPC and no HTTP route — optimistic ready once spawned.
+                // RPC surface up (or none required), AND HTTP surface up (or
+                // none declared). A grain with neither is ready immediately.
+                let rpc_ready = !needs_rpc || session_sock.exists();
+                let http_ready = http_sock.as_ref().map_or(true, |s| s.exists());
+                if rpc_ready && http_ready {
                     sup.mark_ready(&id);
                     return;
                 }
