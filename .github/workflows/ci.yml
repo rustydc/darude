@@ -1,6 +1,6 @@
 name: ci
 
-# Primary CI gate for the workspace. Two jobs:
+# Primary CI gate for the workspace. Five jobs:
 #
 #   unit — `cargo test --workspace`. Fast, deterministic, no sandbox
 #          needed (in-memory SQLite, OCI-config-as-data, etc.). Covers the
@@ -13,6 +13,34 @@ name: ci
 #          wave scenario (heavy: OpenJDK 8 + a large fetch). Each gVisor
 #          assertion self-skips if the runner can't execute runsc, so a
 #          restricted runner degrades gracefully rather than failing.
+#          Also runs scripts/pack-first-party.sh, which is itself an
+#          image build (the first-party grains, `FROM scratch` via pack-oci).
+#
+#   images — the two third-party grain images that ship as staged OCI
+#          archives: apps/workspace (devcontainer base + ttyd +
+#          workspace-init) and apps/mealie (upstream Mealie + bridge/sso +
+#          start.sh). Both build daemonlessly (skopeo + umoci + static-musl
+#          sidecars), the same toolchain e2e already uses, so this just
+#          exercises each build.sh end-to-end and asserts the img.tar lands.
+#
+#   deploy-image — `docker build` of deploy/Dockerfile, the all-in-one
+#          container users actually deploy (Rust workspace + JDK 21/8 +
+#          Wave fetch). Heavy, so build-only (no push) with a buildx GHA
+#          layer cache. Catches a broken Dockerfile before a deploy does.
+#
+#   grain-images — the third-party grains that build their image from
+#          UPSTREAM SOURCE (apps/<x>/fetch.sh): forgejo, grist, hedgedoc,
+#          memos, miniflux, nodered, outline, rustpad, wave. (photoprism is
+#          excluded — it's a `runtime: command` grain that fetches a prebuilt
+#          package, not an image build.) One matrix leg per app; each installs
+#          the full toolchain (scripts/setup-ubuntu.sh) and runs fetch.sh,
+#          which clones + patches + builds upstream and packs img.tar.
+#          This is PACK-ONLY:
+#          we deliberately don't build platformd, so each fetch.sh skips
+#          the gVisor state-template seal (it guards on `[ -x platformd ]`
+#          and only warns when absent) — the seal needs runsc, which hosted
+#          runners can't run reliably (see the e2e job). fail-fast: false so
+#          one app's upstream hiccup doesn't mask the others; non-required.
 
 on:
   pull_request:
@@ -138,3 +166,153 @@ jobs:
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
+
+  # Build the two third-party grain images daemonlessly (skopeo + umoci +
+  # static-musl sidecars) — the same toolchain e2e uses. Each build.sh pulls
+  # its upstream base (devcontainer / Mealie), drops in the darude artifacts,
+  # and repacks to img.tar. We don't run the images here, just assert each
+  # build completes and stages a non-empty archive.
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # capnproto: the wire crate (a dep of workspace-init + mealie-bridge)
+      # shells out to `capnp` at build time. skopeo pulls the base images,
+      # musl-tools builds the static sidecars. (umoci isn't apt — fetched.)
+      - name: Install capnproto + skopeo + musl-tools
+        run: sudo apt-get update && sudo apt-get install -y capnproto skopeo musl-tools
+
+      - name: Install umoci
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${A}" -o "$tmp/umoci"
+          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
+          umoci --version | sed -n 1p
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            platformd-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Add the musl target to the PINNED toolchain. Each build.sh runs its own
+      # `rustup target add` from the repo root, which lands on the default
+      # toolchain — but cargo builds inside platformd-rs under rust-toolchain.toml
+      # (1.95.0), so the target must be added there or the static sidecar build
+      # fails with "can't find crate for `core`" (same footgun pack-first-party
+      # documents).
+      - name: Add musl target (pinned toolchain)
+        working-directory: platformd-rs
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Build workspace image
+        run: bash apps/workspace/build.sh
+
+      - name: Build mealie image
+        run: bash apps/mealie/build.sh
+
+      # Both build.sh scripts stage to apps/<name>/img.tar; fail loudly if an
+      # archive is missing or empty.
+      - name: Assert image archives staged
+        run: |
+          set -euo pipefail
+          for f in apps/workspace/img.tar apps/mealie/img.tar; do
+            [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
+            echo "ok: $f ($(du -h "$f" | cut -f1))"
+          done
+
+  # Build the all-in-one deploy container (deploy/Dockerfile). Heavy — it
+  # compiles the full Rust workspace plus the Java apps inside the image — so
+  # it's build-only (no push) with a buildx GHA layer cache to keep reruns
+  # cheap. This is the artifact users deploy via deploy/docker-compose.yml.
+  deploy-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build deploy image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          tags: darude:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Build each from-source third-party grain image (apps/<x>/fetch.sh). One
+  # matrix leg per app; pack-only (no platformd → no gVisor state-template
+  # seal, which hosted runners can't run reliably). fail-fast: false so a
+  # single upstream hiccup doesn't mask the rest. Not a required check.
+  grain-images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - forgejo
+          - grist
+          - hedgedoc
+          - memos
+          - miniflux
+          - nodered
+          - outline
+          - rustpad
+          - wave
+    steps:
+      - uses: actions/checkout@v4
+
+      # The full grain-build toolchain (go, node 24, postgres, jdk8, rust,
+      # umoci, skopeo, …). Idempotent and non-interactive; degrades gracefully
+      # if an optional upstream is unreachable. This is the documented "make a
+      # host that can build every grain" path.
+      - name: Install grain build toolchain
+        run: bash scripts/setup-ubuntu.sh
+
+      # outline-specific host deps the toolchain script doesn't cover:
+      #   postgresql-contrib — its pack pulls Postgres extensions (e.g. pg_trgm).
+      #   redis-server       — its pack bundles `$(command -v redis-server)`; if
+      #                        absent the path expands empty and `install` fails.
+      # Harmless for the other apps.
+      - name: Install outline host deps (postgresql-contrib + redis-server)
+        run: sudo apt-get install -y postgresql-contrib redis-server
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            platformd-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Build upstream from source + pack img.tar. We do NOT build platformd, so
+      # fetch.sh's state-template seal self-skips (it guards on `[ -x platformd
+      # ]`) — keeping this leg off the flaky gVisor path. setup-ubuntu.sh put
+      # go + rust on PATH via /etc/profile.d; source it so this step sees them.
+      - name: Build ${{ matrix.app }} image
+        run: |
+          set -euo pipefail
+          [ -f /etc/profile.d/go.sh ] && . /etc/profile.d/go.sh || true
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env" || true
+          bash apps/${{ matrix.app }}/fetch.sh
+
+      - name: Assert ${{ matrix.app }} image archive staged
+        run: |
+          set -euo pipefail
+          f="apps/${{ matrix.app }}/img.tar"
+          [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
+          echo "ok: $f ($(du -h "$f" | cut -f1))"
