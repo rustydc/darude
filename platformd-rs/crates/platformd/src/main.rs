@@ -509,10 +509,10 @@ fn maybe_seed_defaults(
     // platformd hardcodes NO default catalog. The seeded app list comes
     // entirely from DARUDE_SEED_APPS — a colon-separated list of app dirs
     // relative to the workspace root. scripts/seed-catalog.sh is the
-    // single source of truth for the production list; dev-setup.sh, the
-    // e2e scripts (via lib-e2e.sh), and the deploy container's CMD each
-    // source it to build this var (the e2e scripts append the hidden test
-    // fixtures). Unset/empty → nothing is seeded.
+    // single source of truth for the full production list (sourced by
+    // dev-setup.sh and the deploy container's CMD); the e2e scripts seed
+    // a minimal per-scenario set via lib-e2e.sh's seed_apps. Unset/empty
+    // → nothing is seeded.
     let all_seeds: Vec<String> = std::env::var("DARUDE_SEED_APPS")
         .ok()
         .into_iter()

@@ -2,16 +2,17 @@
 #
 # platformd hardcodes NO default catalog: maybe_seed_defaults installs
 # exactly the app dirs named in DARUDE_SEED_APPS (colon-separated,
-# relative to DARUDE_WORKSPACE) and nothing when it is unset. Every boot
-# path builds that list from here — scripts/dev-setup.sh, the e2e scripts
-# (via lib-e2e.sh's seed_test_fixtures), and the deploy container's CMD —
-# so the production catalog lives in exactly one place.
+# relative to DARUDE_WORKSPACE) and nothing when it is unset. The full
+# production catalog lives here, in one place — sourced by the boot paths
+# that want it whole: scripts/dev-setup.sh and the deploy container's CMD.
+# (The e2e scripts instead seed a minimal per-scenario set via lib-e2e.sh's
+# seed_apps, so a test boots only the grains it launches.)
 #
 # darude_prod_catalog echoes the production apps as a colon-separated
 # list. The hidden TEST fixtures (llm-fake, cap-echo, subagent-ctl) are
-# NOT here — callers that need them append explicitly. Entries whose
-# manifest is absent on a given host (a bridged app whose fetch.sh hasn't
-# run) are skipped by the seeder, so this list is safe everywhere.
+# NOT here. Entries whose manifest is absent on a given host (a bridged
+# app whose fetch.sh hasn't run) are skipped by the seeder, so this list
+# is safe everywhere.
 darude_prod_catalog() {
   local A=platformd-rs/crates/apps
   local apps=(

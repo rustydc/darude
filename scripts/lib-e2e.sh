@@ -1,19 +1,20 @@
-# Build the seeded catalog for a test boot: the production catalog
-# (scripts/seed-catalog.sh, the single source of truth) plus the hidden
-# TEST fixtures, which platformd never seeds on its own — they exist only
-# for the e2e/console tests. llm-fake is always included (nearly every
-# scenario uses it); pass any extra fixture names as args. Exports
-# DARUDE_SEED_APPS; call BEFORE booting platformd.
-#   seed_test_fixtures                 # prod catalog + llm-fake
-#   seed_test_fixtures cap-echo        # ... + cap-echo
-#   seed_test_fixtures subagent-ctl    # ... + subagent-ctl
-seed_test_fixtures() {
-  # shellcheck source=seed-catalog.sh
-  source "$(dirname "${BASH_SOURCE[0]}")/seed-catalog.sh"
-  local A=platformd-rs/crates/apps
-  local list="$(darude_prod_catalog):$A/llm-fake"
-  local x
-  for x in "$@"; do list="$list:$A/$x"; done
+# Seed exactly the named apps for this test boot — a minimal per-scenario
+# catalog. platformd seeds nothing on its own (the catalog is entirely
+# DARUDE_SEED_APPS), so each scenario lists only the apps it actually
+# launches. Each NAME resolves to apps/<name> when that bridged dir
+# exists, else platformd-rs/crates/apps/<name>. Exports DARUDE_SEED_APPS;
+# call BEFORE booting platformd.
+#   seed_apps llm-fake llm-enforcer basic-chat
+seed_apps() {
+  local list="" name dir
+  for name in "$@"; do
+    if [ -f "apps/$name/darude.app.yaml" ]; then
+      dir="apps/$name"
+    else
+      dir="platformd-rs/crates/apps/$name"
+    fi
+    list="${list:+$list:}$dir"
+  done
   export DARUDE_SEED_APPS="$list"
 }
 

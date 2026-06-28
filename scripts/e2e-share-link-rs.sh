@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
 
 source "$(dirname "$0")/lib-e2e.sh"
-seed_test_fixtures   # llm-fake
+seed_apps llm-fake basic-chat
 
 DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-rs-sl}
 PORT=${DARUDE_PORT:-7800}

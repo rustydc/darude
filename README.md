@@ -283,7 +283,7 @@ All optional; sensible defaults shown.
 | `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
 | `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
-| `DARUDE_SEED_APPS` | _(unset → nothing seeded)_ | The **entire** seeded catalog: a `:`-separated list of app dirs (relative to the workspace) to install. platformd hardcodes no app list. `scripts/seed-catalog.sh` (`darude_prod_catalog`) is the single source of truth for the production list; `dev-setup.sh`, the e2e scripts, and the deploy container's `CMD` source it (the e2e scripts append the hidden test fixtures `llm-fake`/`cap-echo`/`subagent-ctl`, which thus never ship to a real deployment). |
+| `DARUDE_SEED_APPS` | _(unset → nothing seeded)_ | The **entire** seeded catalog: a `:`-separated list of app dirs (relative to the workspace) to install. platformd hardcodes no app list. `scripts/seed-catalog.sh` (`darude_prod_catalog`) is the single source of truth for the full production list — sourced by `dev-setup.sh` and the deploy container's `CMD`. The e2e scripts instead seed a minimal per-scenario set (via `lib-e2e.sh`'s `seed_apps`), so the hidden test fixtures (`llm-fake`/`cap-echo`/`subagent-ctl`) only ever load in the tests that need them, never in a real deployment. |
 
 ## How the membrane works
 
