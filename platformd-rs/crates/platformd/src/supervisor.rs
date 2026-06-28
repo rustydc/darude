@@ -1223,8 +1223,20 @@ impl Supervisor {
             .arg(&cid);
         // runsc doesn't --clearenv the guest the way bwrap does; the guest's
         // env is exactly the OCI spec's process.env. Clear the host env on
-        // the runsc process itself for hygiene.
+        // the runsc process itself for hygiene — but keep PATH: when a grain
+        // gets a range-mapped userns (multi-uid grains, e.g. mealie/Postgres),
+        // runsc execs the `newuidmap`/`newgidmap` setuid helpers to write the
+        // map, and with an empty PATH it can't find them ("newuidmap failed:
+        // executable file not found in $PATH"), so the launch dies and the
+        // grain never becomes ready. PATH lives on runsc's own process, not
+        // the guest's (the guest env is the OCI spec's), so this can't leak in.
         c.env_clear();
+        c.env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| {
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+            }),
+        );
         Ok(c)
     }
 
