@@ -211,12 +211,14 @@ echo "dev-setup: starting platformd on $BASE"
 # bwrap. Default to the gVisor tier (runs everywhere runsc works, incl.
 # hybrid-cgroup hosts where crun can't); override to exercise host-kernel crun.
 export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
-# Hidden test fixtures aren't in platformd's production catalog
-# (maybe_seed_defaults). Opt llm-fake in so a dev can launch the
-# key-free "fake chat" from the shell with no API key. cap-echo /
-# subagent-ctl stay test-only — add them here too if you want to poke
-# them locally.
-export DARUDE_SEED_APPS="${DARUDE_SEED_APPS:+$DARUDE_SEED_APPS:}platformd-rs/crates/apps/llm-fake"
+# platformd seeds nothing on its own — the catalog comes entirely from
+# DARUDE_SEED_APPS. Seed the production catalog (the shared source of
+# truth) plus llm-fake, so a dev can launch the key-free "fake chat" from
+# the shell with no API key. cap-echo / subagent-ctl stay test-only — add
+# them here too if you want to poke them locally.
+# shellcheck source=seed-catalog.sh
+source "$ROOT/scripts/seed-catalog.sh"
+export DARUDE_SEED_APPS="$(darude_prod_catalog):platformd-rs/crates/apps/llm-fake"
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \
   "$BIN" > "$LOG" 2>&1 &

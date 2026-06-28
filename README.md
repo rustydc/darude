@@ -232,7 +232,12 @@ pnpm e2e
 # Run platformd. Binds 127.0.0.1:7777 by default. First boot has no
 # admin and prints a one-time setup URL on stdout — visit it to create
 # the first user; after that, sessions are cookies.
-./platformd-rs/target/release/platformd
+#
+# platformd hardcodes no catalog — it installs exactly the app dirs named
+# in DARUDE_SEED_APPS. scripts/seed-catalog.sh holds the production list:
+source scripts/seed-catalog.sh
+DARUDE_SEED_APPS="$(darude_prod_catalog)" ./platformd-rs/target/release/platformd
+#   (or just run scripts/dev-setup.sh, which seeds + boots for you)
 #   → platformd: no admin yet. Visit: http://127.0.0.1:7777/setup?token=...
 #   → http://127.0.0.1:7777/login    (subsequent logins)
 #   → http://127.0.0.1:7777/shell/   (the shell, after login)
@@ -244,9 +249,9 @@ router fans the chat across the OpenAI and Anthropic provider grains by
 model id, and more providers can be powerbox-offered into the router's
 `providers` slot at runtime. For a key-free demo, launch a grain wired
 to **llm-fake** — a fabricate-responses fixture that isn't in the
-production catalog, so seed it first with
-`DARUDE_SEED_APPS=platformd-rs/crates/apps/llm-fake` (or just use
-`scripts/dev-setup.sh`, which opts it in for you).
+production catalog. `scripts/dev-setup.sh` seeds it for you; to add it to
+a manual boot, append it to the catalog:
+`DARUDE_SEED_APPS="$(darude_prod_catalog):platformd-rs/crates/apps/llm-fake"`.
 
 For a one-command local dev loop — wipe `data/`, build, boot, mint an
 admin, launch the agent cluster (plus a key-free fake chat), populate
@@ -278,7 +283,7 @@ All optional; sensible defaults shown.
 | `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
 | `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
-| `DARUDE_SEED_APPS` | _(unset)_ | Extra app dirs (`:`-separated, relative to the workspace) appended to the seeded catalog. Unset in production; the e2e scripts and `dev-setup.sh` use it to opt the hidden test fixtures (`llm-fake`, `cap-echo`, `subagent-ctl`) into the catalog without shipping them to a real deployment. |
+| `DARUDE_SEED_APPS` | _(unset → nothing seeded)_ | The **entire** seeded catalog: a `:`-separated list of app dirs (relative to the workspace) to install. platformd hardcodes no app list. `scripts/seed-catalog.sh` (`darude_prod_catalog`) is the single source of truth for the production list; `dev-setup.sh`, the e2e scripts, and the deploy container's `CMD` source it (the e2e scripts append the hidden test fixtures `llm-fake`/`cap-echo`/`subagent-ctl`, which thus never ship to a real deployment). |
 
 ## How the membrane works
 

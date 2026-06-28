@@ -1,19 +1,20 @@
-# Opt the hidden TEST fixtures into the seeded catalog for this boot.
-# They are NOT in platformd's production default (maybe_seed_defaults) —
-# they exist only for the e2e/console tests — so a scenario that launches
-# one appends its app dir to DARUDE_SEED_APPS (colon-separated, relative
-# to the workspace root). llm-fake is included by default since nearly
-# every scenario uses it; pass any extra fixture names as args.
-#   seed_test_fixtures                 # just llm-fake
-#   seed_test_fixtures cap-echo        # llm-fake + cap-echo
-#   seed_test_fixtures subagent-ctl    # llm-fake + subagent-ctl
-# Call BEFORE booting platformd.
+# Build the seeded catalog for a test boot: the production catalog
+# (scripts/seed-catalog.sh, the single source of truth) plus the hidden
+# TEST fixtures, which platformd never seeds on its own — they exist only
+# for the e2e/console tests. llm-fake is always included (nearly every
+# scenario uses it); pass any extra fixture names as args. Exports
+# DARUDE_SEED_APPS; call BEFORE booting platformd.
+#   seed_test_fixtures                 # prod catalog + llm-fake
+#   seed_test_fixtures cap-echo        # ... + cap-echo
+#   seed_test_fixtures subagent-ctl    # ... + subagent-ctl
 seed_test_fixtures() {
+  # shellcheck source=seed-catalog.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/seed-catalog.sh"
   local A=platformd-rs/crates/apps
-  local list="$A/llm-fake"
+  local list="$(darude_prod_catalog):$A/llm-fake"
   local x
   for x in "$@"; do list="$list:$A/$x"; done
-  export DARUDE_SEED_APPS="${DARUDE_SEED_APPS:+$DARUDE_SEED_APPS:}$list"
+  export DARUDE_SEED_APPS="$list"
 }
 
 # Find an installed package by its manifest app_id; echoes the

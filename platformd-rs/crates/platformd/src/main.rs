@@ -506,87 +506,27 @@ fn maybe_seed_defaults(
     _data_dir: &std::path::Path,
     workspace_root: &std::path::Path,
 ) -> Result<()> {
-    // Apps to surface in the catalog. Order doesn't matter; the
-    // shell sorts by name. New apps land here.
-    let seeds: &[&str] = &[
-        // Agent + building blocks. The agent package bundles
-        // these as sub-grains and auto-offers their caps into the
-        // chat; installing them standalone too lets advanced
-        // users powerbox them into other grains.
-        "platformd-rs/crates/apps/llm-openai-provider",
-        "platformd-rs/crates/apps/llm-anthropic-provider",
-        "platformd-rs/crates/apps/llm-router",
-        "platformd-rs/crates/apps/llm-enforcer",
-        "platformd-rs/crates/apps/basic-chat",
-        // NOTE: the hidden TEST fixtures — llm-fake, cap-echo, and
-        // subagent-ctl — are deliberately NOT in this default catalog.
-        // They are launchable grains that exist only for the e2e/console
-        // tests (a fabricate-responses LLM, two cap-delegation rigs); a
-        // production control plane should not install them at all. A test
-        // (or scripts/dev-setup.sh) opts them in by listing their app dirs
-        // in DARUDE_SEED_APPS, appended to this catalog below.
-        "platformd-rs/crates/apps/web-fetch",
-        "platformd-rs/crates/apps/web-search",
-        "platformd-rs/crates/apps/code-exec",
-        // Workspace monitor — a read-only process dashboard across every
-        // workspace that offers its workspace.v1 cap into the monitor's
-        // `workspaces` slot (`many:`).
-        "platformd-rs/crates/apps/workspace-monitor",
-        // The agent multi-grain package — the user-facing chat.
-        "platformd-rs/crates/apps/agent",
-        // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
-        // host before launch.
-        "apps/wave",
-        // Rustpad — real-time collaborative code editor.
-        "apps/rustpad",
-        // HedgeDoc — real-time collaborative markdown editor (the
-        // maintained CodiMD successor). apps/hedgedoc/fetch.sh builds
-        // the upstream tree on the host.
-        "apps/hedgedoc",
-        // PhotoPrism — photos as a single-process grain (SQLite +
-        // bundled CPU tensorflow). apps/photoprism/fetch.sh downloads
-        // the upstream prebuilt package on the host. (The immich
-        // compose experiment lives on unseeded at
-        // platformd-rs/crates/apps/immich.)
-        "apps/photoprism",
-        // Memos — markdown notes / micro-blog (apps/memos/fetch.sh
-        // pulls the upstream binary).
-        "apps/memos",
-        // Grist — spreadsheet grain. apps/grist/fetch.sh clones
-        // and builds grist-core.
-        "apps/grist",
-        // Miniflux — self-hosted RSS reader; the catalog's egress
-        // demo (feed fetches ride the per-grain forward proxy).
-        // apps/miniflux/fetch.sh builds the upstream tree on the host.
-        "apps/miniflux",
-        // Mealie — self-hosted recipe manager + shared shopping lists
-        // (the "shared grocery list" grain). apps/mealie/build.sh stages
-        // the upstream image on the host; the bridge holds a Bearer token
-        // to the one bundled household. Recipe-import-by-URL is a second
-        // egress consumer (Mealie's httpx honors the per-grain proxy).
-        "apps/mealie",
-        // Node-RED — flow-based automation. apps/nodered/fetch.sh
-        // stages the upstream runtime on the host.
-        "apps/nodered",
-        // Forgejo — self-hosted Git forge (Gitea fork).
-        // apps/forgejo/fetch.sh builds the upstream binary on the host.
-        "apps/forgejo",
-        // Workspace — a devcontainer + ttyd terminal UI with our git
-        // connection, bundled with a process-monitor sibling grain (a
-        // multi-grain package, like `agent`). apps/workspace/build.sh
-        // stages the image on the host (pin its digest in the manifest).
-        "apps/workspace",
-    ];
-    // Operator/test-chosen extras: a colon-separated list of app dirs
-    // (relative to the workspace root) appended to the catalog above.
-    // Unset in production — so the default list is the whole catalog
-    // there — and set by the e2e scripts / dev-setup to add the hidden
-    // test fixtures (or any other package an operator wants seeded).
-    let mut all_seeds: Vec<String> = seeds.iter().map(|s| s.to_string()).collect();
-    if let Ok(extra) = std::env::var("DARUDE_SEED_APPS") {
-        for dir in extra.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-            all_seeds.push(dir.to_string());
-        }
+    // platformd hardcodes NO default catalog. The seeded app list comes
+    // entirely from DARUDE_SEED_APPS — a colon-separated list of app dirs
+    // relative to the workspace root. scripts/seed-catalog.sh is the
+    // single source of truth for the production list; dev-setup.sh, the
+    // e2e scripts (via lib-e2e.sh), and the deploy container's CMD each
+    // source it to build this var (the e2e scripts append the hidden test
+    // fixtures). Unset/empty → nothing is seeded.
+    let all_seeds: Vec<String> = std::env::var("DARUDE_SEED_APPS")
+        .ok()
+        .into_iter()
+        .flat_map(|v| {
+            v.split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if all_seeds.is_empty() {
+        tracing::info!("seed: DARUDE_SEED_APPS unset/empty — no catalog seeded");
+        return Ok(());
     }
     let mut added: Vec<String> = Vec::new();
     for rel in &all_seeds {

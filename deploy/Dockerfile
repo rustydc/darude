@@ -56,6 +56,9 @@ COPY --from=build /src/platformd-rs/target/release/platformd \
                   /opt/darude/platformd-rs/target/release/
 COPY --from=build /src/platformd-rs/crates/apps /opt/darude/platformd-rs/crates/apps
 COPY --from=build /src/apps /opt/darude/apps
+# The seeded catalog is env-driven (platformd hardcodes no app list); the
+# CMD sources this to set DARUDE_SEED_APPS to the production catalog.
+COPY --from=build /src/scripts/seed-catalog.sh /opt/darude/scripts/seed-catalog.sh
 
 # Data lives here; mount a volume in compose so it survives container
 # restarts. The platform writes to /opt/darude/data (control DB +
@@ -70,4 +73,7 @@ ENV DARUDE_BIND_HOST=0.0.0.0
 #   DARUDE_PUBLIC_PORT=0       (no port in URL, behind 443)
 #   DARUDE_TRUST_PROXY=1       (honor X-Forwarded-Host/Proto from Caddy)
 EXPOSE 7777
-CMD ["/opt/darude/platformd-rs/target/release/platformd"]
+# Seed the production catalog from the shared source of truth, then exec
+# platformd (exec so it's PID 1 and gets signals). Any DARUDE_SEED_APPS
+# set in compose/.env is appended — e.g. the key-free llm-fake demo.
+CMD ["bash","-c","source /opt/darude/scripts/seed-catalog.sh && export DARUDE_SEED_APPS=\"$(darude_prod_catalog)${DARUDE_SEED_APPS:+:$DARUDE_SEED_APPS}\" && exec /opt/darude/platformd-rs/target/release/platformd"]
