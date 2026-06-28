@@ -34,6 +34,7 @@ COOKIES=/tmp/darude-rs-slot.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
+seed_test_fixtures   # llm-fake
 
 if [ ! -x "$BIN" ]; then
   echo "rebuilding platformd..."

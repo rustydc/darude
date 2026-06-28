@@ -36,6 +36,7 @@ COOKIES=/tmp/darude-rs-subagent.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
+seed_test_fixtures subagent-ctl   # llm-fake + subagent-ctl
 
 if [ ! -x "$BIN" ]; then
   echo "rebuilding platformd..."

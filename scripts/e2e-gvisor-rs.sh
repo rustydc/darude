@@ -46,6 +46,7 @@ COOKIES=/tmp/darude-gvisor-e2e.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
+seed_test_fixtures cap-echo   # llm-fake + cap-echo
 
 if [ ! -x "$BIN" ]; then
   echo "rebuilding platformd + llm-fake..."

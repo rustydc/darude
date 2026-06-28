@@ -21,7 +21,8 @@ services:
       DARUDE_TRUST_PROXY: "1"        # honor X-Forwarded-Host / -Proto
       # LLM keys are entered per-provider-grain via its own web UI after
       # launch (grain-private; the platform never holds them). Key-free
-      # demo: launch a grain wired to llm-fake.
+      # demo: set DARUDE_SEED_APPS=platformd-rs/crates/apps/llm-fake (the
+      # fixture isn't seeded by default), then launch a grain wired to it.
     volumes:
       - darude_data:/opt/darude/data
     ports:

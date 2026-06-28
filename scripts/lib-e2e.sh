@@ -1,3 +1,21 @@
+# Opt the hidden TEST fixtures into the seeded catalog for this boot.
+# They are NOT in platformd's production default (maybe_seed_defaults) —
+# they exist only for the e2e/console tests — so a scenario that launches
+# one appends its app dir to DARUDE_SEED_APPS (colon-separated, relative
+# to the workspace root). llm-fake is included by default since nearly
+# every scenario uses it; pass any extra fixture names as args.
+#   seed_test_fixtures                 # just llm-fake
+#   seed_test_fixtures cap-echo        # llm-fake + cap-echo
+#   seed_test_fixtures subagent-ctl    # llm-fake + subagent-ctl
+# Call BEFORE booting platformd.
+seed_test_fixtures() {
+  local A=platformd-rs/crates/apps
+  local list="$A/llm-fake"
+  local x
+  for x in "$@"; do list="$list:$A/$x"; done
+  export DARUDE_SEED_APPS="${DARUDE_SEED_APPS:+$DARUDE_SEED_APPS:}$list"
+}
+
 # Find an installed package by its manifest app_id; echoes the
 # package id.
 find_package() {

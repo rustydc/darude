@@ -16,7 +16,9 @@
 # LLM keys are NOT configured here. Each provider grain takes its own
 # API key through its own web UI after launch ("Agent (model)"), where
 # it stays grain-private — the platform never holds it. For a key-free
-# demo, launch a grain wired to the llm-fake app.
+# demo, add `DARUDE_SEED_APPS=platformd-rs/crates/apps/llm-fake` to the
+# environment (the fabricate-responses fixture isn't seeded by default),
+# then launch a grain wired to the llm-fake app.
 #
 # Route 53 setup: a hosted zone for example.com (or just for
 # darude.example.com), wildcard A record `*.darude.example.com → <EIP>`,

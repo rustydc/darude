@@ -517,16 +517,14 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/llm-anthropic-provider",
         "platformd-rs/crates/apps/llm-router",
         "platformd-rs/crates/apps/llm-enforcer",
-        "platformd-rs/crates/apps/llm-fake",
         "platformd-rs/crates/apps/basic-chat",
-        // cap-echo — hidden test grain exercising the console's
-        // cap-param delegation (echo(llm, prompt) calls chat()
-        // through the passed cap).
-        "platformd-rs/crates/apps/cap-echo",
-        // subagent-ctl — hidden test grain proving attenuated-subagent
-        // delegation: it spawns a sibling copy of itself and hands the
-        // child a strict subset of its caps (scripts/e2e-subagent-rs.sh).
-        "platformd-rs/crates/apps/subagent-ctl",
+        // NOTE: the hidden TEST fixtures — llm-fake, cap-echo, and
+        // subagent-ctl — are deliberately NOT in this default catalog.
+        // They are launchable grains that exist only for the e2e/console
+        // tests (a fabricate-responses LLM, two cap-delegation rigs); a
+        // production control plane should not install them at all. A test
+        // (or scripts/dev-setup.sh) opts them in by listing their app dirs
+        // in DARUDE_SEED_APPS, appended to this catalog below.
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
@@ -579,8 +577,19 @@ fn maybe_seed_defaults(
         // stages the image on the host (pin its digest in the manifest).
         "apps/workspace",
     ];
+    // Operator/test-chosen extras: a colon-separated list of app dirs
+    // (relative to the workspace root) appended to the catalog above.
+    // Unset in production — so the default list is the whole catalog
+    // there — and set by the e2e scripts / dev-setup to add the hidden
+    // test fixtures (or any other package an operator wants seeded).
+    let mut all_seeds: Vec<String> = seeds.iter().map(|s| s.to_string()).collect();
+    if let Ok(extra) = std::env::var("DARUDE_SEED_APPS") {
+        for dir in extra.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            all_seeds.push(dir.to_string());
+        }
+    }
     let mut added: Vec<String> = Vec::new();
-    for rel in seeds {
+    for rel in &all_seeds {
         let app_dir = workspace_root.join(rel);
         if !app_dir.join("darude.app.yaml").is_file() {
             // Skip rather than fail: in a sparse checkout (or

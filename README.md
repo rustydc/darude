@@ -79,7 +79,8 @@ First-party grains (`platformd-rs/crates/apps/`):
 - **llm-router** — fans `llm.chat.v1` across providers with a model
   catalog and a UI picker.
 - **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for
-  the e2e scripts.
+  the e2e scripts. A hidden test/dev fixture: not in the production
+  catalog, opted in via `DARUDE_SEED_APPS` (see Configuration).
 - **web-fetch** / **web-search** — egress tool grains (`web.fetch.v1`,
   `web.search.v1`).
 - **code-exec** — runs LLM-authored Python in a Monty sandbox with the
@@ -242,7 +243,10 @@ Launch the **Agent** from the shell, open its OpenAI provider grain
 router fans the chat across the OpenAI and Anthropic provider grains by
 model id, and more providers can be powerbox-offered into the router's
 `providers` slot at runtime. For a key-free demo, launch a grain wired
-to **llm-fake**.
+to **llm-fake** — a fabricate-responses fixture that isn't in the
+production catalog, so seed it first with
+`DARUDE_SEED_APPS=platformd-rs/crates/apps/llm-fake` (or just use
+`scripts/dev-setup.sh`, which opts it in for you).
 
 For a one-command local dev loop — wipe `data/`, build, boot, mint an
 admin, launch the agent cluster (plus a key-free fake chat), populate
@@ -274,6 +278,7 @@ All optional; sensible defaults shown.
 | `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
 | `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
+| `DARUDE_SEED_APPS` | _(unset)_ | Extra app dirs (`:`-separated, relative to the workspace) appended to the seeded catalog. Unset in production; the e2e scripts and `dev-setup.sh` use it to opt the hidden test fixtures (`llm-fake`, `cap-echo`, `subagent-ctl`) into the catalog without shipping them to a real deployment. |
 
 ## How the membrane works
 
