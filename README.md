@@ -87,6 +87,14 @@ First-party grains (`platformd-rs/crates/apps/`):
   web.fetch(url=...)`), dispatched dynamically via runtime schema
   introspection.
 - **cap-echo** — hidden test grain exercising cap-param delegation.
+- **subagent-ctl** — hidden test grain proving *attenuated subagents*:
+  it holds a sibling-only `spawn.v1` plus two tool caps, spawns a copy of
+  itself, and hands the child a **strict subset** of its authority. The
+  `scripts/e2e-subagent-rs.sh` scenario asserts the three invariants —
+  spawn-scope attenuation (the sibling-only spawner refuses a foreign
+  package), subset delegation (the child round-trips the delegated cap
+  but never receives the withheld one), and transitive teardown
+  (severing the spawner cap collapses the spawned subtree).
 - **immich** — self-hosted photos as a single `runtime: compose` grain
   (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
   it exercises the compose runtime but the rootless-under-bwrap

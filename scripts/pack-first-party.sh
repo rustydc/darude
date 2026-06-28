@@ -18,7 +18,7 @@ PACK="$ROOT/scripts/pack-oci.sh"
 
 # Standalone single-grain apps converted to images (binary name == app dir).
 STANDALONE=(basic-chat web-search llm-enforcer llm-router
-            llm-openai-provider llm-anthropic-provider cap-echo)
+            llm-openai-provider llm-anthropic-provider cap-echo subagent-ctl)
 # web-fetch is built too — the agent package's `fetch` grain is imaged even
 # though the standalone web-fetch stays a command fixture.
 BUILD=("${STANDALONE[@]}" web-fetch)

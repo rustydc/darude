@@ -943,6 +943,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-subagent-ctl"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-wave-bridge"
 version = "0.0.0"
 dependencies = [

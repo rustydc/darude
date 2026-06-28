@@ -1,0 +1,53 @@
+id: subagent-ctl
+name: Subagent Controller (test)
+version: 0.1.0
+
+# Hidden e2e fixture: proves attenuated-subagent delegation end to end.
+#
+# One binary, two roles:
+#   * CHILD — provides cap_echo.v1: echo(llm, prompt) calls chat()
+#     through the passed-in llm cap (same shape as the cap-echo grain).
+#     A *spawned copy of this same package* (sibling-only spawn) plays
+#     the subagent.
+#   * PARENT — an HTTP surface (/api/delegate, /api/spawn-foreign) that
+#     uses this grain's OWN caps — a sibling-only `spawner` (spawn.v1)
+#     and a `tool_a` llm cap — to spawn a subagent and hand it a STRICT
+#     SUBSET of its authority: tool_a only, never the withheld `tool_b`.
+#
+# scripts/e2e-subagent-rs.sh drives it to assert: (A) the sibling-only
+# spawner refuses a foreign package, (B) the subagent round-trips the
+# delegated llm cap but never receives tool_b, (C) severing the spawner
+# cap makes the subagent uncallable (transitive teardown).
+hidden: true
+
+runtime:
+  type: image
+  image: "darude.local/subagent-ctl"
+  archive: "img.tar"
+  command: ["/subagent-ctl"]
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: cap_echo.v1
+    rights: [echo]
+
+requires:
+  # Sibling-only spawner (the platform scopes a manifest-declared
+  # spawn.v1 to this package's own id — install.rs grant_spawn_caps).
+  spawner:
+    interface: spawn.v1
+  # The cap we DELEGATE to the subagent.
+  tool_a:
+    interface: llm.chat.v1
+    rights: [complete]
+  # A second cap we HOLD but deliberately WITHHOLD — the thing that
+  # makes "subset" observable. Bound at launch, never passed to a child.
+  tool_b:
+    interface: llm.chat.v1
+    rights: [complete]
+
+permissions:
+  - owner

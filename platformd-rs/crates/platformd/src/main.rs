@@ -523,6 +523,10 @@ fn maybe_seed_defaults(
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).
         "platformd-rs/crates/apps/cap-echo",
+        // subagent-ctl — hidden test grain proving attenuated-subagent
+        // delegation: it spawns a sibling copy of itself and hands the
+        // child a strict subset of its caps (scripts/e2e-subagent-rs.sh).
+        "platformd-rs/crates/apps/subagent-ctl",
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
