@@ -284,6 +284,7 @@ All optional; sensible defaults shown.
 | `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
 | `DARUDE_SEED_APPS` | _(unset → nothing seeded)_ | The **entire** seeded catalog: a `:`-separated list of app dirs (relative to the workspace) to install. platformd hardcodes no app list. `scripts/seed-catalog.sh` (`darude_prod_catalog`) is the single source of truth for the full production list — sourced by `dev-setup.sh` and the deploy container's `CMD`. The e2e scripts instead seed a minimal per-scenario set (via `lib-e2e.sh`'s `seed_apps`), so the hidden test fixtures (`llm-fake`/`cap-echo`/`subagent-ctl`) only ever load in the tests that need them, never in a real deployment. |
+| `DARUDE_SEED_PRIVILEGED_APPS` | _(unset)_ | A `:`-separated **subset** of the seeded apps to also grant the host-kernel (privileged) isolation tier — crun for image grains, bwrap for binaries — instead of the gVisor default. This is the admin's per-digest privileged-isolation grant (keyed on each package's content digest) expressed as operator config; grant only first-party / trusted apps (`scripts/seed-catalog.sh`'s `darude_firstparty_catalog`), never the third-party bridges. Only meaningful when the gVisor default is on (`DARUDE_DEFAULT_ISOLATION=gvisor`); with the gate off every grain already runs host-kernel. |
 
 ## How the membrane works
 

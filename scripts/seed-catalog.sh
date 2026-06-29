@@ -46,3 +46,25 @@ darude_prod_catalog() {
   local IFS=:
   echo "${apps[*]}"
 }
+
+# The first-party subset of the catalog — our own grains, fully trusted.
+# Suitable for DARUDE_SEED_PRIVILEGED_APPS (the host-kernel / crun tier):
+# these are cooperative first-party code, not the third-party bridges,
+# which stay on the gVisor default. Echoes a colon-separated list.
+darude_firstparty_catalog() {
+  local A=platformd-rs/crates/apps
+  local apps=(
+    "$A/llm-openai-provider"
+    "$A/llm-anthropic-provider"
+    "$A/llm-router"
+    "$A/llm-enforcer"
+    "$A/basic-chat"
+    "$A/web-fetch"
+    "$A/web-search"
+    "$A/code-exec"
+    "$A/workspace-monitor"
+    "$A/agent"
+  )
+  local IFS=:
+  echo "${apps[*]}"
+}

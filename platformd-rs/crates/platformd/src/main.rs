@@ -502,7 +502,7 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
 /// resources.
 fn maybe_seed_defaults(
     db: &Db,
-    _broker: &Broker,
+    broker: &Broker,
     _data_dir: &std::path::Path,
     workspace_root: &std::path::Path,
 ) -> Result<()> {
@@ -528,6 +528,29 @@ fn maybe_seed_defaults(
         tracing::info!("seed: DARUDE_SEED_APPS unset/empty — no catalog seeded");
         return Ok(());
     }
+    // Operator-trusted subset that should ALSO run on the host kernel —
+    // the privileged tier (crun for image grains, bwrap for binaries,
+    // podman for compose) instead of the gVisor default. This is the
+    // admin's per-digest privileged-isolation grant (migration 0023)
+    // expressed as config: only the operator sets this env, the same way
+    // only the operator sets DARUDE_SEED_APPS. It is deliberately NOT
+    // "every seeded app" — the catalog includes third-party bridges, and
+    // gVisor stays the fail-safe default for anything not explicitly
+    // trusted. Each caller opts apps in by listing their dirs here
+    // (dev-setup grants the first-party grains; the e2e gvisor tier
+    // grants NOTHING, so its runsc assertions still hold).
+    let privileged: std::collections::HashSet<String> =
+        std::env::var("DARUDE_SEED_PRIVILEGED_APPS")
+            .ok()
+            .into_iter()
+            .flat_map(|v| {
+                v.split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
     let mut added: Vec<String> = Vec::new();
     for rel in &all_seeds {
         let app_dir = workspace_root.join(rel);
@@ -556,12 +579,60 @@ fn maybe_seed_defaults(
                 |r| r.get(0),
             )?)
         })?;
-        if exists > 0 {
-            continue;
+        if exists == 0 {
+            match install::install_app(db, workspace_root, &app_dir) {
+                Ok(_) => added.push(rel.clone()),
+                Err(e) => {
+                    tracing::warn!(app = %rel, "seed: install failed: {e}");
+                    continue;
+                }
+            }
         }
-        match install::install_app(db, workspace_root, &app_dir) {
-            Ok(_) => added.push((*rel).to_string()),
-            Err(e) => tracing::warn!(app = %rel, "seed: install failed: {e}"),
+        // Privileged (host-kernel) grant for the operator-trusted subset.
+        // Keyed on the package's content digest (the forgery-resistant
+        // identity migration 0023 demands), and idempotent: only grant
+        // when no live grant exists, so re-seeding every boot doesn't pile
+        // up rows.
+        if privileged.contains(rel) {
+            let digest: Option<String> = db.with(|c| -> Result<Option<String>> {
+                use rusqlite::OptionalExtension;
+                Ok(c.query_row(
+                    "SELECT content_digest FROM app_packages WHERE source_url = ?1",
+                    rusqlite::params![source_url],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+            })?;
+            match digest {
+                Some(digest) => {
+                    let already = broker
+                        .privileged_tier_for_digest(Some(&digest))
+                        .unwrap_or(None)
+                        .is_some();
+                    if !already {
+                        match broker.grant_privileged_isolation(
+                            &digest,
+                            "host-kernel",
+                            "operator-seeded catalog (DARUDE_SEED_PRIVILEGED_APPS)",
+                            "seed",
+                        ) {
+                            Ok(_) => tracing::info!(
+                                app = %rel, %digest,
+                                "seed: granted host-kernel (privileged) isolation tier"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(app = %rel, "seed: privileged grant failed: {e}")
+                            }
+                        }
+                    }
+                }
+                None => tracing::warn!(
+                    app = %rel,
+                    "seed: DARUDE_SEED_PRIVILEGED_APPS lists this app but it has \
+                     no content_digest; not granting host-kernel"
+                ),
+            }
         }
     }
     if !added.is_empty() {
