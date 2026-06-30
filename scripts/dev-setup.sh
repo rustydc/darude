@@ -219,10 +219,12 @@ export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
 # shellcheck source=seed-catalog.sh
 source "$ROOT/scripts/seed-catalog.sh"
 export DARUDE_SEED_APPS="$(darude_prod_catalog):platformd-rs/crates/apps/llm-fake"
-# Run the trusted first-party grains on the host kernel (crun for the
-# imaged grains) rather than the gVisor default, so a dev box with crun
-# but no runsc still launches them. Third-party bridges stay on gVisor.
-export DARUDE_SEED_PRIVILEGED_APPS="$(darude_firstparty_catalog):platformd-rs/crates/apps/llm-fake"
+# NOTE: dev-setup deliberately runs EVERYTHING under gVisor (the gate is
+# on, above) to exercise the realistic isolation path locally. If your
+# box has crun but not runsc and you want the trusted first-party grains
+# on the host kernel instead, opt in explicitly before running this:
+#   export DARUDE_SEED_PRIVILEGED_APPS="$(darude_firstparty_catalog)"
+# It's left UNSET here on purpose, so the default dev loop stays all-gVisor.
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \
   "$BIN" > "$LOG" 2>&1 &
