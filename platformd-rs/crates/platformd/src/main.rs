@@ -536,9 +536,12 @@ fn maybe_seed_defaults(
     // only the operator sets DARUDE_SEED_APPS. It is deliberately NOT
     // "every seeded app" — the catalog includes third-party bridges, and
     // gVisor stays the fail-safe default for anything not explicitly
-    // trusted. Unset by default everywhere — dev-setup runs all-gVisor,
-    // and the e2e gvisor tier grants NOTHING so its runsc assertions
-    // still hold; a caller opts in explicitly by listing app dirs here.
+    // trusted, so a real deployment privileges only first-party apps (the
+    // third-party bridges run upstream code and stay on gVisor). dev-setup
+    // is the trusted-single-user exception: it privileges its WHOLE seeded
+    // set — every port the maintainer owns — because gVisor is too slow
+    // for the dev loop. The e2e gvisor tier grants NOTHING, so its runsc
+    // assertions still hold.
     let privileged: std::collections::HashSet<String> =
         std::env::var("DARUDE_SEED_PRIVILEGED_APPS")
             .ok()

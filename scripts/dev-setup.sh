@@ -219,12 +219,14 @@ export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
 # shellcheck source=seed-catalog.sh
 source "$ROOT/scripts/seed-catalog.sh"
 export DARUDE_SEED_APPS="$(darude_prod_catalog):platformd-rs/crates/apps/llm-fake"
-# NOTE: dev-setup deliberately runs EVERYTHING under gVisor (the gate is
-# on, above) to exercise the realistic isolation path locally. If your
-# box has crun but not runsc and you want the trusted first-party grains
-# on the host kernel instead, opt in explicitly before running this:
-#   export DARUDE_SEED_PRIVILEGED_APPS="$(darude_firstparty_catalog)"
-# It's left UNSET here on purpose, so the default dev loop stays all-gVisor.
+# gVisor is too slow for the dev loop, and in dev-setup every seeded app
+# is one we maintain — the first-party grains AND the third-party bridge
+# ports — so all of it is trusted. Privilege the entire seeded set onto
+# the host kernel (crun for images, bwrap for binaries, podman for
+# compose). The gVisor DEFAULT stays on (set above), so it still governs
+# anything NOT seeded here — a user upload, a subagent-spawned package —
+# which is the posture that matters for real untrusted installs.
+export DARUDE_SEED_PRIVILEGED_APPS="$DARUDE_SEED_APPS"
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \
   "$BIN" > "$LOG" 2>&1 &
