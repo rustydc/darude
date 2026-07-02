@@ -658,6 +658,15 @@ impl Supervisor {
             for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
                 env.push((k.to_string(), proxy.clone()));
             }
+            // Loopback never leaves the grain's netns, and grains do run
+            // loopback services proxy-honoring clients must reach
+            // directly — the workspace's git shim (git clones from
+            // 127.0.0.1:9419) and ttyd. Without this, git/curl route
+            // those through the egress proxy, whose SSRF guard refuses
+            // loopback targets (403).
+            for k in ["NO_PROXY", "no_proxy"] {
+                env.push((k.to_string(), "localhost,127.0.0.1,::1".to_string()));
+            }
         }
 
         // Substitute {{workspace}} → real workspace path in the
