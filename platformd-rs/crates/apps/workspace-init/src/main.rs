@@ -306,8 +306,13 @@ fn main() -> Result<()> {
             let principal = sctx.principal.username.clone();
             // observe = read-only (list/info/attach); control gates the
             // mutating surface (launch/write/signal/resize). A read-only
-            // holder like the monitor never gets launch/kill.
-            let allow_control = sctx.rights.iter().any(|r| r == "control");
+            // holder like the monitor never gets launch/kill. `owner` is
+            // the whole-grain right owner sessions carry (the shell
+            // console dispatches an owner's calls under it), so it
+            // implies control — the forgejo bridge's write||owner
+            // convention.
+            let allow_control =
+                sctx.rights.iter().any(|r| r == "control" || r == "owner");
             Box::pin(async move {
                 let mut requires = sctx.requires;
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");

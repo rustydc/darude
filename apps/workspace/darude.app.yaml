@@ -79,7 +79,13 @@ grains:
       repos:
         interface: forgejo.v1
         many: true
-        rights: [read, write]
+        # Declared rights are the MINIMUM a grant needs to bind (the
+        # supervisor skips grants missing a declared right); the grant's
+        # own rights ride through to the session untouched. Declare read
+        # only: a read-only cap binds and clones, a read+write cap still
+        # pushes. Declaring write here would make read-only repos
+        # unbindable, contradicting "read → clone" above.
+        rights: [read]
       # Egress for the shell's toolchain (apt/cargo/npm). The image bytes
       # come from the local archive, so the control plane needs no egress
       # to stage.

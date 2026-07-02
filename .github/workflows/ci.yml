@@ -166,6 +166,14 @@ jobs:
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
+      # The agent-coding workspace story (agent principal + forgejo +
+      # workspace + attenuated reviewer delegation). Self-skips here: the
+      # forgejo/workspace image artifacts aren't staged in this job (they
+      # build in the grain-images matrix, which doesn't run platformd).
+      # It runs for real in the local `pnpm e2e` loop on a host that has
+      # run apps/forgejo/fetch.sh + apps/workspace/build.sh.
+      - name: e2e — workspace-agent (self-skips without staged images)
+        run: bash scripts/e2e-workspace-agent-rs.sh
 
   # Build the two third-party grain images daemonlessly (skopeo + umoci +
   # static-musl sidecars) — the same toolchain e2e uses. Each build.sh pulls

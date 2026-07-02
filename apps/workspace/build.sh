@@ -43,9 +43,21 @@ R="$TMP/bundle/rootfs"
 echo "build: dropping in ttyd $TTYD_VERSION + workspace-init…"
 # ttyd: the browser terminal served as the grain UI (upstream static binary;
 # not reliably in apt). Same artifact the old Dockerfile's RUN fetched.
-curl -fsSL -o "$R/usr/local/bin/ttyd" \
-  "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.x86_64"
-chmod +x "$R/usr/local/bin/ttyd"
+# Hosts that can't reach github.com (proxied CI/sandboxes) fall back to the
+# distro debs: Ubuntu's ttyd links libwebsockets statically, so only ttyd +
+# its two non-base runtime libs need to land in the (Ubuntu-based) rootfs.
+if curl -fsSL -o "$R/usr/local/bin/ttyd" \
+  "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.x86_64"; then
+  chmod +x "$R/usr/local/bin/ttyd"
+else
+  echo "build: ttyd release fetch failed; falling back to apt debs…"
+  command -v apt-get >/dev/null \
+    || { echo "build: no apt-get for the ttyd fallback either"; exit 1; }
+  D="$TMP/ttyd-debs"; mkdir -p "$D"
+  (cd "$D" && apt-get download ttyd libjson-c5 libuv1t64 >/dev/null)
+  for deb in "$D"/*.deb; do dpkg-deb -x "$deb" "$R"; done
+  [ -x "$R/usr/bin/ttyd" ] || { echo "build: deb fallback left no ttyd"; exit 1; }
+fi
 # workspace-init: the static-musl sidecar that receives the forgejo.v1 cap,
 # serves localhost git, and launches ttyd (the manifest `command`).
 install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/workspace-init" \
