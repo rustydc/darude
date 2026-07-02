@@ -3878,13 +3878,25 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     },
                     _ => principal.clone(),
                 };
+                // The provider session is dialed under the GRANT's rights
+                // (rights_json on this cap row) — the authority the
+                // delegated cap actually carries — NOT the consumer
+                // grain's own session rights. Using the latter would let
+                // a cap attenuated at grant time (an offered read-only
+                // forgejo.v1 in the workspace's `repos` slot) reach the
+                // provider with the workspace holder's wider rights,
+                // silently un-attenuating it. Mirrors offer_cap, which
+                // dials the accept channel with the offer's effective
+                // rights. Malformed/empty → no rights (fail-safe deny).
+                let grant_rights: Vec<String> =
+                    serde_json::from_str(&cap.rights_json).unwrap_or_default();
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
                     interface.clone(),
                     starter.clone(),
                     self.sup.sessions.clone(),
                     source_principal,
-                    rights.to_vec(),
+                    grant_rights,
                 );
                 if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
                     &self.sup.broker,
