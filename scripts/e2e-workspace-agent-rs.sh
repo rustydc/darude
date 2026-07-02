@@ -146,18 +146,22 @@ console_invoke() { # <grain> <interface> <method> <params-json>
 ws_run() { # <workspace-grain-id> <command> [timeout-s]
   local grain="$1" cmd="$2" t="${3:-90}"
   local params resp code
-  params=$(python3 -c "import json,sys;print(json.dumps({'req':{'argv':['bash','-lc',sys.argv[1]],'pty':False}}))" "$cmd")
+  # Console list() exposes exit codes but not output; tee the command's
+  # output to the grain's own stdout (/proc/1/fd/1 = workspace-init), so
+  # failures are diagnosable from the platformd log.
+  params=$(python3 -c "import json,sys;print(json.dumps({'req':{'argv':['bash','-lc','( '+sys.argv[1]+' ) >/proc/1/fd/1 2>&1'],'pty':False}}))" "$cmd")
   resp=$(console_invoke "$grain" workspace.v1 launch "$params")
   echo "$resp" | grep -q '"ok":true' || { echo "ws_run launch failed: $resp" >&2; echo 125; return 0; }
   for i in $(seq 1 "$t"); do
     sleep 1
     code=$(console_invoke "$grain" workspace.v1 list '{}' | python3 -c "
 import json, sys
+wrapped = '( ' + sys.argv[1] + ' ) >/proc/1/fd/1 2>&1'
 try:
     d = json.load(sys.stdin)
     for p in d.get('result', {}).get('processes', []):
         argv = p.get('argv') or []
-        if len(argv) == 3 and argv[2] == sys.argv[1]:
+        if len(argv) == 3 and argv[2] == wrapped:
             print('RUNNING' if p.get('running') else p.get('exitCode')); break
     else:
         print('NOPROC')
