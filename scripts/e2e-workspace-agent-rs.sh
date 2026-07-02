@@ -235,13 +235,14 @@ assert b'hello from the agent' in raw, raw
 " || { echo "FAIL: AGENT.md content mismatch: $GETF"; exit 1; }
 echo "PASS: pushed content readable back through forgejo.v1"
 
-# The push is audited on the delivered cap (gitRpc = the receive-pack).
+# The push is audited on the delivered cap. The generic caretaker is
+# interface-blind, so operations log as interface#ordinal — gitRpc is
+# forgejo.v1#18 (the receive-pack POST).
 AUDIT=$(curl -s -b "$COOK" "http://localhost:$PORT/api/audit?limit=500")
 echo "$AUDIT" | python3 -c "
 import sys, json
 rows = json.load(sys.stdin)
-rows = rows.get('entries', rows) if isinstance(rows, dict) else rows
-assert any('gitRpc' in json.dumps(r) and '$WS1_SLOT_CAP' in json.dumps(r) for r in rows), 'no gitRpc audit row on the delivered cap'
+assert any(r.get('operation') == 'forgejo.v1#18' and r.get('caretaker_id') == '$WS1_SLOT_CAP' and r.get('status') == 'ok' for r in rows), 'no gitRpc (forgejo.v1#18) audit row on the delivered cap'
 " || { echo "FAIL: push not in audit log for cap $WS1_SLOT_CAP"; exit 1; }
 echo "PASS: the push is in the audit log, on the agent's delivered cap"
 
