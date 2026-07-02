@@ -324,13 +324,16 @@ CODE=$(ws_run "$WS1_ID" 'cd ~/repos/*/ && echo more >> AGENT.md && git commit -q
 echo "PASS: severing @reviewer's share kills the reviewer only — @coder still pushes"
 
 # Transitive sever: re-delegate, then sever @coder's share — the whole
-# subtree (coder's slot, reviewer's share, reviewer's slot) dies at once.
+# subtree (coder's slot, reviewer's re-delegated share, reviewer's slot)
+# dies at once. Transitive sever is computed on the parent chain at use
+# time (only the directly-severed row carries revoked_at), so the honest
+# proof is behavioral: the next capability use fails for BOTH agents.
 RSHARE=$(share_via_coder)
 RCAP2=$(echo "$RSHARE" | python3 -c "import sys,json;print(json.load(sys.stdin)['capabilityId'])")
 [ -n "$RCAP2" ] || { echo "FAIL: re-delegation: $RSHARE"; exit 1; }
+RPARENT2=$(sq "SELECT parent_id FROM capabilities WHERE id=?1" "$RCAP2")
+[ "$RPARENT2" = "$CODER_CAP" ] || { echo "FAIL: re-delegation not chained under @coder ($RPARENT2)"; exit 1; }
 curl -sf -b "$COOK" -X POST "http://localhost:$PORT/api/capabilities/$CODER_CAP/sever" > /dev/null
-REVOKED=$(sq "SELECT COUNT(*) FROM capabilities WHERE id IN (?1, ?2) AND revoked_at IS NOT NULL" "$RCAP2" "$WS1_SLOT_CAP")
-[ "$REVOKED" = "2" ] || { echo "FAIL: transitive sever left rows live (revoked=$REVOKED/2)"; exit 1; }
 CODE=$(ws_run "$WS1_ID" 'cd ~/repos/*/ && git fetch -q origin' 60)
 [ "$CODE" != "0" ] || { echo "FAIL: coder fetch should fail after its share severed"; exit 1; }
 CODE=$(ws_run "$WS2_ID" 'cd ~/repos/*/ && git fetch -q origin' 60)
