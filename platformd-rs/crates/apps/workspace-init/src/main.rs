@@ -233,18 +233,47 @@ fn write_insteadof(rewrites: &[(String, Vec<String>)]) {
 async fn preclone(dir: &Path, repos: &[(String, String)]) {
     for (name, clone_url) in repos {
         let target = dir.join(name);
-        if target.exists() {
+        // A real clone (has .git) is left untouched across restarts. A
+        // bare leftover dir — a clone that died mid-flight, or the
+        // remnant of a racing handshake's attempt — must not mask the
+        // retry, so only an empty one is swept; anything else is the
+        // user's and gets a warning instead.
+        if target.join(".git").exists() {
             continue;
         }
-        match tokio::process::Command::new("git")
-            .args(["clone", clone_url, &target.to_string_lossy()])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .status()
-            .await
-        {
-            Ok(s) if s.success() => tracing::info!(%name, "workspace-init: cloned"),
-            Ok(s) => tracing::warn!(%name, "workspace-init: clone failed: {s}"),
-            Err(e) => tracing::warn!(%name, "workspace-init: clone spawn failed: {e}"),
+        if target.exists() {
+            match std::fs::remove_dir(&target) {
+                Ok(()) => {}
+                Err(_) => {
+                    tracing::warn!(%name, "workspace-init: {} exists without .git; leaving it", target.display());
+                    continue;
+                }
+            }
+        }
+        // Retry a few times: the very first fetch as a fresh principal
+        // can race the forge's collaborator reconcile (best-effort, in
+        // the auth path), which converges one request later.
+        for attempt in 1..=3u32 {
+            match tokio::process::Command::new("git")
+                .args(["clone", clone_url, &target.to_string_lossy()])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .await
+            {
+                Ok(s) if s.success() => {
+                    tracing::info!(%name, "workspace-init: cloned");
+                    break;
+                }
+                Ok(s) if attempt < 3 => {
+                    tracing::info!(%name, "workspace-init: clone attempt {attempt} failed ({s}); retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Ok(s) => tracing::warn!(%name, "workspace-init: clone failed: {s}"),
+                Err(e) => {
+                    tracing::warn!(%name, "workspace-init: clone spawn failed: {e}");
+                    break;
+                }
+            }
         }
     }
 }
