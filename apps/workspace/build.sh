@@ -53,8 +53,10 @@ else
   echo "build: ttyd release fetch failed; falling back to apt debs…"
   command -v apt-get >/dev/null \
     || { echo "build: no apt-get for the ttyd fallback either"; exit 1; }
+  # libwebsockets-evlib-uv: Ubuntu's ttyd statically links libwebsockets
+  # but dlopens the event backend (libwebsockets-evlib_uv.so) at runtime.
   D="$TMP/ttyd-debs"; mkdir -p "$D"
-  (cd "$D" && apt-get download ttyd libjson-c5 libuv1t64 >/dev/null)
+  (cd "$D" && apt-get download ttyd libjson-c5 libuv1t64 libwebsockets-evlib-uv >/dev/null)
   for deb in "$D"/*.deb; do dpkg-deb -x "$deb" "$R"; done
   [ -x "$R/usr/bin/ttyd" ] || { echo "build: deb fallback left no ttyd"; exit 1; }
 fi
