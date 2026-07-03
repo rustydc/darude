@@ -76,34 +76,55 @@ Two structural consequences worth stating plainly:
 - **Delegation depth costs nothing.** A `viaAgent` share of a `viaAgent`
   share is just a deeper chain; sever anywhere, everything below dies.
 
-## Rights: attenuation happens at mint, enforcement at the provider
+## Rights: one grain-level vocabulary
+
+Rights are a property of the **grain** — the unit of ownership and
+sharing — not of an individual provided interface. A grain declares its
+vocabulary once, as a grain-level `rights:` list in the manifest
+(`manifest::grain_declared_roles`), and that same list is used
+everywhere authority over the grain is expressed:
+
+- the **share dialog** offers it (minus `owner`);
+- it flows to **`ctx.rights`** at the capnp handshake;
+- it flows to **`X-Darude-Permissions`** for HTTP grains;
+- the **offer/slot path** attenuates against it.
+
+So an HTTP-only grain (basic-chat: `rights: [edit, view]`) and a
+cap grain (forgejo: `rights: [read, write]`) declare rights the same
+way, and the vocabulary the dialog offers is exactly the one the grain
+enforces — no separate UI "permissions" list, no view/edit-vs-read/write
+mismatch.
+
+`owner` is **not** a declared right — it's the ownership relation.
+Ownership is a cap row with `logical: owner` (identity), and the owner
+cap's rights are `grain_owner_roles` = the declared rights **plus** the
+`owner` marker. So an owner acts with the grain's concrete, enforceable
+rights (and apps that key an admin tier off the literal `owner`, like the
+memos trust-header patch, still see it). No `owner`-token expansion
+scattered across bridges.
 
 A grant's `rights_json` is fixed when the row is minted:
 
-- **Offers** (`rpc/offer.rs`): `rights: None` → the interface's full
-  declared `provides[].rights`; `Some(picked)` → intersected with the
-  declared set (the UI can't smuggle an unknown right; an empty result
-  is a legitimate read-only grant).
+- **Offers / shares** (`rpc/offer.rs`, `route_share_instance`):
+  `rights: None` → the grain's full declared roles; `Some(picked)` →
+  intersected with them (the UI can't smuggle an unknown right; an empty
+  result is a legitimate read-nothing grant).
 - **Slot binding coverage**: a `many:` requires slot's declared
   `rights:` are the **minimum a grant needs to bind** — the resolver
   skips grants missing a declared right rather than silently
-  downgrading, and an explicit slot pick with a missing right is a hard
-  error. Declare the minimum (the workspace's `repos` declares
+  downgrading. Declare the minimum (the workspace's `repos` declares
   `[read]`); a wider grant's rights ride through untouched.
-- **Agent share delivery**: the share's permissions are intersected with
-  the source interface's declared rights when they land in that
-  vocabulary (a `["read"]` forgejo share delivers a `["read"]` cap); a
-  share in the shell's view/edit vocabulary keeps the legacy
-  full-rights delivery (mapping the two vocabularies is still open).
+- **Agent share delivery**: the share's permissions ∩ the source grain's
+  declared roles (one vocabulary, so this always lands cleanly — a
+  `[read]` forgejo share delivers a `[read]` cap); `None` only for a
+  grain that declares no rights (a pure provider, all-or-nothing cap).
 - **`viaAgent` shares**: requested permissions must be a **subset of the
   delegating agent's cap rights** — delegation can only attenuate.
 
-Enforcement is split: the platform threads the **grant's** rights into
-the provider-side session (see next section), and the provider gates its
-own surface on them (the forgejo bridge's `deny_if_readonly`, the
-workspace's `control` gate). Convention: the `owner` right — what owner
-sessions carry — implies the interface's mutating rights
-(`write || owner`, `control || owner`).
+Enforcement is at the provider: the platform threads the **grant's**
+rights into the provider-side session (see next section), and the
+provider gates its own surface on them (the forgejo bridge's
+`deny_if_readonly`, the workspace's `control` gate).
 
 > One hard-won rule (fixed 2026-07): the requires resolver dials the
 > provider under the **grant row's** rights, never the consumer

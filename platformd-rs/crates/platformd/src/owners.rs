@@ -10,7 +10,19 @@ use anyhow::Result;
 use darude_broker::{Broker, Db, GrantParams};
 use rusqlite::params;
 
-pub fn set_owner(broker: &Broker, instance_id: &str, user_id: &str) -> Result<()> {
+/// Record `user_id` as the owner of `instance_id`. `owner_roles` is the
+/// grain's owner vocabulary (`grain_owner_roles` — declared rights plus
+/// the `owner` marker); it becomes the owner cap's rights, so every
+/// downstream path (console, `X-Darude-Permissions`, the warm session)
+/// reads the owner's concrete, enforceable rights with no `owner`
+/// special-casing. Pass `&["owner".into()]` where no manifest is
+/// available (tests).
+pub fn set_owner(
+    broker: &Broker,
+    instance_id: &str,
+    user_id: &str,
+    owner_roles: &[String],
+) -> Result<()> {
     let db = broker.db();
     // Reassignment severs the prior owner cap — and with it, by the
     // parent chain, every share/introduction the old owner delegated.
@@ -26,10 +38,19 @@ pub fn set_owner(broker: &Broker, instance_id: &str, user_id: &str) -> Result<()
         broker.sever(&id, "ownership reassigned")?;
     }
     let root = crate::users::ensure_user_root_cap(&db, user_id)?;
+    // Ownership is identified by `logical = "owner"`, not by the rights;
+    // the rights are the grain's owner vocabulary so the owner acts with
+    // concrete, enforceable rights (and still carries the `owner` marker
+    // for apps that key an admin tier off it).
+    let rights = if owner_roles.is_empty() {
+        vec!["owner".into()]
+    } else {
+        owner_roles.to_vec()
+    };
     broker.grant_capability(&GrantParams {
         subject_id: user_id.into(),
         object_id: instance_id.into(),
-        rights: vec!["owner".into()],
+        rights,
         parent_id: Some(root),
         logical: Some("owner".into()),
         display_tag: None,
@@ -229,7 +250,7 @@ mod tests {
     fn owner_access_and_listing() {
         let (broker, db) = fresh();
         seed(&db);
-        set_owner(&broker, "inst", "alice").unwrap();
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         assert_eq!(get_owner(&db, "inst").unwrap().as_deref(), Some("alice"));
         let grant = check_app_access_full(&broker, &db, "alice", "inst").unwrap().unwrap();
         assert_eq!(grant.rights_json, "[\"owner\"]");
@@ -241,7 +262,7 @@ mod tests {
     fn share_cap_grants_access_and_lists() {
         let (broker, db) = fresh();
         seed(&db);
-        set_owner(&broker, "inst", "alice").unwrap();
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         let cap_id = share(&broker, "bob", "inst", Some("review"));
 
         let grant = check_app_access_full(&broker, &db, "bob", "inst").unwrap().unwrap();
@@ -264,7 +285,7 @@ mod tests {
     fn stranger_has_no_access() {
         let (broker, db) = fresh();
         seed(&db);
-        set_owner(&broker, "inst", "alice").unwrap();
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         assert!(check_app_access_full(&broker, &db, "bob", "inst").unwrap().is_none());
         assert!(list_instances_for_user(&broker, &db, "bob").unwrap().is_empty());
     }
@@ -273,7 +294,7 @@ mod tests {
     fn severing_user_root_suspends_everything() {
         let (broker, db) = fresh();
         seed(&db);
-        set_owner(&broker, "inst", "alice").unwrap();
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         // Bob's access chains under alice's grant of his own share —
         // but root-sever must also cut shares granted TO the suspended
         // user by others, so give bob a parentless share too.
@@ -298,11 +319,11 @@ mod tests {
     fn severed_owner_cap_does_not_mask_live_share() {
         let (broker, db) = fresh();
         seed(&db);
-        set_owner(&broker, "inst", "alice").unwrap();
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         share(&broker, "alice", "inst", None);
         // Reassign ownership: alice's owner cap is severed, her share
         // (granted independently) must still let her in.
-        set_owner(&broker, "inst", "bob").unwrap();
+        set_owner(&broker, "inst", "bob", &["owner".into()]).unwrap();
         let grant = check_app_access_full(&broker, &db, "alice", "inst").unwrap().unwrap();
         assert_eq!(grant.rights_json, "[\"edit\"]");
         assert_eq!(get_owner(&db, "inst").unwrap().as_deref(), Some("bob"));

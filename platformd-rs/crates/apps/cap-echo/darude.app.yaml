@@ -1,6 +1,7 @@
 id: cap-echo
 name: Cap Echo (test)
 version: 0.1.0
+rights: [echo]
 
 # Hidden test fixture: exercises the console's cap-param delegation. Its
 # one method, echo(llm :llm.chat.v1, prompt), calls chat() through the
@@ -19,7 +20,4 @@ routes: []
 
 provides:
   - interface: cap_echo.v1
-    rights: [echo]
 
-permissions:
-  - owner

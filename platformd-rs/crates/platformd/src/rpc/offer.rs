@@ -239,19 +239,15 @@ pub async fn offer_cap(
             .to_string(),
     };
 
-    // Effective rights for this offer. The source interface declares a set
-    // of rights (manifest `provides[].rights`); we grant a subset of those.
-    // `params.rights = None` -> the full declared set (auto-offers, and the
-    // "share everything" default); `Some` -> the user's pick, filtered to
-    // what the interface actually declares (so the UI can't smuggle a right
-    // the grain doesn't understand). Empty result is a legitimate read-only
-    // grant.
-    let declared_rights: Vec<String> = source_grain
-        .provides
-        .iter()
-        .find(|p| p.interface == primary_iface)
-        .map(|p| p.rights.clone())
-        .unwrap_or_default();
+    // Effective rights for this offer. The source grain declares its
+    // rights vocabulary once, at the grain level (`grain_declared_roles`);
+    // we grant a subset of those. `params.rights = None` -> the full
+    // declared set (auto-offers, and the "share everything" default);
+    // `Some` -> the user's pick, filtered to what the grain actually
+    // declares (so the UI can't smuggle a right the grain doesn't
+    // understand). Empty result is a legitimate read-only grant.
+    let declared_rights: Vec<String> =
+        crate::manifest::grain_declared_roles(source_grain);
     let effective_rights: Vec<String> = match &params.rights {
         None => declared_rights.clone(),
         Some(picked) => declared_rights

@@ -60,12 +60,14 @@ grains:
     routes:
       - path: /
         type: http
-    # The process-launcher cap. observe = read (list/info/attach);
-    # control = launch/write/signal/resize. The monitor gets observe only
-    # (below); a human/automation needing control is granted both.
+    # The grain's authority vocabulary (grain-level). observe = read
+    # (list/info/attach); control = launch/write/signal/resize. The
+    # monitor gets observe only (below); a human/automation needing
+    # control is granted both. The share dialog offers these, and they
+    # flow to ctx.rights / X-Darude-Permissions unchanged.
+    rights: [observe, control]
     provides:
       - interface: workspace.v1
-        rights: [observe, control]
     # Auto-offer this workspace.v1 into the monitor's `many:` slot at launch
     # — same machinery as the agent package's tool grains.
     offer_to: { grain: monitor, slot: workspaces }
@@ -110,8 +112,5 @@ grains:
         interface: workspace.v1
         rights: [observe]
         many: true
-
-permissions:
-  - owner
-  - edit
-  - view
+    # No shareable rights of its own — a read-only process dashboard,
+    # driven entirely by the workspace.v1 caps bound into `workspaces`.

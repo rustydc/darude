@@ -1,6 +1,7 @@
 id: web-search
 name: Web Search (Brave)
 version: 0.1.0
+rights: [search]
 
 # Hidden building block: bundled into the `agent` package as a tool
 # grain (auto-offered into the chat). Not shown standalone.
@@ -28,7 +29,6 @@ runtime:
 
 provides:
   - interface: web.search.v1
-    rights: [search]
 
 requires:
   net:
@@ -37,5 +37,3 @@ requires:
     # host here too (the proxy denies anything not listed).
     egress: [api.search.brave.com]
 
-permissions:
-  - owner

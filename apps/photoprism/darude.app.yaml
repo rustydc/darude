@@ -1,6 +1,7 @@
 id: photoprism
 name: PhotoPrism
 version: 0.1.0
+rights: [read, write]
 
 # PhotoPrism — AI-powered self-hosted photo library
 # (https://www.photoprism.app). Replaces the immich compose
@@ -38,7 +39,6 @@ routes:
 # only; `write` adds upload, metadata edits, labels, and albums.
 provides:
   - interface: photoprism.v1
-    rights: [read, write]
 
 # Indexing and ML are memory-heavy while active but the grain idles
 # cheap to wake: SQLite + one process. Sleep after 10 min idle;
@@ -57,6 +57,3 @@ hibernate:
 # X-Darude-Permissions to per-request read-only inside photoprism
 # would let `view` come back. Costs the "unpatched upstream package"
 # property of this port — see apps/photoprism/README.md.
-permissions:
-  - owner
-  - edit

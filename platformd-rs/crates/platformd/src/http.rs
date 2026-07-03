@@ -728,17 +728,12 @@ async fn route_app_proxy(
         "x-darude-display-name",
         user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
     );
-    // Pass the grant's own rights through verbatim (owner short-circuits to
-    // "owner") — same as the host-based proxy path; no central role
-    // vocabulary, no remapping.
+    // Pass the grant's own rights through verbatim — no remapping. The
+    // owner cap carries the grain's owner vocabulary (declared rights +
+    // the `owner` marker), so an owner's header is those concrete rights,
+    // not a bare `owner` token every grain has to expand itself.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
-    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
-        == Some(&user.id)
-    {
-        "owner".to_string()
-    } else {
-        rights.join(",")
-    };
+    let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     let path_and_query = format!(
         "/{}{}",
@@ -1034,15 +1029,19 @@ async fn route_api_instances(
                         .map(|g| g.provides.iter().map(|p| p.interface.clone()).collect())
                 })
                 .unwrap_or_default();
-            // interface -> declared rights, so the powerbox UI can render a
-            // checkbox per right for the chosen source interface.
+            // interface -> the grain's declared rights, so the powerbox UI
+            // can render a checkbox per right for the chosen source. Rights
+            // are grain-level, so every provided interface maps to the same
+            // vocabulary — an offer of any of the grain's interfaces grants
+            // from that one set.
             let provides_rights: serde_json::Map<String, serde_json::Value> = mani
                 .as_ref()
                 .and_then(|(m, grain_id)| {
                     m.grain(grain_id).map(|g| {
+                        let roles = crate::manifest::grain_declared_roles(g);
                         g.provides
                             .iter()
-                            .map(|p| (p.interface.clone(), serde_json::json!(p.rights)))
+                            .map(|p| (p.interface.clone(), serde_json::json!(roles)))
                             .collect()
                     })
                 })
@@ -1073,12 +1072,13 @@ async fn route_api_instances(
                     })
                 })
                 .unwrap_or_default();
-            // The grain's declared roles (manifest `permissions:`) — the
-            // share dialog offers these verbatim, so each app owns its role
-            // vocabulary (forgejo: read/write; others: edit/view).
+            // The grain's declared roles (grain-level `rights:`) — the ONE
+            // vocabulary the share dialog offers, minus `owner` (conferred
+            // by ownership, not shared). Same list the handshake and the
+            // X-Darude-Permissions header carry.
             let permissions = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| m.grain(grain_id).map(|g| g.permissions.clone()))
+                .and_then(|(m, grain_id)| m.grain(grain_id).map(crate::manifest::grain_declared_roles))
                 .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
@@ -2577,14 +2577,11 @@ fn share_parent_for(
 }
 
 /// The rights an agent-share delivery carries: the share's permissions
-/// intersected with the source's primary-interface declared rights
-/// (`provides[].rights`). A share expressed in the interface's own
-/// rights vocabulary (forgejo's read/write) attenuates the delivered
-/// cap — a read-only share yields a read-only cap. A share in the
-/// shell's view/edit vocabulary misses the declared set entirely; for
-/// those return None and keep the legacy full-rights delivery rather
-/// than silently downgrading every such share to read-only (mapping
-/// the two vocabularies onto each other is still an open question).
+/// intersected with the source grain's declared rights. Share rights and
+/// grain rights are one vocabulary now, so this lands cleanly — a
+/// read-only share yields a read-only delivered cap. Returns None only
+/// when the grain declares no rights (a pure provider/tool: the cap is
+/// all-or-nothing, so deliver the interface's full authority).
 fn delivery_rights_for(
     db: &darude_broker::Db,
     source_instance: &str,
@@ -2593,22 +2590,16 @@ fn delivery_rights_for(
     let (manifest, grain_id) =
         crate::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
     let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
-    let primary = grain
-        .provides
-        .iter()
-        .map(|p| p.interface.as_str())
-        .find(|i| *i != "accept_cap.v1")?;
-    let declared = &grain.provides.iter().find(|p| p.interface == primary)?.rights;
-    let picked: Vec<String> = declared
-        .iter()
-        .filter(|r| share_perms.iter().any(|p| &p == r))
-        .cloned()
-        .collect();
-    if picked.is_empty() {
-        None
-    } else {
-        Some(picked)
+    let declared = crate::manifest::grain_declared_roles(grain);
+    if declared.is_empty() {
+        return None;
     }
+    Some(
+        declared
+            .into_iter()
+            .filter(|r| share_perms.iter().any(|p| p == r))
+            .collect(),
+    )
 }
 
 /// Deliver a cap the agent holds to one of its bound grains via the
@@ -3237,15 +3228,11 @@ async fn route_grain_subdomain(
         user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
     );
     // Convert the broker's rights_json into the comma-joined header
-    // form basic-chat reads.
+    // form the grain reads. The owner cap carries the grain's owner
+    // vocabulary (declared rights + `owner`), so an owner's header is
+    // those concrete rights — no bare-`owner` short-circuit.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
-    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
-        == Some(&user.id)
-    {
-        "owner".to_string()
-    } else {
-        rights.join(",")
-    };
+    let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     if let Some(tag) = &payload.tag {
         if let Ok(v) = tag.parse() {
@@ -4432,28 +4419,39 @@ mod tests {
 
     const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
         runtime: { type: command, command: [/bin/true] }\n\
-        provides:\n  - interface: forge.v1\n    rights: [read, write]\n";
+        rights: [read, write]\n\
+        provides:\n  - interface: forge.v1\n";
 
-    /// An agent-share delivery attenuates when the share speaks the
-    /// interface's rights vocabulary, and falls back to the legacy
-    /// full-rights delivery when it doesn't (view/edit shares).
+    /// An agent-share delivery attenuates to the share's rights ∩ the
+    /// grain's declared rights (now one vocabulary). None only when the
+    /// grain declares no rights (a pure provider: all-or-nothing cap).
     #[test]
-    fn delivery_rights_intersect_declared_or_fall_back() {
+    fn delivery_rights_intersect_declared() {
         let st = test_state();
-        stage_instance(&st, "pkg", "inst", FORGE_LIKE);
+        stage_instance(&st, "pkg", "inst", FORGE_LIKE); // rights: [read, write]
         // read-only share → read-only delivery.
         assert_eq!(
             delivery_rights_for(&st.db, "inst", &["read".into()]),
             Some(vec!["read".into()])
         );
-        // Unknown extras are dropped, declared ones kept.
+        // Extras outside the vocabulary are dropped, declared ones kept.
         assert_eq!(
             delivery_rights_for(&st.db, "inst", &["read".into(), "write".into(), "owner".into()]),
             Some(vec!["read".into(), "write".into()])
         );
-        // Shell-vocabulary share (view/edit) → None → legacy full rights.
-        assert_eq!(delivery_rights_for(&st.db, "inst", &["view".into(), "edit".into()]), None);
-        assert_eq!(delivery_rights_for(&st.db, "inst", &[]), None);
+        // A share of nothing in-vocabulary → an empty (read-nothing) cap.
+        assert_eq!(delivery_rights_for(&st.db, "inst", &["view".into()]), Some(vec![]));
+
+        // A grain with no declared rights → None (deliver full authority).
+        stage_instance(
+            &st,
+            "pkg2",
+            "prov",
+            "id: p\nname: P\nversion: '0'\n\
+             runtime: { type: command, command: [/bin/true] }\n\
+             provides:\n  - interface: llm.chat.v1\n",
+        );
+        assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);
     }
 
     /// viaAgent chains the share under the AGENT's cap and enforces

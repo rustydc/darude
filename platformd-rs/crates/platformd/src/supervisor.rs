@@ -340,12 +340,24 @@ impl Supervisor {
         };
         let starter: Rc<dyn InstanceStarter> =
             Rc::new(SupervisorStarter { sup: self.clone() });
-        // The owner session carries the "owner" right so grains
-        // that key admin-style permissions off rights (e.g. the
-        // memos darude-trust patch, which maps "owner" to memos
-        // ADMIN) see the right role for owner-initiated traffic.
+        // Dial under the owner cap's rights (the grain's owner
+        // vocabulary: declared rights + the `owner` marker), read from
+        // the owner grant itself. This is the SAME rights the console/
+        // HTTP owner path resolves, so the warm session and an owner-
+        // initiated request share one cached session — and grains that
+        // key an admin tier off `owner` still see it.
+        let rights: Vec<String> = crate::owners::check_app_access(
+            &self.broker,
+            &self.db,
+            &owner_id,
+            instance_id,
+        )
+        .ok()
+        .flatten()
+        .and_then(|rj| serde_json::from_str(&rj).ok())
+        .unwrap_or_else(|| vec!["owner".to_string()]);
         self.sessions
-            .get_or_open(instance_id, &principal, &["owner".to_string()], &starter)
+            .get_or_open(instance_id, &principal, &rights, &starter)
             .await?;
         Ok(())
     }
@@ -3108,7 +3120,7 @@ mod tests {
             routes: vec![],
             provides: Vec::<ProvidesEntry>::new(),
             requires: BTreeMap::new(),
-            permissions: vec![],
+            rights: vec![],
             hibernate,
             offer_to: None,
             template: None,

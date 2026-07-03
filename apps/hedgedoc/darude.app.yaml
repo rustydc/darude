@@ -1,6 +1,7 @@
 id: hedgedoc
 name: HedgeDoc
 version: 1.10.8
+rights: [read, write]
 
 # HedgeDoc — real-time collaborative markdown editor (the actively
 # maintained successor to CodiMD, https://github.com/hedgedoc/hedgedoc).
@@ -68,10 +69,5 @@ routes:
 # Same shape as rustpad.v1 / wave.v1.
 provides:
   - interface: hedgedoc.v1
-    rights: [read, write]
 
 # permission strings the share dialog can attach to share-link rights
-permissions:
-  - owner
-  - edit
-  - view

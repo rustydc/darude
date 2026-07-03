@@ -1,6 +1,7 @@
 id: llm-fake
 name: Fake LLM (test)
 version: 0.1.0
+rights: [complete]
 
 # Hidden test fixture: the e2e scripts launch it via the API; users
 # never see it in the shell.
@@ -20,7 +21,4 @@ routes: []
 
 provides:
   - interface: llm.chat.v1
-    rights: [complete]
 
-permissions:
-  - owner

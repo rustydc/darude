@@ -1,6 +1,7 @@
 id: llm-openai-provider
 name: OpenAI Provider
 version: 0.3.0
+rights: [complete]
 
 # Hidden building block: bundled into the `agent` package (where it
 # gains a key-entry web UI). Not a standalone user app.
@@ -22,7 +23,6 @@ routes: []
 
 provides:
   - interface: llm.chat.v1
-    rights: [complete]
 
 requires:
   net:
@@ -32,5 +32,3 @@ requires:
     # up as a denied net.egress audit row.
     egress: [api.openai.com]
 
-permissions:
-  - owner

@@ -1,6 +1,7 @@
 id: collab-notes
 name: Collab Notes
 version: 0.1.0
+rights: [view, edit, admin]
 
 # Demonstrates the runtime: command shape. A Java HTTP server bound to
 # /darude/run/http.sock; identity arrives as X-Darude-* headers per
@@ -24,7 +25,3 @@ routes:
     type: http
 
 # permission strings the share dialog can attach to share-link rights
-permissions:
-  - view
-  - edit
-  - admin

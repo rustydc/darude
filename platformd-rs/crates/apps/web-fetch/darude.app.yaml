@@ -1,6 +1,7 @@
 id: web-fetch
 name: Web Fetch
 version: 0.1.0
+rights: [fetch]
 
 # Hidden building block: bundled into the `agent` package as a tool
 # grain (auto-offered into the chat). Not shown standalone.
@@ -17,7 +18,6 @@ runtime:
 
 provides:
   - interface: web.fetch.v1
-    rights: [fetch]
 
 requires:
   net:
@@ -26,5 +26,3 @@ requires:
     # SSRF/metadata targets are blocked and every fetch is audited.
     egress: true
 
-permissions:
-  - owner

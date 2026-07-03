@@ -1,6 +1,7 @@
 id: llm-enforcer
 name: LLM Enforcer
 version: 0.1.0
+rights: [complete]
 
 # Hidden building block: bundled into the `agent` package; not a
 # standalone user app.
@@ -16,12 +17,9 @@ routes: []
 
 provides:
   - interface: llm.chat.v1
-    rights: [complete]
 
 requires:
   llm:
     interface: llm.chat.v1
     rights: [complete]
 
-permissions:
-  - owner
