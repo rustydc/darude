@@ -3485,20 +3485,30 @@ async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Bod
 
 #[derive(serde::Deserialize)]
 struct InvokeReq {
+    #[serde(default)]
     interface: String,
     method: String,
     #[serde(default)]
     params: serde_json::Value,
+    /// Target a capability RETURNED by a prior invoke (its `cap-stash://…`
+    /// ref, echoed back in the previous response's `caps`) instead of a
+    /// grain's provided interface. When set, `interface` is ignored (the
+    /// cap knows its own), and the path grain id is unused — the stashed
+    /// cap is self-authorizing (it was obtained through an access-gated
+    /// call), so no grain access check applies.
+    #[serde(default, rename = "capRef")]
+    cap_ref: Option<String>,
 }
 
 /// POST /api/grain/{id}/invoke — invoke one method on a grain's provided
-/// cap with JSON params, returning the result as JSON. The call resolves
-/// under the user's principal (audited as them) and wakes the grain.
+/// cap (or, with `capRef`, a returned cap) with JSON params, returning
+/// the result as JSON. The call resolves under the user's principal
+/// (audited as them) and wakes the grain.
 async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body>) -> Response {
     let Some(user) = session_user(&state, req.headers()) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let grain_id = match req
+    let path_grain = match req
         .uri()
         .path()
         .strip_prefix("/api/grain/")
@@ -3507,20 +3517,6 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
-    if access.is_none() && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "no access to grain");
-    }
-    // The access grant's rights scope which interfaces the session
-    // returns. rights_json is a JSON array of opaque strings; owners
-    // get ["owner"]. A malformed/absent grant yields no rights. The
-    // cap_id (None for owners) anchors the audit/sever caretaker.
-    let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
-    let rights: Vec<String> = access
-        .and_then(|a| serde_json::from_str(&a.rights_json).ok())
-        .unwrap_or_default();
 
     // Read the body into owned bytes and drop the request before the
     // supervisor round-trip, so the handler future stays Send (a live
@@ -3532,6 +3528,29 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     let body: InvokeReq = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+    };
+
+    // Target: a stashed returned cap (self-authorizing) or a grain (access
+    // checked). The stashed cap already crossed the membrane through a
+    // caretaker when it was returned, so a login is the only gate.
+    let (grain_id, authority_cap_id, rights) = if let Some(cap_ref) = body.cap_ref {
+        (cap_ref, None, Vec::new())
+    } else {
+        let access =
+            crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &path_grain)
+                .ok()
+                .flatten();
+        if access.is_none() && !user.is_admin {
+            return err(StatusCode::FORBIDDEN, "no access to grain");
+        }
+        // The access grant's rights scope which interfaces the session
+        // returns. The cap_id (None for owners) anchors the audit/sever
+        // caretaker.
+        let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
+        let rights: Vec<String> = access
+            .and_then(|a| serde_json::from_str(&a.rights_json).ok())
+            .unwrap_or_default();
+        (path_grain, authority_cap_id, rights)
     };
 
     let Some(tx) = state.supervisor_tx.as_ref() else {

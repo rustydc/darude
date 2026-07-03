@@ -3732,7 +3732,10 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         &'a self,
         grain_id: &'a str,
         principal: &'a crate::rpc::session_pool::PrincipalKey,
-        rights: &'a [String],
+        // The consumer session's own rights are NOT used to dial the
+        // provider — each binding is dialed under its GRANT's rights
+        // (see below), so an attenuated cap stays attenuated.
+        _rights: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RequiredCap>>> + 'a>>
     {
         Box::pin(async move {

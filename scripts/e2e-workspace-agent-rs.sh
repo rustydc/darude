@@ -140,35 +140,44 @@ console_invoke() { # <grain> <interface> <method> <params-json>
     "http://localhost:$PORT/api/grain/$grain/invoke"
 }
 
-# Run a shell command inside a workspace grain via workspace.v1
-# (launch, then poll list until that argv exits). Echoes the exit code;
-# 124 = poll timeout, 125 = launch refused.
+# Invoke a method on a capability RETURNED by a prior console call — its
+# cap-stash:// ref, driven straight through the console via `capRef` (no
+# grain/interface needed; the cap knows its own). This exercises the
+# returned-cap-as-call-target path.
+cap_invoke() { # <cap-ref> <method> <params-json>
+  local ref="$1" method="$2" params="$3"
+  curl -s -b "$COOK" -X POST -H 'content-type: application/json' \
+    --data "{\"capRef\":\"$ref\",\"method\":\"$method\",\"params\":$params}" \
+    "http://localhost:$PORT/api/grain/_/invoke"
+}
+
+# Run a shell command inside a workspace grain via workspace.v1: launch()
+# returns a Process cap, then we drive THAT returned cap directly —
+# polling Process.info() through capRef until it exits. Echoes the exit
+# code; 124 = poll timeout, 125 = launch refused. (Output still tees to
+# the grain's stdout /proc/1/fd/1 so failures show in the platformd log.)
 ws_run() { # <workspace-grain-id> <command> [timeout-s]
   local grain="$1" cmd="$2" t="${3:-90}"
-  local params resp code
-  # Console list() exposes exit codes but not output; tee the command's
-  # output to the grain's own stdout (/proc/1/fd/1 = workspace-init), so
-  # failures are diagnosable from the platformd log.
+  local params resp ref code
   params=$(python3 -c "import json,sys;print(json.dumps({'req':{'argv':['bash','-lc','( '+sys.argv[1]+' ) >/proc/1/fd/1 2>&1'],'pty':False}}))" "$cmd")
   resp=$(console_invoke "$grain" workspace.v1 launch "$params")
-  echo "$resp" | grep -q '"ok":true' || { echo "ws_run launch failed: $resp" >&2; echo 125; return 0; }
+  ref=$(echo "$resp" | python3 -c "import sys,json
+d=json.load(sys.stdin)
+print(d.get('result',{}).get('process','') if d.get('ok') else '')" 2>/dev/null)
+  [ -n "$ref" ] || { echo "ws_run launch failed: $resp" >&2; echo 125; return 0; }
   for i in $(seq 1 "$t"); do
     sleep 1
-    code=$(console_invoke "$grain" workspace.v1 list '{}' | python3 -c "
+    code=$(cap_invoke "$ref" info '{}' | python3 -c "
 import json, sys
-wrapped = '( ' + sys.argv[1] + ' ) >/proc/1/fd/1 2>&1'
 try:
     d = json.load(sys.stdin)
-    for p in d.get('result', {}).get('processes', []):
-        argv = p.get('argv') or []
-        if len(argv) == 3 and argv[2] == wrapped:
-            print('RUNNING' if p.get('running') else p.get('exitCode')); break
-    else:
-        print('NOPROC')
+    if not d.get('ok'): print('ERR'); sys.exit()
+    info = d['result']['info']
+    print('RUNNING' if info.get('running') else info.get('exitCode'))
 except Exception:
     print('ERR')
-" "$cmd" 2>/dev/null || echo ERR)
-    case "$code" in RUNNING|NOPROC|ERR) continue ;; *) echo "$code"; return 0 ;; esac
+" 2>/dev/null || echo ERR)
+    case "$code" in RUNNING|ERR) continue ;; *) echo "$code"; return 0 ;; esac
   done
   echo 124
 }

@@ -49,6 +49,12 @@ const STASH_MAX: usize = 256;
 struct StashedCap {
     hook: Box<dyn ClientHook>,
     interface_id: u64,
+    /// The compiled schema (CGR bytes) of the file that defines
+    /// `interface_id`, so a later call *targeting* this stashed cap can
+    /// introspect its interface by id without a name lookup — a returned
+    /// cap (e.g. workspace.v1 `Process`) is often a nested interface the
+    /// registry has no top-level name for.
+    schema_bytes: &'static [u8],
 }
 
 thread_local! {
@@ -59,12 +65,18 @@ thread_local! {
 }
 
 /// Stash a returned cap, returning its `cap-stash://<token>` ref.
-fn stash_cap(cap: &CapRef) -> String {
+/// `schema_bytes` is the CGR of the file defining the cap's interface,
+/// carried so a later call targeting the stashed cap can introspect it.
+fn stash_cap(cap: &CapRef, schema_bytes: &'static [u8]) -> String {
     let refstr = format!("{STASH_PREFIX}{}", uuid::Uuid::new_v4());
     CAP_STASH.with(|s| {
         s.borrow_mut().insert(
             refstr.clone(),
-            StashedCap { hook: cap.add_ref(), interface_id: cap.interface_id() },
+            StashedCap {
+                hook: cap.add_ref(),
+                interface_id: cap.interface_id(),
+                schema_bytes,
+            },
         );
     });
     STASH_ORDER.with(|o| {
@@ -91,29 +103,37 @@ fn lookup_stashed(refstr: &str) -> Option<CapRef> {
     })
 }
 
+/// Look up a stashed cap's schema (CGR bytes for its interface's file),
+/// so a call *targeting* it can introspect the interface by id.
+fn lookup_stashed_schema(refstr: &str) -> Option<&'static [u8]> {
+    CAP_STASH.with(|s| s.borrow().get(refstr).map(|c| c.schema_bytes))
+}
+
 /// Walk a result `Value`, replacing every `Value::Cap` with a stashed
 /// `cap-stash://` ref string and collecting `(ref, interface_name)` so
 /// the response can tell the form what's now re-usable. Returns the
 /// rewritten JSON plus the list of stashed caps.
-fn lower_result_with_caps(v: &Value) -> (Json, Vec<Json>) {
+fn lower_result_with_caps(v: &Value, schema_bytes: &'static [u8]) -> (Json, Vec<Json>) {
     let mut caps = Vec::new();
-    let json = lower_walk(v, &mut caps);
+    let json = lower_walk(v, &mut caps, schema_bytes);
     (json, caps)
 }
 
-fn lower_walk(v: &Value, caps: &mut Vec<Json>) -> Json {
+fn lower_walk(v: &Value, caps: &mut Vec<Json>, schema_bytes: &'static [u8]) -> Json {
     match v {
         Value::Cap(c) => {
-            let refstr = stash_cap(c);
+            let refstr = stash_cap(c, schema_bytes);
             let iface = darude_wire::interface_name_for_id(c.interface_id());
             caps.push(json!({ "ref": refstr, "interface": iface }));
             Json::String(refstr)
         }
-        Value::List(items) => Json::Array(items.iter().map(|x| lower_walk(x, caps)).collect()),
+        Value::List(items) => {
+            Json::Array(items.iter().map(|x| lower_walk(x, caps, schema_bytes)).collect())
+        }
         Value::Struct(fields) => {
             let mut obj = serde_json::Map::new();
             for (k, val) in fields {
-                obj.insert(k.clone(), lower_walk(val, caps));
+                obj.insert(k.clone(), lower_walk(val, caps, schema_bytes));
             }
             Json::Object(obj)
         }
@@ -189,16 +209,65 @@ pub async fn invoke_method(
     sessions: Rc<SessionPool>,
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<Json> {
-    // The interface schema comes from the (rehydrated) registry; the
-    // caretaker dispatch below wakes the grain for the actual call.
-    let (iface_id, schema_bytes) = darude_wire::schema_for_interface(interface)
-        .ok_or_else(|| anyhow!("interface `{interface}` is not introspectable"))?;
+    // Resolve the call target + the schema to introspect it against.
+    // Two target kinds:
+    //   - a grain: schema from the registry, target is a fresh caretaker
+    //     over the grain's provided cap (waking it on dispatch), audited
+    //     and sever-checked like every membrane call;
+    //   - a stashed cap (`grain_id` is a `cap-stash://…` ref): a
+    //     capability RETURNED by a prior console call, held live on this
+    //     LocalSet. Dispatch straight to it — it already crossed the
+    //     membrane through a caretaker when it was returned, so there's
+    //     no grain/session resolution, no re-wrap, and no further
+    //     authorization (the caller already obtained it through an
+    //     access-gated call — same rule as a `cap-stash://` param).
+    let (iface_id, schema_bytes, target_hook): (u64, &'static [u8], Box<dyn ClientHook>) =
+        if grain_id.starts_with(STASH_PREFIX) {
+            let cap = lookup_stashed(grain_id).ok_or_else(|| {
+                anyhow!("stashed cap `{grain_id}` not found (evicted or never returned)")
+            })?;
+            let schema = lookup_stashed_schema(grain_id)
+                .ok_or_else(|| anyhow!("stashed cap `{grain_id}` has no schema"))?;
+            (cap.interface_id(), schema, cap.add_ref())
+        } else {
+            let (id, bytes) = darude_wire::schema_for_interface(interface)
+                .ok_or_else(|| anyhow!("interface `{interface}` is not introspectable"))?;
+            // Wrap the grain's provided cap in a caretaker so the call
+            // audits + sever-checks. The LazyProvider re-resolves through
+            // the session pool on dispatch (waking the grain on a cache
+            // miss), so we don't open the session here.
+            let cap_row = CapabilityRow {
+                id: authority_cap_id.unwrap_or_else(|| format!("console:{grain_id}")),
+                subject_id: grain_id.to_string(),
+                object_id: grain_id.to_string(),
+                rights_json: "[]".into(),
+                parent_id: None,
+                logical: None,
+                display_tag: Some("console".into()),
+                offerer_username: None,
+                offer_label: None,
+                created_at: 0,
+                expires_at: None,
+                revoked_at: None,
+            };
+            let lp = LazyProvider::direct(
+                grain_id.to_string(),
+                interface.to_string(),
+                starter.clone(),
+                sessions.clone(),
+                principal.clone(),
+                rights,
+            );
+            let hook = mint_caretaker(&broker, &cap_row, interface, grain_id, "console", lp)
+                .ok_or_else(|| anyhow!("mint_caretaker returned None for `{interface}`"))?;
+            (id, bytes, hook)
+        };
     let cache = SchemaCache::new();
     cache.load(schema_bytes)?;
     let info = cache.interface(iface_id)?;
     let method = info
         .method(method_name)
-        .ok_or_else(|| anyhow!("interface `{interface}` has no method `{method_name}`"))?;
+        .ok_or_else(|| anyhow!("interface has no method `{method_name}`"))?;
     let param_schema = cache
         .struct_schema(method.param_type_id)
         .ok_or_else(|| anyhow!("param schema for `{method_name}` not loaded"))?;
@@ -301,38 +370,13 @@ pub async fn invoke_method(
         &mut resolver_opt,
     )?;
 
-    // Wrap the grain's provided cap in a caretaker so the call audits +
-    // sever-checks. The LazyProvider re-resolves through the session pool
-    // on dispatch (waking the grain on a cache miss), so we don't open
-    // the session here — mint_caretaker + dynamic_call drive it.
-    let cap_row = CapabilityRow {
-        id: authority_cap_id.unwrap_or_else(|| format!("console:{grain_id}")),
-        subject_id: grain_id.to_string(),
-        object_id: grain_id.to_string(),
-        rights_json: "[]".into(),
-        parent_id: None,
-        logical: None,
-        display_tag: Some("console".into()),
-        offerer_username: None,
-        offer_label: None,
-        created_at: 0,
-        expires_at: None,
-        revoked_at: None,
-    };
-    let lp = LazyProvider::direct(
-        grain_id.to_string(),
-        interface.to_string(),
-        starter,
-        sessions,
-        principal,
-        rights,
-    );
-    let hook = mint_caretaker(&broker, &cap_row, interface, grain_id, "console", lp)
-        .ok_or_else(|| anyhow!("mint_caretaker returned None for `{interface}`"))?;
-
-    let result = dynamic_call(&*hook, iface_id, method, param_schema, result_schema, &args).await?;
-    // Stash any returned caps and surface them as re-usable refs.
-    let (result_json, stashed) = lower_result_with_caps(&result);
+    let result =
+        dynamic_call(&*target_hook, iface_id, method, param_schema, result_schema, &args).await?;
+    // Stash any returned caps and surface them as re-usable refs — carry
+    // this call's schema so a follow-up call can target them (a returned
+    // cap's interface, e.g. workspace.v1 `Process`, is defined in the
+    // same file).
+    let (result_json, stashed) = lower_result_with_caps(&result, schema_bytes);
     Ok(json!({ "result": result_json, "caps": stashed }))
 }
 
