@@ -47,6 +47,7 @@ pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::byte_writer_capnp::byte_writer;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::persistent_capnp::persistent;
+pub use darude_wire::subagent_capnp::{subagent_mgr, subagent_v1};
 pub use darude_wire::taggable_capnp::taggable;
 pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;

@@ -19,6 +19,12 @@ interface CapEcho {
   # the console stashes as a re-usable ref and can feed into echo's `llm`.
   passthru @1 (llm :Llm.LlmChatV1) -> (llm :Llm.LlmChatV1);
 
+  # No-cap smoke method: echo the message back. Exists so a test can
+  # drive ONE tool dispatch through a delegated cap-echo caretaker
+  # (audit row, sever check) without needing a second cap to pass in
+  # — the subagent e2e's "child calls its delegated tool" probe.
+  ping @3 (msg :Text) -> (msg :Text);
+
   # Hand a whole LIST of caps straight back. The only schema that carries
   # a bare `List(Capability)` across a method boundary — it exists to
   # exercise the membrane's per-element re-wrapping of cap lists (every

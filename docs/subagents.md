@@ -1,0 +1,102 @@
+# Attenuated subagents: spawn-time birth authority
+
+**Status:** implemented. `spawn.v1` carries `SpawnGrant`s (birth
+authority), `basic-chat` provides `subagent.v1` (the drive surface) and
+vends a per-turn `subagent_mgr.v1` tool (the parent surface), and
+`scripts/e2e-subagent-rs.sh` proves the four security properties
+end-to-end. This note records the design and the reasoning; the schema
+comments in `schemas/spawn.capnp` and `schemas/subagent.capnp` are the
+API reference.
+
+## What it is
+
+The motivating use case from `docs/plan.md` — *an agent spawning
+subagents with a subset of its authority* — as shipped:
+
+- The chat grain's model gets one extra tool per turn,
+  `subagent_spawn(task, tools, name)`. Calling it spawns a **sibling
+  copy of the chat grain**, delegates the selected stash tools plus the
+  llm backend to it, runs the task to completion in the child, and
+  returns the child's final answer.
+- Every delegated capability is a **fresh broker row**: subject = the
+  child instance, parent = *the parent's own cap row*, rights ⊆ the
+  parent's. Severing the child's row revokes only the child; severing
+  the parent's row (or anything above it) cascades to the child
+  transitively; the child's calls audit under the child's row — actor
+  and authority stay distinct in the log.
+- The child is an ordinary grain: it shows up in the shell nested under
+  its parent, and its transcript is a normal conversation in its own
+  UI — open the child grain and read exactly what the subagent did.
+- Recursion comes free: the child holds its own (sibling-only,
+  ownership-chained) spawn cap, depth-capped by
+  `DARUDE_SUBAGENT_MAX_DEPTH` (default 3) via `init.dat`.
+
+## Why caps ride spawn(), not a post-launch offer
+
+`spawn()` takes the delegations as parameters (`grants
+:List(SpawnGrant)`) and the platform mints the broker rows **before the
+child boots**. Three reasons, in order of importance:
+
+1. **Hibernation.** A cap a parent pushed into a running child's
+   `accept_cap.v1` never gets its own grant row (the membrane's
+   no-double-wrap dedup passes the parent's row through), so nothing
+   re-delivers it when the child wakes — the toolbox would silently
+   empty on every hibernation. Spawn-time grants are durable rows; the
+   child's handshake dials the slot grants and the readiness replay
+   re-delivers the stash grants, every wake, for free.
+2. **Independent sever + honest audit.** Platform-side minting is what
+   creates the *child's own* row parented to the parent's. Grain-side
+   delivery can't: an already-wrapped cap crossing a caretaker is
+   deliberately not re-wrapped, so the child would hold the parent's
+   row — unrevocable independently, audited as the parent.
+3. **Atomicity.** Grants validate fail-closed before `create_instance`'s
+   process ever starts; a bad delegation aborts the spawn instead of
+   leaving a half-provisioned orphan running.
+
+`accept_cap.v1` remains the right channel for **mid-life** additions
+(the user powerbox-sharing a new cap into a running subagent).
+
+## Routing: slots vs stash
+
+A `SpawnGrant` with a `slot` fills a manifest `requires:` entry — the
+spawned chat's `llm` arrives exactly like a launch-wired binding, so a
+spawned chat is indistinguishable from a launched one (no special
+"spawned mode" in the app). A slot-less grant is delivered through
+`accept_cap.v1` on readiness (display_tag `powerbox:spawn` rides the
+existing auto-offer replay). Platform-synthesized interfaces
+(`spawn.v1`, `schedule.v1`, …) can't be delegated through grants — the
+child gets its own from its manifest, scoped by the platform.
+
+## Where the pieces live
+
+| Piece | Where |
+| --- | --- |
+| `SpawnGrant` schema + semantics | `schemas/spawn.capnp` |
+| Grant validation + row minting | `crates/platformd/src/rpc/spawner.rs` (`mint_spawn_grant`; unit tests at the bottom) |
+| `subagent.v1` / `subagent_mgr.v1` | `schemas/subagent.capnp` |
+| Child drive surface (`run`) + parent tool (`spawn_and_run`) | `crates/apps/basic-chat/src/main.rs` |
+| Deterministic model for tests (`!tool` directives) | `crates/apps/llm-fake/src/main.rs` |
+| End-to-end proof | `scripts/e2e-subagent-rs.sh` |
+
+## What the e2e asserts
+
+1. The parent's model spawns a subagent that calls a **delegated** tool
+   and the result rides back up through `run()` into the parent's reply.
+2. The child's call audits under the **child's own cap row**, which is
+   parented to the parent's row.
+3. A tool the parent holds but did **not** delegate is unreachable in
+   the child.
+4. Severing the child's row leaves the parent's access intact;
+   spawning with a severed cap fails loudly and leaves no orphan.
+
+## Deferred
+
+- **Per-child budgets.** The delegated llm cap rides the parent's
+  enforcer, so token budgets are shared. A per-child enforcer instance
+  (the enforcer is already spawn-able) is the natural follow-up.
+- **Long-lived children / re-drive.** `subagent_mgr.spawn` is one
+  round trip (spawn → run → answer); the child instance persists and
+  its `subagent.v1` cap could be stashed for follow-up `run()`s, but
+  the manager doesn't keep it yet.
+- **Per-method attenuation.** Rights stay grain-level; each tool being
+  its own grain makes that adequate today.

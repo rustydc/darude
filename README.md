@@ -65,9 +65,15 @@ First-party grains (`platformd-rs/crates/apps/`):
   OpenAI + Anthropic providers behind a model router, a budget enforcer,
   a chat UI, and three tool grains (web search, web fetch, code exec)
   auto-wired (chat → enforcer → router → providers) and auto-offered into
-  the chat on launch.
+  the chat on launch. The chat can also spawn **attenuated subagents**:
+  a `subagent_spawn` tool spawns a sibling chat grain whose entire
+  authority — the llm backend plus whichever tools the model selects —
+  is delegated at spawn time as fresh, severable broker grants chained
+  under the parent's own (`docs/subagents.md`).
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
-  history with auto-compaction; no egress, no LLM SDK.
+  history with auto-compaction; no egress, no LLM SDK. Doubles as the
+  subagent body: it provides `subagent.v1` (`run(task)` over capnp), so
+  a spawned copy is an assignable worker with a browsable transcript.
 - **llm-openai-provider** / **llm-anthropic-provider** — hold the API
   key (entered via the grain's own web UI; it lives only in the grain's
   private state, never seeded from the platform environment), have

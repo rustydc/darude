@@ -62,6 +62,16 @@ impl cap_echo::Server for CapEcho {
         Promise::ok(())
     }
 
+    fn ping(
+        &mut self,
+        params: cap_echo::PingParams,
+        mut results: cap_echo::PingResults,
+    ) -> Promise<(), capnp::Error> {
+        let msg = pry!(pry!(pry!(params.get()).get_msg()).to_str()).to_string();
+        results.get().set_msg(&format!("pong: {msg}"));
+        Promise::ok(())
+    }
+
     fn passthru_many(
         &mut self,
         params: cap_echo::PassthruManyParams,
