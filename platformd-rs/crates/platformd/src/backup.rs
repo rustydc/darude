@@ -57,17 +57,19 @@ struct BackupMeta {
 struct InstanceInfo {
     name: String,
     state_path: PathBuf,
+    package_id: String,
 }
 
 fn instance_info(state: &AppState, instance_id: &str) -> Option<InstanceInfo> {
     state.db.with(|c| {
         c.query_row(
-            "SELECT name, state_path FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT name, state_path, package_id FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
             rusqlite::params![instance_id],
             |r| {
                 Ok(InstanceInfo {
                     name: r.get(0)?,
                     state_path: PathBuf::from(r.get::<_, String>(1)?),
+                    package_id: r.get(2)?,
                 })
             },
         )
@@ -159,17 +161,48 @@ async fn run_tar(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     }
 }
 
+/// Pack an app dir into a `.app.tgz` — `.`-rooted so darude.app.yaml
+/// lands at the tar root, the layout POST /api/apps/upload expects
+/// back. Shared by the standalone package download and the grain
+/// backup's bundled `package.app.tgz` member.
+async fn pack_app_dir(app_dir: &Path, out: &Path) -> Result<(), String> {
+    run_tar(&[
+        "-czf".as_ref(),
+        out.as_os_str(),
+        "-C".as_ref(),
+        app_dir.as_os_str(),
+        ".".as_ref(),
+    ])
+    .await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BackupQuery {
+    /// `?package=1` bundles the grain's app package into the archive
+    /// as a `package.app.tgz` member — a self-contained export: upload
+    /// the inner member through POST /api/apps/upload on another
+    /// deployment, launch, then restore the grain state over it.
+    package: Option<String>,
+}
+
+fn flag_set(v: &Option<String>) -> bool {
+    matches!(v.as_deref(), Some("1") | Some("true"))
+}
+
 /// GET /api/instances/:id/backup — download the grain's packed state.
 ///
 /// Owner-or-admin. Quiesces the grain (so the packed bytes are a clean
 /// shutdown, not a mid-write snapshot), tars state/ + metadata into a
 /// staging file, releases the hold (restarting the grain if it was
 /// running), then streams the file. The grain is only held for the
-/// pack itself, not for the client's download.
+/// pack itself, not for the client's download — and the optional
+/// package member is packed BEFORE the quiesce (packages are
+/// immutable), so including it doesn't lengthen the downtime.
 pub(crate) async fn route_api_instance_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<BackupQuery>,
 ) -> Response {
     if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
         return resp;
@@ -183,32 +216,68 @@ pub(crate) async fn route_api_instance_backup(
         .ok()
         .map(|(m, g)| (m.id, g));
 
+    let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
+    if let Err(e) = tokio::fs::create_dir_all(&staging).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir staging: {e}"));
+    }
+
+    // Optional package member, packed before the grain is touched.
+    // Requested-but-unpackable is an error, not a silent omission — a
+    // "self-contained" backup missing its package would be a nasty
+    // surprise at restore-into-a-fresh-deployment time.
+    let include_package = flag_set(&query.package);
+    if include_package {
+        let app_dir = match crate::install::app_dir_for_package(&state.db, &info.package_id) {
+            Ok(d) if d.is_dir() => d,
+            _ => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return err(
+                    StatusCode::NOT_FOUND,
+                    "package directory is gone; back up without ?package=1",
+                );
+            }
+        };
+        if let Err(e) = pack_app_dir(&app_dir, &staging.join("package.app.tgz")).await {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("pack package: {e}"));
+        }
+    }
+
     let quiesce_info = match quiesce(&state, &instance_id).await {
         Ok(q) => q,
-        Err(resp) => return resp,
+        Err(resp) => {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return resp;
+        }
     };
 
     // Pack under the hold; ALWAYS resume afterwards.
-    let packed = pack_grain(&state, &instance_id, &info, identity, quiesce_info).await;
+    let packed =
+        pack_grain(&instance_id, &info, identity, quiesce_info, &staging, include_package).await;
     resume(&state, &instance_id, quiesce_info.was_running);
 
-    let (staging, archive) = match packed {
+    let archive = match packed {
         Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
     };
     let filename = format!("{}-{}.grain.tgz", sanitize_filename(&info.name), &instance_id[..8.min(instance_id.len())]);
     stream_archive(&staging, &archive, &filename).await
 }
 
-/// The pack itself: staging dir + metadata json + `tar -czf`. Factored
-/// out so the caller can unconditionally resume() around it.
+/// The pack itself: metadata json + `tar -czf` into the caller's
+/// staging dir. Factored out so the caller can unconditionally
+/// resume() around it.
 async fn pack_grain(
-    state: &AppState,
     instance_id: &str,
     info: &InstanceInfo,
     identity: Option<(String, String)>,
     quiesce_info: QuiesceInfo,
-) -> Result<(PathBuf, PathBuf), String> {
+    staging: &Path,
+    include_package: bool,
+) -> Result<PathBuf, String> {
     let state_dir = &info.state_path;
     // A grain that never wrote anything still has the dir from install;
     // recreate defensively so tar never fails on a missing member.
@@ -224,10 +293,6 @@ async fn pack_grain(
         .ok_or_else(|| "state dir has no name".to_string())?
         .to_os_string();
 
-    let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(|e| format!("mkdir staging: {e}"))?;
     let (app, grain) = identity.unzip();
     let meta = serde_json::json!({
         "kind": BACKUP_KIND,
@@ -236,6 +301,8 @@ async fn pack_grain(
         "name": info.name,
         "app": app,
         "grain": grain,
+        "package_id": info.package_id,
+        "package_included": include_package,
         "created_at": crate::auth::wall_clock_millis(),
         // false = the grain had to be SIGKILLed (or died dirty) on the
         // way down; the bytes are a crash-consistent snapshot rather
@@ -252,22 +319,21 @@ async fn pack_grain(
         .map_err(|e| format!("write metadata: {e}"))?;
 
     let archive = staging.join("grain.tgz");
-    let tar_result = run_tar(&[
+    let mut args: Vec<&std::ffi::OsStr> = vec![
         "-czf".as_ref(),
         archive.as_os_str(),
         "-C".as_ref(),
         staging.as_os_str(),
         "darude-backup.json".as_ref(),
-        "-C".as_ref(),
-        state_parent.as_os_str(),
-        state_member.as_os_str(),
-    ])
-    .await;
-    if let Err(e) = tar_result {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(format!("pack: {e}"));
+    ];
+    if include_package {
+        args.push("package.app.tgz".as_ref());
     }
-    Ok((staging, archive))
+    args.push("-C".as_ref());
+    args.push(state_parent.as_os_str());
+    args.push(state_member.as_os_str());
+    run_tar(&args).await.map_err(|e| format!("pack: {e}"))?;
+    Ok(archive)
 }
 
 /// POST /api/instances/:id/restore — replace the grain's state dir
@@ -496,17 +562,7 @@ pub(crate) async fn route_api_package_download(
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir staging: {e}"));
     }
     let archive = staging.join("package.tgz");
-    // `.` so darude.app.yaml lands at the tar root — the layout
-    // /api/apps/upload expects back.
-    if let Err(e) = run_tar(&[
-        "-czf".as_ref(),
-        archive.as_os_str(),
-        "-C".as_ref(),
-        app_dir.as_os_str(),
-        ".".as_ref(),
-    ])
-    .await
-    {
+    if let Err(e) = pack_app_dir(&app_dir, &archive).await {
         let _ = tokio::fs::remove_dir_all(&staging).await;
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("pack package: {e}"));
     }

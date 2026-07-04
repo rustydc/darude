@@ -37,6 +37,50 @@ function downloadFile(url) {
   a.remove();
 }
 
+// Backup download, with a choice: OK bundles the app package into the
+// archive (self-contained — restorable on a deployment that doesn't
+// have the app installed), Cancel downloads grain state only. Both
+// choices download; Esc/Cancel is the smaller, common case.
+function backupGrain(inst) {
+  const withPackage = confirm(
+    `Back up "${inst.name}".\n\n` +
+      "OK — include the app package (self-contained, bigger file).\n" +
+      "Cancel — grain state only.",
+  );
+  downloadFile(`/api/instances/${inst.id}/backup${withPackage ? "?package=1" : ""}`);
+}
+
+// Pick a package .tgz and POST it as the raw request body to the
+// app-upload endpoint (admin; self-contained image packages only —
+// the server rejects anything else). Resolves when the round-trip
+// finishes so AsyncButton's busy state tracks the actual upload.
+function uploadPackage() {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      try {
+        const r = await fetch("/api/apps/upload", { method: "POST", body: f });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`upload failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`upload failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
 // Pick a .grain.tgz and POST it as the raw request body (same
 // no-multipart convention as the app-upload endpoint). Resolves when
 // the restore round-trip finishes (or the picker is cancelled) so
@@ -128,8 +172,8 @@ export function InstancesTab() {
                   : null}
                 ${canManage
                   ? html`<button
-                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown)"
-                      onClick=${() => downloadFile(`/api/instances/${i.id}/backup`)}
+                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown); optionally bundles the app package"
+                      onClick=${() => backupGrain(i)}
                     >backup</button>`
                   : null}
                 ${canManage
@@ -187,6 +231,15 @@ export function AppsTab() {
       or top bar). The same one-click launch is on each app's <code>+</code>
       in the sidebar.
     </p>
+    ${me.is_admin
+      ? html`<p>
+          <${AsyncButton}
+            busy="uploading…"
+            title="Install a self-contained image package from a .app.tgz (as produced by download, or a grain backup's bundled package.app.tgz)"
+            onClick=${uploadPackage}
+          >upload app<//>
+        </p>`
+      : null}
     <table>
       <thead><tr>
         <th>name</th><th>id</th><th>provides</th><th>requires</th><th></th>
