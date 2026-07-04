@@ -77,6 +77,7 @@ fn seed_state() -> (AppState, String, String) {
         public_scheme: "http".into(),
         trust_proxy: false,
         supervisor_tx: None,
+            events: Default::default(),
     });
     (state, session.id, alice.id)
 }

@@ -15,7 +15,7 @@ import {
   loadUsers,
   loadAgents,
 } from "@app/api.js";
-import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar } from "@app/ui.js";
+import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, LogPanel } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 
 // --- instances: "my apps" ---------------------------------------------
@@ -26,11 +26,98 @@ function roleOf(inst, me) {
   return "shared";
 }
 
+// Navigate-to-download: the endpoint answers with Content-Disposition:
+// attachment, so the browser saves the stream without leaving the page.
+function downloadFile(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// Pick a package .tgz and POST it as the raw request body to the
+// app-upload endpoint (admin; self-contained image packages only —
+// the server rejects anything else). Resolves when the round-trip
+// finishes so AsyncButton's busy state tracks the actual upload.
+function uploadPackage() {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      try {
+        const r = await fetch("/api/apps/upload", { method: "POST", body: f });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`upload failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`upload failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
+// Pick a .grain.tgz and POST it as the raw request body (same
+// no-multipart convention as the app-upload endpoint). Resolves when
+// the restore round-trip finishes (or the picker is cancelled) so
+// AsyncButton's busy state tracks the actual work.
+function restoreGrain(inst) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      if (
+        !confirm(
+          `Replace ALL data in "${inst.name}" with this backup?\n\n` +
+            "The grain is stopped for the swap and restarted after. " +
+            "Its previous state is kept server-side as a one-slot undo " +
+            "(state.pre-restore) until the next restore.",
+        )
+      )
+        return resolve();
+      try {
+        const r = await fetch(`/api/instances/${inst.id}/restore`, {
+          method: "POST",
+          body: f,
+        });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`restore failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`restore failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
 export function InstancesTab() {
   const app = useApp();
   const me = app.me;
   const { data, reload } = useLoader(() => loadInstances(), [app.tick]);
   const rows = (data || []).filter((x) => !x.deleted);
+  // Which grain's log panel is expanded under its row (one at a time).
+  const [logsFor, setLogsFor] = useState(null);
   return html`<section>
     <h2>my apps</h2>
     <table>
@@ -41,7 +128,7 @@ export function InstancesTab() {
         ${rows.map((i) => {
           const role = roleOf(i, me);
           const canManage = role === "owner" || me.is_admin;
-          return html`<tr key=${i.id}>
+          return html`<${Fragment} key=${i.id}><tr>
             <td>${i.name}</td>
             <td><${Pill} kind=${i.status} /></td>
             <td><${Pill} kind=${role} /></td>
@@ -72,9 +159,41 @@ export function InstancesTab() {
                       }}
                     >restart<//>`
                   : null}
+                ${canManage
+                  ? html`<button
+                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown)"
+                      onClick=${() => downloadFile(`/api/instances/${i.id}/backup`)}
+                    >backup</button>`
+                  : null}
+                ${canManage
+                  ? html`<${AsyncButton}
+                      busy="restoring…"
+                      title="Replace this grain's state with an uploaded .grain.tgz backup"
+                      onClick=${async () => {
+                        await restoreGrain(i);
+                        reload();
+                      }}
+                    >restore<//>`
+                  : null}
+                ${canManage
+                  ? html`<button
+                      title="Download the app package this grain runs as a .app.tgz (separate from the state backup; image packages re-install via upload app)"
+                      onClick=${() => downloadFile(`/api/instances/${i.id}/package`)}
+                    >download app</button>`
+                  : null}
+                ${canManage
+                  ? html`<button
+                      class=${logsFor === i.id ? "active" : ""}
+                      title="Tail this grain's log (stdout/stderr + supervisor lifecycle markers)"
+                      onClick=${() => setLogsFor(logsFor === i.id ? null : i.id)}
+                    >logs</button>`
+                  : null}
               </div>
             </td>
-          </tr>`;
+          </tr>
+          ${logsFor === i.id
+            ? html`<tr class="log-row"><td colSpan="6"><${LogPanel} id=${i.id} /></td></tr>`
+            : null}<//>`;
         })}
       </tbody>
     </table>
@@ -106,6 +225,7 @@ function requiresLabel(requires) {
 
 export function AppsTab() {
   const app = useApp();
+  const me = app.me;
   const { data } = useLoader(() => getJson("/api/apps"), [app.tick]);
   const apps = (data || []).filter((a) => !a.hidden);
   return html`<section>
@@ -116,6 +236,15 @@ export function AppsTab() {
       or top bar). The same one-click launch is on each app's <code>+</code>
       in the sidebar.
     </p>
+    ${me.is_admin
+      ? html`<p>
+          <${AsyncButton}
+            busy="uploading…"
+            title="Install a self-contained image package from a .app.tgz (as produced by download, or a grain backup's bundled package.app.tgz)"
+            onClick=${uploadPackage}
+          >upload app<//>
+        </p>`
+      : null}
     <table>
       <thead><tr>
         <th>name</th><th>id</th><th>provides</th><th>requires</th><th></th>
@@ -128,7 +257,15 @@ export function AppsTab() {
             <td>${(a.provides || []).join(", ") || "—"}</td>
             <td>${requiresLabel(a.requires)}</td>
             <td>
-              <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+              <div class="row-actions">
+                <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+                ${me.is_admin
+                  ? html`<button
+                      title="Download the installed package as a .app.tgz (round-trips through upload app)"
+                      onClick=${() => downloadFile(`/api/apps/${a.id}/download`)}
+                    >download</button>`
+                  : null}
+              </div>
             </td>
           </tr>`,
         )}

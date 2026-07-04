@@ -128,6 +128,48 @@ export function AsyncButton({ onClick, children, busy, class: cls, ...rest }) {
   >${running && busy ? busy : children}</button>`;
 }
 
+// Live tail of a grain's log (data/instances/<id>/log on the server),
+// streamed over SSE: /api/events?log=<id> pushes { data, next, reset }
+// chunks the moment the grain writes — the same shape the polled REST
+// endpoint serves, so the two transports are interchangeable. The
+// first chunk of every (re)connection has reset:true and replaces the
+// buffer, which is what makes EventSource's automatic reconnect safe.
+// Autoscrolls to the newest line unless the user has scrolled up
+// (scrolling back to the bottom re-arms it). Owner-or-admin only —
+// the endpoint 403s otherwise, so callers gate rendering on role.
+export function LogPanel({ id, height = 320 }) {
+  const [text, setText] = useState("");
+  const preRef = useRef(null);
+  const stick = useRef(true);
+  useEffect(() => {
+    setText("");
+    const es = new EventSource(`/api/events?log=${encodeURIComponent(id)}`);
+    es.addEventListener("log", (e) => {
+      try {
+        const r = JSON.parse(e.data);
+        if (r.reset) setText(r.data);
+        else if (r.data) setText((t) => (t + r.data).slice(-256 * 1024));
+      } catch {
+        /* malformed frame; the next chunk resyncs */
+      }
+    });
+    return () => es.close();
+  }, [id]);
+  useEffect(() => {
+    const el = preRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return html`<pre
+    class="grain-log"
+    style="max-height:${height}px"
+    ref=${preRef}
+    onScroll=${(e) => {
+      const el = e.target;
+      stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+    }}
+  >${text || "(no log output yet)"}</pre>`;
+}
+
 // setInterval that always calls the latest callback and cleans up.
 export function useInterval(cb, ms) {
   const ref = useRef(cb);

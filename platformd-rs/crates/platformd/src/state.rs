@@ -31,6 +31,21 @@ pub enum SupervisorCmd {
         instance_id: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Quiesce a grain for state-dir maintenance (backup pack /
+    /// restore swap): take the supervisor's maintenance hold, stop the
+    /// grain through the graceful hibernation path, and await Stopped.
+    /// The HTTP layer packs/swaps the state dir only after this
+    /// resolves Ok, and MUST follow up with ResumeInstance — the hold
+    /// blocks every wake until released.
+    QuiesceInstance {
+        instance_id: String,
+        respond: oneshot::Sender<Result<crate::supervisor::QuiesceInfo, String>>,
+    },
+    /// Release a maintenance hold. `restart: true` also wakes the
+    /// grain (a grain that was running before its backup/restore comes
+    /// straight back); otherwise it stays hibernated and the next
+    /// call wakes it. Fire-and-forget.
+    ResumeInstance { instance_id: String, restart: bool },
     /// Wake-on-call for HTTP grains: ensure the instance is Ready
     /// (start it if hibernated/never-started, await readiness),
     /// then report back. The HTTP proxy fires this when a request
@@ -138,6 +153,9 @@ pub struct AppStateInner {
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
+    /// Live-update bus (events.rs): supervisor/log/broker producers
+    /// poke it; the /api/events SSE stream fans it out to the shell.
+    pub events: crate::events::EventBus,
 }
 
 impl AppState {

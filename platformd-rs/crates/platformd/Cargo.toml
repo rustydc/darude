@@ -42,7 +42,9 @@ http-body-util = "0.1"
 capnp.workspace = true
 capnp-rpc.workspace = true
 tokio = { workspace = true }
-tokio-util.workspace = true
+# `io` on top of the workspace features: ReaderStream for streaming
+# backup archives out of temp files (backup.rs).
+tokio-util = { workspace = true, features = ["io"] }
 futures.workspace = true
 async-trait = "0.1"
 axum.workspace = true

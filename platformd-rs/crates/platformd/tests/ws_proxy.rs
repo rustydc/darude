@@ -104,6 +104,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         public_scheme: "http".into(),
         trust_proxy: false,
         supervisor_tx: None,
+            events: Default::default(),
     });
 
     // 3. Pre-bake the grain cookie so the test doesn't need to do
