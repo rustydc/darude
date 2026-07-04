@@ -3829,6 +3829,10 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::backup::route_api_instance_restore),
         )
         .route(
+            "/api/instances/:instance_id/package",
+            get(crate::backup::route_api_instance_package),
+        )
+        .route(
             "/api/apps/:package_id/download",
             get(crate::backup::route_api_package_download),
         )

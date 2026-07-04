@@ -524,6 +524,49 @@ async fn swap_state_dir(state_dir: &Path, new_state: &Path, instance_dir: &Path)
     Ok(())
 }
 
+/// GET /api/instances/:id/package — download the app package a grain
+/// runs, as its own .app.tgz alongside the grain's state backup.
+///
+/// Owner-or-admin on the INSTANCE (the same gate as backup/restore):
+/// the authority to export the code flows from managing a grain that
+/// runs it, so a non-admin owner doesn't need the admin-only catalog
+/// download below. No quiesce — packages are immutable.
+pub(crate) async fn route_api_instance_package(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    let Some(info) = instance_info(&state, &instance_id) else {
+        return err(StatusCode::NOT_FOUND, "no such instance");
+    };
+    let app_dir = match crate::install::app_dir_for_package(&state.db, &info.package_id) {
+        Ok(d) if d.is_dir() => d,
+        _ => return err(StatusCode::NOT_FOUND, "package directory is gone"),
+    };
+    let app_id = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &instance_id)
+        .ok()
+        .map(|(m, _)| m.id);
+
+    let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
+    if let Err(e) = tokio::fs::create_dir_all(&staging).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir staging: {e}"));
+    }
+    let archive = staging.join("package.tgz");
+    if let Err(e) = pack_app_dir(&app_dir, &archive).await {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("pack package: {e}"));
+    }
+    let filename = format!(
+        "{}-{}.app.tgz",
+        sanitize_filename(app_id.as_deref().unwrap_or("package")),
+        &info.package_id[..8.min(info.package_id.len())]
+    );
+    stream_archive(&staging, &archive, &filename).await
+}
+
 /// GET /api/apps/:package_id/download — download an installed app
 /// package as a .tgz of its app dir. Admin-only (matches install/
 /// upload); the archive round-trips through POST /api/apps/upload.

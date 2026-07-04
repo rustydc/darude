@@ -37,19 +37,6 @@ function downloadFile(url) {
   a.remove();
 }
 
-// Backup download, with a choice: OK bundles the app package into the
-// archive (self-contained — restorable on a deployment that doesn't
-// have the app installed), Cancel downloads grain state only. Both
-// choices download; Esc/Cancel is the smaller, common case.
-function backupGrain(inst) {
-  const withPackage = confirm(
-    `Back up "${inst.name}".\n\n` +
-      "OK — include the app package (self-contained, bigger file).\n" +
-      "Cancel — grain state only.",
-  );
-  downloadFile(`/api/instances/${inst.id}/backup${withPackage ? "?package=1" : ""}`);
-}
-
 // Pick a package .tgz and POST it as the raw request body to the
 // app-upload endpoint (admin; self-contained image packages only —
 // the server rejects anything else). Resolves when the round-trip
@@ -172,8 +159,8 @@ export function InstancesTab() {
                   : null}
                 ${canManage
                   ? html`<button
-                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown); optionally bundles the app package"
-                      onClick=${() => backupGrain(i)}
+                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown)"
+                      onClick=${() => downloadFile(`/api/instances/${i.id}/backup`)}
                     >backup</button>`
                   : null}
                 ${canManage
@@ -185,6 +172,12 @@ export function InstancesTab() {
                         reload();
                       }}
                     >restore<//>`
+                  : null}
+                ${canManage
+                  ? html`<button
+                      title="Download the app package this grain runs as a .app.tgz (separate from the state backup; image packages re-install via upload app)"
+                      onClick=${() => downloadFile(`/api/instances/${i.id}/package`)}
+                    >download app</button>`
                   : null}
               </div>
             </td>
