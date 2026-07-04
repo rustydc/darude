@@ -64,7 +64,18 @@ impl ModelClient for DirectiveClient {
         _sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
-            let step_no = conv.iter().filter(|t| matches!(t, Turn::Assistant { .. })).count();
+            // Count only the turns THIS agent invocation produced: the
+            // chat hands us the full conversation history, so anything
+            // before the last user message belongs to earlier turns and
+            // must not shift our directive index (or leak its tool
+            // results into the closing echo).
+            let since = conv
+                .iter()
+                .rposition(|t| matches!(t, Turn::User(_)))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let tail = &conv[since..];
+            let step_no = tail.iter().filter(|t| matches!(t, Turn::Assistant { .. })).count();
             if let Some(call) = self.directives.get(step_no) {
                 return Ok(ModelTurn {
                     text: String::new(),
@@ -75,7 +86,7 @@ impl ModelClient for DirectiveClient {
             }
             // Closing turn: surface the raw tool results so callers
             // (and tests) can see exactly what came back.
-            let results: Vec<&str> = conv
+            let results: Vec<&str> = tail
                 .iter()
                 .filter_map(|t| match t {
                     Turn::Tool { content, .. } => Some(content.as_str()),

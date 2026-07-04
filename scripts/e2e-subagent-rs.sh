@@ -169,6 +169,9 @@ EOF
 )"
 echo "PASS: child grant row chains under the parent's echo grant"
 
+# Audit rows are buffered and flushed on a timer; a GET /api/audit
+# flushes first, so this read sees the child's just-made call.
+api "http://localhost:$PORT/api/audit?limit=1" >/dev/null || true
 AUDITED=$(python3 - "$DATA_DIR/control.sqlite" "$CHILD_ECHO_CAP" <<'EOF'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])

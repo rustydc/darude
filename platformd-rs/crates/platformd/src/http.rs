@@ -1437,9 +1437,15 @@ async fn route_api_apps_launch(
         for (logical, req) in &grain.requires {
             // `many:` slots are legitimately empty at launch (bound
             // later via powerbox); only singular requires must arrive
-            // bound.
-            if let Requirement::Interface { from, many: false, .. } = req {
-                if from.is_empty() && !bindings.contains_key(logical) {
+            // bound. Platform-synthesized interfaces (spawn.v1,
+            // schedule.v1, …) are granted by the platform itself at
+            // launch, never bound by the caller.
+            if let Requirement::Interface { interface, from, many: false, .. } = req {
+                let platform_synth = matches!(
+                    interface.as_str(),
+                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
+                );
+                if !platform_synth && from.is_empty() && !bindings.contains_key(logical) {
                     return err(
                         StatusCode::BAD_REQUEST,
                         &format!("requires.{logical} unbound; pass it in requiresBindings"),

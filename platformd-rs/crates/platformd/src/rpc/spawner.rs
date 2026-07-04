@@ -355,7 +355,10 @@ impl spawn::Server for SpawnImpl {
                 &mut results,
             )
             .await
-            .map_err(|e| capnp::Error::failed(format!("spawn: {e}")))
+            // `{e:#}` keeps the anyhow context chain so the caller sees
+            // the root cause (e.g. "... is severed"), not just the
+            // outermost "spawn grant (slot …)" wrapper.
+            .map_err(|e| capnp::Error::failed(format!("spawn: {e:#}")))
         })
     }
 }
