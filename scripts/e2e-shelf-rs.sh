@@ -148,9 +148,34 @@ EOF
 echo "PASS: grain walks its owner's shelf via shelf.v1 (labels + hidden filter)"
 
 # --- 5. a grain spawns through a factory riding in a shelf entry ------
+# 5a. A hidden package (basic-chat is a building block) projects no
+# factory entry, so a grain can't reach it through the shelf at all;
+# and the shared spawn pipeline refuses a bindings-less launch of a
+# package whose interface requires are unbound (fail loudly, never
+# boot half-provisioned) — asserted at the HTTP door of the same
+# spawn_from_package core factory.spawn uses.
 BASIC_PKG=$(find_package "$COOKIES" "$PORT" basic-chat)
+REFUSED=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$BASIC_PKG\",\"name\":\"nope\"}}" \
+  "http://localhost:$PORT/api/grain/$ECHO_ID/invoke")
+echo "$REFUSED" | grep -q "no factory entry" \
+  || { echo "FAIL: hidden package reachable through the shelf: $REFUSED"; exit 1; }
+UNBOUND=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data '{}' "http://localhost:$PORT/api/apps/$BASIC_PKG/launch")
+echo "$UNBOUND" | grep -q "unbound" \
+  || { echo "FAIL: unbound-requires launch not refused: $UNBOUND"; exit 1; }
+echo "PASS: hidden factories unreachable from grains; unbound requires refused"
+
+# 5b. A self-contained package spawns clean. The fixture is installed
+# by the admin mid-test, so this also proves new installs project onto
+# already-materialized shelves with no re-provisioning.
+api -X POST -H 'content-type: application/json' \
+  --data '{"appDir":"scripts/fixtures/shelf-spawn-target","provision":false}' \
+  "http://localhost:$PORT/api/apps" > /dev/null
+TARGET_PKG=$(find_package "$COOKIES" "$PORT" shelf-spawn-target)
+[ -n "$TARGET_PKG" ] || { echo "FAIL: fixture package not installed"; exit 1; }
 SPAWNED=$(api -X POST -H 'content-type: application/json' \
-  --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$BASIC_PKG\",\"name\":\"spawned-by-echo\"}}" \
+  --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$TARGET_PKG\",\"name\":\"spawned-by-echo\"}}" \
   "http://localhost:$PORT/api/grain/$ECHO_ID/invoke" \
   | python3 -c "import sys,json;print(json.load(sys.stdin)['result']['instanceId'])")
 [ -n "$SPAWNED" ] || { echo "FAIL: shelfSpawn returned no instance"; exit 1; }

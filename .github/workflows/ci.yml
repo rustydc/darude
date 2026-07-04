@@ -172,6 +172,11 @@ jobs:
       # runner-robust.
       - name: e2e — attenuated subagents (spawn grants)
         run: bash scripts/e2e-subagent-rs.sh
+      # Shelf + factory: the home projected from the lattice, grain-side
+      # shelf.v1 delivery, spawn-through-a-factory-cap, share/sever
+      # reshaping the recipient's shelf. Imaged cap-echo, path-routed.
+      - name: e2e — shelf + factory (home projection)
+        run: bash scripts/e2e-shelf-rs.sh
       # The agent-coding workspace story (agent principal + forgejo +
       # workspace + attenuated reviewer delegation). Self-skips here: the
       # forgejo/workspace image artifacts aren't staged in this job (they

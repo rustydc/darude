@@ -1,0 +1,18 @@
+id: shelf-spawn-target
+name: Shelf Spawn Target
+version: 0.1.0
+rights: [use]
+
+# e2e fixture for e2e-shelf-rs.sh: a self-contained, requires-less
+# package a factory can spawn with no bindings (basic-chat can't be
+# spawned bare — its llm slot is unbound by design). NOT hidden, so it
+# projects a factory entry onto every shelf; installed only by the e2e
+# (never seeded), so real deployments never see it.
+
+runtime:
+  type: command
+  command: ["/bin/sh", "-c", "exec sleep 300"]
+
+routes: []
+
+provides: []
