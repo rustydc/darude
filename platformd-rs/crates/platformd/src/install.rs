@@ -464,7 +464,7 @@ pub async fn launch_auto_start_grains(
             }
         }
         // Spawn caps (sibling-scoped to this package).
-        grant_spawn_caps(broker, my_instance, grain, &pkg.package_id)?;
+        grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None)?;
     }
 
     Ok(launched)
@@ -559,6 +559,7 @@ pub fn grant_spawn_caps(
     instance_id: &str,
     grain: &GrainConfig,
     own_package_id: &str,
+    parent_cap_id: Option<&str>,
 ) -> Result<()> {
     use crate::manifest::Requirement;
     for (logical, req) in &grain.requires {
@@ -577,11 +578,16 @@ pub fn grant_spawn_caps(
             // Sibling-only allowlist. Wider scopes (cross-package)
             // are minted out-of-band, not from the manifest.
             rights: vec![format!("spawn:{own_package_id}")],
-            parent_id: None,
+            // Launch-time grants are roots; a SPAWNED grain's spawn
+            // cap chains under its ownership row, so severing the
+            // spawner's hold on the child also revokes everything
+            // the child went on to spawn (recursion stays inside
+            // the parent's severable subtree).
+            parent_id: parent_cap_id.map(|s| s.to_string()),
             logical: Some(logical.clone()),
             display_tag: Some("platform:spawn".into()),
-                    offerer_username: None,
-                    offer_label: None,
+            offerer_username: None,
+            offer_label: None,
         })?;
     }
     Ok(())

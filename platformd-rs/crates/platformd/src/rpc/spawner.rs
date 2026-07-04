@@ -10,12 +10,18 @@
 //   1. validate package_id + that the package advertises the
 //      requested interface,
 //   2. install::create_instance to register a new app_instance row,
-//   3. supervisor.start_instance to spawn the bwrap subprocess,
-//   4. wait for the provider to register the requested interface
+//   3. mint the ownership grant (subject=spawner → object=new
+//      instance, parented to the spawner's authority cap) plus one
+//      broker row per SpawnGrant — all BEFORE the child boots, so
+//      its first handshake dials the slot grants and the readiness
+//      replay delivers the stash grants (birth authority, not
+//      post-launch fixup),
+//   4. supervisor.start_instance to spawn the sandboxed subprocess,
+//   5. wait for the provider to register the requested interface
 //      (via the standard providers registry — same machinery the
-//      handshake's eager resolve used to do),
-//   5. mint a fresh broker grant subject=spawner → object=new
-//      instance, parented to the spawner's authority cap,
+//      handshake's eager resolve used to do), then run the
+//      auto-offer replay synchronously so stash grants are in the
+//      child's hands before spawn returns,
 //   6. wrap in a GenericCaretaker via mint_caretaker and return.
 //
 // The returned cap is identical in shape to any other handshake-
@@ -24,6 +30,7 @@
 
 use anyhow::Context;
 use capnp::capability::Promise;
+use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_broker::{Broker, Db, GrantParams};
 use darude_wire::spawn_capnp::spawn;
@@ -79,6 +86,168 @@ pub fn parse_spawn_allowlist(rights_json: &str) -> Vec<String> {
         .collect()
 }
 
+/// One spawn-time delegation, extracted from the wire `SpawnGrant`.
+/// `caretaker_id` is the broker row of the cap the spawner passed —
+/// recovered from the hook itself, which is what makes a raw
+/// (un-membraned) cap detectable and refusable.
+pub struct GrantSpec {
+    pub caretaker_id: String,
+    pub slot: String,
+    pub rights: Vec<String>,
+    pub label: String,
+}
+
+/// Recover the broker cap row id from a capability the caller passed
+/// in. A cap the spawner legitimately holds is a platform-minted
+/// caretaker; when it crosses back into platformd, capnp-rpc resolves
+/// it to the original exported hook, whose `darude_caretaker_id`
+/// carries the row id. Follows the resolution chain defensively for
+/// promise-wrapped hooks. None = not a membrane cap (refuse).
+fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
+    if let Some(id) = hook.darude_caretaker_id() {
+        return Some(id);
+    }
+    let mut cur = hook.get_resolved();
+    for _ in 0..8 {
+        let Some(h) = cur else { break };
+        if let Some(id) = h.darude_caretaker_id() {
+            return Some(id);
+        }
+        cur = h.get_resolved();
+    }
+    None
+}
+
+/// Platform-synthesized interfaces whose rights_json encodes scopes,
+/// not shareable rights. Delegating one through a SpawnGrant is
+/// refused: the child gets its own (via its manifest's `requires:`),
+/// scoped by the platform, never a hand-me-down of the parent's.
+const PLATFORM_SYNTH_INTERFACES: &[&str] = &["spawn.v1", "schedule.v1", "saver.v1", "deliver.v1"];
+
+/// Validate one spawn-time grant against the broker and the child
+/// grain's manifest, then mint the child's broker row. Returns the
+/// new row id.
+///
+/// Fail-closed on every axis: the cap must be a live caretaker the
+/// SPAWNER's own subject holds; requested rights must be a subset of
+/// the parent row's; a slot grant must name a declared `requires:`
+/// whose interface the source instance actually provides and whose
+/// declared rights the delegated subset still covers (otherwise the
+/// child's handshake would silently skip the binding — better to
+/// fail the spawn loudly than boot a half-provisioned child).
+pub fn mint_spawn_grant(
+    db: &Db,
+    broker: &Broker,
+    spawner_id: &str,
+    child_id: &str,
+    child_grain: &crate::manifest::GrainConfig,
+    g: &GrantSpec,
+) -> anyhow::Result<String> {
+    let row = broker
+        .get_capability(&g.caretaker_id)?
+        .ok_or_else(|| anyhow::anyhow!("grant cap row {} not found", g.caretaker_id))?;
+    if broker.is_severed(&row.id) {
+        anyhow::bail!("grant cap {} is severed", row.id);
+    }
+    if row.subject_id != spawner_id {
+        anyhow::bail!(
+            "grant cap {} belongs to {}, not the spawner {spawner_id}",
+            row.id,
+            row.subject_id
+        );
+    }
+
+    // Rights attenuation: empty = inherit the parent row's rights;
+    // non-empty must be a subset (you can't delegate what you don't
+    // hold — refused, not clamped, so the caller learns).
+    let parent_rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+    let effective: Vec<String> = if g.rights.is_empty() {
+        parent_rights.clone()
+    } else {
+        if let Some(extra) = g.rights.iter().find(|r| !parent_rights.iter().any(|p| p == *r)) {
+            anyhow::bail!(
+                "grant requests right {extra:?} the spawner's cap {} does not hold",
+                row.id
+            );
+        }
+        g.rights.clone()
+    };
+
+    // What the source grain provides — needed to route both shapes.
+    let source_provides: Vec<String> =
+        match crate::rpc::offer::read_manifest_and_grain_for_instance(db, &row.object_id) {
+            Ok((m, gid)) => {
+                let sg = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                sg.provides.iter().map(|p| p.interface.clone()).collect()
+            }
+            Err(e) => anyhow::bail!("grant cap {}: source manifest: {e}", row.id),
+        };
+
+    let (logical, display_tag, offer_label) = if g.slot.is_empty() {
+        // Stash delivery: the readiness replay resolves the interface
+        // from the source manifest, so the source must provide one.
+        if !source_provides.iter().any(|i| i != "accept_cap.v1") {
+            anyhow::bail!(
+                "grant cap {}: source {} provides no offerable interface",
+                row.id,
+                row.object_id
+            );
+        }
+        let label = (!g.label.is_empty()).then(|| g.label.clone());
+        (None, "powerbox:spawn".to_string(), label)
+    } else {
+        // Slot delivery: the child's manifest must declare the slot,
+        // the source must provide its interface, and the delegated
+        // rights must cover the slot's declared rights.
+        let Some(req) = child_grain.requires.get(&g.slot) else {
+            anyhow::bail!("grant targets slot {:?}, which the grain does not declare", g.slot);
+        };
+        let crate::manifest::Requirement::Interface { interface, rights: req_rights, .. } = req
+        else {
+            anyhow::bail!("grant targets slot {:?}, which is not an interface require", g.slot);
+        };
+        if PLATFORM_SYNTH_INTERFACES.contains(&interface.as_str()) {
+            anyhow::bail!(
+                "slot {:?} is platform-synthesized ({interface}); it cannot be \
+                 delegated through a SpawnGrant — the child's manifest gets its own",
+                g.slot
+            );
+        }
+        if !source_provides.iter().any(|i| i == interface) {
+            anyhow::bail!(
+                "grant cap {}: source {} does not provide {interface} for slot {:?}",
+                row.id,
+                row.object_id,
+                g.slot
+            );
+        }
+        if let Some(missing) = req_rights.iter().find(|r| !effective.iter().any(|e| e == *r)) {
+            anyhow::bail!(
+                "slot {:?} declares right {missing:?}, which the delegated cap lacks",
+                g.slot
+            );
+        }
+        (Some(g.slot.clone()), "spawn-grant".to_string(), None)
+    };
+
+    // The child's row: parented to the SPAWNER'S OWN cap row (not the
+    // spawn authority), so the lattice records where the authority
+    // actually came from — sever the parent's cap and the child's
+    // access dies transitively; sever the child's row and only the
+    // child loses it. The child's calls audit under this new row.
+    let child_cap = broker.grant_capability(&GrantParams {
+        subject_id: child_id.to_string(),
+        object_id: row.object_id.clone(),
+        rights: effective,
+        parent_id: Some(row.id.clone()),
+        logical,
+        display_tag: Some(display_tag),
+        offerer_username: None,
+        offer_label,
+    })?;
+    Ok(child_cap)
+}
+
 impl spawn::Server for SpawnImpl {
     fn spawn(
         &mut self,
@@ -92,9 +261,60 @@ impl spawn::Server for SpawnImpl {
             )));
         }
         let p = pry!(params.get());
-        let package_id = pry!(pry!(p.get_package_id()).to_str()).to_string();
+        let mut package_id = pry!(pry!(p.get_package_id()).to_str()).to_string();
         let interface = pry!(pry!(p.get_interface()).to_str()).to_string();
         let init_params = pry!(p.get_params()).to_vec();
+        let instance_name = pry!(pry!(p.get_name()).to_str()).to_string();
+
+        // Extract the spawn-time grants. The row-id recovery happens
+        // here, while the params (and their cap table) are live; the
+        // validation + minting runs in do_spawn against the broker.
+        // A cap without a caretaker id is raw — refuse the whole
+        // spawn (fail closed; the membrane's rule, applied here).
+        let mut grants: Vec<GrantSpec> = Vec::new();
+        {
+            let list = pry!(p.get_grants());
+            for g in list.iter() {
+                // Any typed client works as a carrier for pulling the
+                // raw hook out of the cap pointer (same trick as the
+                // accept_cap receivers).
+                let carrier: spawn::Client = pry!(g.get_cap().get_as_capability());
+                let hook = capnp::capability::FromClientHook::into_client_hook(carrier);
+                let Some(caretaker_id) = caretaker_row_id(&*hook) else {
+                    return Promise::err(capnp::Error::failed(
+                        "spawn: grant cap is not a platform caretaker; only caps the \
+                         spawner holds through the membrane can be delegated"
+                            .into(),
+                    ));
+                };
+                let mut rights = Vec::new();
+                for r in pry!(g.get_rights()).iter() {
+                    rights.push(pry!(pry!(r).to_str()).to_string());
+                }
+                grants.push(GrantSpec {
+                    caretaker_id,
+                    slot: pry!(pry!(g.get_slot()).to_str()).to_string(),
+                    rights,
+                    label: pry!(pry!(g.get_label()).to_str()).to_string(),
+                });
+            }
+        }
+
+        // Empty packageId = "my own package", valid only when the
+        // allowlist is unambiguous (the sibling-only default). Saves
+        // grains from having to learn their package id out-of-band.
+        if package_id.is_empty() {
+            match self.allow_packages.as_slice() {
+                [only] => package_id = only.clone(),
+                _ => {
+                    return Promise::err(capnp::Error::failed(format!(
+                        "spawn: empty packageId needs a single-entry allowlist \
+                         (this cap allows {:?})",
+                        self.allow_packages
+                    )));
+                }
+            }
+        }
 
         // Authorization: the requested package must be on this cap's
         // allowlist. Default-deny — an empty allowlist spawns
@@ -130,6 +350,8 @@ impl spawn::Server for SpawnImpl {
                 package_id,
                 interface,
                 init_params,
+                grants,
+                instance_name,
                 &mut results,
             )
             .await
@@ -151,6 +373,8 @@ async fn do_spawn(
     package_id: String,
     interface: String,
     init_params: Vec<u8>,
+    grants: Vec<GrantSpec>,
+    instance_name: String,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
     // 1. Look up the package + its manifest, then pick the grain
@@ -188,11 +412,12 @@ async fn do_spawn(
         app_dir_rel: String::new(),
     };
     // The spawned subagent nests under its spawner in the app tree.
+    let display_name = if instance_name.is_empty() { &pkg_manifest.id } else { &instance_name };
     let inst = crate::install::create_instance(
         &db,
         &installed_pkg,
         &data_dir,
-        Some(&pkg_manifest.id),
+        Some(display_name),
         &grain_id,
         Some(&spawner_id),
     )
@@ -206,14 +431,67 @@ async fn do_spawn(
             .with_context(|| "write init.dat")?;
     }
 
-    // 4. Kick the supervisor to spawn the bwrap process. Same
+    // 4. Birth authority. Each SpawnGrant becomes a broker row for
+    //    the child (subject = child, parent = the spawner's own cap
+    //    row — see mint_spawn_grant); slot rows are dialed by the
+    //    child's first handshake, stash rows delivered by the
+    //    readiness replay. Any validation failure aborts the spawn
+    //    before the process exists — and unwinds the rows just
+    //    created, so no half-provisioned orphan lingers in the shell.
+    let minted: anyhow::Result<()> = grants.iter().try_for_each(|g| {
+        mint_spawn_grant(&db, &broker, &spawner_id, &inst.instance_id, grain, g)
+            .map(|_| ())
+            .with_context(|| format!("spawn grant (slot {:?})", g.slot))
+    });
+    if let Err(e) = minted {
+        let _ = db.with(|c| -> anyhow::Result<()> {
+            c.execute(
+                "DELETE FROM capabilities WHERE subject_id = ?1",
+                rusqlite::params![inst.instance_id],
+            )?;
+            c.execute(
+                "DELETE FROM app_instances WHERE id = ?1",
+                rusqlite::params![inst.instance_id],
+            )?;
+            Ok(())
+        });
+        let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&inst.instance_id));
+        return Err(e);
+    }
+
+    // 5. Record the ownership grant. parent_id = spawner's Spawn
+    //    authority cap so transitive sever works: revoke the
+    //    spawner's Spawn cap and every instance spawned through it
+    //    becomes uncallable. Minted BEFORE the child boots; the
+    //    child's own manifest-declared spawn caps chain under it, so
+    //    tearing down the child (or anything above it) also revokes
+    //    whatever the child spawned.
+    let new_cap_id = broker.grant_capability(&GrantParams {
+        subject_id: spawner_id.clone(),
+        object_id: inst.instance_id.clone(),
+        rights: vec![],
+        parent_id: Some(authority_cap_id),
+        logical: None,
+        display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),
+        offerer_username: None,
+        offer_label: None,
+    })?;
+    crate::install::grant_spawn_caps(
+        &broker,
+        &inst.instance_id,
+        grain,
+        &package_id,
+        Some(&new_cap_id),
+    )?;
+
+    // 6. Kick the supervisor to spawn the sandboxed process. Same
     //    code path the install handler uses.
     starter
         .ensure_running(&inst.instance_id)
         .await
         .with_context(|| format!("start_instance {}", inst.instance_id))?;
 
-    // 5. Open the new grain's owner session so its `interface`
+    // 7. Open the new grain's owner session so its `interface`
     //    provide is reachable (and warm) by the time spawn returns.
     //    Spawn's contract is "the returned cap is usable now"; we
     //    block on session bring-up rather than rely on lazy-resolve
@@ -240,22 +518,25 @@ async fn do_spawn(
         ));
     }
 
-    // 6. Record the ownership grant. parent_id = spawner's Spawn
-    //    authority cap so transitive sever works: revoke the
-    //    spawner's Spawn cap and every instance spawned through it
-    //    becomes uncallable.
-    let new_cap_id = broker.grant_capability(&GrantParams {
-        subject_id: spawner_id.clone(),
-        object_id: inst.instance_id.clone(),
-        rights: vec![],
-        parent_id: Some(authority_cap_id),
-        logical: None,
-        display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),
-        offerer_username: None,
-        offer_label: None,
-    })?;
+    // 8. Deliver the stash grants now, synchronously. mark_ready's
+    //    async replay would get there too, but "the returned cap is
+    //    usable now" must include the child's toolbox — a parent
+    //    that calls run() the moment spawn returns must not race
+    //    the delivery. The receiver dedups by (label, interface),
+    //    so the eventual replay is harmless.
+    if grants.iter().any(|g| g.slot.is_empty()) {
+        crate::rpc::offer::replay_auto_offers_for_target(
+            &inst.instance_id,
+            &db,
+            &broker,
+            sessions.clone(),
+            starter.clone(),
+        )
+        .await
+        .with_context(|| "deliver spawn-time stash grants")?;
+    }
 
-    // 7. Build a caretaker pointing at the new instance's
+    // 9. Build a caretaker pointing at the new instance's
     //    `interface` provider and return it. mint_caretaker
     //    wraps in the GenericCaretaker — same audit, sever,
     //    save() machinery as every other cap.
@@ -291,4 +572,409 @@ async fn do_spawn(
     r.reborrow().get_cap().set_as_capability(hook);
     r.set_instance_id(&inst.instance_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stand up the chat-stack fixture (provider → enforcer → chat,
+    /// launch-wired) plus a "child" instance of the chat grain, and
+    /// return everything a mint_spawn_grant call needs. The chat
+    /// instance plays the SPAWNER; its launch-wired `llm` grant row
+    /// (rights ["complete"]) is the cap being delegated.
+    struct Fixture {
+        db: Db,
+        broker: darude_broker::Broker,
+        manifest: crate::manifest::Manifest,
+        provider_inst: String,
+        enforcer_inst: String,
+        chat_inst: String,
+        child_inst: String,
+        /// The spawner's own llm cap row (chat → enforcer, logical llm).
+        chat_llm_cap: String,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = std::env::temp_dir().join(format!("darude-spawner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("darude.app.yaml"),
+            r#"
+id: chat-stack
+name: Chat Stack
+version: 0.0.0
+default_grain: chat
+grains:
+  - id: provider
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    provides:
+      - interface: llm.chat.v1
+  - id: enforcer
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    provides:
+      - interface: llm.chat.v1
+    requires:
+      llm: { interface: llm.chat.v1, rights: [complete], from: provider }
+  - id: chat
+    auto_start: true
+    runtime: { type: command, command: ["/bin/true"] }
+    routes: [{ path: /, type: http }]
+    provides:
+      - interface: accept_cap.v1
+      - interface: subagent.v1
+    requires:
+      llm: { interface: llm.chat.v1, rights: [complete], from: enforcer }
+      spawner: { interface: spawn.v1 }
+"#,
+        )
+        .unwrap();
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pkg = crate::install::install_app(&db, &tmp, &tmp).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let launched = rt
+            .block_on(crate::install::launch_auto_start_grains(
+                &db, &broker, &pkg, &data_dir, "owner-user",
+            ))
+            .unwrap();
+        let inst_of = |gid: &str| -> String {
+            launched.iter().find(|l| l.grain_id == gid).unwrap().instance.instance_id.clone()
+        };
+        let provider_inst = inst_of("provider");
+        let enforcer_inst = inst_of("enforcer");
+        let chat_inst = inst_of("chat");
+        // A fresh instance of the chat grain plays the spawned child.
+        let child = rt
+            .block_on(crate::install::create_instance(
+                &db,
+                &pkg,
+                &data_dir,
+                Some("subagent"),
+                "chat",
+                Some(&chat_inst),
+            ))
+            .unwrap();
+        let chat_llm_cap: String = db.with(|c| {
+            c.query_row(
+                "SELECT id FROM capabilities WHERE subject_id = ?1 AND logical = 'llm'",
+                rusqlite::params![chat_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        Fixture {
+            db,
+            broker,
+            manifest: pkg.manifest.clone(),
+            provider_inst,
+            enforcer_inst,
+            chat_inst,
+            child_inst: child.instance_id,
+            chat_llm_cap,
+        }
+    }
+
+    fn chat_grain(m: &crate::manifest::Manifest) -> &crate::manifest::GrainConfig {
+        m.grain("chat").unwrap()
+    }
+
+    fn row(db: &Db, id: &str) -> (String, String, Option<String>, Option<String>, String, Option<String>) {
+        db.with(|c| {
+            c.query_row(
+                "SELECT subject_id, object_id, parent_id, logical, rights_json, display_tag
+                 FROM capabilities WHERE id = ?1",
+                rusqlite::params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn slot_grant_mints_child_row_with_parent_chain() {
+        let f = fixture();
+        let spec = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "llm".into(),
+            rights: vec![],
+            label: "llm".into(),
+        };
+        let child_cap = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap();
+
+        let (subject, object, parent, logical, rights, tag) = row(&f.db, &child_cap);
+        assert_eq!(subject, f.child_inst, "child holds the new cap");
+        assert_eq!(object, f.enforcer_inst, "points at the same provider as the parent's");
+        assert_eq!(parent.as_deref(), Some(f.chat_llm_cap.as_str()), "chained under the spawner's own cap");
+        assert_eq!(logical.as_deref(), Some("llm"), "fills the child's llm slot");
+        assert_eq!(tag.as_deref(), Some("spawn-grant"));
+        let rights: Vec<String> = serde_json::from_str(&rights).unwrap();
+        assert_eq!(rights, vec!["complete"], "empty request inherits the parent row's rights");
+
+        // Independent sever: cutting the child's row leaves the
+        // spawner's own access intact.
+        f.broker.sever(&child_cap, "test").unwrap();
+        assert!(f.broker.is_severed(&child_cap));
+        assert!(!f.broker.is_severed(&f.chat_llm_cap));
+    }
+
+    #[test]
+    fn severing_the_spawners_cap_cascades_to_the_child_row() {
+        let f = fixture();
+        let spec = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "llm".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        let child_cap = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap();
+        f.broker.sever(&f.chat_llm_cap, "test").unwrap();
+        assert!(
+            f.broker.is_severed(&child_cap),
+            "transitive sever must reach the spawn-time delegation"
+        );
+    }
+
+    #[test]
+    fn stash_grant_uses_powerbox_replay_shape() {
+        let f = fixture();
+        // Delegate the enforcer→provider edge as a stash tool for the
+        // child (any offerable source works; the shape is what's under
+        // test). Spawner here is the enforcer, which owns that row.
+        let enf_llm_cap: String = f.db.with(|c| {
+            c.query_row(
+                "SELECT id FROM capabilities WHERE subject_id = ?1 AND logical = 'llm'",
+                rusqlite::params![f.enforcer_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        let spec = GrantSpec {
+            caretaker_id: enf_llm_cap.clone(),
+            slot: String::new(),
+            rights: vec![],
+            label: "prov".into(),
+        };
+        let child_cap = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.enforcer_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap();
+        let (_, object, parent, logical, _, tag) = row(&f.db, &child_cap);
+        assert_eq!(object, f.provider_inst);
+        assert_eq!(parent.as_deref(), Some(enf_llm_cap.as_str()));
+        assert_eq!(logical, None, "stash grants fill no slot");
+        assert_eq!(
+            tag.as_deref(),
+            Some("powerbox:spawn"),
+            "readiness replay keys on the powerbox: prefix"
+        );
+        let label: Option<String> = f.db.with(|c| {
+            c.query_row(
+                "SELECT offer_label FROM capabilities WHERE id = ?1",
+                rusqlite::params![child_cap],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(label.as_deref(), Some("prov"), "label rides the grant for the replay");
+    }
+
+    #[test]
+    fn foreign_cap_is_refused() {
+        let f = fixture();
+        let spec = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "llm".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        // The enforcer tries to delegate the CHAT's cap: not its own.
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.enforcer_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not the spawner"), "{err}");
+    }
+
+    #[test]
+    fn severed_cap_is_refused() {
+        let f = fixture();
+        f.broker.sever(&f.chat_llm_cap, "test").unwrap();
+        let spec = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "llm".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("severed"), "{err}");
+    }
+
+    #[test]
+    fn rights_escalation_is_refused_and_subset_is_recorded() {
+        let f = fixture();
+        // Requesting a right the parent row doesn't hold: refused.
+        let escalate = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: String::new(),
+            rights: vec!["admin".into()],
+            label: "t".into(),
+        };
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &escalate,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not hold"), "{err}");
+
+        // A genuine subset is recorded verbatim on the child row.
+        let subset = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: String::new(),
+            rights: vec!["complete".into()],
+            label: "t".into(),
+        };
+        let cap = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &subset,
+        )
+        .unwrap();
+        let (_, _, _, _, rights, _) = row(&f.db, &cap);
+        let rights: Vec<String> = serde_json::from_str(&rights).unwrap();
+        assert_eq!(rights, vec!["complete"]);
+    }
+
+    #[test]
+    fn undeclared_slot_and_platform_slots_are_refused() {
+        let f = fixture();
+        let bad_slot = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "nope".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &bad_slot,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not declare"), "{err}");
+
+        // The child's `spawner` slot is platform-synthesized; it can't
+        // be filled by delegating the parent's cap.
+        let synth = GrantSpec {
+            caretaker_id: f.chat_llm_cap.clone(),
+            slot: "spawner".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &synth,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("platform-synthesized"), "{err}");
+    }
+
+    #[test]
+    fn slot_rights_coverage_is_enforced() {
+        let f = fixture();
+        // The chat grain's llm slot declares rights [complete]; a
+        // delegation attenuated to nothing can't fill it — the child
+        // would boot with a silently-skipped binding otherwise.
+        // (An empty request inherits, so build a parent row with a
+        // non-covering right first.)
+        let weak_parent = f
+            .broker
+            .grant_capability(&GrantParams {
+                subject_id: f.chat_inst.clone(),
+                object_id: f.enforcer_inst.clone(),
+                rights: vec!["view".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+            })
+            .unwrap();
+        let spec = GrantSpec {
+            caretaker_id: weak_parent,
+            slot: "llm".into(),
+            rights: vec![],
+            label: String::new(),
+        };
+        let err = mint_spawn_grant(
+            &f.db,
+            &f.broker,
+            &f.chat_inst,
+            &f.child_inst,
+            chat_grain(&f.manifest),
+            &spec,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("declares right"), "{err}");
+    }
 }

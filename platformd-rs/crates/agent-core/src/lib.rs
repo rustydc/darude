@@ -644,7 +644,20 @@ pub fn lower_method(
 /// forwarder" (params include `tools :List`, typically List(OpaqueCap)).
 /// This guidance is model-agnostic, so it lives in the shared core.
 fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> String {
-    let (has_script, has_tools) = inspect_params(param);
+    let (has_script, has_tools, has_task) = inspect_params(param);
+    if has_task && has_tools {
+        return "Spawn a subagent: a fresh, isolated agent instance that runs one \
+            task to completion and returns its final answer.\n\
+            \n\
+            `task` is the subagent's full instruction — it does NOT see this \
+            conversation, so include everything it needs. `tools` selects, by \
+            handle, which of YOUR tools the subagent is granted (e.g. \
+            [\"search\", \"fetch\"]); it holds nothing else, and cannot use \
+            tools you don't pass. `name` labels it for the user. Use this to \
+            delegate a self-contained subtask with only the capabilities that \
+            subtask needs; the call blocks until the subagent finishes."
+            .to_string();
+    }
     if has_script {
         let mut desc = "Run a Python script in a Monty sandbox.\n\
             \n\
@@ -669,10 +682,11 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
     }
 }
 
-fn inspect_params(schema: StructSchema) -> (bool, bool) {
-    let Ok(fields) = schema.get_fields() else { return (false, false) };
+fn inspect_params(schema: StructSchema) -> (bool, bool, bool) {
+    let Ok(fields) = schema.get_fields() else { return (false, false, false) };
     let mut has_script = false;
     let mut has_tools = false;
+    let mut has_task = false;
     for i in 0..fields.len() {
         let f = fields.get(i);
         let Ok(name_reader) = f.get_proto().get_name() else { continue };
@@ -681,9 +695,11 @@ fn inspect_params(schema: StructSchema) -> (bool, bool) {
             has_script = true;
         } else if name == "tools" {
             has_tools = true;
+        } else if name == "task" {
+            has_task = true;
         }
     }
-    (has_script, has_tools)
+    (has_script, has_tools, has_task)
 }
 
 // -- JSON <-> introspect Value -------------------------------------

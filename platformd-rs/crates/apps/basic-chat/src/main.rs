@@ -36,9 +36,10 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::tool_names::{interface_label, HandleAllocator};
-use darude_runtime::{accept_cap, llm_chat_v1, taggable};
+use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
+use darude_runtime::{accept_cap, llm_chat_v1, subagent_mgr, subagent_v1, taggable};
 use darude_wire::restorable_capnp::restorable;
+use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::StreamExt;
@@ -220,6 +221,14 @@ struct AppCtx {
     /// Live message-stream subscribers, for collaborator live updates.
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
+    /// The spawn.v1 cap from the `spawner` require, when the manifest
+    /// declares one. Held for the subagent manager tool — the model
+    /// never touches it directly.
+    spawner: Rc<RefCell<Option<spawn::Client>>>,
+    /// This grain's depth in a subagent tree: 0 for a launched chat,
+    /// parent depth + 1 for a spawned one (read from init.dat). Gates
+    /// the manager tool so recursion bottoms out.
+    depth: u32,
     /// Cache of per-user-tagged caretakers. Stored as raw hooks
     /// because `capnp::capability::Client` isn't Clone; we
     /// reconstruct typed clients on retrieval via add_ref.
@@ -408,6 +417,106 @@ impl AppCtx {
             iface_id,
             label: "self_notify".into(),
             schema: schema.to_vec(),
+        }
+    }
+
+    /// Build the per-turn subagent manager tool, or None when this
+    /// grain can't spawn (no `spawner` require bound) or sits at the
+    /// recursion depth limit. Vended alongside the stashed caps the
+    /// same way as self_notify — an in-process cap the provider's
+    /// loop introspects and dispatches like any other tool.
+    fn subagent_mgr_tool(&self) -> Option<StashedCap> {
+        if self.spawner.borrow().is_none() {
+            return None;
+        }
+        let max_depth = env_usize("DARUDE_SUBAGENT_MAX_DEPTH", 3) as u32;
+        if self.depth >= max_depth {
+            return None;
+        }
+        let mgr = SubagentMgrImpl { app: self.clone() };
+        let client: subagent_mgr::Client = capnp_rpc::new_client(mgr);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("subagent_mgr.v1")
+            .expect("subagent_mgr.v1 schema is compiled into darude_wire");
+        Some(StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "subagent".into(),
+            schema: schema.to_vec(),
+        })
+    }
+
+    /// One subagent task, run in THIS grain: a fresh conversation
+    /// holding the task, one agent turn over the grain's own llm
+    /// require + tool stash, transcript persisted like any chat.
+    /// Shared by the capnp `subagent.v1.run` server (the child side
+    /// of a spawn) — a human can open this grain's UI afterwards and
+    /// read exactly what the subagent did.
+    async fn run_subagent_task(&self, task: &str, model: &str) -> Result<(String, u32), String> {
+        self.ensure_room_loaded();
+        let llm = self
+            .llm
+            .borrow()
+            .clone()
+            .ok_or_else(|| "llm not bound (spawned without an llm grant?)".to_string())?;
+        // A fresh conversation per task keeps the transcript legible:
+        // one run() = one thread in the child's UI. Indices are
+        // re-resolved by id around every await — concurrent run()s
+        // (or a collaborator's /new) shift positions under us.
+        let (conv_id, conv) = {
+            let mut room = self.room.borrow_mut();
+            let title: String = task.chars().take(40).collect();
+            let c = room.fresh(&title);
+            room.conversations.insert(0, c.clone());
+            (c.id.clone(), c)
+        };
+        if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
+            tracing::warn!("chat store: insert subagent conversation failed: {e}");
+        }
+        let idx_of = |id: &str| -> Result<usize, String> {
+            self.room
+                .borrow()
+                .conversations
+                .iter()
+                .position(|c| c.id == id)
+                .ok_or_else(|| "subagent conversation vanished".to_string())
+        };
+        let idx = idx_of(&conv_id)?;
+        self.push_message(idx, "user", "", "", task);
+        self.broadcast_message(
+            &conv_id,
+            "",
+            &Message {
+                role: "user".into(),
+                content: task.to_string(),
+                author: String::new(),
+                author_id: String::new(),
+            },
+        );
+        let context_msgs = self.build_context(&llm, idx_of(&conv_id)?).await;
+        // The child may recurse if the platform granted it a spawner
+        // of its own (depth-gated in subagent_mgr_tool).
+        let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
+        match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
+            Ok((text, _inp, _out, steps)) => {
+                let idx = idx_of(&conv_id)?;
+                let mi = self.push_message(idx, "assistant", "", "", &text);
+                self.record_steps(idx, mi, &steps);
+                self.broadcast_message(
+                    &conv_id,
+                    "",
+                    &Message {
+                        role: "assistant".into(),
+                        content: text.clone(),
+                        author: String::new(),
+                        author_id: String::new(),
+                    },
+                );
+                Ok((text, steps.len() as u32))
+            }
+            Err(e) => {
+                self.push_message(idx_of(&conv_id)?, "assistant", "", "", &format!("[error] {e}"));
+                Err(e)
+            }
         }
     }
 
@@ -810,6 +919,202 @@ impl accept_cap::Server for AcceptCapImpl {
     }
 }
 
+/// subagent.v1 server — the CHILD side of a spawn. The parent holds
+/// the spawn-returned caretaker typed against this interface and
+/// calls run() to assign work; the transcript lands in this grain's
+/// ordinary conversation store (visible in its UI).
+struct SubagentRunImpl {
+    app: AppCtx,
+}
+
+impl subagent_v1::Server for SubagentRunImpl {
+    fn run(
+        &mut self,
+        params: subagent_v1::RunParams,
+        mut results: subagent_v1::RunResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let task = pry!(pry!(p.get_task()).to_str()).to_string();
+        let model = pry!(pry!(p.get_model()).to_str()).to_string();
+        if task.trim().is_empty() {
+            return Promise::err(capnp::Error::failed("subagent run: empty task".into()));
+        }
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            let mut r = results.get();
+            match app.run_subagent_task(&task, &model).await {
+                Ok((text, steps)) => {
+                    r.set_result(&text);
+                    r.set_error("");
+                    r.set_steps(steps);
+                }
+                Err(e) => {
+                    r.set_result("");
+                    r.set_error(&e);
+                    r.set_steps(0);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// subagent_mgr.v1 server — the PARENT side. Vended per-turn as an
+/// in-process tool cap (see subagent_mgr_tool); when the model calls
+/// `subagent_spawn`, the dispatch lands here: spawn a sibling chat
+/// grain, delegate the selected stash caps + the llm backend to it
+/// as birth authority (SpawnGrants), run the task through the
+/// returned subagent.v1 caretaker, hand the child's answer back.
+struct SubagentMgrImpl {
+    app: AppCtx,
+}
+
+impl subagent_mgr::Server for SubagentMgrImpl {
+    fn spawn(
+        &mut self,
+        params: subagent_mgr::SpawnParams,
+        mut results: subagent_mgr::SpawnResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let task = pry!(pry!(p.get_task()).to_str()).to_string();
+        let name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let mut want_tools: Vec<String> = Vec::new();
+        for t in pry!(p.get_tools()).iter() {
+            want_tools.push(pry!(pry!(t).to_str()).to_string());
+        }
+        if task.trim().is_empty() {
+            return Promise::err(capnp::Error::failed("subagent spawn: empty task".into()));
+        }
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            let mut r = results.get();
+            match spawn_and_run(&app, &task, &want_tools, &name).await {
+                Ok((text, instance_id, steps)) => {
+                    r.set_result(&text);
+                    r.set_instance_id(&instance_id);
+                    r.set_error("");
+                    r.set_steps(steps);
+                }
+                Err(e) => {
+                    r.set_result("");
+                    r.set_instance_id("");
+                    r.set_error(&e);
+                    r.set_steps(0);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The parent-side spawn round trip. Tool selection is by handle:
+/// each requested name must match a stashed cap's label (exact or
+/// sanitized — the model sees sanitized handles), and an unknown
+/// handle fails the call rather than silently under-provisioning
+/// the child.
+async fn spawn_and_run(
+    app: &AppCtx,
+    task: &str,
+    want_tools: &[String],
+    name: &str,
+) -> Result<(String, String, u32), String> {
+    let spawner = app
+        .spawner
+        .borrow()
+        .clone()
+        .ok_or_else(|| "no spawner bound".to_string())?;
+    let llm = app.llm.borrow().clone().ok_or_else(|| "llm not bound".to_string())?;
+
+    // Resolve the requested handles against the stash.
+    struct Picked {
+        cap: Box<dyn ClientHook>,
+        label: String,
+    }
+    let mut picked: Vec<Picked> = Vec::new();
+    {
+        let stash = app.stash.borrow();
+        for want in want_tools {
+            let hit = stash.iter().find(|sc| {
+                sc.label == *want
+                    || sanitize_handle(&sc.label).is_some_and(|h| h == *want)
+            });
+            match hit {
+                Some(sc) => picked.push(Picked { cap: sc.cap.add_ref(), label: sc.label.clone() }),
+                None => {
+                    let known: Vec<String> =
+                        stash.iter().map(|s| s.label.clone()).collect();
+                    return Err(format!(
+                        "no stashed tool matches {want:?} (available: {known:?})"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut req = spawner.spawn_request();
+    {
+        let mut b = req.get();
+        // Empty packageId = "my own package" (sibling-only allowlist).
+        b.set_package_id("");
+        b.set_interface("subagent.v1");
+        b.set_name(name);
+        // The child learns its tree depth from init.dat, which is how
+        // the recursion limit holds without any platform bookkeeping.
+        let init = serde_json::json!({ "depth": app.depth + 1 }).to_string();
+        b.set_params(init.as_bytes());
+        let mut grants = b.init_grants(1 + picked.len() as u32);
+        {
+            // The llm backend fills the child's `llm` require, so a
+            // spawned chat is wired exactly like a launched one — and
+            // its model access is a severable delegation of ours.
+            let mut g = grants.reborrow().get(0);
+            g.set_slot("llm");
+            g.set_label("llm");
+            g.reborrow()
+                .init_cap()
+                .set_as_capability(llm.clone().into_client_hook());
+        }
+        for (i, pick) in picked.iter().enumerate() {
+            let mut g = grants.reborrow().get(1 + i as u32);
+            g.set_slot("");
+            g.set_label(&pick.label);
+            g.reborrow().init_cap().set_as_capability(pick.cap.add_ref());
+        }
+    }
+    let resp = req.send().promise.await.map_err(|e| format!("spawn: {e}"))?;
+    let resp = resp.get().map_err(|e| format!("spawn: {e}"))?;
+    let instance_id = resp
+        .get_instance_id()
+        .ok()
+        .and_then(|t| t.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let child: subagent_v1::Client = resp
+        .get_cap()
+        .get_as_capability()
+        .map_err(|e| format!("spawn returned no cap: {e}"))?;
+
+    let mut run = child.run_request();
+    {
+        let mut b = run.get();
+        b.set_task(task);
+        b.set_model("");
+    }
+    let out = run.send().promise.await.map_err(|e| format!("subagent run: {e}"))?;
+    let out = out.get().map_err(|e| format!("subagent run: {e}"))?;
+    let err = out.get_error().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+    if !err.is_empty() {
+        return Err(format!("subagent: {err}"));
+    }
+    let text = out
+        .get_result()
+        .ok()
+        .and_then(|t| t.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    Ok((text, instance_id, out.get_steps()))
+}
+
 /// Plain chat() — no tools. Returns (text, model, input_tokens,
 /// output_tokens). Mirrors the pre-stash behavior so existing e2e
 /// assertions (fake-echo shape, gpt-4o-mini-fake model name)
@@ -1199,6 +1504,7 @@ fn start_streaming_send(
     user_content: String,
     llm: llm_chat_v1::Client,
     stash: Rc<RefCell<Vec<StashedCap>>>,
+    extra: Vec<StashedCap>,
     messages: Vec<Message>,
     model: String,
 ) -> Response<ChatBody> {
@@ -1249,10 +1555,11 @@ fn start_streaming_send(
                 entry.set_role(role_for(m));
                 entry.set_content(&m.content);
             }
-            // Tools from the stash, same as send_agent.
+            // Tools from the stash plus per-turn extras (the subagent
+            // manager), same as send_agent.
             let s = stash.borrow();
-            let mut tools_b = req_b.reborrow().init_tools(s.len() as u32);
-            for (i, sc) in s.iter().enumerate() {
+            let mut tools_b = req_b.reborrow().init_tools((s.len() + extra.len()) as u32);
+            for (i, sc) in s.iter().chain(extra.iter()).enumerate() {
                 let mut oc = tools_b.reborrow().get(i as u32);
                 oc.set_interface_id(sc.iface_id);
                 oc.set_label(&sc.label);
@@ -1736,6 +2043,7 @@ async fn handle(
                         content.clone(),
                         llm,
                         ctx.stash.clone(),
+                        ctx.subagent_mgr_tool().into_iter().collect(),
                         context_msgs,
                         req_model,
                     ));
@@ -1751,11 +2059,18 @@ async fn handle(
                 // conversation + user — the model can mint a durable callback
                 // and hand it to any sink (e.g. outline.watch). Pure-chat turns
                 // stay on send_chat, unchanged.
-                let extra_tools = if has_tools {
+                let mut extra_tools = if has_tools {
                     vec![ctx.self_notify_tool(id, &u)]
                 } else {
                     Vec::new()
                 };
+                // Agent turns can also spawn attenuated subagents when
+                // the grain holds a spawner (see subagent_mgr_tool).
+                if has_tools {
+                    if let Some(mgr) = ctx.subagent_mgr_tool() {
+                        extra_tools.push(mgr);
+                    }
+                }
                 let (text, model, inp, out, steps) = if has_tools {
                     match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
                         Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
@@ -1864,12 +2179,24 @@ fn main() -> Result<()> {
         let compact_tokens = env_usize("DARUDE_CHAT_COMPACT_TOKENS", 3000);
         let keep_recent = env_usize("DARUDE_CHAT_KEEP_RECENT", 6);
 
+        // Subagent tree depth: a spawned chat reads it from the
+        // init.dat its parent wrote at spawn time; a launched chat
+        // has no init.dat and sits at depth 0.
+        let depth = state_dir
+            .as_deref()
+            .and_then(|d| std::fs::read(d.join("init.dat")).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("depth").and_then(|d| d.as_u64()))
+            .unwrap_or(0) as u32;
+
         let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
         let ctx = AppCtx {
             room: Rc::new(RefCell::new(RoomState::default())),
             prefs: Rc::new(RefCell::new(HashMap::new())),
             subscribers: Rc::new(RefCell::new(Vec::new())),
             llm: Rc::new(RefCell::new(None)),
+            spawner: Rc::new(RefCell::new(None)),
+            depth,
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: stash.clone(),
             store,
@@ -1898,6 +2225,9 @@ fn main() -> Result<()> {
                         // this single holder.
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
+                    if let Some(sp) = requires.take::<spawn::Client>("spawner") {
+                        *ctx_for_factory.spawner.borrow_mut() = Some(sp);
+                    }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
                         subscribers: ctx_for_factory.subscribers.clone(),
@@ -1910,9 +2240,15 @@ fn main() -> Result<()> {
                         store: ctx_for_factory.store.clone(),
                         fire: Rc::new(ChatFire { app: ctx_for_factory.clone() }),
                     });
+                    // subagent.v1: the capnp drive surface — what makes a
+                    // spawned copy of this grain assignable work, and a
+                    // shared chat usable as a tool by another agent.
+                    let runner: subagent_v1::Client =
+                        capnp_rpc::new_client(SubagentRunImpl { app: ctx_for_factory.clone() });
                     Ok(SessionProvides::new()
                         .add("accept_cap.v1", cap.into_client_hook())
-                        .add("restorable.v1", restorer.into_client_hook()))
+                        .add("restorable.v1", restorer.into_client_hook())
+                        .add("subagent.v1", runner.into_client_hook()))
                 })
             });
         tokio::task::spawn_local(async move {

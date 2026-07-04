@@ -32,6 +32,7 @@ fn main() {
         "session.capnp",
         "shelf.capnp",
         "spawn.capnp",
+        "subagent.capnp",
         "taggable.capnp",
         "text-writer.capnp",
         "trigger-v1.capnp",

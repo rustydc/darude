@@ -30,9 +30,21 @@ provides:
   # self_notify mint tool is vended per-turn as an OpaqueCap, not provided
   # here.) See platformd-rs/docs/durable-held-caps.md.
   - interface: restorable.v1
+  # Drive this chat as a subagent over capnp: run(task) executes one
+  # agentic task against the grain's own llm + tool stash. This is
+  # what a spawned copy of this grain is addressed through — and what
+  # makes a shared chat usable as a tool by another agent.
+  - interface: subagent.v1
 
 requires:
   llm:
     interface: llm.chat.v1
     rights: [complete]
+  # Sibling-only spawn authority (scoped to this package by the
+  # platform): lets the chat's model spawn attenuated subagent copies
+  # of itself via the per-turn subagent manager tool. Each child's
+  # entire authority (llm + selected tools) is delegated at spawn
+  # time as severable child grants — see schemas/spawn.capnp.
+  spawner:
+    interface: spawn.v1
 

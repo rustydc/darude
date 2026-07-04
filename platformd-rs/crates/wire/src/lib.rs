@@ -56,6 +56,9 @@ pub mod session_capnp {
 pub mod spawn_capnp {
     include!(concat!(env!("OUT_DIR"), "/spawn_capnp.rs"));
 }
+pub mod subagent_capnp {
+    include!(concat!(env!("OUT_DIR"), "/subagent_capnp.rs"));
+}
 pub mod taggable_capnp {
     include!(concat!(env!("OUT_DIR"), "/taggable_capnp.rs"));
 }
@@ -114,6 +117,8 @@ pub const RESTORABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/restorable.schema.bin"));
 pub const SPAWN_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
+pub const SUBAGENT_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/subagent.schema.bin"));
 pub const TAGGABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
@@ -185,6 +190,8 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
         compiled!("workspace.v1", workspace_v1_capnp::workspace_v1::Client, WORKSPACE_V1_SCHEMA);
+        compiled!("subagent.v1", subagent_capnp::subagent_v1::Client, SUBAGENT_SCHEMA);
+        compiled!("subagent_mgr.v1", subagent_capnp::subagent_mgr::Client, SUBAGENT_SCHEMA);
         m
     })
 }
@@ -218,6 +225,11 @@ const PLATFORM_SEEDED: &[&str] = &[
     "web.fetch.v1",
     "web.search.v1",
     "code.exec.v1",
+    // The subagent surface is platform infrastructure: spawn() types
+    // returned caps against subagent.v1, and the parent-side manager
+    // tool ships as an OpaqueCap the platform must be able to name.
+    "subagent.v1",
+    "subagent_mgr.v1",
 ];
 
 struct Registry {

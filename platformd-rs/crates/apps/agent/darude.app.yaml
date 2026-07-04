@@ -108,11 +108,19 @@ grains:
     rights: [edit, view]
     provides:
       - interface: accept_cap.v1
+      # capnp drive surface: what a spawned subagent copy of this
+      # grain is addressed through (see the `spawner` require).
+      - interface: subagent.v1
     requires:
       llm:
         interface: llm.chat.v1
         rights: [complete]
         from: enforcer
+      # Sibling-only spawn authority: the chat's model can spawn
+      # attenuated subagent chats (each born with a severable
+      # delegation of the llm + whichever tools the model selects).
+      spawner:
+        interface: spawn.v1
 
   - id: search
     name: "Agent (search)"
