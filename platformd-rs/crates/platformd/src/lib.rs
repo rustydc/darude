@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod backup;
 pub mod egress;
+pub mod events;
 pub mod grain;
 pub mod grain_log;
 pub mod handoff;

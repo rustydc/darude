@@ -650,6 +650,7 @@ impl Supervisor {
             last_exit: RefCell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &self.data_dir.join("instances").join(&row.id),
+                self.snapshot.bus().cloned().map(|b| (b, row.id.clone())),
             )),
             started_at: std::time::Instant::now(),
         });
@@ -3347,6 +3348,7 @@ mod tests {
             last_exit: RefCell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &std::env::temp_dir().join(format!("darude-suptest-{}", uuid::Uuid::new_v4())),
+                None,
             )),
             started_at: std::time::Instant::now(),
         })

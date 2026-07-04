@@ -153,6 +153,9 @@ pub struct AppStateInner {
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,
+    /// Live-update bus (events.rs): supervisor/log/broker producers
+    /// poke it; the /api/events SSE stream fans it out to the shell.
+    pub events: crate::events::EventBus,
 }
 
 impl AppState {

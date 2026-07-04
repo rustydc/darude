@@ -967,6 +967,15 @@ async fn route_api_instances(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
+    json(StatusCode::OK, instances_payload(&state, &user))
+}
+
+/// The /api/instances view for one user: live snapshot rows enriched
+/// with ownership + manifest data, plus tombstones for name
+/// resolution. Shared by the REST handler above and the SSE stream
+/// (events.rs), which pushes this same payload whenever the bus says
+/// grain state moved.
+pub(crate) fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Value> {
     let snap = state.snapshot.list();
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
         None
@@ -1144,7 +1153,7 @@ async fn route_api_instances(
             "deleted": true,
         }));
     }
-    json(StatusCode::OK, rows)
+    rows
 }
 
 #[derive(Deserialize)]
@@ -1623,7 +1632,9 @@ async fn route_install_app(
     // app_dir is a path relative to the workspace root.
     let abs = state.workspace_root.join(&body.app_dir);
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
-    install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await
+    let resp = install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await;
+    state.events.send(crate::events::BusEvent::Apps);
+    resp
 }
 
 /// POST /api/apps/upload — install a self-contained image package uploaded as
@@ -1717,7 +1728,9 @@ async fn route_upload_app(
         );
     }
 
-    install_and_launch(&state, &dest, user.id.clone(), true, true).await
+    let resp = install_and_launch(&state, &dest, user.id.clone(), true, true).await;
+    state.events.send(crate::events::BusEvent::Apps);
+    resp
 }
 
 async fn route_api_users_get(
@@ -3836,6 +3849,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/instances/:instance_id/log",
             get(crate::grain_log::route_api_instance_log),
         )
+        // Live updates: one SSE stream per shell tab (events.rs).
+        .route("/api/events", get(crate::events::route_api_events))
         .route(
             "/api/apps/:package_id/download",
             get(crate::backup::route_api_package_download),
@@ -4001,6 +4016,7 @@ mod tests {
             public_scheme: "http".into(),
             trust_proxy: false,
             supervisor_tx: None,
+            events: Default::default(),
         })
     }
 
@@ -4051,6 +4067,7 @@ mod tests {
             public_scheme: scheme.into(),
             trust_proxy: false,
             supervisor_tx: None,
+            events: Default::default(),
         })
     }
 

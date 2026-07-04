@@ -42,6 +42,10 @@ const CHUNK_MAX: u64 = 256 * 1024;
 pub struct GrainLog {
     path: PathBuf,
     inner: RefCell<Inner>,
+    /// Poke the shell's live stream (events.rs) on every write so an
+    /// open log panel updates without waiting for a poll. None in
+    /// tests and headless configurations.
+    notify: Option<(crate::events::EventBus, String)>,
 }
 
 struct Inner {
@@ -53,12 +57,13 @@ impl GrainLog {
     /// Open (append) the grain's log under its instance dir. Never
     /// fails: a grain whose log can't be written still runs — writes
     /// degrade to a one-time tracing warning.
-    pub fn open(instance_dir: &Path) -> Self {
+    pub fn open(instance_dir: &Path, notify: Option<(crate::events::EventBus, String)>) -> Self {
         let path = instance_dir.join("log");
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         Self {
             path,
             inner: RefCell::new(Inner { file: None, size }),
+            notify,
         }
     }
 
@@ -95,6 +100,10 @@ impl GrainLog {
         if let Some(f) = inner.file.as_mut() {
             if f.write_all(s.as_bytes()).is_ok() {
                 inner.size += s.len() as u64;
+                drop(inner);
+                if let Some((bus, id)) = &self.notify {
+                    bus.send(crate::events::BusEvent::Log(id.clone()));
+                }
             }
         }
     }
@@ -154,37 +163,57 @@ pub(crate) async fn route_api_instance_log(
     if !exists {
         return err(StatusCode::NOT_FOUND, "no such instance");
     }
-    let path = state.data_dir.join("instances").join(&instance_id).join("log");
-    let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-    let (start, reset) = resolve_offset(query.after, size);
-    let mut data = Vec::new();
-    if size > start {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        match tokio::fs::File::open(&path).await {
-            Ok(mut f) => {
-                if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                    let want = (size - start).min(CHUNK_MAX);
-                    let mut limited = f.take(want);
-                    if let Err(e) = limited.read_to_end(&mut data).await {
-                        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("read log: {e}"));
-                    }
-                }
-            }
-            // Raced a rotation between metadata and open: report empty;
-            // the next poll resolves against the new file.
-            Err(_) => {}
-        }
-    }
-    let next = start + data.len() as u64;
+    let chunk = read_log_chunk(&state, &instance_id, query.after).await;
     json(
         StatusCode::OK,
         serde_json::json!({
-            "data": String::from_utf8_lossy(&data),
-            "next": next,
-            "size": size,
-            "reset": reset,
+            "data": chunk.data,
+            "next": chunk.next,
+            "size": chunk.size,
+            "reset": chunk.reset,
         }),
     )
+}
+
+pub(crate) struct LogChunk {
+    pub data: String,
+    pub next: u64,
+    pub size: u64,
+    pub reset: bool,
+}
+
+/// One offset-resumed read of a grain's log — the unit both transports
+/// speak: the polled REST endpoint above and the SSE stream
+/// (events.rs) emit exactly this shape. Callers authorize + validate
+/// the instance id BEFORE this touches the filesystem.
+pub(crate) async fn read_log_chunk(
+    state: &AppState,
+    instance_id: &str,
+    after: Option<u64>,
+) -> LogChunk {
+    let path = state.data_dir.join("instances").join(instance_id).join("log");
+    let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+    let (start, reset) = resolve_offset(after, size);
+    let mut data = Vec::new();
+    if size > start {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        // A read that races rotation (or fails outright) reports empty;
+        // the next round resolves against the new file via `reset`.
+        if let Ok(mut f) = tokio::fs::File::open(&path).await {
+            if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                let want = (size - start).min(CHUNK_MAX);
+                let mut limited = f.take(want);
+                let _ = limited.read_to_end(&mut data).await;
+            }
+        }
+    }
+    let next = start + data.len() as u64;
+    LogChunk {
+        data: String::from_utf8_lossy(&data).into_owned(),
+        next,
+        size,
+        reset,
+    }
 }
 
 /// Where to start reading given the client's offset and the current
@@ -218,7 +247,7 @@ mod tests {
     fn grain_log_writes_and_rotates() {
         let dir = std::env::temp_dir().join(format!("darude-glog-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log = GrainLog::open(&dir);
+        let log = GrainLog::open(&dir, None);
         log.marker("starting (pid 42)");
         log.line("out", "hello");
         log.line("err", "uh oh");

@@ -8,6 +8,7 @@ import {
   caches,
   loadMe,
   loadInstances,
+  applyInstances,
   loadUsers,
   getJson,
   post,
@@ -50,7 +51,11 @@ const TAB_COMPONENTS = {
 // Admin-only dashboard tabs (hidden from the nav for non-admins).
 const ADMIN_TABS = ["users", "isolation"];
 
-const REFRESH_MS = 5000;
+// Fallback poll only — the /api/events SSE stream is what actually
+// drives updates (grain states pushed, apps/membrane bumps). This
+// interval is the safety net for a dropped stream racing its
+// reconnect, or an event kind nothing emits yet.
+const REFRESH_MS = 30000;
 
 // --- client-side routing ----------------------------------------------
 // The shell is a single page served at /shell/. We mirror the current
@@ -254,6 +259,52 @@ function App() {
     if (route.type === "tab") lastTabRef.current = route.tab;
   }, [route]);
 
+  // Live updates: one SSE stream for the whole shell. `instances`
+  // events carry the full per-user payload (no refetch — apply
+  // straight into the sidebar/current-grain state, same cache path as
+  // loadInstances); `apps` refetches the catalog; `membrane` bumps the
+  // tick (throttled) so whichever tab is open reloads its own data.
+  // EventSource reconnects itself, and each reconnect re-sends the
+  // full instances payload, so a dropped stream self-heals. Paused
+  // (open dialog/menu) skips applying, same as the old 5s tick — the
+  // fallback interval catches up after.
+  useEffect(() => {
+    if (!me) return;
+    let bumpTimer = null;
+    let lastBump = 0;
+    const bump = () => {
+      if (pausedRef.current) return;
+      const wait = Math.max(0, lastBump + 2000 - Date.now());
+      clearTimeout(bumpTimer);
+      bumpTimer = setTimeout(() => {
+        lastBump = Date.now();
+        setTick((t) => t + 1);
+      }, wait);
+    };
+    const es = new EventSource("/api/events");
+    es.addEventListener("instances", (e) => {
+      if (pausedRef.current) return;
+      try {
+        const live = applyInstances(JSON.parse(e.data)).filter((i) => !i.deleted);
+        grainsRef.current = live;
+        setGrains(live);
+        setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
+      } catch {
+        /* malformed frame; the fallback poll covers */
+      }
+      bump();
+    });
+    es.addEventListener("apps", () => {
+      if (!pausedRef.current) refreshLists();
+    });
+    es.addEventListener("membrane", bump);
+    return () => {
+      clearTimeout(bumpTimer);
+      es.close();
+    };
+    // eslint-disable-next-line
+  }, [me && me.id]);
+
   // Browser back/forward: re-render the path without pushing a new entry.
   useEffect(() => {
     const onpop = () => applyRoute(parsePath(), "none");
@@ -261,9 +312,10 @@ function App() {
     return () => window.removeEventListener("popstate", onpop);
   }, []);
 
-  // 5s auto-refresh: reload the sidebar and bump the tick the tabs watch.
-  // Paused during inline edits, open menus and dialogs so they aren't
-  // yanked away. The console/powerbox tabs ignore tick (interactive forms).
+  // Fallback auto-refresh (see REFRESH_MS): reload the sidebar and bump
+  // the tick the tabs watch. Paused during inline edits, open menus and
+  // dialogs so they aren't yanked away. The console/powerbox tabs
+  // ignore tick (interactive forms).
   useInterval(() => {
     if (pausedRef.current) return;
     refreshLists();

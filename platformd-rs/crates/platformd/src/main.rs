@@ -3,7 +3,7 @@
 // Per-user chat grains are auto-provisioned at user-creation time
 // (see owners::provision_user_chat).
 
-use darude_platformd_lib::{http, install, rpc, snapshot, state, state_templates, supervisor};
+use darude_platformd_lib::{events, http, install, rpc, snapshot, state, state_templates, supervisor};
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};
@@ -110,7 +110,21 @@ async fn run() -> Result<()> {
         Err(e) => tracing::warn!("rehydrate interface schemas: {e}"),
     }
     let server_salt = state::load_or_create_salt(&data_dir)?;
-    let snapshot = snapshot::SupervisorSnapshot::new();
+    // The shell's live-update bus: snapshot mutations, grain-log
+    // writes and broker events all poke it; /api/events fans it out.
+    let events_bus = events::EventBus::new();
+    let snapshot = snapshot::SupervisorSnapshot::with_bus(events_bus.clone());
+    {
+        // Membrane movement (mints, severs, audit rows) → live tabs.
+        use darude_broker::BrokerEvent;
+        let bus = events_bus.clone();
+        broker.on_event(move |e| match e {
+            BrokerEvent::Mint { .. } | BrokerEvent::Sever { .. } | BrokerEvent::Audit { .. } => {
+                bus.send(events::BusEvent::Membrane)
+            }
+            _ => {}
+        });
+    }
 
     let supervisor = Rc::new(supervisor::Supervisor::new(
         db.clone(),
@@ -424,6 +438,7 @@ async fn run() -> Result<()> {
         public_scheme,
         trust_proxy,
         supervisor_tx: Some(tx),
+        events: events_bus,
     });
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;

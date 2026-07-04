@@ -55,6 +55,13 @@ login page fields are `#handle` / `#password`; the dashboard tab nav
 is `nav#nav >> text=<tab>` (a bare `text=apps` hits the sidebar
 "APPS" label instead). `confirm()` dialogs → `page.on('dialog')`;
 file pickers on dynamically-created inputs still fire `filechooser`.
+Never wait on `networkidle` — the shell holds a permanently-open
+/api/events SSE stream, so the network is never idle; wait on
+selectors instead. To exercise authed endpoints outside the browser,
+note the session cookie's jar line starts with `#HttpOnly_` (a naive
+`grep -v '^#'` drops it); driving fetches via `page.evaluate` is
+easier. SSE streams are curl-able: `curl -N -b cookies
+localhost:7797/api/events` (add `?log=<iid>` for a grain's log).
 
 The e2e scripts in `scripts/e2e-*-rs.sh` + `scripts/lib-e2e.sh` are
 the reference for the full image/gVisor flows.

@@ -28,6 +28,10 @@ pub struct SnapshotEntry {
 #[derive(Clone, Default)]
 pub struct SupervisorSnapshot {
     inner: Arc<RwLock<HashMap<String, SnapshotEntry>>>,
+    /// Live-update bus (events.rs): every mutation below pokes it so
+    /// SSE subscribers re-read this mirror the moment it changes.
+    /// None in tests and configurations without the event stream.
+    bus: Option<crate::events::EventBus>,
 }
 
 impl SupervisorSnapshot {
@@ -35,13 +39,30 @@ impl SupervisorSnapshot {
         Self::default()
     }
 
+    pub fn with_bus(bus: crate::events::EventBus) -> Self {
+        Self { bus: Some(bus), ..Self::default() }
+    }
+
+    pub fn bus(&self) -> Option<&crate::events::EventBus> {
+        self.bus.as_ref()
+    }
+
+    fn poke(&self) {
+        if let Some(b) = &self.bus {
+            b.send(crate::events::BusEvent::Instances);
+        }
+    }
+
     pub fn upsert(&self, entry: SnapshotEntry) {
         let mut g = self.inner.write().unwrap();
         g.insert(entry.instance_id.clone(), entry);
+        drop(g);
+        self.poke();
     }
 
     pub fn remove(&self, instance_id: &str) {
         self.inner.write().unwrap().remove(instance_id);
+        self.poke();
     }
 
     /// Update an entry's display name in place so a rename shows in
@@ -51,6 +72,7 @@ impl SupervisorSnapshot {
         if let Some(e) = self.inner.write().unwrap().get_mut(instance_id) {
             e.name = name.to_string();
         }
+        self.poke();
     }
 
     pub fn list(&self) -> Vec<SnapshotEntry> {

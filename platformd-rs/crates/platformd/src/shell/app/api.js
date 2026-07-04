@@ -107,7 +107,13 @@ export async function loadMe() {
 }
 
 export async function loadInstances() {
-  const arr = await getJson("/api/instances");
+  return applyInstances(await getJson("/api/instances"));
+}
+
+// Ingest an /api/instances payload into the name caches and return it.
+// Split from loadInstances so the SSE stream (which PUSHES the same
+// payload) feeds the caches identically to a fetch.
+export function applyInstances(arr) {
   // Keep tombstoned grains in the name map (audit/caps resolve names from
   // here) but callers filter `deleted` out of live tables themselves.
   caches.instanceNames = new Map(arr.map((i) => [i.id, i.name]));
