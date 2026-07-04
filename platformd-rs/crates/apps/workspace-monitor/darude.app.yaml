@@ -34,5 +34,3 @@ requires:
     rights: [observe]
     many: true
 
-permissions:
-  - owner

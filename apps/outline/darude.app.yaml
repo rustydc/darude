@@ -1,6 +1,7 @@
 id: outline
 name: Outline
 version: 1.8.1
+rights: [read, write]
 
 # Outline — team knowledge base / wiki (https://github.com/outline/outline),
 # packaged as a SINGLE multi-user workspace grain. Unlike the personal-notes
@@ -82,12 +83,7 @@ routes:
 # updateDocument in the bridge.
 provides:
   - interface: outline.v1
-    rights: [read, write]
 
 # permission strings the share dialog can attach to share-link rights. The proxy
 # plugin maps these onto Outline roles: owner -> Admin, edit -> Member,
 # view -> Viewer.
-permissions:
-  - owner
-  - edit
-  - view

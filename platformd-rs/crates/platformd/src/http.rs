@@ -728,17 +728,12 @@ async fn route_app_proxy(
         "x-darude-display-name",
         user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
     );
-    // Pass the grant's own rights through verbatim (owner short-circuits to
-    // "owner") — same as the host-based proxy path; no central role
-    // vocabulary, no remapping.
+    // Pass the grant's own rights through verbatim — no remapping. The
+    // owner cap carries the grain's owner vocabulary (declared rights +
+    // the `owner` marker), so an owner's header is those concrete rights,
+    // not a bare `owner` token every grain has to expand itself.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
-    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
-        == Some(&user.id)
-    {
-        "owner".to_string()
-    } else {
-        rights.join(",")
-    };
+    let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     let path_and_query = format!(
         "/{}{}",
@@ -1034,15 +1029,19 @@ async fn route_api_instances(
                         .map(|g| g.provides.iter().map(|p| p.interface.clone()).collect())
                 })
                 .unwrap_or_default();
-            // interface -> declared rights, so the powerbox UI can render a
-            // checkbox per right for the chosen source interface.
+            // interface -> the grain's declared rights, so the powerbox UI
+            // can render a checkbox per right for the chosen source. Rights
+            // are grain-level, so every provided interface maps to the same
+            // vocabulary — an offer of any of the grain's interfaces grants
+            // from that one set.
             let provides_rights: serde_json::Map<String, serde_json::Value> = mani
                 .as_ref()
                 .and_then(|(m, grain_id)| {
                     m.grain(grain_id).map(|g| {
+                        let roles = crate::manifest::grain_declared_roles(g);
                         g.provides
                             .iter()
-                            .map(|p| (p.interface.clone(), serde_json::json!(p.rights)))
+                            .map(|p| (p.interface.clone(), serde_json::json!(roles)))
                             .collect()
                     })
                 })
@@ -1073,12 +1072,13 @@ async fn route_api_instances(
                     })
                 })
                 .unwrap_or_default();
-            // The grain's declared roles (manifest `permissions:`) — the
-            // share dialog offers these verbatim, so each app owns its role
-            // vocabulary (forgejo: read/write; others: edit/view).
+            // The grain's declared roles (grain-level `rights:`) — the ONE
+            // vocabulary the share dialog offers, minus `owner` (conferred
+            // by ownership, not shared). Same list the handshake and the
+            // X-Darude-Permissions header carry.
             let permissions = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| m.grain(grain_id).map(|g| g.permissions.clone()))
+                .and_then(|(m, grain_id)| m.grain(grain_id).map(crate::manifest::grain_declared_roles))
                 .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,
@@ -2092,6 +2092,15 @@ struct SharePayload {
     // displayTag. Accept both. Same applies to share-link create.
     #[serde(default, alias = "displayTag")]
     tag: Option<String>,
+    // Share *as* one of the caller's agents: the new grant chains under
+    // the agent's own capability on this instance (not the caller's),
+    // and permissions must be a subset of that capability's rights — so
+    // the delegation is an attenuated, severable subtree of the agent's
+    // authority (sever the agent's cap and everything it delegated dies
+    // with it). Agents can't drive HTTP themselves; this is how their
+    // owner delegates on their behalf without widening the chain.
+    #[serde(default, rename = "viaAgent")]
+    via_agent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2340,15 +2349,30 @@ async fn route_share_instance(
         Ok(Some(u)) => u,
         _ => return err(StatusCode::BAD_REQUEST, "no such user"),
     };
+    // Where the new grant chains: under the caller's own access cap by
+    // default, or — viaAgent — under the named agent's cap on this
+    // instance, with permissions capped to a subset of that cap's
+    // rights. Either way the parent's sever cascades to this share.
+    let (parent_id, offerer_handle) = match share_parent_for(
+        &state,
+        &user,
+        &instance_id,
+        body.via_agent.as_deref(),
+        &body.permissions,
+        access.and_then(|a| a.cap_id),
+    ) {
+        Ok(v) => v,
+        Err((code, msg)) => return err(code, &msg),
+    };
     use darude_broker::GrantParams;
     let cap_id = match state.broker.grant_capability(&GrantParams {
         subject_id: target.id.clone(),
         object_id: instance_id.clone(),
         rights: body.permissions.clone(),
-        parent_id: access.and_then(|a| a.cap_id),
+        parent_id,
         logical: None,
         display_tag: body.tag.clone(),
-        offerer_username: Some(user.handle.clone()),
+        offerer_username: Some(offerer_handle),
         offer_label: None,
     }) {
         Ok(id) => id,
@@ -2367,7 +2391,8 @@ async fn route_share_instance(
             if grain == instance_id {
                 continue;
             }
-            match deliver_to_bound_grain(&state, &grain, &instance_id, Some(cap_id.clone()), &target.handle).await {
+            let rights = delivery_rights_for(&state.db, &instance_id, &body.permissions);
+            match deliver_to_bound_grain(&state, &grain, &instance_id, Some(cap_id.clone()), &target.handle, rights).await {
                 Ok(()) => delivered += 1,
                 Err(e) => delivery_errors.push(format!("{grain}: {e}")),
             }
@@ -2503,6 +2528,80 @@ struct BindPayload {
     instance_id: String,
 }
 
+/// Resolve where a share chains and who it's attributed to. Default:
+/// under the caller's own access cap, offered by the caller. viaAgent:
+/// under the named agent's live cap on this instance, offered as the
+/// agent — permissions must be a subset of that cap's rights, so a
+/// delegation can only attenuate the agent's authority, never widen
+/// it, and severing the agent's cap kills the delegation transitively.
+/// The caller must own the agent (or be admin); agents can't drive
+/// HTTP themselves, so this is how an owner delegates on their behalf.
+fn share_parent_for(
+    state: &AppState,
+    user: &crate::users::UserRow,
+    instance_id: &str,
+    via_agent: Option<&str>,
+    permissions: &[String],
+    caller_parent: Option<String>,
+) -> Result<(Option<String>, String), (StatusCode, String)> {
+    let Some(via) = via_agent else {
+        return Ok((caller_parent, user.handle.clone()));
+    };
+    let via = via.trim_start_matches('@');
+    let agent = match crate::users::get_user_by_handle(&state.db, via) {
+        Ok(Some(u)) if u.is_agent() => u,
+        Ok(Some(_)) => {
+            return Err((StatusCode::BAD_REQUEST, "viaAgent is not a service account".into()))
+        }
+        _ => return Err((StatusCode::BAD_REQUEST, "no such agent".into())),
+    };
+    let owner = crate::users::service_account_owner(&state.db, &agent.id).ok().flatten();
+    if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
+        return Err((StatusCode::FORBIDDEN, "not your service account".into()));
+    }
+    let held = crate::users::agent_instance_shares(&state.broker, &state.db, &agent.id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.object_id == instance_id);
+    let Some(held) = held else {
+        return Err((StatusCode::FORBIDDEN, "agent holds no capability on this instance".into()));
+    };
+    let held_rights: Vec<String> = serde_json::from_str(&held.rights_json).unwrap_or_default();
+    if let Some(missing) = permissions.iter().find(|p| !held_rights.iter().any(|r| &r == p)) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("permission `{missing}` exceeds the delegating agent's grant"),
+        ));
+    }
+    Ok((Some(held.id), agent.handle.clone()))
+}
+
+/// The rights an agent-share delivery carries: the share's permissions
+/// intersected with the source grain's declared rights. Share rights and
+/// grain rights are one vocabulary now, so this lands cleanly — a
+/// read-only share yields a read-only delivered cap. Returns None only
+/// when the grain declares no rights (a pure provider/tool: the cap is
+/// all-or-nothing, so deliver the interface's full authority).
+fn delivery_rights_for(
+    db: &darude_broker::Db,
+    source_instance: &str,
+    share_perms: &[String],
+) -> Option<Vec<String>> {
+    let (manifest, grain_id) =
+        crate::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
+    let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+    let declared = crate::manifest::grain_declared_roles(grain);
+    if declared.is_empty() {
+        return None;
+    }
+    Some(
+        declared
+            .into_iter()
+            .filter(|r| share_perms.iter().any(|p| p == r))
+            .collect(),
+    )
+}
+
 /// Deliver a cap the agent holds to one of its bound grains via the
 /// powerbox machinery. The introduction chains under the agent's own
 /// share cap (severing the agent's share kills the delivery,
@@ -2515,6 +2614,7 @@ async fn deliver_to_bound_grain(
     source_instance: &str,
     parent_cap: Option<String>,
     agent_handle: &str,
+    rights: Option<Vec<String>>,
 ) -> Result<(), String> {
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return Err("supervisor not running".into());
@@ -2523,10 +2623,11 @@ async fn deliver_to_bound_grain(
     tx.send(crate::state::SupervisorCmd::OfferCap {
         target: target_grain.to_string(),
         source: source_instance.to_string(),
-        // Default interface (the source's primary) and full declared
-        // rights. Mapping the share's view/edit onto interface rights
-        // is an open question — fail open on rights here, but the
-        // whole delivery is severable via the agent's share cap.
+        // Default interface (the source's primary). Rights come from
+        // delivery_rights_for: the share's permissions where they land
+        // in the interface's declared vocabulary, else the legacy full
+        // declared set. Either way the whole delivery stays severable
+        // via the agent's share cap.
         interface: None,
         // Auto-route: lands in the bound grain's matching many: slot if
         // unambiguous, else its accept_cap.v1 channel (where the chat
@@ -2535,7 +2636,7 @@ async fn deliver_to_bound_grain(
         label: None,
         parent_id: parent_cap,
         offerer_username: Some(agent_handle.to_string()),
-        rights: None,
+        rights,
         respond: resp_tx,
     })
     .map_err(|_| "supervisor channel closed".to_string())?;
@@ -2565,19 +2666,25 @@ async fn route_api_service_account_bind(
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
-    // The grain must accept caps, or the binding could never deliver
-    // anything — refuse early with a clear error.
+    // The grain must be able to receive caps, or the binding could never
+    // deliver anything — refuse early with a clear error. Two receiving
+    // shapes qualify: an accept_cap.v1 provide (opaque tool channel, the
+    // chat) or a typed `many:` requires slot the powerbox can auto-route
+    // into (the workspace's `repos`).
     let accepts = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
         .ok()
         .map(|(manifest, grain_id)| {
             let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
             grain.provides.iter().any(|p| p.interface == "accept_cap.v1")
+                || grain.requires.iter().any(|(_, r)| {
+                    matches!(r, crate::manifest::Requirement::Interface { many: true, .. })
+                })
         })
         .unwrap_or(false);
     if !accepts {
         return err(
             StatusCode::BAD_REQUEST,
-            "grain does not advertise accept_cap.v1 — it could never receive the agent's caps",
+            "grain accepts no capabilities (no accept_cap.v1 provide, no `many:` requires slot) — it could never receive the agent's caps",
         );
     }
     let cap_id = match crate::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
@@ -2593,7 +2700,9 @@ async fn route_api_service_account_bind(
             if s.object_id == body.instance_id {
                 continue;
             }
-            match deliver_to_bound_grain(&state, &body.instance_id, &s.object_id, Some(s.id.clone()), &target.handle).await {
+            let perms: Vec<String> = serde_json::from_str(&s.rights_json).unwrap_or_default();
+            let rights = delivery_rights_for(&state.db, &s.object_id, &perms);
+            match deliver_to_bound_grain(&state, &body.instance_id, &s.object_id, Some(s.id.clone()), &target.handle, rights).await {
                 Ok(()) => delivered += 1,
                 Err(e) => errors.push(format!("{}: {e}", s.object_id)),
             }
@@ -3119,15 +3228,11 @@ async fn route_grain_subdomain(
         user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
     );
     // Convert the broker's rights_json into the comma-joined header
-    // form basic-chat reads.
+    // form the grain reads. The owner cap carries the grain's owner
+    // vocabulary (declared rights + `owner`), so an owner's header is
+    // those concrete rights — no bare-`owner` short-circuit.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
-    let perms = if crate::owners::get_owner(&state.db, &entry.instance_id).ok().flatten().as_deref()
-        == Some(&user.id)
-    {
-        "owner".to_string()
-    } else {
-        rights.join(",")
-    };
+    let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     if let Some(tag) = &payload.tag {
         if let Ok(v) = tag.parse() {
@@ -3380,20 +3485,30 @@ async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Bod
 
 #[derive(serde::Deserialize)]
 struct InvokeReq {
+    #[serde(default)]
     interface: String,
     method: String,
     #[serde(default)]
     params: serde_json::Value,
+    /// Target a capability RETURNED by a prior invoke (its `cap-stash://…`
+    /// ref, echoed back in the previous response's `caps`) instead of a
+    /// grain's provided interface. When set, `interface` is ignored (the
+    /// cap knows its own), and the path grain id is unused — the stashed
+    /// cap is self-authorizing (it was obtained through an access-gated
+    /// call), so no grain access check applies.
+    #[serde(default, rename = "capRef")]
+    cap_ref: Option<String>,
 }
 
 /// POST /api/grain/{id}/invoke — invoke one method on a grain's provided
-/// cap with JSON params, returning the result as JSON. The call resolves
-/// under the user's principal (audited as them) and wakes the grain.
+/// cap (or, with `capRef`, a returned cap) with JSON params, returning
+/// the result as JSON. The call resolves under the user's principal
+/// (audited as them) and wakes the grain.
 async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body>) -> Response {
     let Some(user) = session_user(&state, req.headers()) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let grain_id = match req
+    let path_grain = match req
         .uri()
         .path()
         .strip_prefix("/api/grain/")
@@ -3402,20 +3517,6 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
-    if access.is_none() && !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "no access to grain");
-    }
-    // The access grant's rights scope which interfaces the session
-    // returns. rights_json is a JSON array of opaque strings; owners
-    // get ["owner"]. A malformed/absent grant yields no rights. The
-    // cap_id (None for owners) anchors the audit/sever caretaker.
-    let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
-    let rights: Vec<String> = access
-        .and_then(|a| serde_json::from_str(&a.rights_json).ok())
-        .unwrap_or_default();
 
     // Read the body into owned bytes and drop the request before the
     // supervisor round-trip, so the handler future stays Send (a live
@@ -3427,6 +3528,29 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     let body: InvokeReq = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+    };
+
+    // Target: a stashed returned cap (self-authorizing) or a grain (access
+    // checked). The stashed cap already crossed the membrane through a
+    // caretaker when it was returned, so a login is the only gate.
+    let (grain_id, authority_cap_id, rights) = if let Some(cap_ref) = body.cap_ref {
+        (cap_ref, None, Vec::new())
+    } else {
+        let access =
+            crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &path_grain)
+                .ok()
+                .flatten();
+        if access.is_none() && !user.is_admin {
+            return err(StatusCode::FORBIDDEN, "no access to grain");
+        }
+        // The access grant's rights scope which interfaces the session
+        // returns. The cap_id (None for owners) anchors the audit/sever
+        // caretaker.
+        let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
+        let rights: Vec<String> = access
+            .and_then(|a| serde_json::from_str(&a.rights_json).ok())
+            .unwrap_or_default();
+        (path_grain, authority_cap_id, rights)
     };
 
     let Some(tx) = state.supervisor_tx.as_ref() else {
@@ -4285,5 +4409,133 @@ mod tests {
         fn assert<T: Clone + Send + Sync + 'static>() {}
         assert::<AppState>();
         let _ = Arc::new(());
+    }
+
+    /// Stage an installed package (manifest on disk) + a live instance
+    /// row, so the manifest-reading paths (delivery_rights_for, the bind
+    /// receiving-shape check) have something real to look at.
+    fn stage_instance(state: &AppState, pkg: &str, inst: &str, manifest_yaml: &str) {
+        let dir = std::env::temp_dir().join(format!("darude-http-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("darude.app.yaml"), manifest_yaml).unwrap();
+        state
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO app_packages
+                       (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                     VALUES (?1, ?2, 'r', 'c', '{}', 0)",
+                    rusqlite::params![pkg, format!("file://{}", dir.display())],
+                )?;
+                c.execute(
+                    "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at)
+                     VALUES (?1, ?2, ?1, '/tmp', ?1, 'running', 0)",
+                    rusqlite::params![inst, pkg],
+                )
+            })
+            .unwrap();
+    }
+
+    const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
+        runtime: { type: command, command: [/bin/true] }\n\
+        rights: [read, write]\n\
+        provides:\n  - interface: forge.v1\n";
+
+    /// An agent-share delivery attenuates to the share's rights ∩ the
+    /// grain's declared rights (now one vocabulary). None only when the
+    /// grain declares no rights (a pure provider: all-or-nothing cap).
+    #[test]
+    fn delivery_rights_intersect_declared() {
+        let st = test_state();
+        stage_instance(&st, "pkg", "inst", FORGE_LIKE); // rights: [read, write]
+        // read-only share → read-only delivery.
+        assert_eq!(
+            delivery_rights_for(&st.db, "inst", &["read".into()]),
+            Some(vec!["read".into()])
+        );
+        // Extras outside the vocabulary are dropped, declared ones kept.
+        assert_eq!(
+            delivery_rights_for(&st.db, "inst", &["read".into(), "write".into(), "owner".into()]),
+            Some(vec!["read".into(), "write".into()])
+        );
+        // A share of nothing in-vocabulary → an empty (read-nothing) cap.
+        assert_eq!(delivery_rights_for(&st.db, "inst", &["view".into()]), Some(vec![]));
+
+        // A grain with no declared rights → None (deliver full authority).
+        stage_instance(
+            &st,
+            "pkg2",
+            "prov",
+            "id: p\nname: P\nversion: '0'\n\
+             runtime: { type: command, command: [/bin/true] }\n\
+             provides:\n  - interface: llm.chat.v1\n",
+        );
+        assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);
+    }
+
+    /// viaAgent chains the share under the AGENT's cap and enforces
+    /// subset attenuation; a non-owner caller and a capless agent are
+    /// both refused.
+    #[test]
+    fn share_via_agent_chains_and_attenuates() {
+        let st = test_state();
+        stage_instance(&st, "pkg", "inst", FORGE_LIKE);
+        let alice =
+            crate::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let mallory =
+            crate::users::create_user(&st.db, "mallory", "Mallory", "hunter2hunter2", false)
+                .unwrap();
+        let agent =
+            crate::users::create_service_account(&st.broker, &alice.id, "coder", "Coder").unwrap();
+
+        // Default (no viaAgent): caller's parent + caller's handle.
+        let (p, h) =
+            share_parent_for(&st, &alice, "inst", None, &["read".into()], Some("cap-x".into()))
+                .unwrap();
+        assert_eq!(p.as_deref(), Some("cap-x"));
+        assert_eq!(h, "alice");
+
+        // Agent holds nothing on the instance yet → refused.
+        let e = share_parent_for(&st, &alice, "inst", Some("@coder"), &["read".into()], None)
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+
+        // Grant the agent read+write on the instance.
+        let agent_cap = st
+            .broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: agent.id.clone(),
+                object_id: "inst".into(),
+                rights: vec!["read".into(), "write".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: Some("alice".into()),
+                offer_label: None,
+            })
+            .unwrap();
+
+        // Subset OK: parents under the agent's cap, attributed to it.
+        let (p, h) =
+            share_parent_for(&st, &alice, "inst", Some("coder"), &["read".into()], None).unwrap();
+        assert_eq!(p.as_deref(), Some(agent_cap.as_str()));
+        assert_eq!(h, "coder");
+
+        // Exceeding the agent's grant is refused, named right included.
+        let e = share_parent_for(&st, &alice, "inst", Some("coder"), &["owner".into()], None)
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+        assert!(e.1.contains("owner"), "got: {}", e.1);
+
+        // Someone else's agent is refused.
+        let e = share_parent_for(&st, &mallory, "inst", Some("coder"), &["read".into()], None)
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+
+        // Severing the agent's cap makes it unusable as a chain parent.
+        st.broker.sever(&agent_cap, "test").unwrap();
+        let e = share_parent_for(&st, &alice, "inst", Some("coder"), &["read".into()], None)
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
     }
 }

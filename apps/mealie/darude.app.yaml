@@ -1,6 +1,7 @@
 id: mealie
 name: Mealie
 version: 2.8.0
+rights: [read, write]
 
 # Mealie (mealie-recipes/mealie) — a self-hosted recipe manager + meal
 # planner with shared shopping lists (https://mealie.io). Packaged as a
@@ -80,7 +81,6 @@ provides:
     # write → create/delete lists, add/update/check/delete items, add a
     #         recipe's ingredients to a list, import a recipe by URL.
     # The bridge enforces this split; the grant's rights select it.
-    rights: [read, write]
 
 requires:
   net:
@@ -93,11 +93,6 @@ requires:
 # Single-household grain: one bundled SQLite DB holds the lists +
 # recipes. State lives under /darude/state; hibernation evicts the whole
 # app cleanly and HTTP wake-on-call brings it back.
-permissions:
-  - owner
-  - edit
-  - view
-
 # Mealie is a Python web app behind Caddy (heavier than a single Go
 # binary). Sleep it after 10 min idle; the next request wakes it.
 hibernate:

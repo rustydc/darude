@@ -1,6 +1,7 @@
 id: memos
 name: Memos
 version: 0.29.0
+rights: [read, write]
 
 # Memos — open-source, self-hosted markdown notes / micro-blog
 # (https://github.com/usememos/memos). Multi-user grain: every
@@ -35,7 +36,6 @@ routes:
 # auto-provisioned as a memos user on first touch.
 provides:
   - interface: memos.v1
-    rights: [read, write]
 
 # Memos stores all state under /darude/state; no external service.
 # The admin token (bootstrap secret) is stashed by start.sh under
@@ -49,7 +49,3 @@ secrets:
       DARUDE_MEMOS_ADMIN_TOKEN to auto-provision per-session users
       and mint their per-user tokens.
 
-permissions:
-  - owner
-  - edit
-  - view

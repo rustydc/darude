@@ -432,7 +432,9 @@ platformd-rs/
 apps/              bridged third-party apps + the workspace grain (wave,
                    rustpad, hedgedoc, grist, forgejo, nodered, workspace, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
-docs/              plan.md (design), isolation-tiers.md (bwrap/gVisor tiers),
+docs/              plan.md (design), cap-lifecycle.md (life of a capability:
+                   mint → delivery → caretaker → replay → sever),
+                   isolation-tiers.md (bwrap/gVisor tiers),
                    multi-node.md (distributed-membrane proposal),
                    tool-calling / agent-flow notes
 scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh

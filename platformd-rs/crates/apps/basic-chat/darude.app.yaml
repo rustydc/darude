@@ -1,6 +1,7 @@
 id: basic-chat
 name: Basic Chat
 version: 0.1.0
+rights: [edit, view]
 
 # Hidden building block: a bare chat UI with an unbound `requires: llm`,
 # launchable standalone only by binding an llm grain by hand (the e2e
@@ -24,20 +25,14 @@ provides:
   # this chat via /api/powerbox/offer, which lands on
   # AcceptCap.accept and gets stashed for the next agent() turn.
   - interface: accept_cap.v1
-    rights: []
   # Durable self-notifications: the platform calls restore() to rebuild a
   # SelfTrigger on wake, so a fired reminder/watch re-enters the chat. (The
   # self_notify mint tool is vended per-turn as an OpaqueCap, not provided
   # here.) See platformd-rs/docs/durable-held-caps.md.
   - interface: restorable.v1
-    rights: []
 
 requires:
   llm:
     interface: llm.chat.v1
     rights: [complete]
 
-permissions:
-  - owner
-  - edit
-  - view

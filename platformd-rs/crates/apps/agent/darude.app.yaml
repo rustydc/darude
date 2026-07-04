@@ -35,9 +35,9 @@ grains:
     routes:
       - path: /
         type: http
+    rights: [complete]
     provides:
       - interface: llm.chat.v1
-        rights: [complete]
     requires:
       net:
         # Provider talks only to the OpenAI API; pinned at the proxy.
@@ -51,9 +51,9 @@ grains:
       image: "darude.local/llm-anthropic-provider"
       archive: "anthropic.tar"
       command: ["/llm-anthropic-provider"]
+    rights: [complete]
     provides:
       - interface: llm.chat.v1
-        rights: [complete]
     requires:
       net:
         # Provider talks only to the Anthropic API; pinned at the proxy.
@@ -67,9 +67,9 @@ grains:
       image: "darude.local/llm-router"
       archive: "router.tar"
       command: ["/llm-router"]
+    rights: [complete]
     provides:
       - interface: llm.chat.v1
-        rights: [complete]
     requires:
       providers:
         interface: llm.chat.v1
@@ -85,9 +85,9 @@ grains:
       image: "darude.local/llm-enforcer"
       archive: "enforcer.tar"
       command: ["/llm-enforcer"]
+    rights: [complete]
     provides:
       - interface: llm.chat.v1
-        rights: [complete]
     requires:
       llm:
         interface: llm.chat.v1
@@ -105,9 +105,9 @@ grains:
     routes:
       - path: /
         type: http
+    rights: [edit, view]
     provides:
       - interface: accept_cap.v1
-        rights: []
     requires:
       llm:
         interface: llm.chat.v1
@@ -123,9 +123,9 @@ grains:
       image: "darude.local/web-search"
       archive: "search.tar"
       command: ["/web-search"]
+    rights: [search]
     provides:
       - interface: web.search.v1
-        rights: [search]
     requires:
       net:
         # Brave search API only; pinned at the proxy.
@@ -140,9 +140,9 @@ grains:
       image: "darude.local/web-fetch"
       archive: "fetch.tar"
       command: ["/web-fetch"]
+    rights: [fetch]
     provides:
       - interface: web.fetch.v1
-        rights: [fetch]
     requires:
       net:
         # web-fetch fetches arbitrary user/agent-supplied URLs by
@@ -158,9 +158,9 @@ grains:
     runtime:
       type: command
       command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
+    rights: [run]
     provides:
       - interface: code.exec.v1
-        rights: [run]
     requires:
       web:
         interface: web.fetch.v1

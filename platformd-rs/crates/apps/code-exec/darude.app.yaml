@@ -1,6 +1,7 @@
 id: code-exec
 name: Code Exec (Monty)
 version: 0.1.0
+rights: [run]
 
 # Hidden building block: bundled into the `agent` package as a tool
 # grain (auto-offered into the chat). Not shown standalone.
@@ -25,12 +26,9 @@ runtime:
 
 provides:
   - interface: code.exec.v1
-    rights: [run]
 
 requires:
   web:
     interface: web.fetch.v1
     rights: [fetch]
 
-permissions:
-  - owner

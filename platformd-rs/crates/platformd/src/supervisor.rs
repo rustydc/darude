@@ -340,12 +340,24 @@ impl Supervisor {
         };
         let starter: Rc<dyn InstanceStarter> =
             Rc::new(SupervisorStarter { sup: self.clone() });
-        // The owner session carries the "owner" right so grains
-        // that key admin-style permissions off rights (e.g. the
-        // memos darude-trust patch, which maps "owner" to memos
-        // ADMIN) see the right role for owner-initiated traffic.
+        // Dial under the owner cap's rights (the grain's owner
+        // vocabulary: declared rights + the `owner` marker), read from
+        // the owner grant itself. This is the SAME rights the console/
+        // HTTP owner path resolves, so the warm session and an owner-
+        // initiated request share one cached session — and grains that
+        // key an admin tier off `owner` still see it.
+        let rights: Vec<String> = crate::owners::check_app_access(
+            &self.broker,
+            &self.db,
+            &owner_id,
+            instance_id,
+        )
+        .ok()
+        .flatten()
+        .and_then(|rj| serde_json::from_str(&rj).ok())
+        .unwrap_or_else(|| vec!["owner".to_string()]);
         self.sessions
-            .get_or_open(instance_id, &principal, &["owner".to_string()], &starter)
+            .get_or_open(instance_id, &principal, &rights, &starter)
             .await?;
         Ok(())
     }
@@ -657,6 +669,15 @@ impl Supervisor {
             let proxy = format!("http://127.0.0.1:{EGRESS_PROXY_PORT}");
             for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
                 env.push((k.to_string(), proxy.clone()));
+            }
+            // Loopback never leaves the grain's netns, and grains do run
+            // loopback services proxy-honoring clients must reach
+            // directly — the workspace's git shim (git clones from
+            // 127.0.0.1:9419) and ttyd. Without this, git/curl route
+            // those through the egress proxy, whose SSRF guard refuses
+            // loopback targets (403).
+            for k in ["NO_PROXY", "no_proxy"] {
+                env.push((k.to_string(), "localhost,127.0.0.1,::1".to_string()));
             }
         }
 
@@ -3099,7 +3120,7 @@ mod tests {
             routes: vec![],
             provides: Vec::<ProvidesEntry>::new(),
             requires: BTreeMap::new(),
-            permissions: vec![],
+            rights: vec![],
             hibernate,
             offer_to: None,
             template: None,
@@ -3711,7 +3732,10 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         &'a self,
         grain_id: &'a str,
         principal: &'a crate::rpc::session_pool::PrincipalKey,
-        rights: &'a [String],
+        // The consumer session's own rights are NOT used to dial the
+        // provider — each binding is dialed under its GRANT's rights
+        // (see below), so an attenuated cap stays attenuated.
+        _rights: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RequiredCap>>> + 'a>>
     {
         Box::pin(async move {
@@ -3869,13 +3893,25 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     },
                     _ => principal.clone(),
                 };
+                // The provider session is dialed under the GRANT's rights
+                // (rights_json on this cap row) — the authority the
+                // delegated cap actually carries — NOT the consumer
+                // grain's own session rights. Using the latter would let
+                // a cap attenuated at grant time (an offered read-only
+                // forgejo.v1 in the workspace's `repos` slot) reach the
+                // provider with the workspace holder's wider rights,
+                // silently un-attenuating it. Mirrors offer_cap, which
+                // dials the accept channel with the offer's effective
+                // rights. Malformed/empty → no rights (fail-safe deny).
+                let grant_rights: Vec<String> =
+                    serde_json::from_str(&cap.rights_json).unwrap_or_default();
                 let provider = crate::rpc::LazyProvider::direct(
                     cap.object_id.clone(),
                     interface.clone(),
                     starter.clone(),
                     self.sup.sessions.clone(),
                     source_principal,
-                    rights.to_vec(),
+                    grant_rights,
                 );
                 if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
                     &self.sup.broker,

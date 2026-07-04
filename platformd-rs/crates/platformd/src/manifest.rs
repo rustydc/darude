@@ -66,7 +66,16 @@ pub struct GrainConfig {
     pub routes: Vec<HttpRoute>,
     pub provides: Vec<ProvidesEntry>,
     pub requires: BTreeMap<String, Requirement>,
-    pub permissions: Vec<String>,
+    /// The grain's authority vocabulary — the ONE list of rights the
+    /// share dialog offers, that flows to `ctx.rights` at the handshake
+    /// and to `X-Darude-Permissions` for HTTP grains, and that the
+    /// offer/slot path attenuates against. Rights are a property of the
+    /// grain (the unit of ownership and sharing), not of an individual
+    /// provided interface. Excludes `owner` — that's the ownership
+    /// relation, conferred by ownership, not a declared or shared right
+    /// (see `grain_declared_roles` / `grain_owner_roles`). Parsed from
+    /// the manifest key `rights:`.
+    pub rights: Vec<String>,
     pub hibernate: Option<HibernatePolicy>,
     /// Launch-time auto-offer: the sibling grain into whose
     /// `accept_cap.v1` (or, with `slot:`, typed `many:` requires slot)
@@ -250,8 +259,6 @@ pub struct HttpRoute {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProvidesEntry {
     pub interface: String,
-    #[serde(default)]
-    pub rights: Vec<String>,
 }
 
 /// `offer_to:` destination. The bare-string form (`offer_to: chat`)
@@ -333,7 +340,7 @@ struct RawManifest {
     #[serde(default)]
     provides: Vec<ProvidesEntry>,
     #[serde(default)]
-    permissions: Vec<String>,
+    rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
     template: Option<String>,
@@ -357,7 +364,7 @@ struct RawGrain {
     #[serde(default)]
     provides: Vec<ProvidesEntry>,
     #[serde(default)]
-    permissions: Vec<String>,
+    rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
     offer_to: Option<OfferTo>,
@@ -394,7 +401,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     routes: rg.routes.clone(),
                     provides: rg.provides.clone(),
                     requires,
-                    permissions: rg.permissions.clone(),
+                    rights: rg.rights.clone(),
                     hibernate: rg.hibernate.clone(),
                     offer_to: rg.offer_to.clone(),
                     template: rg.template.clone(),
@@ -428,7 +435,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 routes: raw_m.routes.clone(),
                 provides: raw_m.provides.clone(),
                 requires,
-                permissions: raw_m.permissions.clone(),
+                rights: raw_m.rights.clone(),
                 hibernate: raw_m.hibernate.clone(),
                 offer_to: None,
                 template: raw_m.template.clone(),
@@ -661,6 +668,46 @@ pub fn grain_first_provided_interface(g: &GrainConfig) -> Option<String> {
     g.provides.first().map(|p| p.interface.clone())
 }
 
+/// The grain's declared, shareable rights — the ONE vocabulary the share
+/// dialog offers and that flows to `ctx.rights` and `X-Darude-Permissions`.
+///
+/// Read from the grain-level `rights:` list. Whether authority over the
+/// grain arrives as a capnp cap, a `many:` slot binding, or an HTTP
+/// request, it's expressed in this one vocabulary — so an HTTP-only grain
+/// (basic-chat) and a cap grain (forgejo) declare rights the same way.
+/// Rights are a property of the grain (the unit of ownership and
+/// sharing), not of an individual provided interface.
+///
+/// `owner` is deliberately excluded: it's the ownership relation, not a
+/// right an app enforces or a user shares. It's conferred by ownership
+/// (see `grain_owner_roles`) and filtered out of the share dialog. A
+/// manifest that still lists it is tolerated but it isn't offered.
+pub fn grain_declared_roles(g: &GrainConfig) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    g.rights
+        .iter()
+        .filter(|r| *r != "owner")
+        .filter(|r| seen.insert((*r).clone()))
+        .cloned()
+        .collect()
+}
+
+/// The rights an OWNER session carries: the grain's declared roles plus
+/// the `owner` marker. Owner is a superset of every shareable right (an
+/// owner can do anything a share can) and additionally carries `owner`
+/// itself, so an app that keys an admin tier off the literal `owner`
+/// (e.g. the memos trust-header patch maps `owner` → memos ADMIN) still
+/// sees it. This is what the owner session handshake and the owner's
+/// `X-Darude-Permissions` header advertise — concrete, enforceable
+/// rights, not a bare `owner` token every grain has to expand itself.
+pub fn grain_owner_roles(g: &GrainConfig) -> Vec<String> {
+    let mut roles = grain_declared_roles(g);
+    if !roles.iter().any(|r| r == "owner") {
+        roles.push("owner".to_string());
+    }
+    roles
+}
+
 /// The human-facing instance name for a grain: the grain's explicit
 /// `name:` if set (e.g. "Agent (search)"), else the package id — which
 /// preserves the pre-multigrain behaviour where every instance was
@@ -717,6 +764,54 @@ requires:
             }
             _ => panic!("wrong kind"),
         }
+    }
+
+    #[test]
+    fn grain_level_rights_are_the_declared_vocabulary() {
+        // A cap grain declares `rights:` at the grain level; that's what
+        // the dialog offers and the handshake/header carry.
+        let m = parse(
+            "id: forgejo\nname: Forgejo\nversion: '0'\n\
+             runtime: { type: command, command: [/bin/true] }\n\
+             rights: [read, write]\n\
+             provides:\n  - interface: forgejo.v1\n",
+        )
+        .unwrap();
+        let g = m.primary_grain();
+        assert_eq!(grain_declared_roles(g), vec!["read", "write"]);
+        // Owner = declared ∪ {owner}, for the ownership relation.
+        assert_eq!(grain_owner_roles(g), vec!["read", "write", "owner"]);
+    }
+
+    #[test]
+    fn owner_is_dropped_from_declared_roles() {
+        // `owner` in the declared list is the ownership relation, not a
+        // shareable right — filtered from what the dialog/handshake see,
+        // but re-added by grain_owner_roles for the owner session.
+        let m = parse(
+            "id: x\nname: X\nversion: '0'\n\
+             runtime: { type: command, command: [/bin/true] }\n\
+             rights: [owner, edit, view]\n",
+        )
+        .unwrap();
+        let g = m.primary_grain();
+        assert_eq!(grain_declared_roles(g), vec!["edit", "view"]);
+        assert_eq!(grain_owner_roles(g), vec!["edit", "view", "owner"]);
+    }
+
+    #[test]
+    fn no_rights_declared_yields_empty_roles() {
+        // A grain with no `rights:` (a pure provider/tool) has no
+        // shareable roles — the dialog shows "no shareable roles".
+        let m = parse(
+            "id: x\nname: X\nversion: '0'\n\
+             runtime: { type: command, command: [/bin/true] }\n\
+             provides:\n  - interface: llm.chat.v1\n",
+        )
+        .unwrap();
+        let g = m.primary_grain();
+        assert!(grain_declared_roles(g).is_empty());
+        assert_eq!(grain_owner_roles(g), vec!["owner"]);
     }
 
     #[test]

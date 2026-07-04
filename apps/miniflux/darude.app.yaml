@@ -1,6 +1,7 @@
 id: miniflux
 name: Miniflux
 version: 2.2.7
+rights: [read, write]
 
 # Miniflux (miniflux/v2) — a minimalist, self-hosted RSS/Atom reader
 # (https://miniflux.app). Packaged as a darude grain: the upstream Go
@@ -93,7 +94,6 @@ provides:
     # read  → list/get feeds, entries, categories; discover.
     # write → subscribe/unsubscribe, refresh, mark read/unread, star.
     # The bridge enforces this split; the grant's rights select it.
-    rights: [read, write]
 
 requires:
   net:
@@ -106,7 +106,3 @@ requires:
 # Single-account grain: one bundled Postgres holds the grain's feed
 # list. State (the Postgres data dir) lives under /darude/state;
 # hibernation evicts the whole reader cleanly.
-permissions:
-  - owner
-  - edit
-  - view

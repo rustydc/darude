@@ -91,7 +91,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         )
         .unwrap();
     });
-    owners::set_owner(&broker, &instance_id, &alice.id).unwrap();
+    owners::set_owner(&broker, &instance_id, &alice.id, &["owner".into()]).unwrap();
 
     let state = AppState::new(AppStateInner {
         db,

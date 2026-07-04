@@ -1,6 +1,7 @@
 id: llm-router
 name: LLM Router
 version: 0.1.0
+rights: [complete]
 
 # Hidden building block: fans one llm.chat.v1 across several upstream
 # providers, picking per request by model id. listModels aggregates the
@@ -30,7 +31,6 @@ routes: []
 
 provides:
   - interface: llm.chat.v1
-    rights: [complete]
 
 # The multi-binding provider slot. Standalone it's legitimately empty
 # at launch; a package wires siblings via `from:` (a list), and the
@@ -41,5 +41,3 @@ requires:
     rights: [complete]
     many: true
 
-permissions:
-  - owner

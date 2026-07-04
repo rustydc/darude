@@ -1,6 +1,7 @@
 id: rustpad
 name: Rustpad
 version: 0.1.0
+rights: [read, write]
 
 # Rustpad — collaborative code editor (real-time, OT-based) ported
 # from https://github.com/ekzhang/rustpad. Same shape as the wave
@@ -39,9 +40,4 @@ routes:
 # and append text via the broker.
 provides:
   - interface: rustpad.v1
-    rights: [read, write]
 
-permissions:
-  - owner
-  - edit
-  - view

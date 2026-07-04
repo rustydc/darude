@@ -1,6 +1,7 @@
 id: forgejo
 name: Forgejo
 version: 11.0.0
+rights: [read, write]
 
 # Forgejo (https://forgejo.org) — a self-hosted Git forge, the community
 # hard-fork of Gitea. Packaged as a darude grain: the upstream Go binary
@@ -79,7 +80,6 @@ provides:
     #         state, create pull request, merge pull request.
     # The grant's rights select the split; Forgejo's ACL enforces it (the
     # bridge also rejects mutations through a read-only cap up front).
-    rights: [read, write]
 
 # egress:false (the default — no `requires.net`). A forge holds code, not
 # arbitrary outbound fetches; SQLite + git + the bridge are all loopback.
@@ -88,7 +88,3 @@ provides:
 # Roles, declared in the forge's own vocabulary (the share dialog offers
 # these, the proxy passes them through verbatim, and the authz patch reads
 # them): read → clone/browse, write → push. Owner is the grain owner.
-permissions:
-  - owner
-  - read
-  - write

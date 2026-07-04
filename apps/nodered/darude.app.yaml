@@ -1,6 +1,7 @@
 id: nodered
 name: Node-RED
 version: 4.1.11
+rights: [read, write]
 
 # Node-RED (https://nodered.org) — flow-based, low-code automation, the
 # Apache-2.0 community workhorse for wiring together APIs, devices, and
@@ -59,7 +60,6 @@ provides:
     # write → deployFlows, create/update/deleteFlow, deleteContext,
     #         callEndpoint (invoke a flow's HTTP-in route).
     # The bridge enforces this split from the grant's rights.
-    rights: [read, write]
   # Tool inlet (the grist accept_cap.v1 analog). The owner powerbox-offers
   # a cap — e.g. web.fetch — into this grain; it arrives at the bridge as
   # an OpaqueCap (interface id + schema bytes) and becomes callable from a
@@ -67,7 +67,6 @@ provides:
   # tool interface is named at compile or manifest time — offer whatever
   # you want a flow to be able to call, no stored secret.
   - interface: accept_cap.v1
-    rights: []
 
 requires:
   net:
@@ -82,7 +81,3 @@ requires:
 
 # Single-instance grain: userDir (flows.json, credentials, installed
 # nodes) lives under /darude/state; hibernation evicts it cleanly.
-permissions:
-  - owner
-  - edit
-  - view

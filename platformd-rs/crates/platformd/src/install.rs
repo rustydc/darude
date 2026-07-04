@@ -384,7 +384,8 @@ pub async fn launch_auto_start_grains(
     for grain in pkg.manifest.auto_start_grains() {
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
         let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None).await?;
-        let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id);
+        let owner_roles = crate::manifest::grain_owner_roles(grain);
+        let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id, &owner_roles);
         instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
             grain_id: grain.id.clone(),

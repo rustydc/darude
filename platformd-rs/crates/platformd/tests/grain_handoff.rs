@@ -64,7 +64,7 @@ fn seed_state() -> (AppState, String, String) {
         )
         .unwrap();
     });
-    owners::set_owner(&broker, INSTANCE_ID, &alice.id).unwrap();
+    owners::set_owner(&broker, INSTANCE_ID, &alice.id, &["owner".into()]).unwrap();
 
     let state = AppState::new(AppStateInner {
         db,

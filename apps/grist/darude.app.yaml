@@ -1,6 +1,7 @@
 id: grist
 name: Grist
 version: 1.7.14
+rights: [read, write, schema]
 
 # Grist (gristlabs/grist-core) packaged as a grain-per-doc.
 # Each grain hosts ONE Grist instance pinned to ONE doc, owned by
@@ -56,7 +57,6 @@ routes:
 
 provides:
   - interface: grist.v1
-    rights: [read, write, schema]
   # Tool inlet. A `=CALL(iface, method, args)` formula reaches caps that
   # have been *offered into* this grain (the same accept_cap.v1 channel
   # the agent's chat grain uses for its tools). The owner powerbox-offers
@@ -66,9 +66,4 @@ provides:
   # tool interface is named at compile or manifest time — share in
   # whatever you want a formula to be able to call.
   - interface: accept_cap.v1
-    rights: []
 
-permissions:
-  - owner
-  - edit
-  - view

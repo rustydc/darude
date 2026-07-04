@@ -1,6 +1,7 @@
 id: llm-anthropic-provider
 name: Anthropic Provider
 version: 0.1.0
+rights: [complete]
 
 # Hidden building block: an alternate llm.chat.v1 provider that holds
 # ANTHROPIC_API_KEY + egress. Wire-compatible with the OpenAI provider
@@ -21,7 +22,6 @@ routes: []
 
 provides:
   - interface: llm.chat.v1
-    rights: [complete]
 
 requires:
   net:
@@ -29,5 +29,3 @@ requires:
     # (messages + model catalog), both on api.anthropic.com.
     egress: [api.anthropic.com]
 
-permissions:
-  - owner
