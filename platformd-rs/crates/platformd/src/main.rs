@@ -305,6 +305,30 @@ async fn run() -> Result<()> {
                             }
                         });
                     }
+                    state::SupervisorCmd::QuiesceInstance { instance_id, respond } => {
+                        // Spawned: the quiesce awaits a graceful stop
+                        // (seconds), and other commands must keep
+                        // flowing while a hold is active.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = sup
+                                .begin_maintenance(&instance_id)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = respond.send(r);
+                        });
+                    }
+                    state::SupervisorCmd::ResumeInstance { instance_id, restart } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            sup.end_maintenance(&instance_id);
+                            if restart {
+                                if let Err(e) = sup.ensure_running(&instance_id).await {
+                                    tracing::warn!(%instance_id, "post-maintenance restart: {e}");
+                                }
+                            }
+                        });
+                    }
                     state::SupervisorCmd::EnsureRunning {
                         instance_id,
                         respond,

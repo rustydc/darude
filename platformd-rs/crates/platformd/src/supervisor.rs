@@ -43,6 +43,13 @@ use std::pin::Pin;
 /// genuinely wedged) get force-killed and the platform moves on.
 const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
 
+/// How long begin_maintenance waits for a quiesced grain to reach
+/// Stopped. Covers the SIGTERM grace plus the hibernation sweep's
+/// SIGKILL escalation (sweep interval 10s + HIBERNATE_GRACE) with
+/// margin; a grain still alive past this is genuinely wedged and the
+/// backup/restore fails rather than packing a live state dir.
+const QUIESCE_STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Loopback port the egress bridge listens on inside a proxied-egress
 /// grain's netns; the grain's HTTP(S)_PROXY env vars point here. Each
 /// grain has its own netns, so the port never collides across grains.
@@ -107,6 +114,32 @@ pub struct Supervisor {
     /// boot denied its instance inputs, never a code path of its own, and
     /// the app never learns it is a build (no DARUDE_TEMPLATE_BUILD env).
     template_builds: RefCell<std::collections::HashSet<String>>,
+    /// Instance ids quiesced for state-dir maintenance (backup pack /
+    /// restore swap). While held the grain stays stopped: start_instance
+    /// refuses (fail-fast — the command loop must never block on a
+    /// hold) and ensure_running waits for release, so a wake request
+    /// arriving mid-backup resumes cleanly after the hold clears
+    /// instead of racing the tar.
+    maintenance_holds: RefCell<std::collections::HashSet<String>>,
+    /// Notified whenever a maintenance hold is released; ensure_running
+    /// waiters re-check the hold set on each notification.
+    maintenance_released: Notify,
+}
+
+/// What begin_maintenance observed while quiescing — the HTTP layer
+/// uses it to decide whether to restart after the pack/swap and
+/// whether the packed state was cleanly flushed.
+#[derive(Debug, Clone, Copy)]
+pub struct QuiesceInfo {
+    /// The grain was up (Ready or Starting) when the quiesce began, so
+    /// the caller should wake it again after releasing the hold.
+    pub was_running: bool,
+    /// Whether the quiesce stop ended in a clean exit (the entrypoint
+    /// saw SIGTERM and flushed — same signal state-template sealing
+    /// requires). None if the grain wasn't running to begin with.
+    /// A false here means the packed bytes are a crash-consistent
+    /// snapshot, not a clean shutdown.
+    pub clean_exit: Option<bool>,
 }
 
 /// How to deliver a graceful SIGTERM to a `runsc`-launched grain. Raw
@@ -210,6 +243,8 @@ impl Supervisor {
             state: RefCell::new(HashMap::new()),
             snapshot,
             template_builds: RefCell::new(std::collections::HashSet::new()),
+            maintenance_holds: RefCell::new(std::collections::HashSet::new()),
+            maintenance_released: Notify::new(),
         }
     }
 
@@ -225,6 +260,81 @@ impl Supervisor {
 
     pub fn unregister_template_build(&self, instance_id: &str) {
         self.template_builds.borrow_mut().remove(instance_id);
+    }
+
+    pub fn maintenance_held(&self, instance_id: &str) -> bool {
+        self.maintenance_holds.borrow().contains(instance_id)
+    }
+
+    /// Quiesce a grain for state-dir maintenance (backup pack / restore
+    /// swap): take the maintenance hold, then stop the grain through the
+    /// graceful hibernation path and await Stopped. On success the hold
+    /// is left in place — the caller packs/swaps the state dir and then
+    /// releases via end_maintenance. On failure the hold is released
+    /// here. One hold per instance: a concurrent backup/restore of the
+    /// same grain fails fast rather than queueing.
+    pub async fn begin_maintenance(&self, instance_id: &str) -> Result<QuiesceInfo> {
+        if !self.maintenance_holds.borrow_mut().insert(instance_id.to_string()) {
+            return Err(anyhow!(
+                "a backup/restore is already in progress for {instance_id}"
+            ));
+        }
+        match self.quiesce_stopped(instance_id).await {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                self.end_maintenance(instance_id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Release a maintenance hold and wake any ensure_running callers
+    /// parked on it.
+    pub fn end_maintenance(&self, instance_id: &str) {
+        self.maintenance_holds.borrow_mut().remove(instance_id);
+        self.maintenance_released.notify_waiters();
+    }
+
+    /// The stop half of begin_maintenance, factored out so the hold
+    /// can be released on any error path.
+    async fn quiesce_stopped(&self, instance_id: &str) -> Result<QuiesceInfo> {
+        // Never started this boot (hibernated across a platformd
+        // restart, or never launched): no process, state dir already
+        // quiescent. The hold alone is enough.
+        if self.status(instance_id).is_none() {
+            return Ok(QuiesceInfo { was_running: false, clean_exit: None });
+        }
+        let was_running = matches!(
+            self.status(instance_id),
+            Some(InstanceStatus::Ready | InstanceStatus::Starting)
+        );
+        // Mid-start: let the boot reach Ready (or die) before stopping.
+        // stop_instance on a Starting instance with no pid yet would
+        // flip it to Stopped while the spawn continues underneath, and
+        // the tar would race the grain's first writes.
+        if matches!(self.status(instance_id), Some(InstanceStatus::Starting)) {
+            self.await_status(instance_id, QUIESCE_STOP_TIMEOUT, |s| {
+                matches!(s, InstanceStatus::Ready | InstanceStatus::Stopped)
+            })
+            .await;
+        }
+        self.stop_instance(instance_id).await;
+        let stopped = self
+            .await_status(instance_id, QUIESCE_STOP_TIMEOUT, |s| {
+                matches!(s, InstanceStatus::Stopped)
+            })
+            .await;
+        if !stopped {
+            return Err(anyhow!(
+                "instance {instance_id} did not stop within {QUIESCE_STOP_TIMEOUT:?}"
+            ));
+        }
+        let clean_exit = if was_running {
+            Some(!self.was_sigkilled(instance_id) && self.last_exit_success(instance_id) == Some(true))
+        } else {
+            None
+        };
+        Ok(QuiesceInfo { was_running, clean_exit })
     }
 
     /// Await a status condition on an instance, bounded by `timeout`.
@@ -447,6 +557,17 @@ impl Supervisor {
     }
 
     pub async fn start_instance(self: &Rc<Self>, row: AppInstanceRow) -> Result<()> {
+        // Fail fast, never block: the command loop runs StartInstance
+        // inline, and the Resume command that releases a hold flows
+        // through that same loop — waiting here would deadlock it.
+        // Wake-on-call paths that can afford to wait go through
+        // ensure_running, which parks on the hold instead.
+        if self.maintenance_held(&row.id) {
+            return Err(anyhow!(
+                "instance {} is quiesced for backup/restore; try again when it finishes",
+                row.id
+            ));
+        }
         if let Some(existing) = self.state.borrow().get(&row.id) {
             match *existing.status.borrow() {
                 InstanceStatus::Ready | InstanceStatus::Starting => return Ok(()),
@@ -1651,6 +1772,19 @@ impl Supervisor {
         // SIGTERMs between our check and our first real call.
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.last_seen_at.borrow_mut() = std::time::Instant::now();
+        }
+        // Maintenance hold (backup pack / restore swap in progress):
+        // the state dir must not be booted from mid-copy. Park until
+        // the hold releases, then proceed to a normal wake. Subscribe
+        // before the check so a release between check and await still
+        // resolves us.
+        loop {
+            let waited = self.maintenance_released.notified();
+            tokio::pin!(waited);
+            if !self.maintenance_holds.borrow().contains(instance_id) {
+                break;
+            }
+            waited.await;
         }
         // Fast path: already running.
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
@@ -3681,6 +3815,117 @@ mod tests {
             let remaining = sup.broker.due_scheduled_triggers(future).unwrap();
             assert_eq!(remaining.len(), 1, "dead due row should be pruned");
             assert_eq!(remaining[0].token, "later-token");
+        });
+    }
+
+    /// A maintenance hold (backup/restore quiesce) parks wake-on-call
+    /// and fails start_instance fast, and both resume once released.
+    #[test]
+    fn maintenance_hold_parks_wakes_until_released() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.state.borrow_mut().insert(
+                "held".into(),
+                dummy_state("held", InstanceStatus::Stopped, 0, None, None),
+            );
+
+            // Already Stopped: quiesce resolves without a stop cycle.
+            let info = sup.begin_maintenance("held").await.unwrap();
+            assert!(!info.was_running);
+            assert_eq!(info.clean_exit, None);
+            assert!(sup.maintenance_held("held"));
+
+            // One hold per instance — a concurrent backup fails fast.
+            assert!(sup.begin_maintenance("held").await.is_err());
+            assert!(sup.maintenance_held("held"), "failed re-hold must not clear the first");
+
+            // start_instance refuses instead of blocking (the command
+            // loop runs it inline; blocking there would deadlock the
+            // Resume that releases the hold).
+            let row = sup.state.borrow()["held"].row.clone();
+            let e = sup.start_instance(row).await.unwrap_err().to_string();
+            assert!(e.contains("quiesced"), "unexpected error: {e}");
+
+            // ensure_running parks on the hold...
+            let sup_clone = sup.clone();
+            let wake = tokio::task::spawn_local(async move {
+                // Completes (with a no-DB-row error) only after release.
+                let _ = sup_clone.ensure_running("held").await;
+            });
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!wake.is_finished(), "wake should be parked while held");
+
+            // ...and resumes promptly once released.
+            sup.end_maintenance("held");
+            assert!(!sup.maintenance_held("held"));
+            tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+                .await
+                .expect("wake should resume after release")
+                .unwrap();
+        });
+    }
+
+    /// begin_maintenance on a running grain SIGTERMs it and resolves
+    /// once the reaper marks it Stopped, reporting was_running so the
+    /// caller restarts it after the pack.
+    #[test]
+    fn begin_maintenance_stops_running_grain_first() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            // A real (fork'd) SIGTERM target, as in the sweep test.
+            let mut sleeper = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = sleeper.id();
+            sup.state.borrow_mut().insert(
+                "live".into(),
+                dummy_state("live", InstanceStatus::Ready, 0, pid, None),
+            );
+
+            let sup_clone = sup.clone();
+            let quiesce = tokio::task::spawn_local(async move {
+                sup_clone.begin_maintenance("live").await
+            });
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            // The stop was initiated and the quiesce is waiting on the
+            // reaper's Stopped transition.
+            assert!(matches!(sup.status("live"), Some(InstanceStatus::Stopping)));
+            assert!(!quiesce.is_finished());
+
+            // Play the reaper: the child exited after the SIGTERM.
+            let _ = sleeper.wait().await;
+            {
+                let s = sup.state.borrow()["live"].clone();
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
+                s.status_change.notify_waiters();
+            }
+
+            let info = tokio::time::timeout(std::time::Duration::from_secs(2), quiesce)
+                .await
+                .expect("quiesce should resolve once Stopped")
+                .unwrap()
+                .unwrap();
+            assert!(info.was_running, "grain was Ready at quiesce time");
+            // No recorded exit status in this harness → not provably clean.
+            assert_eq!(info.clean_exit, Some(false));
+            assert!(sup.maintenance_held("live"), "hold persists until end_maintenance");
+            sup.end_maintenance("live");
         });
     }
 }

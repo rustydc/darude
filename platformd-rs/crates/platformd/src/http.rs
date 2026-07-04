@@ -99,13 +99,13 @@ fn redirect(location: &str) -> Response {
         .unwrap()
 }
 
-fn json<T: Serialize>(status: StatusCode, body: T) -> Response {
+pub(crate) fn json<T: Serialize>(status: StatusCode, body: T) -> Response {
     let mut r = Json(body).into_response();
     *r.status_mut() = status;
     r
 }
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     json(status, serde_json::json!({ "error": msg.into() }))
 }
 
@@ -217,7 +217,7 @@ fn rewrite_grain_set_cookies(mut resp: Response, state: &AppState) -> Response {
 
 // --- Session extraction -----------------------------------------------------
 
-fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
+pub(crate) fn session_user(state: &AppState, headers: &HeaderMap) -> Option<UserRow> {
     let cookie = headers.get("cookie").and_then(|v| v.to_str().ok());
     let cookies = parse_cookies(cookie);
     let token = cookies.get(SESSION_COOKIE_NAME)?;
@@ -1860,7 +1860,7 @@ async fn route_api_instance_rename(
 /// Owner-or-admin gate shared by the stop/delete/restart/rename
 /// endpoints. Returns the session user on success, or an error
 /// Response to short-circuit with.
-fn require_instance_manager(
+pub(crate) fn require_instance_manager(
     state: &AppState,
     headers: &HeaderMap,
     instance_id: &str,
@@ -3817,6 +3817,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id",
             axum::routing::delete(route_api_instance_delete),
+        )
+        // Grain backup/restore (backup.rs): download the packed state
+        // dir; upload one back into an existing grain.
+        .route(
+            "/api/instances/:instance_id/backup",
+            get(crate::backup::route_api_instance_backup),
+        )
+        .route(
+            "/api/instances/:instance_id/restore",
+            post(crate::backup::route_api_instance_restore),
+        )
+        .route(
+            "/api/apps/:package_id/download",
+            get(crate::backup::route_api_package_download),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))

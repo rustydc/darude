@@ -26,6 +26,60 @@ function roleOf(inst, me) {
   return "shared";
 }
 
+// Navigate-to-download: the endpoint answers with Content-Disposition:
+// attachment, so the browser saves the stream without leaving the page.
+function downloadFile(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// Pick a .grain.tgz and POST it as the raw request body (same
+// no-multipart convention as the app-upload endpoint). Resolves when
+// the restore round-trip finishes (or the picker is cancelled) so
+// AsyncButton's busy state tracks the actual work.
+function restoreGrain(inst) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      if (
+        !confirm(
+          `Replace ALL data in "${inst.name}" with this backup?\n\n` +
+            "The grain is stopped for the swap and restarted after. " +
+            "Its previous state is kept server-side as a one-slot undo " +
+            "(state.pre-restore) until the next restore.",
+        )
+      )
+        return resolve();
+      try {
+        const r = await fetch(`/api/instances/${inst.id}/restore`, {
+          method: "POST",
+          body: f,
+        });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`restore failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`restore failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
 export function InstancesTab() {
   const app = useApp();
   const me = app.me;
@@ -72,6 +126,22 @@ export function InstancesTab() {
                       }}
                     >restart<//>`
                   : null}
+                ${canManage
+                  ? html`<button
+                      title="Download this grain's state as a .grain.tgz backup (the grain is briefly hibernated so the archive is a clean shutdown)"
+                      onClick=${() => downloadFile(`/api/instances/${i.id}/backup`)}
+                    >backup</button>`
+                  : null}
+                ${canManage
+                  ? html`<${AsyncButton}
+                      busy="restoring…"
+                      title="Replace this grain's state with an uploaded .grain.tgz backup"
+                      onClick=${async () => {
+                        await restoreGrain(i);
+                        reload();
+                      }}
+                    >restore<//>`
+                  : null}
               </div>
             </td>
           </tr>`;
@@ -106,6 +176,7 @@ function requiresLabel(requires) {
 
 export function AppsTab() {
   const app = useApp();
+  const me = app.me;
   const { data } = useLoader(() => getJson("/api/apps"), [app.tick]);
   const apps = (data || []).filter((a) => !a.hidden);
   return html`<section>
@@ -128,7 +199,15 @@ export function AppsTab() {
             <td>${(a.provides || []).join(", ") || "—"}</td>
             <td>${requiresLabel(a.requires)}</td>
             <td>
-              <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+              <div class="row-actions">
+                <${AsyncButton} busy="launching…" onClick=${() => app.launch(a.id)}>launch<//>
+                ${me.is_admin
+                  ? html`<button
+                      title="Download the installed package as a .app.tgz (round-trips through upload app)"
+                      onClick=${() => downloadFile(`/api/apps/${a.id}/download`)}
+                    >download</button>`
+                  : null}
+              </div>
             </td>
           </tr>`,
         )}

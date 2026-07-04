@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod auth;
+pub mod backup;
 pub mod egress;
 pub mod grain;
 pub mod handoff;
