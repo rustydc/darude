@@ -211,6 +211,15 @@ pub struct InstanceState {
     /// a successful exit (the entrypoint handled SIGTERM and flushed) —
     /// death by signal means the state was not cleanly shut down.
     pub last_exit: RefCell<Option<std::process::ExitStatus>>,
+    /// Per-grain log sink (data/instances/<id>/log): the child's
+    /// stdout/stderr tails plus supervisor lifecycle markers, served
+    /// to the shell by /api/instances/:id/log. Opened append at each
+    /// start so the file reads as one continuous story across
+    /// restarts.
+    pub log: Rc<crate::grain_log::GrainLog>,
+    /// When this InstanceState was created (the spawn attempt), for
+    /// the "ready after N s" marker.
+    pub started_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +648,10 @@ impl Supervisor {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            log: Rc::new(crate::grain_log::GrainLog::open(
+                &self.data_dir.join("instances").join(&row.id),
+            )),
+            started_at: std::time::Instant::now(),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -1017,13 +1030,18 @@ impl Supervisor {
             .with_context(|| spawn_what)?;
         // Record the pid so the hibernation sweep can SIGTERM it.
         *state.pid.borrow_mut() = child.id();
+        state.log.marker(&format!(
+            "starting ({}, pid {})",
+            spawn_what.trim_start_matches("spawn "),
+            child.id().map_or_else(|| "?".into(), |p| p.to_string()),
+        ));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         if let Some(s) = stdout {
-            tail_lines(s, format!("[{}]", manifest.id), false);
+            tail_lines(s, state.log.clone(), "out", format!("[{}]", manifest.id));
         }
         if let Some(s) = stderr {
-            tail_lines(s, format!("[{}]", manifest.id), true);
+            tail_lines(s, state.log.clone(), "err", format!("[{}]", manifest.id));
         }
 
         // 3. readiness — grain-authoritative (docs/grain-templates.md).
@@ -1075,6 +1093,11 @@ impl Supervisor {
                 }
                 if tokio::time::Instant::now() >= deadline {
                     tracing::warn!(instance = %manifest_id, "supervisor: readiness timed out");
+                    if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                        s.log.marker(&format!(
+                            "readiness timed out after {ready_deadline:?} (expected sockets never appeared)"
+                        ));
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1096,6 +1119,12 @@ impl Supervisor {
                     None
                 }
             };
+            if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                match exit {
+                    Some(status) => s.log.marker(&format!("exited: {status}")),
+                    None => s.log.marker("exited: unknown (wait failed)"),
+                }
+            }
             // Evict any cached SessionPool entries — the hooks they
             // hold reference the now-dead RpcSystem driver task, and
             // the next caretaker resolve must open a fresh session.
@@ -1921,6 +1950,7 @@ impl Supervisor {
                         // shut down — state-template builds check this
                         // and refuse to seal.
                         s.sigkilled.set(true);
+                        s.log.marker("SIGKILL (SIGTERM ignored past grace)");
                         // Bump the deadline so we don't spam SIGKILL
                         // every tick if the kernel takes a moment.
                         *s.kill_deadline.borrow_mut() =
@@ -2088,6 +2118,8 @@ impl Supervisor {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
             s.status_change.notify_waiters();
+            s.log
+                .marker(&format!("ready after {:.1}s", s.started_at.elapsed().as_secs_f64()));
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);
@@ -2218,6 +2250,7 @@ impl Supervisor {
 /// The sweep's SIGKILL escalation still targets the recorded pid — hard
 /// teardown is exactly what it's for.
 async fn sigterm_grain(s: &InstanceState, pid: u32) {
+    s.log.marker("SIGTERM (graceful stop)");
     // runsc grains: deliver SIGTERM to pid 1 inside the sandbox via the OCI
     // `kill` subcommand. A raw kill(SIGTERM) to the recorded `runsc run` pid
     // never reaches the entrypoint, so its trap/flush never runs and the grain
@@ -3312,6 +3345,10 @@ mod tests {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            log: Rc::new(crate::grain_log::GrainLog::open(
+                &std::env::temp_dir().join(format!("darude-suptest-{}", uuid::Uuid::new_v4())),
+            )),
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -4321,7 +4358,11 @@ pub fn topological_order(db: &Db, instances: &[AppInstanceRow]) -> Result<Vec<Ap
 
 /// Spawn a task that pipes the child process's stdout/stderr into our
 /// tracing log, line by line, with the instance's `[<app-id>]` prefix.
-fn tail_lines<R>(stream: R, prefix: String, is_err: bool)
+/// Tail one of the child's output streams into the grain's own log
+/// file (the shell's /api/instances/:id/log source). The old behavior
+/// — dumping every grain's output into platformd's combined stream —
+/// survives only at debug level, so the service log stays readable.
+fn tail_lines<R>(stream: R, log: Rc<crate::grain_log::GrainLog>, tag: &'static str, prefix: String)
 where
     R: tokio::io::AsyncRead + Unpin + 'static,
 {
@@ -4335,11 +4376,8 @@ where
                 Ok(0) => return,
                 Ok(_) => {
                     let l = line.trim_end_matches(['\n', '\r']);
-                    if is_err {
-                        eprintln!("{prefix} {l}");
-                    } else {
-                        println!("{prefix} {l}");
-                    }
+                    log.line(tag, l);
+                    tracing::debug!("{prefix} {l}");
                 }
                 Err(e) => {
                     tracing::warn!("supervisor: read child stream: {e}");

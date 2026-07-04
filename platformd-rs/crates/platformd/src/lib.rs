@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backup;
 pub mod egress;
 pub mod grain;
+pub mod grain_log;
 pub mod handoff;
 pub mod http;
 pub mod install;

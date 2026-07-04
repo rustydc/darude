@@ -15,7 +15,7 @@ import {
   loadUsers,
   loadAgents,
 } from "@app/api.js";
-import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar } from "@app/ui.js";
+import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, LogPanel } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 
 // --- instances: "my apps" ---------------------------------------------
@@ -116,6 +116,8 @@ export function InstancesTab() {
   const me = app.me;
   const { data, reload } = useLoader(() => loadInstances(), [app.tick]);
   const rows = (data || []).filter((x) => !x.deleted);
+  // Which grain's log panel is expanded under its row (one at a time).
+  const [logsFor, setLogsFor] = useState(null);
   return html`<section>
     <h2>my apps</h2>
     <table>
@@ -126,7 +128,7 @@ export function InstancesTab() {
         ${rows.map((i) => {
           const role = roleOf(i, me);
           const canManage = role === "owner" || me.is_admin;
-          return html`<tr key=${i.id}>
+          return html`<${Fragment} key=${i.id}><tr>
             <td>${i.name}</td>
             <td><${Pill} kind=${i.status} /></td>
             <td><${Pill} kind=${role} /></td>
@@ -179,9 +181,19 @@ export function InstancesTab() {
                       onClick=${() => downloadFile(`/api/instances/${i.id}/package`)}
                     >download app</button>`
                   : null}
+                ${canManage
+                  ? html`<button
+                      class=${logsFor === i.id ? "active" : ""}
+                      title="Tail this grain's log (stdout/stderr + supervisor lifecycle markers)"
+                      onClick=${() => setLogsFor(logsFor === i.id ? null : i.id)}
+                    >logs</button>`
+                  : null}
               </div>
             </td>
-          </tr>`;
+          </tr>
+          ${logsFor === i.id
+            ? html`<tr class="log-row"><td colSpan="6"><${LogPanel} id=${i.id} /></td></tr>`
+            : null}<//>`;
         })}
       </tbody>
     </table>

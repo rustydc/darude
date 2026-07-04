@@ -2,7 +2,7 @@
 // tabs: status pills, the capability attribution chain, and small async
 // helpers (a loader hook with reload, and a self-clearing interval).
 import { html, Fragment, useState, useEffect, useRef } from "@app/preact.js";
-import { caches, nameFor } from "@app/api.js";
+import { caches, nameFor, getJson } from "@app/api.js";
 
 export function Pill({ kind, children }) {
   return html`<span class="pill ${kind}">${children ?? kind}</span>`;
@@ -126,6 +126,55 @@ export function AsyncButton({ onClick, children, busy, class: cls, ...rest }) {
       }
     }}
   >${running && busy ? busy : children}</button>`;
+}
+
+// Live tail of a grain's log (data/instances/<id>/log on the server).
+// Poll-based: GET /api/instances/:id/log returns { data, next, size,
+// reset }; we re-poll with ?after=<next> every 1.5s while mounted.
+// Autoscrolls to the newest line unless the user has scrolled up
+// (scrolling back to the bottom re-arms it). Owner-or-admin only —
+// the endpoint 403s otherwise, so callers gate rendering on role.
+export function LogPanel({ id, height = 320 }) {
+  const [text, setText] = useState("");
+  const preRef = useRef(null);
+  const stick = useRef(true);
+  useEffect(() => {
+    setText("");
+    let stop = false;
+    let next = null;
+    let timer = null;
+    async function tick() {
+      try {
+        const q = next == null ? "" : `?after=${next}`;
+        const r = await getJson(`/api/instances/${id}/log${q}`);
+        if (stop) return;
+        if (next == null || r.reset) setText(r.data);
+        else if (r.data) setText((t) => (t + r.data).slice(-256 * 1024));
+        next = r.next;
+      } catch {
+        /* transient (or the grain was deleted); keep polling */
+      }
+      if (!stop) timer = setTimeout(tick, 1500);
+    }
+    tick();
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [id]);
+  useEffect(() => {
+    const el = preRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return html`<pre
+    class="grain-log"
+    style="max-height:${height}px"
+    ref=${preRef}
+    onScroll=${(e) => {
+      const el = e.target;
+      stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+    }}
+  >${text || "(no log output yet)"}</pre>`;
 }
 
 // setInterval that always calls the latest callback and cleans up.

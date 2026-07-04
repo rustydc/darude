@@ -16,7 +16,7 @@ import {
   uploadAvatar,
   removeAvatar,
 } from "@app/api.js";
-import { useInterval, Avatar } from "@app/ui.js";
+import { useInterval, Avatar, LogPanel } from "@app/ui.js";
 import { AppCtx } from "@app/ctx.js";
 import {
   InstancesTab,
@@ -118,6 +118,12 @@ function App() {
       const live = arr.filter((i) => !i.deleted);
       grainsRef.current = live;
       setGrains(live);
+      // Keep the framed grain's row fresh too — GrainView swaps its
+      // boot-log view for the iframe when `status` flips to ready, so
+      // a stale snapshot here would leave a booted grain stuck on the
+      // log view. (A grain that vanished keeps its last snapshot; the
+      // delete flow navigates home itself.)
+      setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
     } catch {
       /* keep last good list */
     }
@@ -296,7 +302,7 @@ function App() {
           setPaused=${setPaused}
         />
         ${route.type === "grain" && currentGrain
-          ? html`<section id="tab-grain"><${GrainFrame} inst=${currentGrain} /></section>`
+          ? html`<section id="tab-grain"><${GrainView} inst=${currentGrain} me=${me} /></section>`
           : html`<div id="tabviews">
               <${Nav} me=${me} active=${route.tab} onTab=${(t) => goTab(t)} />
               <${ActiveTab} tab=${route.tab} />
@@ -777,6 +783,31 @@ function Topbar({ me, onMe, grain, onHome, onRename, onShare, onRestart, onStop,
 // from the shell's first-party origin and point the iframe at the grain's
 // /_handoff_redeem so no session cookie has to cross origins. Keyed by id
 // upstream, so a tick refresh never reloads the frame.
+// The framed-grain area. While the grain is booting (anything but
+// ready), owners/admins see its live log instead of a stalled iframe —
+// the slow-startup story (migrations, initdb) plays out in front of
+// them, and the frame swaps in the moment the 5s status refresh flips
+// to ready. Non-managers keep the old behavior (the iframe request
+// itself blocks on wake-on-call). Mounting the log view also kicks an
+// explicit wake: with no iframe request in flight, nothing else would
+// start a hibernated grain (restart is a no-op on a running one).
+function GrainView({ inst, me }) {
+  const canManage = me.is_admin || inst.owner_id === me.id;
+  const booting = inst.status !== "ready" && canManage;
+  useEffect(() => {
+    if (booting) post(`/api/instances/${inst.id}/restart`);
+  }, [inst.id, booting]);
+  if (booting) {
+    return html`<div id="boot-log">
+      <p class="status">
+        <b>${inst.name}</b> is ${inst.status === "stopped" ? "waking up" : inst.status}… live log:
+      </p>
+      <${LogPanel} id=${inst.id} height=${480} />
+    </div>`;
+  }
+  return html`<${GrainFrame} inst=${inst} />`;
+}
+
 function GrainFrame({ inst }) {
   const [src, setSrc] = useState(null);
   useEffect(() => {

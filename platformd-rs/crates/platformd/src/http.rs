@@ -3833,6 +3833,10 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::backup::route_api_instance_package),
         )
         .route(
+            "/api/instances/:instance_id/log",
+            get(crate::grain_log::route_api_instance_log),
+        )
+        .route(
             "/api/apps/:package_id/download",
             get(crate::backup::route_api_package_download),
         )
