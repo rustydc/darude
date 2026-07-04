@@ -15,9 +15,15 @@ use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::persistent;
 use darude_wire::cap_echo_v1_capnp::cap_echo;
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
+use darude_wire::shelf_capnp::shelf;
 use std::rc::Rc;
 
-struct CapEcho;
+struct CapEcho {
+    /// The owner's shelf, delivered at handshake (requires.home).
+    /// None when the platform didn't grant the slot (e.g. a spawned
+    /// child, whose owner is a grain) — shelfLabels then errors.
+    shelf: Option<shelf::Client>,
+}
 
 impl persistent::Server for CapEcho {}
 
@@ -82,6 +88,68 @@ impl cap_echo::Server for CapEcho {
         pry!(results.get().set_llms(llms));
         Promise::ok(())
     }
+
+    fn shelf_labels(
+        &mut self,
+        _: cap_echo::ShelfLabelsParams,
+        mut results: cap_echo::ShelfLabelsResults,
+    ) -> Promise<(), capnp::Error> {
+        let Some(shelf) = self.shelf.clone() else {
+            return Promise::err(capnp::Error::failed(
+                "cap-echo: no shelf cap was delivered on this session".into(),
+            ));
+        };
+        Promise::from_future(async move {
+            let resp = shelf.list_request().send().promise.await?;
+            let entries = resp.get()?.get_entries()?;
+            let mut labels = results.get().init_labels(entries.len());
+            for i in 0..entries.len() {
+                labels.set(i, entries.get(i).get_label()?);
+            }
+            Ok(())
+        })
+    }
+
+    fn shelf_spawn(
+        &mut self,
+        params: cap_echo::ShelfSpawnParams,
+        mut results: cap_echo::ShelfSpawnResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let app_id = pry!(pry!(p.get_app_id()).to_str()).to_string();
+        let name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let Some(shelf) = self.shelf.clone() else {
+            return Promise::err(capnp::Error::failed(
+                "cap-echo: no shelf cap was delivered on this session".into(),
+            ));
+        };
+        Promise::from_future(async move {
+            use darude_wire::shelf_capnp::factory;
+            let resp = shelf.list_request().send().promise.await?;
+            let entries = resp.get()?.get_entries()?;
+            let mut fac: Option<factory::Client> = None;
+            for i in 0..entries.len() {
+                let e = entries.get(i);
+                // Factory entries are `f:<packageId>`; appId carries the
+                // package id either way.
+                if e.get_id()?.to_str()?.starts_with("f:") && e.get_app_id()?.to_str()? == app_id {
+                    fac = Some(e.get_cap().get_as_capability()?);
+                    break;
+                }
+            }
+            let Some(fac) = fac else {
+                return Err(capnp::Error::failed(format!(
+                    "cap-echo: no factory entry for app {app_id} on the shelf"
+                )));
+            };
+            let mut req = fac.spawn_request();
+            req.get().set_display_name(&name);
+            let resp = req.send().promise.await?;
+            let iid = resp.get()?.get_instance_id()?.to_str()?.to_string();
+            results.get().set_instance_id(&iid);
+            Ok(())
+        })
+    }
 }
 
 fn main() -> Result<()> {
@@ -97,9 +165,10 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(|_ctx: SessionContext| {
-                Box::pin(async {
-                    let cap: cap_echo::Client = capnp_rpc::new_client(CapEcho);
+            Rc::new(|mut ctx: SessionContext| {
+                Box::pin(async move {
+                    let shelf: Option<shelf::Client> = ctx.requires.take("home");
+                    let cap: cap_echo::Client = capnp_rpc::new_client(CapEcho { shelf });
                     Ok(SessionProvides::new().add("cap_echo.v1", cap.into_client_hook()))
                 })
             });

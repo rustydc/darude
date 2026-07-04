@@ -96,7 +96,8 @@ function App() {
   const [route, setRoute] = useState({ type: "tab", tab: "instances" });
   const [currentGrain, setCurrentGrain] = useState(null);
   const [grains, setGrains] = useState([]); // all live grains for the sidebar forest
-  const [apps, setApps] = useState([]); // launchable packages for the sidebar
+  const [apps, setApps] = useState([]); // installed packages (dashboard tabs)
+  const [shelf, setShelf] = useState([]); // /api/shelf entries: home order, labels, hidden, factories
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
   // Optimistic "starting" placeholders, one per in-flight launch. The
@@ -137,6 +138,14 @@ function App() {
       setApps(a.filter((x) => !x.hidden));
     } catch {
       /* ignore */
+    }
+    try {
+      // The shelf drives the sidebar: entry order, per-user labels,
+      // hidden flags, and the launchable factories.
+      const sh = await getJson("/api/shelf");
+      setShelf(sh.entries || []);
+    } catch {
+      /* keep last good shelf */
     }
   }
 
@@ -189,8 +198,9 @@ function App() {
   }
 
   async function launch(packageId) {
+    const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
-    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (app && app.name) || packageId };
+    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
     setLaunching((l) => [...l, ph]);
     try {
       const r = await post(`/api/apps/${packageId}/launch`);
@@ -297,6 +307,9 @@ function App() {
     es.addEventListener("apps", () => {
       if (!pausedRef.current) refreshLists();
     });
+    es.addEventListener("shelf", () => {
+      if (!pausedRef.current) refreshLists();
+    });
     es.addEventListener("membrane", bump);
     return () => {
       clearTimeout(bumpTimer);
@@ -333,6 +346,7 @@ function App() {
         grains=${grains}
         launching=${launching}
         apps=${apps}
+        shelf=${shelf}
         currentId=${route.type === "grain" ? route.id : null}
         onOpen=${(i) => openGrain(i)}
         onRename=${rename}
@@ -388,8 +402,10 @@ function shortGrainName(name, appName) {
 }
 
 // Build the app forest from instance parent_id links: roots (no visible
-// parent) are top-level apps; descendants nest under them.
-function buildForest(grains) {
+// parent) are top-level apps; descendants nest under them. `shelfIdx`
+// (entryId -> index in /api/shelf order) pins root order: shelved
+// order first, name as the tiebreak for anything unpinned.
+function buildForest(grains, shelfIdx) {
   const byId = new Map(grains.map((i) => [i.id, i]));
   const childrenOf = new Map();
   const roots = [];
@@ -402,7 +418,11 @@ function buildForest(grains) {
     }
   }
   const byName = (a, b) => (a.name || "").localeCompare(b.name || "");
-  roots.sort(byName);
+  const idx = (i) => {
+    const n = shelfIdx && shelfIdx.get("g:" + i.id);
+    return n === undefined ? Infinity : n;
+  };
+  roots.sort((a, b) => idx(a) - idx(b) || byName(a, b));
   for (const kids of childrenOf.values()) kids.sort(byName);
   // Disambiguate roots that share a name (multiple launches of one app).
   const nameCounts = {};
@@ -413,8 +433,25 @@ function buildForest(grains) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, grains, launching, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
-  const { childrenOf, roots, nameCounts } = buildForest(grains);
+function Sidebar({ me, grains, launching, apps, shelf, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+  // The shelf is the home surface: it orders the grain forest, hides
+  // what the user hid, relabels what they relabeled, and lists the
+  // factories the launch policy grants them. `grains` (the live
+  // instances view) still supplies status/routes for each row.
+  const entries = shelf || [];
+  const meta = new Map(entries.map((e) => [e.entryId, e]));
+  const shelfIdx = new Map(entries.map((e, n) => [e.entryId, n]));
+  const visible = grains
+    .filter((i) => {
+      const m = meta.get("g:" + i.id);
+      return !(m && m.hidden);
+    })
+    .map((i) => {
+      const m = meta.get("g:" + i.id);
+      return m && m.label && m.label !== i.name ? { ...i, name: m.label } : i;
+    });
+  const factories = entries.filter((e) => e.kind === "factory" && !e.hidden);
+  const { childrenOf, roots, nameCounts } = buildForest(visible, shelfIdx);
   const pending = launching || [];
   return html`<aside id="sidebar">
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
@@ -453,10 +490,10 @@ function Sidebar({ me, grains, launching, apps, currentId, onOpen, onRename, onL
       </ul>
       <div class="sidebar-head">apps</div>
       <ul id="app-list">
-        ${apps.length === 0
+        ${factories.length === 0
           ? html`<li class="empty">no apps</li>`
-          : apps.map(
-              (a) => html`<${AppRow} key=${a.id} app=${a} onLaunch=${onLaunch} />`,
+          : factories.map(
+              (e) => html`<${AppRow} key=${e.refId} app=${{ id: e.refId, name: e.label }} onLaunch=${onLaunch} />`,
             )}
       </ul>
     </div>

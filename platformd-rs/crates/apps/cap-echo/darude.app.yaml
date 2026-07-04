@@ -21,3 +21,8 @@ routes: []
 provides:
   - interface: cap_echo.v1
 
+requires:
+  # The owner's shelf — platform-served (no binding needed at launch).
+  # shelfLabels() walks it; the subagent/shelf e2es assert the round trip.
+  home: { interface: shelf.v1 }
+

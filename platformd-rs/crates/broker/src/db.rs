@@ -87,6 +87,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (28, "0028_launch_policy.sql", include_str!("../migrations/0028_launch_policy.sql")),
     (29, "0029_drop_state_templates.sql", include_str!("../migrations/0029_drop_state_templates.sql")),
     (30, "0030_saved_caps.sql", include_str!("../migrations/0030_saved_caps.sql")),
+    (31, "0031_shelf_entries.sql", include_str!("../migrations/0031_shelf_entries.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod owners;
 pub mod rpc;
 pub mod share_links;
+pub mod shelf;
 pub mod snapshot;
 pub mod state;
 pub mod state_templates;

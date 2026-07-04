@@ -30,4 +30,20 @@ interface CapEcho {
   # exercise the membrane's per-element re-wrapping of cap lists (every
   # returned element must itself be a caretaker: audited and severable).
   passthruMany @2 (llms :List(Llm.LlmChatV1)) -> (llms :List(Llm.LlmChatV1));
+
+  # List the labels on the shelf cap this grain received at handshake
+  # (its owner's home, `requires: home: shelf.v1`). Exercises the
+  # grain-side shelf.v1 delivery end to end: platformd resolves the
+  # shelf grant into a platform-served ShelfImpl, the grain calls
+  # list() through it, and the labels ride back. Errors if the grain
+  # was launched without the slot granted (fail loudly, not empty).
+  shelfLabels @4 () -> (labels :List(Text));
+
+  # Walk the shelf for the factory entry whose appId matches, then call
+  # factory.spawn(name) through the entry's cap. Exercises the whole
+  # capnp factory path from inside a grain: the platform-served Factory
+  # rides back inside a shelf Entry, and spawning through it lands an
+  # instance owned by this grain's OWNER (the shelf's user) — the
+  # agent-instantiates-an-app flow.
+  shelfSpawn @5 (appId :Text, name :Text) -> (instanceId :Text);
 }

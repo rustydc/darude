@@ -103,7 +103,7 @@ pub struct GrantSpec {
 /// it to the original exported hook, whose `darude_caretaker_id`
 /// carries the row id. Follows the resolution chain defensively for
 /// promise-wrapped hooks. None = not a membrane cap (refuse).
-fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
+pub(crate) fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
     if let Some(id) = hook.darude_caretaker_id() {
         return Some(id);
     }
@@ -118,11 +118,6 @@ fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
     None
 }
 
-/// Platform-synthesized interfaces whose rights_json encodes scopes,
-/// not shareable rights. Delegating one through a SpawnGrant is
-/// refused: the child gets its own (via its manifest's `requires:`),
-/// scoped by the platform, never a hand-me-down of the parent's.
-const PLATFORM_SYNTH_INTERFACES: &[&str] = &["spawn.v1", "schedule.v1", "saver.v1", "deliver.v1"];
 
 /// Validate one spawn-time grant against the broker and the child
 /// grain's manifest, then mint the child's broker row. Returns the
@@ -206,7 +201,7 @@ pub fn mint_spawn_grant(
         else {
             anyhow::bail!("grant targets slot {:?}, which is not an interface require", g.slot);
         };
-        if PLATFORM_SYNTH_INTERFACES.contains(&interface.as_str()) {
+        if crate::rpc::is_platform_synth(interface) {
             anyhow::bail!(
                 "slot {:?} is platform-synthesized ({interface}); it cannot be \
                  delegated through a SpawnGrant — the child's manifest gets its own",

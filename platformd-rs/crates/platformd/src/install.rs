@@ -465,6 +465,8 @@ pub async fn launch_auto_start_grains(
         }
         // Spawn caps (sibling-scoped to this package).
         grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None)?;
+        // Shelf caps (the owner's home, chained under their root).
+        grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
     }
 
     Ok(launched)
@@ -586,6 +588,52 @@ pub fn grant_spawn_caps(
             parent_id: parent_cap_id.map(|s| s.to_string()),
             logical: Some(logical.clone()),
             display_tag: Some("platform:spawn".into()),
+            offerer_username: None,
+            offer_label: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant Shelf caps for `requires:` entries whose interface is
+/// "shelf.v1". The object_id is the OWNER's user id — the shelf a
+/// grain sees is its owner's home (that's the point: an agent grain
+/// walking "my user's grains"). The grant chains under the owner's
+/// root cap, so suspending the user (or severing this row from the
+/// capabilities tab) kills the grain's shelf access transitively.
+///
+/// Launch-time only: a spawned (subagent) child's owner is a grain,
+/// not a user, and there is no user shelf to point at — do_spawn
+/// deliberately does not call this.
+pub fn grant_shelf_caps(
+    db: &Db,
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+    owner_user_id: &str,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "shelf.v1" {
+            continue;
+        }
+        // Only real users have shelves. A non-user owner (platform
+        // seed, grain-spawned child) leaves the slot ungranted; the
+        // resolver simply won't deliver it.
+        if crate::users::get_user_by_id(db, owner_user_id)?.is_none() {
+            continue;
+        }
+        let root = crate::users::ensure_user_root_cap(db, owner_user_id)?;
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: owner_user_id.into(),
+            rights: vec!["shelf".into()],
+            parent_id: Some(root),
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:shelf".into()),
             offerer_username: None,
             offer_label: None,
         })?;

@@ -408,16 +408,14 @@ async fn route_setup_post(
     resp
 }
 
-// Signup is share-link gated; the route still exists so the form works,
-// but the GET refuses without a valid share-link token. The redeem path
-// lives in slice 9 (share-links port), so for now we just return 400 —
-// the e2e tests that exercise signup don't run yet.
+// Signup is share-link gated. /shared/:token 302s here for logged-out
+// visitors on an allow_signup link; serve the form (it reads ?token=
+// itself and POSTs back to /signup).
 async fn route_signup_get(Query(q): Query<HashMap<String, String>>) -> Response {
-    let _ = q.get("token");
-    err(
-        StatusCode::BAD_REQUEST,
-        "signup link redemption lands in a later slice",
-    )
+    if q.get("token").map(|t| t.is_empty()).unwrap_or(true) {
+        return err(StatusCode::BAD_REQUEST, "signup requires a share-link token");
+    }
+    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], SIGNUP_HTML).into_response()
 }
 
 // /signup POST — full signup-via-share-token flow.
@@ -970,6 +968,109 @@ async fn route_api_instances(
     json(StatusCode::OK, instances_payload(&state, &user))
 }
 
+/// GET /api/shelf — the user's home, projected from the capability
+/// lattice (crate::shelf). The same entries the shelf.v1 cap returns
+/// to grains; this is its HTTP door for the shell. Hidden entries are
+/// included (with `hidden: true`) so the UI can offer un-hide.
+async fn route_api_shelf(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    json(StatusCode::OK, shelf_payload(&state, &user))
+}
+
+/// The /api/shelf view for one user. Shared by the REST handler and
+/// the SSE stream.
+pub(crate) fn shelf_payload(state: &AppState, user: &UserRow) -> serde_json::Value {
+    let entries = match crate::shelf::list_shelf(&state.db, &state.broker, user) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("shelf list for {}: {e:#}", user.id);
+            Vec::new()
+        }
+    };
+    let rows: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "entryId": e.entry_id,
+                "kind": e.kind.as_str(),
+                "refId": e.ref_id,
+                "label": e.label,
+                "appId": e.app_id,
+                "interface": e.interface,
+                "routeHost": e.route_host,
+                "routeUrl": e.route_host.as_ref().map(|h| format!(
+                    "{}://{}.{}/", state.public_scheme, h, state.public_host
+                )),
+                "parentId": e.parent_id,
+                "status": e.status,
+                "ownerId": e.owner_id,
+                "hidden": e.hidden,
+            })
+        })
+        .collect();
+    serde_json::json!({ "entries": rows })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfEntryPatch {
+    /// Present and non-empty → set the label override; present and
+    /// empty → clear it (back to the derived name); absent → leave.
+    label: Option<String>,
+    hidden: Option<bool>,
+}
+
+/// PATCH /api/shelf/:entry_id — presentation state only (label
+/// override, hide/unhide). Authority is untouched: hiding an entry
+/// severs nothing.
+async fn route_api_shelf_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(entry_id): axum::extract::Path<String>,
+    Json(body): Json<ShelfEntryPatch>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (kind, ref_id) = match crate::shelf::parse_entry_id(&entry_id) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let label = body
+        .label
+        .map(|l| { let l = l.trim().to_string(); (!l.is_empty()).then_some(l) });
+    if let Err(e) = crate::shelf::set_entry(&state.db, &user.id, kind, ref_id, label, body.hidden)
+    {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    state.events.send(crate::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfReorderPayload {
+    entry_ids: Vec<String>,
+}
+
+/// POST /api/shelf/reorder — persist an explicit entry order.
+async fn route_api_shelf_reorder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ShelfReorderPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(e) = crate::shelf::reorder(&state.db, &user.id, &body.entry_ids) {
+        return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    state.events.send(crate::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
 /// The /api/instances view for one user: live snapshot rows enriched
 /// with ownership + manifest data, plus tombstones for name
 /// resolution. Shared by the REST handler above and the SSE stream
@@ -1340,21 +1441,7 @@ fn check_launch_allowed(
     user: &crate::users::UserRow,
     package_id: &str,
 ) -> Result<(), Response> {
-    if user.is_admin {
-        return Ok(());
-    }
-    let policy = state
-        .broker
-        .launch_policy(package_id)
-        .unwrap_or_else(|_| "published".into());
-    let allowed = match policy.as_str() {
-        "restricted" => state.broker.may_launch(&user.id, package_id).unwrap_or(false),
-        // published: any signed-in real user. Anonymous principals
-        // (share-link redeemers) reach only the grains shared with
-        // them, not arbitrary new apps.
-        _ => !user.is_anonymous,
-    };
-    if allowed {
+    if crate::shelf::may_launch_package(&state.broker, user, package_id) {
         Ok(())
     } else {
         Err(err(StatusCode::FORBIDDEN, "not authorized to launch this app"))
@@ -1370,193 +1457,30 @@ async fn route_api_apps_launch(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if let Err(resp) = check_launch_allowed(&state, &user, &package_id) {
-        return resp;
-    }
-    let manifest = match crate::rpc::offer::read_manifest_for_package(&state.db, &package_id) {
-        Ok(m) => m,
-        Err(e) => return err(StatusCode::NOT_FOUND, e.to_string()),
-    };
-    // app_dir resolves the package's on-disk artifacts (a grain's sealed
-    // `template/` directory) that create_instance clones from.
-    let app_dir = crate::install::app_dir_for_package(&state.db, &package_id).unwrap_or_default();
-    let pkg = crate::install::InstalledPackage {
-        package_id: package_id.clone(),
-        manifest: manifest.clone(),
-        app_dir,
-        app_dir_rel: String::new(),
-    };
-    let bindings = body.requires_bindings;
-
-    // State templates are package-build artifacts: a grain that declares
-    // `template:` is cloned from the shipped directory at create_instance, so
-    // there is nothing to build here.
-
-    // Launch all auto_start grains + from: wiring + sibling-scoped
-    // spawn caps. Owner = caller.
-    let launched = match crate::install::launch_auto_start_grains(
+    // The one launch pipeline (shelf::spawn_from_package): the same
+    // policy check, ownership grant, wiring, and auto-offers as the
+    // capnp factory.v1 spawn — this handler is just its HTTP door.
+    let launched = match crate::shelf::spawn_from_package(
         &state.db,
         &state.broker,
-        &pkg,
         &state.data_dir,
-        &user.id,
+        state.supervisor_tx.as_ref(),
+        &user,
+        &package_id,
+        body.name.as_deref(),
+        &body.requires_bindings,
+        None,
     )
     .await
     {
         Ok(v) => v,
-        // `{e:#}` keeps the anyhow context chain — `e.to_string()` shows
-        // only the outermost context (e.g. "clone state template ...")
-        // with the root cause stripped.
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return err(status, e.msg);
+        }
     };
-    if launched.is_empty() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "package has no auto_start grains to launch (library package)",
-        );
-    }
-
-    use crate::manifest::Requirement;
-    if launched.len() == 1 {
-        // Single-grain legacy path: ad-hoc requires bindings for the
-        // grain's unbound (no-from:) interface requires.
-        let only = &launched[0];
-        // Honor the caller-supplied display name (the launch dialog's
-        // "display name" field). Multi-grain packages skip this — a
-        // single name across a cluster would be ambiguous. The DB
-        // write lands before the StartInstance below, so the
-        // supervisor reads the chosen name when it pushes the snapshot.
-        if let Some(name) = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Err(e) = crate::install::rename_instance(&state.db, &only.instance.instance_id, name) {
-                tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
-            }
-        }
-        let grain = manifest
-            .grain(&only.grain_id)
-            .expect("launched grain is in manifest");
-        for (logical, req) in &grain.requires {
-            // `many:` slots are legitimately empty at launch (bound
-            // later via powerbox); only singular requires must arrive
-            // bound. Platform-synthesized interfaces (spawn.v1,
-            // schedule.v1, …) are granted by the platform itself at
-            // launch, never bound by the caller.
-            if let Requirement::Interface { interface, from, many: false, .. } = req {
-                let platform_synth = matches!(
-                    interface.as_str(),
-                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
-                );
-                if !platform_synth && from.is_empty() && !bindings.contains_key(logical) {
-                    return err(
-                        StatusCode::BAD_REQUEST,
-                        &format!("requires.{logical} unbound; pass it in requiresBindings"),
-                    );
-                }
-            }
-        }
-        // Auth on bindings: caller must have access to every grain
-        // they bind into (owner OR share-grantee).
-        if !user.is_admin {
-            for (logical, grain_id) in &bindings {
-                let has = crate::owners::check_app_access(&state.broker, &state.db, &user.id, grain_id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !has {
-                    return err(
-                        StatusCode::FORBIDDEN,
-                        &format!("no access to grain bound at requires.{logical}"),
-                    );
-                }
-            }
-        }
-        if let Err(e) = crate::install::grant_bindings(
-            &state.db,
-            &state.broker,
-            &only.instance.instance_id,
-            &manifest,
-            &bindings,
-            Some(&user.id),
-        ) {
-            return err(StatusCode::BAD_REQUEST, e.to_string());
-        }
-    } else if !bindings.is_empty() {
-        // Multi-grain packages wire their grains via `from:`; ad-hoc
-        // bindings would be ambiguous (which grain?).
-        return err(
-            StatusCode::BAD_REQUEST,
-            "this package auto-wires its grains; requiresBindings not accepted",
-        );
-    }
-
-    // Start everything (topological order via the from: grants).
-    if let Some(tx) = &state.supervisor_tx {
-        for lg in &launched {
-            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
-                lg.instance.instance_id.clone(),
-            ));
-        }
-    }
-
-    // Launch-time auto-offers: any grain with `offer_to:` has its
-    // primary interface introduced into the named sibling's
-    // accept_cap.v1, so a bundled agent comes up with its tool caps
-    // already stashed (the chat grain never wires them by hand). Same
-    // machinery as the user-driven powerbox; OfferCap waits for the
-    // target to be Ready before delivering.
-    if let Some(tx) = &state.supervisor_tx {
-        let inst_of = |gid: &str| {
-            launched
-                .iter()
-                .find(|l| l.grain_id == gid)
-                .map(|l| l.instance.instance_id.clone())
-        };
-        for lg in &launched {
-            let Some(grain) = manifest.grain(&lg.grain_id) else { continue };
-            let Some(offer_to) = grain.offer_to.as_ref() else { continue };
-            let target_grain = offer_to.grain();
-            let Some(target_instance) = inst_of(target_grain) else {
-                tracing::warn!(
-                    grain = %lg.grain_id, target = %target_grain,
-                    "offer_to names a grain that wasn't launched; skipping auto-offer"
-                );
-                continue;
-            };
-            let _ = tx.send(crate::state::SupervisorCmd::OfferCap {
-                target: target_instance,
-                source: lg.instance.instance_id.clone(),
-                // None → offer_cap picks the source grain's first
-                // non-acceptCap interface (the tool's interface).
-                interface: None,
-                // Object-form `offer_to: { grain, slot }` binds into
-                // the sibling's `many:` requires slot; the bare form
-                // pins the accept_cap.v1 channel (Some("") = explicit
-                // tools route — manifests never auto-route, so adding
-                // a slot to the target later can't silently reroute
-                // an existing auto-offer).
-                slot: Some(offer_to.slot().unwrap_or("").to_string()),
-                // Label with the grain id — the provider lowers the
-                // label to the tool-name prefix, so a clean token
-                // ("search"/"fetch"/"code") beats the display name
-                // ("Agent (search)") which sanitizes to "Agent__search_".
-                label: Some(lg.grain_id.clone()),
-                // Platform-wired, like the from: cluster grants — no
-                // parent in the sever chain.
-                parent_id: None,
-                // System-driven auto-offer; no per-user identity to
-                // bind. Sentinel-on-the-bridge attribution is fine
-                // for tool grains the agent uses on its own behalf.
-                offerer_username: None,
-                // None → grant the interface's full declared rights, so a
-                // bundled tool (search/fetch/code) comes up fully usable.
-                rights: None,
-                respond: {
-                    let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
-                    tx_r
-                },
-            });
-        }
-    }
-
+    state.events.send(crate::events::BusEvent::Shelf);
     launched_response(&launched, &package_id, &state.public_scheme, &state.public_host)
 }
 
@@ -3784,6 +3708,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/users/:id/avatar", get(route_api_user_avatar_get))
         .route("/api/instances", get(route_api_instances))
+        .route("/api/shelf", get(route_api_shelf))
+        .route("/api/shelf/reorder", post(route_api_shelf_reorder))
+        .route("/api/shelf/:entry_id", axum::routing::patch(route_api_shelf_patch))
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",

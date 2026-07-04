@@ -124,6 +124,11 @@ pub struct Supervisor {
     /// Notified whenever a maintenance hold is released; ensure_running
     /// waiters re-check the hold set on each notification.
     maintenance_released: Notify,
+    /// Sender into the main command loop, installed after the channel
+    /// exists (set_cmd_tx). Platform-served caps that launch instances
+    /// (FactoryImpl) push StartInstance/OfferCap through it — the same
+    /// door the HTTP handlers use.
+    cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>>,
 }
 
 /// What begin_maintenance observed while quiescing — the HTTP layer
@@ -254,11 +259,24 @@ impl Supervisor {
             template_builds: RefCell::new(std::collections::HashSet::new()),
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
+            cmd_tx: RefCell::new(None),
         }
     }
 
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
+    }
+
+    /// Install the command-loop sender (main.rs, right after the
+    /// channel is created). Until then platform caps that need the
+    /// loop degrade gracefully (spawned instances start on first use
+    /// via ensure_running instead of eagerly).
+    pub fn set_cmd_tx(&self, tx: tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>) {
+        *self.cmd_tx.borrow_mut() = Some(tx);
+    }
+
+    pub fn cmd_tx(&self) -> Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>> {
+        self.cmd_tx.borrow().clone()
     }
 
     /// Mark / unmark an instance id as a state-template build (see the
@@ -4065,10 +4083,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 // require declares — never silently hand the grain a
                 // downgraded backend. (Platform-synthesized interfaces
                 // encode scopes, not rights, in rights_json — skip them.)
-                if !matches!(
-                    interface.as_str(),
-                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
-                ) {
+                if !crate::rpc::is_platform_synth(&interface) {
                     let granted: Vec<String> =
                         serde_json::from_str(&cap.rights_json).unwrap_or_default();
                     if let Some(missing) =
@@ -4156,6 +4171,38 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             sessions: self.sup.sessions.clone(),
                             starter: starter.clone(),
                             authority_cap_id: cap.id.clone(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
+                if interface == "shelf.v1" {
+                    use darude_wire::shelf_capnp::shelf;
+                    use capnp::capability::FromClientHook;
+                    // The grant's object_id names WHOSE shelf this is
+                    // (the grain's owner at grant time — see
+                    // install::grant_shelf_caps). The grant chains
+                    // under that user's root cap, so suspension kills
+                    // it transitively.
+                    let client: shelf::Client =
+                        capnp_rpc::new_client(crate::rpc::shelf::ShelfImpl {
+                            ctx: crate::rpc::shelf::ShelfCtx {
+                                db: self.sup.broker.db(),
+                                broker: self.sup.broker.clone(),
+                                sessions: self.sup.sessions.clone(),
+                                starter: starter.clone(),
+                                data_dir: self.sup.data_dir.clone(),
+                                cmd_tx: self.sup.cmd_tx(),
+                                events: self.sup.snapshot.bus().cloned(),
+                                public_scheme: self.sup.public_scheme.clone(),
+                                public_host: self.sup.public_host.clone(),
+                            },
+                            user_id: cap.object_id.clone(),
+                            authority_cap_id: cap.id.clone(),
+                            session_id: format!("owner-session:{}", principal.username),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,

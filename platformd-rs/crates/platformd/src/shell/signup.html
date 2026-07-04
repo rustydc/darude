@@ -50,7 +50,7 @@
       return;
     }
     const j = await r.json();
-    location.href = "/app/" + j.instanceId + "/";
+    location.href = j.routeUrl || "/shell/";
   });
 </script>
 </body>

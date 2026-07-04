@@ -152,8 +152,13 @@ the gVisor tier and receive their authority as bound caps):
 
 - **The shell owns all auth.** Apps have no login pages and see no
   passwords. The shell session cookie never reaches a grain.
-- **Grains are per-user.** Each user gets their own chat grain at signup;
-  providers/enforcers are platform-shared.
+- **Grains are per-user.** Users land on an empty **shelf** — their
+  home, projected live from the capability lattice (grains they hold
+  caps over + factories the launch policy grants them) — and
+  instantiate apps from the catalog's factories (`docs/shelf.md`);
+  providers/enforcers are platform-shared. A grain can hold its
+  owner's shelf as an ordinary cap (`requires: home: shelf.v1`) and
+  walk or spawn from it — agent-instantiates-an-app is one method call.
 - **Per-request identity reaches grains as HTTP headers** injected by the
   `/app/<id>/*` proxy and stripped from any inbound request:
   - `X-Darude-User-Id` — the stable platform user id. (An earlier
