@@ -50,6 +50,17 @@ const TAB_COMPONENTS = {
 
 // Admin-only dashboard tabs (hidden from the nav for non-admins).
 const ADMIN_TABS = ["users", "isolation"];
+// Platform-served interfaces the platform grants at launch; never a
+// slot the launcher fills (mirrors rpc::is_platform_synth server-side).
+const PLATFORM_SYNTH = [
+  "spawn.v1",
+  "schedule.v1",
+  "saver.v1",
+  "deliver.v1",
+  "shelf.v1",
+  "factory.v1",
+  "powerbox_request.v1",
+];
 
 // Fallback poll only — the /api/events SSE stream is what actually
 // drives updates (grain states pushed, apps/membrane bumps). This
@@ -100,6 +111,7 @@ function App() {
   const [shelf, setShelf] = useState([]); // /api/shelf entries: home order, labels, hidden, factories
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
+  const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
   // Optimistic "starting" placeholders, one per in-flight launch. The
   // launch request blocks while any state templates build (the build
   // runs an invisible grain), so no real row exists yet — these give
@@ -197,13 +209,32 @@ function App() {
     setShare((s) => ({ ...s, open: false }));
   }
 
-  async function launch(packageId) {
+  // Unbound singular requires of a package: interface-typed, not
+  // `many:`, no sibling `from:` wiring, not platform-synthesized. These
+  // are the slots the launcher must fill with a grain — the same set
+  // the server would reject the launch for if left empty.
+  function unboundRequires(app) {
+    const req = (app && app.requires) || {};
+    return Object.entries(req)
+      .filter(
+        ([, r]) =>
+          r &&
+          r.interface &&
+          !r.many &&
+          !(r.from && r.from.length) &&
+          !PLATFORM_SYNTH.includes(r.interface),
+      )
+      .map(([logical, r]) => ({ logical, interface: r.interface }));
+  }
+
+  async function doLaunch(packageId, bindings) {
     const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
     const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
     setLaunching((l) => [...l, ph]);
     try {
-      const r = await post(`/api/apps/${packageId}/launch`);
+      const body = bindings ? { requiresBindings: bindings } : {};
+      const r = await post(`/api/apps/${packageId}/launch`, body);
       if (!r.ok) {
         alert(r.data.error || "launch failed");
         return;
@@ -214,6 +245,20 @@ function App() {
       else goTab("instances");
     } finally {
       setLaunching((l) => l.filter((p) => p.key !== ph.key));
+    }
+  }
+
+  async function launch(packageId) {
+    const app = apps.find((a) => a.id === packageId);
+    const slots = unboundRequires(app);
+    // Fully-wired package (no slots to fill): launch straight away.
+    // Otherwise open the binding dialog so the user picks a grain for
+    // each slot before the launch — the pre-launch half of the powerbox
+    // story (the runtime half is a grain's powerbox_request).
+    if (slots.length === 0) {
+      await doLaunch(packageId, null);
+    } else {
+      setLaunchDialog({ packageId, app, slots });
     }
   }
 
@@ -386,7 +431,62 @@ function App() {
         setTick((t) => t + 1);
       }}
     />
+    <${LaunchDialog}
+      dialog=${launchDialog}
+      grains=${grains}
+      onClose=${() => setLaunchDialog(null)}
+      onLaunch=${(bindings) => {
+        const pkg = launchDialog.packageId;
+        setLaunchDialog(null);
+        doLaunch(pkg, bindings);
+      }}
+    />
   <//>`;
+}
+
+// Pre-launch binding picker: for each unbound singular require of the
+// package, the user picks one of their grains that provides the
+// interface. This is the launch-time face of the powerbox — a cap is
+// wired before the grain boots, rather than requested after.
+function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
+  const ref = useRef(null);
+  const [picks, setPicks] = useState({});
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (dialog && !d.open) {
+      setPicks({});
+      d.showModal();
+    } else if (!dialog && d.open) {
+      d.close();
+    }
+  }, [dialog && dialog.packageId]);
+  const candidatesFor = (iface) =>
+    (grains || []).filter((g) => !g.deleted && (g.provides || []).includes(iface));
+  const slots = (dialog && dialog.slots) || [];
+  const ready = slots.length > 0 && slots.every((s) => picks[s.logical]);
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    <h3>launch ${dialog ? (dialog.app ? dialog.app.name : dialog.packageId) : ""}</h3>
+    <p class="status">This app needs a capability for each slot below. Pick one of your grains that provides it.</p>
+    ${slots.map((s) => {
+      const cands = candidatesFor(s.interface);
+      return html`<div key=${s.logical}>
+        <label>${s.logical} <span class="status">(${s.interface})</span></label>
+        ${cands.length
+          ? html`<select
+              value=${picks[s.logical] || ""}
+              onChange=${(e) => setPicks({ ...picks, [s.logical]: e.target.value })}>
+              <option value="">choose a grain…</option>
+              ${cands.map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+            </select>`
+          : html`<div class="status">no grain of yours provides ${s.interface} — launch one first</div>`}
+      </div>`;
+    })}
+    <div class="row">
+      <button onClick=${onClose}>cancel</button>
+      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks)}>launch</button>
+    </div>
+  </div></dialog>`;
 }
 
 // --- sidebar ----------------------------------------------------------
@@ -923,9 +1023,26 @@ function GrainFrame({ inst }) {
 
 function Nav({ me, active, onTab }) {
   const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => !ADMIN_TABS.includes(t));
+  // Pending-consent badge on the powerbox tab: a grain waiting on the
+  // owner's decision should be visible without opening the tab.
+  const [pending, setPending] = useState(0);
+  useEffect(() => {
+    const load = () =>
+      getJson("/api/powerbox/requests")
+        .then((r) => setPending((r.requests || []).length))
+        .catch(() => {});
+    load();
+    const es = new EventSource("/api/events");
+    es.addEventListener("powerbox", load);
+    return () => es.close();
+  }, []);
   return html`<nav id="nav">
     ${tabs.map(
-      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}>${t}</a>`,
+      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}
+        >${t}${t === "powerbox" && pending > 0
+          ? html`<span class="nav-badge">${pending}</span>`
+          : null}</a
+      >`,
     )}
   </nav>`;
 }

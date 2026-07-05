@@ -4179,6 +4179,24 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
+                if interface == "powerbox_request.v1" {
+                    use darude_wire::powerbox_request_capnp::powerbox_request;
+                    use capnp::capability::FromClientHook;
+                    let client: powerbox_request::Client =
+                        capnp_rpc::new_client(crate::rpc::powerbox::PowerboxRequestImpl {
+                            db: self.sup.broker.db(),
+                            broker: self.sup.broker.clone(),
+                            instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                            events: self.sup.snapshot.bus().cloned(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
                 if interface == "shelf.v1" {
                     use darude_wire::shelf_capnp::shelf;
                     use capnp::capability::FromClientHook;

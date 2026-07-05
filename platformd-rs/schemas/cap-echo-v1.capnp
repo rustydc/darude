@@ -46,4 +46,17 @@ interface CapEcho {
   # instance owned by this grain's OWNER (the shelf's user) — the
   # agent-instantiates-an-app flow.
   shelfSpawn @5 (appId :Text, name :Text) -> (instanceId :Text);
+
+  # File a powerbox consent request for `interface` through the shelf's
+  # owner (via the powerbox_request.v1 cap delivered at handshake).
+  # Returns the request id. Exercises the grain-side ASK path — the
+  # owner then approves in the shell (or the e2e does via HTTP), and
+  # the granted cap lands on this grain's accept_cap.v1 channel below.
+  requestCap @6 (interface :Text, reason :Text, label :Text) -> (requestId :Text);
+
+  # How many caps this grain has received on its accept_cap.v1 channel
+  # (via approved powerbox requests or user-driven offers). Lets the
+  # e2e assert delivery landed after approval, and that a denied
+  # request delivers nothing.
+  receivedCount @7 () -> (count :UInt32);
 }

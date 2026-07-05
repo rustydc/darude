@@ -467,6 +467,8 @@ pub async fn launch_auto_start_grains(
         grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None)?;
         // Shelf caps (the owner's home, chained under their root).
         grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
+        // Powerbox-request caps (the consent flow's grain-side door).
+        grant_powerbox_caps(broker, my_instance, grain)?;
     }
 
     Ok(launched)
@@ -634,6 +636,39 @@ pub fn grant_shelf_caps(
             parent_id: Some(root),
             logical: Some(logical.clone()),
             display_tag: Some("platform:shelf".into()),
+            offerer_username: None,
+            offer_label: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant PowerboxRequest caps for `requires:` entries whose
+/// interface is "powerbox_request.v1". Self-referenced like spawn caps
+/// (platform-vended, no upstream grain); parentless at launch, so the
+/// grain's ability to ASK is severable on its own without touching
+/// anything else. Requests are decided by whoever owns the instance at
+/// decision time — ownership is resolved then, not captured here.
+pub fn grant_powerbox_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "powerbox_request.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: instance_id.into(),
+            rights: vec!["request".into()],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:powerbox".into()),
             offerer_username: None,
             offer_label: None,
         })?;

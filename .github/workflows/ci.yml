@@ -177,6 +177,11 @@ jobs:
       # reshaping the recipient's shelf. Imaged cap-echo, path-routed.
       - name: e2e — shelf + factory (home projection)
         run: bash scripts/e2e-shelf-rs.sh
+      # Powerbox consent: a grain requests a cap it wasn't wired with,
+      # the owner approves, the offer machinery delivers it, and a
+      # source-access sever cuts the introduction transitively.
+      - name: e2e — powerbox consent (request → approve → sever)
+        run: bash scripts/e2e-powerbox-rs.sh
       # The agent-coding workspace story (agent principal + forgejo +
       # workspace + attenuated reviewer delegation). Self-skips here: the
       # forgejo/workspace image artifacts aren't staged in this job (they

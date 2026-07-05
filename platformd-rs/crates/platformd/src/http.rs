@@ -2757,6 +2757,12 @@ async fn route_api_capabilities(
                 "display_tag": c.display_tag,
                 "created_at": c.created_at,
                 "revoked_at": c.revoked_at,
+                // Effective severed state: this row's own revoke OR any
+                // ancestor's (transitive sever is computed by walking
+                // the parent chain, never written to descendant rows).
+                // Lets the capabilities tab dim transitively-dead caps,
+                // not just directly-revoked ones.
+                "severed": state.broker.is_severed(&c.id),
             })
         })
         .collect();
@@ -3381,6 +3387,169 @@ async fn route_api_powerbox_offer(
     }
 }
 
+/// GET /api/powerbox/requests — the consent queue: pending requests
+/// from grains the caller OWNS (admins see all). Each row is enriched
+/// with the requesting grain's display name for the consent card.
+async fn route_api_powerbox_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let decider = if user.is_admin { None } else { Some(user.id.as_str()) };
+    let rows = match crate::powerbox::list_pending(&state.db, decider) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    let name_of = |iid: &str| -> Option<String> {
+        state.db.with(|c| {
+            c.query_row(
+                "SELECT name FROM app_instances WHERE id = ?1",
+                rusqlite::params![iid],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+    };
+    let out: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "instanceId": r.instance_id,
+                "instanceName": name_of(&r.instance_id),
+                "interface": r.interface,
+                "reason": r.reason,
+                "label": r.label,
+                "slot": r.slot,
+                "createdAt": r.created_at,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "requests": out }))
+}
+
+#[derive(serde::Deserialize)]
+struct PowerboxApprovePayload {
+    /// The grain the decider picked to satisfy the request.
+    source: String,
+    /// Optional attenuation — a subset of the interface's declared
+    /// rights. None grants the full declared set (offer_cap's default).
+    #[serde(default)]
+    rights: Option<Vec<String>>,
+}
+
+/// POST /api/powerbox/requests/:id/approve — consent. Approval IS a
+/// powerbox offer: the same validations, the same broker grant chained
+/// under the decider's own access to the source (revoking their access
+/// severs the introduction transitively), the same caretaker-wrapped
+/// delivery + replay. The request row just records the decision.
+async fn route_api_powerbox_request_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(request_id): axum::extract::Path<String>,
+    Json(body): Json<PowerboxApprovePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Some(req) = crate::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "no such request");
+    };
+    if req.status != "pending" {
+        return err(StatusCode::BAD_REQUEST, "request already resolved");
+    }
+    if !user.is_admin && !crate::powerbox::may_decide(&state.db, &user.id, &req) {
+        return err(StatusCode::FORBIDDEN, "only the requesting grain's owner decides");
+    }
+    // The decider must hold the source; the introduction chains under
+    // that access. Same rule as the user-driven offer door.
+    let source_access =
+        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
+            .ok()
+            .flatten();
+    if source_access.is_none() && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "no access to source grain");
+    }
+    // The source must actually provide what was asked for — checked
+    // here for a clean 400 (offer_cap would fail later anyway).
+    let provides = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.source)
+        .ok()
+        .map(|(m, gid)| {
+            m.grain(&gid)
+                .map(|g| g.provides.iter().any(|p| p.interface == req.interface))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !provides {
+        return err(
+            StatusCode::BAD_REQUEST,
+            &format!("source does not provide {}", req.interface),
+        );
+    }
+    let parent_id = source_access.and_then(|g| g.cap_id);
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(crate::state::SupervisorCmd::OfferCap {
+            target: req.instance_id.clone(),
+            source: body.source.clone(),
+            interface: Some(req.interface.clone()),
+            // Empty = the accept_cap channel; a named slot was
+            // validated against the grain's manifest when filed.
+            slot: Some(req.slot.clone()),
+            label: Some(req.label.clone()),
+            parent_id,
+            offerer_username: Some(user.handle.clone()),
+            rights: body.rights,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => return err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+    if let Err(e) =
+        crate::powerbox::resolve_request(&state.db, &request_id, true, Some(&body.source), &user.id)
+    {
+        // The offer landed but the row race-resolved — surface it.
+        return err(StatusCode::CONFLICT, format!("{e:#}"));
+    }
+    state.events.send(crate::events::BusEvent::Powerbox);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+/// POST /api/powerbox/requests/:id/deny — record refusal. Grants
+/// nothing, severs nothing; the grain may ask again (a fresh row).
+async fn route_api_powerbox_request_deny(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(request_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Some(req) = crate::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "no such request");
+    };
+    if !user.is_admin && !crate::powerbox::may_decide(&state.db, &user.id, &req) {
+        return err(StatusCode::FORBIDDEN, "only the requesting grain's owner decides");
+    }
+    if let Err(e) = crate::powerbox::resolve_request(&state.db, &request_id, false, None, &user.id)
+    {
+        return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    state.events.send(crate::events::BusEvent::Powerbox);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
 /// GET /api/grain/{id}/methods — the introspectable interfaces+methods
 /// of a grain the user can access, each method carrying its param JSON
 /// Schema (the console's form descriptor). Read-only; gated on access.
@@ -3794,6 +3963,15 @@ pub fn build_router(state: AppState) -> Router {
         // Powerbox-offer: the receiver-grain's frontend POSTs here
         // when the user picks a source grain to introduce.
         .route("/api/powerbox/offer", post(route_api_powerbox_offer))
+        .route("/api/powerbox/requests", get(route_api_powerbox_requests))
+        .route(
+            "/api/powerbox/requests/:request_id/approve",
+            post(route_api_powerbox_request_approve),
+        )
+        .route(
+            "/api/powerbox/requests/:request_id/deny",
+            post(route_api_powerbox_request_deny),
+        )
         // Console: introspect a grain's methods + invoke one live.
         .route("/api/grain/:id/methods", get(route_api_grain_methods))
         .route("/api/grain/:id/invoke", post(route_api_grain_invoke))

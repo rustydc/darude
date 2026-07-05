@@ -38,6 +38,9 @@ pub mod schedule_v1_capnp {
 pub mod shelf_capnp {
     include!(concat!(env!("OUT_DIR"), "/shelf_capnp.rs"));
 }
+pub mod powerbox_request_capnp {
+    include!(concat!(env!("OUT_DIR"), "/powerbox_request_capnp.rs"));
+}
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
@@ -111,6 +114,8 @@ pub const SCHEDULE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/schedule-v1.schema.bin"));
 pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
+pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
 pub const PERSISTENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
 pub const RESTORABLE_SCHEMA: &[u8] =
@@ -194,6 +199,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("subagent_mgr.v1", subagent_capnp::subagent_mgr::Client, SUBAGENT_SCHEMA);
         compiled!("shelf.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
         compiled!("factory.v1", shelf_capnp::factory::Client, SHELF_SCHEMA);
+        compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
         m
     })
 }
@@ -237,6 +243,8 @@ const PLATFORM_SEEDED: &[&str] = &[
     // (shelf entries), so the platform must name and describe them.
     "shelf.v1",
     "factory.v1",
+    // The consent flow's grain-side door; platform-served.
+    "powerbox_request.v1",
 ];
 
 struct Registry {

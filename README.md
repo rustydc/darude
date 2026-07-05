@@ -188,6 +188,14 @@ the gVisor tier and receive their authority as bound caps):
   sharer's access severs everything they passed on, at any depth. Sever
   it from the shell's capabilities tab and the next request fails — the
   same broker machinery as app-to-app caps.
+- **Asking is a capability, too** (`docs/powerbox.md`). A grain that
+  wasn't wired with some interface can *request* it
+  (`powerbox_request.v1`): it names an interface, never a source, and
+  its owner approves in the shell. Approval runs the ordinary powerbox
+  offer — a broker grant chained under the approver's own access,
+  caretaker-wrapped, replayed on restart — so consent is asynchronous
+  and the granted cap is as severable as any share. The launch dialog
+  is the same idea before boot: pick a grain for each unbound slot.
 - **Agent service accounts.** An agent is a principal in the same users
   table (`kind: agent`), shareable by handle through the *same* share
   endpoint as a human. The structural difference is the rooting rule:

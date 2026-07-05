@@ -16,6 +16,7 @@ pub mod http;
 pub mod install;
 pub mod manifest;
 pub mod owners;
+pub mod powerbox;
 pub mod rpc;
 pub mod share_links;
 pub mod shelf;

@@ -51,6 +51,9 @@ pub enum BusEvent {
     /// Shelf presentation state changed (pin/label/hide/reorder, or a
     /// factory spawn added an entry) — the /api/shelf view is stale.
     Shelf,
+    /// The powerbox consent queue moved (a grain filed a request, or a
+    /// decision landed) — the /api/powerbox/requests view is stale.
+    Powerbox,
 }
 
 #[derive(Clone)]
@@ -160,6 +163,7 @@ struct Dirty {
     apps: bool,
     membrane: bool,
     shelf: bool,
+    powerbox: bool,
     log: bool,
 }
 
@@ -170,6 +174,7 @@ impl Dirty {
             BusEvent::Apps => self.apps = true,
             BusEvent::Membrane => self.membrane = true,
             BusEvent::Shelf => self.shelf = true,
+            BusEvent::Powerbox => self.powerbox = true,
             BusEvent::Log(id) => {
                 if log_target == Some(id.as_str()) {
                     self.log = true;
@@ -182,6 +187,7 @@ impl Dirty {
         self.apps = true;
         self.membrane = true;
         self.shelf = true;
+        self.powerbox = true;
         self.log = true;
     }
 }
@@ -253,6 +259,9 @@ async fn drive(mut c: SseConn) -> Option<(Result<Event, Infallible>, SseConn)> {
         }
         if dirty.shelf {
             c.queue.push_back(Event::default().event("shelf").data("{}"));
+        }
+        if dirty.powerbox {
+            c.queue.push_back(Event::default().event("powerbox").data("{}"));
         }
         if dirty.log {
             c.push_log().await;

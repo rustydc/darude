@@ -14,6 +14,7 @@ pub mod console;
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
+pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
 pub mod shelf;
@@ -31,7 +32,13 @@ pub mod triggers;
 pub fn is_platform_synth(interface: &str) -> bool {
     matches!(
         interface,
-        "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1" | "shelf.v1" | "factory.v1"
+        "spawn.v1"
+            | "schedule.v1"
+            | "saver.v1"
+            | "deliver.v1"
+            | "shelf.v1"
+            | "factory.v1"
+            | "powerbox_request.v1"
     )
 }
 

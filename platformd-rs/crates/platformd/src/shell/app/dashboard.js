@@ -344,13 +344,15 @@ export function CapabilitiesTab() {
               <td>${c.rights_json}</td>
               <td>${c.revoked_at
                 ? html`<${Pill} kind="revoked" />`
-                : html`<${Pill} kind="alive" />`}</td>
+                : c.severed
+                  ? html`<${Pill} kind="revoked">severed<//>`
+                  : html`<${Pill} kind="alive" />`}</td>
               <td>
                 <div class="row-actions">
                   ${hasDescendants
                     ? html`<button onClick=${() => setSubtreeRoot(c.id)}>subtree</button>`
                     : null}
-                  ${c.revoked_at
+                  ${c.revoked_at || c.severed
                     ? null
                     : html`<button
                         class="danger"
@@ -578,6 +580,7 @@ export function PowerboxTab() {
   }
 
   return html`<section>
+    <${ConsentRequests} sources=${sources} />
     <h2>powerbox — hand caps between grains</h2>
     <p class="status">
       Pick a target (a grain that advertises <code>accept_cap.v1</code> — e.g.
@@ -642,6 +645,95 @@ export function PowerboxTab() {
       <div class="status" style="margin-top:8px">${hint || result}</div>
     </div>
   </section>`;
+}
+
+// The consent queue: grains asking for a capability they were never
+// wired with (powerbox_request.v1). The owner picks a source grain that
+// provides the requested interface and approves — which runs the exact
+// same offer as the manual form below — or denies. `sources` is the
+// PowerboxTab's already-built list of {value:"id|iface", label, rights}.
+function ConsentRequests({ sources }) {
+  const [reqs, setReqs] = useState([]);
+  const [busy, setBusy] = useState("");
+  const [msg, setMsg] = useState("");
+
+  async function reload() {
+    try {
+      const r = await getJson("/api/powerbox/requests");
+      setReqs(r.requests || []);
+    } catch {
+      /* keep last */
+    }
+  }
+  useEffect(() => {
+    reload();
+    const es = new EventSource("/api/events");
+    es.addEventListener("powerbox", reload);
+    return () => es.close();
+  }, []);
+
+  if (!reqs.length) return null;
+
+  async function decide(req, sourceValue) {
+    setBusy(req.id);
+    setMsg("");
+    try {
+      if (sourceValue === "__deny__") {
+        const r = await fetch(`/api/powerbox/requests/${req.id}/deny`, { method: "POST" });
+        setMsg(r.ok ? `denied ${req.label}` : `failed: ${await r.text()}`);
+      } else {
+        const src = sourceValue.split("|")[0];
+        const r = await fetch(`/api/powerbox/requests/${req.id}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ source: src }),
+        });
+        setMsg(r.ok ? `approved ${req.label}` : `failed: ${await r.text()}`);
+      }
+      await reload();
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return html`<div class="consent-requests">
+    <h2>pending requests (${reqs.length})</h2>
+    <p class="status">
+      A grain is asking for a capability it wasn't wired with. Pick a grain of
+      yours that provides the interface to grant it — that runs the same offer
+      as the form below, chained under your own access — or deny.
+    </p>
+    ${reqs.map((req) => {
+      // Sources that actually provide the requested interface.
+      const options = sources.filter((s) => s.value.split("|")[1] === req.interface);
+      return html`<div class="consent-card" key=${req.id}>
+        <div class="consent-head">
+          <strong>${req.instanceName || short(req.instanceId)}</strong>
+          wants <code>${req.interface}</code>
+          ${req.slot ? html` for slot <code>${req.slot}</code>` : null}
+          as <em>${req.label}</em>
+        </div>
+        ${req.reason ? html`<div class="consent-reason">“${req.reason}”</div>` : null}
+        <div class="consent-actions">
+          ${options.length
+            ? html`<select
+                disabled=${busy === req.id}
+                onChange=${(e) => e.target.value && decide(req, e.target.value)}>
+                <option value="">grant from…</option>
+                ${options.map(
+                  (s) => html`<option key=${s.value} value=${s.value}>${s.label}</option>`,
+                )}
+              </select>`
+            : html`<span class="status">you own no grain providing ${req.interface}</span>`}
+          <button
+            class="danger"
+            disabled=${busy === req.id}
+            onClick=${() => decide(req, "__deny__")}>deny</button>
+        </div>
+      </div>`;
+    })}
+    ${msg ? html`<div class="status">${msg}</div>` : null}
+  </div>`;
 }
 
 // --- agents (service accounts) -----------------------------------------
