@@ -35,8 +35,10 @@ pub mod miniflux_v1_capnp {
 use miniflux_v1_capnp::miniflux_v1;
 const MINIFLUX_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/miniflux-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use serde::Deserialize;
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::time::Duration;
 
 const MINIFLUX_BASE: &str = "http://127.0.0.1:8080";
 const AUTH_HEADER: &str = "X-Darude-Username";
@@ -45,6 +47,11 @@ const AUTH_HEADER: &str = "X-Darude-Username";
 // by DARUDE_PROXY_USER. Carries no platform identity.
 const PINNED_ACCOUNT: &str = "miniflux";
 const DEFAULT_LIMIT: u32 = 100;
+/// How often the durable-watch poller checks for changed entries while
+/// the grain is awake (feed content moves slowly; loopback poll is cheap).
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Max entries fetched per changesSince / per watch poll.
+const CHANGES_LIMIT: u32 = 100;
 
 struct Inner {
     http: reqwest::Client,
@@ -71,7 +78,18 @@ struct MinifluxBridge {
     inner: Rc<Inner>,
     account: String,
     can_write: bool,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop. The grain is one pinned account, so a watch needs no per-watch
+/// probe context — the scope is empty.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {}
 
 impl MinifluxBridge {
     /// Reject a mutating call made through a read-only cap. Returns the
@@ -422,6 +440,120 @@ impl miniflux_v1::Server for MinifluxBridge {
             .await
         })
     }
+
+    fn changes_since(
+        &mut self,
+        params: miniflux_v1::ChangesSinceParams,
+        mut results: miniflux_v1::ChangesSinceResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let since = req.get_since_millis();
+        let limit = match req.get_limit() {
+            0 => CHANGES_LIMIT,
+            n => n.min(CHANGES_LIMIT),
+        };
+        let inner = self.inner.clone();
+        let principal = self.account.clone();
+        Promise::from_future(async move {
+            let (entries, next) = fetch_changes(&inner, &principal, since, limit).await?;
+            let mut out = results.get().init_resp();
+            {
+                let mut list = out.reborrow().init_entries(entries.len() as u32);
+                for (i, e) in entries.iter().enumerate() {
+                    write_entry(e, list.reborrow().get(i as u32));
+                }
+            }
+            out.set_next_cursor(next);
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        params: miniflux_v1::WatchParams,
+        mut results: miniflux_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let (since, notify_hook) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let since = req.get_since_millis();
+            let hook = req
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((since, hook))
+        })());
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let cursor = if since > 0 { since } else { now_millis() };
+            let tok = watches.register(notify_hook, WatchScope::default(), cursor).await?;
+            let watch_cap: miniflux_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl miniflux_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: miniflux_v1::watch::StopParams,
+        _results: miniflux_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+/// Pure core of changesSince: keep entries whose changed_at is after
+/// `since`, oldest-first, and compute the next cursor (max changed_at, or
+/// `since` when nothing is newer). Miniflux's `changed_after` filter is
+/// second-granular, so this re-filters at millis precision client-side —
+/// delivery stays at-least-once across the truncation.
+fn parse_changes(entries: Vec<WireEntry>, since: i64) -> (Vec<WireEntry>, i64) {
+    let mut kept: Vec<WireEntry> = entries
+        .into_iter()
+        .filter(|e| parse_rfc3339_millis(&e.changed_at) > since)
+        .collect();
+    kept.sort_by_key(|e| parse_rfc3339_millis(&e.changed_at));
+    let next = kept
+        .last()
+        .map(|e| parse_rfc3339_millis(&e.changed_at))
+        .unwrap_or(since);
+    (kept, next)
+}
+
+/// Fetch the entries changed since `since` (unix millis). Uses Miniflux's
+/// `changed_after` filter (unix seconds, floored — the client-side
+/// re-filter in parse_changes restores millis precision).
+async fn fetch_changes(
+    inner: &Inner,
+    principal: &str,
+    since: i64,
+    limit: u32,
+) -> Result<(Vec<WireEntry>, i64), capnp::Error> {
+    let after_secs = (since / 1000).max(0);
+    let url = format!(
+        "{MINIFLUX_BASE}/v1/entries?changed_after={after_secs}&limit={limit}&order=changed_at&direction=asc"
+    );
+    let resp: WireEntriesResponse =
+        MinifluxBridge::get_json(inner, principal, url, "changesSince").await?;
+    Ok(parse_changes(resp.entries, since))
 }
 
 /// A bodyless PUT carrying just the principal header — Miniflux's
@@ -514,6 +646,8 @@ struct WireEntry {
     #[serde(default)]
     published_at: String,
     #[serde(default)]
+    changed_at: String,
+    #[serde(default)]
     status: String,
     #[serde(default)]
     starred: bool,
@@ -554,6 +688,7 @@ fn write_entry(src: &WireEntry, mut dest: miniflux_v1::entry::Builder) {
     dest.set_author(&src.author);
     dest.set_content(&src.content);
     dest.set_published_at(parse_rfc3339_millis(&src.published_at));
+    dest.set_changed_at(parse_rfc3339_millis(&src.changed_at));
     dest.set_status(&src.status);
     dest.set_starred(src.starred);
     dest.set_reading_time(src.reading_time);
@@ -620,10 +755,35 @@ fn main() -> Result<()> {
         // grain; every session acts on the grain's one feed list, and
         // per-cap authority is the read/write distinction below, not a
         // separate identity.
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller probes the
+        // changed_after feed and fires on a cursor advance. (Miniflux polls
+        // feeds only while awake — see the schema note on `watch`.)
+        let watches: Watches =
+            WatchSet::load("miniflux.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                POLL_INTERVAL,
+                move |_scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let (entries, next) =
+                            fetch_changes(&inner, PINNED_ACCOUNT, cursor, CHANGES_LIMIT)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                        Ok((!entries.is_empty() && next > cursor).then(|| Hit::cursor(next)))
+                    }
+                },
+            ));
+        }
+
         tracing::info!(account = PINNED_ACCOUNT, "miniflux-bridge: ready");
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
                     // Mutating methods require an explicit `write` right;
                     // a `read`-only cap gets a read-only view. "owner"
@@ -632,10 +792,16 @@ fn main() -> Result<()> {
                         .rights
                         .iter()
                         .any(|r| r == "write" || r == "owner");
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let bridge = MinifluxBridge {
                         inner: inner.clone(),
                         account: PINNED_ACCOUNT.to_string(),
                         can_write,
+                        watches: watches.clone(),
                     };
                     let cap: miniflux_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -645,11 +811,39 @@ fn main() -> Result<()> {
                         MINIFLUX_V1_SCHEMA.to_vec(),
                     ))
                 })
-            });
+            })
+        };
         serve_sessions(factory)
             .await
             .map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn we(id: i64, changed_at: &str) -> WireEntry {
+        WireEntry { id, changed_at: changed_at.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn parse_changes_filters_orders_and_cursors() {
+        let entries = vec![
+            we(3, "2024-01-01T00:00:30Z"),
+            we(1, "2024-01-01T00:00:05Z"), // at cursor boundary: excluded
+            we(2, "2024-01-01T00:00:20Z"),
+        ];
+        let since = parse_rfc3339_millis("2024-01-01T00:00:05Z");
+        let (changes, next) = parse_changes(entries, since);
+        let ids: Vec<i64> = changes.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [2, 3]); // oldest-first, boundary excluded
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30Z"));
+        // Nothing newer -> cursor held, no changes.
+        let (none, n2) = parse_changes(vec![], next);
+        assert!(none.is_empty());
+        assert_eq!(n2, next);
+    }
 }

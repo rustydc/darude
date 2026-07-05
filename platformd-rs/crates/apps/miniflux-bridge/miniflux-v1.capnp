@@ -74,6 +74,51 @@ interface MinifluxV1 {
   # Toggle the starred/bookmarked flag on one entry.
   toggleBookmark @10 (id :Int64) -> ();
 
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Idempotent drain: entries whose `changedAt` is after the cursor
+  # (unix millis), oldest-first — new entries from feed polls plus
+  # read/star transitions. The Sink calls this after a `watch`
+  # notification to learn WHAT changed (the notification carries only
+  # the cursor). Maps onto /v1/entries?changed_after=…. (require: read)
+  changesSince @11 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it (with a cursor) on each
+  # coalesced change, waking the caller per that policy. Returns a
+  # `Watch` to stop. NOTE: miniflux polls feeds only while this grain is
+  # awake, so a hibernated reader detects new entries on its next wake —
+  # pair a watch with a schedule.v1 wake (or UI traffic) for freshness.
+  watch @12 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;  # exclusive cursor; 0 = from the beginning
+    limit @1 :UInt32;       # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    entries @0 :List(Entry);
+    # Pass back as the next `sinceMillis` (max changedAt seen, or the
+    # request cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+    sinceMillis @1 :Int64;  # starting cursor; 0 = changes from now
+  }
+
   # === Types ===
 
   struct CreateFeedRequest {
@@ -143,6 +188,9 @@ interface MinifluxV1 {
     starred @9 :Bool;
     # Miniflux's estimated reading time in minutes.
     readingTime @10 :Int32;
+    # Last state change (new, read/unread, star) — unix millis. The
+    # changesSince cursor field.
+    changedAt @11 :Int64;
   }
 
   struct Category {

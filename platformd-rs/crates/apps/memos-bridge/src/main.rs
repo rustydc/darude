@@ -23,11 +23,8 @@ pub mod memos_v1_capnp {
 use memos_v1_capnp::memos_v1;
 const MEMOS_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/memos-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_wire::persistent_capnp::persistent;
-use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -53,33 +50,15 @@ impl Inner {
     }
 }
 
-/// Live durable subscriptions, keyed by the saved Trigger's SturdyRef token.
-/// Shared by the session factory (adds/arms watches) and the background poller
-/// (fires them). Mirrors outline-bridge.
-type Watches = Rc<RefCell<HashMap<String, ActiveWatch>>>;
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop; this scope is the app-specific probe context per watch.
+type Watches = WatchSet<WatchScope>;
 
-/// One durable subscription. `fire` is the Trigger to call on a change: the
-/// captured live wrapper at watch() time, upgraded to the re-vended durable
-/// wrapper at the next handshake; `None` until a handshake re-arms a watch
-/// loaded from disk after a restart.
-struct ActiveWatch {
-    token: String,
-    include_others: bool,
-    cursor: i64,
-    fire: Option<trigger::Client>,
-    principal: String,
-    permissions: String,
-}
-
-/// On-disk form (no live caps — re-vended at handshake), persisted to
-/// `$DARUDE_STATE_DIR/run/watches.json` so a watch survives hibernation.
 #[derive(Serialize, Deserialize, Clone)]
-struct WatchRow {
-    token: String,
+struct WatchScope {
     #[serde(default)]
     include_others: bool,
-    #[serde(default)]
-    cursor: i64,
     #[serde(default)]
     principal: String,
     #[serde(default)]
@@ -97,8 +76,6 @@ struct MemosBridge {
     permissions: String,
     /// Shared durable-subscription registry (process-global).
     watches: Watches,
-    /// `$DARUDE_STATE_DIR/run` — where watches.json lives.
-    run_dir: Rc<std::path::PathBuf>,
 }
 
 impl memos_v1::Server for MemosBridge {
@@ -377,42 +354,25 @@ impl memos_v1::Server for MemosBridge {
             let include_others = req.get_include_others();
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<persistent::Client>()?
+                .get_as_capability::<darude_runtime::persistent::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((since, include_others, hook))
         })());
-        let principal = self.principal.clone();
-        let permissions = self.permissions.clone();
+        let scope = WatchScope {
+            include_others,
+            principal: self.principal.clone(),
+            permissions: self.permissions.clone(),
+        };
         let watches = self.watches.clone();
-        let run_dir = self.run_dir.clone();
         Promise::from_future(async move {
-            // Save the captured Trigger -> a durable token (the caretaker
-            // forwards save() to the Sink, which returns its wakeup policy).
-            let pclient: persistent::Client = FromClientHook::new(notify_hook.add_ref());
-            let saved = pclient.save_request().send().promise.await?;
-            let tok = std::str::from_utf8(saved.get()?.get_token()?)
-                .map_err(|e| capnp::Error::failed(format!("watch: token not utf8: {e}")))?
-                .to_string();
-            // Live captured wrapper fires while the Sink is awake; the next
-            // handshake upgrades `fire` to the durable wrapper from ctx.restored.
-            let fire: trigger::Client = FromClientHook::new(notify_hook);
-            watches.borrow_mut().insert(
-                tok.clone(),
-                ActiveWatch {
-                    token: tok.clone(),
-                    include_others,
-                    cursor: if since > 0 { since } else { now_millis() },
-                    fire: Some(fire),
-                    principal,
-                    permissions,
-                },
-            );
-            persist_watches(&run_dir, &watches);
-            let watch_cap: memos_v1::watch::Client = capnp_rpc::new_client(WatchImpl {
-                token: tok,
-                watches,
-                run_dir,
-            });
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let cursor = if since > 0 { since } else { now_millis() };
+            let tok = watches.register(notify_hook, scope, cursor).await?;
+            let watch_cap: memos_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
             results.get().set_watch(watch_cap);
             Ok(())
         })
@@ -424,7 +384,6 @@ impl memos_v1::Server for MemosBridge {
 struct WatchImpl {
     token: String,
     watches: Watches,
-    run_dir: Rc<std::path::PathBuf>,
 }
 
 impl memos_v1::watch::Server for WatchImpl {
@@ -433,19 +392,10 @@ impl memos_v1::watch::Server for WatchImpl {
         _params: memos_v1::watch::StopParams,
         _results: memos_v1::watch::StopResults,
     ) -> Promise<(), capnp::Error> {
-        let entry = self.watches.borrow_mut().remove(&self.token);
         let watches = self.watches.clone();
-        let run_dir = self.run_dir.clone();
+        let token = self.token.clone();
         Promise::from_future(async move {
-            if let Some(w) = entry {
-                if let Some(fire) = w.fire {
-                    let p: persistent::Client = FromClientHook::new(fire.into_client_hook());
-                    let mut req = p.forget_request();
-                    req.get().set_token(w.token.as_bytes());
-                    let _ = req.send().promise.await; // idempotent; ignore errors
-                }
-            }
-            persist_watches(&run_dir, &watches);
+            watches.stop(&token).await;
             Ok(())
         })
     }
@@ -554,48 +504,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-// --- Watch persistence (survives the bridge grain's hibernation) ---
-
-fn watches_file(run_dir: &std::path::Path) -> std::path::PathBuf {
-    run_dir.join("watches.json")
-}
-
-fn persist_watches(run_dir: &std::path::Path, watches: &Watches) {
-    let rows: Vec<WatchRow> = watches
-        .borrow()
-        .values()
-        .map(|w| WatchRow {
-            token: w.token.clone(),
-            include_others: w.include_others,
-            cursor: w.cursor,
-            principal: w.principal.clone(),
-            permissions: w.permissions.clone(),
-        })
-        .collect();
-    match serde_json::to_string(&rows) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(watches_file(run_dir), json) {
-                tracing::warn!("persist watches: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("serialize watches: {e}"),
-    }
-}
-
-fn load_watch_rows(run_dir: &std::path::Path) -> Vec<WatchRow> {
-    std::fs::read_to_string(watches_file(run_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
 // --- memos list -> Change feed ---
 
 /// A change ready to write into the capnp `ChangeEvent` struct.
@@ -661,85 +569,6 @@ async fn fetch_changes(
     Ok(parse_changes(resp.memos, since))
 }
 
-/// The edge-triggered change payload fired through a watch's Trigger:
-/// `{ kind: "memos.changed", nextCursor }`. The Sink reacts by calling
-/// `changesSince(nextCursor)` to drain the actual events.
-fn build_change_payload(builder: trigger_value::Builder, next_cursor: i64) {
-    let mut obj = builder.init_object(2);
-    {
-        let mut f = obj.reborrow().get(0);
-        f.set_name("kind");
-        f.init_value().set_text("memos.changed");
-    }
-    {
-        let mut f = obj.reborrow().get(1);
-        f.set_name("nextCursor");
-        f.init_value().set_int(next_cursor);
-    }
-}
-
-/// Background poller: while the grain is awake, check each armed watch's change
-/// feed and fire its Trigger (with the new cursor) on a change. The platform's
-/// wakeup policy decides whether/when that wakes the Sink.
-async fn poll_loop(inner: Rc<Inner>, watches: Watches, run_dir: Rc<std::path::PathBuf>) {
-    loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        struct Job {
-            token: String,
-            include_others: bool,
-            principal: String,
-            permissions: String,
-            cursor: i64,
-            fire: trigger::Client,
-        }
-        let jobs: Vec<Job> = watches
-            .borrow()
-            .values()
-            .filter_map(|w| {
-                w.fire.clone().map(|fire| Job {
-                    token: w.token.clone(),
-                    include_others: w.include_others,
-                    principal: w.principal.clone(),
-                    permissions: w.permissions.clone(),
-                    cursor: w.cursor,
-                    fire,
-                })
-            })
-            .collect();
-        for job in jobs {
-            let res = fetch_changes(
-                &inner,
-                &job.principal,
-                &job.permissions,
-                job.cursor,
-                job.include_others,
-                CHANGES_LIMIT,
-            )
-            .await;
-            let (changes, next) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(token = %job.token, "poll memos: {e}");
-                    continue;
-                }
-            };
-            if changes.is_empty() || next <= job.cursor {
-                continue;
-            }
-            let mut req = job.fire.trigger_request();
-            build_change_payload(req.get().init_payloads(1).get(0), next);
-            if let Err(e) = req.send().promise.await {
-                tracing::warn!(token = %job.token, "fire watch trigger: {e}");
-                continue;
-            }
-            if let Some(w) = watches.borrow_mut().get_mut(&job.token) {
-                w.cursor = next;
-            }
-            persist_watches(&run_dir, &watches);
-        }
-    }
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -754,43 +583,40 @@ fn main() -> Result<()> {
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
 
-        // run/ dir for durable-watch state (default relative if unset).
-        let run_dir = Rc::new(
-            std::path::PathBuf::from(
-                std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| ".".into()),
-            )
-            .join("run"),
-        );
-        let _ = std::fs::create_dir_all(run_dir.as_path());
-
-        // Restore persisted watches (without live caps — re-armed from
-        // ctx.restored at the next handshake).
-        let watches: Watches = Rc::new(RefCell::new(HashMap::new()));
-        for row in load_watch_rows(run_dir.as_path()) {
-            watches.borrow_mut().insert(
-                row.token.clone(),
-                ActiveWatch {
-                    token: row.token,
-                    include_others: row.include_others,
-                    cursor: row.cursor,
-                    fire: None,
-                    principal: row.principal,
-                    permissions: row.permissions,
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller probes memos
+        // per watch and fires on a cursor advance.
+        let watches: Watches =
+            WatchSet::load("memos.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                POLL_INTERVAL,
+                move |scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let (changes, next) = fetch_changes(
+                            &inner,
+                            &scope.principal,
+                            &scope.permissions,
+                            cursor,
+                            scope.include_others,
+                            CHANGES_LIMIT,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                        Ok((!changes.is_empty() && next > cursor).then(|| Hit::cursor(next)))
+                    }
                 },
-            );
+            ));
         }
-        tracing::info!(watches = watches.borrow().len(), "memos-bridge: loaded watches");
-
-        tokio::task::spawn_local(poll_loop(inner.clone(), watches.clone(), run_dir.clone()));
 
         let factory: darude_runtime::sessions::SessionFactory = {
             let inner = inner.clone();
             let watches = watches.clone();
-            let run_dir = run_dir.clone();
             Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
                 let watches = watches.clone();
-                let run_dir = run_dir.clone();
                 Box::pin(async move {
                     let principal = if !ctx.principal.username.is_empty() {
                         ctx.principal.username.clone()
@@ -807,21 +633,13 @@ fn main() -> Result<()> {
 
                     // Re-arm: the platform re-vends a durable Trigger per saved
                     // token (Mechanism 2). Bind each back to its watch.
-                    let tokens: Vec<String> = ctx.restored.tokens().map(|s| s.to_string()).collect();
-                    for t in tokens {
-                        if let Some(cap) = ctx.restored.take::<trigger::Client>(&t) {
-                            if let Some(w) = watches.borrow_mut().get_mut(&t) {
-                                w.fire = Some(cap);
-                            }
-                        }
-                    }
+                    watches.rearm(&mut ctx.restored);
 
                     let bridge = MemosBridge {
                         inner: inner.clone(),
                         principal,
                         permissions,
                         watches: watches.clone(),
-                        run_dir: run_dir.clone(),
                     };
                     let cap: memos_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new()
@@ -878,50 +696,6 @@ mod tests {
         assert_eq!(n2, next);
     }
 
-    #[test]
-    fn watch_rows_round_trip() {
-        let dir = std::env::temp_dir().join(format!("memos-watch-{}", now_millis()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let watches: Watches = Rc::new(RefCell::new(HashMap::new()));
-        watches.borrow_mut().insert(
-            "tok-1".into(),
-            ActiveWatch {
-                token: "tok-1".into(),
-                include_others: true,
-                cursor: 4242,
-                fire: None,
-                principal: "alice".into(),
-                permissions: "owner".into(),
-            },
-        );
-        persist_watches(&dir, &watches);
-        let rows = load_watch_rows(&dir);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].token, "tok-1");
-        assert!(rows[0].include_others);
-        assert_eq!(rows[0].cursor, 4242);
-        assert_eq!(rows[0].principal, "alice");
-        assert!(load_watch_rows(&dir.join("nope")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn change_payload_round_trips() {
-        let mut msg = capnp::message::Builder::new_default();
-        build_change_payload(msg.init_root::<trigger_value::Builder>(), 9999);
-        let reader = msg.get_root_as_reader::<trigger_value::Reader>().unwrap();
-        let v = darude_runtime::trigger::read_trigger_value(reader).unwrap();
-        let darude_runtime::introspect::Value::Struct(fields) = v else {
-            panic!("expected object payload");
-        };
-        let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v);
-        assert!(matches!(
-            get("kind"),
-            Some(darude_runtime::introspect::Value::Text(s)) if s == "memos.changed"
-        ));
-        assert!(matches!(
-            get("nextCursor"),
-            Some(darude_runtime::introspect::Value::Int(9999))
-        ));
-    }
+    // Watch persistence + the fired {kind, nextCursor} payload are the
+    // shared helper's now — covered by darude_runtime::watch's own tests.
 }

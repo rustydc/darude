@@ -16,22 +16,30 @@
 // `user` field, so each request is properly attributed in Wave's
 // audit trail.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::{Hit, WatchSet};
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
 }
 use wave_v1_capnp::wave_v1;
 const WAVE_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wave-v1.schema.bin"));
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::time::Duration;
 
 const WAVE_BASE: &str = "http://127.0.0.1:9898";
 const DEFAULT_PARTICIPANT: &str = "__darude_bridge__";
 const DEFAULT_LIMIT: u32 = 10;
+/// How often the durable-watch poller probes Wave while the grain is
+/// awake (both probe shapes are one in-process call over loopback).
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Search page size for inbox-scoped watch probes. Wave orders search
+/// results freshest-first, so one page bounds the lastModified max.
+const WATCH_SEARCH_LIMIT: u32 = 50;
 
 struct Inner {
     http: reqwest::Client,
@@ -56,6 +64,23 @@ impl Inner {
     }
 }
 
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet
+/// owns persistence to run/watches.json, handshake re-arm, and the
+/// poll-and-fire loop; this scope is the app-specific probe context
+/// per watch. `participant` is carried because the bridge's caps are
+/// identity-bound — the probe must poll AS the participant who
+/// registered the watch, so it sees exactly that participant's view.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    /// One wave to watch; empty = the participant's whole inbox view.
+    #[serde(default)]
+    wave_id: String,
+    #[serde(default)]
+    participant: String,
+}
+
 /// One wave.v1 capability. `participant` is the participant id every
 /// call through this cap will be attributed to. The session factory
 /// binds it to the dialing principal's username at handshake time;
@@ -64,6 +89,8 @@ impl Inner {
 struct WaveBridge {
     inner: Rc<Inner>,
     participant: String,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl WaveBridge {
@@ -107,23 +134,7 @@ impl wave_v1::Server for WaveBridge {
         let inner = self.inner.clone();
         let participant = self.participant.clone();
         Promise::from_future(async move {
-            let url = format!(
-                "{WAVE_BASE}/search/?query={}&index={}&numResults={}",
-                urlencoding::encode(&query),
-                offset,
-                limit
-            );
-            let json: serde_json::Value = inner
-                .http
-                .get(&url)
-                .header("X-Darude-Username", &participant)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("wave search: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("wave search parse: {e}")))?;
+            let json = fetch_search_json(&inner, &participant, &query, offset, limit).await?;
             write_search_results(&json, results.get())?;
             Ok(())
         })
@@ -416,6 +427,66 @@ impl wave_v1::Server for WaveBridge {
             Ok(())
         })
     }
+
+    fn watch(
+        &mut self,
+        params: wave_v1::WatchParams,
+        mut results: wave_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let (wave_id, notify_hook) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let wave_id = req.get_wave_id()?.to_str()?.to_string();
+            let hook = req
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((wave_id, hook))
+        })());
+        let scope = WatchScope {
+            wave_id,
+            participant: self.participant.clone(),
+        };
+        let inner = self.inner.clone();
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // Seed the baseline from the scope's current state so a
+            // fresh watch doesn't fire on its first poll — the caller
+            // just read (or is about to read) the present; only changes
+            // past THIS moment are news.
+            let baseline = probe_signal(&inner, &scope.participant, &scope.wave_id).await?;
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, baseline).await?;
+            let watch_cap: wave_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl wave_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: wave_v1::watch::StopParams,
+        _results: wave_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
 }
 
 // Wave's SearchServlet wraps results as
@@ -438,12 +509,10 @@ struct WaveDigest {
     blipCount: u32,
 }
 
-fn write_search_results(
-    json: &serde_json::Value,
-    out: wave_v1::search_results::Builder,
-) -> Result<(), capnp::Error> {
-    // Walk the envelope defensively — Wave's older releases vary
-    // between top-level and `data:`-wrapped responses.
+/// Walk the search envelope defensively — Wave's older releases vary
+/// between top-level and `data:`-wrapped responses. Returns
+/// (numResults, digests).
+fn parse_search_results(json: &serde_json::Value) -> (u32, Vec<WaveDigest>) {
     let results = json
         .get("data")
         .and_then(|d| d.get("searchResults"))
@@ -462,6 +531,14 @@ fn write_search_results(
         .into_iter()
         .map(|v| serde_json::from_value(v).unwrap_or_default())
         .collect();
+    (num_results, digests)
+}
+
+fn write_search_results(
+    json: &serde_json::Value,
+    out: wave_v1::search_results::Builder,
+) -> Result<(), capnp::Error> {
+    let (num_results, digests) = parse_search_results(json);
     let mut resp = out.init_resp();
     resp.set_total(num_results);
     let mut out_digests = resp.init_digests(digests.len() as u32);
@@ -540,6 +617,83 @@ async fn fetch_wave_view(
         .json()
         .await
         .map_err(|e| capnp::Error::failed(format!("wave fetchWave parse: {e}")))
+}
+
+/// GET Wave's search servlet as the given participant and hand back
+/// the raw JSON envelope (write_search_results / parse_search_results
+/// deal with the version-dependent wrapping).
+async fn fetch_search_json(
+    inner: &Inner,
+    participant: &str,
+    query: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<serde_json::Value, capnp::Error> {
+    let url = format!(
+        "{WAVE_BASE}/search/?query={}&index={}&numResults={}",
+        urlencoding::encode(query),
+        offset,
+        limit
+    );
+    inner
+        .http
+        .get(&url)
+        .header("X-Darude-Username", participant)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| capnp::Error::failed(format!("wave search: {e}")))?
+        .json()
+        .await
+        .map_err(|e| capnp::Error::failed(format!("wave search parse: {e}")))
+}
+
+// --- Durable-watch change probe --------------------------------------
+//
+// Both watch shapes reduce to one monotonic signal: the freshest
+// lastModified (unix millis) visible in the watch's scope, read AS the
+// watch's participant so the probe sees exactly what the cap holder
+// could. The poller fires when the signal advances past the cursor;
+// the Sink drains by re-reading via search/getWave.
+
+/// Max digest lastModified on one search page. SearchServlet reports
+/// the wave-level modification time per digest, so any committed delta
+/// (blip edit, participant change, new wave) advances it.
+fn max_digest_last_modified(json: &serde_json::Value) -> i64 {
+    parse_search_results(json)
+        .1
+        .iter()
+        .map(|d| d.lastModified as i64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Max blip lastModified in one wave's fetchWave view. Every document
+/// op (append, annotate, markup) bumps the touched blip's timestamp.
+fn max_blip_last_modified(view: &WireWaveView) -> i64 {
+    view.blips
+        .iter()
+        .map(|b| b.lastModified as i64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Read the change signal for one watch scope: the wave's own blip
+/// timestamps when it names a wave, else the participant's inbox
+/// (empty search query == inbox, same default the search method
+/// documents).
+async fn probe_signal(
+    inner: &Inner,
+    participant: &str,
+    wave_id: &str,
+) -> Result<i64, capnp::Error> {
+    if wave_id.is_empty() {
+        let json = fetch_search_json(inner, participant, "", 0, WATCH_SEARCH_LIMIT).await?;
+        Ok(max_digest_last_modified(&json))
+    } else {
+        let view = fetch_wave_view(inner, participant, wave_id).await?;
+        Ok(max_blip_last_modified(&view))
+    }
 }
 
 mod urlencoding {
@@ -866,14 +1020,39 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
+
+        // Durable watches: persisted rows reload cap-less; each is
+        // re-armed from ctx.restored at the next handshake. The poller
+        // re-reads each watch's scope (wave view or inbox search) as
+        // the watch's participant and fires on a lastModified advance.
+        let watches: Watches =
+            WatchSet::load("wave.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let signal = probe_signal(&inner, &scope.participant, &scope.wave_id)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                        Ok((signal > cursor).then(|| Hit::cursor(signal)))
+                    }
+                },
+            ));
+        }
+
         // platformd dials our session.sock per (principal, rights).
         // The factory builds a fresh WaveBridge bound to the
         // principal's username so every call attributes to the
         // right user.
         let factory_inner = inner.clone();
+        let factory_watches = watches.clone();
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+            Rc::new(move |mut ctx: SessionContext| {
                 let factory_inner = factory_inner.clone();
+                let watches = factory_watches.clone();
                 Box::pin(async move {
                     // Wave's auth filter is keyed by username string;
                     // fall back to display_name when username is blank
@@ -886,9 +1065,16 @@ fn main() -> Result<()> {
                     } else {
                         DEFAULT_PARTICIPANT.to_string()
                     };
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2 in docs/durable-held-caps.md).
+                    // Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let bridge = WaveBridge {
                         inner: factory_inner,
                         participant,
+                        watches,
                     };
                     let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -906,4 +1092,52 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_signal_handles_both_search_envelopes() {
+        // Newer Wave: data:-wrapped.
+        let wrapped = serde_json::json!({
+            "data": { "searchResults": {
+                "numResults": 2,
+                "digests": [
+                    { "waveId": "local.net!w+a", "lastModified": 1700000001000u64 },
+                    { "waveId": "local.net!w+b", "lastModified": 1700000005000u64 },
+                ],
+            }},
+        });
+        assert_eq!(max_digest_last_modified(&wrapped), 1_700_000_005_000);
+        // Older Wave: top-level searchResults.
+        let flat = serde_json::json!({
+            "searchResults": {
+                "numResults": 1,
+                "digests": [ { "waveId": "local.net!w+c", "lastModified": 42u64 } ],
+            },
+        });
+        assert_eq!(max_digest_last_modified(&flat), 42);
+        // Empty/missing digests -> 0 (never advances a seeded cursor).
+        assert_eq!(max_digest_last_modified(&serde_json::json!({})), 0);
+    }
+
+    #[test]
+    fn blip_signal_is_max_last_modified() {
+        let view: WireWaveView = serde_json::from_value(serde_json::json!({
+            "title": "t",
+            "participants": ["alice@local.net"],
+            "blips": [
+                { "blipId": "b+1", "lastModified": 1700000001000u64, "text": "\nhi" },
+                { "blipId": "b+2", "lastModified": 1700000009000u64, "text": "\nyo" },
+                { "blipId": "b+3" },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(max_blip_last_modified(&view), 1_700_000_009_000);
+        // A blipless wave reads as signal 0 until its first edit.
+        let empty: WireWaveView = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(max_blip_last_modified(&empty), 0);
+    }
 }

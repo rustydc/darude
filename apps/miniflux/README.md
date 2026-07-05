@@ -168,12 +168,23 @@ See `platformd-rs/schemas/miniflux-v1.capnp`. Methods:
 * `getEntry(id)` — one entry with full `content`.
 * `updateEntryStatus(ids, status)` — bulk read/unread.
 * `toggleBookmark(id)` — star / unstar.
+* `changesSince(req)` — idempotent drain: entries whose `changedAt` is
+  after the cursor (unix millis), oldest-first — new entries from feed
+  polls plus read/star transitions. Maps onto
+  `/v1/entries?changed_after=…`.
+* `watch(req)` — durable change notification
+  (`docs/durable-held-caps.md`): pass a persistable Trigger; the bridge
+  `save()`s it and fires it (with a cursor) on each coalesced change,
+  waking a hibernated Sink per its wakeup policy. `Watch.stop()` ends
+  it. Caveat: Miniflux polls feeds only while the grain is awake, so a
+  hibernated reader detects new entries on its next wake — pair a watch
+  with a `schedule.v1` wake (or UI traffic) for freshness.
 
 ## What's not in v1
 
-* **No `subscribe` / push.** Miniflux has no native push surface; agents
-  that need new-entry events poll `listEntries` for now (mirrors the
-  `memos.v1` deferral).
+* **No live `subscribe` tier.** The durable `watch`/`changesSince` pair
+  covers new-entry events hibernation-correctly; a transient
+  ChangeListener stream isn't worth its lifetime pitfalls here.
 * **No feed editing.** Title / category / scraper-rule mutation is
   deferred — `createFeed` + `removeFeed` + refresh cover the demo.
 * **No OPML import/export, no integrations.** Out of scope for v1.

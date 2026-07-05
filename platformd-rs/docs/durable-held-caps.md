@@ -4,10 +4,13 @@
 handshake re-vend, the full restore-to-a-grain DeliverNow path (covered both
 in-process AND by a real-sandboxed-grain smoke under bwrap *and* gVisor: a grain
 SIGTERM-hibernated and woken by the restore to receive the notification), and
-inbox-keyed batched delivery (one `trigger(List)` per inbox per drain). Two
-Sources (`outline.watch`, `memos.watch`) and one Sink (`basic-chat`
-self-notify) are wired. A live end-to-end (booted LLM + a real backend) is the
-remaining validation.** A platform feature that lets a grain hold a peer's
+inbox-keyed batched delivery (one `trigger(List)` per inbox per drain). The
+source-side bookkeeping is now a shared grain-runtime helper
+(`darude_runtime::watch` — save/persist/re-arm/poll-and-fire once, generic over
+an app scope), and six Sources are wired on it: `outline.watch`, `memos.watch`,
+`miniflux.watch` (+`changesSince`), `rustpad.watch`, `hedgedoc.watch`,
+`wave.watch`. One Sink (`basic-chat` self-notify) is wired. A live end-to-end
+(booted LLM + a real backend) is the remaining validation.** A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -340,9 +343,18 @@ to receive the notification — passing under both bwrap and gVisor (runsc).
   decodes + merges the blobs, and `fire_durable`/`drain_durable` deliver them as
   one `trigger(List)`. So a callback subscribed to N sources is re-entered once
   per drain with all N latest cursors; sibling tokens' later drains no-op.
-- **Consumers.** *Source side:* `outline.watch`/`changesSince`/`Watch.stop`
-  (`apps/outline-bridge`) and `memos.watch`/`changesSince`/`Watch.stop`
-  (`apps/memos-bridge`) — each receives a Trigger, saves it, polls + fires it.
+- **Consumers.** *Source side:* the per-bridge bookkeeping (persist rows to
+  `run/watches.json`, reload cap-less, re-arm from `ctx.restored`, poll and
+  fire with a `{kind, nextCursor}` payload) lives once in
+  `darude_runtime::watch::WatchSet` — a bridge supplies a serializable scope
+  type and a change-probe closure. On it: `outline.watch`/`changesSince`
+  (events.list cursor), `memos.watch`/`changesSince` (create/update-time
+  cursor), `miniflux.watch`/`changesSince` (`changed_after` entry cursor —
+  new-entry notifications, the RSS reader's whole point), and content-signal
+  watches for the editors — `rustpad.watch`/`hedgedoc.watch` (FNV content
+  hash; the payload cursor is detection time, the drain is `getText`) and
+  `wave.watch` (max blip/digest `lastModified`; the drain is
+  `search`/`getWave`).
   *Sink side:* `basic-chat` (`apps/basic-chat/src/notify.rs`) — a generic
   `self_notify.v1` mint tool (`notifyMe(memo, wake) -> Trigger`) the LLM calls
   to mint a memo-carrying `SelfTrigger` (its `memo_id` is the inbox's
