@@ -182,6 +182,11 @@ jobs:
       # source-access sever cuts the introduction transitively.
       - name: e2e — powerbox consent (request → approve → sever)
         run: bash scripts/e2e-powerbox-rs.sh
+      # User-supplied LLM keys: first-run config seeds the provider's
+      # private key; asserts it never reaches the control plane/audit.
+      # Needs the egress bridge (the provider grain has egress).
+      - name: e2e — user keys (first-run config)
+        run: bash scripts/e2e-userkey-rs.sh
       # The agent-coding workspace story (agent principal + forgejo +
       # workspace + attenuated reviewer delegation). Self-skips here: the
       # forgejo/workspace image artifacts aren't staged in this job (they

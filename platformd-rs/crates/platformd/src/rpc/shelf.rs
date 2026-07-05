@@ -336,7 +336,7 @@ impl factory::Server for FactoryImpl {
                         if !crate::rpc::is_platform_synth(interface))
                 })
                 .collect();
-            let mut reqs = info.init_requires(ifaces.len() as u32);
+            let mut reqs = info.reborrow().init_requires(ifaces.len() as u32);
             for (i, (logical, req)) in ifaces.iter().enumerate() {
                 let crate::manifest::Requirement::Interface { interface, .. } = req else {
                     continue;
@@ -349,8 +349,17 @@ impl factory::Server for FactoryImpl {
                 }
             }
         }
-        // configSchema stays empty until manifests declare first-run
-        // config (the user-supplied-provider milestone).
+        // First-run config fields (manifest `config:`) → the shell's
+        // instantiation form. `secret` marks password inputs.
+        {
+            let mut cs = info.init_config_schema(manifest.config.len() as u32);
+            for (i, f) in manifest.config.iter().enumerate() {
+                let mut cf = cs.reborrow().get(i as u32);
+                cf.set_key(f.key.as_str());
+                cf.set_label(f.label.as_deref().unwrap_or(&f.key));
+                cf.set_secret(f.secret);
+            }
+        }
         Promise::ok(())
     }
 

@@ -227,13 +227,15 @@ function App() {
       .map(([logical, r]) => ({ logical, interface: r.interface }));
   }
 
-  async function doLaunch(packageId, bindings) {
+  async function doLaunch(packageId, bindings, config) {
     const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
     const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
     setLaunching((l) => [...l, ph]);
     try {
-      const body = bindings ? { requiresBindings: bindings } : {};
+      const body = {};
+      if (bindings) body.requiresBindings = bindings;
+      if (config && Object.keys(config).length) body.initialConfig = config;
       const r = await post(`/api/apps/${packageId}/launch`, body);
       if (!r.ok) {
         alert(r.data.error || "launch failed");
@@ -251,14 +253,15 @@ function App() {
   async function launch(packageId) {
     const app = apps.find((a) => a.id === packageId);
     const slots = unboundRequires(app);
-    // Fully-wired package (no slots to fill): launch straight away.
-    // Otherwise open the binding dialog so the user picks a grain for
-    // each slot before the launch — the pre-launch half of the powerbox
-    // story (the runtime half is a grain's powerbox_request).
-    if (slots.length === 0) {
-      await doLaunch(packageId, null);
+    const config = (app && app.config) || [];
+    // Nothing to ask (no unbound slots, no first-run config): launch
+    // straight away. Otherwise open the dialog to pick a grain for each
+    // slot (the pre-launch half of the powerbox) and/or fill the
+    // first-run config form (e.g. "paste your OpenAI key").
+    if (slots.length === 0 && config.length === 0) {
+      await doLaunch(packageId, null, null);
     } else {
-      setLaunchDialog({ packageId, app, slots });
+      setLaunchDialog({ packageId, app, slots, config });
     }
   }
 
@@ -435,27 +438,30 @@ function App() {
       dialog=${launchDialog}
       grains=${grains}
       onClose=${() => setLaunchDialog(null)}
-      onLaunch=${(bindings) => {
+      onLaunch=${(bindings, config) => {
         const pkg = launchDialog.packageId;
         setLaunchDialog(null);
-        doLaunch(pkg, bindings);
+        doLaunch(pkg, bindings, config);
       }}
     />
   <//>`;
 }
 
-// Pre-launch binding picker: for each unbound singular require of the
-// package, the user picks one of their grains that provides the
-// interface. This is the launch-time face of the powerbox — a cap is
-// wired before the grain boots, rather than requested after.
+// Pre-launch dialog: for each unbound singular require, pick one of
+// your grains that provides the interface (the launch-time face of the
+// powerbox — a cap wired before boot); and fill any first-run config
+// the package declares (e.g. "paste your OpenAI key"). Secret fields go
+// straight to the grain's private init.dat, never the control plane.
 function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
   const ref = useRef(null);
   const [picks, setPicks] = useState({});
+  const [cfg, setCfg] = useState({});
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (dialog && !d.open) {
       setPicks({});
+      setCfg({});
       d.showModal();
     } else if (!dialog && d.open) {
       d.close();
@@ -464,10 +470,15 @@ function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
   const candidatesFor = (iface) =>
     (grains || []).filter((g) => !g.deleted && (g.provides || []).includes(iface));
   const slots = (dialog && dialog.slots) || [];
-  const ready = slots.length > 0 && slots.every((s) => picks[s.logical]);
+  const config = (dialog && dialog.config) || [];
+  // Every slot must be filled; config fields are optional (a provider
+  // can be launched keyless and configured later via its web UI).
+  const ready = slots.every((s) => picks[s.logical]);
   return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
     <h3>launch ${dialog ? (dialog.app ? dialog.app.name : dialog.packageId) : ""}</h3>
-    <p class="status">This app needs a capability for each slot below. Pick one of your grains that provides it.</p>
+    ${slots.length
+      ? html`<p class="status">This app needs a capability for each slot below. Pick one of your grains that provides it.</p>`
+      : null}
     ${slots.map((s) => {
       const cands = candidatesFor(s.interface);
       return html`<div key=${s.logical}>
@@ -482,9 +493,19 @@ function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
           : html`<div class="status">no grain of yours provides ${s.interface} — launch one first</div>`}
       </div>`;
     })}
+    ${config.map(
+      (f) => html`<div key=${f.key}>
+        <label>${f.label || f.key}</label>
+        <input
+          type=${f.secret ? "password" : "text"}
+          autocomplete=${f.secret ? "new-password" : "off"}
+          value=${cfg[f.key] || ""}
+          onInput=${(e) => setCfg({ ...cfg, [f.key]: e.target.value })} />
+      </div>`,
+    )}
     <div class="row">
       <button onClick=${onClose}>cancel</button>
-      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks)}>launch</button>
+      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks, cfg)}>launch</button>
     </div>
   </div></dialog>`;
 }

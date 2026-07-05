@@ -3322,6 +3322,7 @@ mod tests {
             hidden: false,
             grains: vec![dummy_grain(hibernate)],
             default_grain: crate::manifest::DEFAULT_GRAIN_ID.into(),
+            config: vec![],
         }
     }
 

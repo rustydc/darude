@@ -77,6 +77,31 @@ pub fn load_persisted_model(state_dir: &Path) -> Option<String> {
     }
 }
 
+/// First-run seed from `init.dat` (Factory.spawn's initialConfig, JSON).
+/// When the launcher supplied a `key` (and optionally `model`) at
+/// launch and no key file exists yet, promote them into the canonical
+/// grain-private files — so the web UI stays the durable store and the
+/// config is a one-time seed. The key never touches the control plane
+/// or audit; it arrives as private grain state and is written to more
+/// private grain state. Idempotent: does nothing once a key is saved.
+pub fn seed_from_init(state_dir: &Path) {
+    if state_dir.join(KEY_FILE).exists() {
+        return; // already configured; init.dat is first-run only
+    }
+    let Ok(bytes) = std::fs::read(state_dir.join("init.dat")) else {
+        return;
+    };
+    let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    if let Some(key) = cfg.get("key").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = persist(state_dir, key);
+    }
+    if let Some(model) = cfg.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = persist_model(state_dir, model);
+    }
+}
+
 fn persist(state_dir: &Path, key: &str) -> std::io::Result<()> {
     std::fs::write(state_dir.join(KEY_FILE), key.as_bytes())
 }
