@@ -105,10 +105,10 @@ patch to validate — there's nothing patched).
 
 The **bridge** (`mealie.v1`) and the **`mealie-sso`** UI shim are complete
 and compile (`cargo build -p darude-mealie-bridge -p darude-mealie-sso`).
-Like `apps/workspace` and `apps/immich`, a **live run** awaits the runsc +
-skopeo image-tier rollout
-[`docs/isolation-tiers.md`](../../docs/isolation-tiers.md) tracks, plus the
-image staged by `./build.sh`.
+The runsc + skopeo image tier is rolled out
+([`docs/isolation-tiers.md`](../../docs/isolation-tiers.md)); like
+`apps/workspace`, a **live run** now just needs the image staged by
+`./build.sh`.
 
 Things to **verify on first live boot**, both isolated and documented:
 

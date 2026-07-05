@@ -705,11 +705,11 @@ impl Supervisor {
         // platform combines them here. Nothing an app author controls picks
         // the class, and nothing the admin controls picks the packaging.
         //
-        // Rollout gate: until runsc is a provisioned dependency and the
-        // in-supervisor gVisor launch is e2e-proven, the default trust class
-        // stays HostKernel so legacy bwrap/compose behavior is byte-for-byte
-        // unchanged; DARUDE_DEFAULT_ISOLATION=gvisor flips the default to the
-        // whitelist-governed gVisor class.
+        // Rollout gate — flipped: the default trust class is Gvisor,
+        // governed by the digest-keyed grant whitelist. Only an explicit
+        // DARUDE_DEFAULT_ISOLATION=bwrap|hostkernel opts the platform back
+        // into the legacy everything-host-kernel behavior (dev fast path,
+        // hosts where runsc can't run).
         let packaging = if is_compose {
             Packaging::Compose
         } else if is_image {
@@ -722,15 +722,14 @@ impl Supervisor {
             // rootfs over the bound host `/usr`.
             Packaging::Binary
         };
-        let class = if std::env::var("DARUDE_DEFAULT_ISOLATION")
-            .map(|v| v.eq_ignore_ascii_case("gvisor"))
-            .unwrap_or(false)
-        {
+        let class = if darude_sandbox::gvisor_default(
+            std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref(),
+        ) {
             let digest = self.broker.content_digest_for_package(&row.package_id)?;
             let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
             TrustClass::from_grant(granted.as_deref())
         } else {
-            // Legacy: every grain runs host-kernel (bwrap / podman), unchanged.
+            // Legacy opt-out: every grain runs host-kernel (bwrap / podman).
             TrustClass::HostKernel
         };
         let runtime = resolve(class, packaging);
@@ -945,12 +944,13 @@ impl Supervisor {
             "supervisor: starting"
         );
 
-        // Launcher per concrete runtime. Bwrap (host-kernel binary) and
-        // PodmanCrun (host-kernel compose) are today's paths; Runsc is the
-        // gVisor single-container tier (reachable under
-        // DARUDE_DEFAULT_ISOLATION=gvisor). Crun (single-image host-kernel)
-        // and PodmanRunsc (compose under gVisor) are valid cells of the
-        // resolver but not yet wired — refuse loudly rather than run wrong.
+        // Launcher per concrete runtime. Runsc is the default
+        // single-container tier; Bwrap (host-kernel binary), Crun
+        // (host-kernel image), and PodmanCrun (host-kernel compose) run
+        // digest-granted packages (or everything, under the legacy
+        // DARUDE_DEFAULT_ISOLATION=bwrap opt-out). PodmanRunsc (compose
+        // under gVisor) is a valid cell of the resolver but not yet wired —
+        // refuse loudly rather than run wrong.
         let build_bwrap = |compose: bool| -> Result<Vec<String>> {
             build_bwrap_argv(&SandboxSpec {
                 command: command.clone(),

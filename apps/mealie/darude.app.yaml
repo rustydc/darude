@@ -34,8 +34,8 @@ rights: [read, write]
 # audit log (every call crosses a caretaker).
 #
 # STATUS: target artifact. The bridge (mealie.v1) and the mealie-sso shim
-# (no-login-page UI) are complete and compile. Live run needs the runsc +
-# skopeo image-tier rollout docs/isolation-tiers.md tracks, plus the image
+# (no-login-page UI) are complete and compile. The runsc + skopeo image
+# tier is rolled out (docs/isolation-tiers.md); live run needs the image
 # staged by ./build.sh. Things to verify on first live boot, called out in
 # README.md: (1) Mealie's data dir / SQLite persistence under /darude/state,
 # and (2) that stamping the `mealie.access_token` cookie boots the Nuxt SPA

@@ -485,6 +485,20 @@ impl TrustClass {
     }
 }
 
+/// Interpret `DARUDE_DEFAULT_ISOLATION` (the rollout gate). The default
+/// trust class is **gVisor**; only an explicit host-kernel value —
+/// `"bwrap"`, `"hostkernel"`, or `"host-kernel"` — opts the whole platform
+/// back into the legacy everything-host-kernel behavior (dev fast path,
+/// hosts where runsc can't run). Unset, `"gvisor"`, or anything
+/// unrecognized all mean gVisor: ambiguity never resolves to the weaker
+/// sandbox. See `docs/isolation-tiers.md`.
+pub fn gvisor_default(env_value: Option<&str>) -> bool {
+    !matches!(
+        env_value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("bwrap") | Some("hostkernel") | Some("host-kernel")
+    )
+}
+
 /// The **packaging shape** — how a grain ships, the *author's* choice.
 /// `Binary` and `Image` are both single-container (one OCI bundle, run
 /// directly); they differ only in where the rootfs comes from (the platform
@@ -830,6 +844,24 @@ mod tests {
         assert_eq!(TrustClass::from_grant(Some("host-kernel")), TrustClass::HostKernel);
         assert_eq!(TrustClass::from_grant(Some("bwrap")), TrustClass::HostKernel);
         assert_eq!(TrustClass::from_grant(Some("compose")), TrustClass::HostKernel);
+    }
+
+    #[test]
+    fn isolation_gate_defaults_to_gvisor() {
+        // Unset → gVisor: the flipped rollout default.
+        assert!(gvisor_default(None));
+        // Explicit gvisor, and anything unrecognized, also → gVisor —
+        // ambiguity never resolves to the weaker sandbox.
+        assert!(gvisor_default(Some("gvisor")));
+        assert!(gvisor_default(Some("GVISOR")));
+        assert!(gvisor_default(Some("nonsense")));
+        assert!(gvisor_default(Some("")));
+        // Only an explicit host-kernel value opts back into legacy bwrap.
+        assert!(!gvisor_default(Some("bwrap")));
+        assert!(!gvisor_default(Some("hostkernel")));
+        assert!(!gvisor_default(Some("host-kernel")));
+        assert!(!gvisor_default(Some("Bwrap")));
+        assert!(!gvisor_default(Some(" bwrap ")));
     }
 
     #[test]

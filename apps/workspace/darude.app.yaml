@@ -31,8 +31,8 @@
 # push); the names come from the labels you bind them under. The shell
 # opens in ~/repos with each repo already cloned.
 #
-# STATUS: target artifact. Live run needs the runsc + skopeo rollout
-# docs/isolation-tiers.md tracks, plus the image built by ./build.sh
+# STATUS: target artifact. The runsc + skopeo image tier is rolled out
+# (docs/isolation-tiers.md); live run needs the image built by ./build.sh
 # (pin the digest it prints into `image` below).
 
 id: workspace

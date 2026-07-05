@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Host-kernel image tier e2e — proves the (HostKernel, Image) → Crun cell.
-# With the gVisor gate OFF (the default), every grain is host-kernel, so an
+# With the legacy host-kernel opt-out (DARUDE_DEFAULT_ISOLATION=bwrap; the
+# platform default is gVisor), every grain is host-kernel, so a
 # `runtime: image` grain resolves to crun: the same image ABI as the gVisor
 # path (staged + digest-verified rootfs, the unified grain bridge), but run by
 # crun on the real kernel from a per-instance cloned rootfs. Builds a real
@@ -116,11 +117,11 @@ mkdir -p "$DATA_DIR"
 [ -n "$RUN_AS" ] && { chown -R "$RUN_AS" "$DATA_DIR"; chmod -R a+rX "$APP_DIR"; }
 
 echo "crun: $("$CRUN" --version | head -1)"
-# Deliberately do NOT set DARUDE_DEFAULT_ISOLATION → default trust class is
-# HostKernel → an image grain resolves to (HostKernel, Image) → Crun.
+# Explicitly opt into the legacy host-kernel class (the platform default is
+# now gVisor) → an image grain resolves to (HostKernel, Image) → Crun.
 ENVV=(
   DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
-  DARUDE_CRUN="$CRUN"
+  DARUDE_CRUN="$CRUN" DARUDE_DEFAULT_ISOLATION=bwrap
 )
 if [ -n "$RUN_AS" ] && command -v runuser >/dev/null 2>&1; then
   runuser -u "$RUN_AS" -- env "${ENVV[@]}" "$BIN" > "$LOG" 2>&1 &
