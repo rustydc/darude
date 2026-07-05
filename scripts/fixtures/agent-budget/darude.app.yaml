@@ -1,0 +1,66 @@
+id: agent-budget
+name: Agent (budget test)
+version: 0.1.0
+
+# e2e fixture for per-child subagent budgets (docs/subagents.md). A
+# minimal chat cluster wired fake → enforcer → chat, mirroring the
+# agent package but with the deterministic llm-fake in place of a real
+# provider (no keys, no egress). The chat's model can spawn subagents;
+# with budgetTokens set, the chat spawns a fresh sibling `enforcer`
+# grain for each child (grain-addressed spawn) and points the child's
+# llm at it, so a runaway child is capped at its own allowance instead
+# of draining the parent's enforcer. Installed only by the e2e.
+default_grain: chat
+
+grains:
+  - id: fake
+    name: "budget-test (fake llm)"
+    auto_start: true
+    runtime:
+      type: command
+      command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
+    rights: [complete]
+    provides:
+      - interface: llm.chat.v1
+
+  - id: enforcer
+    name: "budget-test (enforcer)"
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.local/llm-enforcer"
+      archive: "enforcer.tar"
+      command: ["/llm-enforcer"]
+    rights: [complete]
+    provides:
+      - interface: llm.chat.v1
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: fake
+
+  - id: chat
+    name: "budget-test (chat)"
+    auto_start: true
+    runtime:
+      type: image
+      image: "darude.local/basic-chat"
+      archive: "chat.tar"
+      command: ["/basic-chat"]
+    routes:
+      - path: /
+        type: http
+    rights: [edit, view]
+    provides:
+      - interface: accept_cap.v1
+      - interface: subagent.v1
+    requires:
+      llm:
+        interface: llm.chat.v1
+        rights: [complete]
+        from: enforcer
+      # Sibling-only spawn: spawn subagent chats AND their per-child
+      # enforcers (both grains live in this package).
+      spawner:
+        interface: spawn.v1

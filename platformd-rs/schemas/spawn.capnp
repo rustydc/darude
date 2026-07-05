@@ -86,6 +86,13 @@ interface Spawn {
   # `name` labels the new instance in the shell (empty = the
   # package id).
   #
+  # `grainId` disambiguates which grain template to instantiate when
+  # a package has several grains advertising the requested `interface`
+  # (e.g. the agent package's enforcer, router, and providers all
+  # provide llm.chat.v1). Empty = select by interface alone, which is
+  # an error if more than one grain matches. When set, the named grain
+  # must still advertise `interface`.
+  #
   # The returned cap is a fresh caretaker pointing at the new
   # instance's `interface` provider. Calls audit + sever-check
   # the same as any handshake-acquired cap.
@@ -95,5 +102,6 @@ interface Spawn {
     params    :Data,
     grants    :List(SpawnGrant),
     name      :Text,
+    grainId   :Text,
   ) -> (cap :Capability, instanceId :Text);
 }

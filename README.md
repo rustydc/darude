@@ -80,8 +80,12 @@ First-party grains (`platformd-rs/crates/apps/`):
   egress, make the outbound call. The trust terminus: key + egress live
   here and nowhere else.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
-  `llm.chat.v1`; tracks tokens / enforces budget in its own private
-  state. A transparent proxy the chat can't tell from a raw provider.
+  `llm.chat.v1`; tracks tokens / enforces a token budget (a hard
+  ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`)
+  in its own private state. A transparent proxy the chat can't tell
+  from a raw provider — which is what lets a parent chat spawn a
+  *fresh* enforcer per subagent so a runaway child is capped at its own
+  allowance (`docs/subagents.md`).
 - **llm-router** — fans `llm.chat.v1` across providers with a model
   catalog and a UI picker.
 - **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for

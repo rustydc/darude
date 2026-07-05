@@ -89,11 +89,45 @@ child gets its own from its manifest, scoped by the platform.
 4. Severing the child's row leaves the parent's access intact;
    spawning with a severed cap fails loudly and leaves no orphan.
 
+## Per-child budgets
+
+**Status:** implemented (`scripts/e2e-subagent-budget-rs.sh`). By
+default a subagent's delegated llm cap rides the parent's enforcer, so
+budgets are shared. Pass `budgetTokens` to `subagent_mgr.spawn` and the
+parent instead spawns a **fresh enforcer for the child**:
+
+```
+child chat → child enforcer (budget) → parent enforcer → provider
+```
+
+- The parent spawns the enforcer grain from its own package
+  (grain-addressed spawn: `spawn.v1`'s `grainId`, needed because the
+  agent package has several grains providing `llm.chat.v1`), delegating
+  its *own* llm cap as that enforcer's upstream. So the child's spend
+  still flows through — and counts against — the parent's enforcer; the
+  child enforcer adds a **tighter, independent cap on top**. A runaway
+  child is bounded to its own allowance instead of draining the
+  parent's whole budget.
+- The child enforcer reads its budget from `init.dat`
+  (`{"budgetTokens": N}`, the spawn `params` channel); `llm-enforcer`
+  falls back to the `DARUDE_BUDGET_TOKENS` env then a default.
+- The cap is a **hard ceiling**: the enforcer refuses to deliver a
+  response whose tokens push usage past the budget (not just the *next*
+  call), so a single over-budget turn fails cleanly. The e2e drives a
+  34-token child turn against a 5-token budget and gets
+  `budget exhausted (used 34/5)`, while a generous-budget child runs
+  the identical turn to completion — and the parent keeps working
+  either way.
+- `budgetTokens: 0` keeps the shared-enforcer behavior (no child
+  enforcer spawned).
+
+This needed one enabling change beyond the enforcer: `do_spawn` now
+mints the spawned instance's ownership cap with the grain's declared
+rights (not empty), so a spawned provider's cap is re-delegatable into
+a consumer's typed slot exactly like a launch-wired one.
+
 ## Deferred
 
-- **Per-child budgets.** The delegated llm cap rides the parent's
-  enforcer, so token budgets are shared. A per-child enforcer instance
-  (the enforcer is already spawn-able) is the natural follow-up.
 - **Long-lived children / re-drive.** `subagent_mgr.spawn` is one
   round trip (spawn → run → answer); the child instance persists and
   its `subagent.v1` cap could be stashed for follow-up `run()`s, but

@@ -40,6 +40,15 @@ interface SubagentMgr {
   # backend; it does NOT receive the parent's conversation, and it
   # can only recurse if the platform granted it a spawner of its
   # own.
-  spawn @0 (task :Text, tools :List(Text), name :Text)
+  #
+  # `budgetTokens`, when non-zero, gives the child its OWN token
+  # budget: the parent spawns a fresh llm-enforcer for the child
+  # (chained under the parent's own llm cap) and points the child's
+  # llm at it, so the child runs `child chat → child enforcer(budget)
+  # → parent enforcer → provider`. The child cannot exceed its budget
+  # nor, through it, blow the parent's. Requires the parent's package
+  # to contain an `enforcer` grain (the agent package does); zero =
+  # share the parent's enforcer, as before (docs/subagents.md).
+  spawn @0 (task :Text, tools :List(Text), name :Text, budgetTokens :UInt64)
         -> (result :Text, instanceId :Text, error :Text, steps :UInt32);
 }

@@ -978,6 +978,7 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         let p = pry!(params.get());
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let budget_tokens = p.get_budget_tokens();
         let mut want_tools: Vec<String> = Vec::new();
         for t in pry!(p.get_tools()).iter() {
             want_tools.push(pry!(pry!(t).to_str()).to_string());
@@ -988,7 +989,7 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         let app = self.app.clone();
         Promise::from_future(async move {
             let mut r = results.get();
-            match spawn_and_run(&app, &task, &want_tools, &name).await {
+            match spawn_and_run(&app, &task, &want_tools, &name, budget_tokens).await {
                 Ok((text, instance_id, steps)) => {
                     r.set_result(&text);
                     r.set_instance_id(&instance_id);
@@ -1017,6 +1018,7 @@ async fn spawn_and_run(
     task: &str,
     want_tools: &[String],
     name: &str,
+    budget_tokens: u64,
 ) -> Result<(String, String, u32), String> {
     let spawner = app
         .spawner
@@ -1024,6 +1026,43 @@ async fn spawn_and_run(
         .clone()
         .ok_or_else(|| "no spawner bound".to_string())?;
     let llm = app.llm.borrow().clone().ok_or_else(|| "llm not bound".to_string())?;
+
+    // Per-child budget: spawn a fresh enforcer for the child, wired
+    // under OUR llm cap (so it sits between the child and our own
+    // enforcer), and point the child's llm at it. The child then runs
+    // `child chat → child enforcer(budget) → our enforcer → provider`:
+    // it can't exceed its budget, nor through it blow ours. Needs a
+    // sibling `enforcer` grain in our package (grain-addressed spawn);
+    // budget 0 keeps the shared-enforcer behavior. The enforcer cap is
+    // held by us (spawn returns a caretaker whose subject is this
+    // grain), so it's delegatable into the child at the next spawn.
+    let child_llm: Box<dyn ClientHook> = if budget_tokens > 0 {
+        let mut ereq = spawner.spawn_request();
+        {
+            let mut b = ereq.get();
+            b.set_package_id("");
+            b.set_interface("llm.chat.v1");
+            b.set_grain_id("enforcer");
+            b.set_name(&format!("{name} (budget)"));
+            let init = serde_json::json!({ "budgetTokens": budget_tokens }).to_string();
+            b.set_params(init.as_bytes());
+            let mut grants = b.init_grants(1);
+            let mut g = grants.reborrow().get(0);
+            g.set_slot("llm");
+            g.set_label("llm");
+            g.reborrow().init_cap().set_as_capability(llm.clone().into_client_hook());
+        }
+        let eresp = ereq.send().promise.await.map_err(|e| format!("spawn enforcer: {e}"))?;
+        let ecap: llm_chat_v1::Client = eresp
+            .get()
+            .map_err(|e| format!("spawn enforcer: {e}"))?
+            .get_cap()
+            .get_as_capability()
+            .map_err(|e| format!("spawn enforcer returned no cap: {e}"))?;
+        ecap.into_client_hook()
+    } else {
+        llm.clone().into_client_hook()
+    };
 
     // Resolve the requested handles against the stash.
     struct Picked {
@@ -1066,13 +1105,17 @@ async fn spawn_and_run(
         {
             // The llm backend fills the child's `llm` require, so a
             // spawned chat is wired exactly like a launched one — and
-            // its model access is a severable delegation of ours.
+            // its model access is a severable delegation of ours (or,
+            // with a budget, of the child enforcer we just spawned).
             let mut g = grants.reborrow().get(0);
             g.set_slot("llm");
             g.set_label("llm");
-            g.reborrow()
-                .init_cap()
-                .set_as_capability(llm.clone().into_client_hook());
+            // The llm slot declares [complete]; grant exactly that (the
+            // enforcer ownership cap also carries `owner`, which the
+            // child's llm binding has no use for).
+            let mut rights = g.reborrow().init_rights(1);
+            rights.set(0, "complete");
+            g.reborrow().init_cap().set_as_capability(child_llm.add_ref());
         }
         for (i, pick) in picked.iter().enumerate() {
             let mut g = grants.reborrow().get(1 + i as u32);
