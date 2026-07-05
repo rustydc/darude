@@ -69,6 +69,7 @@ Scoped to the one instance, read vs write from the grant:
 | `deployFlows` / `createFlow` / `updateFlow` / `deleteFlow` | write | manage flows |
 | `deleteContext` | write | clear a runtime variable |
 | `callEndpoint` | write | invoke a flow's own HTTP-In route (how you "trigger" a flow — Node-RED core has no generic run-flow API) |
+| `watch` | read | durable on-deploy notification (`docs/durable-held-caps.md`): the bridge `save()`s your persistable Trigger and fires it with the new flows `rev` on each (re)deploy, waking a hibernated Sink per its wakeup policy; drain by re-reading `getFlows` |
 
 Flow data is Node-RED's own JSON, passed through verbatim as `Text` (the
 same pragmatic choice grist makes for JSON columns) — callers parse/build

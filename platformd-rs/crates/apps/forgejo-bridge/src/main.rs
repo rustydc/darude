@@ -34,15 +34,22 @@ use capnp_rpc::pry;
 // git-shim + workspace-init all link it), not in darude_wire.
 use darude_forgejo_git_shim::{forgejo_v1, FORGEJO_V1_SCHEMA};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::time::Duration;
 
 const FORGEJO_BASE: &str = "http://127.0.0.1:3000";
 const USER_HEADER: &str = "X-Darude-Username";
 const PERMS_HEADER: &str = "X-Darude-Permissions";
 const ANON_USER: &str = "anonymous";
 const DEFAULT_LIMIT: u32 = 30;
+/// How often the durable-watch poller checks the repo activity feed while
+/// the grain is awake (loopback poll is cheap).
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Max activities fetched per changesSince / per watch poll.
+const CHANGES_LIMIT: u32 = 100;
 
 struct Inner {
     http: reqwest::Client,
@@ -91,6 +98,21 @@ fn auth(
     rb.header(USER_HEADER, principal).header(PERMS_HEADER, perms)
 }
 
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop. Unlike miniflux (pinned account) this grain is per-accessor, so a
+/// watch's probe polls AS the registering principal — the scope freezes the
+/// identity + rights headers from the session that called watch().
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone)]
+struct WatchScope {
+    #[serde(default)]
+    principal: String,
+    #[serde(default)]
+    permissions: String,
+}
+
 /// One forgejo.v1 capability for a single session. `principal` is the
 /// caller's handle (stamped as the real Forgejo user); `perms` is the
 /// comma-joined grant rights (stamped for the authz patch); `can_write`
@@ -100,6 +122,8 @@ struct ForgejoBridge {
     principal: String,
     perms: String,
     can_write: bool,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl ForgejoBridge {
@@ -771,6 +795,127 @@ impl forgejo_v1::Server for ForgejoBridge {
             Ok(())
         })
     }
+
+    // === Durable change notifications ===
+
+    fn changes_since(
+        &mut self,
+        params: forgejo_v1::ChangesSinceParams,
+        mut results: forgejo_v1::ChangesSinceResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let since = req.get_since_millis();
+        let limit = match req.get_limit() {
+            0 => CHANGES_LIMIT,
+            n => n.min(CHANGES_LIMIT),
+        };
+        let inner = self.inner.clone();
+        let (principal, perms) = (self.principal.clone(), self.perms.clone());
+        Promise::from_future(async move {
+            let (changes, next) = fetch_changes(&inner, &principal, &perms, since, limit).await?;
+            let mut out = results.get().init_resp();
+            {
+                let mut list = out.reborrow().init_changes(changes.len() as u32);
+                for (i, a) in changes.iter().enumerate() {
+                    write_change(a, list.reborrow().get(i as u32));
+                }
+            }
+            out.set_next_cursor(next);
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        params: forgejo_v1::WatchParams,
+        mut results: forgejo_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let (since, notify_hook) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let since = req.get_since_millis();
+            let hook = req
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((since, hook))
+        })());
+        // Probe AS the registering caller: freeze this session's identity +
+        // rights into the watch's scope, so the poller sees exactly what the
+        // watcher may see.
+        let scope = WatchScope {
+            principal: self.principal.clone(),
+            permissions: self.perms.clone(),
+        };
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let cursor = if since > 0 { since } else { now_millis() };
+            let tok = watches.register(notify_hook, scope, cursor).await?;
+            let watch_cap: forgejo_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl forgejo_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: forgejo_v1::watch::StopParams,
+        _results: forgejo_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+/// Pure core of changesSince: keep activities whose `created` is after
+/// `since`, oldest-first, and compute the next cursor (max created, or
+/// `since` when nothing is newer). Forgejo's activity feed pages
+/// newest-first with no time filter of its own, so the bridge fetches the
+/// newest page and re-filters against the cursor client-side.
+fn parse_changes(items: Vec<WireActivity>, since: i64) -> (Vec<WireActivity>, i64) {
+    let mut kept: Vec<WireActivity> = items
+        .into_iter()
+        .filter(|a| parse_rfc3339_millis(&a.created) > since)
+        .collect();
+    kept.sort_by_key(|a| parse_rfc3339_millis(&a.created));
+    let next = kept
+        .last()
+        .map(|a| parse_rfc3339_millis(&a.created))
+        .unwrap_or(since);
+    (kept, next)
+}
+
+/// Fetch the repo activities since `since` (unix millis) as `principal`.
+/// One endpoint — GET /repos/{owner}/{repo}/activities/feeds — covers
+/// pushes, issues, comments, and PRs.
+async fn fetch_changes(
+    inner: &Inner,
+    principal: &str,
+    perms: &str,
+    since: i64,
+    limit: u32,
+) -> Result<(Vec<WireActivity>, i64), capnp::Error> {
+    let url = inner.repo_url(&format!("/activities/feeds?limit={limit}&page=1"));
+    let items: Vec<WireActivity> =
+        ForgejoBridge::get_json(inner, principal, perms, url, "changesSince").await?;
+    Ok(parse_changes(items, since))
 }
 
 /// Pull the status, Content-Type, and raw body off an upstream git
@@ -997,6 +1142,22 @@ struct WirePullRef {
     reff: String,
 }
 
+/// One item off /activities/feeds — Forgejo's unified repo activity
+/// stream (pushes, issues, comments, PRs).
+#[derive(Deserialize, Default)]
+struct WireActivity {
+    #[serde(default)]
+    op_type: String,
+    #[serde(default)]
+    act_user: WireUser,
+    #[serde(default)]
+    ref_name: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    created: String,
+}
+
 // === capnp writers ===
 
 fn write_repo(src: &WireRepo, mut dest: forgejo_v1::repo::Builder) {
@@ -1090,6 +1251,14 @@ fn write_pull(src: &WirePull, mut dest: forgejo_v1::pull_request::Builder) {
     dest.set_html_url(&src.html_url);
 }
 
+fn write_change(src: &WireActivity, mut dest: forgejo_v1::change::Builder) {
+    dest.set_op_type(&src.op_type);
+    dest.set_actor(&src.act_user.login);
+    dest.set_ref_name(&src.ref_name);
+    dest.set_content(&src.content);
+    dest.set_at(parse_rfc3339_millis(&src.created));
+}
+
 // === helpers ===
 
 /// Decode Forgejo's base64 file content (which may carry embedded
@@ -1099,6 +1268,34 @@ fn decode_b64(s: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(cleaned.as_bytes())
         .unwrap_or_default()
+}
+
+/// Parse an RFC3339 timestamp to unix millis. Reads the leading
+/// `YYYY-MM-DDTHH:MM:SS` as civil-UTC fields (the trailing zone offset
+/// is ignored — same approximation the memos bridge makes; good enough
+/// for cursor ordering). Too-short values map to 0.
+fn parse_rfc3339_millis(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 {
+        return 0;
+    }
+    let parse = |start: usize, end: usize| -> Option<i64> {
+        std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()
+    };
+    let year = parse(0, 4).unwrap_or(0);
+    let month = parse(5, 7).unwrap_or(0);
+    let day = parse(8, 10).unwrap_or(0);
+    let hour = parse(11, 13).unwrap_or(0);
+    let min = parse(14, 16).unwrap_or(0);
+    let sec = parse(17, 19).unwrap_or(0);
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (days * 86400 + hour * 3600 + min * 60 + sec) * 1000
 }
 
 /// `?ref=<branch>` query, or empty when no ref was given.
@@ -1166,10 +1363,42 @@ fn main() -> Result<()> {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| "repo".to_string());
         let inner = Rc::new(Inner::new(owner.clone(), repo.clone())?);
+
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller probes the
+        // repo activity feed AS each watch's registering principal and
+        // fires on a cursor advance. (The bridge polls only while awake —
+        // see the schema note on `watch`.)
+        let watches: Watches =
+            WatchSet::load("forgejo.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                POLL_INTERVAL,
+                move |scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let (changes, next) = fetch_changes(
+                            &inner,
+                            &scope.principal,
+                            &scope.permissions,
+                            cursor,
+                            CHANGES_LIMIT,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                        Ok((!changes.is_empty() && next > cursor).then(|| Hit::cursor(next)))
+                    }
+                },
+            ));
+        }
+
         tracing::info!(%owner, %repo, "forgejo-bridge: ready");
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
                     let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
                     // Stamp the caller's real handle + their grant rights;
@@ -1181,11 +1410,17 @@ fn main() -> Result<()> {
                         ctx.principal.username.clone()
                     };
                     let perms = ctx.rights.join(",");
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let bridge = ForgejoBridge {
                         inner: inner.clone(),
                         principal,
                         perms,
                         can_write,
+                        watches: watches.clone(),
                     };
                     let cap: forgejo_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -1195,11 +1430,40 @@ fn main() -> Result<()> {
                         FORGEJO_V1_SCHEMA.to_vec(),
                     ))
                 })
-            });
+            })
+        };
         serve_sessions(factory)
             .await
             .map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn act(op: &str, created: &str) -> WireActivity {
+        WireActivity { op_type: op.into(), created: created.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn parse_changes_filters_orders_and_cursors() {
+        // Feed order is newest-first; parse_changes flips to oldest-first.
+        let items = vec![
+            act("create_issue", "2024-01-01T00:00:30Z"),
+            act("comment_issue", "2024-01-01T00:00:20Z"),
+            act("commit_repo", "2024-01-01T00:00:05Z"), // at cursor boundary: excluded
+        ];
+        let since = parse_rfc3339_millis("2024-01-01T00:00:05Z");
+        let (changes, next) = parse_changes(items, since);
+        let ops: Vec<&str> = changes.iter().map(|a| a.op_type.as_str()).collect();
+        assert_eq!(ops, ["comment_issue", "create_issue"]); // oldest-first, boundary excluded
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30Z"));
+        // Nothing newer -> cursor held, no changes.
+        let (none, n2) = parse_changes(vec![], next);
+        assert!(none.is_empty());
+        assert_eq!(n2, next);
+    }
 }

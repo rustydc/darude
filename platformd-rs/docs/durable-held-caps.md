@@ -7,10 +7,11 @@ SIGTERM-hibernated and woken by the restore to receive the notification), and
 inbox-keyed batched delivery (one `trigger(List)` per inbox per drain). The
 source-side bookkeeping is now a shared grain-runtime helper
 (`darude_runtime::watch` — save/persist/re-arm/poll-and-fire once, generic over
-an app scope), and six Sources are wired on it: `outline.watch`, `memos.watch`,
-`miniflux.watch` (+`changesSince`), `rustpad.watch`, `hedgedoc.watch`,
-`wave.watch`. One Sink (`basic-chat` self-notify) is wired. A live end-to-end
-(booted LLM + a real backend) is the remaining validation.** A platform feature that lets a grain hold a peer's
+an app scope), and nine Sources are wired on it: `outline.watch`, `memos.watch`,
+`miniflux.watch`, `forgejo.watch` (each +`changesSince`), `rustpad.watch`,
+`hedgedoc.watch`, `wave.watch`, `grist.watch`, `nodered.watch`. One Sink
+(`basic-chat` self-notify) is wired. A live end-to-end (booted LLM + a real
+backend) is the remaining validation.** A platform feature that lets a grain hold a peer's
 capability across hibernation of *both* grains by writing the obvious code —
 receive a persistable cap, `save()` it, later just *call* it — with the platform
 owning the token/restore/wake machinery underneath. The first consumer is
@@ -350,11 +351,15 @@ to receive the notification — passing under both bwrap and gVisor (runsc).
   type and a change-probe closure. On it: `outline.watch`/`changesSince`
   (events.list cursor), `memos.watch`/`changesSince` (create/update-time
   cursor), `miniflux.watch`/`changesSince` (`changed_after` entry cursor —
-  new-entry notifications, the RSS reader's whole point), and content-signal
-  watches for the editors — `rustpad.watch`/`hedgedoc.watch` (FNV content
-  hash; the payload cursor is detection time, the drain is `getText`) and
-  `wave.watch` (max blip/digest `lastModified`; the drain is
-  `search`/`getWave`).
+  new-entry notifications, the RSS reader's whole point),
+  `forgejo.watch`/`changesSince` (repo activities/feeds cursor — pushes,
+  issues, comments, PRs), content/state-signal watches for the editors —
+  `rustpad.watch`/`hedgedoc.watch` (FNV content hash; the payload cursor is
+  detection time, the drain is `getText`) and `wave.watch` (max blip/digest
+  `lastModified`; the drain is `search`/`getWave`) — plus `grist.watch` (doc
+  `updatedAt` cursor; the drain is `sql`/`listTables`/`getTable`) and
+  `nodered.watch` (flows `rev` change per deploy, the new rev in the payload;
+  the drain is `getFlows`).
   *Sink side:* `basic-chat` (`apps/basic-chat/src/notify.rs`) — a generic
   `self_notify.v1` mint tool (`notifyMe(memo, wake) -> Trigger`) the LLM calls
   to mint a memo-carrying `SelfTrigger` (its `memo_id` is the inbox's

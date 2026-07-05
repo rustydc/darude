@@ -87,6 +87,40 @@ interface GristV1 {
   # Grist's own wire format.
   applyActions @10 (actions :List(UserAction)) -> ();
 
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it on each coalesced change,
+  # waking the caller per that policy. One grain = one doc and Grist
+  # keeps no per-event feed we could page, so there is no changesSince
+  # here: the fired payload's `nextCursor` is the doc's `updatedAt`
+  # (unix millis, from the doc-metadata endpoint), and the Sink
+  # re-reads whatever it cares about through the read methods (`sql`,
+  # `listTables`, `getTable`, `listRecords`). Detection is an
+  # `updatedAt` poll while this grain is awake — Grist's metadata
+  # manager coalesces edits and pushes the new timestamp within about
+  # a minute — so back-to-back edits collapse into one fire, and a
+  # hibernated watcher detects changes on its next wake: pair a watch
+  # with a schedule.v1 wake (or UI traffic) for freshness. The probe
+  # polls as the registering principal, same as every other call this
+  # cap makes. Returns a `Watch` to stop.
+  watch @11 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+  }
+
   # === types ===
 
   struct TableSchema {

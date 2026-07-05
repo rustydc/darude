@@ -131,7 +131,12 @@ avatars (it replaces Forgejo's Gravatar/upload path outright).
   additionally rejects a mutating call through a read-only cap up front,
   for a clean error instead of a downstream 403. Sever the cap from the
   shell's capabilities tab and the next call fails — the same broker
-  machinery as any app-to-app cap.
+  machinery as any app-to-app cap. `read` also covers the durable change
+  pair (`docs/durable-held-caps.md`): `changesSince(sinceMillis)` drains
+  the repo's activity feed (pushes, issues, comments, PRs — one cursor
+  over `/activities/feeds`), and `watch(notifyMe)` fires a persistable
+  Trigger on each coalesced change, waking a hibernated agent per its
+  wakeup policy — "wake me when someone opens an issue or pushes."
 
 ## No egress
 

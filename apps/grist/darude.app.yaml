@@ -57,6 +57,9 @@ routes:
 
 provides:
   - interface: grist.v1
+  # grist.v1 includes `watch` — a durable doc-changed notification (cursor =
+  # the doc's updatedAt, coalesced ~60s by Grist's metadata push; the Sink
+  # re-reads via sql/listTables/getTable; docs/durable-held-caps.md).
   # Tool inlet. A `=CALL(iface, method, args)` formula reaches caps that
   # have been *offered into* this grain (the same accept_cap.v1 channel
   # the agent's chat grain uses for its tools). The owner powerbox-offers
