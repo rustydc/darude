@@ -14,10 +14,33 @@ pub mod console;
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
+pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
+pub mod shelf;
 pub mod spawner;
 pub mod triggers;
+
+/// Platform-synthesized interfaces: served by platformd itself, never
+/// by a grain. Their grant rows encode scopes (spawn allowlists), not
+/// shareable rights; they are granted by the platform at launch, never
+/// bound by a caller, and never delegated through a SpawnGrant (the
+/// child's manifest gets its own, scoped by the platform). One list —
+/// the supervisor's rights-coverage exemption, the launch handler's
+/// unbound-requires exemption, and the spawner's delegation refusal
+/// all key off it.
+pub fn is_platform_synth(interface: &str) -> bool {
+    matches!(
+        interface,
+        "spawn.v1"
+            | "schedule.v1"
+            | "saver.v1"
+            | "deliver.v1"
+            | "shelf.v1"
+            | "factory.v1"
+            | "powerbox_request.v1"
+    )
+}
 
 #[allow(unused_imports)]
 pub use offer::{offer_cap, OfferParams};

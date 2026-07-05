@@ -43,22 +43,57 @@ struct Enforcer {
 // provider's cap and shouldn't be mintable as a SturdyRef target).
 impl persistent::Server for Enforcer {}
 
+impl Enforcer {
+    /// Tokens spent so far.
+    fn used(&self) -> u64 {
+        let l = self.ledger.borrow();
+        l.total_input_tokens + l.total_output_tokens
+    }
+
+    /// Pre-call gate: refuse once the budget is already spent. The
+    /// error string is the contract the chat/subagent surfaces.
+    fn precheck(&self) -> Result<(), capnp::Error> {
+        let used = self.used();
+        if used >= self.budget_tokens {
+            return Err(capnp::Error::failed(format!(
+                "enforcer: budget exhausted (used {used}/{budget})",
+                budget = self.budget_tokens
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a completed call and enforce the cap as a HARD ceiling:
+    /// if this call pushed total usage past the budget, the response is
+    /// refused (not delivered) — so a single over-budget turn fails,
+    /// not just the next one. This is what bounds a runaway subagent to
+    /// its own allowance: its per-child enforcer rejects the turn that
+    /// blows the budget, rather than passing an unbounded result up.
+    fn record_and_cap(ledger: &Rc<RefCell<Ledger>>, budget: u64, this_in: u64, this_out: u64)
+        -> Result<(), capnp::Error>
+    {
+        let mut l = ledger.borrow_mut();
+        l.total_calls += 1;
+        l.total_input_tokens += this_in;
+        l.total_output_tokens += this_out;
+        let used = l.total_input_tokens + l.total_output_tokens;
+        if used > budget {
+            return Err(capnp::Error::failed(format!(
+                "enforcer: budget exhausted (used {used}/{budget})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl llm_chat_v1::Server for Enforcer {
     fn chat(
         &mut self,
         params: llm_chat_v1::ChatParams,
         mut results: llm_chat_v1::ChatResults,
     ) -> Promise<(), capnp::Error> {
-        let used = {
-            let l = self.ledger.borrow();
-            l.total_input_tokens + l.total_output_tokens
-        };
-        if used >= self.budget_tokens {
-            return Promise::err(capnp::Error::failed(format!(
-                "enforcer: budget exhausted (used {used}/{budget})",
-                budget = self.budget_tokens
-            )));
-        }
+        pry!(self.precheck());
+        let budget = self.budget_tokens;
         let upstream = self.upstream.clone();
         // Forward: copy the request and call upstream.chat().
         let mut req = upstream.chat_request();
@@ -70,11 +105,12 @@ impl llm_chat_v1::Server for Enforcer {
             let r = resp.get()?;
             let inner = r.get_resp()?;
             results.get().set_resp(inner)?;
-            let mut l = ledger.borrow_mut();
-            l.total_calls += 1;
-            l.total_input_tokens += inner.get_input_tokens() as u64;
-            l.total_output_tokens += inner.get_output_tokens() as u64;
-            Ok(())
+            Enforcer::record_and_cap(
+                &ledger,
+                budget,
+                inner.get_input_tokens() as u64,
+                inner.get_output_tokens() as u64,
+            )
         })
     }
 
@@ -98,16 +134,8 @@ impl llm_chat_v1::Server for Enforcer {
         params: llm_chat_v1::AgentStreamParams,
         mut results: llm_chat_v1::AgentStreamResults,
     ) -> Promise<(), capnp::Error> {
-        let used = {
-            let l = self.ledger.borrow();
-            l.total_input_tokens + l.total_output_tokens
-        };
-        if used >= self.budget_tokens {
-            return Promise::err(capnp::Error::failed(format!(
-                "enforcer: budget exhausted (used {used}/{budget})",
-                budget = self.budget_tokens
-            )));
-        }
+        pry!(self.precheck());
+        let budget = self.budget_tokens;
         let upstream = self.upstream.clone();
         let mut req = upstream.agent_stream_request();
         let p = pry!(params.get());
@@ -132,11 +160,7 @@ impl llm_chat_v1::Server for Enforcer {
                 total_out = total_out.saturating_add(s.get_output_tokens() as u64);
             }
             results.get().set_resp(inner)?;
-            let mut l = ledger.borrow_mut();
-            l.total_calls += 1;
-            l.total_input_tokens += total_in;
-            l.total_output_tokens += total_out;
-            Ok(())
+            Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
     }
 
@@ -148,16 +172,8 @@ impl llm_chat_v1::Server for Enforcer {
         params: llm_chat_v1::AgentParams,
         mut results: llm_chat_v1::AgentResults,
     ) -> Promise<(), capnp::Error> {
-        let used = {
-            let l = self.ledger.borrow();
-            l.total_input_tokens + l.total_output_tokens
-        };
-        if used >= self.budget_tokens {
-            return Promise::err(capnp::Error::failed(format!(
-                "enforcer: budget exhausted (used {used}/{budget})",
-                budget = self.budget_tokens
-            )));
-        }
+        pry!(self.precheck());
+        let budget = self.budget_tokens;
         let upstream = self.upstream.clone();
         let mut req = upstream.agent_request();
         let in_req = pry!(pry!(params.get()).get_req());
@@ -174,11 +190,7 @@ impl llm_chat_v1::Server for Enforcer {
                 total_out = total_out.saturating_add(s.get_output_tokens() as u64);
             }
             results.get().set_resp(inner)?;
-            let mut l = ledger.borrow_mut();
-            l.total_calls += 1;
-            l.total_input_tokens += total_in;
-            l.total_output_tokens += total_out;
-            Ok(())
+            Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
     }
 }
@@ -195,9 +207,22 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let budget_tokens: u64 = std::env::var("DARUDE_BUDGET_TOKENS")
+        // Per-instance budget, in priority order:
+        //   1. init.dat `{"budgetTokens": N}` — a spawn-time budget
+        //      (spawn.v1 params), how a parent gives a subagent's
+        //      enforcer its own allowance (docs/subagents.md).
+        //   2. DARUDE_BUDGET_TOKENS env — a launch-wide default.
+        //   3. 1_000_000 fallback.
+        let budget_from_init: Option<u64> = std::env::var("DARUDE_STATE_DIR")
             .ok()
-            .and_then(|s| s.parse().ok())
+            .map(std::path::PathBuf::from)
+            .and_then(|d| std::fs::read(d.join("init.dat")).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("budgetTokens").and_then(|n| n.as_u64()));
+        let budget_tokens: u64 = budget_from_init
+            .or_else(|| {
+                std::env::var("DARUDE_BUDGET_TOKENS").ok().and_then(|s| s.parse().ok())
+            })
             .unwrap_or(1_000_000);
 
         // Shared ledger so usage stats reflect the grain as a whole;

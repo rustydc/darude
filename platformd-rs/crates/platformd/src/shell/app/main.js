@@ -50,6 +50,17 @@ const TAB_COMPONENTS = {
 
 // Admin-only dashboard tabs (hidden from the nav for non-admins).
 const ADMIN_TABS = ["users", "isolation"];
+// Platform-served interfaces the platform grants at launch; never a
+// slot the launcher fills (mirrors rpc::is_platform_synth server-side).
+const PLATFORM_SYNTH = [
+  "spawn.v1",
+  "schedule.v1",
+  "saver.v1",
+  "deliver.v1",
+  "shelf.v1",
+  "factory.v1",
+  "powerbox_request.v1",
+];
 
 // Fallback poll only — the /api/events SSE stream is what actually
 // drives updates (grain states pushed, apps/membrane bumps). This
@@ -96,9 +107,11 @@ function App() {
   const [route, setRoute] = useState({ type: "tab", tab: "instances" });
   const [currentGrain, setCurrentGrain] = useState(null);
   const [grains, setGrains] = useState([]); // all live grains for the sidebar forest
-  const [apps, setApps] = useState([]); // launchable packages for the sidebar
+  const [apps, setApps] = useState([]); // installed packages (dashboard tabs)
+  const [shelf, setShelf] = useState([]); // /api/shelf entries: home order, labels, hidden, factories
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
+  const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
   // Optimistic "starting" placeholders, one per in-flight launch. The
   // launch request blocks while any state templates build (the build
   // runs an invisible grain), so no real row exists yet — these give
@@ -137,6 +150,14 @@ function App() {
       setApps(a.filter((x) => !x.hidden));
     } catch {
       /* ignore */
+    }
+    try {
+      // The shelf drives the sidebar: entry order, per-user labels,
+      // hidden flags, and the launchable factories.
+      const sh = await getJson("/api/shelf");
+      setShelf(sh.entries || []);
+    } catch {
+      /* keep last good shelf */
     }
   }
 
@@ -188,12 +209,34 @@ function App() {
     setShare((s) => ({ ...s, open: false }));
   }
 
-  async function launch(packageId) {
+  // Unbound singular requires of a package: interface-typed, not
+  // `many:`, no sibling `from:` wiring, not platform-synthesized. These
+  // are the slots the launcher must fill with a grain — the same set
+  // the server would reject the launch for if left empty.
+  function unboundRequires(app) {
+    const req = (app && app.requires) || {};
+    return Object.entries(req)
+      .filter(
+        ([, r]) =>
+          r &&
+          r.interface &&
+          !r.many &&
+          !(r.from && r.from.length) &&
+          !PLATFORM_SYNTH.includes(r.interface),
+      )
+      .map(([logical, r]) => ({ logical, interface: r.interface }));
+  }
+
+  async function doLaunch(packageId, bindings, config) {
+    const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
-    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (app && app.name) || packageId };
+    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
     setLaunching((l) => [...l, ph]);
     try {
-      const r = await post(`/api/apps/${packageId}/launch`);
+      const body = {};
+      if (bindings) body.requiresBindings = bindings;
+      if (config && Object.keys(config).length) body.initialConfig = config;
+      const r = await post(`/api/apps/${packageId}/launch`, body);
       if (!r.ok) {
         alert(r.data.error || "launch failed");
         return;
@@ -204,6 +247,21 @@ function App() {
       else goTab("instances");
     } finally {
       setLaunching((l) => l.filter((p) => p.key !== ph.key));
+    }
+  }
+
+  async function launch(packageId) {
+    const app = apps.find((a) => a.id === packageId);
+    const slots = unboundRequires(app);
+    const config = (app && app.config) || [];
+    // Nothing to ask (no unbound slots, no first-run config): launch
+    // straight away. Otherwise open the dialog to pick a grain for each
+    // slot (the pre-launch half of the powerbox) and/or fill the
+    // first-run config form (e.g. "paste your OpenAI key").
+    if (slots.length === 0 && config.length === 0) {
+      await doLaunch(packageId, null, null);
+    } else {
+      setLaunchDialog({ packageId, app, slots, config });
     }
   }
 
@@ -297,6 +355,9 @@ function App() {
     es.addEventListener("apps", () => {
       if (!pausedRef.current) refreshLists();
     });
+    es.addEventListener("shelf", () => {
+      if (!pausedRef.current) refreshLists();
+    });
     es.addEventListener("membrane", bump);
     return () => {
       clearTimeout(bumpTimer);
@@ -333,6 +394,7 @@ function App() {
         grains=${grains}
         launching=${launching}
         apps=${apps}
+        shelf=${shelf}
         currentId=${route.type === "grain" ? route.id : null}
         onOpen=${(i) => openGrain(i)}
         onRename=${rename}
@@ -372,7 +434,80 @@ function App() {
         setTick((t) => t + 1);
       }}
     />
+    <${LaunchDialog}
+      dialog=${launchDialog}
+      grains=${grains}
+      onClose=${() => setLaunchDialog(null)}
+      onLaunch=${(bindings, config) => {
+        const pkg = launchDialog.packageId;
+        setLaunchDialog(null);
+        doLaunch(pkg, bindings, config);
+      }}
+    />
   <//>`;
+}
+
+// Pre-launch dialog: for each unbound singular require, pick one of
+// your grains that provides the interface (the launch-time face of the
+// powerbox — a cap wired before boot); and fill any first-run config
+// the package declares (e.g. "paste your OpenAI key"). Secret fields go
+// straight to the grain's private init.dat, never the control plane.
+function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
+  const ref = useRef(null);
+  const [picks, setPicks] = useState({});
+  const [cfg, setCfg] = useState({});
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (dialog && !d.open) {
+      setPicks({});
+      setCfg({});
+      d.showModal();
+    } else if (!dialog && d.open) {
+      d.close();
+    }
+  }, [dialog && dialog.packageId]);
+  const candidatesFor = (iface) =>
+    (grains || []).filter((g) => !g.deleted && (g.provides || []).includes(iface));
+  const slots = (dialog && dialog.slots) || [];
+  const config = (dialog && dialog.config) || [];
+  // Every slot must be filled; config fields are optional (a provider
+  // can be launched keyless and configured later via its web UI).
+  const ready = slots.every((s) => picks[s.logical]);
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    <h3>launch ${dialog ? (dialog.app ? dialog.app.name : dialog.packageId) : ""}</h3>
+    ${slots.length
+      ? html`<p class="status">This app needs a capability for each slot below. Pick one of your grains that provides it.</p>`
+      : null}
+    ${slots.map((s) => {
+      const cands = candidatesFor(s.interface);
+      return html`<div key=${s.logical}>
+        <label>${s.logical} <span class="status">(${s.interface})</span></label>
+        ${cands.length
+          ? html`<select
+              value=${picks[s.logical] || ""}
+              onChange=${(e) => setPicks({ ...picks, [s.logical]: e.target.value })}>
+              <option value="">choose a grain…</option>
+              ${cands.map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+            </select>`
+          : html`<div class="status">no grain of yours provides ${s.interface} — launch one first</div>`}
+      </div>`;
+    })}
+    ${config.map(
+      (f) => html`<div key=${f.key}>
+        <label>${f.label || f.key}</label>
+        <input
+          type=${f.secret ? "password" : "text"}
+          autocomplete=${f.secret ? "new-password" : "off"}
+          value=${cfg[f.key] || ""}
+          onInput=${(e) => setCfg({ ...cfg, [f.key]: e.target.value })} />
+      </div>`,
+    )}
+    <div class="row">
+      <button onClick=${onClose}>cancel</button>
+      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks, cfg)}>launch</button>
+    </div>
+  </div></dialog>`;
 }
 
 // --- sidebar ----------------------------------------------------------
@@ -388,8 +523,10 @@ function shortGrainName(name, appName) {
 }
 
 // Build the app forest from instance parent_id links: roots (no visible
-// parent) are top-level apps; descendants nest under them.
-function buildForest(grains) {
+// parent) are top-level apps; descendants nest under them. `shelfIdx`
+// (entryId -> index in /api/shelf order) pins root order: shelved
+// order first, name as the tiebreak for anything unpinned.
+function buildForest(grains, shelfIdx) {
   const byId = new Map(grains.map((i) => [i.id, i]));
   const childrenOf = new Map();
   const roots = [];
@@ -402,7 +539,11 @@ function buildForest(grains) {
     }
   }
   const byName = (a, b) => (a.name || "").localeCompare(b.name || "");
-  roots.sort(byName);
+  const idx = (i) => {
+    const n = shelfIdx && shelfIdx.get("g:" + i.id);
+    return n === undefined ? Infinity : n;
+  };
+  roots.sort((a, b) => idx(a) - idx(b) || byName(a, b));
   for (const kids of childrenOf.values()) kids.sort(byName);
   // Disambiguate roots that share a name (multiple launches of one app).
   const nameCounts = {};
@@ -413,8 +554,25 @@ function buildForest(grains) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, grains, launching, apps, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
-  const { childrenOf, roots, nameCounts } = buildForest(grains);
+function Sidebar({ me, grains, launching, apps, shelf, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+  // The shelf is the home surface: it orders the grain forest, hides
+  // what the user hid, relabels what they relabeled, and lists the
+  // factories the launch policy grants them. `grains` (the live
+  // instances view) still supplies status/routes for each row.
+  const entries = shelf || [];
+  const meta = new Map(entries.map((e) => [e.entryId, e]));
+  const shelfIdx = new Map(entries.map((e, n) => [e.entryId, n]));
+  const visible = grains
+    .filter((i) => {
+      const m = meta.get("g:" + i.id);
+      return !(m && m.hidden);
+    })
+    .map((i) => {
+      const m = meta.get("g:" + i.id);
+      return m && m.label && m.label !== i.name ? { ...i, name: m.label } : i;
+    });
+  const factories = entries.filter((e) => e.kind === "factory" && !e.hidden);
+  const { childrenOf, roots, nameCounts } = buildForest(visible, shelfIdx);
   const pending = launching || [];
   return html`<aside id="sidebar">
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
@@ -453,10 +611,10 @@ function Sidebar({ me, grains, launching, apps, currentId, onOpen, onRename, onL
       </ul>
       <div class="sidebar-head">apps</div>
       <ul id="app-list">
-        ${apps.length === 0
+        ${factories.length === 0
           ? html`<li class="empty">no apps</li>`
-          : apps.map(
-              (a) => html`<${AppRow} key=${a.id} app=${a} onLaunch=${onLaunch} />`,
+          : factories.map(
+              (e) => html`<${AppRow} key=${e.refId} app=${{ id: e.refId, name: e.label }} onLaunch=${onLaunch} />`,
             )}
       </ul>
     </div>
@@ -886,9 +1044,26 @@ function GrainFrame({ inst }) {
 
 function Nav({ me, active, onTab }) {
   const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => !ADMIN_TABS.includes(t));
+  // Pending-consent badge on the powerbox tab: a grain waiting on the
+  // owner's decision should be visible without opening the tab.
+  const [pending, setPending] = useState(0);
+  useEffect(() => {
+    const load = () =>
+      getJson("/api/powerbox/requests")
+        .then((r) => setPending((r.requests || []).length))
+        .catch(() => {});
+    load();
+    const es = new EventSource("/api/events");
+    es.addEventListener("powerbox", load);
+    return () => es.close();
+  }, []);
   return html`<nav id="nav">
     ${tabs.map(
-      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}>${t}</a>`,
+      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}
+        >${t}${t === "powerbox" && pending > 0
+          ? html`<span class="nav-badge">${pending}</span>`
+          : null}</a
+      >`,
     )}
   </nav>`;
 }

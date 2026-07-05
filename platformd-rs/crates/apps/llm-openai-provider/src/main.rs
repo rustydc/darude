@@ -413,6 +413,9 @@ fn main() -> Result<()> {
         let state_dir = std::env::var("DARUDE_STATE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        // First-run: promote a launcher-supplied key/model (init.dat)
+        // into the canonical grain-private files. No-op once configured.
+        key_ui::seed_from_init(&state_dir);
         let initial = key_ui::load_persisted(&state_dir).unwrap_or_default();
         if initial.is_empty() {
             eprintln!(

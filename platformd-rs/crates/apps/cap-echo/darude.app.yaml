@@ -20,4 +20,15 @@ routes: []
 
 provides:
   - interface: cap_echo.v1
+  # Receiver side of the powerbox: approved requests + user offers land
+  # here. The powerbox e2e counts arrivals through receivedCount().
+  - interface: accept_cap.v1
+
+requires:
+  # The owner's shelf — platform-served (no binding needed at launch).
+  # shelfLabels() walks it; the subagent/shelf e2es assert the round trip.
+  home: { interface: shelf.v1 }
+  # The consent flow's grain-side door (platform-served). requestCap()
+  # files through it; the powerbox e2e drives request → approve → use.
+  powerbox: { interface: powerbox_request.v1 }
 

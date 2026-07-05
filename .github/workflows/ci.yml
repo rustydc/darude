@@ -172,6 +172,26 @@ jobs:
       # runner-robust.
       - name: e2e — attenuated subagents (spawn grants)
         run: bash scripts/e2e-subagent-rs.sh
+      # Shelf + factory: the home projected from the lattice, grain-side
+      # shelf.v1 delivery, spawn-through-a-factory-cap, share/sever
+      # reshaping the recipient's shelf. Imaged cap-echo, path-routed.
+      - name: e2e — shelf + factory (home projection)
+        run: bash scripts/e2e-shelf-rs.sh
+      # Powerbox consent: a grain requests a cap it wasn't wired with,
+      # the owner approves, the offer machinery delivers it, and a
+      # source-access sever cuts the introduction transitively.
+      - name: e2e — powerbox consent (request → approve → sever)
+        run: bash scripts/e2e-powerbox-rs.sh
+      # User-supplied LLM keys: first-run config seeds the provider's
+      # private key; asserts it never reaches the control plane/audit.
+      # Needs the egress bridge (the provider grain has egress).
+      - name: e2e — user keys (first-run config)
+        run: bash scripts/e2e-userkey-rs.sh
+      # Per-child subagent budgets: a chat spawns a fresh enforcer for a
+      # budgeted subagent; a runaway child is capped at its allowance
+      # while the parent keeps working. Path-routed.
+      - name: e2e — per-child subagent budgets
+        run: bash scripts/e2e-subagent-budget-rs.sh
       # The agent-coding workspace story (agent principal + forgejo +
       # workspace + attenuated reviewer delegation). Self-skips here: the
       # forgejo/workspace image artifacts aren't staged in this job (they

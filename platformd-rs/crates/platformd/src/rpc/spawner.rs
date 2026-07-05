@@ -103,7 +103,7 @@ pub struct GrantSpec {
 /// it to the original exported hook, whose `darude_caretaker_id`
 /// carries the row id. Follows the resolution chain defensively for
 /// promise-wrapped hooks. None = not a membrane cap (refuse).
-fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
+pub(crate) fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
     if let Some(id) = hook.darude_caretaker_id() {
         return Some(id);
     }
@@ -118,11 +118,6 @@ fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
     None
 }
 
-/// Platform-synthesized interfaces whose rights_json encodes scopes,
-/// not shareable rights. Delegating one through a SpawnGrant is
-/// refused: the child gets its own (via its manifest's `requires:`),
-/// scoped by the platform, never a hand-me-down of the parent's.
-const PLATFORM_SYNTH_INTERFACES: &[&str] = &["spawn.v1", "schedule.v1", "saver.v1", "deliver.v1"];
 
 /// Validate one spawn-time grant against the broker and the child
 /// grain's manifest, then mint the child's broker row. Returns the
@@ -206,7 +201,7 @@ pub fn mint_spawn_grant(
         else {
             anyhow::bail!("grant targets slot {:?}, which is not an interface require", g.slot);
         };
-        if PLATFORM_SYNTH_INTERFACES.contains(&interface.as_str()) {
+        if crate::rpc::is_platform_synth(interface) {
             anyhow::bail!(
                 "slot {:?} is platform-synthesized ({interface}); it cannot be \
                  delegated through a SpawnGrant — the child's manifest gets its own",
@@ -265,6 +260,7 @@ impl spawn::Server for SpawnImpl {
         let interface = pry!(pry!(p.get_interface()).to_str()).to_string();
         let init_params = pry!(p.get_params()).to_vec();
         let instance_name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let grain_hint = pry!(pry!(p.get_grain_id()).to_str()).to_string();
 
         // Extract the spawn-time grants. The row-id recovery happens
         // here, while the params (and their cap table) are live; the
@@ -352,6 +348,7 @@ impl spawn::Server for SpawnImpl {
                 init_params,
                 grants,
                 instance_name,
+                grain_hint,
                 &mut results,
             )
             .await
@@ -378,32 +375,40 @@ async fn do_spawn(
     init_params: Vec<u8>,
     grants: Vec<GrantSpec>,
     instance_name: String,
+    grain_hint: String,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
     // 1. Look up the package + its manifest, then pick the grain
-    //    template that advertises the requested interface. With
-    //    multi-grain packages a single package can offer several
-    //    interfaces from different grains; interface-based
-    //    selection keeps the Spawn wire small (no grain_id param).
-    //    Ambiguity (two grains providing the same interface) is an
-    //    error — the caller would need grain-level addressing,
-    //    which is a future Spawn schema bump.
+    //    template. When `grain_hint` names a grain, use it (and check
+    //    it advertises the interface); otherwise select by interface
+    //    alone, which is an error if more than one grain matches (the
+    //    caller must then disambiguate with grainId).
     let pkg_manifest = crate::rpc::offer::read_manifest_for_package(&db, &package_id)
         .with_context(|| format!("package {package_id} not registered"))?;
-    let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
-        .grains
-        .iter()
-        .filter(|g| g.provides.iter().any(|p| p.interface == interface))
-        .collect();
-    let grain = match matching.as_slice() {
-        [g] => *g,
-        [] => anyhow::bail!(
-            "package {package_id} has no grain advertising interface {interface}"
-        ),
-        _ => anyhow::bail!(
-            "package {package_id} has multiple grains advertising {interface}; \
-             grain-level spawn addressing not yet supported"
-        ),
+    let grain = if !grain_hint.is_empty() {
+        let g = pkg_manifest.grain(&grain_hint).ok_or_else(|| {
+            anyhow::anyhow!("package {package_id} has no grain `{grain_hint}`")
+        })?;
+        if !g.provides.iter().any(|p| p.interface == interface) {
+            anyhow::bail!("grain `{grain_hint}` does not advertise interface {interface}");
+        }
+        g
+    } else {
+        let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
+            .grains
+            .iter()
+            .filter(|g| g.provides.iter().any(|p| p.interface == interface))
+            .collect();
+        match matching.as_slice() {
+            [g] => *g,
+            [] => anyhow::bail!(
+                "package {package_id} has no grain advertising interface {interface}"
+            ),
+            _ => anyhow::bail!(
+                "package {package_id} has multiple grains advertising {interface}; \
+                 pass grainId to disambiguate"
+            ),
+        }
     };
     let grain_id = grain.id.clone();
 
@@ -469,10 +474,18 @@ async fn do_spawn(
     //    child's own manifest-declared spawn caps chain under it, so
     //    tearing down the child (or anything above it) also revokes
     //    whatever the child spawned.
+    //
+    //    Rights = the spawned grain's declared vocabulary, so a
+    //    spawned provider's cap is usable AND re-delegatable exactly
+    //    like a launch-wired one (the `from:` wiring grant carries the
+    //    require's rights). Without this, re-delegating a spawned
+    //    enforcer into a child chat's `llm` slot fails the slot's
+    //    rights-coverage check — the returned cap would hold no rights.
+    let owner_rights = crate::manifest::grain_owner_roles(grain);
     let new_cap_id = broker.grant_capability(&GrantParams {
         subject_id: spawner_id.clone(),
         object_id: inst.instance_id.clone(),
-        rights: vec![],
+        rights: owner_rights,
         parent_id: Some(authority_cap_id),
         logical: None,
         display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),

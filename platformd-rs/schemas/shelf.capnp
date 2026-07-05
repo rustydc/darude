@@ -44,12 +44,16 @@ interface Factory extends(Intro.Introspectable) {
   # darude.app.yaml the package was installed from.
   describe @0 () -> (info :Info);
 
-  # Spawn a new instance. Caller becomes the owner (identity flows from
-  # the call context — the broker knows who's calling). The new grain's
-  # main capability is returned as Capability; the caller will normally
-  # then add it to a shelf.
+  # Spawn a new instance. Caller becomes the owner (the factory cap is
+  # minted per user; instances land parented to that user's root cap,
+  # NOT to the factory — uninstalling an app never reaps the grains
+  # spawned from it). The new grain's main capability is returned; the
+  # caller will normally then add it to a shelf. `instanceId` names the
+  # user-facing (default) grain's instance for shells/tools that
+  # address grains by id. `grain` is null for HTTP-only apps (nothing
+  # callable to wrap — the shelf entry's url is the surface).
   spawn @1 (displayName :Text, initialConfig :List(ConfigEntry))
-        -> (grain :Capability);
+        -> (grain :Capability, instanceId :Text);
 
   struct Info {
     appId       @0 :Text;

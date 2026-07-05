@@ -1,0 +1,3 @@
+# Image archives are staged from the agent package's build artifacts at
+# e2e time (scripts/e2e-subagent-budget-rs.sh); never committed.
+*.tar

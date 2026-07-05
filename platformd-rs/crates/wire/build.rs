@@ -31,6 +31,7 @@ fn main() {
         "self-notify-v1.capnp",
         "session.capnp",
         "shelf.capnp",
+        "powerbox-request.capnp",
         "spawn.capnp",
         "subagent.capnp",
         "taggable.capnp",

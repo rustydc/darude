@@ -623,13 +623,15 @@ macOS
 ## Deferred
 
 ```text
-dynamic post-bootstrap introduction
-  B provides a resource; C is later granted access via broker +
-  user consent. Same caretaker machinery, but it drags a consent
-  flow, grant UI, and registry semantics with it (and the broker's
-  OWN caretaker must be the floor, since B is untrusted).
-  Its own milestone — do not let it ride in on "the broker already
-  mints caretakers."
+dynamic post-bootstrap introduction        ✅ BUILT (docs/powerbox.md)
+  A grain requests an interface it wasn't wired with; its owner
+  grants it in the shell; approval rides the ordinary offer
+  machinery (a broker grant chained under the approver's own access,
+  caretaker-wrapped, replayed). The grain names an interface, never a
+  source; a human decides asynchronously; the broker's caretaker is
+  the floor. powerbox_request.v1 + the consent queue + the shell
+  cards. Deferred within it: persisted denials / rate limiting,
+  request expiry, agent-policy auto-approval.
 
 app.spawn.v1 and the platform-capability surface
   the first runtime platform capability; lets a holder spawn

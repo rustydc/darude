@@ -1,7 +1,6 @@
-// platformd entrypoint. Boots SQLite, seeds shared infra (provider +
-// enforcer), starts the supervisor on a LocalSet, and serves HTTP.
-// Per-user chat grains are auto-provisioned at user-creation time
-// (see owners::provision_user_chat).
+// platformd entrypoint. Boots SQLite, seeds the app catalog, starts
+// the supervisor on a LocalSet, and serves HTTP. Users land with an
+// empty shelf and instantiate apps from the catalog's factories.
 
 use darude_platformd_lib::{events, http, install, rpc, snapshot, state, state_templates, supervisor};
 
@@ -148,6 +147,9 @@ async fn run() -> Result<()> {
     // instance I just installed" without holding a direct ref to the
     // !Send supervisor.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<state::SupervisorCmd>();
+    // Platform-served caps that launch instances (factory.v1) push
+    // through the same command loop as the HTTP handlers.
+    supervisor.set_cmd_tx(tx.clone());
 
     // Supervisor task: starts everything already installed, then
     // listens on the channel for new-instance starts.

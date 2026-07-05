@@ -10,20 +10,34 @@
 # container. The docker-compose.yml does this for you.
 
 # ---------------------------- build stage ----------------------------
-FROM rust:1.83-slim-bookworm AS build
+# Ubuntu, not the Debian rust image. Two package realities force this:
+#   - JDK 21 (collab-notes javac) was never in bookworm main, and the
+#     bookworm-backports build was culled when trixie went stable — the
+#     apt install exits 100, which broke this image on every branch.
+#   - The wave grain build (apps/wave/fetch.sh) bundles the host's
+#     JDK 8 JRE tree into its img.tar; openjdk-8 lives on in Ubuntu's
+#     universe archive but left Debian years ago.
+# Ubuntu 24.04 carries both, and matches the toolchain CI and
+# scripts/setup-ubuntu.sh already use. Rust comes from rustup: the
+# workspace pins its toolchain in rust-toolchain.toml, so the rustup
+# shim downloads the pinned compiler on the first cargo invocation
+# (the old rust:1.83 base was re-downloading it anyway).
+FROM ubuntu:24.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
-# JDK 21 (collab-notes javac) isn't in bookworm's main repo — it lands in
-# Debian trixie. Pull it from bookworm-backports; everything else is in main.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils git python3 build-essential pkg-config \
-      capnproto libcapnp-dev \
-    && echo 'deb http://deb.debian.org/debian bookworm-backports main' \
-         > /etc/apt/sources.list.d/backports.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends -t bookworm-backports \
-         openjdk-21-jdk-headless \
+      capnproto libcapnp-dev unzip skopeo busybox-static \
+      openjdk-21-jdk-headless openjdk-8-jre-headless \
     && rm -rf /var/lib/apt/lists/*
+
+# umoci (pack-app-image.sh's OCI unpacker) isn't an apt package —
+# release binary, same fetch as CI's "Install umoci" step.
+RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
+      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+ENV PATH=/root/.cargo/bin:$PATH
 
 WORKDIR /src
 COPY . .

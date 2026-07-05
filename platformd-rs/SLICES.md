@@ -163,11 +163,14 @@ Tests-per-slice as a rough quality signal:
 These are the things the rewrite is *for*. Tracked here so they don't
 get forgotten when we're heads-down on parity work.
 
-- **Shelf / Factory primitives.** Replace today's "auto-provisioned
-  basic-chat at signup" with the shelf-grain model. User signup mints
-  one shelf grain; an installed factory exists per app; the default
-  catalog is a shelf owned by the platform pseudo-user, granted to
-  every signup. (Designed; not built.)
+- **Shelf / Factory primitives.** ✅ Built (docs/shelf.md), with a
+  twist on the design: the shelf is a *projection* of the capability
+  lattice (live caps + launchable packages), served platform-side
+  behind the shelf.v1/factory.v1 capnp interfaces — no shelf grain
+  process, no signup provisioning, no backfill. One spawn pipeline
+  (`shelf::spawn_from_package`) behind both the HTTP launch door and
+  factory.spawn. Deferred: configSchema-driven first-run forms,
+  catalogs-as-shareable-shelves.
 - **SchemaRegistry.** Serve capnp schema bytes by interface ID, plus
   a tool-use-JSON projection. This is the bridge to agent tool-use.
 - **User-installable packages.** Content-addressed package store

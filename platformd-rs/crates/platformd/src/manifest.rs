@@ -48,6 +48,27 @@ pub struct Manifest {
     /// NOT the same as `primary_grain()` (which is the first auto_start
     /// grain — typically a provider, not the user-facing surface).
     pub default_grain: String,
+    /// First-run configuration fields the launcher is prompted for
+    /// (`Factory.describe().configSchema`, docs/user-keys.md). Each
+    /// entry becomes a form field; the launcher's answers ride
+    /// `Factory.spawn().initialConfig` → the default grain's private
+    /// `init.dat` (JSON) before boot. `secret: true` fields are
+    /// redacted from audit and rendered as password inputs — this is
+    /// the "paste your OpenAI key" hook. Empty for apps with no
+    /// first-run config.
+    pub config: Vec<ConfigField>,
+}
+
+/// One first-run config field (manifest `config:` entry).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfigField {
+    pub key: String,
+    /// Human label for the form field; falls back to `key`.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Password-style input; redacted from audit. Default false.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// One sandboxed process template within a package.
@@ -349,6 +370,8 @@ struct RawManifest {
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
+    #[serde(default)]
+    config: Vec<ConfigField>,
 }
 
 #[derive(Deserialize)]
@@ -494,6 +517,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         hidden: raw_m.hidden,
         grains,
         default_grain,
+        config: raw_m.config,
     })
 }
 
@@ -1134,6 +1158,35 @@ version: 1.0.0
 runtime: { type: command, command: ["./solo"] }
 "#;
         assert_eq!(parse(flat).unwrap().default_grain_id(), DEFAULT_GRAIN_ID);
+    }
+
+    #[test]
+    fn config_fields_parse_with_defaults() {
+        let m = parse(
+            r#"
+id: prov
+name: Provider
+version: 1.0.0
+runtime: { type: command, command: ["./prov"] }
+config:
+  - key: key
+    label: API key
+    secret: true
+  - key: model
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.config.len(), 2);
+        assert_eq!(m.config[0].key, "key");
+        assert_eq!(m.config[0].label.as_deref(), Some("API key"));
+        assert!(m.config[0].secret);
+        // Defaults: no label, secret false.
+        assert_eq!(m.config[1].key, "model");
+        assert_eq!(m.config[1].label, None);
+        assert!(!m.config[1].secret);
+        // Absent config → empty.
+        let flat = parse("id: x\nname: X\nversion: '0'\nruntime: { type: command, command: [/bin/true] }\n").unwrap();
+        assert!(flat.config.is_empty());
     }
 
     #[test]

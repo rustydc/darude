@@ -80,8 +80,12 @@ First-party grains (`platformd-rs/crates/apps/`):
   egress, make the outbound call. The trust terminus: key + egress live
   here and nowhere else.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
-  `llm.chat.v1`; tracks tokens / enforces budget in its own private
-  state. A transparent proxy the chat can't tell from a raw provider.
+  `llm.chat.v1`; tracks tokens / enforces a token budget (a hard
+  ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`)
+  in its own private state. A transparent proxy the chat can't tell
+  from a raw provider — which is what lets a parent chat spawn a
+  *fresh* enforcer per subagent so a runaway child is capped at its own
+  allowance (`docs/subagents.md`).
 - **llm-router** — fans `llm.chat.v1` across providers with a model
   catalog and a UI picker.
 - **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for
@@ -152,8 +156,13 @@ the gVisor tier and receive their authority as bound caps):
 
 - **The shell owns all auth.** Apps have no login pages and see no
   passwords. The shell session cookie never reaches a grain.
-- **Grains are per-user.** Each user gets their own chat grain at signup;
-  providers/enforcers are platform-shared.
+- **Grains are per-user.** Users land on an empty **shelf** — their
+  home, projected live from the capability lattice (grains they hold
+  caps over + factories the launch policy grants them) — and
+  instantiate apps from the catalog's factories (`docs/shelf.md`);
+  providers/enforcers are platform-shared. A grain can hold its
+  owner's shelf as an ordinary cap (`requires: home: shelf.v1`) and
+  walk or spawn from it — agent-instantiates-an-app is one method call.
 - **Per-request identity reaches grains as HTTP headers** injected by the
   `/app/<id>/*` proxy and stripped from any inbound request:
   - `X-Darude-User-Id` — the stable platform user id. (An earlier
@@ -183,6 +192,14 @@ the gVisor tier and receive their authority as bound caps):
   sharer's access severs everything they passed on, at any depth. Sever
   it from the shell's capabilities tab and the next request fails — the
   same broker machinery as app-to-app caps.
+- **Asking is a capability, too** (`docs/powerbox.md`). A grain that
+  wasn't wired with some interface can *request* it
+  (`powerbox_request.v1`): it names an interface, never a source, and
+  its owner approves in the shell. Approval runs the ordinary powerbox
+  offer — a broker grant chained under the approver's own access,
+  caretaker-wrapped, replayed on restart — so consent is asynchronous
+  and the granted cap is as severable as any share. The launch dialog
+  is the same idea before boot: pick a grain for each unbound slot.
 - **Agent service accounts.** An agent is a principal in the same users
   table (`kind: agent`), shareable by handle through the *same* share
   endpoint as a human. The structural difference is the rooting rule:
