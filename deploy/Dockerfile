@@ -10,20 +10,24 @@
 # container. The docker-compose.yml does this for you.
 
 # ---------------------------- build stage ----------------------------
+# JDK 21 (collab-notes javac) isn't in bookworm's main repo, and the
+# bookworm-backports build was culled when trixie went stable (the apt
+# install started exiting 100 and broke this image on every branch).
+# Copy Temurin's JDK instead — pinned upstream, immune to Debian archive
+# churn. jammy's glibc (2.35) is older than bookworm's (2.36), so the
+# copied binaries run in the build stage as-is.
+FROM eclipse-temurin:21-jdk-jammy AS jdk21
+
 FROM rust:1.83-slim-bookworm AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
-# JDK 21 (collab-notes javac) isn't in bookworm's main repo — it lands in
-# Debian trixie. Pull it from bookworm-backports; everything else is in main.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils git python3 build-essential pkg-config \
       capnproto libcapnp-dev \
-    && echo 'deb http://deb.debian.org/debian bookworm-backports main' \
-         > /etc/apt/sources.list.d/backports.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends -t bookworm-backports \
-         openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=jdk21 /opt/java/openjdk /opt/java/openjdk
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH=$JAVA_HOME/bin:$PATH
 
 WORKDIR /src
 COPY . .
