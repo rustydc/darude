@@ -1,0 +1,8 @@
+# Keep the deploy-image build context at clean-checkout parity (CI
+# builds from a fresh clone; a local tree carries a multi-GB cargo
+# target dir that COPY . . would otherwise drag into the image).
+.git
+platformd-rs/target
+node_modules
+data
+*.log
