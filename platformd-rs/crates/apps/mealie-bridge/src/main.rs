@@ -30,16 +30,25 @@ pub mod mealie_v1_capnp {
 use mealie_v1_capnp::mealie_v1;
 const MEALIE_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mealie-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use futures::lock::Mutex;
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::time::Duration;
 
 const DEFAULT_BASE: &str = "http://127.0.0.1:9000";
 // Mealie's well-known first-run admin (changeable in start.sh / env).
 const DEFAULT_USER: &str = "changeme@example.com";
 const DEFAULT_PASSWORD: &str = "MyPassword";
 const DEFAULT_PER_PAGE: u32 = 50;
+/// How often the durable-watch poller checks the household's items while
+/// the grain is awake (a grocery list moves at human speed; loopback poll
+/// is cheap).
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Max items returned per changesSince, and the server-side window the
+/// probe fetches per poll.
+const CHANGES_LIMIT: u32 = 100;
 
 struct Inner {
     http: reqwest::Client,
@@ -161,6 +170,21 @@ impl Inner {
 struct MealieBridge {
     inner: Rc<Inner>,
     can_write: bool,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
+}
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop. The grain is one household account (no per-principal identity to
+/// carry), so the scope is just the optional list filter.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    /// Narrow the probe to one shopping list ("" = any list).
+    #[serde(default)]
+    list_id: String,
 }
 
 impl MealieBridge {
@@ -494,9 +518,144 @@ impl mealie_v1::Server for MealieBridge {
         _results: mealie_v1::SubscribeResults,
     ) -> Promise<(), capnp::Error> {
         Promise::err(capnp::Error::unimplemented(
-            "mealie.v1 subscribe: not implemented yet (Mealie has no push; polling TBD)".into(),
+            "mealie.v1 subscribe: live tier not implemented; use watch (durable)".into(),
         ))
     }
+
+    fn changes_since(
+        &mut self,
+        params: mealie_v1::ChangesSinceParams,
+        mut results: mealie_v1::ChangesSinceResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = pry!(pry!(params.get()).get_req());
+        let since = req.get_since_millis();
+        let list_id = pry!(pry!(req.get_list_id()).to_str()).to_string();
+        let limit = match req.get_limit() {
+            0 => CHANGES_LIMIT,
+            n => n.min(CHANGES_LIMIT),
+        };
+        let inner = self.inner.clone();
+        Promise::from_future(async move {
+            let (items, next) = fetch_changes(&inner, &list_id, since, limit).await?;
+            let mut out = results.get().init_resp();
+            {
+                let mut list = out.reborrow().init_changes(items.len() as u32);
+                for (i, it) in items.iter().enumerate() {
+                    write_item_change(it, list.reborrow().get(i as u32));
+                }
+            }
+            out.set_next_cursor(next);
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        params: mealie_v1::WatchParams,
+        mut results: mealie_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let (since, list_id, notify_hook) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let since = req.get_since_millis();
+            let list_id = req.get_list_id()?.to_str()?.to_string();
+            let hook = req
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((since, list_id, hook))
+        })());
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let cursor = if since > 0 { since } else { now_millis() };
+            let tok = watches
+                .register(notify_hook, WatchScope { list_id }, cursor)
+                .await?;
+            let watch_cap: mealie_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl mealie_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: mealie_v1::watch::StopParams,
+        _results: mealie_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+/// Pure core of changesSince: keep items whose `updateAt` is after `since`
+/// (and on `list_id` when set), oldest-first, capped at `limit`, and
+/// compute the next cursor (max updateAt of the returned page, or `since`
+/// when nothing is newer). Mealie orders the window server-side at its own
+/// precision; this re-filters at millis precision client-side — delivery
+/// stays at-least-once. Truncating to `limit` keeps the cursor at the last
+/// RETURNED item, so the remainder drains on the next call. Deletions are
+/// invisible here (the row just vanishes; the live `subscribe` tier would
+/// be needed for those).
+fn parse_changes(
+    items: Vec<WireItem>,
+    since: i64,
+    list_id: &str,
+    limit: usize,
+) -> (Vec<WireItem>, i64) {
+    let mut kept: Vec<WireItem> = items
+        .into_iter()
+        .filter(|it| {
+            (list_id.is_empty() || it.shopping_list_id == list_id) && item_changed_at(it) > since
+        })
+        .collect();
+    kept.sort_by_key(item_changed_at);
+    kept.truncate(limit);
+    let next = kept.last().map(item_changed_at).unwrap_or(since);
+    (kept, next)
+}
+
+/// Fetch the household's most-recently-updated items and reduce them to
+/// the changes past `since`. One cross-list call: Mealie's items endpoint
+/// pages over EVERY list in the household, so a single window ordered by
+/// update_at covers both the one-list and all-lists scopes (the list
+/// filter is applied client-side in parse_changes). Same authenticated
+/// path addItem/updateItem already use, just GET.
+async fn fetch_changes(
+    inner: &Inner,
+    list_id: &str,
+    since: i64,
+    limit: u32,
+) -> Result<(Vec<WireItem>, i64), capnp::Error> {
+    let url = format!(
+        "{}/api/households/shopping/items?perPage={CHANGES_LIMIT}&orderBy=update_at&orderDirection=desc",
+        inner.base
+    );
+    let resp: WirePage<WireItem> = inner
+        .exec_json(Method::GET, &url, None, "changesSince")
+        .await?;
+    Ok(parse_changes(resp.items, since, list_id, limit as usize))
+}
+
+/// An item's change time: `updateAt` as unix millis (0 when absent).
+fn item_changed_at(it: &WireItem) -> i64 {
+    parse_rfc3339_millis(it.update_at.as_deref().unwrap_or(""))
 }
 
 /// Read-modify-write one shopping-list item: GET the current row, apply
@@ -607,6 +766,13 @@ struct WireItem {
     label: Option<WireNamed>,
     #[serde(default)]
     display: String,
+    // Change-feed fields (changesSince / watch): the owning list and the
+    // last-update timestamp Mealie stamps on every row. `updateAt` is
+    // Option because Mealie's schema declares it nullable.
+    #[serde(default, rename = "shoppingListId")]
+    shopping_list_id: String,
+    #[serde(default, rename = "updateAt")]
+    update_at: Option<String>,
 }
 
 /// Mealie's item write responses: `{ createdItems, updatedItems, deletedItems }`.
@@ -668,6 +834,15 @@ fn write_item(src: &WireItem, mut dest: mealie_v1::item::Builder) {
     dest.set_display(&src.display);
 }
 
+fn write_item_change(src: &WireItem, mut dest: mealie_v1::item_change::Builder) {
+    dest.set_list_id(&src.shopping_list_id);
+    dest.set_item_id(&src.id);
+    dest.set_note(&src.note);
+    dest.set_quantity(src.quantity);
+    dest.set_checked(src.checked);
+    dest.set_at(item_changed_at(src));
+}
+
 fn write_recipe(src: &WireRecipe, mut dest: mealie_v1::recipe::Builder) {
     dest.set_id(&src.id);
     dest.set_slug(&src.slug);
@@ -675,6 +850,35 @@ fn write_recipe(src: &WireRecipe, mut dest: mealie_v1::recipe::Builder) {
     dest.set_description(&src.description);
     dest.set_total_time(&src.total_time);
     dest.set_recipe_yield(&src.recipe_yield);
+}
+
+/// Parse an RFC3339-ish timestamp to unix millis. Reads the leading
+/// `YYYY-MM-DDTHH:MM:SS` as civil-UTC fields (any fractional seconds and
+/// trailing zone offset are ignored — same approximation the
+/// miniflux/memos bridges make; good enough for change-cursor ordering).
+/// Too-short or sentinel values map to 0.
+fn parse_rfc3339_millis(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 || s.starts_with("0001") {
+        return 0;
+    }
+    let parse = |start: usize, end: usize| -> Option<i64> {
+        std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()
+    };
+    let year = parse(0, 4).unwrap_or(0);
+    let month = parse(5, 7).unwrap_or(0);
+    let day = parse(8, 10).unwrap_or(0);
+    let hour = parse(11, 13).unwrap_or(0);
+    let min = parse(14, 16).unwrap_or(0);
+    let sec = parse(17, 19).unwrap_or(0);
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (days * 86400 + hour * 3600 + min * 60 + sec) * 1000
 }
 
 fn urlencode(s: &str) -> String {
@@ -703,17 +907,57 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller probes the
+        // household's items window and fires on a cursor advance, tagging
+        // the payload with the watch's list filter when it has one. (The
+        // bridge polls only while awake — see the schema note on `watch`.)
+        let watches: Watches =
+            WatchSet::load("mealie.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                POLL_INTERVAL,
+                move |scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let (items, next) =
+                            fetch_changes(&inner, &scope.list_id, cursor, CHANGES_LIMIT)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                        Ok((!items.is_empty() && next > cursor).then(|| {
+                            let hit = Hit::cursor(next);
+                            if scope.list_id.is_empty() {
+                                hit
+                            } else {
+                                hit.with_extra("listId", &scope.list_id)
+                            }
+                        }))
+                    }
+                },
+            ));
+        }
+
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
                     // Mutating methods require an explicit `write` right;
                     // a `read`-only cap gets a read-only view. "owner"
                     // (the supervisor's owner-session grant) implies write.
                     let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let bridge = MealieBridge {
                         inner: inner.clone(),
                         can_write,
+                        watches: watches.clone(),
                     };
                     let cap: mealie_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -723,7 +967,8 @@ fn main() -> Result<()> {
                         MEALIE_V1_SCHEMA.to_vec(),
                     ))
                 })
-            });
+            })
+        };
         tracing::info!("mealie-bridge: ready");
         serve_sessions(factory)
             .await
@@ -731,4 +976,63 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, list: &str, update_at: &str) -> WireItem {
+        WireItem {
+            id: id.into(),
+            shopping_list_id: list.into(),
+            update_at: Some(update_at.into()),
+            ..Default::default()
+        }
+    }
+
+    fn sample() -> Vec<WireItem> {
+        vec![
+            item("c", "l1", "2024-01-01T00:00:30"),
+            item("a", "l1", "2024-01-01T00:00:05"), // at cursor boundary: excluded
+            item("b", "l2", "2024-01-01T00:00:20"),
+        ]
+    }
+
+    #[test]
+    fn parse_changes_filters_orders_and_cursors() {
+        let since = parse_rfc3339_millis("2024-01-01T00:00:05");
+        let (changes, next) = parse_changes(sample(), since, "", 100);
+        let ids: Vec<&str> = changes.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]); // oldest-first, boundary excluded
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30"));
+        // Nothing newer -> cursor held, no changes.
+        let (none, n2) = parse_changes(vec![], next, "", 100);
+        assert!(none.is_empty());
+        assert_eq!(n2, next);
+    }
+
+    #[test]
+    fn parse_changes_scopes_to_one_list() {
+        let (changes, next) = parse_changes(sample(), 0, "l2", 100);
+        let ids: Vec<&str> = changes.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["b"]);
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:20"));
+    }
+
+    #[test]
+    fn parse_changes_truncation_holds_cursor_at_last_returned() {
+        // limit=1 returns only the oldest change; the cursor stays there
+        // so the next drain picks up the rest (lossless).
+        let since = parse_rfc3339_millis("2024-01-01T00:00:05");
+        let (changes, next) = parse_changes(sample(), since, "", 1);
+        let ids: Vec<&str> = changes.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["b"]);
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:20"));
+        // Items with no updateAt parse to 0 and never pass a real cursor.
+        let bare = vec![WireItem::default()];
+        let (none, n2) = parse_changes(bare, since, "", 100);
+        assert!(none.is_empty());
+        assert_eq!(n2, since);
+    }
 }

@@ -70,6 +70,39 @@ interface WorkspaceV1 {
     # Resolve when the process exits, with its final status. Returns
     # immediately if it has already exited.
     wait   @5 () -> (exit :ExitStatus);
+
+    # === Durable exit notification (docs/durable-held-caps.md) ===
+
+    # Watch this process's exit durably — the durable counterpart to
+    # wait(), which is a live promise that dies with the session when
+    # either grain hibernates. `notifyMe` is a persistable Trigger the
+    # CALLER owns (it implements restorable.v1 so the platform can
+    # rebuild it on wake). The grain save()s it once — getting a durable
+    # token + the caller's wakeup policy — and fires it ONCE when this
+    # process exits, waking a hibernated holder per that policy. The
+    # fired payload is kind "workspace.exited" with nextCursor = the
+    # detection unix millis, plus extra text fields processId, exitCode
+    # and signal. Processes are in-memory: if the workspace grain itself
+    # restarts before the exit was observed, the child is dead by
+    # construction and its id unknown — the watch fires once with
+    # exitCode -1, signal 0 and lost = "true", so the holder still gets
+    # its wakeup and can relaunch. After firing, the watch is spent
+    # (silent); call stop() to drop the row. Registering after the
+    # process already exited is fine — it fires on the next poll.
+    watch @7 (req :WatchRequest) -> (watch :Watch);
+
+    # Handle to a live subscription from `watch`.
+    interface Watch {
+      # End it: forget the saved Trigger + drop the grain's watch state.
+      # Idempotent.
+      stop @0 ();
+    }
+
+    struct WatchRequest {
+      # The caller's persistable Trigger (a bare Capability so this
+      # schema needn't import trigger.v1; the grain casts it).
+      notifyMe @0 :Capability;
+    }
   }
 
   struct LaunchRequest {

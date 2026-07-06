@@ -7,8 +7,14 @@ first-boot state into the package's shipped `template/` dir
 creation clones that dir directly (`install::create_instance`). There is
 **no runtime build** and no broker table — migration
 `0029_drop_state_templates` removed the original `state_templates` table.
-miniflux, forgejo, grist, and hedgedoc are ported. Remaining: a GC sweep
-for superseded shipped templates and an admin surface.
+miniflux, forgejo, grist, hedgedoc, outline, and mealie are ported (mealie
+is the worked example of the `state/`-vs-`run/` secret rule below: its
+generated `.secret`/`.session_secret` live behind symlinks into a run/
+subdir, so the seal carries only dangling links). The template-less
+catalog is template-less deliberately: memos/nodered/rustpad first-boot
+in seconds, wave's cost is JVM startup (per boot, not first-boot), and
+photoprism awaits its first live run. Remaining: a GC sweep for
+superseded shipped templates and an admin surface.
 
 This note is the single source of truth for the template feature **and**
 the one startup flow it rides on (readiness, the `http.sock`/`session.sock`

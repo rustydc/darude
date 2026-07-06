@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # gVisor isolation-tier e2e — proves the SUPERVISOR's gVisor launch path,
-# not just the standalone spike. Boots platformd with
-# DARUDE_DEFAULT_ISOLATION=gvisor, launches the real llm-fake grain, and
+# not just the standalone spike. Boots platformd WITHOUT setting
+# DARUDE_DEFAULT_ISOLATION (gVisor is the shipped default — this script
+# asserts exactly that), launches the real llm-fake grain, and
 # asserts it reaches 'ready' under runtime=Runsc with the real
 # session_bootstrap handshake completing (provides llm.chat.v1). Also
 # asserts the generated OCI bundle carries the bwrap-parity view (host /usr
@@ -116,9 +117,12 @@ IMG_MARKER="DARUDE-IMAGE-INGRESS-OK"
 echo "runsc: $("$RUNSC" --version | head -1)"
 # Parent shell expands these into literal env assignments (the values must be
 # baked in: a runuser child won't inherit the parent's shell variables).
+# No DARUDE_DEFAULT_ISOLATION here — gVisor is the platform default, and
+# this e2e proves the flip (a regression back to host-kernel-by-default
+# would fail the runtime=Runsc asserts below).
 ENVV=(
   DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
-  DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC="$RUNSC"
+  DARUDE_RUNSC="$RUNSC"
   DARUDE_RUNSC_PLATFORM="${DARUDE_RUNSC_PLATFORM:-systrap}"
 )
 # Deliberately do NOT force DARUDE_RUNSC_IGNORE_CGROUPS: let the supervisor

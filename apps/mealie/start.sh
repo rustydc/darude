@@ -54,8 +54,46 @@ if [ ! -L /app/data ]; then
   rm -rf /app/data
   ln -s "$DATA" /app/data
 fi
+# Mealie mints its JWT-signing key into DATA_DIR/.secret — which is state/,
+# and state/ is what a template seals (docs/grain-templates.md). Per-instance
+# secrets live in run/: pre-plant a symlink so Mealie writes and reads the
+# key THROUGH it. run/ is never sealed and starts empty per clone, so every
+# instance mints its own key (no shared cookie-forging key across clones);
+# it persists across this instance's restarts, so sessions survive
+# hibernation. The template carries only the dangling symlink.
+#
+# The key lands in a 911-owned SUBDIR, not run/ itself: the bridge + sso
+# (uid 0) must still create their sockets in run/, and this grain's root
+# has no CAP_DAC_OVERRIDE — chowning all of run/ to 911 would EPERM the
+# session.sock bind (found live; the template build died exactly there).
+RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+mkdir -p "$RUN_DIR/mealie-priv"
+chown "${PUID:-911}:${PGID:-911}" "$RUN_DIR/mealie-priv"
+# Both of Mealie's generated signing keys: .secret (JWT) and
+# .session_secret (session middleware) — the first seal surfaced the
+# second one as a plain file in state/.
+ln -sfn "$RUN_DIR/mealie-priv/secret" "$DATA/.secret"
+ln -sfn "$RUN_DIR/mealie-priv/session-secret" "$DATA/.session_secret"
+
+# run.sh's own `chown -R /app` does NOT traverse the /app/data symlink, and
+# after the gosu drop to $PUID Mealie must own its data dir (we run as uid 0
+# with CAP_CHOWN granted, the miniflux shape). Every boot: the state dir is
+# reattached root-owned after hibernation.
+chown -R "${PUID:-911}:${PGID:-911}" "$DATA"
 
 # --- Mealie config (env the upstream entrypoint reads) ---
+# The image tier runs the manifest `command` with the PLATFORM's env — the
+# image's own Dockerfile ENV is not applied (docs/isolation-tiers.md tracks
+# reading image config as a follow-up). Re-state what Mealie's settings
+# require or pydantic AppSettings fails validation at import (PRODUCTION is
+# a required field; PATH must reach the venv's `mealie` for run.sh's exec):
+# found on the first live boot.
+export PATH="/opt/mealie/bin:$PATH"
+export MEALIE_HOME=/app
+export PRODUCTION=true
+export TESTING=false
+export PYTHONUNBUFFERED=1
+export APP_PORT=9000
 export DATA_DIR="$DATA"
 export DB_ENGINE=sqlite
 export API_PORT=9000

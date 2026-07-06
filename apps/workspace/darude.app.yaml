@@ -31,8 +31,8 @@
 # push); the names come from the labels you bind them under. The shell
 # opens in ~/repos with each repo already cloned.
 #
-# STATUS: target artifact. Live run needs the runsc + skopeo rollout
-# docs/isolation-tiers.md tracks, plus the image built by ./build.sh
+# STATUS: target artifact. The runsc + skopeo image tier is rolled out
+# (docs/isolation-tiers.md); live run needs the image built by ./build.sh
 # (pin the digest it prints into `image` below).
 
 id: workspace
@@ -61,10 +61,13 @@ grains:
       - path: /
         type: http
     # The grain's authority vocabulary (grain-level). observe = read
-    # (list/info/attach); control = launch/write/signal/resize. The
-    # monitor gets observe only (below); a human/automation needing
-    # control is granted both. The share dialog offers these, and they
-    # flow to ctx.rights / X-Darude-Permissions unchanged.
+    # (list/info/attach, and Process.watch — the durable exit
+    # notification: save a persistable Trigger, get woken when the
+    # command finishes, docs/durable-held-caps.md); control =
+    # launch/write/signal/resize. The monitor gets observe only
+    # (below); a human/automation needing control is granted both. The
+    # share dialog offers these, and they flow to ctx.rights /
+    # X-Darude-Permissions unchanged.
     rights: [observe, control]
     provides:
       - interface: workspace.v1

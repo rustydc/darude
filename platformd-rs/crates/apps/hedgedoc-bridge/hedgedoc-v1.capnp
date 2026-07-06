@@ -51,4 +51,32 @@ interface HedgedocV1 {
   # === Change subscription (shared ChangeListener interface) ===
   # The listener is called once per remote change with a short description.
   listen @8 (listener :ChangeListener) -> (subscription :ChangeSubscription);
+
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it on each coalesced change,
+  # waking the caller per that policy. The durable counterpart to
+  # `listen`, whose socket.io subscription dies when either grain
+  # hibernates. One grain = one note, so there is no cursor feed to
+  # drain: the fired payload's `nextCursor` is just the unix millis of
+  # detection, and the Sink re-reads the document via `getText`.
+  # Detection is a content-hash poll while this grain is awake, so
+  # back-to-back edits coalesce into one fire. Returns a `Watch` to stop.
+  watch @9 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+  }
 }

@@ -100,10 +100,84 @@ interface MealieV1 {
 
   # Subscribe to changes on a list's items (for agents that want push
   # rather than poll). Returns a Subscription cap; dropping it cancels.
-  # NOTE: not yet implemented — Mealie has no native push surface, so
-  # this will poll the list endpoint once wired (same plan as the memos
-  # bridge). Reserved here so the interface is stable.
+  #
+  # This LIVE tier is NOT implemented (Mealie has no native push
+  # surface, and a live poll would die on either grain's hibernation
+  # anyway). For a hibernation-correct subscription use `watch` (durable
+  # held caps), with `changesSince` as the idempotent drain. The slot is
+  # kept so the interface stays stable.
   subscribe @12 (listId :Text, listener :ChangeListener) -> (subscription :ChangeSubscription);
+
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Idempotent drain: shopping-list items whose `updateAt` is after the
+  # cursor (unix millis), oldest-first — adds, edits, checks/unchecks.
+  # The Sink calls this after a `watch` notification to learn WHAT
+  # changed (the notification carries only the cursor). Maps onto the
+  # household items endpoint ordered by update_at, re-filtered at millis
+  # precision client-side. `listId` narrows to one list ("" = every list
+  # in the household). Deletions are invisible to an updateAt poll (the
+  # row just vanishes) — the live `subscribe` tier would be needed for
+  # deletes. (require: read)
+  changesSince @13 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably — "wake my agent when someone adds something to
+  # the shopping list". `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it (with a cursor, plus the
+  # watch's `listId` when one was set) on each coalesced change, waking
+  # the caller per that policy. Returns a `Watch` to stop. NOTE: the
+  # bridge polls Mealie only while this grain is awake, so a hibernated
+  # watcher catches up on the grain's next wake — pair a watch with a
+  # schedule.v1 wake (or UI traffic) for freshness.
+  watch @14 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;  # exclusive cursor; 0 = from the beginning
+    # Narrow to one list's items ("" = all lists in the household).
+    listId @1 :Text;
+    limit @2 :UInt32;       # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(ItemChange);
+    # Pass back as the next `sinceMillis` (max updateAt seen, or the
+    # request cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  # One changed shopping-list item: a slim Item projection plus the
+  # owning list and the change time. Fetch the full row via getList if
+  # unit/food/label detail matters.
+  struct ItemChange {
+    # The owning list (ShoppingList.id).
+    listId @0 :Text;
+    # The item (Item.id).
+    itemId @1 :Text;
+    # Free-text body ("2 lbs apples") — Item.note.
+    note @2 :Text;
+    quantity @3 :Float64;
+    checked @4 :Bool;
+    # The item's updateAt, unix millis — the changesSince cursor field.
+    at @5 :Int64;
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+    # Narrow to one list ("" = any list in the household).
+    listId @1 :Text;
+    sinceMillis @2 :Int64;  # starting cursor; 0 = changes from now
+  }
 
   # === Types ===
 

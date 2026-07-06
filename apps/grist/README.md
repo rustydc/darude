@@ -97,6 +97,12 @@ See `platformd-rs/schemas/grist-v1.capnp`. Methods:
   actions (AddTable, RenameTable, ApplyUndoActions, attachments,
   access-rule mutations). The typed methods all lower to this
   under the hood.
+* `watch(req)` — durable doc-changed notification
+  (`docs/durable-held-caps.md`): pass a persistable Trigger; the
+  bridge `save()`s it and fires it when the doc's `updatedAt`
+  advances (Grist coalesces the metadata push ~60s), waking a
+  hibernated Sink per its wakeup policy. The Sink re-reads via
+  `sql`/`listTables`/`getTable`. `Watch.stop()` ends it.
 
 Cell values cross the wire as JSON text — Grist's REST already
 speaks JSON for fields and the agent on the other end parses it

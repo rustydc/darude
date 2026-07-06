@@ -105,6 +105,43 @@ interface WaveV1 {
   # Invalid markup fails the call without modifying the blip.
   appendMarkup @10 (req :AppendMarkupRequest) -> ();
 
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+  #
+  # subscribe()/listen() above are live streams — they die when either
+  # grain hibernates. watch() survives that: `notifyMe` is a
+  # persistable Trigger the CALLER owns (it implements restorable.v1
+  # so the platform can rebuild it on wake). The bridge `save()`s it
+  # once — getting a durable token + the caller's wakeup policy — and
+  # fires it with a nextCursor (lastModified, unix millis) on each
+  # coalesced change, waking the caller per that policy. The
+  # notification says only "something changed up to N"; the Sink
+  # drains the specifics by re-reading through search()/getWave().
+  # Returns a `Watch` to stop. NOTE: the bridge probes Wave only while
+  # this grain is awake, so a change made while BOTH grains sleep is
+  # detected on this grain's next wake — pair a watch with a
+  # schedule.v1 wake (or UI traffic) for freshness.
+  watch @11 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+    # Scope: one wave id to watch (change signal = the max blip
+    # lastModified from getWave's view), or empty = the participant's
+    # whole inbox/search view (change signal = the max digest
+    # lastModified the search page reports). The bridge probes AS the
+    # cap's bound participant, so a watch sees exactly what the cap
+    # holder could read.
+    waveId @1 :Text;
+  }
+
   # One annotation over a range of the blip's text. Half-open range
   # [start, end) in the same coordinates as GetBlipResponse.text.
   struct Annotation {

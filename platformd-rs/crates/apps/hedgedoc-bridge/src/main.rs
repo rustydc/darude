@@ -34,6 +34,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use darude_runtime::{change_listener, subscription, text_writer};
 // hedgedoc.v1 is THIS bridge's own interface (not in darude_wire). build.rs
 // generates its types here from hedgedoc-v1.capnp, with the shared
@@ -48,6 +49,7 @@ use hedgedoc_v1_capnp::hedgedoc_v1;
 const HEDGEDOC_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hedgedoc-v1.schema.bin"));
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -72,6 +74,9 @@ const NOTE_ALIAS: &str = "note";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an edit waits for its `ack` before giving up.
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the durable-watch poller re-reads the note while the grain
+/// is awake (a loopback HTTP GET; cheap).
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 // =====================================================================
 // ot — UTF-16 port of HedgeDoc's lib/ot/{text-operation,client}.js.
@@ -939,6 +944,11 @@ fn fail<E: std::fmt::Display>(e: E) -> capnp::Error {
 
 struct HedgedocCap {
     session: Rc<DocSession>,
+    /// Loopback HTTP client for seeding a new watch's content hash —
+    /// the same read path the watch poller probes.
+    http: reqwest::Client,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl hedgedoc_v1::Server for HedgedocCap {
@@ -1091,6 +1101,42 @@ impl hedgedoc_v1::Server for HedgedocCap {
         results.get().set_subscription(cap);
         Promise::ok(())
     }
+
+    fn watch(
+        &mut self,
+        params: hedgedoc_v1::WatchParams,
+        mut results: hedgedoc_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let notify_hook = pry!((|| {
+            Ok::<_, capnp::Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        let http = self.http.clone();
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // Seed the scope with the note's current hash — read through
+            // the same HTTP path the poller probes — so a fresh watch
+            // fires on the first change AFTER registration, not on its
+            // first poll.
+            let text = fetch_note_text(&http).await.map_err(fail)?;
+            let scope = WatchScope { text_hash: fnv1a_hex(&text) };
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: hedgedoc_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
 }
 
 // --- TextWriter backed by appendText ---------------------------------
@@ -1166,6 +1212,75 @@ async fn run_listen(
     }
 }
 
+// --- durable watch (docs/durable-held-caps.md) ------------------------
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop. The grain is one note, so the only probe context a watch needs is
+/// the content fingerprint it last fired for.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    /// FNV-1a hex of the note text as of the last fire — seeded at
+    /// register time so a fresh watch doesn't fire on its first poll.
+    #[serde(default)]
+    text_hash: String,
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl hedgedoc_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: hedgedoc_v1::watch::StopParams,
+        _results: hedgedoc_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+/// GET the note's raw markdown over plain HTTP: HedgeDoc serves
+/// `note.content` at /<alias>/download, and this anonymous grain
+/// (allowAnonymous + defaultPermission=freely) needs no cookie for reads.
+/// So the watch poller never opens a socket.io connection of its own and
+/// keeps working when no session cap (hence no DocSession) is alive.
+async fn fetch_note_text(http: &reqwest::Client) -> Result<String> {
+    let url = format!("http://{HOST}/{NOTE_ALIAS}/download");
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .context("note download")?;
+    resp.text().await.context("note download body")
+}
+
+/// FNV-1a 64-bit over the note text, hex-encoded: a cheap, stable
+/// "did the text change" fingerprint. Not cryptographic — just collision-
+/// unlikely enough for change detection, with no new deps.
+fn fnv1a_hex(text: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET_BASIS;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(PRIME);
+    }
+    format!("{h:016x}")
+}
+
 // =====================================================================
 // main
 // =====================================================================
@@ -1180,14 +1295,50 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+        // no_proxy(): the watch probe reads the note on loopback; it must
+        // never route via any HTTPS_PROXY the supervisor injects.
+        let http = reqwest::Client::builder().no_proxy().build()?;
+
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller re-downloads
+        // the note and fires when its content hash moves.
+        let watches: Watches =
+            WatchSet::load("hedgedoc.changed", darude_runtime::watch::default_run_dir());
+        {
+            let http = http.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, _cursor| {
+                    let http = http.clone();
+                    async move {
+                        let text = fetch_note_text(&http).await?;
+                        let hash = fnv1a_hex(&text);
+                        Ok((hash != scope.text_hash).then(|| Hit {
+                            next_cursor: now_millis(),
+                            scope: Some(WatchScope { text_hash: hash }),
+                            extras: Vec::new(),
+                        }))
+                    }
+                },
+            ));
+        }
+
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
+                let http = http.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
                     let identity = ctx.principal.display().to_string();
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let session = DocSession::open(identity)
                         .await
                         .map_err(|e| anyhow!("open hedgedoc session: {e}"))?;
-                    let cap = HedgedocCap { session };
+                    let cap = HedgedocCap { session, http, watches };
                     let client: hedgedoc_v1::Client = capnp_rpc::new_client(cap);
                     Ok(SessionProvides::new().add_with_schema(
                         "hedgedoc.v1",
@@ -1196,7 +1347,8 @@ fn main() -> Result<()> {
                         HEDGEDOC_V1_SCHEMA.to_vec(),
                     ))
                 })
-            });
+            })
+        };
         tokio::task::spawn_local(async move {
             if let Err(e) = serve_sessions(factory).await {
                 tracing::warn!("hedgedoc-bridge: serve_sessions ended: {e}");
@@ -1323,5 +1475,19 @@ mod tests {
     fn encode_event_frame() {
         let f = super::sio::encode_event("operation", vec![json!(3), json!([5, "hi"]), json!(null)]);
         assert_eq!(f, "42[\"operation\",3,[5,\"hi\"],null]");
+    }
+
+    #[test]
+    fn fnv1a_hex_is_stable_and_content_sensitive() {
+        // Standard FNV-1a 64 test vectors: the offset basis for "",
+        // 0xaf63dc4c8601ec8c for "a". Stability matters — the hash is
+        // persisted in watch scopes across restarts.
+        assert_eq!(super::fnv1a_hex(""), "cbf29ce484222325");
+        assert_eq!(super::fnv1a_hex("a"), "af63dc4c8601ec8c");
+        // Same text -> same hash; any edit -> a different hash.
+        assert_eq!(super::fnv1a_hex("# note\nbody"), super::fnv1a_hex("# note\nbody"));
+        assert_ne!(super::fnv1a_hex("# note\nbody"), super::fnv1a_hex("# note\nbody!"));
+        // Watch payloads / persistence themselves are the shared helper's —
+        // covered by darude_runtime::watch's own tests.
     }
 }

@@ -351,10 +351,10 @@ code, and **gVisor/runsc** (an intercepting userspace kernel) as the
 the privileged host-kernel tier per content digest, never the reverse,
 and nothing an app author writes can pick its own tier (see
 [`docs/isolation-tiers.md`](docs/isolation-tiers.md)). The gVisor tier is
-rollout-gated behind `DARUDE_DEFAULT_ISOLATION=gvisor` until runsc is
-provisioned everywhere; with the gate off, every grain runs host-kernel
-bwrap/compose exactly as before. Even gVisor is *not* VM-grade isolation,
-and:
+the shipped default; setting `DARUDE_DEFAULT_ISOLATION=bwrap` opts the
+platform back into host-kernel bwrap/compose for every grain (the dev
+fast path, and the escape hatch for hosts where runsc can't run). Even
+gVisor is *not* VM-grade isolation, and:
 
 - **The membrane is transitive in both directions, by schema-driven
   reflection.** Every caretaker call re-wraps the caps it carries —

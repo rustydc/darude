@@ -56,7 +56,9 @@ routes:
 
 provides:
   - interface: nodered.v1
-    # read  → getFlows, getFlow, listNodes, getSettings, getContext.
+    # read  → getFlows, getFlow, listNodes, getSettings, getContext;
+    #         watch (durable on-deploy notification, fired with the new
+    #         flows rev; docs/durable-held-caps.md).
     # write → deployFlows, create/update/deleteFlow, deleteContext,
     #         callEndpoint (invoke a flow's HTTP-in route).
     # The bridge enforces this split from the grant's rights.

@@ -8,6 +8,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -15,24 +16,86 @@ use capnp::Error;
 use capnp_rpc::{pry, rpc_twoparty_capnp, twoparty, RpcSystem};
 use darude_runtime::byte_writer;
 use darude_runtime::text_writer;
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use darude_runtime::workspace_v1;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::process::{LaunchSpec, OutputStream, ProcInfo, ProcessManager};
+use crate::process::{LaunchSpec, OutputStream, ProcInfo, ProcState, ProcessManager};
+
+// ---------------------------------------------------------------------
+// Durable exit notifications (docs/durable-held-caps.md)
+// ---------------------------------------------------------------------
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet
+/// owns persistence to run/watches.json, handshake re-arm, and the
+/// poll-and-fire loop. A watch here is one-shot — "this process exited"
+/// — so the scope carries the process id plus a `notified` latch: once
+/// fired, the scope is replaced with notified=true and the probe goes
+/// silent until the holder stop()s the row.
+pub type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WatchScope {
+    #[serde(default)]
+    pub process_id: String,
+    #[serde(default)]
+    pub notified: bool,
+}
+
+/// How often the durable-watch poller re-reads the registry while awake.
+/// Cheap (an in-memory map lookup per watch), so poll tightly.
+pub const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The one-shot probe decision, pure so it's unit-testable: given a
+/// watch's scope and the registry's view of its process, fire or stay
+/// silent. Running → wait; exited → fire once with {processId,
+/// exitCode, signal}; unknown id → the grain restarted before the exit
+/// was observed, so the child is dead by construction: fire once with
+/// exitCode -1, signal 0, lost = "true". Every fire flips the scope's
+/// `notified` latch, which silences all later polls.
+pub fn exit_hit(scope: &WatchScope, state: ProcState) -> Option<Hit<WatchScope>> {
+    if scope.notified {
+        return None;
+    }
+    let (code, signal, lost) = match state {
+        ProcState::Running => return None,
+        ProcState::Exited(e) => (e.code, e.signal, false),
+        ProcState::Unknown => (-1, 0, true),
+    };
+    let mut hit = Hit {
+        next_cursor: now_millis(),
+        scope: Some(WatchScope { process_id: scope.process_id.clone(), notified: true }),
+        extras: vec![
+            ("processId".to_string(), scope.process_id.clone()),
+            ("exitCode".to_string(), code.to_string()),
+            ("signal".to_string(), signal.to_string()),
+        ],
+    };
+    if lost {
+        hit = hit.with_extra("lost", "true");
+    }
+    Some(hit)
+}
 
 /// Serve workspace.v1 on a local Unix socket for in-grain consumers (the
 /// ttyd bridge). Unlike the platform session, there's no handshake — the
 /// bootstrap *is* the workspace.v1 cap, stamped with `principal` for the
 /// processes these local callers launch. Runs until the listener fails.
-pub async fn serve_local(path: &Path, mgr: Arc<ProcessManager>, principal: String) -> Result<()> {
+pub async fn serve_local(
+    path: &Path,
+    mgr: Arc<ProcessManager>,
+    principal: String,
+    watches: Watches,
+) -> Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("bind {}", path.display()))?;
     tracing::info!(socket = %path.display(), "workspace.v1: local socket ready");
     loop {
         let (stream, _) = listener.accept().await?;
-        let (mgr, principal) = (mgr.clone(), principal.clone());
+        let (mgr, principal, watches) = (mgr.clone(), principal.clone(), watches.clone());
         tokio::task::spawn_local(async move {
             let (read, write) = stream.into_split();
             let network = twoparty::VatNetwork::new(
@@ -44,7 +107,7 @@ pub async fn serve_local(path: &Path, mgr: Arc<ProcessManager>, principal: Strin
             // Local in-grain callers (the ttyd bridge) get full control —
             // they launch and steer the human's shell.
             let cap: workspace_v1::Client =
-                capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, principal, true));
+                capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, principal, true, watches));
             let rpc = RpcSystem::new(
                 Box::new(network),
                 Some(capnp::capability::Client::new(cap.into_client_hook())),
@@ -64,11 +127,19 @@ pub struct WorkspaceV1Impl {
     mgr: Arc<ProcessManager>,
     principal: String,
     allow_control: bool,
+    /// Shared durable-subscription registry (grain-global), threaded onto
+    /// every Process cap this session mints so Process.watch can register.
+    watches: Watches,
 }
 
 impl WorkspaceV1Impl {
-    pub fn new(mgr: Arc<ProcessManager>, principal: String, allow_control: bool) -> Self {
-        Self { mgr, principal, allow_control }
+    pub fn new(
+        mgr: Arc<ProcessManager>,
+        principal: String,
+        allow_control: bool,
+        watches: Watches,
+    ) -> Self {
+        Self { mgr, principal, allow_control, watches }
     }
 }
 
@@ -111,7 +182,12 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
-        let proc = ProcessImpl { mgr: self.mgr.clone(), id, allow_control: self.allow_control };
+        let proc = ProcessImpl {
+            mgr: self.mgr.clone(),
+            id,
+            allow_control: self.allow_control,
+            watches: self.watches.clone(),
+        };
         let client: workspace_v1::process::Client = capnp_rpc::new_client(proc);
         results.get().set_process(client);
         Promise::ok(())
@@ -137,8 +213,10 @@ pub struct ProcessImpl {
     mgr: Arc<ProcessManager>,
     id: String,
     /// Gates write/resize/signal; an observe-only holder gets read methods
-    /// (info/attach/attachRaw/wait) only.
+    /// (info/attach/attachRaw/wait/watch) only.
     allow_control: bool,
+    /// Shared durable-subscription registry, for watch().
+    watches: Watches,
 }
 
 impl workspace_v1::process::Server for ProcessImpl {
@@ -251,6 +329,66 @@ impl workspace_v1::process::Server for ProcessImpl {
             Ok(())
         })
     }
+
+    // === Durable exit notifications (docs/durable-held-caps.md) ===
+
+    fn watch(
+        &mut self,
+        params: workspace_v1::process::WatchParams,
+        mut results: workspace_v1::process::WatchResults,
+    ) -> Promise<(), Error> {
+        // Read-side like info/wait: no allow_control gate — an
+        // observe-only holder (the monitor) may watch for exits.
+        let notify_hook = pry!((|| {
+            Ok::<_, Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        let watches = self.watches.clone();
+        // No pre-check against the registry: if the process has already
+        // exited (or is even unknown) at watch() time, registering is
+        // still right — the first poll fires immediately, which is
+        // exactly what a caller racing the exit wants.
+        let scope = WatchScope { process_id: self.id.clone(), notified: false };
+        Promise::from_future(async move {
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: workspace_v1::process::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `Process.watch()`: `stop()` forgets the
+/// saved Trigger and drops the grain's watch row. Idempotent.
+pub struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl workspace_v1::process::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: workspace_v1::process::watch::StopParams,
+        _results: workspace_v1::process::watch::StopResults,
+    ) -> Promise<(), Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
 }
 
 /// Pump a process's output (backlog then live tail) into a TextWriter
@@ -325,6 +463,15 @@ mod tests {
         }
     }
 
+    /// A throwaway WatchSet on a unique temp dir (each test gets its own
+    /// watches.json so runs can't cross-contaminate).
+    fn test_watches(tag: &str) -> Watches {
+        WatchSet::load(
+            "workspace.exited",
+            std::env::temp_dir().join(format!("ws-watch-{tag}-{}", std::process::id())),
+        )
+    }
+
     /// A ByteWriter that records raw bytes — the bridge's stdout sink.
     struct ByteRecordSink(Rc<RefCell<Vec<u8>>>);
     impl byte_writer::Server for ByteRecordSink {
@@ -346,8 +493,12 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mgr = ProcessManager::new(std::env::temp_dir());
-                let ws: workspace_v1::Client =
-                    capnp_rpc::new_client(WorkspaceV1Impl::new(mgr, "obs".into(), false));
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("observe"),
+                ));
                 let mut req = ws.launch_request();
                 {
                     let mut r = req.get().init_req();
@@ -378,8 +529,9 @@ mod tests {
             let mgr = ProcessManager::new(dir.clone());
             {
                 let (mgr, sock) = (mgr.clone(), sock.clone());
+                let watches = test_watches("local-socket");
                 tokio::task::spawn_local(async move {
-                    let _ = serve_local(&sock, mgr, "tester".into()).await;
+                    let _ = serve_local(&sock, mgr, "tester".into(), watches).await;
                 });
             }
             for _ in 0..200 {
@@ -444,6 +596,67 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         })
         .await;
+    }
+
+    // --- exit_hit: the one-shot probe decision, table-tested pure ---
+
+    fn extra<'a>(hit: &'a darude_runtime::watch::Hit<WatchScope>, name: &str) -> Option<&'a str> {
+        hit.extras.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn exit_hit_stays_silent_while_running() {
+        let scope = WatchScope { process_id: "p1".into(), notified: false };
+        assert!(exit_hit(&scope, ProcState::Running).is_none());
+    }
+
+    #[test]
+    fn exit_hit_fires_once_with_status_extras() {
+        let scope = WatchScope { process_id: "p1".into(), notified: false };
+        let hit = exit_hit(&scope, ProcState::Exited(crate::process::Exit { code: 7, signal: 0 }))
+            .expect("exited process fires");
+        assert!(hit.next_cursor > 0, "cursor is detection millis");
+        assert_eq!(extra(&hit, "processId"), Some("p1"));
+        assert_eq!(extra(&hit, "exitCode"), Some("7"));
+        assert_eq!(extra(&hit, "signal"), Some("0"));
+        assert_eq!(extra(&hit, "lost"), None, "a real exit is not lost");
+        // The replacement scope latches notified, spending the watch.
+        let next = hit.scope.expect("scope carries the latch");
+        assert!(next.notified);
+        assert_eq!(next.process_id, "p1");
+    }
+
+    #[test]
+    fn exit_hit_reports_signal_kills() {
+        let scope = WatchScope { process_id: "p2".into(), notified: false };
+        let hit = exit_hit(&scope, ProcState::Exited(crate::process::Exit { code: -1, signal: 9 }))
+            .expect("killed process fires");
+        assert_eq!(extra(&hit, "exitCode"), Some("-1"));
+        assert_eq!(extra(&hit, "signal"), Some("9"));
+    }
+
+    #[test]
+    fn exit_hit_unknown_id_is_a_lost_exit() {
+        // After a grain restart the registry is empty: the child is dead
+        // by construction, so the watch still fires — as lost.
+        let scope = WatchScope { process_id: "p9".into(), notified: false };
+        let hit = exit_hit(&scope, ProcState::Unknown).expect("unknown id fires as lost");
+        assert_eq!(extra(&hit, "processId"), Some("p9"));
+        assert_eq!(extra(&hit, "exitCode"), Some("-1"));
+        assert_eq!(extra(&hit, "signal"), Some("0"));
+        assert_eq!(extra(&hit, "lost"), Some("true"));
+        assert!(hit.scope.expect("latch").notified);
+    }
+
+    #[test]
+    fn exit_hit_notified_scope_is_spent() {
+        // Once fired, the watch is silent regardless of what the registry
+        // says — even the lost path must not re-fire.
+        let scope = WatchScope { process_id: "p1".into(), notified: true };
+        assert!(exit_hit(&scope, ProcState::Running).is_none());
+        assert!(exit_hit(&scope, ProcState::Exited(crate::process::Exit { code: 0, signal: 0 }))
+            .is_none());
+        assert!(exit_hit(&scope, ProcState::Unknown).is_none());
     }
 }
 

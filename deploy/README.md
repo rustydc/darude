@@ -71,7 +71,8 @@ For isolation, issue `*.darude.example.com` via DNS-01:
 - Elastic IP attached.
 - Security group: 80/443 inbound; 22 from your IP.
 - Ubuntu 24.04 kernels allow unprivileged user namespaces by
-  default (bwrap requirement).
+  default (bwrap and runsc — the default gVisor grain tier — both
+  need them).
 
 ```sh
 sudo apt-get update

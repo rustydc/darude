@@ -39,6 +39,13 @@ pub mod json_value;
 /// per-session provides from a `SessionContext`.
 pub mod sessions;
 
+/// Source-side durable-watch bookkeeping (docs/durable-held-caps.md):
+/// save the caller's persistable Trigger, persist watch rows across
+/// hibernation, re-arm from the handshake re-vend, poll-and-fire with a
+/// cursor payload. A bridge adds `watch`/`changesSince` by supplying a
+/// scope type and a change probe.
+pub mod watch;
+
 pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
 pub use darude_wire::introspectable_capnp::opaque_cap;

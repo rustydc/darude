@@ -1939,9 +1939,9 @@ async fn route_api_admin_isolation_get(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let default_gvisor = std::env::var("DARUDE_DEFAULT_ISOLATION")
-        .map(|v| v.eq_ignore_ascii_case("gvisor"))
-        .unwrap_or(false);
+    let default_gvisor = darude_sandbox::gvisor_default(
+        std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref(),
+    );
     let mut packages = Vec::new();
     let mut privileged_count = 0;
     for (id, digest, created_at) in rows {

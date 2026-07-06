@@ -6,8 +6,11 @@
 #   docker build -f deploy/Dockerfile -t darude .
 #
 # Run requires --privileged (or seccomp=unconfined + apparmor=unconfined
-# + cap-add SYS_ADMIN) because bwrap creates user namespaces inside the
-# container. The docker-compose.yml does this for you.
+# + cap-add SYS_ADMIN) because bwrap and runsc create user namespaces
+# inside the container. The docker-compose.yml does this for you. Grains
+# default to the gVisor tier (runsc, bundled below); set
+# DARUDE_DEFAULT_ISOLATION=bwrap to opt back into host-kernel-for-all on
+# hosts where runsc can't run (docs/isolation-tiers.md).
 
 # ---------------------------- build stage ----------------------------
 # Ubuntu, not the Debian rust image. Two package realities force this:
@@ -53,11 +56,30 @@ RUN cd apps/wave && bash ./fetch.sh
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+# bubblewrap + crun serve digest-granted host-kernel packages; skopeo +
+# umoci stage `runtime: image` grains (the supervisor shells out to them
+# at launch); curl only bootstraps the runsc/umoci fetches below.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates \
-      bubblewrap socat iproute2 \
+      ca-certificates curl \
+      bubblewrap crun skopeo socat iproute2 \
       openjdk-21-jre-headless openjdk-8-jre-headless \
     && rm -rf /var/lib/apt/lists/*
+
+# gVisor (runsc) — the default isolation tier (docs/isolation-tiers.md).
+# Same sha512-verified fetch as CI and scripts/setup-ubuntu.sh.
+RUN set -eux; \
+    ARCH="$(uname -m)"; \
+    URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"; \
+    curl -fsSL "${URL}/runsc" -o /tmp/runsc; \
+    curl -fsSL "${URL}/runsc.sha512" -o /tmp/runsc.sha512; \
+    (cd /tmp && sha512sum -c runsc.sha512); \
+    install -m 0755 /tmp/runsc /usr/local/bin/runsc; \
+    rm -f /tmp/runsc /tmp/runsc.sha512; \
+    runsc --version
+
+# umoci isn't an apt package — same release binary as the build stage.
+RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
+      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
 
 WORKDIR /opt/darude
 # Bring the release binary + the workspace layout (apps/* and the

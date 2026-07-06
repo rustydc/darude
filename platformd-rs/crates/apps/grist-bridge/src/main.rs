@@ -48,16 +48,21 @@ use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::accept_cap;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use serde::Deserialize;
+use darude_runtime::watch::{Hit, WatchSet};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 const GRIST_BASE: &str = "http://127.0.0.1:8484";
 const AUTH_HEADER: &str = "X-Darude-Username";
 const ANON_USER: &str = "anonymous";
+/// How often the durable-watch poller checks the doc's `updatedAt` while
+/// the grain is awake (one loopback metadata GET per watch; cheap).
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Process-wide state: shared HTTP client and the doc id all
 /// calls target. There's exactly one doc per grain, so it lives
@@ -266,6 +271,22 @@ impl accept_cap::Server for AcceptToolsImpl {
     }
 }
 
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet owns
+/// persistence to run/watches.json, handshake re-arm, and the poll-and-fire
+/// loop. The grain is one doc, so the only probe context a watch needs is
+/// who to poll as.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    /// The registering session's principal — the probe reads the doc's
+    /// metadata AS this user (same X-Darude-Username stamping as every
+    /// other call the cap makes), so Grist's access rules apply to the
+    /// change signal too.
+    #[serde(default)]
+    email: String,
+}
+
 /// Per-session capability. `principal` is the value we set on
 /// the X-Darude-Username header for every call this cap makes —
 /// derived once from the SessionContext and frozen for the
@@ -273,6 +294,8 @@ impl accept_cap::Server for AcceptToolsImpl {
 struct GristBridge {
     inner: Rc<Inner>,
     principal: String,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl grist_v1::Server for GristBridge {
@@ -835,6 +858,115 @@ impl grist_v1::Server for GristBridge {
             Ok(())
         })
     }
+
+    fn watch(
+        &mut self,
+        params: grist_v1::WatchParams,
+        mut results: grist_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let notify_hook = pry!((|| {
+            Ok::<_, capnp::Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        let scope = WatchScope { email: self.principal.clone() };
+        let inner = self.inner.clone();
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // Seed with the doc's CURRENT updatedAt — read through the same
+            // metadata path the poller probes — so a fresh watch fires on
+            // the first change AFTER registration, not on its first poll.
+            let cursor = fetch_doc_updated_millis(&inner, &scope.email)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("grist watch: {e}")))?;
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, cursor).await?;
+            let watch_cap: grist_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl grist_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: grist_v1::watch::StopParams,
+        _results: grist_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+/// Fetch the doc's `updatedAt` as unix millis, polling as `email` — the
+/// watch poller's change signal. `GET /api/docs/{id}` serves the home-DB
+/// metadata row; Grist's metadata manager bumps `updatedAt` on every
+/// user-action batch (coalesced — the push lands within about a minute
+/// of the edit), so a moving timestamp means "the doc changed".
+async fn fetch_doc_updated_millis(inner: &Inner, email: &str) -> Result<i64> {
+    let url = format!("{GRIST_BASE}/api/docs/{}", inner.doc_id);
+    let meta: WireDocMeta = inner
+        .http
+        .get(&url)
+        .header(AUTH_HEADER, email)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .context("grist doc metadata")?
+        .json()
+        .await
+        .context("grist doc metadata parse")?;
+    Ok(parse_rfc3339_millis(&meta.updated_at))
+}
+
+/// Parse an RFC3339 timestamp to unix millis. Reads the leading
+/// `YYYY-MM-DDTHH:MM:SS` as civil-UTC fields (the trailing zone offset
+/// and sub-second fraction are ignored — Grist's home DB serializes
+/// `updatedAt` in UTC, and second granularity is plenty for a change
+/// cursor). Too-short values map to 0.
+fn parse_rfc3339_millis(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 {
+        return 0;
+    }
+    let parse = |start: usize, end: usize| -> Option<i64> {
+        std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()
+    };
+    let year = parse(0, 4).unwrap_or(0);
+    let month = parse(5, 7).unwrap_or(0);
+    let day = parse(8, 10).unwrap_or(0);
+    let hour = parse(11, 13).unwrap_or(0);
+    let min = parse(14, 16).unwrap_or(0);
+    let sec = parse(17, 19).unwrap_or(0);
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (days * 86400 + hour * 3600 + min * 60 + sec) * 1000
 }
 
 // --- wire types -------------------------------------------------
@@ -884,6 +1016,14 @@ struct WireRecord {
     id: u32,
     #[serde(default)]
     fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The slice of `GET /api/docs/{id}` the watch probe reads. Grist
+/// serializes `updatedAt` as an ISO-8601 string (home-DB Date column).
+#[derive(Deserialize)]
+struct WireDocMeta {
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
 }
 
 #[derive(Deserialize)]
@@ -1159,9 +1299,32 @@ fn main() -> Result<()> {
             });
         }
 
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The poller probes the
+        // doc's updatedAt (as each watch's registering principal) and fires
+        // on a cursor advance. (Grist coalesces edits into the metadata
+        // timestamp, and we only poll while awake — see the schema note on
+        // `watch`.)
+        let watches: Watches =
+            WatchSet::load("grist.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let updated = fetch_doc_updated_millis(&inner, &scope.email).await?;
+                        Ok((updated > cursor).then(|| Hit::cursor(updated)))
+                    }
+                },
+            ));
+        }
+
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
                     // Same shape platformd's proxy uses on UI
                     // traffic: bare handle on X-Darude-Username.
@@ -1173,9 +1336,15 @@ fn main() -> Result<()> {
                     } else {
                         ANON_USER.to_string()
                     };
+
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let bridge = GristBridge {
                         inner: inner.clone(),
                         principal,
+                        watches: watches.clone(),
                     };
                     let grist: grist_v1::Client = capnp_rpc::new_client(bridge);
                     // Tool inlet: caps offered into this grain (web.fetch,
@@ -1476,6 +1645,35 @@ mod tests {
                 "got: {reply}"
             );
         });
+    }
+
+    #[test]
+    fn parse_rfc3339_millis_basics() {
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00.000Z"), 0);
+        assert_eq!(parse_rfc3339_millis("2024-01-01T00:00:30Z"), 1_704_067_230_000);
+        // Sub-second fraction is ignored (second granularity cursor).
+        assert_eq!(
+            parse_rfc3339_millis("2024-01-01T00:00:30.500Z"),
+            parse_rfc3339_millis("2024-01-01T00:00:30Z"),
+        );
+        // Too short to parse -> 0.
+        assert_eq!(parse_rfc3339_millis(""), 0);
+        assert_eq!(parse_rfc3339_millis("2024-01-01"), 0);
+    }
+
+    #[test]
+    fn doc_meta_updated_at_round_trips() {
+        // The exact shape GET /api/docs/{id} answers with (extra fields
+        // ignored): updatedAt as a millisecond-precision ISO string.
+        let meta: WireDocMeta = serde_json::from_str(
+            r#"{"id":"abc123","name":"default","access":"owners",
+                "createdAt":"2024-01-01T00:00:00.000Z",
+                "updatedAt":"2024-01-01T00:00:30.250Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_rfc3339_millis(&meta.updated_at), 1_704_067_230_000);
+        // Watch persistence + the fired {kind, nextCursor} payload are the
+        // shared helper's — covered by darude_runtime::watch's own tests.
     }
 
     #[test]

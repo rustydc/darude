@@ -39,12 +39,14 @@ use nodered_v1_capnp::nodered_v1;
 const NODERED_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
-use serde::Deserialize;
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 const NODERED_BASE: &str = "http://127.0.0.1:1880";
 const USER_HEADER: &str = "X-Darude-Username";
@@ -255,6 +257,8 @@ struct NoderedBridge {
     inner: Rc<Inner>,
     principal: String,
     can_write: bool,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl NoderedBridge {
@@ -308,6 +312,58 @@ fn context_url(scope: &str, key: &str) -> String {
         url.push_str(key);
     }
     url
+}
+
+// ---------------------------------------------------------------------
+// Durable change notifications (docs/durable-held-caps.md)
+// ---------------------------------------------------------------------
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet
+/// owns persistence to run/watches.json, handshake re-arm, and the
+/// poll-and-fire loop. One grain = one flow workspace with no change
+/// feed, so the per-watch probe context is the principal to stamp on
+/// the Admin API call plus the last-seen flows `rev`.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    #[serde(default)]
+    principal: String,
+    #[serde(default)]
+    rev: String,
+}
+
+/// How often the durable-watch poller re-reads the flows rev while awake.
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Pull the `rev` out of a v2 `GET /flows` response. Under
+/// `Node-RED-API-Version: v2` the Admin API answers `{rev, flows}` —
+/// `rev` is Node-RED's own opaque hash of the workspace, new on every
+/// deploy. (The bridge's other calls speak v1, where the response is
+/// the bare flows array and carries no rev.)
+fn rev_from_v2_flows(body: &str) -> Result<String> {
+    serde_json::from_str::<Json>(body)
+        .ok()
+        .and_then(|v| v.get("rev").and_then(|r| r.as_str().map(String::from)))
+        .ok_or_else(|| anyhow!("no `rev` in v2 flows response"))
+}
+
+/// Fetch the workspace's current flows rev: `GET /flows` under the v2
+/// Admin API, stamping `principal` on X-Darude-Username like every
+/// other Admin API call.
+async fn fetch_current_rev(http: &reqwest::Client, principal: &str) -> Result<String> {
+    let body = http
+        .get(format!("{NODERED_BASE}/flows"))
+        .header(USER_HEADER, principal)
+        .header("Node-RED-API-Version", "v2")
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .context("GET /flows (v2)")?
+        .text()
+        .await
+        .context("read /flows (v2)")?;
+    rev_from_v2_flows(&body)
 }
 
 impl nodered_v1::Server for NoderedBridge {
@@ -613,6 +669,68 @@ impl nodered_v1::Server for NoderedBridge {
             Ok(())
         })
     }
+
+    // === Durable change notifications (docs/durable-held-caps.md) ===
+
+    fn watch(
+        &mut self,
+        params: nodered_v1::WatchParams,
+        mut results: nodered_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let notify_hook = pry!((|| {
+            Ok::<_, capnp::Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // Seed the scope with the workspace's rev as of registration,
+            // so a fresh watch fires only on a real later deploy — not on
+            // "the workspace has flows".
+            let rev = fetch_current_rev(&inner.http, &principal)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("nodered watch: {e}")))?;
+            let scope = WatchScope { principal, rev };
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: nodered_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl nodered_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: nodered_v1::watch::StopParams,
+        _results: nodered_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
 }
 
 fn main() -> Result<()> {
@@ -628,6 +746,37 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
+
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. One flow workspace with
+        // no change feed, so the poller re-reads the flows `rev` under the
+        // v2 Admin API and fires when it moves — i.e. once per (coalesced)
+        // deploy.
+        let watches: Watches =
+            WatchSet::load("nodered.changed", darude_runtime::watch::default_run_dir());
+        {
+            let inner = inner.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, _cursor| {
+                    let inner = inner.clone();
+                    async move {
+                        let rev = fetch_current_rev(&inner.http, &scope.principal).await?;
+                        if rev == scope.rev {
+                            return Ok(None);
+                        }
+                        // Changed: fire with the detection time as the opaque
+                        // cursor, the new rev in the payload, and carry the
+                        // rev forward in the scope.
+                        Ok(Some(Hit {
+                            next_cursor: now_millis(),
+                            scope: Some(WatchScope { rev: rev.clone(), ..scope }),
+                            extras: vec![("rev".to_string(), rev)],
+                        }))
+                    }
+                },
+            ));
+        }
 
         // Tool inlet socket (optional; start.sh sets the path). The
         // "darude call" Node-RED node connects here and speaks
@@ -645,10 +794,16 @@ fn main() -> Result<()> {
         }
 
         tracing::info!("nodered-bridge: ready");
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
                 let inner = inner.clone();
+                let watches = watches.clone();
                 Box::pin(async move {
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
                     // Stamp the caller's real handle; Node-RED's header-token
                     // auth resolves it. Read/write is enforced here from the
@@ -662,6 +817,7 @@ fn main() -> Result<()> {
                         inner: inner.clone(),
                         principal,
                         can_write,
+                        watches: watches.clone(),
                     };
                     let cap: nodered_v1::Client = capnp_rpc::new_client(bridge);
                     // Tool inlet: caps offered into this grain arrive here as
@@ -680,7 +836,8 @@ fn main() -> Result<()> {
                         )
                         .add("accept_cap.v1", accept.into_client_hook()))
                 })
-            });
+            })
+        };
         serve_sessions(factory)
             .await
             .map_err(|e| anyhow!("serve_sessions: {e}"))?;
@@ -890,5 +1047,30 @@ async fn process_tool_line(inner: &Inner, line: &str) -> Json {
     match dispatch_tool(&reg, &call).await {
         Ok(result) => json!({ "result": result }),
         Err(e) => json!({ "error": e.to_string() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rev_from_v2_flows_extracts_rev() {
+        // The v2 Admin API answers { rev, flows }; rev is Node-RED's own
+        // opaque hash of the workspace, new on every deploy.
+        let body = r#"{"rev":"abc123def4567890","flows":[{"id":"t1","type":"tab","label":"Flow 1"}]}"#;
+        assert_eq!(rev_from_v2_flows(body).unwrap(), "abc123def4567890");
+    }
+
+    #[test]
+    fn rev_from_v2_flows_rejects_revless_shapes() {
+        // A v1 response is the bare flows array — no rev to extract. The
+        // probe must error (and skip that poll) rather than treat "" as a
+        // rev and fire on every tick.
+        assert!(rev_from_v2_flows(r#"[{"id":"t1","type":"tab"}]"#).is_err());
+        assert!(rev_from_v2_flows(r#"{"flows":[]}"#).is_err());
+        assert!(rev_from_v2_flows("not json").is_err());
+        // A non-text rev is malformed too.
+        assert!(rev_from_v2_flows(r#"{"rev":42,"flows":[]}"#).is_err());
     }
 }

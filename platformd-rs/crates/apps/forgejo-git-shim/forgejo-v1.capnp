@@ -114,6 +114,66 @@ interface ForgejoV1 {
   # application/x-<service>-request).
   gitRpc @18 (service :Text, request :Data, protocol :Text) -> (resp :GitResponse);
 
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Idempotent drain: repo activities whose `created` is after the cursor
+  # (unix millis), oldest-first — pushes, issues, comments, and PRs, all
+  # through one feed. The Sink calls this after a `watch` notification to
+  # learn WHAT changed (the notification carries only the cursor). Maps
+  # onto /repos/{owner}/{repo}/activities/feeds. Read-tier: no write
+  # right needed. (require: read)
+  changesSince @19 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it (with a cursor) on each
+  # coalesced change, waking the caller per that policy. Returns a
+  # `Watch` to stop. NOTE: the bridge probes the activity feed only while
+  # this grain is awake, so a hibernated watcher detects new activity on
+  # its next wake — pair a watch with a schedule.v1 wake (or UI traffic)
+  # for freshness. (require: read)
+  watch @20 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;  # exclusive cursor; 0 = from the beginning
+    limit @1 :UInt32;       # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(Change);
+    # Pass back as the next `sinceMillis` (max `at` seen, or the request
+    # cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  # One repo activity, straight off Forgejo's feed. `opType` is Forgejo's
+  # action name ("commit_repo", "create_issue", "comment_issue",
+  # "create_pull_request", "merge_pull_request", …); `content` is that
+  # op's payload (e.g. pushed-commit summaries as JSON), empty when the
+  # op carries none.
+  struct Change {
+    opType @0 :Text;
+    actor @1 :Text;          # acting user's handle
+    refName @2 :Text;        # branch/tag ref, when the op has one
+    content @3 :Text;
+    at @4 :Int64;            # `created`, unix millis (the cursor field)
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+    sinceMillis @1 :Int64;   # starting cursor; 0 = changes from now
+  }
+
   # === Types ===
 
   struct GitResponse {

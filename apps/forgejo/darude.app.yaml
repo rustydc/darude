@@ -75,7 +75,9 @@ routes:
 provides:
   - interface: forgejo.v1
     # read  → getRepo, list/get branches, get/list file contents, list
-    #         commits, list/get issues, list/get pull requests.
+    #         commits, list/get issues, list/get pull requests; changesSince
+    #         + watch (durable repo-activity notifications — pushes, issues,
+    #         comments, PRs; docs/durable-held-caps.md).
     # write → put/delete file (commit), create issue, comment, set issue
     #         state, create pull request, merge pull request.
     # The grant's rights select the split; Forgejo's ACL enforces it (the

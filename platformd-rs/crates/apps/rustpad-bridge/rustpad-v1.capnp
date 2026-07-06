@@ -98,5 +98,32 @@ interface RustpadV1 {
   openWriter @18 () -> (writer :TextWriter);
 
   # === Change subscription ===
+  # Live-only: the callback dies when either grain hibernates. For a
+  # subscription that survives sleep, use `watch` below.
   listen @19 (listener :ChangeListener) -> (subscription :ChangeSubscription);
+
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it on each coalesced change,
+  # waking the caller per that policy. The pad is one document, so
+  # there is no change feed to drain: the fired payload's `nextCursor`
+  # is opaque (unix millis of detection), and the Sink reacts by
+  # re-reading the pad via getText. Returns a `Watch` to stop.
+  watch @20 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+  }
 }

@@ -84,5 +84,11 @@ See `platformd-rs/schemas/memos-v1.capnp`. Methods:
 * `create(req)` — create a memo as the principal.
 * `update(req)` — update (with `updateMask`) memos the principal owns.
 * `delete(id)` — delete a memo the principal owns.
-* `subscribe(subscriber)` — change events. **Not implemented**
-  yet — memos has no native push, polling TBD.
+* `subscribe(subscriber)` — live change events. **Not implemented**
+  (memos has no native push); use the durable pair below instead.
+* `changesSince(req)` — idempotent drain: memo events after a cursor
+  (create/update millis), oldest-first.
+* `watch(req)` — durable change notification
+  (`docs/durable-held-caps.md`): pass a persistable Trigger; the bridge
+  `save()`s it and fires it (with a cursor) on each coalesced change,
+  waking a hibernated Sink per its wakeup policy. `Watch.stop()` ends it.

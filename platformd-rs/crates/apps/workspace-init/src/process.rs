@@ -72,6 +72,17 @@ pub struct Exit {
     pub signal: i32,
 }
 
+/// What the exit-watch probe sees for one id. `Unknown` matters: the
+/// registry is in-memory, so after a grain restart every previously
+/// launched child is dead by construction and its id is gone — the
+/// probe reports that as a lost exit rather than staying silent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcState {
+    Unknown,
+    Running,
+    Exited(Exit),
+}
+
 /// Snapshot of one tracked process for info()/list().
 #[derive(Clone, Debug)]
 pub struct ProcInfo {
@@ -228,6 +239,19 @@ impl ProcessManager {
     /// Snapshot of one process, or None if the id is unknown.
     pub fn info(&self, id: &str) -> Option<ProcInfo> {
         self.get(id).map(|h| h.info())
+    }
+
+    /// Running/exited/unknown for one id — the exit-watch probe's read.
+    /// Unlike info(), carries the full Exit (code + signal) so the fired
+    /// payload can report both.
+    pub fn state(&self, id: &str) -> ProcState {
+        match self.get(id) {
+            None => ProcState::Unknown,
+            Some(h) => match *h.exit_rx.borrow() {
+                None => ProcState::Running,
+                Some(e) => ProcState::Exited(e),
+            },
+        }
     }
 
     /// Snapshot of every tracked process, newest first.
@@ -551,6 +575,19 @@ mod tests {
         mgr.signal(&id, libc::SIGKILL).unwrap();
         let exit = mgr.wait(&id).await.unwrap();
         assert_eq!(exit.signal, libc::SIGKILL);
+    }
+
+    #[tokio::test]
+    async fn state_tracks_unknown_running_exited() {
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        // Unknown id — what every pre-restart id looks like to a fresh
+        // (in-memory) registry.
+        assert_eq!(mgr.state("p999"), ProcState::Unknown);
+        let id = mgr.launch(spec(&["sleep", "30"])).unwrap();
+        assert_eq!(mgr.state(&id), ProcState::Running);
+        mgr.signal(&id, libc::SIGKILL).unwrap();
+        let _ = mgr.wait(&id).await;
+        assert_eq!(mgr.state(&id), ProcState::Exited(Exit { code: -1, signal: libc::SIGKILL }));
     }
 
     #[tokio::test]

@@ -37,7 +37,9 @@ makes it more than a checklist:
 | `addRecipeToList` | write | expand a recipe's ingredients onto a list (`scale` ×) |
 | `searchRecipes` / `getRecipe` | read | find / fetch recipes |
 | `importRecipeUrl` | write | scrape a recipe from a URL (**egress**) |
-| `subscribe` | read | change stream — reserved, not yet implemented (Mealie has no native push; will poll like the memos bridge) |
+| `changesSince` | read | idempotent drain: shopping-list items whose `updateAt` is after the cursor (millis), oldest-first, optional `listId` scope |
+| `watch` | read | durable change notification (`docs/durable-held-caps.md`): the bridge `save()`s your persistable Trigger and fires it (with a cursor) on each coalesced item change — "wake my agent when someone adds to the list". `Watch.stop()` ends it |
+| `subscribe` | read | live tier — not implemented (slot kept for interface stability); use `watch` + `changesSince` |
 
 ## Auth model — single account, no login page
 
@@ -101,31 +103,58 @@ bridge.
 `apps/mealie/test.sh` is the CI check: it builds both crates (no upstream
 patch to validate — there's nothing patched).
 
-## Status: target artifact
+## Status: live-verified
 
-The **bridge** (`mealie.v1`) and the **`mealie-sso`** UI shim are complete
-and compile (`cargo build -p darude-mealie-bridge -p darude-mealie-sso`).
-Like `apps/workspace` and `apps/immich`, a **live run** awaits the runsc +
-skopeo image-tier rollout
-[`docs/isolation-tiers.md`](../../docs/isolation-tiers.md) tracks, plus the
-image staged by `./build.sh`.
+Boots and runs end-to-end under the default gVisor image tier: install →
+launch → ready, SPA + authenticated API through `mealie-sso`, SQLite
+persisted across stop + wake-on-HTTP, bridge on `session.sock`. Both
+first-boot questions this section used to track are answered **yes**:
 
-Things to **verify on first live boot**, both isolated and documented:
+1. **Data-dir / SQLite persistence — confirmed.** The DB lands at
+   `/darude/state/mealie/mealie.db` and a shopping list created through the
+   UI-auth path survives a stop and wake-on-HTTP. The uid-911 drop works
+   with the granted caps, with two wrinkles found live and fixed in
+   `start.sh` / the manifest: (a) upstream `run.sh`'s `chown -R /app` does
+   not traverse the `/app/data` symlink, so `start.sh` chowns the state dir
+   itself every boot; (b) the launcher's `kill -0` liveness probe targets a
+   different-uid process, which needs `CAP_KILL` once the grain's cap set
+   is non-empty — a full-caps docker root has it implicitly, so upstream
+   never sees this. EPERM there made start.sh misread a healthy Mealie as
+   dead. `CAP_KILL` is pid-ns-confined on both tiers and is now
+   self-service (`manifest::SELF_SERVICE_CAPS`).
 
-1. **Data-dir / SQLite persistence.** `start.sh` points Mealie's data dir at
-   `/darude/state` (symlinks `/app/data` → `/darude/state/mealie` and sets
-   `DATA_DIR`). Confirm the SQLite DB lands there and survives hibernation.
-   Confirm Mealie's upstream `/app/run.sh` user-drop (uid 911 `abc`) works
-   under gVisor as uid 0 with the granted `CAP_SETUID/SETGID/CHOWN` (same
-   class as `miniflux`'s Postgres drop).
+2. **SSO cookie name — confirmed.** Stamping `mealie.access_token` boots
+   the Nuxt SPA logged-in (no login page), and the `/api` Bearer injection
+   authenticates independently (`/api/users/self` returns the household
+   account through the shim).
 
-2. **SSO cookie name.** `mealie-sso`'s `/api` Bearer injection is
-   frontend-independent and will authenticate the API regardless. The one
-   frontend-coupled assumption is that stamping the `mealie.access_token`
-   cookie (read from Mealie's `nuxt.config.ts`) is what boots the Nuxt SPA
-   logged-in. Confirm against a running instance; if the SPA still shows a
-   login page, the cookie name/shape is the single knob to adjust (isolated
-   in `AUTH_COOKIE` in `mealie-sso`), or add a small localStorage bootstrap.
+Two more live findings, baked in:
+
+- **Image ENV isn't ambient.** The image tier runs the manifest `command`
+  with the platform's env only — the image's Dockerfile `ENV` is not
+  applied (a tracked follow-up in `docs/isolation-tiers.md`). Mealie's
+  pydantic settings hard-require `PRODUCTION`, so `start.sh` re-states the
+  needed image env (`PRODUCTION`, `MEALIE_HOME`, venv `PATH`, …).
+- **First boot outlives the 30s readiness window.** The Alembic migration
+  chain runs ~35s before the bridge binds `session.sock`; the manifest
+  declares `ready_secs: 120` as the template-less fallback.
+
+## State template
+
+`build.sh` seals the migrated first-boot state into `template/`
+(`platformd build-state-template`, docs/grain-templates.md); instances
+clone it and skip the whole Alembic chain + default-admin seed (verified:
+a clone boots with zero migration steps — the remaining clone-boot time is
+CPython import cost, not init). Two entropy residuals are never in the
+seal, per the state/-vs-run/ rule: Mealie's generated `.secret` (JWT
+signing) **and** `.session_secret` (session middleware — the first seal
+surfaced it) both live behind symlinks pointing into `run/mealie-priv/`,
+a uid-911-owned subdir. `run/` is never sealed and starts empty per
+clone, so every instance mints its own keys — verified live: two clones,
+distinct keys, both serving. (The subdir, not `run/` itself, is chowned
+to 911: the bridge and `mealie-sso` run as uid 0 *without*
+`CAP_DAC_OVERRIDE`, so a 911-owned `run/` would break their socket
+binds — found live when the first seal attempt died exactly there.)
 
 > **Note on the default account.** Mealie creates `changeme@example.com` /
 > `MyPassword` on first boot. Change the password in the UI and set

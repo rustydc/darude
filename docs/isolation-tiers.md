@@ -1,16 +1,19 @@
 # Isolation tiers: gVisor by default, bwrap by admin grant
 
-**Status:** implemented (see the build order at the end). The gVisor launcher
-was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/` (raw
-`--host-uds` + capnp-rpc mechanics) and
+**Status:** implemented and **rolled out — gVisor is the default.** The gVisor
+launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
+(raw `--host-uds` + capnp-rpc mechanics) and
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
 + `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All ten
 build-order steps are wired and tested — control plane (1–2), launcher and
 resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
 proxied egress (7), rootless runsc (8), cgroup-v2 limit enforcement (9), and
-single-OCI-image packaging (10). What's left is the operational rollout:
-provision runsc (plus `skopeo`/`umoci` for image packaging) in dev/CI, exercise
-the catalog under gVisor, then flip `DARUDE_DEFAULT_ISOLATION=gvisor`.
+single-OCI-image packaging (10) — and the operational rollout is done: runsc
+(plus `skopeo`/`umoci` for image packaging) is provisioned in dev
+(`scripts/setup-ubuntu.sh`), CI (`ci.yml`), and the deploy image
+(`deploy/Dockerfile`); the catalog e2es run under gVisor; and the platform
+default is the gVisor trust class with `DARUDE_DEFAULT_ISOLATION=bwrap` as the
+explicit legacy opt-out (see "Rollout gate", below).
 
 ## Motivation
 
@@ -59,8 +62,8 @@ resolve}`):
 ✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
 wired" error (compose-under-gVisor `PodmanRunsc` is the last follow-up). The
 host-kernel single-image cell `Crun` is now wired: an image grain at
-`HostKernel` (the default trust class when the gVisor gate is off, or a
-digest-granted package when it's on) runs by `crun` on the real kernel —
+`HostKernel` (a digest-granted package, or everything under the legacy
+`DARUDE_DEFAULT_ISOLATION=bwrap` opt-out) runs by `crun` on the real kernel —
 `build_crun_command`, same image ABI as the gVisor path but a per-instance
 reflink-or-copy of the rootfs (no gVisor overlay) and a single-uid user
 namespace for rootless. Unit-tested (`rootless_userns_adds_single_uid_map`),
@@ -140,10 +143,10 @@ let packaging = if is_compose { Packaging::Compose }
                 else if is_image { Packaging::Image }
                 else { Packaging::Binary };
 
-// Admin axis: default gVisor when the rollout gate is on, else legacy
-// HostKernel for everything (byte-for-byte unchanged). Fail safe:
-// absent/unknown grant => Gvisor.
-let class = if default_isolation_gvisor {
+// Admin axis: gVisor by default, governed by the digest-grant whitelist.
+// Only the explicit legacy opt-out (DARUDE_DEFAULT_ISOLATION=bwrap) makes
+// everything HostKernel. Fail safe: absent/unknown grant => Gvisor.
+let class = if darude_sandbox::gvisor_default(env) {
     let digest  = broker.content_digest_for_package(&pkg)?;
     let granted = broker.privileged_tier_for_digest(digest.as_deref())?;
     TrustClass::from_grant(granted.as_deref())
@@ -157,15 +160,15 @@ match resolve(class, packaging) {
     Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired:
                               binary rootfs over host /usr, OR an unpacked
                               image rootfs for Packaging::Image) */,
-    Runtime::Crun        => /* refuse: single-image host-kernel not yet wired */,
-    Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired   */,
+    Runtime::Crun        => /* build_crun_command + crun         (wired) */,
+    Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired */,
 }
 ```
 
 `resolve` is total and pure (unit-tested); the supervisor owns which cells
-are *implemented*. Today's behavior is preserved exactly: with the gate off,
-`class = HostKernel` for all, so binary→`Bwrap` and compose→`PodmanCrun` —
-identical to the pre-resolver code.
+are *implemented*. Under the legacy opt-out `class = HostKernel` for all,
+so binary→`Bwrap` and compose→`PodmanCrun` — identical to the pre-resolver
+code.
 
 `SandboxSpec` (the existing `crates/sandbox` input — state dir, run dir,
 egress, unshare_net) is **tier-agnostic**: the same spec drives either
@@ -216,13 +219,16 @@ A new admin-only panel (`user.is_admin`, as the existing admin routes in
 
 ## Rollout gate
 
-Flipping the default to gVisor is itself gated, because runsc isn't yet a
-provisioned dependency in dev/CI and the in-supervisor launch path isn't
-e2e-proven inside platformd (only the standalone spikes are). So:
+The gate has **flipped**: the default is gVisor. The knobs:
 
-- **`DARUDE_DEFAULT_ISOLATION`** (default `bwrap`) — until set to `gvisor`,
-  the supervisor keeps the exact legacy bwrap/compose behavior and never
-  touches runsc. With `gvisor`, `resolve(class, packaging)` + the whitelist govern.
+- **`DARUDE_DEFAULT_ISOLATION`** (default `gvisor`) — by default
+  `resolve(class, packaging)` + the digest-grant whitelist govern. Setting
+  `bwrap` (or `hostkernel`/`host-kernel`) opts the whole platform back into
+  the legacy everything-host-kernel behavior and never touches runsc — the
+  dev fast path, and the escape hatch for hosts where runsc can't run.
+  Fail-safe parsing (`darude_sandbox::gvisor_default`): unset, `gvisor`, or
+  any unrecognized value all mean gVisor — ambiguity never resolves to the
+  weaker sandbox.
 - **`DARUDE_RUNSC`** / **`DARUDE_RUNSC_PLATFORM`** (default `systrap`) /
   **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the cgroup
   override. The cgroup knob now **auto-detects**: unset, the supervisor probes
@@ -253,9 +259,9 @@ cgroup-v2 subtree, nests the grain's cgroup under it (`cgroupsPath`), and drops
 `--ignore-cgroups`; on a host without one (legacy v1, or rootless without
 `Delegate=yes`) it falls back to `--ignore-cgroups` so the launch degrades to
 limit-less rather than hard-failing. So the whole gVisor tier is functionally
-complete — what's left is operational: flip `DARUDE_DEFAULT_ISOLATION=gvisor`
-once runsc is provisioned in dev/CI and the catalog has been exercised under
-it.
+complete and is the shipped default: runsc is provisioned in dev/CI and the
+deploy image, the catalog e2es run under it, and only the explicit
+`DARUDE_DEFAULT_ISOLATION=bwrap` opt-out reaches the legacy host-kernel path.
 
 ## Build order
 
@@ -273,8 +279,9 @@ it.
    **Proven inside a running platformd** by `scripts/e2e-gvisor-rs.sh`
    (launches the real llm-fake grain under `runtime=Runsc`, asserts the real
    `session_bootstrap` completes). runsc is provisioned by
-   `scripts/setup-ubuntu.sh`. Remaining: flip the *default* once the gVisor
-   path is hardened (step 7).
+   `scripts/setup-ubuntu.sh`. The default has since flipped to gVisor
+   (`darude_sandbox::gvisor_default`); `DARUDE_DEFAULT_ISOLATION=bwrap` is
+   the explicit legacy opt-out.
 5. ✅ Admin shell panel — `GET/POST /api/admin/isolation[/grant|/revoke]`
    + the dashboard "isolation" tab (list / grant / revoke / count).
 6. ✅ Multi-arg / workspace-binary runtimes — `build_gvisor_command` +
@@ -410,7 +417,10 @@ it.
 
 With 1–10 done the gVisor tier runs the real catalog, mediates egress, runs
 rootless, enforces limits where the host allows, and launches self-contained
-OCI images — the remaining work is the operational rollout: provision runsc
-(and `skopeo`/`umoci`) in dev/CI, exercise the catalog under gVisor, then flip
-`DARUDE_DEFAULT_ISOLATION=gvisor`.
+OCI images — and the operational rollout is complete: runsc (and
+`skopeo`/`umoci`) are provisioned in dev (`scripts/setup-ubuntu.sh`), CI
+(`.github/workflows/ci.yml`), and the deploy image (`deploy/Dockerfile`); the
+catalog e2es default to gVisor; and the supervisor's default trust class is
+gVisor, with `DARUDE_DEFAULT_ISOLATION=bwrap` as the explicit host-kernel
+opt-out.
 ```

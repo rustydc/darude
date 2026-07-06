@@ -93,4 +93,35 @@ interface NoderedV1 {
     status @0 :UInt16;
     body @1 :Text;
   }
+
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it once per coalesced (re)deploy,
+  # waking the caller per that policy. One grain = one flow workspace,
+  # so there is no cursor feed to drain: the change signal is Node-RED's
+  # own flows revision — the opaque `rev` hash `GET /flows` returns
+  # under the v2 Admin API, new on every deploy. The fired payload's
+  # `nextCursor` is the unix millis of detection, with the new `rev`
+  # carried alongside as an extra field; the Sink re-reads the workspace
+  # via `getFlows`. Detection is a rev poll while this grain is awake,
+  # so back-to-back deploys coalesce into one fire — pair a watch with a
+  # schedule.v1 wake (or UI traffic) for freshness. Returns a `Watch`
+  # to stop.
+  watch @11 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the bridge casts it).
+    notifyMe @0 :Capability;
+  }
 }

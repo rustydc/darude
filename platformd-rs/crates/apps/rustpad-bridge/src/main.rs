@@ -39,6 +39,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
 pub mod rustpad_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/rustpad_v1_capnp.rs"));
@@ -78,6 +79,8 @@ const HISTORY_AFTER_IDENTITY: Duration = Duration::from_millis(500);
 const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the cursor-visibility sweep runs.
 const CURSOR_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the durable-watch poller re-reads the pad while awake.
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Hue (HSL color) we publish for our user info.
 const DEFAULT_HUE: u32 = 200;
 
@@ -860,16 +863,64 @@ struct MatchInfo {
 }
 
 // =============================================================
+// Durable change notifications (docs/durable-held-caps.md).
+// =============================================================
+
+/// Durable subscriptions (darude_runtime::watch): the shared WatchSet
+/// owns persistence to run/watches.json, handshake re-arm, and the
+/// poll-and-fire loop. The pad is one document with no change feed,
+/// so the per-watch probe context is just the hex hash of the
+/// last-seen text.
+type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct WatchScope {
+    #[serde(default)]
+    text_hash: String,
+}
+
+/// FNV-1a (64-bit) over the pad text, hex-encoded. Stable across runs
+/// (unlike std's DefaultHasher) and dependency-free; we only need
+/// "did the pad change since the last poll", not collision resistance.
+fn text_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Read the whole pad over rustpad-server's plain-text endpoint. The
+/// watch poller is process-global — it outlives any cap's PadSession —
+/// so it can't lean on a session mirror and reads the server directly.
+async fn fetch_pad_text(http: &reqwest::Client) -> Result<String> {
+    let url = format!("http://{RUSTPAD_HOST}/api/text/{PAD_ID}");
+    let text = http
+        .get(&url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .with_context(|| format!("GET {url}"))?
+        .text()
+        .await
+        .with_context(|| format!("read body of {url}"))?;
+    Ok(text)
+}
+
+// =============================================================
 // RustpadCap — the per-cap capnp Server impl.
 // =============================================================
 
 struct RustpadCap {
     session: Rc<PadSession>,
+    /// Shared durable-subscription registry (process-global).
+    watches: Watches,
 }
 
 impl RustpadCap {
-    fn new(session: Rc<PadSession>) -> Self {
-        Self { session }
+    fn new(session: Rc<PadSession>, watches: Watches) -> Self {
+        Self { session, watches }
     }
 }
 
@@ -1248,6 +1299,66 @@ impl rustpad_v1::Server for RustpadCap {
         results.get().set_subscription(cap);
         Promise::ok(())
     }
+
+    // ---------- watch (durable; docs/durable-held-caps.md) ----------
+
+    fn watch(
+        &mut self,
+        params: rustpad_v1::WatchParams,
+        mut results: rustpad_v1::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        let notify_hook = pry!((|| {
+            Ok::<_, capnp::Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        // Seed the scope with the hash of the pad as of registration, so
+        // the first poll fires only on a real change — not on "the pad
+        // has text". The cap's mirror is in lockstep with the server, so
+        // hashing it matches what the poller reads over /api/text.
+        let scope = WatchScope {
+            text_hash: text_hash(&self.session.inner.state.borrow().doc.text),
+        };
+        let watches = self.watches.clone();
+        Promise::from_future(async move {
+            // register() saves the captured Trigger -> a durable token (the
+            // caretaker forwards save() to the Sink, which returns its wakeup
+            // policy), persists the row, and keeps the live wrapper firing
+            // until the next handshake upgrades it to the durable re-vend.
+            let tok = watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: rustpad_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `watch()`: `stop()` forgets the saved Trigger
+/// and drops the bridge's watch row. Idempotent.
+struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl rustpad_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: rustpad_v1::watch::StopParams,
+        _results: rustpad_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
 }
 
 fn write_matches(builder: rustpad_v1::search_results::Builder, matches: &[MatchInfo]) {
@@ -1351,18 +1462,53 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
+        // Durable watches: persisted rows reload cap-less; each is re-armed
+        // from ctx.restored at the next handshake. The pad is one document
+        // with no change feed, so the poller re-reads the full text over
+        // rustpad-server's /api/text endpoint and fires when its hash moves.
+        let watches: Watches =
+            WatchSet::load("rustpad.changed", darude_runtime::watch::default_run_dir());
+        {
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, _cursor| {
+                    let http = http.clone();
+                    async move {
+                        let hash = text_hash(&fetch_pad_text(&http).await?);
+                        if hash == scope.text_hash {
+                            return Ok(None);
+                        }
+                        // Changed: fire with the detection time as the opaque
+                        // cursor and carry the new hash forward in the scope.
+                        Ok(Some(Hit {
+                            next_cursor: now_millis(),
+                            scope: Some(WatchScope { text_hash: hash }),
+                            extras: Vec::new(),
+                        }))
+                    }
+                },
+            ));
+        }
+
         // Every session opens its own PadSession against
         // rustpad-server with identity = principal.display(). Each
         // session's RustpadCap is independent — cursor + ClientInfo
         // attribution belong to the principal, not the cap stack.
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(move |ctx: SessionContext| {
+        let factory: darude_runtime::sessions::SessionFactory = {
+            let watches = watches.clone();
+            Rc::new(move |mut ctx: SessionContext| {
+                let watches = watches.clone();
                 Box::pin(async move {
+                    // Re-arm: the platform re-vends a durable Trigger per
+                    // saved token (Mechanism 2). Bind each back to its watch.
+                    watches.rearm(&mut ctx.restored);
+
                     let identity = ctx.principal.display().to_string();
                     let session = PadSession::open(identity)
                         .await
                         .map_err(|e| anyhow!("open session: {e}"))?;
-                    let cap = RustpadCap::new(session);
+                    let cap = RustpadCap::new(session, watches.clone());
                     let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
                     Ok(SessionProvides::new()
                         .add_with_schema(
@@ -1372,7 +1518,8 @@ fn main() -> Result<()> {
                             RUSTPAD_V1_SCHEMA.to_vec(),
                         ))
                 })
-            });
+            })
+        };
         tokio::task::spawn_local(async move {
             if let Err(e) = serve_sessions(factory).await {
                 tracing::warn!("rustpad-bridge: serve_sessions ended: {e}");
@@ -1384,5 +1531,27 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_hash_is_stable() {
+        // FNV-1a of empty input is the offset basis — a fixed value, so
+        // a hash recorded in watches.json stays comparable across runs
+        // (std's DefaultHasher is per-process-seeded; this must not be).
+        assert_eq!(text_hash(""), "cbf29ce484222325");
+        assert_eq!(text_hash("hello pad"), text_hash("hello pad"));
+    }
+
+    #[test]
+    fn text_hash_discriminates() {
+        assert_ne!(text_hash("hello pad"), text_hash("hello pad!"));
+        assert_ne!(text_hash(""), text_hash(" "));
+        // Unicode text hashes over bytes, not chars — still distinct.
+        assert_ne!(text_hash("héllo"), text_hash("hello"));
+    }
 }
 
