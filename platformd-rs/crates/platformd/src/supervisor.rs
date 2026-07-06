@@ -483,6 +483,24 @@ impl Supervisor {
         // HTTP owner path resolves, so the warm session and an owner-
         // initiated request share one cached session — and grains that
         // key an admin tier off `owner` still see it.
+        //
+        // Fallback (grant row unreadable / legacy bare-`owner` row):
+        // recompute the owner vocabulary from the manifest rather than
+        // stamping a bare `owner` token. The platform's invariant is
+        // that an owner session ALWAYS carries the concrete declared
+        // rights — bridges check `write`/`mutate`, and their `|| owner`
+        // clauses are defense-in-depth, not the contract.
+        let manifest_owner_roles = || -> Vec<String> {
+            self.state
+                .borrow()
+                .get(instance_id)
+                .and_then(|s| {
+                    s.manifest
+                        .grain(&s.row.grain_id)
+                        .map(crate::manifest::grain_owner_roles)
+                })
+                .unwrap_or_else(|| vec!["owner".to_string()])
+        };
         let rights: Vec<String> = crate::owners::check_app_access(
             &self.broker,
             &self.db,
@@ -492,7 +510,8 @@ impl Supervisor {
         .ok()
         .flatten()
         .and_then(|rj| serde_json::from_str(&rj).ok())
-        .unwrap_or_else(|| vec!["owner".to_string()]);
+        .filter(|r: &Vec<String>| r.iter().any(|x| x != "owner"))
+        .unwrap_or_else(manifest_owner_roles);
         self.sessions
             .get_or_open(instance_id, &principal, &rights, &starter)
             .await?;

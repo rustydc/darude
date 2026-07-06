@@ -753,6 +753,13 @@ pub fn grain_declared_roles(g: &GrainConfig) -> Vec<String> {
 /// sees it. This is what the owner session handshake and the owner's
 /// `X-Darude-Permissions` header advertise — concrete, enforceable
 /// rights, not a bare `owner` token every grain has to expand itself.
+///
+/// This is the platform INVARIANT rights consumers may rely on: check
+/// the concrete right (`write`, `mutate`, …); `owner` exists only as
+/// the unshareable ownership *marker* for apps that special-case the
+/// owner (admin tiers, delete). The `|| r == "owner"` clauses in the
+/// catalog bridges are defense-in-depth against legacy bare-`owner`
+/// grant rows, not the contract — new consumers don't need them.
 pub fn grain_owner_roles(g: &GrainConfig) -> Vec<String> {
     let mut roles = grain_declared_roles(g);
     if !roles.iter().any(|r| r == "owner") {
