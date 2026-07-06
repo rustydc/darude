@@ -692,6 +692,19 @@ async fn route_app_proxy(
     else {
         return err(StatusCode::FORBIDDEN, "no access to this grain");
     };
+    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
+    // The route's rights gate (HttpRoute::require): an app whose web UI
+    // cannot enforce a read-only grant declares which rights get HTTP at
+    // all; a grant carrying none of them keeps the app's cap surface (the
+    // bridge enforces the split there) but is refused the UI. Empty = no
+    // gate (today's behavior for the rest of the catalog).
+    if !http_route_allows(&rights, &entry.http_require) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "this app's web UI cannot enforce your grant's rights (read-only); \
+             use the app's API capability instead",
+        );
+    }
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance has no http route");
     };
@@ -730,7 +743,6 @@ async fn route_app_proxy(
     // owner cap carries the grain's owner vocabulary (declared rights +
     // the `owner` marker), so an owner's header is those concrete rights,
     // not a bare `owner` token every grain has to expand itself.
-    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
     let path_and_query = format!(
@@ -760,6 +772,16 @@ async fn route_app_proxy(
 // `frame-ancestors` directive makes the browser refuse to render it in the
 // frame ("refused to connect") — even though it loads fine in a first-party
 // new tab. Miniflux is the motivating case (it hardcodes
+/// The http-route rights gate (HttpRoute::require). Empty requirement =
+/// no gate. Otherwise the grant must carry one of the required rights, or
+/// the `owner` marker (owner grants also carry the declared rights, but
+/// the explicit check keeps the owner path independent of vocabulary).
+fn http_route_allows(rights: &[String], require: &[String]) -> bool {
+    require.is_empty()
+        || rights.iter().any(|r| r == "owner")
+        || rights.iter().any(|r| require.iter().any(|q| q == r))
+}
+
 // `X-Frame-Options: DENY`). The shell is the platform-controlled parent and
 // access is already gated by the session auth above, so normalize framing
 // here: drop X-Frame-Options and strip only the frame-ancestors directive
@@ -4046,6 +4068,21 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    #[test]
+    fn http_route_gate_matches_rights_or_owner() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // No requirement -> no gate (the catalog default).
+        assert!(http_route_allows(&v(&["read"]), &v(&[])));
+        // Requirement met by a granted right, or by the owner marker.
+        assert!(http_route_allows(&v(&["read", "mutate"]), &v(&["mutate"])));
+        assert!(http_route_allows(&v(&["owner"]), &v(&["mutate"])));
+        // A read-only grant is refused the UI it can't be held to —
+        // exact token match, no substring leniency.
+        assert!(!http_route_allows(&v(&["read"]), &v(&["mutate"])));
+        assert!(!http_route_allows(&v(&["mutate-ish"]), &v(&["mutate"])));
+        assert!(!http_route_allows(&v(&[]), &v(&["write"])));
+    }
 
     /// wake_via round-trips an EnsureRunning command and surfaces
     /// the supervisor's reply. A mock loop stands in for the

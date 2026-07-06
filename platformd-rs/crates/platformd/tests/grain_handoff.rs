@@ -43,6 +43,7 @@ fn seed_state() -> (AppState, String, String) {
         route_host: Some(ROUTE_HOST.into()),
         http_socket: None,
         owner_id: Some(alice.id.clone()),
+        http_require: vec![],
     });
     db.with(|c| {
         c.execute(

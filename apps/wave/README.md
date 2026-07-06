@@ -108,6 +108,24 @@ inside platformd.
 `disable_loginpage : true`. The `/auth/signin` page is dead code in
 this configuration.
 
+### Sharing and rights
+
+The header carries identity, not permissions. The proxy also stamps
+`X-Darude-Permissions`, but unpatched Wave ignores it: all document
+operations ride the GWT/Atmosphere realtime channel inside the JVM,
+so the web UI cannot be held to a read-only grant. The manifest
+therefore gates the data plane at the proxy (`routes[0].require:
+[mutate]`): a grant without `mutate` gets no HTTP at all — it keeps
+the `wave.v1` cap, where the bridge enforces the grant's rights,
+refusing the mutating methods (`createWave`, `appendBlip`,
+`annotate`, `clearAnnotation`, `appendMarkup`, `openBlipWriter`)
+unless the cap carries `mutate`. So every share level means what it
+says: `read` = API-only read, `mutate` = full web + API. A
+darude-trust patch gating the Atmosphere op channel on the
+permissions header would let read grants have a genuinely read-only
+web UI; that's deep upstream surgery in a retired codebase and is
+left as a TODO.
+
 ## Cap RPC (`wave.v1`)
 
 The wave grain provides `wave.v1` (schema:

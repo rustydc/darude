@@ -31,6 +31,12 @@ runtime:
 routes:
   - path: /
     type: http
+    # Unpatched Wave can't enforce a read-only grant in its UI (all ops
+    # ride the GWT/Atmosphere channel), so gate the data plane at the
+    # proxy: only mutate-carrying grants (or the owner) get HTTP at all.
+    # A `read` grant keeps the wave.v1 cap — where the bridge DOES
+    # enforce the split — and is refused the UI it can't be held to.
+    require: [mutate]
 
 # The wave-bridge sibling (Rust; launched from start.sh alongside the
 # JVM and socat) registers wave.v1 on /darude/run/cap.sock. Other apps
@@ -38,4 +44,17 @@ routes:
 # caretaker pointing at this bridge.
 provides:
   - interface: wave.v1
+
+# Read-only shares: unpatched Wave ignores X-Darude-Permissions — every
+# document operation flows through the GWT/Atmosphere realtime channel
+# inside the 2018-era JVM, so its web UI can't be held to a read-only
+# grant. The route's `require: [mutate]` (above) closes that hole at the
+# proxy — a `read` grant gets no HTTP, only the wave.v1 cap, which the
+# bridge DOES enforce (mutating methods need the `mutate` right). So
+# every share level means what it says: read = API-only read, mutate =
+# full web + API.
+#
+# TODO: a darude-trust patch gating the Atmosphere op channel on
+# X-Darude-Permissions would let read grants have a (genuinely
+# read-only) web UI. Deep upstream surgery in a retired codebase — parked.
 

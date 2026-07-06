@@ -483,6 +483,24 @@ impl Supervisor {
         // HTTP owner path resolves, so the warm session and an owner-
         // initiated request share one cached session — and grains that
         // key an admin tier off `owner` still see it.
+        //
+        // Fallback (grant row unreadable / legacy bare-`owner` row):
+        // recompute the owner vocabulary from the manifest rather than
+        // stamping a bare `owner` token. The platform's invariant is
+        // that an owner session ALWAYS carries the concrete declared
+        // rights — bridges check `write`/`mutate`, and their `|| owner`
+        // clauses are defense-in-depth, not the contract.
+        let manifest_owner_roles = || -> Vec<String> {
+            self.state
+                .borrow()
+                .get(instance_id)
+                .and_then(|s| {
+                    s.manifest
+                        .grain(&s.row.grain_id)
+                        .map(crate::manifest::grain_owner_roles)
+                })
+                .unwrap_or_else(|| vec!["owner".to_string()])
+        };
         let rights: Vec<String> = crate::owners::check_app_access(
             &self.broker,
             &self.db,
@@ -492,7 +510,8 @@ impl Supervisor {
         .ok()
         .flatten()
         .and_then(|rj| serde_json::from_str(&rj).ok())
-        .unwrap_or_else(|| vec!["owner".to_string()]);
+        .filter(|r: &Vec<String>| r.iter().any(|x| x != "owner"))
+        .unwrap_or_else(manifest_owner_roles);
         self.sessions
             .get_or_open(instance_id, &principal, &rights, &starter)
             .await?;
@@ -512,6 +531,20 @@ impl Supervisor {
             return;
         }
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            // The http-route rights gate (HttpRoute::require), flattened so
+            // the proxy's per-request check reads the snapshot, not the DB.
+            let http_require: Vec<String> = s
+                .manifest
+                .grain(&s.row.grain_id)
+                .or_else(|| Some(s.manifest.primary_grain()))
+                .map(|g| {
+                    g.routes
+                        .iter()
+                        .filter(|r| r.kind == "http")
+                        .flat_map(|r| r.require.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {
                 instance_id: s.row.id.clone(),
                 app_id: s.manifest.id.clone(),
@@ -520,6 +553,7 @@ impl Supervisor {
                 route_host: s.row.route_host.clone(),
                 http_socket: s.http_socket_path.clone(),
                 owner_id: None, // filled in elsewhere from instance_owners
+                http_require,
             });
         }
     }

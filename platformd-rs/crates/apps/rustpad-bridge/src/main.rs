@@ -916,12 +916,35 @@ struct RustpadCap {
     session: Rc<PadSession>,
     /// Shared durable-subscription registry (process-global).
     watches: Watches,
+    /// Derived from the grant's rights at session-handshake time: a
+    /// read-only cap can read, move its cursor, search, listen and
+    /// watch, but not mutate the document (insert/replace/delete/
+    /// append/searchReplace/openWriter).
+    can_write: bool,
 }
 
 impl RustpadCap {
-    fn new(session: Rc<PadSession>, watches: Watches) -> Self {
-        Self { session, watches }
+    fn new(session: Rc<PadSession>, watches: Watches, can_write: bool) -> Self {
+        Self { session, watches, can_write }
     }
+
+    /// Reject a mutating call made through a read-only cap. Returns the
+    /// guard error to hand straight back as the method's Promise.
+    fn deny_if_readonly(&self) -> Option<capnp::Error> {
+        if self.can_write {
+            None
+        } else {
+            Some(capnp::Error::failed(
+                "rustpad: read-only cap — this method needs the `write` right".into(),
+            ))
+        }
+    }
+}
+
+/// Whether a grant's rights allow document mutation. "owner" (the
+/// supervisor's owner-session grant) implies write.
+fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
+    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
 }
 
 // Convenience: turn anyhow::Error into capnp::Error.
@@ -1093,6 +1116,9 @@ impl rustpad_v1::Server for RustpadCap {
         params: rustpad_v1::InsertAtCursorParams,
         mut results: rustpad_v1::InsertAtCursorResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         let session = self.session.clone();
         Promise::from_future(async move {
@@ -1107,6 +1133,9 @@ impl rustpad_v1::Server for RustpadCap {
         params: rustpad_v1::ReplaceSelectionParams,
         mut results: rustpad_v1::ReplaceSelectionResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         let session = self.session.clone();
         Promise::from_future(async move {
@@ -1121,6 +1150,9 @@ impl rustpad_v1::Server for RustpadCap {
         _params: rustpad_v1::DeleteSelectionParams,
         mut results: rustpad_v1::DeleteSelectionResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let session = self.session.clone();
         Promise::from_future(async move {
             let cursor = session.delete_selection().await.map_err(fail)?;
@@ -1134,6 +1166,9 @@ impl rustpad_v1::Server for RustpadCap {
         params: rustpad_v1::AppendTextParams,
         _results: rustpad_v1::AppendTextResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
         let session = self.session.clone();
         Promise::from_future(async move {
@@ -1220,6 +1255,9 @@ impl rustpad_v1::Server for RustpadCap {
         params: rustpad_v1::SearchReplaceParams,
         mut results: rustpad_v1::SearchReplaceResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let p = pry!(params.get());
         let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
         let replacement = pry!(pry!(p.get_replacement()).to_str()).to_string();
@@ -1280,6 +1318,11 @@ impl rustpad_v1::Server for RustpadCap {
         _params: rustpad_v1::OpenWriterParams,
         mut results: rustpad_v1::OpenWriterResults,
     ) -> Promise<(), capnp::Error> {
+        // The returned TextWriter is a write surface: minting one from a
+        // read-only cap would launder away the rights check.
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let writer = WriterImpl { session: self.session.clone() };
         let cap: text_writer::Client = capnp_rpc::new_client(writer);
         results.get().set_writer(cap);
@@ -1500,6 +1543,11 @@ fn main() -> Result<()> {
             Rc::new(move |mut ctx: SessionContext| {
                 let watches = watches.clone();
                 Box::pin(async move {
+                    // Mutating methods require an explicit `write` right;
+                    // a `read`-only cap gets a read-only view. "owner"
+                    // (the supervisor's owner-session grant) implies write.
+                    let can_write = rights_allow_write(&ctx.rights);
+
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2). Bind each back to its watch.
                     watches.rearm(&mut ctx.restored);
@@ -1508,7 +1556,7 @@ fn main() -> Result<()> {
                     let session = PadSession::open(identity)
                         .await
                         .map_err(|e| anyhow!("open session: {e}"))?;
-                    let cap = RustpadCap::new(session, watches.clone());
+                    let cap = RustpadCap::new(session, watches.clone(), can_write);
                     let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
                     Ok(SessionProvides::new()
                         .add_with_schema(
@@ -1544,6 +1592,20 @@ mod tests {
         // (std's DefaultHasher is per-process-seeded; this must not be).
         assert_eq!(text_hash(""), "cbf29ce484222325");
         assert_eq!(text_hash("hello pad"), text_hash("hello pad"));
+    }
+
+    #[test]
+    fn rights_allow_write_needs_write_or_owner() {
+        // `write` or `owner` unlocks mutation; `read` alone (or any
+        // unrelated right) does not — the declared-rights contract the
+        // session factory freezes into each cap.
+        assert!(rights_allow_write(&["write"]));
+        assert!(rights_allow_write(&["owner"]));
+        assert!(rights_allow_write(&["read", "write"]));
+        assert!(!rights_allow_write(&["read"]));
+        assert!(!rights_allow_write::<&str>(&[]));
+        // No substring/prefix leniency: rights match exactly.
+        assert!(!rights_allow_write(&["writer", "read-write"]));
     }
 
     #[test]

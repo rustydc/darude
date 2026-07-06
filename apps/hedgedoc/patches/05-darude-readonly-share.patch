@@ -1,0 +1,74 @@
+diff --git a/lib/realtime.js b/lib/realtime.js
+index e8ce704b..d6b69adc 100644
+--- a/lib/realtime.js
++++ b/lib/realtime.js
+@@ -632,6 +632,14 @@ function ifMayEdit (socket, callback) {
+   if (!noteId || !notes[noteId]) return
+   const note = notes[noteId]
+   let mayEdit = true
++  // darude: a socket marked read-only at handshake (grant rights with no
++  // write/edit/owner -- see connection()) may never edit, regardless of
++  // the note's own permission (this grain runs 'freely' for anonymous
++  // editing). Its operations are dropped exactly as upstream drops them
++  // for locked/protected notes: editor-socketio-server's mayWrite guard
++  // logs "User doesn't have the right to edit." and never applies the
++  // op, while the socket keeps receiving remote updates.
++  if (socket.darudeReadOnly) mayEdit = false
+   switch (note.permission) {
+     case 'freely':
+       // not blocking anyone
+@@ -704,8 +712,29 @@ function updateHistory (userId, note, time) {
+   if (note.server) history.updateHistory(userId, noteId, note.server.document, time)
+ }
+ 
++// darude: true when a comma-joined X-Darude-Permissions value carries
++// none of the write-granting rights (write/edit/owner). The platform's
++// reverse proxy stamps the accessor's grant rights in that header on
++// every request it forwards -- including the socket.io handshake, the
++// same handshake 00-darude-display-name reads the display name from.
++// An ABSENT header means the request didn't come through the proxy
++// (dev access) and keeps full access.
++function darudeReadOnly (headers) {
++  const perms = headers && headers['x-darude-permissions']
++  if (typeof perms !== 'string') return false
++  return !perms.split(',').some(function (p) {
++    p = p.trim().toLowerCase()
++    return p === 'write' || p === 'edit' || p === 'owner'
++  })
++}
++
+ function connection (socket) {
+   if (realtime.maintenance) return
++  // darude: capture the handshake's permission verdict once, on the
++  // socket -- a read-only share must stay read-only for the whole
++  // connection, whatever the note's own (anonymous-grain 'freely')
++  // permission says. Checked in ifMayEdit below.
++  socket.darudeReadOnly = darudeReadOnly(socket.request.headers)
+   parseNoteIdFromSocket(socket, function (err, noteId) {
+     if (err) {
+       return failConnection(500, err, socket)
+diff --git a/lib/web/imageRouter/index.js b/lib/web/imageRouter/index.js
+index 380021f4..5c00148d 100644
+--- a/lib/web/imageRouter/index.js
++++ b/lib/web/imageRouter/index.js
+@@ -107,6 +107,20 @@ imageRouter.post('/uploadimage', function (req, res) {
+     )
+     return errors.errorForbidden(res)
+   }
++  // darude: a read-only share must not add uploads either. The platform
++  // proxy stamps the accessor's grant rights on every request as
++  // X-Darude-Permissions; when the header is present without a
++  // write-granting right (write/edit/owner), refuse like the guards
++  // above. An absent header (no proxy in front) keeps full access --
++  // same rule as the realtime gate in lib/realtime.js.
++  const darudePerms = req.headers['x-darude-permissions']
++  if (typeof darudePerms === 'string' && !darudePerms.split(',').some(function (p) {
++    p = p.trim().toLowerCase()
++    return p === 'write' || p === 'edit' || p === 'owner'
++  })) {
++    logger.error('Image upload error: read-only darude share')
++    return errors.errorForbidden(res)
++  }
+ 
+   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hedgedoc-'))
+   const form = formidable({

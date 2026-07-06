@@ -9,9 +9,28 @@ rights: [read, write]
 # SQLITE_URI to a file on the per-instance state dir, so pads persist
 # across stop/restart (unset would be in-memory only).
 #
-# Identity: rustpad has no auth model — users type a nickname in the
-# UI. The platform's X-Darude-Display-Name header is available but
-# not yet wired through; users currently pick their own name.
+# Identity: rustpad has no auth model of its own — users type a
+# nickname in the UI. patches/00-darude-display-name.patch wires the
+# platform's X-Darude-Display-Name header through as the default
+# nickname (injected into index.html as a meta tag); users can still
+# rename themselves afterwards.
+#
+# Rights enforcement (rights: [read, write]) — both surfaces honor
+# the grant:
+#   * capnp (rustpad.v1): the bridge freezes can_write from the
+#     session's rights at handshake; document mutations
+#     (insertAtCursor, replaceSelection, deleteSelection, appendText,
+#     searchReplace, openWriter) need `write` (or `owner`); reads,
+#     cursor, search, listen and watch need only `read`. See the
+#     (require: write) annotations in rustpad-v1.capnp.
+#   * HTTP/websocket: patches/03-darude-readonly.patch makes
+#     rustpad-server read X-Darude-Permissions off the websocket
+#     upgrade (the proxy strips client-supplied X-Darude-* and
+#     injects the grant's rights). A connection whose rights lack
+#     write/owner is read-only: Edit/SetLanguage are ignored
+#     server-side while broadcasts still flow, so a `read` HTTP share
+#     is genuinely read-only, not just visually. An absent header
+#     (direct/dev access without the proxy) keeps full access.
 #
 # Networking: rustpad-server binds TCP localhost:3030 inside the image.
 # We declare `port: 3030`, so the platform runs the grain behind the static

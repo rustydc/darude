@@ -23,6 +23,10 @@ pub struct SnapshotEntry {
     pub route_host: Option<String>,
     pub http_socket: Option<PathBuf>,
     pub owner_id: Option<String>,
+    /// Union of the grain's http routes' `require:` rights (manifest).
+    /// Empty = no gate. The proxy refuses to forward for a grant carrying
+    /// none of these (and no `owner` marker) — see HttpRoute::require.
+    pub http_require: Vec<String>,
 }
 
 #[derive(Clone, Default)]

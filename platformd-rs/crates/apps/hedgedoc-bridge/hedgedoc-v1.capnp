@@ -19,6 +19,14 @@
 # Identity: each session cap is opened with identity = the session
 # principal's display name, advertised to HedgeDoc so the agent shows up
 # as a named collaborator in the editor's user list.
+#
+# Authority: the manifest declares `rights: [read, write]`, and the
+# bridge enforces the split per cap, frozen at session-handshake time
+# from the grant's rights. Reads, `listen` and `watch` need only `read`;
+# every mutating method needs a write-granting right (`write`, or the
+# owner session's `owner` marker) and fails with a "read-only cap" error
+# otherwise. The same split governs the HTTP/socket.io surface (a `read`
+# share is enforced read-only at the realtime layer).
 
 using TextWriter = import "/text-writer.capnp".TextWriter;
 using ChangeListener = import "/change-listener.capnp".ChangeListener;
@@ -26,26 +34,31 @@ using ChangeSubscription = import "/change-listener.capnp".Subscription;
 
 interface HedgedocV1 {
 
-  # === Reads (answered from the local mirror) ===
+  # === Reads (answered from the local mirror) — need only `read` ===
   getText   @0 () -> (text :Text);
   getLength @1 () -> (length :UInt64);                              # UTF-16 units
   getRange  @2 (offset :UInt64, length :UInt64) -> (text :Text);   # clamps
 
-  # === Edits — each is one OT op submitted against the live document ===
+  # === Edits — each is one OT op submitted against the live document.
+  # === Every method here requires the `write` right; a read-only cap
+  # === gets a "read-only cap" error. ===
   # Insert `text` at `offset` (clamped to document length). Returns the
-  # new document length.
+  # new document length. Requires `write`.
   insertText  @3 (offset :UInt64, text :Text) -> (length :UInt64);
   # Delete `length` units starting at `offset` (both clamped). Returns
-  # the new document length.
+  # the new document length. Requires `write`.
   deleteRange @4 (offset :UInt64, length :UInt64) -> (length :UInt64);
   # Append `text` at end of document. For log / stream tails.
+  # Requires `write`.
   appendText  @5 (text :Text) -> ();
   # Replace the entire document with `text`. Returns the new length.
+  # Requires `write`.
   replaceAll  @6 (text :Text) -> (length :UInt64);
 
   # === Streaming writer (shared TextWriter interface) ===
   # Holding the writer holds an append handle on the note; TextWriter.append
-  # routes to appendText.
+  # routes to appendText. A write surface, so vending it requires `write`
+  # — a read-only cap cannot obtain a TextWriter at all.
   openWriter @7 () -> (writer :TextWriter);
 
   # === Change subscription (shared ChangeListener interface) ===

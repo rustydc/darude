@@ -7,7 +7,7 @@ rights: [read, write]
 # maintained successor to CodiMD, https://github.com/hedgedoc/hedgedoc).
 # Same packaging shape as the rustpad and wave ports: vendor an
 # unmodified upstream release + a small start.sh wrapper. The only
-# source changes are two small patches (see patches/).
+# source changes are the small patches under patches/.
 #
 # Persistence: HedgeDoc stores notes via Sequelize. start.sh points it
 # at a SQLite file on the per-instance state dir (DARUDE_STATE_DIR), so
@@ -69,5 +69,23 @@ routes:
 # Same shape as rustpad.v1 / wave.v1.
 provides:
   - interface: hedgedoc.v1
+    # read  → getText/getLength/getRange, listen, watch (durable change
+    #         notifications, docs/durable-held-caps.md).
+    # write → insertText/deleteRange/appendText/replaceAll + openWriter
+    #         (a TextWriter is a write surface).
+    # The bridge enforces this split; the grant's rights select it
+    # (write or the owner session's `owner` marker grants writes).
 
-# permission strings the share dialog can attach to share-link rights
+# The `rights:` list above is the permission vocabulary the share dialog
+# offers, and it is ENFORCED, not advisory, on both surfaces:
+#   - HTTP/socket.io: the platform proxy stamps the accessor's rights on
+#     every request (X-Darude-Permissions, incl. the socket.io
+#     handshake); patches/05-darude-readonly-share.patch makes a
+#     rights-without-write share read-only at the realtime layer (its
+#     operations are dropped server-side, like upstream's locked notes;
+#     it still receives remote updates) and 403s POST /uploadimage. An
+#     absent header (dev access without the proxy) keeps full access —
+#     the anonymous-editing config (CMD_DEFAULT_PERMISSION=freely) is
+#     only the baseline for writable shares.
+#   - hedgedoc.v1: the bridge freezes can_write from the session grant's
+#     rights at handshake and rejects mutating calls on read-only caps.

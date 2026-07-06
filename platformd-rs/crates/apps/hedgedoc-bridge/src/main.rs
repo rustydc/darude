@@ -944,11 +944,40 @@ fn fail<E: std::fmt::Display>(e: E) -> capnp::Error {
 
 struct HedgedocCap {
     session: Rc<DocSession>,
+    /// Whether this cap's grant carries a write-granting right (see
+    /// `rights_grant_write`). Frozen at session-handshake time, like the
+    /// miniflux bridge: a `read`-only cap can read/listen/watch but not
+    /// edit the note or obtain a TextWriter.
+    can_write: bool,
     /// Loopback HTTP client for seeding a new watch's content hash —
     /// the same read path the watch poller probes.
     http: reqwest::Client,
     /// Shared durable-subscription registry (process-global).
     watches: Watches,
+}
+
+/// Whether a session's grant rights allow mutating the note. The manifest
+/// declares `rights: [read, write]`, and the owner session additionally
+/// carries the `owner` marker (grain_owner_roles) — so `write` and `owner`
+/// are the rights actually minted today. `edit` is accepted too so a
+/// share-dialog "edit" spelling keeps working if the vocabulary ever
+/// shifts; the HTTP-side realtime patch accepts the same three.
+fn rights_grant_write(rights: &[String]) -> bool {
+    rights.iter().any(|r| r == "write" || r == "edit" || r == "owner")
+}
+
+impl HedgedocCap {
+    /// Reject a mutating call made through a read-only cap. Returns the
+    /// guard error to hand straight back as the method's Promise.
+    fn deny_if_readonly(&self) -> Option<capnp::Error> {
+        if self.can_write {
+            None
+        } else {
+            Some(capnp::Error::failed(
+                "hedgedoc: read-only cap — this method needs the `write` right".into(),
+            ))
+        }
+    }
 }
 
 impl hedgedoc_v1::Server for HedgedocCap {
@@ -992,6 +1021,9 @@ impl hedgedoc_v1::Server for HedgedocCap {
         params: hedgedoc_v1::InsertTextParams,
         mut results: hedgedoc_v1::InsertTextResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let p = pry!(params.get());
         let offset = p.get_offset();
         let text = to_utf16(pry!(pry!(p.get_text()).to_str()));
@@ -1016,6 +1048,9 @@ impl hedgedoc_v1::Server for HedgedocCap {
         params: hedgedoc_v1::DeleteRangeParams,
         mut results: hedgedoc_v1::DeleteRangeResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let p = pry!(params.get());
         let offset = p.get_offset();
         let length = p.get_length();
@@ -1043,6 +1078,9 @@ impl hedgedoc_v1::Server for HedgedocCap {
         params: hedgedoc_v1::AppendTextParams,
         _results: hedgedoc_v1::AppendTextResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let text = to_utf16(pry!(pry!(pry!(params.get()).get_text()).to_str()));
         let session = self.session.clone();
         Promise::from_future(async move {
@@ -1063,6 +1101,9 @@ impl hedgedoc_v1::Server for HedgedocCap {
         params: hedgedoc_v1::ReplaceAllParams,
         mut results: hedgedoc_v1::ReplaceAllResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let text = to_utf16(pry!(pry!(pry!(params.get()).get_text()).to_str()));
         let session = self.session.clone();
         Promise::from_future(async move {
@@ -1084,6 +1125,11 @@ impl hedgedoc_v1::Server for HedgedocCap {
         _params: hedgedoc_v1::OpenWriterParams,
         mut results: hedgedoc_v1::OpenWriterResults,
     ) -> Promise<(), capnp::Error> {
+        // A TextWriter is a write surface (its append routes to
+        // appendText), so vending one needs the write right too.
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let writer = WriterImpl { session: self.session.clone() };
         let cap: text_writer::Client = capnp_rpc::new_client(writer);
         results.get().set_writer(cap);
@@ -1331,6 +1377,12 @@ fn main() -> Result<()> {
                 Box::pin(async move {
                     let identity = ctx.principal.display().to_string();
 
+                    // Mutating methods require a write-granting right
+                    // (`write`, or the owner session's `owner` marker); a
+                    // `read`-only grant gets a read-only view of the note.
+                    // Same split the miniflux bridge enforces.
+                    let can_write = rights_grant_write(&ctx.rights);
+
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2). Bind each back to its watch.
                     watches.rearm(&mut ctx.restored);
@@ -1338,7 +1390,7 @@ fn main() -> Result<()> {
                     let session = DocSession::open(identity)
                         .await
                         .map_err(|e| anyhow!("open hedgedoc session: {e}"))?;
-                    let cap = HedgedocCap { session, http, watches };
+                    let cap = HedgedocCap { session, can_write, http, watches };
                     let client: hedgedoc_v1::Client = capnp_rpc::new_client(cap);
                     Ok(SessionProvides::new().add_with_schema(
                         "hedgedoc.v1",
@@ -1475,6 +1527,20 @@ mod tests {
     fn encode_event_frame() {
         let f = super::sio::encode_event("operation", vec![json!(3), json!([5, "hi"]), json!(null)]);
         assert_eq!(f, "42[\"operation\",3,[5,\"hi\"],null]");
+    }
+
+    #[test]
+    fn rights_grant_write_matches_manifest_vocabulary() {
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The manifest declares [read, write]; owner sessions add `owner`.
+        assert!(super::rights_grant_write(&s(&["read", "write"])));
+        assert!(super::rights_grant_write(&s(&["read", "write", "owner"])));
+        assert!(super::rights_grant_write(&s(&["owner"])));
+        // Tolerated alias spelling.
+        assert!(super::rights_grant_write(&s(&["edit"])));
+        // A read-only share (or an empty rights list) must not write.
+        assert!(!super::rights_grant_write(&s(&["read"])));
+        assert!(!super::rights_grant_write(&s(&[])));
     }
 
     #[test]

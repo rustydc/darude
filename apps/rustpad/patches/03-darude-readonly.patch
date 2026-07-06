@@ -1,0 +1,147 @@
+Enforce the grant's rights on the websocket: a read-only HTTP share
+must not be able to edit the pad.
+
+The darude reverse proxy injects `X-Darude-Permissions` (the grant's
+rights, comma-joined) on every request it forwards — including the
+`/api/socket/{id}` upgrade. Trust model: the proxy STRIPS any
+client-supplied `X-Darude-*` headers before injecting its own, so a
+present header is authoritative. If it is present and contains
+neither `write` nor `owner`, the connection is read-only: the server
+ignores the client's `Edit` and `SetLanguage` messages (the two
+document mutations in ClientMsg) while still sending it every
+broadcast — that is the point of a read share. An ABSENT header means
+the request didn't come through the proxy (direct/dev access) and
+keeps full access, matching 00-darude-display-name.patch's optional
+handling of X-Darude-Display-Name.
+
+diff --git a/rustpad-server/src/lib.rs b/rustpad-server/src/lib.rs
+index e6394ae..017b1c6 100644
+--- a/rustpad-server/src/lib.rs
++++ b/rustpad-server/src/lib.rs
+@@ -149,6 +149,7 @@ fn backend(config: ServerConfig) -> BoxedFilter<(impl Reply,)> {
+ 
+     let socket = warp::path!("socket" / String)
+         .and(warp::ws())
++        .and(warp::header::optional::<String>("x-darude-permissions"))
+         .and(state_filter.clone())
+         .and_then(socket_handler);
+ 
+@@ -168,8 +169,32 @@ fn backend(config: ServerConfig) -> BoxedFilter<(impl Reply,)> {
+     socket.or(text).or(stats).boxed()
+ }
+ 
++/// Decide whether a WebSocket connection is read-only from the darude
++/// platform's `X-Darude-Permissions` header (the grant's rights,
++/// comma-joined, injected by the reverse proxy on the upgrade request).
++///
++/// Trust model: the platform proxy strips any client-supplied
++/// `X-Darude-*` headers and injects the grant's rights, so the header —
++/// when present — is authoritative. An ABSENT header means the request
++/// didn't come through the proxy (direct/dev access) and keeps full
++/// access. Present but containing neither `write` nor `owner` (e.g. a
++/// `read`-only HTTP share) → the connection may watch but not edit.
++fn is_read_only(permissions: Option<&str>) -> bool {
++    match permissions {
++        None => false,
++        Some(p) => !p
++            .split(',')
++            .any(|r| matches!(r.trim(), "write" | "owner")),
++    }
++}
++
+ /// Handler for the `/api/socket/{id}` endpoint.
+-async fn socket_handler(id: String, ws: Ws, state: ServerState) -> Result<impl Reply, Rejection> {
++async fn socket_handler(
++    id: String,
++    ws: Ws,
++    permissions: Option<String>,
++    state: ServerState,
++) -> Result<impl Reply, Rejection> {
+     use dashmap::mapref::entry::Entry;
+ 
+     let mut entry = match state.documents.entry(id.clone()) {
+@@ -189,7 +214,8 @@ async fn socket_handler(id: String, ws: Ws, state: ServerState) -> Result<impl R
+     let value = entry.value_mut();
+     value.last_accessed = Instant::now();
+     let rustpad = Arc::clone(&value.rustpad);
+-    Ok(ws.on_upgrade(|socket| async move { rustpad.on_connection(socket).await }))
++    let read_only = is_read_only(permissions.as_deref());
++    Ok(ws.on_upgrade(move |socket| async move { rustpad.on_connection(socket, read_only).await }))
+ }
+ 
+ /// Handler for the `/api/text/{id}` endpoint.
+diff --git a/rustpad-server/src/rustpad.rs b/rustpad-server/src/rustpad.rs
+index 2054fc0..53ffda6 100644
+--- a/rustpad-server/src/rustpad.rs
++++ b/rustpad-server/src/rustpad.rs
+@@ -131,10 +131,16 @@ impl From<PersistedDocument> for Rustpad {
+ 
+ impl Rustpad {
+     /// Handle a connection from a WebSocket.
+-    pub async fn on_connection(&self, socket: WebSocket) {
++    ///
++    /// When `read_only` is set (darude: the upgrade request carried an
++    /// `X-Darude-Permissions` header without `write`/`owner`), the
++    /// connection still receives every broadcast — history, language,
++    /// user info, cursors — but its own document mutations (`Edit`,
++    /// `SetLanguage`) are ignored.
++    pub async fn on_connection(&self, socket: WebSocket, read_only: bool) {
+         let id = self.count.fetch_add(1, Ordering::Relaxed);
+-        info!("connection! id = {}", id);
+-        if let Err(e) = self.handle_connection(id, socket).await {
++        info!("connection! id = {}, read_only = {}", id, read_only);
++        if let Err(e) = self.handle_connection(id, socket, read_only).await {
+             warn!("connection terminated early: {}", e);
+         }
+         info!("disconnection, id = {}", id);
+@@ -177,7 +183,7 @@ impl Rustpad {
+         self.killed.load(Ordering::Relaxed)
+     }
+ 
+-    async fn handle_connection(&self, id: u64, mut socket: WebSocket) -> Result<()> {
++    async fn handle_connection(&self, id: u64, mut socket: WebSocket, read_only: bool) -> Result<()> {
+         let mut update_rx = self.update.subscribe();
+ 
+         let mut revision: usize = self.send_initial(id, &mut socket).await?;
+@@ -203,7 +209,7 @@ impl Rustpad {
+                     match result {
+                         None => break,
+                         Some(message) => {
+-                            self.handle_message(id, message?).await?;
++                            self.handle_message(id, message?, read_only).await?;
+                         }
+                     }
+                 }
+@@ -265,7 +271,7 @@ impl Rustpad {
+         Ok(start + num_ops)
+     }
+ 
+-    async fn handle_message(&self, id: u64, message: Message) -> Result<()> {
++    async fn handle_message(&self, id: u64, message: Message, read_only: bool) -> Result<()> {
+         let msg: ClientMsg = match message.to_str() {
+             Ok(text) => serde_json::from_str(text).context("failed to deserialize message")?,
+             Err(()) => return Ok(()), // Ignore non-text messages
+@@ -275,11 +281,23 @@ impl Rustpad {
+                 revision,
+                 operation,
+             } => {
++                // darude: a read-only connection cannot mutate the
++                // document. Drop the op (don't error — the client keeps
++                // its socket and continues to receive updates).
++                if read_only {
++                    warn!("ignoring Edit from read-only connection, id = {}", id);
++                    return Ok(());
++                }
+                 self.apply_edit(id, revision, operation)
+                     .context("invalid edit operation")?;
+                 self.notify.notify_waiters();
+             }
+             ClientMsg::SetLanguage(language) => {
++                // darude: the language is shared document state too.
++                if read_only {
++                    warn!("ignoring SetLanguage from read-only connection, id = {}", id);
++                    return Ok(());
++                }
+                 self.state.write().language = Some(language.clone());
+                 self.update.send(ServerMsg::Language(language)).ok();
+             }

@@ -626,9 +626,11 @@ fn main() -> Result<()> {
                     // The session's rights become the
                     // X-Darude-Permissions header value the
                     // patched memos reads to decide ADMIN vs
-                    // USER. supervisor's open_owner_session
-                    // stamps ["owner"]; powerbox grants pass
-                    // through whatever the broker recorded.
+                    // USER. An owner session carries the grain's
+                    // owner vocabulary (declared rights + the
+                    // `owner` marker — grain_owner_roles); powerbox
+                    // grants pass through whatever the broker
+                    // recorded.
                     let permissions = ctx.rights.join(",");
 
                     // Re-arm: the platform re-vends a durable Trigger per saved
