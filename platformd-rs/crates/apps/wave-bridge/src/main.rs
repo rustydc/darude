@@ -15,6 +15,11 @@
 // auto-creates the account if missing and stamps the HttpSession's
 // `user` field, so each request is properly attributed in Wave's
 // audit trail.
+//
+// Rights. The same handshake carries the grant's rights; the factory
+// freezes `can_mutate` into the cap (`mutate` or `owner`). Mutating
+// methods refuse on a read-only cap; reads and the notification
+// surfaces (subscribe/listen/watch) work with `read` alone.
 
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -86,14 +91,31 @@ struct WatchScope {
 /// binds it to the dialing principal's username at handshake time;
 /// the sentinel default (`DEFAULT_PARTICIPANT`) only applies to
 /// anonymous sessions the auto-login filter treats as untrusted.
+/// `can_mutate` is derived from the grant's rights at the same
+/// moment: a read-only cap can search/read/subscribe/watch but not
+/// create waves, append, annotate, or open a blip writer. Both are
+/// frozen at session-handshake time.
 struct WaveBridge {
     inner: Rc<Inner>,
     participant: String,
+    can_mutate: bool,
     /// Shared durable-subscription registry (process-global).
     watches: Watches,
 }
 
 impl WaveBridge {
+    /// Reject a mutating call made through a read-only cap. Returns the
+    /// guard error to hand straight back as the method's Promise.
+    fn deny_if_readonly(&self) -> Option<capnp::Error> {
+        if self.can_mutate {
+            None
+        } else {
+            Some(capnp::Error::failed(
+                "wave: read-only cap — this method needs the `mutate` right".into(),
+            ))
+        }
+    }
+
     /// Fire-and-check POST to one of DarudeWaveServlet's flat-JSON
     /// mutation endpoints (the ones that respond `{}` on success).
     fn post_mutation(
@@ -213,6 +235,9 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::AnnotateParams,
         _results: wave_v1::AnnotateResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let body = serde_json::json!({
             "waveId": pry!(pry!(req.get_wave_id()).to_str()),
@@ -230,6 +255,9 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::ClearAnnotationParams,
         _results: wave_v1::ClearAnnotationResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let body = serde_json::json!({
             "waveId": pry!(pry!(req.get_wave_id()).to_str()),
@@ -246,6 +274,9 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::AppendMarkupParams,
         _results: wave_v1::AppendMarkupResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let body = serde_json::json!({
             "waveId": pry!(pry!(req.get_wave_id()).to_str()),
@@ -260,6 +291,9 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::CreateWaveParams,
         mut results: wave_v1::CreateWaveResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let initial_text = pry!(pry!(req.get_initial_blip_text()).to_str()).to_string();
         let ps_reader = pry!(req.get_participants());
@@ -298,6 +332,11 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::OpenBlipWriterParams,
         mut results: wave_v1::OpenBlipWriterResults,
     ) -> Promise<(), capnp::Error> {
+        // The returned BlipWriter is a write surface — vend it only to
+        // caps that could call the other mutators.
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let wave_id = pry!(pry!(req.get_wave_id()).to_str()).to_string();
         let blip_id = pry!(pry!(req.get_blip_id()).to_str()).to_string();
@@ -398,6 +437,9 @@ impl wave_v1::Server for WaveBridge {
         params: wave_v1::AppendBlipParams,
         mut results: wave_v1::AppendBlipResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(e) = self.deny_if_readonly() {
+            return Promise::err(e);
+        }
         let req = pry!(pry!(params.get()).get_req());
         let wave_id = pry!(pry!(req.get_wave_id()).to_str()).to_string();
         let parent_blip_id = pry!(pry!(req.get_parent_blip_id()).to_str()).to_string();
@@ -1066,6 +1108,15 @@ fn main() -> Result<()> {
                         DEFAULT_PARTICIPANT.to_string()
                     };
 
+                    // Mutating methods require an explicit `mutate` right;
+                    // a `read`-only cap gets a read-only view. "owner"
+                    // (the supervisor's owner-session grant) implies
+                    // mutate.
+                    let can_mutate = ctx
+                        .rights
+                        .iter()
+                        .any(|r| r == "mutate" || r == "owner");
+
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2 in docs/durable-held-caps.md).
                     // Bind each back to its watch.
@@ -1074,6 +1125,7 @@ fn main() -> Result<()> {
                     let bridge = WaveBridge {
                         inner: factory_inner,
                         participant,
+                        can_mutate,
                         watches,
                     };
                     let cap: wave_v1::Client = capnp_rpc::new_client(bridge);

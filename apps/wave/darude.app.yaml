@@ -39,3 +39,15 @@ routes:
 provides:
   - interface: wave.v1
 
+# No read-only HTTP share: the proxy stamps X-Darude-Permissions but
+# unpatched Wave ignores it — every document operation flows through
+# the GWT/Atmosphere realtime channel inside the 2018-era JVM, so an
+# HTTP share is effectively full-access regardless of the granted
+# right. Read-only sharing that means what it says is a `read` cap on
+# wave.v1, which the bridge DOES enforce (mutating methods need the
+# `mutate` right). Only offer share levels that mean what they say.
+#
+# TODO: a darude-trust patch gating the Atmosphere op channel on
+# X-Darude-Permissions would let HTTP read-only shares come back.
+# That's deep upstream surgery in a retired codebase — parked.
+

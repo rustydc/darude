@@ -20,6 +20,7 @@ lists `upstream/`):
 | `patches/02-darude-no-new-note.patch`     | hide "+ New" / 403 `/new` but still auto-create the fixed note     |
 | `patches/03-darude-mathjax-webfonts.patch`| force MathJax's bundled TeX web fonts (no tofu boxes in the frame) |
 | `patches/04-darude-note-create-race.patch`| reopen the fixed note instead of 409 when first-visit creates race |
+| `patches/05-darude-readonly-share.patch`  | enforce `X-Darude-Permissions` read-only shares on socket.io + `/uploadimage` |
 
 Build it with `apps/hedgedoc/fetch.sh` on the host before launching the
 grain.
@@ -70,8 +71,24 @@ anonymous response (`{status:'forbidden'}`), and the client handles it by
 falling back to guest mode (`checkIfAuth`'s `noCallback`). Anonymous
 editing is unaffected.
 
-Sharing/permissions ride darude's `http.route.v1` capability (the
-`owner`/`edit`/`view` strings in the manifest), not HedgeDoc's ACLs.
+**Sharing/permissions.** The manifest declares `rights: [read, write]`
+(owner sessions additionally carry the `owner` marker). Who can reach the
+grain at all still rides darude's routing/grants, not HedgeDoc's ACLs —
+but the *level* of access is now enforced inside the grain on both
+surfaces:
+
+- **HTTP/socket.io:** the platform proxy stamps the accessor's grant
+  rights on every request as `X-Darude-Permissions` (including the
+  socket.io handshake). `patches/05-darude-readonly-share.patch` captures
+  that header at handshake and gates HedgeDoc's `ifMayEdit` check: a
+  share whose rights carry none of `write`/`edit`/`owner` is read-only —
+  its operations are silently dropped server-side (exactly like
+  upstream's locked notes) while it keeps receiving remote updates, and
+  `POST /uploadimage` returns 403. An absent header (direct dev access,
+  no proxy) keeps full access, and the anonymous-editing config
+  (`CMD_DEFAULT_PERMISSION=freely`) is unchanged for writable shares.
+- **hedgedoc.v1 (capnp):** the bridge freezes `can_write` from the
+  session grant's rights at handshake; see below.
 
 ## Persistence & networking
 
@@ -165,6 +182,13 @@ The surface (see `schemas/hedgedoc-v1.capnp`): `getText` / `getLength` /
 `replaceAll` edits, plus the shared `TextWriter` (`openWriter`) and
 `ChangeListener` (`listen`) interfaces. Offsets and lengths are in UTF-16
 code units, matching HedgeDoc's OT counting (== characters for BMP text).
+
+**Rights enforcement** (same split the miniflux bridge makes): the
+session factory freezes `can_write` from the grant's rights — `write` or
+`owner` (an `edit` spelling is tolerated too) grants writes. Reads,
+`listen` and `watch` need only `read`; `insertText` / `deleteRange` /
+`appendText` / `replaceAll` / `openWriter` (a `TextWriter` is a write
+surface) fail on a read-only cap with a "read-only cap" error.
 
 How it works (and why it's heavier than the rustpad bridge):
 

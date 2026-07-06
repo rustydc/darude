@@ -14,6 +14,14 @@
 # legacy provides path (cap.sock dial-out) returns an anonymous root
 # cap for in-process callers that haven't been migrated.
 #
+# Authority model: the read/write distinction is the cap's, frozen
+# from the grant's rights at handshake (see RustpadCap in the bridge
+# crate). A `read` grant can read, move its cursor/selection, search,
+# listen, and watch; document mutation — the methods marked
+# (require: write) below — needs an explicit `write` right ("owner"
+# implies it). Severing the cap from the shell's capabilities tab
+# cuts access at the next call, same as any other grain.
+#
 # Cursor model
 # ============
 # The cap's cursor and selection are first-class per-cap state.
@@ -56,12 +64,15 @@ interface RustpadV1 {
 
   # === Edits — work off the cursor / selection ===
   # Cursor advances past inserted text; selection collapses to it.
+  # (require: write)
   insertAtCursor   @11 (text :Text) -> (cursor :UInt64);
   # Empty selection → insertAtCursor. Non-empty → replace selection.
+  # (require: write)
   replaceSelection @12 (text :Text) -> (cursor :UInt64);
-  # No-op when selection is empty.
+  # No-op when selection is empty. (require: write)
   deleteSelection  @13 ()           -> (cursor :UInt64);
   # Write at EOF; cursor untouched. For log / stream tails.
+  # (require: write)
   appendText       @14 (text :Text) -> ();
 
   # === Search ===
@@ -73,7 +84,7 @@ interface RustpadV1 {
     text   @4 :Text;     # matched text (after regex resolution)
   }
 
-  # Read-only. limit == 0 → no limit.
+  # Read-only. limit == 0 → no limit. (require: read)
   search @15 (pattern :Text, regex :Bool, caseSensitive :Bool, limit :UInt32)
     -> (matches :List(Match));
 
@@ -85,7 +96,7 @@ interface RustpadV1 {
     -> (found :Bool, match :Match);
 
   # Atomic single-OT-op search/replace across the whole document.
-  # all == false replaces the first match only.
+  # all == false replaces the first match only. (require: write)
   searchReplace @17 (
     pattern :Text,
     replacement :Text,
@@ -95,6 +106,8 @@ interface RustpadV1 {
   ) -> (count :UInt32);
 
   # === Streaming writer (shared TextWriter interface) ===
+  # The returned TextWriter appends to the pad, so minting one is
+  # itself a write. (require: write)
   openWriter @18 () -> (writer :TextWriter);
 
   # === Change subscription ===

@@ -61,6 +61,11 @@ fi
   #     hedgedoc-bridge both GET /note and race to create it; the loser
   #     would otherwise see HedgeDoc's 409 "This note already exists."
   #     Reopen the existing note instead of erroring.
+  #   - 05-darude-readonly-share: enforce the proxy-injected
+  #     X-Darude-Permissions on the realtime path — a share whose rights
+  #     carry none of write/edit/owner is read-only: its socket.io
+  #     operations are dropped (like upstream's locked notes) and
+  #     POST /uploadimage is refused. Absent header = full access.
   # git apply each .patch, skipping any already applied (so re-running
   # fetch.sh is idempotent), exactly like apps/rustpad/fetch.sh.
   for p in ../patches/*.patch; do

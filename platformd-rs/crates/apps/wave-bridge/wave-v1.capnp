@@ -13,6 +13,12 @@
 # flow dials the bridge's session.sock with (Principal, rights); the
 # bridge returns a wave.v1 cap whose participant is the principal's
 # username.
+#
+# Rights model: the grant's rights are frozen into the cap at the
+# same handshake. `read` covers the query and notification surface
+# (search, getWave, getBlip, subscribe, listen, watch); every
+# mutating method requires the `mutate` right (`owner` implies it)
+# and fails with a clear error on a read-only cap.
 
 using TextWriter = import "/text-writer.capnp".TextWriter;
 using ChangeListener = import "/change-listener.capnp".ChangeListener;
@@ -22,7 +28,9 @@ interface WaveV1 {
   search     @0 (req :SearchRequest)     -> (resp :SearchResponse);
   getWave    @1 (req :GetWaveRequest)    -> (resp :GetWaveResponse);
   getBlip    @2 (req :GetBlipRequest)    -> (resp :GetBlipResponse);
+  # Requires the `mutate` right.
   createWave @3 (req :CreateWaveRequest) -> (resp :CreateWaveResponse);
+  # Requires the `mutate` right.
   appendBlip @4 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
 
   # Subscribe to wave-change notifications. The caller hands the
@@ -69,6 +77,9 @@ interface WaveV1 {
   # it (or sever via broker) and the bridge stops accepting
   # appends. There is no explicit close — the cap going away IS
   # the close.
+  #
+  # Requires the `mutate` right — the returned TextWriter is a
+  # write surface, so a read-only cap can't open one.
   openBlipWriter @6 (req :OpenBlipWriterRequest) -> (writer :TextWriter);
 
   # --- Rich text ----------------------------------------------------
@@ -91,10 +102,11 @@ interface WaveV1 {
   # text. Styling keys the Wave client renders live under style/*
   # (see above); link/manual makes the range a hyperlink. Runs as a
   # document.modify ANNOTATE op — concurrent user edits OT against
-  # it like any other client edit.
+  # it like any other client edit. Requires the `mutate` right.
   annotate @8 (req :AnnotateRequest) -> ();
 
   # Remove annotation `key` from [start, end) of the blip's text.
+  # Requires the `mutate` right.
   clearAnnotation @9 (req :ClearAnnotationRequest) -> ();
 
   # Append markup to the end of a blip. The markup is parsed as an
@@ -103,6 +115,7 @@ interface WaveV1 {
   # schema (e.g. <line/> for line breaks); arbitrary HTML styling
   # tags like <b> are NOT supported — use annotate() for styling.
   # Invalid markup fails the call without modifying the blip.
+  # Requires the `mutate` right.
   appendMarkup @10 (req :AppendMarkupRequest) -> ();
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
