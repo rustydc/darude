@@ -287,6 +287,17 @@ pub struct HttpRoute {
     pub path: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// Rights gate for the HTTP data plane (manifest `require:`; empty =
+    /// any grant with route access, today's behavior). When set, the
+    /// reverse proxy forwards a request only if the caller's grant carries
+    /// one of these rights (or the `owner` marker). For an app whose web
+    /// UI cannot enforce a read-only grant (unpatched wave/photoprism:
+    /// the upstream ignores X-Darude-Permissions), this is the honest
+    /// alternative to a silently-writable "read" share: a read grant
+    /// keeps the app's cap surface — where the bridge DOES enforce the
+    /// split — and is refused the UI it can't be held to.
+    #[serde(default)]
+    pub require: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

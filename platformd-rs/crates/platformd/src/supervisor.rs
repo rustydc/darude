@@ -512,6 +512,20 @@ impl Supervisor {
             return;
         }
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
+            // The http-route rights gate (HttpRoute::require), flattened so
+            // the proxy's per-request check reads the snapshot, not the DB.
+            let http_require: Vec<String> = s
+                .manifest
+                .grain(&s.row.grain_id)
+                .or_else(|| Some(s.manifest.primary_grain()))
+                .map(|g| {
+                    g.routes
+                        .iter()
+                        .filter(|r| r.kind == "http")
+                        .flat_map(|r| r.require.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {
                 instance_id: s.row.id.clone(),
                 app_id: s.manifest.id.clone(),
@@ -520,6 +534,7 @@ impl Supervisor {
                 route_host: s.row.route_host.clone(),
                 http_socket: s.http_socket_path.clone(),
                 owner_id: None, // filled in elsewhere from instance_owners
+                http_require,
             });
         }
     }

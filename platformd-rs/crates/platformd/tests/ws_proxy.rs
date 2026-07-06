@@ -68,6 +68,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         route_host: Some(route_host.clone()),
         http_socket: Some(upstream_sock.clone()),
         owner_id: Some(alice.id.clone()),
+        http_require: vec![],
     });
     // instance_owners has a FK on app_instances(id); make the row so
     // ownership check_app_access can find alice.

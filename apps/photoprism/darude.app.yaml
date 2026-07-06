@@ -30,6 +30,13 @@ runtime:
 routes:
   - path: /
     type: http
+    # Unpatched public-mode photoprism ignores X-Darude-Permissions, so a
+    # read-only web share would actually be fully writable. Gate the data
+    # plane at the proxy instead: only write-carrying grants (or the
+    # owner) get HTTP at all. A `read` grant keeps the photoprism.v1 cap
+    # — which the bridge does enforce — and is refused the UI it can't
+    # be held to.
+    require: [write]
 
 # photoprism.v1 capability surface: a Rust sidecar
 # (crates/apps/photoprism-bridge, launched from start.sh) translates
@@ -46,14 +53,14 @@ provides:
 hibernate:
   idle_secs: 600
 
-# No `view` level: the proxy stamps X-Darude-Permissions but
-# enforcement is the app's job, and unpatched public-mode photoprism
-# ignores the header — an HTTP "view" share would actually be fully
-# writable (upload/edit/delete). Until that's enforceable, only offer
-# share levels that mean what they say; read-only sharing is a `read`
-# cap on photoprism.v1, which the bridge does enforce.
+# Read-only shares: unpatched public-mode photoprism ignores
+# X-Darude-Permissions, so the web UI can't be held to a read-only
+# grant. The route's `require: [write]` (above) closes that hole at the
+# proxy — a `read` grant gets no HTTP, only the photoprism.v1 cap,
+# which the bridge does enforce. So every share level now means what
+# it says: read = API-only read, write = full web + API.
 #
 # TODO: a darude-trust patch (the forgejo treatment) mapping
 # X-Darude-Permissions to per-request read-only inside photoprism
-# would let `view` come back. Costs the "unpatched upstream package"
-# property of this port — see apps/photoprism/README.md.
+# would let read grants have a (genuinely read-only) web UI. Costs the
+# "unpatched upstream package" property of this port — see README.md.
