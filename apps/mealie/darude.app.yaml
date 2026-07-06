@@ -33,13 +33,15 @@ rights: [read, write]
 # the grant's rights. Per-call attribution still lives in the darude
 # audit log (every call crosses a caretaker).
 #
-# STATUS: target artifact. The bridge (mealie.v1) and the mealie-sso shim
-# (no-login-page UI) are complete and compile. The runsc + skopeo image
-# tier is rolled out (docs/isolation-tiers.md); live run needs the image
-# staged by ./build.sh. Things to verify on first live boot, called out in
-# README.md: (1) Mealie's data dir / SQLite persistence under /darude/state,
-# and (2) that stamping the `mealie.access_token` cookie boots the Nuxt SPA
-# logged-in (the /api auth injection is frontend-independent regardless).
+# STATUS: LIVE-VERIFIED (gVisor image tier, default isolation). Boots from
+# the ./build.sh-staged img.tar, reaches ready, serves the SPA through
+# mealie-sso with the `mealie.access_token` cookie stamped and /api
+# authenticated via the injected Bearer, persists SQLite at
+# /darude/state/mealie/mealie.db across stop + wake-on-HTTP, and the
+# bridge binds session.sock. First-boot findings now baked in: start.sh
+# re-states the image ENV the platform doesn't apply (PRODUCTION etc.),
+# chowns the state dir for the uid-911 drop, CAP_KILL is granted for the
+# cross-uid liveness probe, and ready_secs covers the Alembic first boot.
 
 # Packaging: a self-contained OCI image (runtime: image), built
 # daemonlessly by ./build.sh (skopeo + umoci, FROM the upstream Mealie
@@ -70,14 +72,30 @@ caps:
   - CAP_SETUID
   - CAP_SETGID
   - CAP_CHOWN
+  # start.sh (uid 0) supervises Mealie AFTER run.sh's gosu drop to uid 911:
+  # its `kill -0` liveness probe and cleanup `kill` target a different-uid
+  # process, which needs CAP_KILL once the cap set is non-empty (a full-caps
+  # docker root has it implicitly — found on the first live boot: EPERM here
+  # made start.sh misread a healthy Mealie as dead and tear the grain down).
+  - CAP_KILL
 
 routes:
   - path: /
     type: http
 
+# First boot runs Mealie's Alembic migration chain (~35s) before start.sh
+# launches the bridge that binds session.sock — past the default 30s
+# readiness window. Verified live; subsequent boots are seconds. A sealed
+# state template (docs/grain-templates.md) is the better long-term fix and
+# would let this drop back to the default.
+ready_secs: 120
+
 provides:
   - interface: mealie.v1
-    # read  → list/get shopping lists + items, search/get recipes.
+    # read  → list/get shopping lists + items, search/get recipes;
+    #         changesSince + watch (durable item-change notifications,
+    #         docs/durable-held-caps.md — "wake my agent when someone
+    #         adds to the grocery list").
     # write → create/delete lists, add/update/check/delete items, add a
     #         recipe's ingredients to a list, import a recipe by URL.
     # The bridge enforces this split; the grant's rights select it.

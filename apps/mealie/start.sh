@@ -54,8 +54,25 @@ if [ ! -L /app/data ]; then
   rm -rf /app/data
   ln -s "$DATA" /app/data
 fi
+# run.sh's own `chown -R /app` does NOT traverse the /app/data symlink, and
+# after the gosu drop to $PUID Mealie must own its data dir (we run as uid 0
+# with CAP_CHOWN granted, the miniflux shape). Every boot: the state dir is
+# reattached root-owned after hibernation.
+chown -R "${PUID:-911}:${PGID:-911}" "$DATA"
 
 # --- Mealie config (env the upstream entrypoint reads) ---
+# The image tier runs the manifest `command` with the PLATFORM's env — the
+# image's own Dockerfile ENV is not applied (docs/isolation-tiers.md tracks
+# reading image config as a follow-up). Re-state what Mealie's settings
+# require or pydantic AppSettings fails validation at import (PRODUCTION is
+# a required field; PATH must reach the venv's `mealie` for run.sh's exec):
+# found on the first live boot.
+export PATH="/opt/mealie/bin:$PATH"
+export MEALIE_HOME=/app
+export PRODUCTION=true
+export TESTING=false
+export PYTHONUNBUFFERED=1
+export APP_PORT=9000
 export DATA_DIR="$DATA"
 export DB_ENGINE=sqlite
 export API_PORT=9000

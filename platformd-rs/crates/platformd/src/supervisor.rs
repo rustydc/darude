@@ -1094,10 +1094,13 @@ impl Supervisor {
         // boot runs its full init (initdb, migrations, doc/repo creation)
         // before binding session.sock, precisely so "ready" means "init
         // done" for the seal — which can exceed the normal 30s (grist).
+        // A template-less grain whose first boot is legitimately slow can
+        // widen its own budget via manifest `ready_secs:` (mealie's
+        // migration chain runs ~35s before the bridge binds session.sock).
         let ready_deadline = if is_template_build {
             Duration::from_secs(180)
         } else {
-            Duration::from_secs(30)
+            Duration::from_secs(grain.ready_secs.unwrap_or(30))
         };
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + ready_deadline;
@@ -3311,6 +3314,7 @@ mod tests {
             offer_to: None,
             template: None,
             caps: vec![],
+            ready_secs: None,
         }
     }
 

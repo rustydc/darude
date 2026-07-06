@@ -25,11 +25,16 @@ pub const DEFAULT_GRAIN_ID: &str = "main";
 /// Linux capabilities a package may declare in `caps:` without an admin grant.
 /// Restricted to the privilege-drop essentials a grain needs to run a bundled
 /// daemon as a non-root uid (e.g. miniflux's PostgreSQL) — all contained within
-/// the gVisor sandbox boundary. Broader caps (CAP_SYS_ADMIN, CAP_NET_ADMIN,
-/// CAP_DAC_OVERRIDE, …) would widen the sentry's attack surface and become real
-/// host power on the host-kernel tier, so they are NOT self-service.
+/// the gVisor sandbox boundary. CAP_KILL is in the same class: kill(2) cannot
+/// reach outside the grain's own pid namespace on either tier, and a launcher
+/// that supervises a uid-dropping child (mealie's gosu to uid 911) needs it
+/// for its liveness probe / TERM forwarding — an all-caps docker root has it
+/// implicitly, a minimal-caps grain must declare it. Broader caps
+/// (CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_DAC_OVERRIDE, …) would widen the
+/// sentry's attack surface and become real host power on the host-kernel
+/// tier, so they are NOT self-service.
 pub const SELF_SERVICE_CAPS: &[&str] =
-    &["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_SETPCAP"];
+    &["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_SETPCAP", "CAP_KILL"];
 
 #[derive(Debug, Clone)]
 pub struct Manifest {
@@ -123,6 +128,13 @@ pub struct GrainConfig {
     /// within its own sandbox — it never widens the host blast radius. Empty by
     /// default (least privilege).
     pub caps: Vec<String>,
+    /// Readiness budget in seconds (manifest `ready_secs:`; default 30). For
+    /// grains whose FIRST boot legitimately outlives the default before their
+    /// sockets appear — a migration chain, an initdb — and that don't (yet)
+    /// ship a pre-sealed state template. Prefer a `template:` where possible
+    /// (docs/grain-templates.md): it makes every boot fast instead of merely
+    /// tolerated-slow. Template builds always get 180s regardless.
+    pub ready_secs: Option<u64>,
 }
 
 impl Manifest {
@@ -367,6 +379,8 @@ struct RawManifest {
     template: Option<String>,
     #[serde(default)]
     caps: Vec<String>,
+    #[serde(default)]
+    ready_secs: Option<u64>,
     grains: Option<Vec<RawGrain>>,
     #[serde(default)]
     default_grain: Option<String>,
@@ -395,6 +409,8 @@ struct RawGrain {
     template: Option<String>,
     #[serde(default)]
     caps: Vec<String>,
+    #[serde(default)]
+    ready_secs: Option<u64>,
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -429,6 +445,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     offer_to: rg.offer_to.clone(),
                     template: rg.template.clone(),
                     caps: rg.caps.clone(),
+                    ready_secs: rg.ready_secs,
                 });
             }
             if out.is_empty() {
@@ -463,6 +480,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 offer_to: None,
                 template: raw_m.template.clone(),
                 caps: raw_m.caps.clone(),
+                ready_secs: raw_m.ready_secs,
             }]
         }
     };
@@ -1290,11 +1308,12 @@ caps: [{caps}]
 "#
             )
         };
-        // The privilege-drop essentials parse.
-        let m = parse(&with_caps("CAP_SETUID, CAP_SETGID, CAP_CHOWN")).unwrap();
+        // The privilege-drop essentials parse — including CAP_KILL (a
+        // supervisor of a uid-dropping child; pid-ns-confined on both tiers).
+        let m = parse(&with_caps("CAP_SETUID, CAP_SETGID, CAP_CHOWN, CAP_KILL")).unwrap();
         assert_eq!(
             m.primary_grain().caps,
-            vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN"]
+            vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_KILL"]
         );
         // Anything broader is refused at parse — not self-service.
         let err = parse(&with_caps("CAP_SYS_ADMIN")).unwrap_err().to_string();
