@@ -804,7 +804,7 @@ fn main() -> Result<()> {
                     // saved token (Mechanism 2). Bind each back to its watch.
                     watches.rearm(&mut ctx.restored);
 
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    let can_write = ctx.rights.iter().any(|r| r == "write");
                     // Stamp the caller's real handle; Node-RED's header-token
                     // auth resolves it. Read/write is enforced here from the
                     // grant (Node-RED grants the API call full perms).

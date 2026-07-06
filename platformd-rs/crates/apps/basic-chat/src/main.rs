@@ -1782,9 +1782,10 @@ impl HeaderUser {
     }
 
     fn has_write(&self) -> bool {
-        self.permissions
-            .iter()
-            .any(|p| p == "owner" || p == "edit" || p == "admin")
+        // The grain declares `rights: [edit, view]`; an owner session
+        // carries `edit` concretely (grain_owner_roles), so checking the
+        // one declared write-right covers owners too.
+        self.permissions.iter().any(|p| p == "edit")
     }
 }
 

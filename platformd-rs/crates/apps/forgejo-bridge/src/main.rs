@@ -1400,7 +1400,7 @@ fn main() -> Result<()> {
                 let inner = inner.clone();
                 let watches = watches.clone();
                 Box::pin(async move {
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    let can_write = ctx.rights.iter().any(|r| r == "write");
                     // Stamp the caller's real handle + their grant rights;
                     // Forgejo's reverse-proxy auth + our authz patch turn
                     // these into a real user with the matching repo role.

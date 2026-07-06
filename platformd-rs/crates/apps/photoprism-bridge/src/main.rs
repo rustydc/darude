@@ -755,10 +755,10 @@ fn main() -> Result<()> {
             Rc::new(move |ctx: SessionContext| {
                 let inner = inner.clone();
                 Box::pin(async move {
-                    // Mutating methods require an explicit `write`
-                    // right; "owner" (the supervisor's owner-session
-                    // grant) implies write.
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    // Mutating methods require an explicit `write` right;
+                    // an owner session carries `write` concretely
+                    // (grain_owner_roles).
+                    let can_write = ctx.rights.iter().any(|r| r == "write");
                     let bridge = PhotoprismBridge { inner: inner.clone(), can_write };
                     let cap: photoprism_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(

@@ -957,13 +957,12 @@ struct HedgedocCap {
 }
 
 /// Whether a session's grant rights allow mutating the note. The manifest
-/// declares `rights: [read, write]`, and the owner session additionally
-/// carries the `owner` marker (grain_owner_roles) — so `write` and `owner`
-/// are the rights actually minted today. `edit` is accepted too so a
-/// share-dialog "edit" spelling keeps working if the vocabulary ever
-/// shifts; the HTTP-side realtime patch accepts the same three.
+/// declares `rights: [read, write]`; an owner session carries `write`
+/// concretely (grain_owner_roles adds the `owner` marker on top, but the
+/// declared rights come with it), so checking the concrete `write` right
+/// covers owners too. The HTTP-side realtime patch gates the same way.
 fn rights_grant_write(rights: &[String]) -> bool {
-    rights.iter().any(|r| r == "write" || r == "edit" || r == "owner")
+    rights.iter().any(|r| r == "write")
 }
 
 impl HedgedocCap {
@@ -1532,15 +1531,18 @@ mod tests {
     #[test]
     fn rights_grant_write_matches_manifest_vocabulary() {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // The manifest declares [read, write]; owner sessions add `owner`.
+        // The manifest declares [read, write]; an owner session carries
+        // `write` concretely (grain_owner_roles), so `write` alone covers
+        // both the write share and the owner.
         assert!(super::rights_grant_write(&s(&["read", "write"])));
         assert!(super::rights_grant_write(&s(&["read", "write", "owner"])));
-        assert!(super::rights_grant_write(&s(&["owner"])));
-        // Tolerated alias spelling.
-        assert!(super::rights_grant_write(&s(&["edit"])));
         // A read-only share (or an empty rights list) must not write.
         assert!(!super::rights_grant_write(&s(&["read"])));
         assert!(!super::rights_grant_write(&s(&[])));
+        // A bare `owner` marker never appears on a real grant (owners
+        // carry the declared rights too), so it is NOT write-granting on
+        // its own — the invariant, not a legacy fallback.
+        assert!(!super::rights_grant_write(&s(&["owner"])));
     }
 
     #[test]

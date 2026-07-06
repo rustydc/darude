@@ -1109,13 +1109,10 @@ fn main() -> Result<()> {
                     };
 
                     // Mutating methods require an explicit `mutate` right;
-                    // a `read`-only cap gets a read-only view. "owner"
-                    // (the supervisor's owner-session grant) implies
-                    // mutate.
-                    let can_mutate = ctx
-                        .rights
-                        .iter()
-                        .any(|r| r == "mutate" || r == "owner");
+                    // a `read`-only cap gets a read-only view. An owner
+                    // session carries `mutate` concretely (grain_owner_roles),
+                    // so no separate `owner` check is needed.
+                    let can_mutate = ctx.rights.iter().any(|r| r == "mutate");
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2 in docs/durable-held-caps.md).

@@ -946,9 +946,9 @@ fn main() -> Result<()> {
                 let watches = watches.clone();
                 Box::pin(async move {
                     // Mutating methods require an explicit `write` right;
-                    // a `read`-only cap gets a read-only view. "owner"
-                    // (the supervisor's owner-session grant) implies write.
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    // a `read`-only cap gets a read-only view. An owner
+                    // session carries `write` concretely (grain_owner_roles).
+                    let can_write = ctx.rights.iter().any(|r| r == "write");
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2). Bind each back to its watch.

@@ -781,7 +781,7 @@ fn main() -> Result<()> {
                     let principal = ctx.principal.username.clone();
                     let display = ctx.principal.display().to_string();
                     let can_write =
-                        has_right(&ctx.rights, "write") || has_right(&ctx.rights, "owner");
+                        has_right(&ctx.rights, "write");
 
                     // Re-arm: the platform re-vends a durable Trigger per saved
                     // token (Mechanism 2). Bind each back to its watch so the

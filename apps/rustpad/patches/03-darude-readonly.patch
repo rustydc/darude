@@ -5,8 +5,8 @@ The darude reverse proxy injects `X-Darude-Permissions` (the grant's
 rights, comma-joined) on every request it forwards — including the
 `/api/socket/{id}` upgrade. Trust model: the proxy STRIPS any
 client-supplied `X-Darude-*` headers before injecting its own, so a
-present header is authoritative. If it is present and contains
-neither `write` nor `owner`, the connection is read-only: the server
+present header is authoritative. If it is present and contains no
+`write` right, the connection is read-only: the server
 ignores the client's `Edit` and `SetLanguage` messages (the two
 document mutations in ClientMsg) while still sending it every
 broadcast — that is the point of a read share. An ABSENT header means
@@ -38,14 +38,14 @@ index e6394ae..017b1c6 100644
 +/// `X-Darude-*` headers and injects the grant's rights, so the header —
 +/// when present — is authoritative. An ABSENT header means the request
 +/// didn't come through the proxy (direct/dev access) and keeps full
-+/// access. Present but containing neither `write` nor `owner` (e.g. a
-+/// `read`-only HTTP share) → the connection may watch but not edit.
++/// access. Present but carrying no `write` right (e.g. a `read`-only
++/// HTTP share) → the connection may watch but not edit. (An owner
++/// session carries `write` concretely via grain_owner_roles, so no
++/// separate `owner` check is needed.)
 +fn is_read_only(permissions: Option<&str>) -> bool {
 +    match permissions {
 +        None => false,
-+        Some(p) => !p
-+            .split(',')
-+            .any(|r| matches!(r.trim(), "write" | "owner")),
++        Some(p) => !p.split(',').any(|r| r.trim() == "write"),
 +    }
 +}
 +
@@ -81,7 +81,7 @@ index 2054fc0..53ffda6 100644
 -    pub async fn on_connection(&self, socket: WebSocket) {
 +    ///
 +    /// When `read_only` is set (darude: the upgrade request carried an
-+    /// `X-Darude-Permissions` header without `write`/`owner`), the
++    /// `X-Darude-Permissions` header without `write`), the
 +    /// connection still receives every broadcast — history, language,
 +    /// user info, cursors — but its own document mutations (`Edit`,
 +    /// `SetLanguage`) are ignored.

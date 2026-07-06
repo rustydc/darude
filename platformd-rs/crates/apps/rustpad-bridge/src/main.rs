@@ -941,10 +941,11 @@ impl RustpadCap {
     }
 }
 
-/// Whether a grant's rights allow document mutation. "owner" (the
-/// supervisor's owner-session grant) implies write.
+/// Whether a grant's rights allow document mutation. An owner session
+/// carries `write` concretely (grain_owner_roles), so the one declared
+/// write-right covers owners too.
 fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
+    rights.iter().any(|r| r.as_ref() == "write")
 }
 
 // Convenience: turn anyhow::Error into capnp::Error.
@@ -1544,8 +1545,8 @@ fn main() -> Result<()> {
                 let watches = watches.clone();
                 Box::pin(async move {
                     // Mutating methods require an explicit `write` right;
-                    // a `read`-only cap gets a read-only view. "owner"
-                    // (the supervisor's owner-session grant) implies write.
+                    // a `read`-only cap gets a read-only view. An owner
+                    // session carries `write` concretely (grain_owner_roles).
                     let can_write = rights_allow_write(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
@@ -1595,14 +1596,16 @@ mod tests {
     }
 
     #[test]
-    fn rights_allow_write_needs_write_or_owner() {
-        // `write` or `owner` unlocks mutation; `read` alone (or any
-        // unrelated right) does not — the declared-rights contract the
-        // session factory freezes into each cap.
+    fn rights_allow_write_needs_write() {
+        // `write` unlocks mutation; `read` alone (or any unrelated right)
+        // does not — the declared-rights contract the session factory
+        // freezes into each cap. An owner session carries `write`
+        // concretely (grain_owner_roles), so it's covered by this same
+        // check; a bare `owner` marker never appears on a real grant.
         assert!(rights_allow_write(&["write"]));
-        assert!(rights_allow_write(&["owner"]));
-        assert!(rights_allow_write(&["read", "write"]));
+        assert!(rights_allow_write(&["read", "write", "owner"]));
         assert!(!rights_allow_write(&["read"]));
+        assert!(!rights_allow_write(&["owner"]));
         assert!(!rights_allow_write::<&str>(&[]));
         // No substring/prefix leniency: rights match exactly.
         assert!(!rights_allow_write(&["writer", "read-write"]));
