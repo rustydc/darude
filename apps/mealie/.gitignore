@@ -6,3 +6,4 @@ img.tar
 # rootfs, but the Dockerfile path drops them here).
 mealie-bridge
 mealie-sso
+template/

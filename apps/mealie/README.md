@@ -137,9 +137,24 @@ Two more live findings, baked in:
   needed image env (`PRODUCTION`, `MEALIE_HOME`, venv `PATH`, …).
 - **First boot outlives the 30s readiness window.** The Alembic migration
   chain runs ~35s before the bridge binds `session.sock`; the manifest
-  declares `ready_secs: 120`. A sealed state template
-  (`docs/grain-templates.md`) is the better long-term fix — it would make
-  every boot fast and let this drop back to the default.
+  declares `ready_secs: 120` as the template-less fallback.
+
+## State template
+
+`build.sh` seals the migrated first-boot state into `template/`
+(`platformd build-state-template`, docs/grain-templates.md); instances
+clone it and skip the whole Alembic chain + default-admin seed (verified:
+a clone boots with zero migration steps — the remaining clone-boot time is
+CPython import cost, not init). Two entropy residuals are never in the
+seal, per the state/-vs-run/ rule: Mealie's generated `.secret` (JWT
+signing) **and** `.session_secret` (session middleware — the first seal
+surfaced it) both live behind symlinks pointing into `run/mealie-priv/`,
+a uid-911-owned subdir. `run/` is never sealed and starts empty per
+clone, so every instance mints its own keys — verified live: two clones,
+distinct keys, both serving. (The subdir, not `run/` itself, is chowned
+to 911: the bridge and `mealie-sso` run as uid 0 *without*
+`CAP_DAC_OVERRIDE`, so a 911-owned `run/` would break their socket
+binds — found live when the first seal attempt died exactly there.)
 
 > **Note on the default account.** Mealie creates `changeme@example.com` /
 > `MyPassword` on first boot. Change the password in the UI and set

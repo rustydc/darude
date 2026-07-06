@@ -83,11 +83,21 @@ routes:
   - path: /
     type: http
 
-# First boot runs Mealie's Alembic migration chain (~35s) before start.sh
-# launches the bridge that binds session.sock — past the default 30s
-# readiness window. Verified live; subsequent boots are seconds. A sealed
-# state template (docs/grain-templates.md) is the better long-term fix and
-# would let this drop back to the default.
+# First boot (the Alembic migration chain + default-admin seed, ~35s,
+# package-generic end to end) is sealed at PACKAGE-BUILD time into the
+# `template/` dir (build.sh runs `platformd build-state-template`);
+# deployment instances clone it and boot in seconds. Readiness is
+# session.sock (the bridge, launched LAST by start.sh), so the seal
+# captures a fully migrated DB. The entropy residual — Mealie's
+# JWT-signing key — is never in the template at all: start.sh points
+# DATA_DIR/.secret at a run/ file (never sealed, empty per clone), so no
+# clone shares a cookie-forging key (docs/grain-templates.md).
+template: template
+
+# Fallback for a template-less install (dev tree before build.sh): the
+# cold first boot runs the ~35s migration chain, past the default 30s
+# readiness window. Verified live. Harmless when the template exists —
+# a clone boots in seconds regardless.
 ready_secs: 120
 
 provides:
