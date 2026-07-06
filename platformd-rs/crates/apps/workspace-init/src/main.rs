@@ -49,13 +49,14 @@ use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides};
+use darude_runtime::watch::WatchSet;
 use darude_runtime::workspace_v1;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::process::ProcessManager;
-use crate::workspace::WorkspaceV1Impl;
+use crate::workspace::{exit_hit, Watches, WatchScope, WorkspaceV1Impl, WATCH_POLL_INTERVAL};
 
 const GIT_LISTEN: &str = "127.0.0.1:9419";
 const GIT_BASE: &str = "http://127.0.0.1:9419";
@@ -309,14 +310,35 @@ fn main() -> Result<()> {
         // one registry per grain, defaulting launches to the repos dir.
         let mgr = ProcessManager::new(repos_dir.clone());
 
+        // Durable exit watches: persisted rows reload cap-less; each is
+        // re-armed from ctx.restored at the next handshake. The probe is a
+        // registry lookup (Sync, in-memory), so the WatchSet (Rc, !Send)
+        // stays on this LocalSet with serve_sessions while the poller reads
+        // through the manager's thread-safe API. An unknown id means the
+        // grain restarted and the child died with it — fire once as lost.
+        let watches: Watches =
+            WatchSet::load("workspace.exited", darude_runtime::watch::default_run_dir());
+        {
+            let mgr_w = mgr.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, _cursor| {
+                    let mgr = mgr_w.clone();
+                    async move { Ok(exit_hit(&scope, mgr.state(&scope.process_id))) }
+                },
+            ));
+        }
+
         // Serve workspace.v1 on a local socket for in-grain consumers — the
         // ttyd bridge dials this to launch each tab's shell as a managed
         // PTY process. Its launches are attributed to "local".
         {
             let mgr_l = mgr.clone();
+            let watches_l = watches.clone();
             let sock = local_socket_path();
             tokio::task::spawn_local(async move {
-                if let Err(e) = workspace::serve_local(&sock, mgr_l, "local".into()).await {
+                if let Err(e) = workspace::serve_local(&sock, mgr_l, "local".into(), watches_l).await
+                {
                     tracing::warn!("workspace-init: local workspace.v1 serve ended: {e}");
                 }
             });
@@ -329,9 +351,11 @@ fn main() -> Result<()> {
         let file_f = repos_file.clone();
         let dir_f = repos_dir.clone();
         let mgr_f = mgr.clone();
-        let factory: SessionFactory = Rc::new(move |sctx: SessionContext| {
+        let watches_f = watches.clone();
+        let factory: SessionFactory = Rc::new(move |mut sctx: SessionContext| {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
             let mgr = mgr_f.clone();
+            let watches = watches_f.clone();
             let principal = sctx.principal.username.clone();
             // observe = read-only (list/info/attach); control gates the
             // mutating surface (launch/write/signal/resize). A read-only
@@ -343,6 +367,9 @@ fn main() -> Result<()> {
             let allow_control =
                 sctx.rights.iter().any(|r| r == "control" || r == "owner");
             Box::pin(async move {
+                // Re-arm: the platform re-vends a durable Trigger per
+                // saved token (Mechanism 2). Bind each back to its watch.
+                watches.rearm(&mut sctx.restored);
                 let mut requires = sctx.requires;
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
                 if !bound.is_empty() {
@@ -377,7 +404,7 @@ fn main() -> Result<()> {
                     // Clone off the handshake path.
                     tokio::task::spawn_local(async move { preclone(&dir, &to_clone).await });
                 }
-                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control);
+                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control, watches);
                 let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
                 Ok(SessionProvides::new().add("workspace.v1", cap.into_client_hook()))
             })

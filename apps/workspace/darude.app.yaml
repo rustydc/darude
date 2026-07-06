@@ -61,10 +61,13 @@ grains:
       - path: /
         type: http
     # The grain's authority vocabulary (grain-level). observe = read
-    # (list/info/attach); control = launch/write/signal/resize. The
-    # monitor gets observe only (below); a human/automation needing
-    # control is granted both. The share dialog offers these, and they
-    # flow to ctx.rights / X-Darude-Permissions unchanged.
+    # (list/info/attach, and Process.watch — the durable exit
+    # notification: save a persistable Trigger, get woken when the
+    # command finishes, docs/durable-held-caps.md); control =
+    # launch/write/signal/resize. The monitor gets observe only
+    # (below); a human/automation needing control is granted both. The
+    # share dialog offers these, and they flow to ctx.rights /
+    # X-Darude-Permissions unchanged.
     rights: [observe, control]
     provides:
       - interface: workspace.v1
