@@ -127,9 +127,15 @@ pub use darude_platformd_http as http;
 // …core modules stay declared here…
 ```
 
-Tests and `main.rs` don't change; only the internal crate boundaries move. Each
-stage is independently shippable and verifiable with the existing
-`scripts/e2e-*.sh` suite.
+The foundation re-export works exactly this way. `http` is the exception:
+re-exporting it from core would re-create the cycle (core → http → core), so
+instead the two http-driven integration tests (`grain_handoff`, `ws_proxy`)
+and the `platformd` bin moved up into the `darude-platformd-http` crate, and
+they import `darude_platformd_http::http` directly. Everything else — the
+remaining `tests/` and `main`'s core imports — resolves through the facade
+unchanged. All bins still emit to `target/{debug,release}/` flat, so
+`target/debug/platformd` is unchanged and `dev-setup.sh` / the `e2e-*.sh`
+scripts need no edits.
 
 ## Expected payoff
 
