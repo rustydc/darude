@@ -28,6 +28,9 @@ darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
 darude-runtime = { path = "../runtime" }
 darude-sandbox = { path = "../sandbox" }
+# Foundation layer (auth/users/owners/manifest/egress/handoff/share_links),
+# re-exported from lib.rs so `crate::auth::…` etc. resolve unchanged.
+darude-platformd-foundation = { path = "../platformd-foundation" }
 
 # Password hashing — scrypt with N=32768, r=8, p=1 to match the existing
 # TS implementation's stored hashes.

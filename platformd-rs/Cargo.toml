@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/platformd",
+    "crates/platformd-foundation",
     "crates/broker",
     "crates/sandbox",
     "crates/wire",
