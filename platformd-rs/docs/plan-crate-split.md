@@ -57,15 +57,24 @@ share_links → auth
 Everything else in the crate depends *into* this set, nothing here depends back
 out. ~4,000 lines, mechanical to extract.
 
+## Status
+
+- **Stage 1 — done.** `darude-platformd-foundation` extracted (auth, users,
+  owners, manifest, egress, handoff, share_links), re-exported via the facade.
+- **Stage 2 — done.** Request-context helpers hoisted to `core::reqctx`, then
+  `http` + the `platformd` bin extracted into `darude-platformd-http`. Editing
+  `http.rs` now rebuilds ~1s (debug) instead of the whole monolith.
+- **Stage 3 — not started** (split `rpc/`; optional, see below).
+
 ## Staged plan (ROI-ordered)
 
-### Stage 1 — `darude-platformd-foundation`  (low risk, mechanical)
+### Stage 1 — `darude-platformd-foundation`  (low risk, mechanical) — DONE
 
 Extract `auth, users, owners, manifest, egress, handoff, share_links` (~4,000
 lines) into a new crate. Removes 4k lines from the monolith's compile unit and
 lets it build in parallel. No cycles to break.
 
-### Stage 2 — extract `http` as a top crate  (**highest ROI**)
+### Stage 2 — extract `http` as a top crate  (**highest ROI**) — DONE
 
 `http.rs` sits at the *top* of the graph — only `main` depends on it — and is
 the most-edited file. The only thing entangling it downward is five helper
