@@ -177,7 +177,7 @@ async fn pack_app_dir(app_dir: &Path, out: &Path) -> Result<(), String> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct BackupQuery {
+pub struct BackupQuery {
     /// `?package=1` bundles the grain's app package into the archive
     /// as a `package.app.tgz` member — a self-contained export: upload
     /// the inner member through POST /api/apps/upload on another
@@ -198,7 +198,7 @@ fn flag_set(v: &Option<String>) -> bool {
 /// pack itself, not for the client's download — and the optional
 /// package member is packed BEFORE the quiesce (packages are
 /// immutable), so including it doesn't lengthen the downtime.
-pub(crate) async fn route_api_instance_backup(
+pub async fn route_api_instance_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
@@ -346,7 +346,7 @@ async fn pack_grain(
 /// the state dir (the previous state survives one restore as
 /// state.pre-restore, a manual undo handle), release, and restart if
 /// it was running.
-pub(crate) async fn route_api_instance_restore(
+pub async fn route_api_instance_restore(
     State(state): State<AppState>,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
     headers: HeaderMap,
@@ -531,7 +531,7 @@ async fn swap_state_dir(state_dir: &Path, new_state: &Path, instance_dir: &Path)
 /// the authority to export the code flows from managing a grain that
 /// runs it, so a non-admin owner doesn't need the admin-only catalog
 /// download below. No quiesce — packages are immutable.
-pub(crate) async fn route_api_instance_package(
+pub async fn route_api_instance_package(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
@@ -570,7 +570,7 @@ pub(crate) async fn route_api_instance_package(
 /// GET /api/apps/:package_id/download — download an installed app
 /// package as a .tgz of its app dir. Admin-only (matches install/
 /// upload); the archive round-trips through POST /api/apps/upload.
-pub(crate) async fn route_api_package_download(
+pub async fn route_api_package_download(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(package_id): axum::extract::Path<String>,

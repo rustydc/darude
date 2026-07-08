@@ -2,7 +2,8 @@
 // the supervisor on a LocalSet, and serves HTTP. Users land with an
 // empty shelf and instantiate apps from the catalog's factories.
 
-use darude_platformd_lib::{events, http, install, rpc, snapshot, state, state_templates, supervisor};
+use darude_platformd_http::http;
+use darude_platformd_lib::{events, install, rpc, snapshot, state, state_templates, supervisor};
 
 use anyhow::Result;
 use darude_broker::{Broker, Db};

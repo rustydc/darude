@@ -1,0 +1,55 @@
+# The HTTP layer + the `platformd` binary. Top of the platformd dependency
+# graph: depends on the core crate and the foundation crate; nothing depends
+# back on it. Splitting it out means editing http.rs (the largest file in the
+# workspace) rebuilds only this crate and the thin bin. See
+# docs/plan-crate-split.md (Stage 2).
+[package]
+name = "darude-platformd-http"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "platformd"
+path = "src/main.rs"
+
+[lib]
+name = "darude_platformd_http"
+path = "src/lib.rs"
+
+[dependencies]
+darude-platformd = { path = "../platformd" }
+darude-platformd-foundation = { path = "../platformd-foundation" }
+darude-broker = { path = "../broker" }
+darude-wire = { path = "../wire" }
+darude-sandbox = { path = "../sandbox" }
+
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
+futures.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+http-body-util = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+base64 = "0.22"
+url = "2"
+urlencoding = "2"
+
+[dev-dependencies]
+# WebSocket client + mock upstream for the ws_proxy integration test.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
+sha1 = "0.10"

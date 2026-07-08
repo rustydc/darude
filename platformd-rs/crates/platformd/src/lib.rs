@@ -17,7 +17,6 @@ pub mod backup;
 pub mod events;
 pub mod grain;
 pub mod grain_log;
-pub mod http;
 pub mod install;
 pub mod powerbox;
 pub mod reqctx;

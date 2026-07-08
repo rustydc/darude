@@ -19,13 +19,13 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use crate::auth::{
+use darude_platformd_lib::auth::{
     consume_setup_token, create_session, delete_session, ensure_setup_token, parse_cookies,
     verify_password, SESSION_COOKIE_NAME,
 };
-use crate::reqctx::{err, instances_payload, json, require_instance_manager, session_user};
-use crate::state::AppState;
-use crate::users::{
+use darude_platformd_lib::reqctx::{err, instances_payload, json, require_instance_manager, session_user};
+use darude_platformd_lib::state::AppState;
+use darude_platformd_lib::users::{
     count_admins, create_user, get_password_hash, get_user_by_handle, list_users, UserRow,
 };
 
@@ -321,7 +321,7 @@ async fn route_login_post(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
-            "user": sanitize_user(&u, crate::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten()),
+            "user": sanitize_user(&u, darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten()),
             "next": next,
         }),
     );
@@ -414,7 +414,7 @@ async fn route_signup_post(
 async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match session_user(&state, &headers) {
         Some(u) => {
-            let av = crate::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
+            let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
             json(StatusCode::OK, sanitize_user(&u, av))
         }
         None => err(StatusCode::UNAUTHORIZED, "not logged in"),
@@ -490,7 +490,7 @@ async fn route_api_me_avatar_get(State(state): State<AppState>, headers: HeaderM
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    match crate::users::get_user_avatar(&state.db, &user.id) {
+    match darude_platformd_lib::users::get_user_avatar(&state.db, &user.id) {
         Ok(Some((ct, bytes))) => avatar_bytes_response(&ct, bytes),
         _ => err(StatusCode::NOT_FOUND, "no avatar"),
     }
@@ -509,19 +509,19 @@ async fn route_api_me_avatar_put(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = match axum::body::to_bytes(req.into_body(), crate::users::AVATAR_MAX_BYTES).await {
+    let bytes = match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES).await {
         Ok(b) => b,
         // Over the limit (or a read error) — to_bytes caps at the limit.
         Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
     };
-    let Some(ct) = crate::users::avatar_content_type(&declared, &bytes) else {
+    let Some(ct) = darude_platformd_lib::users::avatar_content_type(&declared, &bytes) else {
         return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
     };
-    if let Err(e) = crate::users::set_user_avatar(&state.db, &user.id, ct, &bytes) {
+    if let Err(e) = darude_platformd_lib::users::set_user_avatar(&state.db, &user.id, ct, &bytes) {
         tracing::error!("set avatar: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "store avatar");
     }
-    let av = crate::users::get_avatar_updated_at(&state.db, &user.id).ok().flatten();
+    let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &user.id).ok().flatten();
     json(StatusCode::OK, sanitize_user(&user, av))
 }
 
@@ -529,7 +529,7 @@ async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: Head
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if let Err(e) = crate::users::delete_user_avatar(&state.db, &user.id) {
+    if let Err(e) = darude_platformd_lib::users::delete_user_avatar(&state.db, &user.id) {
         tracing::error!("delete avatar: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "delete avatar");
     }
@@ -547,7 +547,7 @@ async fn route_api_user_avatar_get(
     if session_user(&state, &headers).is_none() {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     }
-    match crate::users::get_user_avatar(&state.db, &id) {
+    match darude_platformd_lib::users::get_user_avatar(&state.db, &id) {
         Ok(Some((ct, bytes))) => avatar_bytes_response(&ct, bytes),
         _ => err(StatusCode::NOT_FOUND, "no avatar"),
     }
@@ -567,7 +567,7 @@ async fn route_api_user_avatar_get(
 fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Response {
     if let Some(handle_seg) = seg.strip_prefix("by-handle/") {
         let handle = handle_seg.split('.').next().unwrap_or("");
-        return match crate::users::get_user_by_handle(&state.db, handle) {
+        return match darude_platformd_lib::users::get_user_by_handle(&state.db, handle) {
             Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name),
             // Unknown handle → neutral generated avatar (no name leak), so a
             // stale reference still renders rather than breaking the image.
@@ -575,7 +575,7 @@ fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Respon
         };
     }
     let user_id = seg.split('.').next().unwrap_or("");
-    match crate::users::get_user_by_id(&state.db, user_id) {
+    match darude_platformd_lib::users::get_user_by_id(&state.db, user_id) {
         Ok(Some(u)) => serve_user_avatar_or_initials(state, &u.id, &u.display_name),
         // Unknown/foreign id: a neutral generated avatar (reveals no name) so
         // a stale embed still renders rather than 404-ing into a broken image.
@@ -589,7 +589,7 @@ fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Respon
 /// `avatarColor` hashes the same id with the same algorithm). The seed only
 /// drives a hue — it never reaches the grain, which receives just the pixels.
 fn serve_user_avatar_or_initials(state: &AppState, user_id: &str, name: &str) -> Response {
-    if let Ok(Some((ct, bytes))) = crate::users::get_user_avatar(&state.db, user_id) {
+    if let Ok(Some((ct, bytes))) = darude_platformd_lib::users::get_user_avatar(&state.db, user_id) {
         return avatar_bytes_response(&ct, bytes);
     }
     avatar_svg_response(initials_avatar_svg(name, user_id))
@@ -615,14 +615,14 @@ async fn wake_http_grain(state: &AppState, instance_id: &str) -> Result<(), Stri
 /// without a full AppState. Sends EnsureRunning and awaits the
 /// supervisor's reply, bounded by a timeout.
 async fn wake_via(
-    tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>,
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<darude_platformd_lib::state::SupervisorCmd>>,
     instance_id: &str,
 ) -> Result<(), String> {
     let Some(tx) = tx else {
         return Err("no supervisor".into());
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-    tx.send(crate::state::SupervisorCmd::EnsureRunning {
+    tx.send(darude_platformd_lib::state::SupervisorCmd::EnsureRunning {
         instance_id: instance_id.to_string(),
         respond: resp_tx,
     })
@@ -671,7 +671,7 @@ async fn route_app_proxy(
     // become X-Darude-Permissions verbatim below — the grain declares and
     // interprets its own roles; the proxy never remaps them.
     let Some(rights_json) =
-        crate::owners::check_app_access(&state.broker, &state.db, &user.id, &instance_id)
+        darude_platformd_lib::owners::check_app_access(&state.broker, &state.db, &user.id, &instance_id)
             .ok()
             .flatten()
     else {
@@ -698,7 +698,7 @@ async fn route_app_proxy(
     // (= session.sock for RPC grains) is the gate that means "fully up." A
     // not-Ready instance hibernated or is mid-provisioning — wake it
     // (ensure_running blocks until Ready) before proxying.
-    if !matches!(entry.status, crate::supervisor::InstanceStatus::Ready) {
+    if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
             return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
         }
@@ -976,7 +976,7 @@ async fn route_api_instances(
 }
 
 /// GET /api/shelf — the user's home, projected from the capability
-/// lattice (crate::shelf). The same entries the shelf.v1 cap returns
+/// lattice (darude_platformd_lib::shelf). The same entries the shelf.v1 cap returns
 /// to grains; this is its HTTP door for the shell. Hidden entries are
 /// included (with `hidden: true`) so the UI can offer un-hide.
 async fn route_api_shelf(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -989,7 +989,7 @@ async fn route_api_shelf(State(state): State<AppState>, headers: HeaderMap) -> R
 /// The /api/shelf view for one user. Shared by the REST handler and
 /// the SSE stream.
 pub(crate) fn shelf_payload(state: &AppState, user: &UserRow) -> serde_json::Value {
-    let entries = match crate::shelf::list_shelf(&state.db, &state.broker, user) {
+    let entries = match darude_platformd_lib::shelf::list_shelf(&state.db, &state.broker, user) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("shelf list for {}: {e:#}", user.id);
@@ -1041,18 +1041,18 @@ async fn route_api_shelf_patch(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let (kind, ref_id) = match crate::shelf::parse_entry_id(&entry_id) {
+    let (kind, ref_id) = match darude_platformd_lib::shelf::parse_entry_id(&entry_id) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let label = body
         .label
         .map(|l| { let l = l.trim().to_string(); (!l.is_empty()).then_some(l) });
-    if let Err(e) = crate::shelf::set_entry(&state.db, &user.id, kind, ref_id, label, body.hidden)
+    if let Err(e) = darude_platformd_lib::shelf::set_entry(&state.db, &user.id, kind, ref_id, label, body.hidden)
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     }
-    state.events.send(crate::events::BusEvent::Shelf);
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
@@ -1071,10 +1071,10 @@ async fn route_api_shelf_reorder(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if let Err(e) = crate::shelf::reorder(&state.db, &user.id, &body.entry_ids) {
+    if let Err(e) = darude_platformd_lib::shelf::reorder(&state.db, &user.id, &body.entry_ids) {
         return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
     }
-    state.events.send(crate::events::BusEvent::Shelf);
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
@@ -1137,7 +1137,7 @@ async fn route_api_apps_list(
         // launch path uses. Skip packages whose manifest is missing
         // or broken (could happen if the source dir was moved); the
         // shell shouldn't render broken entries.
-        let Ok(manifest) = crate::rpc::offer::read_manifest_for_package(&state.db, &id) else {
+        let Ok(manifest) = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id) else {
             continue;
         };
         let primary = manifest.primary_grain();
@@ -1146,7 +1146,7 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    crate::manifest::Requirement::Interface { interface, rights, from, many } => {
+                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, from, many } => {
                         // `from` non-null = auto-wired to sibling(s) at
                         // launch; the shell skips prompting for these.
                         // (Kept null-when-absent for shell compat.)
@@ -1157,7 +1157,7 @@ async fn route_api_apps_list(
                             "many": many,
                         })
                     }
-                    crate::manifest::Requirement::Egress { enabled, allow } => {
+                    darude_platformd_lib::manifest::Requirement::Egress { enabled, allow } => {
                         serde_json::json!({ "egress": enabled, "allow": allow })
                     }
                 };
@@ -1216,7 +1216,7 @@ struct LaunchPayload {
 /// face), falling back to the first launched grain. Shared by the
 /// install and launch handlers.
 fn launched_response(
-    launched: &[crate::install::LaunchedGrain],
+    launched: &[darude_platformd_lib::install::LaunchedGrain],
     package_id: &str,
     scheme: &str,
     host: &str,
@@ -1279,10 +1279,10 @@ fn launched_response(
 /// not be blocked.
 fn check_launch_allowed(
     state: &AppState,
-    user: &crate::users::UserRow,
+    user: &darude_platformd_lib::users::UserRow,
     package_id: &str,
 ) -> Result<(), Response> {
-    if crate::shelf::may_launch_package(&state.broker, user, package_id) {
+    if darude_platformd_lib::shelf::may_launch_package(&state.broker, user, package_id) {
         Ok(())
     } else {
         Err(err(StatusCode::FORBIDDEN, "not authorized to launch this app"))
@@ -1301,7 +1301,7 @@ async fn route_api_apps_launch(
     // The one launch pipeline (shelf::spawn_from_package): the same
     // policy check, ownership grant, wiring, and auto-offers as the
     // capnp factory.v1 spawn — this handler is just its HTTP door.
-    let launched = match crate::shelf::spawn_from_package(
+    let launched = match darude_platformd_lib::shelf::spawn_from_package(
         &state.db,
         &state.broker,
         &state.data_dir,
@@ -1330,7 +1330,7 @@ async fn route_api_apps_launch(
             return err(status, e.msg);
         }
     };
-    state.events.send(crate::events::BusEvent::Shelf);
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
     launched_response(&launched, &package_id, &state.public_scheme, &state.public_host)
 }
 
@@ -1346,9 +1346,9 @@ async fn install_and_launch(
     external: bool,
 ) -> Response {
     let res = if external {
-        crate::install::install_app_external(&state.db, &state.workspace_root, app_dir_abs)
+        darude_platformd_lib::install::install_app_external(&state.db, &state.workspace_root, app_dir_abs)
     } else {
-        crate::install::install_app(&state.db, &state.workspace_root, app_dir_abs)
+        darude_platformd_lib::install::install_app(&state.db, &state.workspace_root, app_dir_abs)
     };
     let pkg = match res {
         Ok(p) => p,
@@ -1359,7 +1359,7 @@ async fn install_and_launch(
     // Single-grain (auto-promoted) packages launch exactly one instance.
     // Templates (auto_start: false) are registered but not started — only the
     // Spawn cap brings them up.
-    let launched = match crate::install::launch_auto_start_grains(
+    let launched = match darude_platformd_lib::install::launch_auto_start_grains(
         &state.db,
         &state.broker,
         &pkg,
@@ -1387,7 +1387,7 @@ async fn install_and_launch(
     if provision {
         if let Some(tx) = &state.supervisor_tx {
             for lg in &launched {
-                let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(
                     lg.instance.instance_id.clone(),
                 ));
             }
@@ -1413,7 +1413,7 @@ async fn route_install_app(
     let abs = state.workspace_root.join(&body.app_dir);
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
     let resp = install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await;
-    state.events.send(crate::events::BusEvent::Apps);
+    state.events.send(darude_platformd_lib::events::BusEvent::Apps);
     resp
 }
 
@@ -1509,7 +1509,7 @@ async fn route_upload_app(
     }
 
     let resp = install_and_launch(&state, &dest, user.id.clone(), true, true).await;
-    state.events.send(crate::events::BusEvent::Apps);
+    state.events.send(darude_platformd_lib::events::BusEvent::Apps);
     resp
 }
 
@@ -1530,7 +1530,7 @@ async fn route_api_users_get(
             return err(StatusCode::INTERNAL_SERVER_ERROR, "list users");
         }
     };
-    let avatars = crate::users::avatar_updated_map(&state.db).unwrap_or_default();
+    let avatars = darude_platformd_lib::users::avatar_updated_map(&state.db).unwrap_or_default();
     let arr: Vec<serde_json::Value> = users
         .iter()
         .map(|u| sanitize_user(u, avatars.get(&u.id).copied()))
@@ -1545,7 +1545,7 @@ async fn route_api_share_links_get(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    match crate::share_links::list_share_links_by_creator(&state.broker, &user.id) {
+    match darude_platformd_lib::share_links::list_share_links_by_creator(&state.broker, &user.id) {
         Ok(rows) => {
             let json_rows: Vec<_> = rows
                 .into_iter()
@@ -1584,7 +1584,7 @@ async fn route_api_share_links_delete(
     };
     // Owner-of-the-link OR admin. share_links::find tells us who
     // created it; admin can revoke anyone's.
-    let row = match crate::share_links::find_share_token(&state.broker, &token) {
+    let row = match darude_platformd_lib::share_links::find_share_token(&state.broker, &token) {
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such share link"),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1592,7 +1592,7 @@ async fn route_api_share_links_delete(
     if !user.is_admin && row.created_by != user.id {
         return err(StatusCode::FORBIDDEN, "not your share link");
     }
-    match crate::share_links::revoke_share_link(&state.broker, &token, &user.handle) {
+    match darude_platformd_lib::share_links::revoke_share_link(&state.broker, &token, &user.handle) {
         Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
         Ok(false) => err(StatusCode::NOT_FOUND, "no such share link"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1608,7 +1608,7 @@ async fn route_api_instance_restart(
         return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(crate::state::SupervisorCmd::StartInstance(instance_id.clone()));
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(instance_id.clone()));
         json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
@@ -1640,7 +1640,7 @@ async fn route_api_instance_rename(
     if name.chars().count() > 100 {
         return err(StatusCode::BAD_REQUEST, "name too long (max 100)");
     }
-    if let Err(e) = crate::install::rename_instance(&state.db, &instance_id, name) {
+    if let Err(e) = darude_platformd_lib::install::rename_instance(&state.db, &instance_id, name) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     state.snapshot.rename(&instance_id, name);
@@ -1665,7 +1665,7 @@ async fn route_api_instance_stop(
         return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(crate::state::SupervisorCmd::StopInstance(instance_id.clone()));
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StopInstance(instance_id.clone()));
         json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
@@ -1687,7 +1687,7 @@ async fn route_api_instance_delete(
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
-        .send(crate::state::SupervisorCmd::DeleteInstance {
+        .send(darude_platformd_lib::state::SupervisorCmd::DeleteInstance {
             instance_id: instance_id.clone(),
             respond: resp_tx,
         })
@@ -1754,12 +1754,12 @@ async fn route_api_admin_isolation_get(
     let mut packages = Vec::new();
     let mut privileged_count = 0;
     for (id, digest, created_at) in rows {
-        let manifest = crate::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
+        let manifest = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
         let (name, is_compose) = match &manifest {
             Some(m) => {
                 let is_compose = matches!(
                     m.primary_grain().runtime,
-                    crate::manifest::RuntimeSpec::Compose { .. }
+                    darude_platformd_lib::manifest::RuntimeSpec::Compose { .. }
                 );
                 (
                     if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
@@ -1907,15 +1907,15 @@ async fn route_share_link_create(
     // the token cap chains under the creator's own cap so revoking
     // their access kills the link and every redemption beneath it.
     let access =
-        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
             .ok()
             .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
-    let (token, _cap_id) = match crate::share_links::create_share_link(
+    let (token, _cap_id) = match darude_platformd_lib::share_links::create_share_link(
         &state.broker,
-        &crate::share_links::CreateShareLinkOpts {
+        &darude_platformd_lib::share_links::CreateShareLinkOpts {
             creator_user_id: user.id.clone(),
             instance_id: instance_id.clone(),
             permissions: body.permissions.clone(),
@@ -1951,17 +1951,17 @@ async fn route_shared_redeem(
     //   allow_signup=1    → bounce to /signup?token=...
     //   otherwise         → bounce to /login?next=/shared/<token>
     let user_opt = session_user(&state, &headers);
-    let (user, anon_session): (crate::users::UserRow, Option<crate::auth::SessionRow>) = match user_opt {
+    let (user, anon_session): (darude_platformd_lib::users::UserRow, Option<darude_platformd_lib::auth::SessionRow>) = match user_opt {
         Some(u) => (u, None),
         None => {
-            let token_row = crate::share_links::find_share_token(&state.broker, &token).ok().flatten();
+            let token_row = darude_platformd_lib::share_links::find_share_token(&state.broker, &token).ok().flatten();
             if let Some(row) = &token_row {
                 if row.allow_anonymous {
-                    let anon = match crate::users::create_anonymous_user(&state.db) {
+                    let anon = match darude_platformd_lib::users::create_anonymous_user(&state.db) {
                         Ok(u) => u,
                         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                     };
-                    let s = match crate::auth::create_session(&state.db, &anon.id, None) {
+                    let s = match darude_platformd_lib::auth::create_session(&state.db, &anon.id, None) {
                         Ok(s) => s,
                         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                     };
@@ -1988,19 +1988,19 @@ async fn route_shared_redeem(
         }
     };
     // Validate + create the redeemer's child cap.
-    let outcome = match crate::share_links::redeem_share_token(&state.broker, &token, &user.id) {
+    let outcome = match darude_platformd_lib::share_links::redeem_share_token(&state.broker, &token, &user.id) {
         Ok(o) => o,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let (instance_id, _cap_id) = match outcome {
-        crate::share_links::RedeemOutcome::Ok { instance_id, capability_id } => (instance_id, capability_id),
-        crate::share_links::RedeemOutcome::Refused(s) => {
+        darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, capability_id } => (instance_id, capability_id),
+        darude_platformd_lib::share_links::RedeemOutcome::Refused(s) => {
             return err(StatusCode::BAD_REQUEST, format!("share-link {}", s.as_str()))
         }
     };
     // Look up the parent token cap's display_tag so we can thread it
     // into the handoff (X-Darude-Share-Tag).
-    let parent_tag: Option<String> = crate::share_links::find_share_token(&state.broker, &token)
+    let parent_tag: Option<String> = darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
         .ok()
         .flatten()
         .and_then(|t| state.broker.get_capability(&t.capability_id).ok().flatten())
@@ -2011,7 +2011,7 @@ async fn route_shared_redeem(
     let Some(slug) = snap.route_host else {
         return err(StatusCode::BAD_REQUEST, "instance has no http route");
     };
-    let handoff = crate::handoff::mint_handoff_token_tagged(
+    let handoff = darude_platformd_lib::handoff::mint_handoff_token_tagged(
         &state.server_salt,
         &user.id,
         &instance_id,
@@ -2048,18 +2048,18 @@ async fn route_signup_with_token(
     State(state): State<AppState>,
     Json(body): Json<SignupPayload>,
 ) -> Response {
-    let token_row = match crate::share_links::find_share_token(&state.broker, &body.token) {
+    let token_row = match darude_platformd_lib::share_links::find_share_token(&state.broker, &body.token) {
         Ok(Some(r)) => r,
         _ => return err(StatusCode::BAD_REQUEST, "share-link unknown"),
     };
     if !token_row.allow_signup {
         return err(StatusCode::BAD_REQUEST, "signup not allowed for this link");
     }
-    let status = crate::share_links::status_for_token(Some(&token_row));
-    if status != crate::share_links::TokenStatus::Ok {
+    let status = darude_platformd_lib::share_links::status_for_token(Some(&token_row));
+    if status != darude_platformd_lib::share_links::TokenStatus::Ok {
         return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
     }
-    let new_user = match crate::users::create_user(
+    let new_user = match darude_platformd_lib::users::create_user(
         &state.db,
         &body.handle,
         &body.display_name,
@@ -2074,16 +2074,16 @@ async fn route_signup_with_token(
     // them an entry point to the grain that invited them.
     //
     // Redeem the share so the signup also lands on the SHARED grain.
-    let outcome = crate::share_links::redeem_share_token(&state.broker, &body.token, &new_user.id);
+    let outcome = darude_platformd_lib::share_links::redeem_share_token(&state.broker, &body.token, &new_user.id);
     let route_url = match outcome {
-        Ok(crate::share_links::RedeemOutcome::Ok { instance_id, .. }) => state
+        Ok(darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, .. }) => state
             .snapshot
             .get(&instance_id)
             .and_then(|s| s.route_host)
             .map(|h| format!("{}://{}.{}/", state.public_scheme, h, state.public_host)),
         _ => None,
     };
-    let session = match crate::auth::create_session(&state.db, &new_user.id, None) {
+    let session = match darude_platformd_lib::auth::create_session(&state.db, &new_user.id, None) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -2114,13 +2114,13 @@ async fn route_share_instance(
     // severs everything they shared onward. Admin without a cap row
     // shares unparented (a fresh root in the delegation tree).
     let access =
-        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
+        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
             .ok()
             .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
-    let target = match crate::users::get_user_by_handle(&state.db, &body.handle) {
+    let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
         Ok(Some(u)) => u,
         _ => return err(StatusCode::BAD_REQUEST, "no such user"),
     };
@@ -2160,7 +2160,7 @@ async fn route_share_instance(
     let mut delivered = 0usize;
     let mut delivery_errors: Vec<String> = Vec::new();
     if target.is_agent() {
-        let bound = crate::users::bound_grains_for_agent(&state.broker, &state.db, &target.id)
+        let bound = darude_platformd_lib::users::bound_grains_for_agent(&state.broker, &state.db, &target.id)
             .unwrap_or_default();
         for (grain, _) in bound {
             if grain == instance_id {
@@ -2211,7 +2211,7 @@ async fn route_api_service_accounts_post(
         return err(StatusCode::FORBIDDEN, "anonymous users cannot create service accounts");
     }
     let display = body.display_name.clone().unwrap_or_else(|| body.handle.clone());
-    match crate::users::create_service_account(&state.broker, &user.id, &body.handle, &display) {
+    match darude_platformd_lib::users::create_service_account(&state.broker, &user.id, &body.handle, &display) {
         Ok(sa) => json(
             StatusCode::OK,
             serde_json::json!({ "ok": true, "serviceAccount": sanitize_user(&sa, None) }),
@@ -2228,18 +2228,18 @@ async fn route_api_service_accounts_get(
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
     let owner = if user.is_admin { None } else { Some(user.id.as_str()) };
-    let rows = match crate::users::list_service_accounts(&state.db, owner) {
+    let rows = match darude_platformd_lib::users::list_service_accounts(&state.db, owner) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let out: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|(u, root_cap_id)| {
-            let owner_id = crate::users::service_account_owner(&state.db, &u.id)
+            let owner_id = darude_platformd_lib::users::service_account_owner(&state.db, &u.id)
                 .ok()
                 .flatten();
             let bound: Vec<serde_json::Value> =
-                crate::users::bound_grains_for_agent(&state.broker, &state.db, &u.id)
+                darude_platformd_lib::users::bound_grains_for_agent(&state.broker, &state.db, &u.id)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(instance_id, cap_id)| {
@@ -2261,17 +2261,17 @@ async fn route_api_service_accounts_get(
 /// an agent, and the caller its owner or an admin.
 fn authorize_sa_action(
     state: &AppState,
-    user: &crate::users::UserRow,
+    user: &darude_platformd_lib::users::UserRow,
     sa_id: &str,
-) -> Result<crate::users::UserRow, Response> {
-    let target = match crate::users::get_user_by_id(&state.db, sa_id) {
+) -> Result<darude_platformd_lib::users::UserRow, Response> {
+    let target = match darude_platformd_lib::users::get_user_by_id(&state.db, sa_id) {
         Ok(Some(u)) => u,
         _ => return Err(err(StatusCode::NOT_FOUND, "no such service account")),
     };
     if !target.is_agent() {
         return Err(err(StatusCode::BAD_REQUEST, "not a service account"));
     }
-    let owner = crate::users::service_account_owner(&state.db, sa_id).ok().flatten();
+    let owner = darude_platformd_lib::users::service_account_owner(&state.db, sa_id).ok().flatten();
     if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
         return Err(err(StatusCode::FORBIDDEN, "not your service account"));
     }
@@ -2289,7 +2289,7 @@ async fn route_api_service_account_suspend(
     if let Err(resp) = authorize_sa_action(&state, &user, &sa_id) {
         return resp;
     }
-    if let Err(e) = crate::users::suspend_user(&state.broker, &state.db, &sa_id) {
+    if let Err(e) = darude_platformd_lib::users::suspend_user(&state.broker, &state.db, &sa_id) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
@@ -2313,7 +2313,7 @@ struct BindPayload {
 /// HTTP themselves, so this is how an owner delegates on their behalf.
 fn share_parent_for(
     state: &AppState,
-    user: &crate::users::UserRow,
+    user: &darude_platformd_lib::users::UserRow,
     instance_id: &str,
     via_agent: Option<&str>,
     permissions: &[String],
@@ -2323,18 +2323,18 @@ fn share_parent_for(
         return Ok((caller_parent, user.handle.clone()));
     };
     let via = via.trim_start_matches('@');
-    let agent = match crate::users::get_user_by_handle(&state.db, via) {
+    let agent = match darude_platformd_lib::users::get_user_by_handle(&state.db, via) {
         Ok(Some(u)) if u.is_agent() => u,
         Ok(Some(_)) => {
             return Err((StatusCode::BAD_REQUEST, "viaAgent is not a service account".into()))
         }
         _ => return Err((StatusCode::BAD_REQUEST, "no such agent".into())),
     };
-    let owner = crate::users::service_account_owner(&state.db, &agent.id).ok().flatten();
+    let owner = darude_platformd_lib::users::service_account_owner(&state.db, &agent.id).ok().flatten();
     if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
         return Err((StatusCode::FORBIDDEN, "not your service account".into()));
     }
-    let held = crate::users::agent_instance_shares(&state.broker, &state.db, &agent.id)
+    let held = darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &agent.id)
         .unwrap_or_default()
         .into_iter()
         .find(|s| s.object_id == instance_id);
@@ -2363,9 +2363,9 @@ fn delivery_rights_for(
     share_perms: &[String],
 ) -> Option<Vec<String>> {
     let (manifest, grain_id) =
-        crate::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
+        darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
     let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
-    let declared = crate::manifest::grain_declared_roles(grain);
+    let declared = darude_platformd_lib::manifest::grain_declared_roles(grain);
     if declared.is_empty() {
         return None;
     }
@@ -2395,7 +2395,7 @@ async fn deliver_to_bound_grain(
         return Err("supervisor not running".into());
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-    tx.send(crate::state::SupervisorCmd::OfferCap {
+    tx.send(darude_platformd_lib::state::SupervisorCmd::OfferCap {
         target: target_grain.to_string(),
         source: source_instance.to_string(),
         // Default interface (the source's primary). Rights come from
@@ -2435,7 +2435,7 @@ async fn route_api_service_account_bind(
         Err(resp) => return resp,
     };
     // The caller must hold the grain they're binding.
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.instance_id)
+    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.instance_id)
         .ok()
         .flatten();
     if access.is_none() && !user.is_admin {
@@ -2446,13 +2446,13 @@ async fn route_api_service_account_bind(
     // shapes qualify: an accept_cap.v1 provide (opaque tool channel, the
     // chat) or a typed `many:` requires slot the powerbox can auto-route
     // into (the workspace's `repos`).
-    let accepts = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
+    let accepts = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
         .ok()
         .map(|(manifest, grain_id)| {
             let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
             grain.provides.iter().any(|p| p.interface == "accept_cap.v1")
                 || grain.requires.iter().any(|(_, r)| {
-                    matches!(r, crate::manifest::Requirement::Interface { many: true, .. })
+                    matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
                 })
         })
         .unwrap_or(false);
@@ -2462,7 +2462,7 @@ async fn route_api_service_account_bind(
             "grain accepts no capabilities (no accept_cap.v1 provide, no `many:` requires slot) — it could never receive the agent's caps",
         );
     }
-    let cap_id = match crate::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+    let cap_id = match darude_platformd_lib::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -2470,7 +2470,7 @@ async fn route_api_service_account_bind(
     // share route covers future grants).
     let mut delivered = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    if let Ok(shares) = crate::users::agent_instance_shares(&state.broker, &state.db, &sa_id) {
+    if let Ok(shares) = darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &sa_id) {
         for s in shares {
             if s.object_id == body.instance_id {
                 continue;
@@ -2501,7 +2501,7 @@ async fn route_api_service_account_unbind(
     if let Err(resp) = authorize_sa_action(&state, &user, &sa_id) {
         return resp;
     }
-    match crate::users::unbind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+    match darude_platformd_lib::users::unbind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
         Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
         Ok(false) => err(StatusCode::NOT_FOUND, "grain is not bound to this agent"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2538,7 +2538,7 @@ async fn route_api_capabilities(
     let owned: std::collections::HashSet<String> = if user.is_admin {
         std::collections::HashSet::new()
     } else {
-        crate::owners::list_instances_for_user(&state.broker, &state.db, &user.id)
+        darude_platformd_lib::owners::list_instances_for_user(&state.broker, &state.db, &user.id)
             .unwrap_or_default()
             .into_iter()
             .collect()
@@ -2549,14 +2549,14 @@ async fn route_api_capabilities(
     let my_agents: std::collections::HashSet<String> = if user.is_admin {
         std::collections::HashSet::new()
     } else {
-        crate::users::list_service_accounts(&state.db, Some(&user.id))
+        darude_platformd_lib::users::list_service_accounts(&state.db, Some(&user.id))
             .unwrap_or_default()
             .into_iter()
             .map(|(u, _)| u.id)
             .collect()
     };
     let handle_by_id: std::collections::HashMap<String, String> =
-        crate::users::list_users(&state.db)
+        darude_platformd_lib::users::list_users(&state.db)
             .unwrap_or_default()
             .into_iter()
             .map(|u| (u.id, u.handle))
@@ -2692,7 +2692,7 @@ async fn route_sever_capability(
             // sessions, not just its future ones: evict + re-handshake
             // so the grain's factory re-runs minus the revoked cap.
             if let (Some(holder), Some(tx)) = (requires_holder, state.supervisor_tx.as_ref()) {
-                let _ = tx.send(crate::state::SupervisorCmd::RebindRequires {
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::RebindRequires {
                     instance_id: holder,
                 });
             }
@@ -2728,7 +2728,7 @@ fn build_handoff_url(
         );
         return Err((StatusCode::NOT_FOUND, "no such grain"));
     };
-    let grant = crate::owners::check_app_access_full(
+    let grant = darude_platformd_lib::owners::check_app_access_full(
         &state.broker,
         &state.db,
         user_id,
@@ -2743,7 +2743,7 @@ fn build_handoff_url(
     let tag = tag_override
         .map(|s| s.to_string())
         .or(grant.display_tag.clone());
-    let token = crate::handoff::mint_handoff_token_tagged(
+    let token = darude_platformd_lib::handoff::mint_handoff_token_tagged(
         &state.server_salt,
         user_id,
         &entry.instance_id,
@@ -2819,7 +2819,7 @@ async fn route_handoff_redeem(
         .unwrap_or("");
     let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
-    let Some(slug) = crate::grain::grain_slug_from_host(host, &shell_hosts) else {
+    let Some(slug) = darude_platformd_lib::grain::grain_slug_from_host(host, &shell_hosts) else {
         return err(StatusCode::BAD_REQUEST, "_handoff_redeem must hit a grain subdomain");
     };
     let Some(entry) = state.snapshot.lookup_route_host(&slug) else {
@@ -2834,13 +2834,13 @@ async fn route_handoff_redeem(
     let Some(token) = q.get("token") else {
         return err(StatusCode::BAD_REQUEST, "missing token");
     };
-    let Some(payload) = crate::handoff::verify_handoff_token(&state.server_salt, token) else {
+    let Some(payload) = darude_platformd_lib::handoff::verify_handoff_token(&state.server_salt, token) else {
         return err(StatusCode::BAD_REQUEST, "invalid handoff token");
     };
     if payload.grain_id != entry.instance_id {
         return err(StatusCode::BAD_REQUEST, "token grain mismatch");
     }
-    let cookie_val = crate::handoff::mint_grain_cookie_tagged(
+    let cookie_val = darude_platformd_lib::handoff::mint_grain_cookie_tagged(
         &state.server_salt,
         &payload.user_id,
         &entry.instance_id,
@@ -2849,7 +2849,7 @@ async fn route_handoff_redeem(
     let max_age = 7 * 24 * 3600;
     let set_cookie = format!(
         "{}={}; HttpOnly; {}; Path=/; Max-Age={max_age}",
-        crate::handoff::GRAIN_COOKIE_NAME,
+        darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
         cookie_val,
         grain_cookie_attrs(&state),
     );
@@ -2894,7 +2894,7 @@ async fn route_grain_subdomain(
         .to_string();
     let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
-    let Some(slug) = crate::grain::grain_slug_from_host(&host, &shell_hosts) else {
+    let Some(slug) = darude_platformd_lib::grain::grain_slug_from_host(&host, &shell_hosts) else {
         // Not a grain hostname → no route matches → 404.
         return err(StatusCode::NOT_FOUND, "not found");
     };
@@ -2916,8 +2916,8 @@ async fn route_grain_subdomain(
     // Read grain cookie.
     let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
     let payload = cookies
-        .get(crate::handoff::GRAIN_COOKIE_NAME)
-        .and_then(|c| crate::handoff::verify_grain_cookie(&state.server_salt, c))
+        .get(darude_platformd_lib::handoff::GRAIN_COOKIE_NAME)
+        .and_then(|c| darude_platformd_lib::handoff::verify_grain_cookie(&state.server_salt, c))
         .filter(|p| p.grain_id == entry.instance_id);
     let Some(payload) = payload else {
         // No grain cookie → bounce via /_handoff. Caller (curl with
@@ -2942,12 +2942,12 @@ async fn route_grain_subdomain(
             .unwrap();
     };
     // Look up the user from the cookie's payload.
-    let Some(user) = crate::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten() else {
+    let Some(user) = darude_platformd_lib::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten() else {
         return err(StatusCode::UNAUTHORIZED, "user gone");
     };
     // Re-verify access on every request — picks up post-sever
     // revocation even if the grain cookie is still alive.
-    let access = crate::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
+    let access = darude_platformd_lib::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
         .ok()
         .flatten();
     let Some(rights_json) = access else {
@@ -2967,7 +2967,7 @@ async fn route_grain_subdomain(
                 "set-cookie",
                 format!(
                     "{}=; HttpOnly; {}; Path=/; Max-Age=0",
-                    crate::handoff::GRAIN_COOKIE_NAME,
+                    darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
                     grain_cookie_attrs(&state),
                 ),
             )
@@ -2982,7 +2982,7 @@ async fn route_grain_subdomain(
     // http.sock is a data plane; Ready (= session.sock for RPC grains) is
     // the readiness signal. A not-Ready instance hibernated or is
     // mid-provisioning — wake it (ensure_running blocks until Ready) first.
-    if !matches!(entry.status, crate::supervisor::InstanceStatus::Ready) {
+    if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
             return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
         }
@@ -3047,7 +3047,7 @@ fn err_with_clear_grain_cookie(status: StatusCode, msg: &str) -> Response {
         "set-cookie",
         format!(
             "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-            crate::handoff::GRAIN_COOKIE_NAME
+            darude_platformd_lib::handoff::GRAIN_COOKIE_NAME
         )
         .parse()
         .unwrap(),
@@ -3078,7 +3078,7 @@ async fn route_by_host(
         .unwrap_or("localhost")
         .to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
-    let is_grain = match crate::grain::grain_slug_from_host(&host, &shell_hosts) {
+    let is_grain = match darude_platformd_lib::grain::grain_slug_from_host(&host, &shell_hosts) {
         Some(slug) => state.snapshot.lookup_route_host(&slug).is_some(),
         None => false,
     };
@@ -3163,14 +3163,14 @@ async fn route_api_powerbox_offer(
     // (owner OR share-granted) can pass it on. check_app_access_full
     // walks owner rows + unrevoked share-grant chains.
     let target_access =
-        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.target)
+        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.target)
             .ok()
             .flatten();
     if target_access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to target grain");
     }
     let source_access =
-        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
+        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
             .ok()
             .flatten();
     if source_access.is_none() && !user.is_admin {
@@ -3189,7 +3189,7 @@ async fn route_api_powerbox_offer(
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
-        .send(crate::state::SupervisorCmd::OfferCap {
+        .send(darude_platformd_lib::state::SupervisorCmd::OfferCap {
             target: body.target,
             source: body.source,
             interface: body.interface,
@@ -3230,7 +3230,7 @@ async fn route_api_powerbox_requests(
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
     let decider = if user.is_admin { None } else { Some(user.id.as_str()) };
-    let rows = match crate::powerbox::list_pending(&state.db, decider) {
+    let rows = match darude_platformd_lib::powerbox::list_pending(&state.db, decider) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
@@ -3286,19 +3286,19 @@ async fn route_api_powerbox_request_approve(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let Some(req) = crate::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+    let Some(req) = darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
         return err(StatusCode::NOT_FOUND, "no such request");
     };
     if req.status != "pending" {
         return err(StatusCode::BAD_REQUEST, "request already resolved");
     }
-    if !user.is_admin && !crate::powerbox::may_decide(&state.db, &user.id, &req) {
+    if !user.is_admin && !darude_platformd_lib::powerbox::may_decide(&state.db, &user.id, &req) {
         return err(StatusCode::FORBIDDEN, "only the requesting grain's owner decides");
     }
     // The decider must hold the source; the introduction chains under
     // that access. Same rule as the user-driven offer door.
     let source_access =
-        crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
+        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
             .ok()
             .flatten();
     if source_access.is_none() && !user.is_admin {
@@ -3306,7 +3306,7 @@ async fn route_api_powerbox_request_approve(
     }
     // The source must actually provide what was asked for — checked
     // here for a clean 400 (offer_cap would fail later anyway).
-    let provides = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.source)
+    let provides = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.source)
         .ok()
         .map(|(m, gid)| {
             m.grain(&gid)
@@ -3326,7 +3326,7 @@ async fn route_api_powerbox_request_approve(
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
-        .send(crate::state::SupervisorCmd::OfferCap {
+        .send(darude_platformd_lib::state::SupervisorCmd::OfferCap {
             target: req.instance_id.clone(),
             source: body.source.clone(),
             interface: Some(req.interface.clone()),
@@ -3349,12 +3349,12 @@ async fn route_api_powerbox_request_approve(
         Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
     if let Err(e) =
-        crate::powerbox::resolve_request(&state.db, &request_id, true, Some(&body.source), &user.id)
+        darude_platformd_lib::powerbox::resolve_request(&state.db, &request_id, true, Some(&body.source), &user.id)
     {
         // The offer landed but the row race-resolved — surface it.
         return err(StatusCode::CONFLICT, format!("{e:#}"));
     }
-    state.events.send(crate::events::BusEvent::Powerbox);
+    state.events.send(darude_platformd_lib::events::BusEvent::Powerbox);
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
@@ -3368,17 +3368,17 @@ async fn route_api_powerbox_request_deny(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let Some(req) = crate::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+    let Some(req) = darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
         return err(StatusCode::NOT_FOUND, "no such request");
     };
-    if !user.is_admin && !crate::powerbox::may_decide(&state.db, &user.id, &req) {
+    if !user.is_admin && !darude_platformd_lib::powerbox::may_decide(&state.db, &user.id, &req) {
         return err(StatusCode::FORBIDDEN, "only the requesting grain's owner decides");
     }
-    if let Err(e) = crate::powerbox::resolve_request(&state.db, &request_id, false, None, &user.id)
+    if let Err(e) = darude_platformd_lib::powerbox::resolve_request(&state.db, &request_id, false, None, &user.id)
     {
         return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
     }
-    state.events.send(crate::events::BusEvent::Powerbox);
+    state.events.send(darude_platformd_lib::events::BusEvent::Powerbox);
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
@@ -3401,7 +3401,7 @@ async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Bod
     // Drop `req` before any await so the handler future stays Send
     // (Request<Body> is held across the supervisor round-trip otherwise).
     drop(req);
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
         .ok()
         .flatten();
     if access.is_none() && !user.is_admin {
@@ -3412,7 +3412,7 @@ async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Bod
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
-        .send(crate::state::SupervisorCmd::ListMethods {
+        .send(darude_platformd_lib::state::SupervisorCmd::ListMethods {
             grain_id,
             respond: resp_tx,
         })
@@ -3481,7 +3481,7 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         (cap_ref, None, Vec::new())
     } else {
         let access =
-            crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &path_grain)
+            darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &path_grain)
                 .ok()
                 .flatten();
         if access.is_none() && !user.is_admin {
@@ -3502,12 +3502,12 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
-        .send(crate::state::SupervisorCmd::InvokeMethod {
+        .send(darude_platformd_lib::state::SupervisorCmd::InvokeMethod {
             grain_id,
             interface: body.interface,
             method: body.method,
             params: body.params,
-            principal: crate::rpc::session_pool::PrincipalKey {
+            principal: darude_platformd_lib::rpc::session_pool::PrincipalKey {
                 username: user.handle.clone(),
                 display_name: user.display_name.clone(),
             },
@@ -3566,7 +3566,7 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
         .ok()
         .flatten();
     if access.is_none() && !user.is_admin {
@@ -3582,9 +3582,9 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
     };
     let when = match (body.at_epoch_ms, body.after_ms, body.every_ms) {
-        (Some(ms), None, None) => crate::rpc::console::When::At(ms),
-        (None, Some(ms), None) => crate::rpc::console::When::After(ms),
-        (None, None, Some(ms)) if ms > 0 => crate::rpc::console::When::Every(ms),
+        (Some(ms), None, None) => darude_platformd_lib::rpc::console::When::At(ms),
+        (None, Some(ms), None) => darude_platformd_lib::rpc::console::When::After(ms),
+        (None, None, Some(ms)) if ms > 0 => darude_platformd_lib::rpc::console::When::Every(ms),
         _ => {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -3593,7 +3593,7 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
         }
     };
     let now = now_millis();
-    match crate::rpc::console::schedule_invoke(
+    match darude_platformd_lib::rpc::console::schedule_invoke(
         &grain_id,
         &body.interface,
         &body.method,
@@ -3624,7 +3624,7 @@ async fn route_api_grain_schedules(State(state): State<AppState>, req: Request<B
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
         .ok()
         .flatten();
     if access.is_none() && !user.is_admin {
@@ -3671,7 +3671,7 @@ async fn route_api_grain_schedule_cancel(
     }
     let grain_id = parts[0].to_string();
     let sched_id = parts[2].to_string();
-    let access = crate::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
+    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
         .ok()
         .flatten();
     if access.is_none() && !user.is_admin {
@@ -3769,25 +3769,25 @@ pub fn build_router(state: AppState) -> Router {
         // dir; upload one back into an existing grain.
         .route(
             "/api/instances/:instance_id/backup",
-            get(crate::backup::route_api_instance_backup),
+            get(darude_platformd_lib::backup::route_api_instance_backup),
         )
         .route(
             "/api/instances/:instance_id/restore",
-            post(crate::backup::route_api_instance_restore),
+            post(darude_platformd_lib::backup::route_api_instance_restore),
         )
         .route(
             "/api/instances/:instance_id/package",
-            get(crate::backup::route_api_instance_package),
+            get(darude_platformd_lib::backup::route_api_instance_package),
         )
         .route(
             "/api/instances/:instance_id/log",
-            get(crate::grain_log::route_api_instance_log),
+            get(darude_platformd_lib::grain_log::route_api_instance_log),
         )
         // Live updates: one SSE stream per shell tab (events.rs).
-        .route("/api/events", get(crate::events::route_api_events))
+        .route("/api/events", get(darude_platformd_lib::events::route_api_events))
         .route(
             "/api/apps/:package_id/download",
-            get(crate::backup::route_api_package_download),
+            get(darude_platformd_lib::backup::route_api_package_download),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
@@ -3877,11 +3877,11 @@ mod tests {
     #[tokio::test]
     async fn wake_via_relays_supervisor_result() {
         let (tx, mut rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+            tokio::sync::mpsc::unbounded_channel::<darude_platformd_lib::state::SupervisorCmd>();
         // Mock supervisor: reply Ok for "good", Err for anything else.
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
-                if let crate::state::SupervisorCmd::EnsureRunning { instance_id, respond } = cmd {
+                if let darude_platformd_lib::state::SupervisorCmd::EnsureRunning { instance_id, respond } = cmd {
                     let r = if instance_id == "good" {
                         Ok(())
                     } else {
@@ -3909,7 +3909,7 @@ mod tests {
     #[tokio::test]
     async fn wake_via_dropped_responder_errs() {
         let (tx, mut rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::state::SupervisorCmd>();
+            tokio::sync::mpsc::unbounded_channel::<darude_platformd_lib::state::SupervisorCmd>();
         tokio::spawn(async move {
             // Receive and immediately drop the responder.
             while let Some(cmd) = rx.recv().await {
@@ -3928,8 +3928,8 @@ mod tests {
     /// provider.
     #[tokio::test]
     async fn launched_response_surfaces_routed_grain_as_primary() {
-        use crate::install::{InstalledInstance, LaunchedGrain};
-        let m = crate::manifest::parse(
+        use darude_platformd_lib::install::{InstalledInstance, LaunchedGrain};
+        let m = darude_platformd_lib::manifest::parse(
             "id: x\nname: X\nversion: '0'\nruntime: { type: command, command: [/bin/true] }\n",
         )
         .unwrap();
@@ -3963,10 +3963,10 @@ mod tests {
     fn test_state() -> AppState {
         let db = Db::memory().unwrap();
         let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
-        AppState::new(crate::state::AppStateInner {
+        AppState::new(darude_platformd_lib::state::AppStateInner {
             db,
             broker,
-            snapshot: crate::snapshot::SupervisorSnapshot::new(),
+            snapshot: darude_platformd_lib::snapshot::SupervisorSnapshot::new(),
             data_dir: PathBuf::from("/tmp"),
             workspace_root: PathBuf::from("/tmp"),
             server_salt: "salt".into(),
@@ -3992,8 +3992,8 @@ mod tests {
                 )
             })
             .unwrap();
-        let alice = crate::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
-        let admin = crate::users::create_user(&st.db, "boss", "Boss", "hunter2hunter2", true).unwrap();
+        let alice = darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+        let admin = darude_platformd_lib::users::create_user(&st.db, "boss", "Boss", "hunter2hunter2", true).unwrap();
         let mut anon = alice.clone();
         anon.is_anonymous = true;
 
@@ -4006,7 +4006,7 @@ mod tests {
         st.broker.set_launch_policy("pkg", "restricted").unwrap();
         assert!(check_launch_allowed(&st, &alice, "pkg").is_err());
         assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
-        let root = crate::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
+        let root = darude_platformd_lib::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
         st.broker.grant_launch(&alice.id, "pkg", &root).unwrap();
         assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
     }
@@ -4014,10 +4014,10 @@ mod tests {
     fn state_for(scheme: &str, host: &str) -> AppState {
         let db = Db::memory().unwrap();
         let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
-        AppState::new(crate::state::AppStateInner {
+        AppState::new(darude_platformd_lib::state::AppStateInner {
             db,
             broker,
-            snapshot: crate::snapshot::SupervisorSnapshot::new(),
+            snapshot: darude_platformd_lib::snapshot::SupervisorSnapshot::new(),
             data_dir: PathBuf::from("/tmp"),
             workspace_root: PathBuf::from("/tmp"),
             server_salt: "salt".into(),
@@ -4231,9 +4231,9 @@ mod tests {
     }
 
     fn login_token(state: &AppState, handle: &str, password: &str) -> String {
-        let s = crate::auth::create_session(
+        let s = darude_platformd_lib::auth::create_session(
             &state.db,
-            &crate::users::get_user_by_handle(&state.db, handle).unwrap().unwrap().id,
+            &darude_platformd_lib::users::get_user_by_handle(&state.db, handle).unwrap().unwrap().id,
             None,
         )
         .unwrap();
@@ -4478,12 +4478,12 @@ mod tests {
         let st = test_state();
         stage_instance(&st, "pkg", "inst", FORGE_LIKE);
         let alice =
-            crate::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+            darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
         let mallory =
-            crate::users::create_user(&st.db, "mallory", "Mallory", "hunter2hunter2", false)
+            darude_platformd_lib::users::create_user(&st.db, "mallory", "Mallory", "hunter2hunter2", false)
                 .unwrap();
         let agent =
-            crate::users::create_service_account(&st.broker, &alice.id, "coder", "Coder").unwrap();
+            darude_platformd_lib::users::create_service_account(&st.broker, &alice.id, "coder", "Coder").unwrap();
 
         // Default (no viaAgent): caller's parent + caller's handle.
         let (p, h) =

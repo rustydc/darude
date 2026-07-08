@@ -128,7 +128,7 @@ fn timestamp() -> String {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct LogQuery {
+pub struct LogQuery {
     /// Byte offset from a previous poll's `next`; absent = start from
     /// the last TAIL_DEFAULT bytes.
     after: Option<u64>,
@@ -140,7 +140,7 @@ pub(crate) struct LogQuery {
 /// `{ data, next, size, reset }`: the client re-polls with
 /// `?after=<next>`; `reset: true` means the offset didn't resolve
 /// (rotation/truncation) and `data` restarts from the current tail.
-pub(crate) async fn route_api_instance_log(
+pub async fn route_api_instance_log(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,

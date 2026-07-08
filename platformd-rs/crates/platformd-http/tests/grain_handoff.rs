@@ -14,7 +14,7 @@ use axum::http::{Request, StatusCode};
 use darude_broker::{Broker, Db};
 use darude_platformd_lib::auth::{create_session, SESSION_COOKIE_NAME};
 use darude_platformd_lib::handoff;
-use darude_platformd_lib::http::build_router;
+use darude_platformd_http::http::build_router;
 use darude_platformd_lib::owners;
 use darude_platformd_lib::snapshot::{SnapshotEntry, SupervisorSnapshot};
 use darude_platformd_lib::state::{AppState, AppStateInner};
