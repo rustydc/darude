@@ -24,7 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::http::{err, json, require_instance_manager};
+use crate::reqctx::{err, json, require_instance_manager};
 use crate::state::AppState;
 
 /// Rotate once past this size. Big enough for a chatty boot

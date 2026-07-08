@@ -20,6 +20,7 @@ pub mod grain_log;
 pub mod http;
 pub mod install;
 pub mod powerbox;
+pub mod reqctx;
 pub mod rpc;
 pub mod shelf;
 pub mod snapshot;

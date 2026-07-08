@@ -34,7 +34,7 @@ use axum::{
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-use crate::http::{err, json, require_instance_manager, session_user};
+use crate::reqctx::{err, json, require_instance_manager, session_user};
 use crate::state::{AppState, SupervisorCmd};
 use crate::supervisor::QuiesceInfo;
 
