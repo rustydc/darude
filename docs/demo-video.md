@@ -64,10 +64,11 @@ Cut to the bookshelf mini-PC. Title card: **Darude**.
 ### Beat 1 (0:20–0:40) — the shelf
 
 Log in, land on the **shelf** — the family's home screen. Grains
-visible: *Photos* (PhotoPrism), *Recipes & Groceries* (Mealie),
-*Notes* (Memos), *Docs* (HedgeDoc), *Agent*. Point out, quickly: each
-of these is a per-user grain in its own sandbox; the shelf isn't a
-folder, it's a live projection of the capabilities you hold.
+visible: *Family Photos* (PhotoPrism), *Family Recipes* (Mealie),
+*Family Board* (Memos), *Family Budget* (Grist), *TARS*. Point out,
+quickly: each of these is a per-user grain in its own sandbox; the
+shelf isn't a folder, it's a live projection of the capabilities you
+hold.
 
 > "Everyone in the family logs into their own shelf. The apps have no
 > passwords — the shell owns identity. And that chat grain? That's
@@ -96,6 +97,23 @@ The agent's `self_notify` tool mints a scheduled trigger
 (`schedule.v1`); jump-cut to "Wednesday 6pm", the reminder fires back
 into the conversation. Narrator: "It can plan across days — the
 schedule is a capability too, and revoking the cap cancels the timer."
+
+### Beat 2½ (optional 10-second montage) — the household hum
+
+Quick cuts, no narration, just the args-preview badges streaming:
+
+> **"What's new on the family board?"** — TARS reads the Memos grain;
+> the kid's *"pancakes saturday?? 🥞"* gets its beat of screen time.
+> **"How much have we spent eating out this month?"** — TARS runs
+> `grist.v1 sql` against the Budget sheet and answers with a number.
+> **"Add the $84 Costco run to the budget."** — `addRecords`; the row
+> appears in the Grist UI.
+
+Two more apps, zero new concepts — same offers, same audit rows, and
+the board post attributes to **@tars** because the agent is a real
+principal. (Memos is patched to trust the proxy's identity header, so
+every note on the board carries its true author — the kid's note says
+the kid wrote it.)
 
 ### Beat 3 (1:20–1:50) — Grandma (the sharing beat)
 
@@ -166,6 +184,7 @@ Tagline. Logo. *Sandstorm* outro.
 | Shelf | `docs/shelf.md` — shelf as projection of the cap lattice |
 | Grocery | `mealie-v1.capnp` (`addRecipeToList`, `setItemChecked`); cap offered into the chat via powerbox / `accept_cap.v1` |
 | Reminder | `self_notify` tool in `basic-chat` + `schedule.v1` (`rpc/schedule.rs`) |
+| Board / Budget | `memos.v1` (forward-auth attribution) + `grist.v1` (`sql`, `addRecords` — `docs/grist-tool-surface.md`) |
 | Grandma | `photoprism.v1` + share links (`/shared/<token>`, `e2e-share-link-*.sh`) |
 | Audit + sever | broker caretakers: per-call audit rows, transitive sever (`e2e-multiuser-rs.sh`, `e2e-tags-rs.sh`) |
 | Kid's budget | `llm-enforcer` private-state token ceiling (`e2e-subagent-budget-rs.sh`) |
@@ -179,11 +198,14 @@ Ordered by demo-criticality:
    of `dev-setup.sh`: partner + kid users, Family Recipes (Mealie:
    grocery list + a six-recipe box, chicken parm included), Family
    Photos (PhotoPrism: your `DEMO_PHOTOS_DIR` or generated
-   lake-weekend placeholders, indexed), `mealie.v1` + `photoprism.v1`
-   offered into TARS, family shares (kid's Mealie share is
-   READ-ONLY), the kid's own budget-capped agent bound to `@case`
-   with an attenuated read-only `mealie.v1`, and Grandma's anonymous
-   share link. Run `dev-setup.sh -y`, then `demo-seed.sh`.
+   lake-weekend placeholders, indexed), Family Board (Memos: four
+   notes seeded through each member's own session, so authorship is
+   real), Family Budget (Grist: a Budget table with ten July
+   entries), all four caps offered into TARS, family shares (kid's
+   Mealie share is READ-ONLY), the kid's own budget-capped agent
+   bound to `@case` with an attenuated read-only `mealie.v1`, and
+   Grandma's anonymous share link. Run `dev-setup.sh -y`, then
+   `demo-seed.sh`.
 2. **Dry-run the two cap offers** (`mealie.v1`/`photoprism.v1` →
    agent chat via `accept_cap.v1`) with a real provider key — the
    whole delight section rides on the model picking these tools up

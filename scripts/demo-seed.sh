@@ -171,6 +171,14 @@ grain_json() { # cookie_jar method url json_body
     --data "$4" "$3"
 }
 
+share() { # instance_id handle perms_json label
+  api -X POST -H 'content-type: application/json' \
+    --data "{\"handle\":\"$2\",\"permissions\":$3}" \
+    "$BASE/api/instances/$1/share" >/dev/null \
+    && note "shared $4 -> @$2 ($3)" \
+    || note "WARN: share $4 -> @$2 failed"
+}
+
 # --- preflight --------------------------------------------------------
 curl -sf "$BASE/healthz" >/dev/null 2>&1 \
   || die "platformd is not up at $BASE — run scripts/dev-setup.sh -y first"
@@ -210,7 +218,7 @@ note "parent's agent chat (TARS): $CHAT_ID"
 # grant is revoked and the cluster is bounced back onto gVisor, so a
 # failed opt-in degrades to the safe default instead of a dead demo.
 restart_parent_agent_cluster() {
-  local owner ids id
+  local owner ids id i
   owner=$(api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
 print([i['owner_id'] for i in a if i['id']=='$CHAT_ID'][0])")
@@ -220,7 +228,13 @@ print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_i
   for id in $ids; do
     api -X POST "$BASE/api/instances/$id/stop" >/dev/null 2>&1 || true
   done
-  sleep 3
+  # Stops are async — a wait_ready that polls too early sees the OLD
+  # instance's stale 'ready' and "verifies" a tier that never booted.
+  # Hold until the chat is actually down before relaunching.
+  for ((i=0; i<20; i++)); do
+    [ "$(inst_status "$COOKIES" "$CHAT_ID")" != ready ] && break
+    sleep 1
+  done
   for id in $ids; do
     api -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
   done
@@ -229,7 +243,7 @@ print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_i
 GRANTED_DIGESTS=""
 if [ "${DEMO_HOST_TIER:-1}" = 1 ]; then
   ISOLATION=$(api "$BASE/api/admin/isolation")
-  for app_id in agent mealie photoprism basic-chat; do
+  for app_id in agent mealie photoprism basic-chat memos grist; do
     PKG=$(pkg_for "$app_id")
     [ -n "$PKG" ] || continue
     read -r DIGEST TIER <<EOF
@@ -515,6 +529,134 @@ PYEOF
     || note "WARN: index kick failed — open Family Photos > Library > Index once"
 fi
 
+# --- 3b. Memos: the Family Board ---------------------------------------
+# The patched memos trusts X-Darude-Username (forward-auth), so notes
+# seeded through each family member's own session carry REAL per-user
+# attribution — the board reads like a family actually uses it.
+MEMOS_ID=""
+MEMOS_PKG=$(pkg_for memos)
+if [ -z "$MEMOS_PKG" ]; then
+  note "SKIP Memos: not in the catalog"
+elif [ ! -f "$ROOT/apps/memos/img.tar" ]; then
+  note "SKIP Memos: image not staged — run apps/memos/fetch.sh first"
+else
+  MEMOS_ID=$(instance_of_app "$COOKIES" memos)
+  if [ -n "$MEMOS_ID" ]; then
+    note "reusing existing Memos instance ($MEMOS_ID)"
+  else
+    MEMOS_ID=$(api -X POST -H 'content-type: application/json' \
+      --data '{"name":"Family Board"}' "$BASE/api/apps/$MEMOS_PKG/launch" \
+      | jq_py "print(json.load(sys.stdin)['instanceId'])") \
+      || die "launch memos"
+    note "launched Family Board ($MEMOS_ID)"
+  fi
+  wait_ready "$COOKIES" "$MEMOS_ID" 90 "Family Board" || die "memos not ready"
+
+  # Everyone can post — share before seeding so the notes attribute.
+  share "$MEMOS_ID" "$PARTNER_HANDLE" '["read","write"]' "Family Board"
+  share "$MEMOS_ID" "$KID_HANDLE" '["read","write"]' "Family Board"
+
+  MEMOS_URL=$(grain_base "$MEMOS_ID")
+  EXISTING=$(curl -s -b "$COOKIES" "${MEMOS_URL}api/v1/memos?pageSize=1" \
+    | jq_py "print(len(json.load(sys.stdin).get('memos',[])))" 2>/dev/null || echo 0)
+  if [ "${EXISTING:-0}" != "0" ]; then
+    note "Family Board already seeded — skipping"
+  else
+    post_memo() { # cookie_jar content
+      curl -sf -b "$1" -X POST -H 'content-type: application/json' \
+        --data "$(python3 -c 'import json,sys;print(json.dumps({"content":sys.argv[1],"visibility":"PROTECTED"}))' "$2")" \
+        "${MEMOS_URL}api/v1/memos" >/dev/null
+    }
+    post_memo "$COOKIES" "Dishwasher repair is Tuesday 9–11. Someone needs to be home. #house" || note "WARN: memo 1"
+    post_memo "$COOKIES" "Guest wifi is on the fridge. Stop asking. #house" || note "WARN: memo 2"
+    post_memo "$PARTNER_COOKIES" "Soccer practice moved to 5pm Thursdays starting next week #kids" || note "WARN: memo 3"
+    post_memo "$KID_COOKIES" "pancakes saturday?? 🥞" || note "WARN: memo 4"
+    note "seeded the Family Board (4 notes, per-user attribution)"
+  fi
+fi
+
+# --- 3c. Grist: the Family Budget ---------------------------------------
+# Grain-per-doc; Grist natively trusts the proxy's forward-auth header.
+# Seed a Budget table the agent can query (grist.v1 has sql) and append
+# to ("add the Costco run").
+GRIST_ID=""
+GRIST_PKG=$(pkg_for grist)
+if [ -z "$GRIST_PKG" ]; then
+  note "SKIP Grist: not in the catalog"
+elif [ ! -f "$ROOT/apps/grist/img.tar" ]; then
+  note "SKIP Grist: image not staged — run apps/grist/fetch.sh first"
+else
+  GRIST_ID=$(instance_of_app "$COOKIES" grist)
+  if [ -n "$GRIST_ID" ]; then
+    note "reusing existing Grist instance ($GRIST_ID)"
+  else
+    GRIST_ID=$(api -X POST -H 'content-type: application/json' \
+      --data '{"name":"Family Budget"}' "$BASE/api/apps/$GRIST_PKG/launch" \
+      | jq_py "print(json.load(sys.stdin)['instanceId'])") \
+      || die "launch grist"
+    note "launched Family Budget ($GRIST_ID)"
+  fi
+  wait_ready "$COOKIES" "$GRIST_ID" 120 "Family Budget" || die "grist not ready"
+
+  share "$GRIST_ID" "$PARTNER_HANDLE" '["read","write"]' "Family Budget"
+
+  # Grain-per-doc: the doc id is minted at template-build time and
+  # stashed in the grain's state (start.sh's DARUDE_GRIST_DOC_ID_FILE).
+  # The org walk is useless here — each proxied user sees their own
+  # empty personal org, while doc access itself is grain-wide.
+  GRIST_DOC=$(cat "$DATA_DIR/instances/$GRIST_ID/state/.doc-id" 2>/dev/null || true)
+  [ -n "$GRIST_DOC" ] || die "grist: no .doc-id in the grain state"
+  note "seeding the Family Budget…"
+  python3 - "$COOKIES" "$(grain_base "$GRIST_ID")" "$GRIST_DOC" <<'PYEOF'
+import json, subprocess, sys
+
+jar, base, doc = sys.argv[1], sys.argv[2].rstrip("/"), sys.argv[3]
+
+def req(method, path, body=None):
+    cmd = ["curl", "-s", "-b", jar, "-X", method,
+           "-H", "content-type: application/json",
+           "-w", "\n%{http_code}", f"{base}{path}"]
+    if body is not None:
+        cmd[-1:-1] = ["--data", json.dumps(body)]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    payload, _, status = out.rpartition("\n")
+    if not status.startswith("2"):
+        raise SystemExit(f"grist {method} {path} -> {status}: {payload[:300]}")
+    return json.loads(payload) if payload.strip() else None
+
+tables = req("GET", f"/api/docs/{doc}/tables")
+if any(t["id"] == "Budget" for t in tables.get("tables", [])):
+    print("  Budget table already seeded — skipping")
+    raise SystemExit(0)
+
+req("POST", f"/api/docs/{doc}/tables", {"tables": [{
+    "id": "Budget",
+    "columns": [
+        {"id": "When",     "fields": {"label": "When",     "type": "Text"}},
+        {"id": "Category", "fields": {"label": "Category", "type": "Text"}},
+        {"id": "Item",     "fields": {"label": "Item",     "type": "Text"}},
+        {"id": "Amount",   "fields": {"label": "Amount",   "type": "Numeric"}},
+    ]}]})
+
+ROWS = [
+    ("2026-07-01", "Groceries",  "weekly shop",            142.55),
+    ("2026-07-02", "Utilities",  "electric bill",           98.40),
+    ("2026-07-03", "Eating out", "pizza friday",            41.00),
+    ("2026-07-05", "Kids",       "robin allowance",         15.00),
+    ("2026-07-06", "Groceries",  "farmers market",          36.20),
+    ("2026-07-08", "Eating out", "taco night out",          52.75),
+    ("2026-07-08", "House",      "furnace filters",         27.99),
+    ("2026-07-10", "Groceries",  "weekly shop",            131.08),
+    ("2026-07-11", "Kids",       "soccer cleats",           49.95),
+    ("2026-07-12", "Eating out", "breakfast diner",         33.50),
+]
+req("POST", f"/api/docs/{doc}/tables/Budget/records", {
+    "records": [{"fields": {"When": w, "Category": c, "Item": i, "Amount": a}}
+                for w, c, i, a in ROWS]})
+print(f"  Budget table: {len(ROWS)} entries across 5 categories")
+PYEOF
+fi
+
 # --- 4. offers: give TARS its hands -----------------------------------
 offer() { # jar target source label rights_json_or_empty
   local jar="$1" target="$2" source="$3" label="$4" rights="$5" body
@@ -537,15 +679,18 @@ if [ -n "$PP_ID" ]; then
     && note "offered photoprism.v1 -> TARS (label: photos)" \
     || note "WARN: photoprism offer into TARS failed"
 fi
+if [ -n "$MEMOS_ID" ]; then
+  offer "$COOKIES" "$CHAT_ID" "$MEMOS_ID" board "" \
+    && note "offered memos.v1 -> TARS (label: board)" \
+    || note "WARN: memos offer into TARS failed"
+fi
+if [ -n "$GRIST_ID" ]; then
+  offer "$COOKIES" "$CHAT_ID" "$GRIST_ID" budget "" \
+    && note "offered grist.v1 -> TARS (label: budget)" \
+    || note "WARN: grist offer into TARS failed"
+fi
 
 # --- 5. shares: the family lattice ------------------------------------
-share() { # instance_id handle perms_json label
-  api -X POST -H 'content-type: application/json' \
-    --data "{\"handle\":\"$2\",\"permissions\":$3}" \
-    "$BASE/api/instances/$1/share" >/dev/null \
-    && note "shared $4 -> @$2 ($3)" \
-    || note "WARN: share $4 -> @$2 failed"
-}
 if [ -n "$MEALIE_ID" ]; then
   share "$MEALIE_ID" "$PARTNER_HANDLE" '["read","write"]' "Family Recipes"
   share "$MEALIE_ID" "$KID_HANDLE" '["read"]' "Family Recipes"
@@ -662,6 +807,8 @@ cat <<EOF
 EOF
 [ -n "$MEALIE_ID" ] && echo "    Family Recipes    $BASE/app/$MEALIE_ID/   (mealie.v1 -> TARS)"
 [ -n "$PP_ID" ]     && echo "    Family Photos     $BASE/app/$PP_ID/   (photoprism.v1 -> TARS)"
+[ -n "$MEMOS_ID" ]  && echo "    Family Board      $BASE/app/$MEMOS_ID/   (memos.v1 -> TARS)"
+[ -n "$GRIST_ID" ]  && echo "    Family Budget     $BASE/app/$GRIST_ID/   (grist.v1 -> TARS)"
 echo "    TARS              $BASE/app/$CHAT_ID/"
 [ -n "$KID_CHAT" ]  && echo "    CASE (kid)        $BASE/app/$KID_CHAT/"
 [ -n "$GRANDMA_URL" ] && cat <<EOF
@@ -675,6 +822,10 @@ cat <<EOF
     2  TARS: "Pick a recipe for Thursday and put what we need on the
        grocery list"  — then watch Groceries update as @$PARTNER_HANDLE
     2b TARS: "Remind me Wednesday night to defrost the chicken"
+    2c TARS: "What's new on the family board?" / "Post a note: soccer
+       carpool is us this week" — notes attribute to @tars
+    2d TARS: "How much have we spent eating out this month?" (it can
+       query the Budget sheet) / "Add the \$84 Costco run"
     3  TARS: "Make an album of the lake weekend" — then send the link
     4  shell -> capabilities: sever TARS's photos grant, ask again
     5  CASE: try "add candy to the grocery list" (read-only refusal),
