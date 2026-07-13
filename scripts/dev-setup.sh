@@ -28,10 +28,14 @@
 #   scripts/dev-setup.sh [-y|--yes] [--skip-build]
 #
 #   -y, --yes      don't prompt before wiping the data dir
-#   --skip-build   reuse the existing release binaries
+#   --skip-build   reuse the existing binaries
 #
 # Override DARUDE_DATA_DIR / DARUDE_PORT / DARUDE_BIND_HOST / admin
 # creds (ADMIN_HANDLE, ADMIN_PASSWORD, ADMIN_DISPLAY) via the env too.
+#
+# platformd builds debug by default (fast rebuilds while you iterate on it);
+# set DARUDE_PLATFORMD_PROFILE=release for a production-like build. The host
+# grains it launches always build release.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -51,7 +55,20 @@ fi
 DATA_DIR=${DARUDE_DATA_DIR:-$ROOT/data}
 PORT=${DARUDE_PORT:-7777}
 BIND_HOST=${DARUDE_BIND_HOST:-127.0.0.1}
-BIN=${BIN:-$ROOT/platformd-rs/target/release/platformd}
+# platformd is the control plane you actually iterate on, and it doesn't need
+# to share a build profile with the grains it launches — those resolve via
+# absolute {{workspace}}/platformd-rs/target/release/<grain> manifest paths,
+# not relative to platformd — so we build it debug by default. Rebuilding
+# platformd after a source edit is ~4s on debug vs ~37s on release, and the
+# control plane runs fine unoptimized for local dev. Override with
+# DARUDE_PLATFORMD_PROFILE=release for a production-like build.
+PLATFORMD_PROFILE=${DARUDE_PLATFORMD_PROFILE:-debug}
+case "$PLATFORMD_PROFILE" in
+  debug)   PLATFORMD_CARGO_FLAG=""          ; PLATFORMD_DIR=debug   ;;
+  release) PLATFORMD_CARGO_FLAG="--release" ; PLATFORMD_DIR=release ;;
+  *) echo "dev-setup: DARUDE_PLATFORMD_PROFILE must be 'debug' or 'release', got '$PLATFORMD_PROFILE'" >&2; exit 2 ;;
+esac
+BIN=${BIN:-$ROOT/platformd-rs/target/$PLATFORMD_DIR/platformd}
 LOG=${DEV_SETUP_LOG:-$ROOT/.dev-setup.log}
 COOKIES=${DEV_SETUP_COOKIES:-$ROOT/.dev-setup.cookies}
 
@@ -172,21 +189,28 @@ echo "dev-setup: wiped $DATA_DIR"
 
 # --- 2. build --------------------------------------------------------
 if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
-  echo "dev-setup: building workspace (release)..."
-  # Only the host-target binaries dev-setup actually execs: platformd itself,
-  # plus the `command`/`compose` grains it launches from
-  # target/release/<bin>. We deliberately do NOT `--bins`: every other binary
-  # gets bundled into an image elsewhere — first-party agent grains are rebuilt
-  # for musl + packed by pack-first-party.sh (below), each third-party bridge is
-  # built + packed by its own apps/<x>/fetch.sh, and the egress bridge by
-  # build-egress-bridge-static.sh — so a host-target build of those ~20 bins
-  # here is pure waste. (Add a bin here only when a new command/compose grain
-  # runs from target/release.)
+  echo "dev-setup: building platformd ($PLATFORMD_PROFILE)..."
+  # platformd builds on its own profile (debug by default — see above). It's
+  # the binary you edit and restart most, so a fast rebuild here is the whole
+  # point.
+  (cd platformd-rs && cargo build $PLATFORMD_CARGO_FLAG --bin platformd) \
+    || die "cargo build (platformd)"
+  echo "dev-setup: building host grains (release)..."
+  # The `command`/`compose` grains platformd launches from
+  # target/release/<bin>. These stay on release because their paths are pinned
+  # to target/release in the app manifests and in manifest.rs (compose-runner),
+  # and they rarely change while you're iterating on platformd — so this is a
+  # near-instant no-op on a warm target/. We deliberately do NOT `--bins`:
+  # every other binary gets bundled into an image elsewhere — first-party agent
+  # grains are rebuilt for musl + packed by pack-first-party.sh (below), each
+  # third-party bridge is built + packed by its own apps/<x>/fetch.sh, and the
+  # egress bridge by build-egress-bridge-static.sh — so a host-target build of
+  # those ~20 bins here is pure waste. (Add a bin here only when a new
+  # command/compose grain runs from target/release.)
   (cd platformd-rs && cargo build --release \
-      --bin platformd \
       --bin web-fetch --bin code-exec --bin workspace-monitor --bin llm-fake \
       --bin compose-runner) \
-    || die "cargo build"
+    || die "cargo build (grains)"
   # The static grain bridge (egress + image ingress). Now a single artifact
   # used by *every* egress grain — the agent's providers/search/fetch
   # included — so build it as part of the normal build. The script adds the

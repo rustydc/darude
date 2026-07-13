@@ -1,0 +1,38 @@
+# The foundation layer of platformd: the leaf modules that everything else
+# depends on but which depend on nothing else in platformd (auth, users,
+# owners, manifest, egress, handoff, share_links). Split into its own crate
+# so editing the tangled core (http/supervisor/rpc) doesn't recompile these,
+# and so they build in parallel. See docs/plan-crate-split.md.
+[package]
+name = "darude-platformd-foundation"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "darude_platformd_foundation"
+path = "src/lib.rs"
+
+[dependencies]
+darude-broker = { path = "../broker" }
+
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+rusqlite.workspace = true
+rand.workspace = true
+uuid.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+bytes.workspace = true
+capnp.workspace = true
+
+# Non-workspace deps, kept at the same versions/features platformd pins.
+scrypt = { version = "0.11", default-features = false, features = ["std"] }
+hmac = "0.12"
+base64 = "0.22"
+urlencoding = "2"

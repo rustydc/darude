@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/platformd",
+    "crates/platformd-foundation",
+    "crates/platformd-http",
     "crates/broker",
     "crates/sandbox",
     "crates/wire",
@@ -97,3 +99,28 @@ bytes = "1"
 # in the graph and generated code stays binary-compatible.
 [patch.crates-io]
 capnp = { path = "vendor/capnp" }
+
+# --- Build-time tuning -------------------------------------------------
+# The dev inner loop (edit a source file, rebuild platformd) is ~7x faster
+# on the debug profile than release (measured: ~5s vs ~37s incremental), so
+# local development should build debug — see scripts/dev-setup.sh, which now
+# defaults to it. These profile knobs make that debug build both faster and
+# usable at runtime.
+[profile.dev]
+# Full DWARF for ~156 deps and 27 bins dominates link time and eats disk.
+# Line tables keep panic/backtrace line numbers — everything a dev actually
+# reads — while dropping the variable-level debuginfo an interactive
+# debugger would want. Cuts link time and target/ size noticeably.
+debug = "line-tables-only"
+
+# A few dependencies are so slow at opt-level 0 that an unoptimized debug
+# server is painful: scrypt password hashing (N=32768) makes every login
+# take seconds, and sha2 sits on hot hashing paths. They compile once and
+# cache, so optimizing just them costs nothing on the iterate loop (our own
+# crates stay at opt-level 0) while keeping the dev server responsive.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

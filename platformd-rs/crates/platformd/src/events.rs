@@ -33,7 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
-use crate::http::{err, instances_payload, require_instance_manager, session_user};
+use crate::reqctx::{err, instances_payload, require_instance_manager, session_user};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +89,7 @@ impl EventBus {
 const COALESCE: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize)]
-pub(crate) struct EventsQuery {
+pub struct EventsQuery {
     /// Also follow this grain's log on the stream (owner-or-admin,
     /// same gate as the REST log endpoint).
     log: Option<String>,
@@ -104,7 +104,7 @@ pub(crate) struct EventsQuery {
 ///                EventSource reconnect — the client replaces its buffer)
 ///   apps      — catalog changed; client refetches /api/apps
 ///   membrane  — caps/audit moved; client refreshes the open tab
-pub(crate) async fn route_api_events(
+pub async fn route_api_events(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<EventsQuery>,

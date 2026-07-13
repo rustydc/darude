@@ -5,23 +5,24 @@
 
 #![allow(dead_code)]
 
-pub mod auth;
+// The foundation layer lives in its own crate now (see
+// docs/plan-crate-split.md). Re-export its modules at the same paths so
+// `crate::auth::…`, `darude_platformd_lib::users::…`, etc. keep resolving
+// unchanged in this crate, the binary, and the integration tests.
+pub use darude_platformd_foundation::{
+    auth, egress, handoff, manifest, owners, share_links, users,
+};
+
 pub mod backup;
-pub mod egress;
 pub mod events;
 pub mod grain;
 pub mod grain_log;
-pub mod handoff;
-pub mod http;
 pub mod install;
-pub mod manifest;
-pub mod owners;
 pub mod powerbox;
+pub mod reqctx;
 pub mod rpc;
-pub mod share_links;
 pub mod shelf;
 pub mod snapshot;
 pub mod state;
 pub mod state_templates;
 pub mod supervisor;
-pub mod users;
