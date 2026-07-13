@@ -182,9 +182,97 @@ curl -sf -c "$COOKIES" -X POST -H 'content-type: application/json' \
 api "$BASE/api/instances" >/dev/null 2>&1 \
   || die "admin session invalid after login"
 
-CHAT_ID=$(grain_of "$COOKIES" agent chat)
+# dev-setup renames the parent's agent chat to TARS; prefer it by name
+# (an admin's instance list can include other users' chats too).
+CHAT_ID=$(api "$BASE/api/instances" | jq_py "
+a=json.load(sys.stdin)
+tars=[i['id'] for i in a if i.get('name')=='TARS']
+any_chat=[i['id'] for i in a if i.get('app_id')=='agent' and i.get('grain_id')=='chat']
+print(tars[0] if tars else (any_chat[0] if any_chat else ''))")
 [ -n "$CHAT_ID" ] || die "no agent chat instance — dev-setup.sh should have launched the agent cluster"
 note "parent's agent chat (TARS): $CHAT_ID"
+
+# --- 0. host-kernel tier for the demo packages ------------------------
+# The demo grains are first-party / upstream-trusted, and the
+# host-kernel tier (crun for image grains, bwrap for command grains)
+# is noticeably snappier on camera than gVisor — PhotoPrism's ML
+# indexing especially. This is the platform's own admin flow: opt each
+# package's CONTENT DIGEST into the privileged tier
+# (docs/isolation-tiers.md); everything not named here stays on the
+# gVisor fail-safe default, and a rebuilt package falls off the grant
+# until re-approved. Set DEMO_HOST_TIER=0 to keep it all on gVisor.
+#
+# The tier resolves at launch, so this runs before anything else
+# launches, then PROVES the tier by bouncing the (already-running)
+# agent cluster. Some hosts can't run crun at all — hybrid-cgroup
+# machines, the reason dev-setup defaults to gVisor — and there the
+# restarted grains crash-loop; if the chat doesn't come back, every
+# grant is revoked and the cluster is bounced back onto gVisor, so a
+# failed opt-in degrades to the safe default instead of a dead demo.
+restart_parent_agent_cluster() {
+  local owner ids id
+  owner=$(api "$BASE/api/instances" | jq_py "
+a=json.load(sys.stdin)
+print([i['owner_id'] for i in a if i['id']=='$CHAT_ID'][0])")
+  ids=$(api "$BASE/api/instances" | jq_py "
+a=json.load(sys.stdin)
+print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_id')=='$owner'))")
+  for id in $ids; do
+    api -X POST "$BASE/api/instances/$id/stop" >/dev/null 2>&1 || true
+  done
+  sleep 3
+  for id in $ids; do
+    api -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
+  done
+}
+
+GRANTED_DIGESTS=""
+if [ "${DEMO_HOST_TIER:-1}" = 1 ]; then
+  ISOLATION=$(api "$BASE/api/admin/isolation")
+  for app_id in agent mealie photoprism basic-chat; do
+    PKG=$(pkg_for "$app_id")
+    [ -n "$PKG" ] || continue
+    read -r DIGEST TIER <<EOF
+$(echo "$ISOLATION" | jq_py "
+d=json.load(sys.stdin)
+m=[p for p in d['packages'] if p['packageId']=='$PKG']
+print((m[0].get('contentDigest') or '')+' '+(m[0].get('grantedTier') or '-') if m else ' -')")
+EOF
+    if [ -z "$DIGEST" ]; then
+      note "host tier: $app_id has no content digest — skipped"
+    elif [ "$TIER" != "-" ]; then
+      note "host tier: $app_id already granted ($TIER)"
+      GRANTED_DIGESTS="$GRANTED_DIGESTS $DIGEST"
+    elif api -X POST -H 'content-type: application/json' \
+        --data "{\"contentDigest\":\"$DIGEST\",\"tier\":\"bwrap\",\"reason\":\"demo-seed: first-party demo grain\"}" \
+        "$BASE/api/admin/isolation/grant" >/dev/null; then
+      note "host tier: granted to $app_id (${DIGEST:0:16}…)"
+      GRANTED_DIGESTS="$GRANTED_DIGESTS $DIGEST"
+    else
+      note "WARN: host-tier grant for $app_id failed"
+    fi
+  done
+
+  if [ -n "$GRANTED_DIGESTS" ]; then
+    note "host tier: bouncing the agent cluster to prove the tier…"
+    restart_parent_agent_cluster
+    if wait_ready "$COOKIES" "$CHAT_ID" 60 "agent chat (host tier)"; then
+      note "host tier: verified — demo grains run under crun/bwrap"
+    else
+      note "host tier: crun can't run on this host (hybrid cgroups?) — reverting to gVisor"
+      for d in $GRANTED_DIGESTS; do
+        api -X POST -H 'content-type: application/json' \
+          --data "{\"contentDigest\":\"$d\"}" \
+          "$BASE/api/admin/isolation/revoke" >/dev/null || true
+      done
+      GRANTED_DIGESTS=""
+      restart_parent_agent_cluster
+      wait_ready "$COOKIES" "$CHAT_ID" 90 "agent chat (gVisor fallback)" \
+        || die "agent cluster did not recover on gVisor"
+      note "host tier: reverted — everything stays on the gVisor default"
+    fi
+  fi
+fi
 
 # --- 1. family users --------------------------------------------------
 make_user() { # handle display password
@@ -472,6 +560,13 @@ KID_CHAT=""
 if [ -n "$AGENT_PKG" ]; then
   if [ -n "$(grain_of "$KID_COOKIES" agent chat)" ]; then
     note "reusing @$KID_HANDLE's existing agent cluster"
+    # A reused cluster may be partly stopped (hibernation, a prior
+    # tier bounce) — kick everything before the readiness count.
+    for id in $(kapi "$BASE/api/instances" | jq_py "
+a=json.load(sys.stdin)
+print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i['status']!='ready'))"); do
+      kapi -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
+    done
   else
     kapi -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
       "$BASE/api/apps/$AGENT_PKG/launch" >/dev/null || die "kid agent launch"
@@ -553,6 +648,8 @@ cat <<EOF
 
 ────────────────────────────────────────────────────────────────────
   The Family Agent — demo world is seeded.
+
+  Tier: $([ -n "$GRANTED_DIGESTS" ] && echo "host-kernel (crun/bwrap) — granted per digest, revocable in the shell" || echo "gVisor (the fail-safe default)")
 
   People
     parent   (admin from dev-setup)          $BASE/shell/

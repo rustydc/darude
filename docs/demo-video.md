@@ -206,10 +206,18 @@ Ordered by demo-criticality:
    (the replay wakes the source grain too, ~6 s). A Mealie
    wake-boot-loop this dry run surfaced (`ln -sfn` EACCES on a
    911-owned state dir) is fixed in `apps/mealie/start.sh`.
-7. **Budget bar (nice-to-have)** — the enforcer tracks tokens; a tiny
+7. **Host-kernel tier for camera speed** — `demo-seed.sh` opts the
+   demo packages' content digests into the privileged tier via the
+   platform's own admin grant flow (image grains → crun, command
+   grains → bwrap; everything else stays on gVisor), then *proves*
+   the tier by bouncing the agent cluster — on hosts where crun
+   can't run (hybrid cgroups) it auto-revokes and recovers on
+   gVisor. `DEMO_HOST_TIER=0` opts out. Bonus narration for Beat 4:
+   the tier grant is itself a revocable, audited, per-digest grant.
+8. **Budget bar (nice-to-have)** — the enforcer tracks tokens; a tiny
    read-out in the kid's chat header ("12k / 50k this week") makes
    Beat 5 land visually with zero narration.
-8. **Album share polish (nice-to-have)** — the demo shares the whole
+9. **Album share polish (nice-to-have)** — the demo shares the whole
    Photos grain by link; a per-album share would be tighter but is
    *not* required for the script above.
 
