@@ -1,0 +1,54 @@
+id: silverbullet
+name: SilverBullet
+version: 2.9.0
+rights: [read, write]
+
+# SilverBullet — markdown-based personal knowledge platform
+# (https://silverbullet.md). Single-user grain: SilverBullet has no
+# multi-user model, and doesn't need one here — a grain IS a space,
+# per-user by the platform's own grain model, and sharing is
+# delegating the grain capability. That means zero identity patches:
+# the upstream binary runs unmodified, auth off, gated entirely by
+# the platform proxy (the same trust boundary every grain has).
+#
+# State is a folder of plain markdown files (/darude/state/space) —
+# no database, no migrations. First boot is instant, so no state
+# template (the memos/rustpad bucket, deliberately template-less).
+#
+# SilverBullet serves TCP-only on 127.0.0.1:3000. We declare
+# `port: 3000`, so the platform runs the grain behind the static
+# ingress bridge that binds $DARUDE_HTTP_SOCKET and forwards to it —
+# the same path memos + rustpad use. silverbullet-bridge owns
+# session.sock.
+#
+# egress stays false (the default — no `requires.net`): plugs/libraries
+# that would dial out aren't installable without it, and the bundled
+# standard library ships inside the space.  The server-side shell
+# backend is disabled in start.sh (SB_SHELL_BACKEND=off) — grains
+# don't get ambient shell, even sandboxed.
+#
+# Packaging: a self-contained OCI image (runtime: image), built
+# daemonlessly by fetch.sh -> scripts/pack-app-image.sh from the
+# upstream release binary + the bridge + their glibc closure + a
+# static busybox /bin/sh, so it runs under gVisor with nothing
+# host-specific.
+
+runtime:
+  type: image
+  image: "darude.local/silverbullet"
+  archive: "img.tar"
+  command: ["/bin/sh", "/app/start.sh"]
+  port: 3000
+
+routes:
+  - path: /
+    type: http
+
+# silverbullet.v1 is the capnp surface for the space, vended by the
+# silverbullet-bridge sidecar launched alongside the server in
+# start.sh. Pages are markdown files; the bridge translates to the
+# /.fs HTTP API on loopback. Mutations require the grant to carry
+# `write` (or `owner`) — a `read` share is genuinely read-only at
+# the cap layer.
+provides:
+  - interface: silverbullet.v1

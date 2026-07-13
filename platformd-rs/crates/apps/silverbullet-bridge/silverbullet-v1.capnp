@@ -1,0 +1,120 @@
+@0xe9238c1dd237a173;
+# silverbullet.v1 — capnp wrapper around SilverBullet's HTTP file API.
+#
+# Wire model: SilverBullet is single-user per space, so unlike memos.v1
+# there is no per-principal attribution inside the app — the grain IS
+# the space. What a cap can do is frozen from the session's rights at
+# handshake: mutations (writePage/writeFile/delete*) need `write` (or
+# `owner`); reads need only `read`. A `read` grant is a genuinely
+# read-only view of the space.
+#
+# Pages vs files: a SilverBullet space is a folder; pages are the .md
+# files in it, named without the extension ("journal/2026-07-13"). The
+# page methods are conveniences over the file methods — same store,
+# page name + ".md" = file path. Attachments and Space Lua files ride
+# the file methods.
+
+interface SilverbulletV1 {
+  # === Pages (markdown, name = path minus ".md") ===
+
+  # All pages in the space, sorted by path. Meta only — bodies come
+  # from readPage. SilverBullet-internal files (dotfiles, non-.md)
+  # are excluded; use listFiles for everything.
+  listPages @0 () -> (pages :List(FileMeta));
+
+  # Read one page's markdown source. Errors with "not found" for a
+  # missing page.
+  readPage @1 (name :Text) -> (text :Text, meta :FileMeta);
+
+  # Create or replace a page (PUT semantics — SilverBullet has no
+  # separate create). Parent "folders" are implicit in the name.
+  writePage @2 (name :Text, text :Text) -> (meta :FileMeta);
+
+  # Delete a page. Errors if it doesn't exist.
+  deletePage @3 (name :Text) -> ();
+
+  # === Files (raw bytes — attachments, Lua scripts, anything) ===
+
+  # Every file in the space, SilverBullet-internal ones included.
+  listFiles @4 () -> (files :List(FileMeta));
+
+  # Read a file's bytes.
+  readFile @5 (path :Text) -> (data :Data, meta :FileMeta);
+
+  # Create or replace a file.
+  writeFile @6 (path :Text, data :Data) -> (meta :FileMeta);
+
+  # Delete a file.
+  deleteFile @7 (path :Text) -> ();
+
+  # === Durable change notifications (docs/durable-held-caps.md) ===
+
+  # Idempotent drain: files changed since a cursor (created/lastModified
+  # millis), oldest-first. The Sink calls this after a `watch`
+  # notification to learn WHAT changed (the notification carries only
+  # the cursor). Polls the /.fs listing, so deletes are not observable
+  # — a deleted file simply stops appearing.
+  changesSince @8 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
+  # owns (it implements restorable.v1 so the platform can rebuild it on
+  # wake). The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and fires it (with a cursor) on each
+  # coalesced change, waking the caller per that policy. Returns a
+  # `Watch` to stop.
+  watch @9 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  # === Types ===
+
+  struct FileMeta {
+    # Space-relative file path ("journal/2026-07-13.md"). For page
+    # methods this is still the FILE path — strip ".md" to get the
+    # page name back.
+    path @0 :Text;
+    contentType @1 :Text;
+    size @2 :UInt64;
+    createdAt @3 :Int64;   # unix millis
+    updatedAt @4 :Int64;   # unix millis (lastModified)
+    # True when SilverBullet reports the file read-only (perm "ro" —
+    # e.g. the bundled Library/Std pages). Independent of the cap's
+    # own rights gating.
+    readOnly @5 :Bool;
+  }
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;  # exclusive cursor; 0 = from the beginning
+    limit @1 :UInt32;       # 0 = bridge default
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(ChangeEvent);
+    # Pass back as the next `sinceMillis` (max event time seen, or the
+    # request cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  struct ChangeEvent {
+    path @0 :Text;
+    kind @1 :EventKind;
+    meta @2 :FileMeta;
+  }
+
+  enum EventKind {
+    added @0;     # created == lastModified
+    modified @1;  # lastModified > created
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this
+    # schema needs no imports; the bridge casts it).
+    notifyMe @0 :Capability;
+    sinceMillis @1 :Int64;  # starting cursor; 0 = changes from now
+  }
+}

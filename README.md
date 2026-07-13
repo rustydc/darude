@@ -125,6 +125,11 @@ by a small Rust `*-bridge`):
   Another egress consumer: HTTP Request nodes honor the injected
   `HTTPS_PROXY`, so flow egress rides the per-grain forward proxy.
 - **memos** — markdown notes / micro-blog.
+- **silverbullet** — markdown personal knowledge base (a space = a
+  folder of plain markdown files), upstream binary unpatched: it's
+  single-user per space, which is exactly the per-user grain model.
+  `silverbullet.v1` gives agents a page read/write notebook surface
+  with durable change watches; a `read` grant is read-only at the cap.
 - **photoprism** — self-hosted photo library (SQLite index, bundled CPU
   tensorflow; upstream's prebuilt package, unpatched — the shell's
   grain boundary is the auth model). `photoprism.v1` lets agents
