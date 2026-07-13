@@ -74,6 +74,12 @@ Methods:
   (`journal/2026-07-13`).
 * `listFiles()` / `readFile(path)` / `writeFile(path, data)` /
   `deleteFile(path)` — raw files (attachments, Lua scripts, anything).
+* `queryPages(req)` — structured reads without the runtime API (below):
+  filter pages by tag and frontmatter attributes (equality, ANDed,
+  dotted paths for nesting, contains-semantics on list values). The
+  bridge parses YAML frontmatter + inline `#tags` itself, per call —
+  O(pages read), fine at personal-space scale. Deliberately smaller
+  than Space Lua queries: pages only, no tasks/items/paragraphs.
 * `changesSince(req)` — idempotent drain: file events after a cursor
   (created/lastModified millis), oldest-first. Deletes are not
   observable (the bridge polls the listing; a deleted file just stops
@@ -82,6 +88,27 @@ Methods:
   Trigger; the bridge `save()`s it and fires it (with a cursor) on each
   coalesced change, waking a hibernated Sink per its wakeup policy.
   `Watch.stop()` ends it.
+
+## Known limitation: the object index lives in clients
+
+SilverBullet v2 runs all Space Lua, plugs, and the object index in the
+*client* — the server is a file store. Two consequences:
+
+* Agents can't use SilverBullet's own query engine. `queryPages` is
+  the bridge-side answer for structured reads (tags + frontmatter);
+  anything richer means parsing pages agent-side.
+* Space Lua automations only fire while a client is connected — an
+  agent write with no browser open sits inert until the user next
+  opens the space. Agent-side reactions should use `watch`, not Lua.
+
+Upstream's full fix is the **runtime API** (`/.runtime/lua`,
+`/.runtime/objects/{tag}`): the server drives a headless Chromium
+running the real client, giving HTTP access to the live index and Lua.
+Adopting it here is a deliberate non-goal for now — it means packing
+Chromium into the grain image (~700MB, ~200MB RAM per grain) and
+proving Chrome runs under the gVisor tier. If that spike ever happens,
+gate Lua eval behind `write` in the bridge: `/.runtime/lua` can mutate
+the space, and a `read` cap must not launder writes through it.
 
 ## Offline note
 

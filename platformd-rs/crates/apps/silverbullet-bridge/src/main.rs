@@ -33,9 +33,12 @@ const SILVERBULLET_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/silverbullet-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use std::time::Duration;
+
+mod pages;
 
 const SB_BASE: &str = "http://127.0.0.1:3000";
 /// The listing endpoint redirects to the UI without this header.
@@ -45,6 +48,11 @@ const SYNC_HEADER: (&str, &str) = ("X-Sync-Mode", "true");
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Max change events returned per changesSince / fired watch poll.
 const CHANGES_LIMIT: u32 = 100;
+/// queryPages result cap: default when the request says 0, and hard max.
+const DEFAULT_QUERY_LIMIT: u32 = 100;
+const HARD_QUERY_LIMIT: u32 = 1000;
+/// Concurrent page reads while evaluating one queryPages call.
+const QUERY_READ_CONCURRENCY: usize = 8;
 
 struct Inner {
     http: reqwest::Client,
@@ -297,6 +305,92 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                 }
             }
             out.set_next_cursor(next);
+            Ok(())
+        })
+    }
+
+    fn query_pages(
+        &mut self,
+        params: silverbullet_v1::QueryPagesParams,
+        mut results: silverbullet_v1::QueryPagesResults,
+    ) -> Promise<(), capnp::Error> {
+        let (tag, wheres, prefix, limit) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let tag = req.get_tag()?.to_str()?.trim_start_matches('#').to_string();
+            let wr = req.get_where()?;
+            let mut wheres = Vec::with_capacity(wr.len() as usize);
+            for i in 0..wr.len() {
+                let m = wr.get(i);
+                wheres.push((
+                    m.get_key()?.to_str()?.to_string(),
+                    m.get_value()?.to_str()?.to_string(),
+                ));
+            }
+            let prefix = req.get_prefix()?.to_str()?.to_string();
+            let limit = match req.get_limit() {
+                0 => DEFAULT_QUERY_LIMIT,
+                n => n.min(HARD_QUERY_LIMIT),
+            };
+            Ok::<_, capnp::Error>((tag, wheres, prefix, limit))
+        })());
+        let inner = self.inner.clone();
+        Promise::from_future(async move {
+            // Candidates: visible .md files under the prefix. Tag/attr
+            // live in the content, so every candidate is read — O(pages)
+            // per call, loopback-cheap at personal-space scale.
+            let mut listing = inner.fetch_listing().await?;
+            listing.retain(|f| is_page(&f.name) && f.name.starts_with(&prefix));
+
+            let mut kept: Vec<(WireFile, pages::ParsedPage)> =
+                futures::stream::iter(listing.into_iter().map(|f| {
+                    let inner = inner.clone();
+                    async move {
+                        let text = match inner.read_file(&f.name).await {
+                            Ok((bytes, _)) => String::from_utf8(bytes).unwrap_or_default(),
+                            Err(e) => {
+                                // A page vanishing mid-query (concurrent
+                                // delete) shouldn't fail the whole query.
+                                tracing::warn!("queryPages: skipping {}: {e}", f.name);
+                                return None;
+                            }
+                        };
+                        Some((f, pages::parse_page(&text)))
+                    }
+                }))
+                .buffer_unordered(QUERY_READ_CONCURRENCY)
+                .filter_map(|x| async { x })
+                .filter(|(_, parsed)| {
+                    let hit = pages::matches(parsed, &tag, &wheres);
+                    async move { hit }
+                })
+                .collect()
+                .await;
+            kept.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+
+            let truncated = kept.len() > limit as usize;
+            kept.truncate(limit as usize);
+            let mut out = results.get().init_resp();
+            out.set_truncated(truncated);
+            let mut list = out.init_pages(kept.len() as u32);
+            for (i, (file, parsed)) in kept.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_name(file.name.strip_suffix(".md").unwrap_or(&file.name));
+                {
+                    let mut tags = b.reborrow().init_tags(parsed.tags.len() as u32);
+                    for (j, t) in parsed.tags.iter().enumerate() {
+                        tags.set(j as u32, t.as_str());
+                    }
+                }
+                {
+                    let mut attrs = b.reborrow().init_attributes(parsed.attrs.len() as u32);
+                    for (j, (k, v)) in parsed.attrs.iter().enumerate() {
+                        let mut a = attrs.reborrow().get(j as u32);
+                        a.set_key(k);
+                        a.set_value(v);
+                    }
+                }
+                write_meta(file, b.init_meta());
+            }
             Ok(())
         })
     }

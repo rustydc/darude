@@ -64,6 +64,18 @@ interface SilverbulletV1 {
   # `Watch` to stop.
   watch @9 (req :WatchRequest) -> (watch :Watch);
 
+  # === Structured page queries (bridge-side) ===
+
+  # Query pages by tag and frontmatter attributes. SilverBullet's own
+  # object index lives in connected clients (there is no server-side
+  # index without the Chromium runtime API), so the bridge evaluates
+  # this itself over the files: it parses YAML frontmatter + inline
+  # #tags from every candidate page per call. Deliberately smaller
+  # than Space Lua queries — equality-only filters, pages only (not
+  # tasks/items/paragraphs) — and O(pages read) per call, which is
+  # fine at personal-space scale.
+  queryPages @10 (req :PageQuery) -> (resp :PageQueryResponse);
+
   # Handle to a live subscription from `watch`.
   interface Watch {
     # End it: forget the saved Trigger + drop the bridge's watch state.
@@ -116,5 +128,49 @@ interface SilverbulletV1 {
     # schema needs no imports; the bridge casts it).
     notifyMe @0 :Capability;
     sinceMillis @1 :Int64;  # starting cursor; 0 = changes from now
+  }
+
+  struct PageQuery {
+    # Require this tag (no leading '#'). Matches frontmatter `tags`
+    # and inline #tags. Empty = no tag filter.
+    tag @0 :Text;
+    # Frontmatter attribute equality filters, ANDed. Empty = none.
+    where @1 :List(AttrMatch);
+    # Restrict to pages whose name starts with this ("journal/").
+    # Empty = the whole space.
+    prefix @2 :Text;
+    # Max pages returned. 0 = bridge default (100), capped at 1000.
+    limit @3 :UInt32;
+  }
+
+  struct AttrMatch {
+    # Frontmatter key; nested maps flatten to dotted paths
+    # ("meta.author"). A list-valued key matches if ANY element
+    # equals `value` (so `where author=x` works on `author: [x, y]`).
+    key @0 :Text;
+    # Stringified scalar to compare against ("42", "true", "draft").
+    value @1 :Text;
+  }
+
+  struct PageQueryResponse {
+    # Matching pages, sorted by name.
+    pages @0 :List(PageObject);
+    # True when `limit` cut the result off (more matches exist).
+    truncated @1 :Bool;
+  }
+
+  struct PageObject {
+    name @0 :Text;             # page name (path minus ".md")
+    meta @1 :FileMeta;
+    # Frontmatter `tags` + inline #tags, deduplicated, no '#'.
+    tags @2 :List(Text);
+    # Frontmatter scalars, stringified, dotted paths for nesting.
+    # List values appear as one entry per element (same key).
+    attributes @3 :List(Attr);
+  }
+
+  struct Attr {
+    key @0 :Text;
+    value @1 :Text;
   }
 }
