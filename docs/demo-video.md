@@ -35,11 +35,13 @@ agent tool-call fires. (Noisestorm's *Crab Rave* for the blooper reel.)
 
 - **The narrator/parent** — drives the laptop (the shell).
 - **The partner** — phone at the grocery store (Mealie UI).
-- **The kid** — their own login, their own (budget-capped) agent.
+- **The kid** — their own login, their own (budget-capped) agent,
+  named **CASE**.
 - **Grandma** — a phone and a share link. No account.
-- **The agent** — a named household member (e.g. handle `@saturday`),
-  because agents are principals in the users table, shareable by
-  handle through the same dialog as a human.
+- **The agent** — **TARS**, a named household member (`@tars` is the
+  service account `dev-setup.sh` already creates and binds to the
+  agent chat), because agents are principals in the users table,
+  shareable by handle through the same dialog as a human.
 
 One physical prop shot if possible: a small mini-PC on a bookshelf.
 "This is the whole cloud."
@@ -69,7 +71,7 @@ folder, it's a live projection of the capabilities you hold.
 
 > "Everyone in the family logs into their own shelf. The apps have no
 > passwords — the shell owns identity. And that chat grain? That's
-> our house agent. Meet Saturday."
+> our house agent. Meet TARS."
 
 ### Beat 2 (0:40–1:20) — Thursday dinner (the delight beat)
 
@@ -135,8 +137,9 @@ The kid's login. The kid has *their own* agent — same package, but:
 - its Mealie cap is **read-only** (rights come from the grant, so it
   can find recipes but can't touch the list),
 - its **token budget** is a hard ceiling in its own enforcer grain
-  (`DARUDE_BUDGET_TOKENS`) — show the budget bar, or a friendly
-  "budget exhausted" refusal after a homework-avoidance marathon.
+  (`init.dat` `budgetTokens`, seeded by `scripts/demo-seed.sh`) — show
+  the budget bar, or a friendly "budget exhausted" refusal after a
+  homework-avoidance marathon.
 
 Optional flex for the technical audience, 5 seconds: the parent asks
 their agent to plan the whole week's meals; it calls
@@ -172,32 +175,41 @@ Tagline. Logo. *Sandstorm* outro.
 
 Ordered by demo-criticality:
 
-1. **`scripts/demo-seed.sh`** *(new)* — extend `dev-setup.sh` to build
-   the family world: users (parent, partner, kid, agent principal
-   `@saturday`), launch Mealie + PhotoPrism + Memos, seed ~10 family
-   recipes (chicken parm included) and a "Groceries" list, upload a
-   "lake weekend" photo set, powerbox-offer `mealie.v1` +
-   `photoprism.v1` into the parent's agent chat, and a read-only
-   `mealie.v1` + low-budget enforcer for the kid's agent.
+1. **`scripts/demo-seed.sh`** — DONE. Builds the family world on top
+   of `dev-setup.sh`: partner + kid users, Family Recipes (Mealie:
+   grocery list + a six-recipe box, chicken parm included), Family
+   Photos (PhotoPrism: your `DEMO_PHOTOS_DIR` or generated
+   lake-weekend placeholders, indexed), `mealie.v1` + `photoprism.v1`
+   offered into TARS, family shares (kid's Mealie share is
+   READ-ONLY), the kid's own budget-capped agent bound to `@case`
+   with an attenuated read-only `mealie.v1`, and Grandma's anonymous
+   share link. Run `dev-setup.sh -y`, then `demo-seed.sh`.
 2. **Dry-run the two cap offers** (`mealie.v1`/`photoprism.v1` →
    agent chat via `accept_cap.v1`) with a real provider key — the
    whole delight section rides on the model picking these tools up
    cleanly, and on `addRecipeToList` behaving on seeded data.
-3. **Chat UI tool-call rendering** — the video wants the tool calls
-   *legible* in the transcript (name + one-line args). Polish
-   `basic-chat`'s step display if it's currently raw JSON.
-4. **Reminder ergonomics** — verify a fired `self_notify` visibly
-   lands in the conversation (and ideally the tab title/shelf badge)
-   so the jump-cut works; for filming, the trigger can be minted a
-   minute out rather than days.
+3. **Chat UI tool-call rendering** — DONE. Collapsed badges now show
+   a one-line args preview (`note: milk, quantity: 1`) next to the
+   tool name, live and in reloaded transcripts, so the audience can
+   follow the calls without anyone clicking.
+4. **Reminder ergonomics** — machinery verified in code: a fired
+   trigger re-enters the conversation as a real turn
+   (`run_fired_turn` in `basic-chat`). For filming, mint the trigger
+   a minute out rather than days; still worth one live rehearsal
+   with a key.
 5. **Sever-on-camera path** — confirm the capabilities tab labels the
    agent's Photos grant recognizably (delegation `display_tag`
    helps), and that the agent surfaces the post-sever error as a
    polite sentence, not a stack trace.
-6. **Budget bar (nice-to-have)** — the enforcer tracks tokens; a tiny
+6. **Hibernation is rehearsal-proof** — verified live: grains
+   hibernate between takes and the chat's tool stash replays on wake
+   (the replay wakes the source grain too, ~6 s). A Mealie
+   wake-boot-loop this dry run surfaced (`ln -sfn` EACCES on a
+   911-owned state dir) is fixed in `apps/mealie/start.sh`.
+7. **Budget bar (nice-to-have)** — the enforcer tracks tokens; a tiny
    read-out in the kid's chat header ("12k / 50k this week") makes
    Beat 5 land visually with zero narration.
-7. **Album share polish (nice-to-have)** — the demo shares the whole
+8. **Album share polish (nice-to-have)** — the demo shares the whole
    Photos grain by link; a per-album share would be tighter but is
    *not* required for the script above.
 

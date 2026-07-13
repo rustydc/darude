@@ -5,9 +5,10 @@ dist/
 data/
 .DS_Store
 *.tsbuildinfo
-# Local dev secrets + dev-setup scratch (scripts/dev-setup.sh)
+# Local dev secrets + dev-setup scratch (scripts/dev-setup.sh, demo-seed.sh)
 .env
 .dev-setup.cookies
+.demo-seed.*.cookies
 # First-party grain OCI archives — build artifacts from scripts/pack-first-party.sh
 platformd-rs/crates/apps/*/img.tar
 platformd-rs/crates/apps/agent/*.tar

@@ -16,10 +16,13 @@ apps/photoprism/fetch.sh   # downloads upstream's prebuilt package (~400 MB)
 The package comes from `https://dl.photoprism.app/pkg/linux/<arch>.tar.gz`
 (amd64/arm64; glibc >= 2.35). Nothing is built and nothing is patched.
 
-Optional host packages photoprism probes at runtime (reached through
-the sandbox's read-only `/usr` bind): `ffmpeg` (video transcoding),
-`exiftool` (metadata extraction), `darktable` or `rawtherapee` (RAW
-conversion). Missing tools disable the matching feature only.
+The binary links `libvips` from the host (`libvips42`,
+installed by `scripts/setup-ubuntu.sh` and reached through the
+sandbox's read-only `/usr` bind) — without it photoprism won't start.
+Optional host packages photoprism probes at runtime: `ffmpeg` (video
+transcoding), `exiftool` (metadata extraction), `darktable` or
+`rawtherapee` (RAW conversion). Missing tools disable the matching
+feature only.
 
 ## Model
 

@@ -117,6 +117,7 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   busybox-static \
   postgresql \
   openjdk-8-jre-headless \
+  libvips42 \
   python3 \
   python3-pip \
   python3-venv

@@ -164,6 +164,12 @@
   }
   .toolcall > summary::-webkit-details-marker { display: none; }
   .toolcall .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+  /* Collapsed one-line args preview, so a reader can follow what the
+     agent is doing without expanding each badge. */
+  .toolcall .preview {
+    font-weight: 400; max-width: 320px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
   .toolcall.running .dot { background: #f59e0b; animation: toolpulse 1s ease-in-out infinite; }
   .toolcall.ok .dot { background: #16a34a; }
   .toolcall.err .dot { background: #dc2626; }
@@ -400,6 +406,7 @@
       for (const s of steps) {
         if (s.kind === "toolResult") {
           const badge = makeToolBadge(s.toolName);
+          setBadgePreview(badge, s.toolArgs);
           if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
           badgeSection(badge, "result", s.content || "(empty)");
           if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
@@ -441,12 +448,37 @@
     const label = document.createElement("span");
     label.textContent = name || "tool";
     sum.appendChild(label);
+    const preview = document.createElement("span");
+    preview.className = "preview";
+    sum.appendChild(preview);
+    det._preview = preview;
     det.appendChild(sum);
     const body = document.createElement("div");
     body.className = "tbody";
     det.appendChild(body);
     det._body = body;
     return det;
+  }
+
+  // Compact one-line rendering of a call's JSON args for the collapsed
+  // summary: scalar fields as `key: value`, nested values elided. Falls
+  // back to the raw string (whitespace-collapsed) on non-JSON.
+  function argsPreview(args) {
+    if (!args) return "";
+    try {
+      const o = JSON.parse(args);
+      if (o && typeof o === "object" && !Array.isArray(o)) {
+        const parts = Object.entries(o).map(([k, v]) =>
+          `${k}: ${typeof v === "object" && v !== null ? "…" : String(v)}`);
+        if (parts.length) return parts.join(", ").slice(0, 400);
+      }
+    } catch (_) { /* not JSON — fall through */ }
+    return String(args).replace(/\s+/g, " ").slice(0, 400);
+  }
+
+  function setBadgePreview(badge, args) {
+    const p = argsPreview(args);
+    if (p && badge._preview) badge._preview.textContent = p;
   }
 
   function badgeSection(badge, tag, text) {
@@ -532,6 +564,7 @@
       appendBadge(msgEl, badge);
     }
     if (ev.phase === "started") {
+      setBadgePreview(badge, ev.args);
       if (ev.args) badgeSection(badge, "args", ev.args);
     } else if (ev.phase === "finished") {
       badgeSection(badge, "result", ev.result || "(empty)");
