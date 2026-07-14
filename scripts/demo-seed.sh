@@ -108,13 +108,22 @@ print(m[0] if m else 'gone')"
 }
 
 wait_ready() { # cookie_jar instance_id timeout_s label
-  local jar="$1" id="$2" timeout="${3:-60}" label="$4" i st
+  local jar="$1" id="$2" timeout="${3:-60}" label="$4" i st stuck=0
   for ((i=0; i<timeout; i++)); do
     st=$(inst_status "$jar" "$id")
     [ "$st" = ready ] && return 0
     # A reused instance may have been stopped/hibernated — kick it.
     if [ "$st" = stopped ] || [ "$st" = hibernated ]; then
       curl -sf -b "$jar" -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
+      stuck=0
+    elif [ "$st" = starting ]; then
+      # A grain that missed its supervisor readiness gate wedges at
+      # `starting` even if it finishes booting later. Give it half the
+      # budget, then stop+restart for a fresh gate.
+      stuck=$((stuck+1))
+      if [ "$stuck" -eq $((timeout/2)) ]; then
+        curl -sf -b "$jar" -X POST "$BASE/api/instances/$id/stop" >/dev/null 2>&1 || true
+      fi
     fi
     sleep 1
   done
@@ -243,7 +252,7 @@ print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_i
 GRANTED_DIGESTS=""
 if [ "${DEMO_HOST_TIER:-1}" = 1 ]; then
   ISOLATION=$(api "$BASE/api/admin/isolation")
-  for app_id in agent mealie photoprism basic-chat memos grist; do
+  for app_id in agent mealie photoprism basic-chat memos grist miniflux; do
     PKG=$(pkg_for "$app_id")
     [ -n "$PKG" ] || continue
     read -r DIGEST TIER <<EOF
@@ -267,10 +276,20 @@ EOF
     fi
   done
 
+  # A status flap is not proof: a flaky crun can reach 'ready' once and
+  # die on the next relaunch. Proof = ready AND answering HTTP AND still
+  # ready a beat later.
+  chat_proven() {
+    wait_ready "$COOKIES" "$CHAT_ID" 60 "agent chat (tier proof)" || return 1
+    api "$BASE/app/$CHAT_ID/api/tools" >/dev/null 2>&1 || return 1
+    sleep 5
+    [ "$(inst_status "$COOKIES" "$CHAT_ID")" = ready ]
+  }
+
   if [ -n "$GRANTED_DIGESTS" ]; then
     note "host tier: bouncing the agent cluster to prove the tier…"
     restart_parent_agent_cluster
-    if wait_ready "$COOKIES" "$CHAT_ID" 60 "agent chat (host tier)"; then
+    if chat_proven; then
       note "host tier: verified — demo grains run under crun/bwrap"
     else
       note "host tier: crun can't run on this host (hybrid cgroups?) — reverting to gVisor"
@@ -281,11 +300,22 @@ EOF
       done
       GRANTED_DIGESTS=""
       restart_parent_agent_cluster
-      wait_ready "$COOKIES" "$CHAT_ID" 90 "agent chat (gVisor fallback)" \
+      wait_ready "$COOKIES" "$CHAT_ID" 120 "agent chat (gVisor fallback)" \
         || die "agent cluster did not recover on gVisor"
       note "host tier: reverted — everything stays on the gVisor default"
     fi
   fi
+elif [ "${DEMO_HOST_TIER:-1}" = 0 ]; then
+  # Explicit opt-out: also clear any grants a previous run left behind,
+  # so DEMO_HOST_TIER=0 reliably means "everything on gVisor".
+  for d in $(api "$BASE/api/admin/isolation" | jq_py "
+d=json.load(sys.stdin)
+print(' '.join(p['contentDigest'] for p in d['packages'] if p.get('grantedTier') and p.get('contentDigest')))"); do
+    api -X POST -H 'content-type: application/json' \
+      --data "{\"contentDigest\":\"$d\"}" \
+      "$BASE/api/admin/isolation/revoke" >/dev/null \
+      && note "host tier: revoked stale grant ${d:0:16}…" || true
+  done
 fi
 
 # --- 1. family users --------------------------------------------------
@@ -657,6 +687,64 @@ print(f"  Budget table: {len(ROWS)} entries across 5 categories")
 PYEOF
 fi
 
+# --- 3d. Miniflux: the Family Feeds (the egress beat) -------------------
+# The catalog's egress demo: every feed poll rides the per-grain
+# forward proxy (host allowlist, SSRF block, a net.egress audit row per
+# connection). Adding a feed fetches it synchronously, so on a host
+# with no outbound reach each subscription degrades to a WARN — the
+# grain and the miniflux.v1 offer still land.
+MF_ID=""
+MF_PKG=$(pkg_for miniflux)
+if [ -z "$MF_PKG" ]; then
+  note "SKIP Miniflux: not in the catalog"
+elif [ ! -f "$ROOT/apps/miniflux/img.tar" ]; then
+  note "SKIP Miniflux: image not staged — run apps/miniflux/fetch.sh first"
+else
+  MF_ID=$(instance_of_app "$COOKIES" miniflux)
+  if [ -n "$MF_ID" ]; then
+    note "reusing existing Miniflux instance ($MF_ID)"
+  else
+    MF_ID=$(api -X POST -H 'content-type: application/json' \
+      --data '{"name":"Family Feeds"}' "$BASE/api/apps/$MF_PKG/launch" \
+      | jq_py "print(json.load(sys.stdin)['instanceId'])") \
+      || die "launch miniflux"
+    note "launched Family Feeds ($MF_ID)"
+  fi
+  wait_ready "$COOKIES" "$MF_ID" 120 "Family Feeds" || die "miniflux not ready"
+
+  share "$MF_ID" "$PARTNER_HANDLE" '["read","write"]' "Family Feeds"
+
+  MF_URL=$(grain_base "$MF_ID")
+  NFEEDS=$(curl -s -b "$COOKIES" "${MF_URL}v1/feeds" \
+    | jq_py "print(len(json.load(sys.stdin)))" 2>/dev/null || echo 0)
+  if [ "${NFEEDS:-0}" != "0" ]; then
+    note "Family Feeds already seeded ($NFEEDS feeds) — skipping"
+  else
+    CAT_ID=$(curl -s -b "$COOKIES" "${MF_URL}v1/categories" \
+      | jq_py "print(json.load(sys.stdin)[0]['id'])" 2>/dev/null || echo 1)
+    add_feed() { # feed_url
+      if curl -sf -b "$COOKIES" -X POST -H 'content-type: application/json' \
+          --data "{\"feed_url\":\"$1\",\"category_id\":$CAT_ID}" \
+          "${MF_URL}v1/feeds" >/dev/null; then
+        note "  subscribed: $1"
+      # Dev-env fallback: behind a TLS-intercepting egress proxy (e.g. a
+      # sandboxed CI box) the fetch reaches the host but fails cert
+      # verification. Per-feed opt-out, strict-first — real deployments
+      # never hit this branch.
+      elif curl -sf -b "$COOKIES" -X POST -H 'content-type: application/json' \
+          --data "{\"feed_url\":\"$1\",\"category_id\":$CAT_ID,\"allow_self_signed_certificates\":true}" \
+          "${MF_URL}v1/feeds" >/dev/null; then
+        note "  subscribed (lax TLS — intercepting proxy?): $1"
+      else
+        note "  WARN: could not subscribe $1 (no outbound reach?)"
+      fi
+    }
+    add_feed "https://xkcd.com/atom.xml"
+    add_feed "https://smittenkitchen.com/feed/"
+    add_feed "https://www.nasa.gov/feed/"
+  fi
+fi
+
 # --- 4. offers: give TARS its hands -----------------------------------
 offer() { # jar target source label rights_json_or_empty
   local jar="$1" target="$2" source="$3" label="$4" rights="$5" body
@@ -688,6 +776,11 @@ if [ -n "$GRIST_ID" ]; then
   offer "$COOKIES" "$CHAT_ID" "$GRIST_ID" budget "" \
     && note "offered grist.v1 -> TARS (label: budget)" \
     || note "WARN: grist offer into TARS failed"
+fi
+if [ -n "$MF_ID" ]; then
+  offer "$COOKIES" "$CHAT_ID" "$MF_ID" feeds "" \
+    && note "offered miniflux.v1 -> TARS (label: feeds)" \
+    || note "WARN: miniflux offer into TARS failed"
 fi
 
 # --- 5. shares: the family lattice ------------------------------------
@@ -809,6 +902,7 @@ EOF
 [ -n "$PP_ID" ]     && echo "    Family Photos     $BASE/app/$PP_ID/   (photoprism.v1 -> TARS)"
 [ -n "$MEMOS_ID" ]  && echo "    Family Board      $BASE/app/$MEMOS_ID/   (memos.v1 -> TARS)"
 [ -n "$GRIST_ID" ]  && echo "    Family Budget     $BASE/app/$GRIST_ID/   (grist.v1 -> TARS)"
+[ -n "$MF_ID" ]     && echo "    Family Feeds      $BASE/app/$MF_ID/   (miniflux.v1 -> TARS, egress via proxy)"
 echo "    TARS              $BASE/app/$CHAT_ID/"
 [ -n "$KID_CHAT" ]  && echo "    CASE (kid)        $BASE/app/$KID_CHAT/"
 [ -n "$GRANDMA_URL" ] && cat <<EOF
@@ -826,6 +920,8 @@ cat <<EOF
        carpool is us this week" — notes attribute to @tars
     2d TARS: "How much have we spent eating out this month?" (it can
        query the Budget sheet) / "Add the \$84 Costco run"
+    2e TARS: "Anything good in the feeds this morning?" — then show
+       the net.egress audit rows the feed polls left behind
     3  TARS: "Make an album of the lake weekend" — then send the link
     4  shell -> capabilities: sever TARS's photos grant, ask again
     5  CASE: try "add candy to the grocery list" (read-only refusal),

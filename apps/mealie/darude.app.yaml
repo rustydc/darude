@@ -97,8 +97,12 @@ template: template
 # Fallback for a template-less install (dev tree before build.sh): the
 # cold first boot runs the ~35s migration chain, past the default 30s
 # readiness window. Verified live. Harmless when the template exists —
-# a clone boots in seconds regardless.
-ready_secs: 120
+# a clone boots in seconds regardless. 240 not 120: a template WAKE
+# under gVisor on a cold-cache host was observed at ~125s (Python app +
+# Caddy + Alembic re-check), a whisker past the old gate — and a grain
+# that misses the gate sticks at `starting` even though it finishes
+# booting moments later.
+ready_secs: 240
 
 api: mealie.v1
 

@@ -108,12 +108,16 @@ Quick cuts, no narration, just the args-preview badges streaming:
 > `grist.v1 sql` against the Budget sheet and answers with a number.
 > **"Add the $84 Costco run to the budget."** — `addRecords`; the row
 > appears in the Grist UI.
+> **"Anything good in the feeds this morning?"** — TARS reads the
+> Miniflux grain (`listEntries`); xkcd gets its two seconds.
 
-Two more apps, zero new concepts — same offers, same audit rows, and
-the board post attributes to **@tars** because the agent is a real
+More apps, zero new concepts — same offers, same audit rows, and the
+board post attributes to **@tars** because the agent is a real
 principal. (Memos is patched to trust the proxy's identity header, so
 every note on the board carries its true author — the kid's note says
-the kid wrote it.)
+the kid wrote it.) The feeds grain quietly sets up Beat 4: it's the
+catalog's egress demo, so by the time the audit log is on screen it's
+full of `net.egress` rows from feed polls.
 
 ### Beat 3 (1:20–1:50) — Grandma (the sharing beat)
 
@@ -138,7 +142,11 @@ authority visible as a subtree under the parent's own root cap ("only
 humans are roots of authority" is a *structural* rule, not a policy).
 Open the **audit log**: every `mealie.v1.addRecipeToList`, every
 `photoprism.v1.searchPhotos` the agent made, attributed to the agent's
-handle, right next to the humans' actions.
+handle, right next to the humans' actions — and between them, the
+`net.egress` rows from the feeds grain's polls, because outbound
+network is a held capability that audits like any other. "The server
+knows every host this thing dialed. It never saw the plaintext — a
+CONNECT is a blind tunnel — but nothing leaves this box unlogged."
 
 Then, on camera, **click sever** on the agent's Photos capability. Back
 in chat: "add another photo to Grandma's album" → the agent gets a
@@ -201,11 +209,14 @@ Ordered by demo-criticality:
    lake-weekend placeholders, indexed), Family Board (Memos: four
    notes seeded through each member's own session, so authorship is
    real), Family Budget (Grist: a Budget table with ten July
-   entries), all four caps offered into TARS, family shares (kid's
-   Mealie share is READ-ONLY), the kid's own budget-capped agent
-   bound to `@case` with an attenuated read-only `mealie.v1`, and
-   Grandma's anonymous share link. Run `dev-setup.sh -y`, then
-   `demo-seed.sh`.
+   entries), Family Feeds (Miniflux: xkcd + Smitten Kitchen + NASA,
+   each poll a `net.egress` audit row; a lax-TLS per-feed fallback
+   kicks in only behind TLS-intercepting dev proxies), all five caps
+   offered into TARS — 8 caps / 60 tools with search+fetch+code —
+   family shares (kid's Mealie share is READ-ONLY), the kid's own
+   budget-capped agent bound to `@case` with an attenuated read-only
+   `mealie.v1`, and Grandma's anonymous share link. Run
+   `dev-setup.sh -y`, then `demo-seed.sh`.
 2. **Dry-run the two cap offers** (`mealie.v1`/`photoprism.v1` →
    agent chat via `accept_cap.v1`) with a real provider key — the
    whole delight section rides on the model picking these tools up
