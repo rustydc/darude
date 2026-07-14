@@ -103,9 +103,12 @@ First-party grains (`platformd-rs/crates/apps/`):
   The provider pattern pointed at the user's house: base URL +
   long-lived access token entered via the grain's web UI, held in
   private state, every call an audited egress hop. `homeassistant.v1`
-  gives agents states/areas/services reads, durable state-change
-  watches (cursor-polled from `/api/states`), and — behind `write` —
-  `callService`, HA's single mutating verb. A LAN instance needs an
+  gives agents states/areas reads (with context-lean options —
+  attribute-omitting surveys, template render for HA-side
+  aggregation), per-service signatures for correct payloads, history
+  for diagnostics, durable state-change watches (cursor-polled from
+  `/api/states`), and — behind `write` — `callService`, HA's single
+  mutating verb. A LAN instance needs an
   **admin private-egress grant** (`docs/private-egress.md`): manifests
   can never open private ranges — installing an app must not open the
   LAN — so an admin authorizes the one grain to reach the one IP

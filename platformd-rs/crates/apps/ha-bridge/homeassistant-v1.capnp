@@ -12,7 +12,8 @@
 # (llm-openai-provider), pointed at the user's house.
 #
 # Wire model: what a cap can do is frozen from the session's rights at
-# handshake. Reads (states, areas, services, changes) need `read`;
+# handshake. Reads (states, areas, service catalog + signatures,
+# history, template render, change drains/watches) need `read`;
 # `callService` — HA's single mutating verb, through which every
 # light/scene/script/automation action funnels — needs `write` (or
 # `owner`). A `read` grant is a genuinely look-don't-touch view of the
@@ -39,12 +40,29 @@ interface HomeassistantV1 {
 
   # Service catalog (GET /api/services): every callable domain/service
   # pair, e.g. ("light", "turn_on"). The discovery surface for
-  # callService.
+  # callService — names only, so pair it with describeService before
+  # calling anything whose data payload you don't already know.
   listServices @2 () -> (domains :List(ServiceDomain));
+
+  # One service's full signature: its description plus the field schema
+  # HA publishes (name, description, required, example, selector), as
+  # raw JSON. This is what lets an agent build a correct callService
+  # data payload instead of guessing key names — fetch the one service
+  # it's about to call, right-sized for the model's context, rather
+  # than dragging every service's schema through listServices. Errors
+  # "not found" for an unknown domain/service.
+  describeService @7 (domain :Text, service :Text)
+    -> (description :Text, fieldsJson :Text);
 
   # Entity states with attributes, optionally filtered. All filters
   # are ANDed; an empty query returns everything (capped).
   getStates @3 (req :StateQuery) -> (resp :StateList);
+
+  # Historical state timeline (GET /api/history/period) — the
+  # diagnostic read: "when did the door last open?", "why is the
+  # hallway cold?", "summarize overnight". Read-gated. Specify
+  # entityIds — an unfiltered house-wide history is enormous.
+  history @8 (req :HistoryQuery) -> (resp :HistoryResponse);
 
   # Idempotent drain: entities updated since a cursor (last_updated
   # millis), oldest-first. The Sink calls this after a `watch`
@@ -60,6 +78,15 @@ interface HomeassistantV1 {
   # watch just the motion sensors without being woken by every
   # thermostat tick. Returns a `Watch` to stop.
   watch @5 (req :WatchRequest) -> (watch :Watch);
+
+  # Render a Home Assistant Jinja template (POST /api/template) and
+  # return the text result. Read-gated: HA templates are side-effect
+  # free (they read states/attributes, they can't call services), so
+  # this is a pure read that pushes aggregation to HA — "how many
+  # windows are open" comes back as one token instead of 200 states.
+  # A read cap can already see every state, so this widens context
+  # economy, not authority.
+  renderTemplate @9 (template :Text) -> (result :Text);
 
   # === Writes ===
 
@@ -105,6 +132,12 @@ interface HomeassistantV1 {
     area @2 :Text;
     # Max states returned. 0 = bridge default (500), capped at 2000.
     limit @3 :UInt32;
+    # Drop attributesJson (return "{}"): entity attributes are
+    # unbounded — media artwork, whole weather forecasts — and a
+    # full-house survey floods the model's context. Set this for the
+    # cheap "what exists / what's its state" pass, then getStates the
+    # handful you care about with attributes.
+    omitAttributes @4 :Bool;
   }
 
   struct EntityState {
@@ -190,5 +223,41 @@ interface HomeassistantV1 {
     # States HA reports were changed by the call. Empty doesn't mean
     # "no effect" — some services report nothing.
     changed @0 :List(EntityState);
+  }
+
+  struct HistoryQuery {
+    # Entities to fetch. Empty = every entity — allowed by HA but
+    # enormous; specify unless you truly want the whole house.
+    entityIds @0 :List(Text);
+    # Window bounds (unix millis). 0 start = HA's default (1 hour ago);
+    # 0 end = now.
+    startMillis @1 :Int64;
+    endMillis @2 :Int64;
+    # HA `minimal_response`: after each entity's first point, emit only
+    # state + timestamp (no attributes) for unchanged-attribute points.
+    # The context-lean default for "when did X change" questions.
+    minimalResponse @3 :Bool;
+    # HA `significant_changes_only`: collapse runs of insignificant
+    # updates (per HA's own per-domain heuristic). Fewer points, still
+    # the meaningful transitions.
+    significantChangesOnly @4 :Bool;
+  }
+
+  struct HistoryResponse {
+    # One timeline per entity, in the order HA returned them.
+    series @0 :List(EntityHistory);
+  }
+
+  struct EntityHistory {
+    entityId @0 :Text;
+    points @1 :List(HistoryPoint);
+  }
+
+  struct HistoryPoint {
+    state @0 :Text;
+    atMillis @1 :Int64;       # last_changed (unix millis)
+    # Attributes at this point, raw JSON. "{}" for the trimmed points
+    # under minimalResponse (HA sends attributes only on changes).
+    attributesJson @2 :Text;
   }
 }

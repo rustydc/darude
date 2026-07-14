@@ -245,6 +245,159 @@ impl HaClient {
                 ))
             })
     }
+
+    /// One service's published signature from GET /api/services:
+    /// (description, fields-as-JSON). HA nests services under their
+    /// domain: `[{domain, services: {name: {description, fields, …}}}]`.
+    pub async fn describe_service(
+        &self,
+        domain: &str,
+        service: &str,
+    ) -> Result<(String, String), capnp::Error> {
+        check_service_name(domain)?;
+        check_service_name(service)?;
+        let raw: Vec<Value> = self.get_json("/api/services").await?;
+        let obj = raw
+            .iter()
+            .find(|d| d.get("domain").and_then(Value::as_str) == Some(domain))
+            .and_then(|d| d.get("services"))
+            .and_then(|s| s.get(service))
+            .ok_or_else(|| {
+                capnp::Error::failed(format!(
+                    "homeassistant.v1: no service {domain}.{service}"
+                ))
+            })?;
+        let description =
+            obj.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+        // `fields` is the per-argument schema (name/description/required/
+        // example/selector); pass it through verbatim so the agent sees
+        // exactly what HA documents.
+        let fields = obj.get("fields").cloned().unwrap_or_else(|| json!({}));
+        Ok((description, fields.to_string()))
+    }
+
+    /// Render a Jinja template through POST /api/template. Side-effect
+    /// free (HA templates read state, they can't call services), so
+    /// this stays a read.
+    pub async fn render_template(&self, template: &str) -> Result<String, capnp::Error> {
+        let (base, token) = self.base_and_token()?;
+        self.http
+            .post(format!("{base}/api/template"))
+            .bearer_auth(&token)
+            .json(&json!({ "template": template }))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| capnp::Error::failed(format!("home assistant render: {e}")))?
+            .text()
+            .await
+            .map_err(|e| capnp::Error::failed(format!("home assistant render body: {e}")))
+    }
+
+    /// Historical timelines from GET /api/history/period. `start`/`end`
+    /// are unix millis (0 = HA default start / now). Returns one
+    /// (entity_id, points) series per entity.
+    pub async fn history(
+        &self,
+        entity_ids: &[String],
+        start: i64,
+        end: i64,
+        minimal_response: bool,
+        significant_changes_only: bool,
+    ) -> Result<Vec<HistorySeries>, capnp::Error> {
+        let (base, token) = self.base_and_token()?;
+        // Start is a path segment; omit it (HA defaults to 1h ago) when
+        // unset. format_rfc3339_millis emits a 'Z' suffix, so no '+'
+        // to percent-encode in the path.
+        let path = if start > 0 {
+            format!("/api/history/period/{}", format_rfc3339_millis(start))
+        } else {
+            "/api/history/period".to_string()
+        };
+        let mut req = self.http.get(format!("{base}{path}")).bearer_auth(&token);
+        // reqwest percent-encodes query values, so the timestamp colons
+        // and the comma-joined ids are escaped correctly.
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if !entity_ids.is_empty() {
+            query.push(("filter_entity_id", entity_ids.join(",")));
+        }
+        if end > 0 {
+            query.push(("end_time", format_rfc3339_millis(end)));
+        }
+        // Valueless flags: HA treats presence as true.
+        if minimal_response {
+            query.push(("minimal_response", String::new()));
+        }
+        if significant_changes_only {
+            query.push(("significant_changes_only", String::new()));
+        }
+        if !query.is_empty() {
+            req = req.query(&query);
+        }
+        let raw: Vec<Vec<Value>> = req
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| capnp::Error::failed(format!("home assistant history: {e}")))?
+            .json()
+            .await
+            .map_err(|e| capnp::Error::failed(format!("home assistant history parse: {e}")))?;
+        Ok(parse_history(raw))
+    }
+}
+
+/// One entity's history timeline.
+pub struct HistorySeries {
+    pub entity_id: String,
+    pub points: Vec<HistoryPoint>,
+}
+
+pub struct HistoryPoint {
+    pub state: String,
+    pub at: i64,
+    /// Attributes JSON; "{}" for HA's trimmed points (minimal_response
+    /// emits attributes only on the first point + attribute changes).
+    pub attributes_json: String,
+}
+
+/// Pure core of `history`: HA returns a list of per-entity lists; each
+/// element is a state snapshot. The first element of each list carries
+/// `entity_id` + full attributes; trimmed elements (minimal_response)
+/// carry only `state` + `last_changed`. Deletes/empties are dropped.
+pub fn parse_history(raw: Vec<Vec<Value>>) -> Vec<HistorySeries> {
+    raw.into_iter()
+        .filter_map(|series| {
+            let entity_id = series
+                .iter()
+                .find_map(|p| p.get("entity_id").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            if entity_id.is_empty() {
+                return None;
+            }
+            let points = series
+                .into_iter()
+                .map(|p| {
+                    let state =
+                        p.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+                    // HA uses last_changed on history points; fall back
+                    // to last_updated if a build differs.
+                    let at = p
+                        .get("last_changed")
+                        .or_else(|| p.get("last_updated"))
+                        .and_then(Value::as_str)
+                        .map(parse_rfc3339_millis)
+                        .unwrap_or(0);
+                    let attributes_json = match p.get("attributes") {
+                        Some(a) if !a.is_null() => a.to_string(),
+                        _ => "{}".to_string(),
+                    };
+                    HistoryPoint { state, at, attributes_json }
+                })
+                .collect();
+            Some(HistorySeries { entity_id, points })
+        })
+        .collect()
 }
 
 /// Service/domain names are HA slugs; refusing anything else keeps a
@@ -326,6 +479,30 @@ pub fn parse_changes(
     kept.truncate(limit as usize);
     let next = kept.last().map(|c| c.at).unwrap_or(since);
     (kept, next)
+}
+
+/// Unix millis -> RFC3339 UTC ("2026-07-14T01:23:45Z"), for the history
+/// window bounds HA expects in the request URL. The 'Z' suffix keeps
+/// the string free of the '+' that would need percent-encoding in a
+/// path segment. Sub-second precision is dropped — a history window
+/// boundary doesn't need it. Inverse of parse_rfc3339_millis.
+pub fn format_rfc3339_millis(millis: i64) -> String {
+    let mut days = millis.div_euclid(86_400_000);
+    let secs_of_day = millis.rem_euclid(86_400_000) / 1000;
+    let (hour, min, sec) = (secs_of_day / 3600, (secs_of_day % 3600) / 60, secs_of_day % 60);
+    // civil_from_days (Howard Hinnant), the inverse of the days-from-
+    // civil used in parsing.
+    days += 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = days - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = year + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// RFC3339 -> unix millis, zero on garbage. HA timestamps carry
@@ -421,6 +598,63 @@ mod tests {
         let a = parse_rfc3339_millis("2026-07-14T10:00:00.250+00:00");
         let b = parse_rfc3339_millis("2026-07-14T10:00:00.750+00:00");
         assert!(b > a);
+    }
+
+    #[test]
+    fn format_rfc3339_round_trips() {
+        // Second-granular: format then parse is identity at the second.
+        for s in [
+            "1970-01-01T00:00:00Z",
+            "2026-07-14T10:00:00Z",
+            "2000-02-29T23:59:59Z", // leap day
+            "2026-12-31T00:00:00Z",
+        ] {
+            let millis = parse_rfc3339_millis(s);
+            assert_eq!(format_rfc3339_millis(millis), s, "round-trip {s}");
+        }
+        // Sub-second input is truncated (window bounds don't need it).
+        assert_eq!(
+            format_rfc3339_millis(parse_rfc3339_millis("2026-07-14T10:00:00.750Z")),
+            "2026-07-14T10:00:00Z"
+        );
+        // The URL form carries no '+' to percent-encode in a path.
+        assert!(!format_rfc3339_millis(1_800_000_000_000).contains('+'));
+    }
+
+    #[test]
+    fn parse_history_extracts_series_and_trims() {
+        // HA shape: a list per entity; first point has entity_id +
+        // attributes, trimmed points (minimal_response) carry only
+        // state + last_changed.
+        let raw = serde_json::from_str::<Vec<Vec<serde_json::Value>>>(
+            r#"[
+              [
+                {"entity_id":"binary_sensor.door","state":"off",
+                 "last_changed":"2026-07-14T09:00:00Z",
+                 "attributes":{"friendly_name":"Front Door"}},
+                {"state":"on","last_changed":"2026-07-14T09:05:00Z"}
+              ],
+              [
+                {"entity_id":"sensor.temp","state":"21.0",
+                 "last_changed":"2026-07-14T09:00:00Z","attributes":{}}
+              ],
+              []
+            ]"#,
+        )
+        .unwrap();
+        let series = parse_history(raw);
+        // Empty inner list dropped; two series kept.
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].entity_id, "binary_sensor.door");
+        assert_eq!(series[0].points.len(), 2);
+        assert_eq!(series[0].points[0].state, "off");
+        assert_eq!(series[0].points[0].at, parse_rfc3339_millis("2026-07-14T09:00:00Z"));
+        // First point keeps attributes…
+        assert!(series[0].points[0].attributes_json.contains("Front Door"));
+        // …trimmed point has none.
+        assert_eq!(series[0].points[1].state, "on");
+        assert_eq!(series[0].points[1].attributes_json, "{}");
+        assert_eq!(series[1].entity_id, "sensor.temp");
     }
 
     #[test]

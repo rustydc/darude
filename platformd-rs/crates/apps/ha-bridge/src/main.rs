@@ -76,11 +76,14 @@ impl HaBridge {
     }
 }
 
-fn write_state(src: &HaState, mut dest: homeassistant_v1::entity_state::Builder) {
+fn write_state(src: &HaState, omit_attributes: bool, mut dest: homeassistant_v1::entity_state::Builder) {
     dest.set_entity_id(&src.entity_id);
     dest.set_state(&src.state);
     dest.set_friendly_name(src.friendly_name());
-    dest.set_attributes_json(&src.attributes.to_string());
+    // friendlyName is lifted out separately, so omitting attributes
+    // still leaves the human label — only the unbounded blob is dropped.
+    let attrs = if omit_attributes { "{}".to_string() } else { src.attributes.to_string() };
+    dest.set_attributes_json(&attrs);
     dest.set_last_changed_millis(src.last_changed_millis());
     dest.set_last_updated_millis(src.last_updated_millis());
 }
@@ -164,7 +167,7 @@ impl homeassistant_v1::Server for HaBridge {
         params: homeassistant_v1::GetStatesParams,
         mut results: homeassistant_v1::GetStatesResults,
     ) -> Promise<(), capnp::Error> {
-        let (filter, area, limit) = pry!((|| {
+        let (filter, area, limit, omit_attrs) = pry!((|| {
             let req = params.get()?.get_req()?;
             let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, false)?;
             let area = req.get_area()?.to_str()?.to_string();
@@ -172,7 +175,7 @@ impl homeassistant_v1::Server for HaBridge {
                 0 => DEFAULT_STATES_LIMIT,
                 n => n.min(HARD_STATES_LIMIT),
             };
-            Ok::<_, capnp::Error>((filter, area, limit))
+            Ok::<_, capnp::Error>((filter, area, limit, req.get_omit_attributes()))
         })());
         let client = self.client.clone();
         Promise::from_future(async move {
@@ -197,7 +200,7 @@ impl homeassistant_v1::Server for HaBridge {
             out.set_truncated(truncated);
             let mut list = out.init_states(states.len() as u32);
             for (i, s) in states.iter().enumerate() {
-                write_state(s, list.reborrow().get(i as u32));
+                write_state(s, omit_attrs, list.reborrow().get(i as u32));
             }
             Ok(())
         })
@@ -231,7 +234,7 @@ impl homeassistant_v1::Server for HaBridge {
                     } else {
                         homeassistant_v1::EventKind::AttributesChanged
                     });
-                    write_state(&c.state, b.init_state());
+                    write_state(&c.state, false, b.init_state());
                 }
             }
             out.set_next_cursor(next);
@@ -298,8 +301,85 @@ impl homeassistant_v1::Server for HaBridge {
             let changed = client.call_service(&domain, &service, &entity_ids, data).await?;
             let mut out = results.get().init_resp().init_changed(changed.len() as u32);
             for (i, s) in changed.iter().enumerate() {
-                write_state(s, out.reborrow().get(i as u32));
+                write_state(s, false, out.reborrow().get(i as u32));
             }
+            Ok(())
+        })
+    }
+
+    fn describe_service(
+        &mut self,
+        params: homeassistant_v1::DescribeServiceParams,
+        mut results: homeassistant_v1::DescribeServiceResults,
+    ) -> Promise<(), capnp::Error> {
+        let (domain, service) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_domain()?.to_str()?.to_string(),
+                p.get_service()?.to_str()?.to_string(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let (description, fields_json) = client.describe_service(&domain, &service).await?;
+            let mut out = results.get();
+            out.set_description(&description);
+            out.set_fields_json(&fields_json);
+            Ok(())
+        })
+    }
+
+    fn history(
+        &mut self,
+        params: homeassistant_v1::HistoryParams,
+        mut results: homeassistant_v1::HistoryResults,
+    ) -> Promise<(), capnp::Error> {
+        let (entity_ids, start, end, minimal, significant) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let ids = req.get_entity_ids()?;
+            let mut entity_ids = Vec::with_capacity(ids.len() as usize);
+            for id in ids.iter() {
+                entity_ids.push(id?.to_str()?.to_string());
+            }
+            Ok::<_, capnp::Error>((
+                entity_ids,
+                req.get_start_millis(),
+                req.get_end_millis(),
+                req.get_minimal_response(),
+                req.get_significant_changes_only(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let series = client
+                .history(&entity_ids, start, end, minimal, significant)
+                .await?;
+            let mut list = results.get().init_resp().init_series(series.len() as u32);
+            for (i, s) in series.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_entity_id(&s.entity_id);
+                let mut points = b.init_points(s.points.len() as u32);
+                for (j, p) in s.points.iter().enumerate() {
+                    let mut pb = points.reborrow().get(j as u32);
+                    pb.set_state(&p.state);
+                    pb.set_at_millis(p.at);
+                    pb.set_attributes_json(&p.attributes_json);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn render_template(
+        &mut self,
+        params: homeassistant_v1::RenderTemplateParams,
+        mut results: homeassistant_v1::RenderTemplateResults,
+    ) -> Promise<(), capnp::Error> {
+        let template = pry!(pry!(pry!(params.get()).get_template()).to_str()).to_string();
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let result = client.render_template(&template).await?;
+            results.get().set_result(&result);
             Ok(())
         })
     }
