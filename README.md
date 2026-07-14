@@ -252,7 +252,12 @@ the gVisor tier and receive their authority as bound caps):
   agent's share (sever the share, the delivery dies) and attributed to
   the agent's handle — actor and authority are finally distinct in the
   audit trail. Unbinding sweeps everything delivered through the
-  binding; the grain keeps only its own bindings.
+  binding; the grain keeps only its own bindings. The grain also
+  *knows* its persona: the proxy injects `X-Darude-Acts-As` /
+  `X-Darude-Acts-As-Name` (re-resolved per request from the live
+  acts-as cap, so unbind drops it immediately) — presentation only,
+  which is how an embodied chat's assistant bubbles wear the agent's
+  name and avatar; authority still rides the capability layer.
 - **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
   capability; each redemption creates a child cap parented to the token,
   so revoking one recipient and revoking the whole link are both single

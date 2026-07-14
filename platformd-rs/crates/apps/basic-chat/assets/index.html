@@ -318,6 +318,11 @@
   });
   let myDisplayName = "you";
   let myUserId = "";
+  // The grain's persona: set when this chat is bound to an agent
+  // ("acts as"). Assistant bubbles then wear the agent's name and its
+  // by-handle avatar instead of the bare "assistant" role.
+  let actsAs = null;      // agent handle, e.g. "tars"
+  let actsAsName = null;  // agent display name, e.g. "TARS"
   let evtSource = null;
 
   async function loadWhoami() {
@@ -326,6 +331,8 @@
       const u = await r.json();
       myDisplayName = u.displayName || "you";
       myUserId = u.userId || "";
+      actsAs = u.actsAs || null;
+      actsAsName = u.actsAsName || null;
       who.textContent = `${u.displayName} (@${u.username}) · perms: ${u.permissions.join(",") || "—"}`;
       // Read-only viewers should know they can't post.
       if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
@@ -382,9 +389,12 @@
 
   // The label shown above a message: a user message is attributed to
   // its author's display name (this is a shared, multi-user chat);
-  // assistant/system keep their role.
+  // system keeps its role; assistant wears the agent's name when the
+  // grain is embodied ("acts as").
   function roleLabel(role, author) {
-    return role === "user" ? (author || "user") : role;
+    if (role === "user") return author || "user";
+    if (role === "assistant" && actsAsName) return actsAsName;
+    return role;
   }
 
   async function refreshLog() {
@@ -703,6 +713,17 @@
       img.className = "avatar";
       img.alt = "";
       img.src = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
+      roleEl.appendChild(img);
+    }
+    // Embodied chats put the agent's face on assistant bubbles — the
+    // by-handle flavor of the same platform-served path (the persona is
+    // grain-level, so the CURRENT embodiment is the right lens even for
+    // history). Not embodied → the bare role label, as before.
+    if (role === "assistant" && actsAs) {
+      const img = document.createElement("img");
+      img.className = "avatar";
+      img.alt = "";
+      img.src = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
       roleEl.appendChild(img);
     }
     const nameEl = document.createElement("span");

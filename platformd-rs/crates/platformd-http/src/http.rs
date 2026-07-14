@@ -700,6 +700,44 @@ async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: Head
     json(StatusCode::OK, sanitize_user(&user, None))
 }
 
+/// Inject the grain's PERSONA into an outbound proxy request: when the
+/// instance is bound to an agent ("acts as" — a live `acts-as` broker
+/// cap), the grain learns who it speaks as through the same header
+/// channel that carries the caller's identity:
+///
+///   X-Darude-Acts-As:       the agent's handle (e.g. `tars`)
+///   X-Darude-Acts-As-Name:  the agent's display name
+///
+/// Both are absent when the grain isn't embodied. Re-resolved per
+/// request — exactly like the access check — so unbind, suspend, or a
+/// sever of the acts-as cap drops the persona on the very next
+/// request. Grains use it for presentation (an assistant bubble that
+/// wears the agent's face via /_darude/avatar/by-handle/); authority
+/// and audit attribution ride the capability layer, never this header.
+fn inject_acts_as_headers(
+    state: &AppState,
+    instance_id: &str,
+    out: &mut axum::http::HeaderMap,
+) {
+    let Ok(Some((agent_id, _cap_id))) = darude_platformd_lib::users::agent_for_grain(
+        &state.broker,
+        &state.db,
+        instance_id,
+    ) else {
+        return;
+    };
+    let Ok(Some(agent)) = darude_platformd_lib::users::get_user_by_id(&state.db, &agent_id)
+    else {
+        return;
+    };
+    if let Ok(v) = agent.handle.parse() {
+        out.insert("x-darude-acts-as", v);
+    }
+    if let Ok(v) = agent.display_name.parse() {
+        out.insert("x-darude-acts-as-name", v);
+    }
+}
+
 /// PUT /api/service-accounts/:id/avatar — give an agent a face. An agent
 /// can never log in, so /api/me/avatar can't reach it; the agent's OWNER
 /// (or an admin) sets it here. Everything downstream needs no wiring: the
@@ -971,6 +1009,7 @@ async fn route_app_proxy(
     // not a bare `owner` token every grain has to expand itself.
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    inject_acts_as_headers(&state, &instance_id, &mut out_headers);
     let path_and_query = format!(
         "/{}{}",
         rest,
@@ -3439,6 +3478,7 @@ async fn route_grain_subdomain(
             out_headers.insert("x-darude-share-tag", v);
         }
     }
+    inject_acts_as_headers(&state, &entry.instance_id, &mut out_headers);
     let path_and_query = format!(
         "{}{}",
         req.uri().path(),
