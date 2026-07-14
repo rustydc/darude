@@ -107,8 +107,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   attribute-omitting surveys, template render for HA-side
   aggregation), per-service signatures for correct payloads, history
   for diagnostics, durable state-change watches (cursor-polled from
-  `/api/states`), and — behind `write` — `callService`, HA's single
-  mutating verb. A LAN instance needs an
+  `/api/states`), and — behind `write` — `callService` plus
+  `writeConfig`/`deleteConfig`, so an agent can author its own HA
+  automations/scripts/scenes (HA's config REST API), not just drive
+  devices. A LAN instance needs an
   **admin private-egress grant** (`docs/private-egress.md`): manifests
   can never open private ranges — installing an app must not open the
   LAN — so an admin authorizes the one grain to reach the one IP

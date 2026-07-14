@@ -294,6 +294,74 @@ impl HaClient {
             .map_err(|e| capnp::Error::failed(format!("home assistant render body: {e}")))
     }
 
+    /// Read one stored config item (GET /api/config/<kind>/config/<id>)
+    /// — an automation/script/scene definition as raw JSON.
+    pub async fn read_config(&self, kind: &str, object_id: &str) -> Result<String, capnp::Error> {
+        check_slug(kind, "config kind")?;
+        check_slug(object_id, "object id")?;
+        let (base, token) = self.base_and_token()?;
+        self.http
+            .get(format!("{base}/api/config/{kind}/config/{object_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| capnp::Error::failed(format!("home assistant read {kind}/{object_id}: {e}")))?
+            .text()
+            .await
+            .map_err(|e| {
+                capnp::Error::failed(format!("home assistant read {kind}/{object_id} body: {e}"))
+            })
+    }
+
+    /// Create or replace a stored config item (POST). `config_json` is
+    /// the full definition object HA's editor would submit.
+    pub async fn write_config(
+        &self,
+        kind: &str,
+        object_id: &str,
+        config_json: &str,
+    ) -> Result<(), capnp::Error> {
+        check_slug(kind, "config kind")?;
+        check_slug(object_id, "object id")?;
+        // Must be a JSON object — HA's config endpoint expects the
+        // definition object as the body, not a bare value or array.
+        let body: Value = serde_json::from_str(config_json)
+            .map_err(|e| capnp::Error::failed(format!("configJson: {e}")))?;
+        if !body.is_object() {
+            return Err(capnp::Error::failed("configJson must be a JSON object".into()));
+        }
+        let (base, token) = self.base_and_token()?;
+        self.http
+            .post(format!("{base}/api/config/{kind}/config/{object_id}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| {
+                capnp::Error::failed(format!("home assistant write {kind}/{object_id}: {e}"))
+            })?;
+        Ok(())
+    }
+
+    /// Delete a stored config item (DELETE /api/config/<kind>/config/<id>).
+    pub async fn delete_config(&self, kind: &str, object_id: &str) -> Result<(), capnp::Error> {
+        check_slug(kind, "config kind")?;
+        check_slug(object_id, "object id")?;
+        let (base, token) = self.base_and_token()?;
+        self.http
+            .delete(format!("{base}/api/config/{kind}/config/{object_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| {
+                capnp::Error::failed(format!("home assistant delete {kind}/{object_id}: {e}"))
+            })?;
+        Ok(())
+    }
+
     /// Historical timelines from GET /api/history/period. `start`/`end`
     /// are unix millis (0 = HA default start / now). Returns one
     /// (entity_id, points) series per entity.
@@ -400,17 +468,23 @@ pub fn parse_history(raw: Vec<Vec<Value>>) -> Vec<HistorySeries> {
         .collect()
 }
 
-/// Service/domain names are HA slugs; refusing anything else keeps a
-/// capnp caller from steering the path ("light/../..").
-fn check_service_name(s: &str) -> Result<(), capnp::Error> {
+/// HA identifiers embedded in a request path (service/domain names,
+/// config kinds, object ids) are slugs — lowercase, digits, underscore.
+/// Refusing anything else keeps a capnp caller from steering the path
+/// ("light/../..", "automation/config/../secrets").
+fn check_slug(s: &str, what: &str) -> Result<(), capnp::Error> {
     if s.is_empty()
         || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
         return Err(capnp::Error::failed(format!(
-            "homeassistant.v1: invalid service name {s:?}"
+            "homeassistant.v1: invalid {what} {s:?}"
         )));
     }
     Ok(())
+}
+
+fn check_service_name(s: &str) -> Result<(), capnp::Error> {
+    check_slug(s, "service name")
 }
 
 // --- Filters + the /api/states -> change feed core ---
@@ -757,6 +831,21 @@ mod tests {
         assert!(check_service_name("Turn_On").is_err());
         assert!(check_service_name("../admin").is_err());
         assert!(check_service_name("turn on").is_err());
+    }
+
+    #[test]
+    fn config_slugs_reject_path_steering() {
+        // The kinds/ids that go into /api/config/<kind>/config/<id>.
+        assert!(check_slug("automation", "config kind").is_ok());
+        assert!(check_slug("input_boolean", "config kind").is_ok());
+        // Numeric automation ids (HA's timestamp ids) are valid slugs.
+        assert!(check_slug("1689345600123", "object id").is_ok());
+        assert!(check_slug("my_morning_routine", "object id").is_ok());
+        // Traversal / separators / case can't steer the path.
+        assert!(check_slug("../secrets", "object id").is_err());
+        assert!(check_slug("a/b", "object id").is_err());
+        assert!(check_slug("Automation", "config kind").is_err());
+        assert!(check_slug("", "config kind").is_err());
     }
 
     #[test]

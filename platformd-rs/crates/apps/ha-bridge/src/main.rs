@@ -383,6 +383,63 @@ impl homeassistant_v1::Server for HaBridge {
             Ok(())
         })
     }
+
+    fn read_config(
+        &mut self,
+        params: homeassistant_v1::ReadConfigParams,
+        mut results: homeassistant_v1::ReadConfigResults,
+    ) -> Promise<(), capnp::Error> {
+        let (kind, object_id) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_kind()?.to_str()?.to_string(),
+                p.get_object_id()?.to_str()?.to_string(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let config_json = client.read_config(&kind, &object_id).await?;
+            results.get().set_config_json(&config_json);
+            Ok(())
+        })
+    }
+
+    fn write_config(
+        &mut self,
+        params: homeassistant_v1::WriteConfigParams,
+        _results: homeassistant_v1::WriteConfigResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (kind, object_id, config_json) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_kind()?.to_str()?.to_string(),
+                p.get_object_id()?.to_str()?.to_string(),
+                p.get_config_json()?.to_str()?.to_string(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            client.write_config(&kind, &object_id, &config_json).await
+        })
+    }
+
+    fn delete_config(
+        &mut self,
+        params: homeassistant_v1::DeleteConfigParams,
+        _results: homeassistant_v1::DeleteConfigResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (kind, object_id) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_kind()?.to_str()?.to_string(),
+                p.get_object_id()?.to_str()?.to_string(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move { client.delete_config(&kind, &object_id).await })
+    }
 }
 
 /// The `Watch` cap returned by `watch()`: `stop()` forgets the saved

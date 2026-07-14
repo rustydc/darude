@@ -13,11 +13,11 @@
 #
 # Wire model: what a cap can do is frozen from the session's rights at
 # handshake. Reads (states, areas, service catalog + signatures,
-# history, template render, change drains/watches) need `read`;
-# `callService` — HA's single mutating verb, through which every
-# light/scene/script/automation action funnels — needs `write` (or
-# `owner`). A `read` grant is a genuinely look-don't-touch view of the
-# house.
+# history, template render, stored-config reads, change drains/watches)
+# need `read`; the mutations — `callService` (device/entity actions)
+# and the config writes (`writeConfig`/`deleteConfig`, which author
+# HA's stored automations/scripts/scenes) — need `write` (or `owner`).
+# A `read` grant is a genuinely look-don't-touch view of the house.
 #
 # Transport: HA's REST API only. Events are cursor-polled from
 # /api/states (each entity carries last_updated), the same lossless
@@ -91,10 +91,36 @@ interface HomeassistantV1 {
   # === Writes ===
 
   # Call a Home Assistant service (POST /api/services/<domain>/<service>)
-  # — turn_on, set_temperature, activate a scene, run a script. This is
-  # HA's one mutating primitive, so it is the entire write surface.
+  # — turn_on, set_temperature, activate a scene, run a script. HA's
+  # one mutating primitive for device/entity actions.
   # Returns the states HA reports changed by the call.
   callService @6 (req :ServiceCall) -> (resp :ServiceResult);
+
+  # === Stored config (automations / scripts / scenes / helpers) ===
+  #
+  # HA's UI-editable config objects don't go through callService — they
+  # live behind the config REST API (/api/config/<kind>/config/<id>),
+  # the surface the automation editor uses. `kind` is the HA config
+  # platform slug ("automation", "script", "scene", "input_boolean",
+  # …); `objectId` the item's id. Only storage-mode (UI) objects are
+  # reachable — automations hand-written in YAML aren't editable here.
+
+  # Read one stored config item as raw JSON — the automation/script/
+  # scene definition the editor sees. Read-gated (needed for read-
+  # modify-write). Errors "not found" for an unknown id/kind.
+  readConfig @10 (kind :Text, objectId :Text) -> (configJson :Text);
+
+  # Create or replace a stored config item. `configJson` is the full
+  # definition object the editor would submit ({alias, trigger,
+  # condition, action} for an automation). Write-gated; HA reloads the
+  # platform so it takes effect immediately. Severing this cap stops
+  # FURTHER edits — it does not roll back an automation already written
+  # (same as a revoked notebook cap doesn't un-write its prior edits);
+  # the agent can delete what it made while it still holds the cap.
+  writeConfig @11 (kind :Text, objectId :Text, configJson :Text) -> ();
+
+  # Delete a stored config item. Write-gated. Errors if absent.
+  deleteConfig @12 (kind :Text, objectId :Text) -> ();
 
   # Handle to a live subscription from `watch`.
   interface Watch {
