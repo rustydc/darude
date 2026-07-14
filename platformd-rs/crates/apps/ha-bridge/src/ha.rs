@@ -264,10 +264,16 @@ fn check_service_name(s: &str) -> Result<(), capnp::Error> {
 
 /// The domain/entityIds filter shared by getStates, changesSince, and
 /// watch scopes. Empty fields mean "no filter"; both ANDed.
+/// `state_changes_only` additionally drops attribute-only change
+/// events (meaningful to changesSince/watch; getStates ignores it) —
+/// serde-defaulted so watch scopes persisted before the field existed
+/// reload as "all events", their original behavior.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct EntityFilter {
     pub domain: String,
     pub entity_ids: Vec<String>,
+    #[serde(default)]
+    pub state_changes_only: bool,
 }
 
 impl EntityFilter {
@@ -291,7 +297,10 @@ pub struct ChangeData {
 /// `since`, oldest-first (capped at `limit`), and compute the next
 /// cursor (max last_updated kept, or `since` when nothing is newer).
 /// The value-vs-attributes distinction falls out of HA's timestamps:
-/// last_changed advances only when the state VALUE does.
+/// last_changed advances only when the state VALUE does. With
+/// `state_changes_only`, attribute-only events are dropped — they
+/// don't advance the cursor, so they're re-examined (and re-skipped)
+/// next drain, which stays lossless for the events that matter.
 pub fn parse_changes(
     states: Vec<HaState>,
     since: i64,
@@ -306,7 +315,11 @@ pub fn parse_changes(
             if at <= since {
                 return None;
             }
-            Some(ChangeData { state_changed: s.last_changed_millis() >= at, at, state: s })
+            let state_changed = s.last_changed_millis() >= at;
+            if filter.state_changes_only && !state_changed {
+                return None;
+            }
+            Some(ChangeData { state_changed, at, state: s })
         })
         .collect();
     kept.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.state.entity_id.cmp(&b.state.entity_id)));
@@ -452,18 +465,52 @@ mod tests {
     }
 
     #[test]
+    fn state_changes_only_drops_attribute_churn() {
+        let t1 = "2026-07-14T10:00:01+00:00";
+        let t2 = "2026-07-14T10:00:02+00:00";
+        let t3 = "2026-07-14T10:00:03+00:00";
+        let states = vec![
+            // attribute-only churn: value changed at t1, attrs at t3
+            st("media_player.tv", t1, t3),
+            // a real state change at t2
+            st("binary_sensor.door", t2, t2),
+        ];
+        let filter = EntityFilter { state_changes_only: true, ..Default::default() };
+        let (changes, next) = parse_changes(states.clone(), 0, 100, &filter);
+        let ids: Vec<&str> = changes.iter().map(|c| c.state.entity_id.as_str()).collect();
+        assert_eq!(ids, ["binary_sensor.door"]);
+        // The cursor stops at the kept event, NOT the skipped attribute
+        // event — the churn is re-examined (and re-skipped) next drain.
+        assert_eq!(next, parse_rfc3339_millis(t2));
+        // Pure attribute churn past the cursor: no events, cursor holds
+        // (this is what keeps a stateChangesOnly watch from firing).
+        let (none, held) = parse_changes(states, next, 100, &filter);
+        assert!(none.is_empty());
+        assert_eq!(held, next);
+    }
+
+    #[test]
+    fn entity_filter_scope_reloads_without_the_new_field() {
+        // Watch scopes persisted before stateChangesOnly existed must
+        // reload as "all events" (their original behavior).
+        let old: EntityFilter =
+            serde_json::from_str(r#"{"domain":"light","entity_ids":[]}"#).unwrap();
+        assert!(!old.state_changes_only);
+    }
+
+    #[test]
     fn entity_filter_domain_and_ids_are_anded() {
         let s = st("light.kitchen", "2026-01-01T00:00:01Z", "2026-01-01T00:00:01Z");
         let all = EntityFilter::default();
         assert!(all.matches(&s));
-        let dom = EntityFilter { domain: "light".into(), entity_ids: vec![] };
+        let dom = EntityFilter { domain: "light".into(), ..Default::default() };
         assert!(dom.matches(&s));
-        let wrong_dom = EntityFilter { domain: "sensor".into(), entity_ids: vec![] };
+        let wrong_dom = EntityFilter { domain: "sensor".into(), ..Default::default() };
         assert!(!wrong_dom.matches(&s));
-        let ids = EntityFilter { domain: String::new(), entity_ids: vec!["light.kitchen".into()] };
+        let ids = EntityFilter { entity_ids: vec!["light.kitchen".into()], ..Default::default() };
         assert!(ids.matches(&s));
         let both_wrong_id =
-            EntityFilter { domain: "light".into(), entity_ids: vec!["light.hall".into()] };
+            EntityFilter { domain: "light".into(), entity_ids: vec!["light.hall".into()], ..Default::default() };
         assert!(!both_wrong_id.matches(&s));
     }
 

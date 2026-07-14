@@ -131,6 +131,12 @@ interface HomeassistantV1 {
     # cursor drain stays a single /api/states read).
     domain @2 :Text;
     entityIds @3 :List(Text);
+    # Drop attributesChanged events: HA entities are internally chatty
+    # (a media_player's position, a sensor's signal strength), and most
+    # consumers care that the door OPENED, not that its attributes
+    # wobbled. Skipped events don't advance the cursor and are simply
+    # re-skipped on the next drain — still lossless for what's kept.
+    stateChangesOnly @4 :Bool;
   }
 
   struct ChangesSinceResponse {
@@ -159,6 +165,12 @@ interface HomeassistantV1 {
     # optional, ANDed — same semantics as ChangesSinceRequest).
     domain @2 :Text;
     entityIds @3 :List(Text);
+    # Frozen too: fire only on state-VALUE changes, sleeping through
+    # attribute-only churn on the watched entities ("wake me when the
+    # door opens, not when its signal strength wobbles"). Pass the same
+    # flag to changesSince when draining, or the drain will show the
+    # attribute events the notification deliberately slept through.
+    stateChangesOnly @4 :Bool;
   }
 
   struct ServiceCall {

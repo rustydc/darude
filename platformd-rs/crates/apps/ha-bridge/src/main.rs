@@ -88,13 +88,14 @@ fn write_state(src: &HaState, mut dest: homeassistant_v1::entity_state::Builder)
 fn read_filter(
     domain: capnp::text::Reader<'_>,
     ids: capnp::text_list::Reader<'_>,
+    state_changes_only: bool,
 ) -> Result<EntityFilter, capnp::Error> {
     let domain = domain.to_str()?.to_string();
     let mut entity_ids = Vec::with_capacity(ids.len() as usize);
     for id in ids.iter() {
         entity_ids.push(id?.to_str()?.to_string());
     }
-    Ok(EntityFilter { domain, entity_ids })
+    Ok(EntityFilter { domain, entity_ids, state_changes_only })
 }
 
 impl homeassistant_v1::Server for HaBridge {
@@ -165,7 +166,7 @@ impl homeassistant_v1::Server for HaBridge {
     ) -> Promise<(), capnp::Error> {
         let (filter, area, limit) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?)?;
+            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, false)?;
             let area = req.get_area()?.to_str()?.to_string();
             let limit = match req.get_limit() {
                 0 => DEFAULT_STATES_LIMIT,
@@ -209,7 +210,7 @@ impl homeassistant_v1::Server for HaBridge {
     ) -> Promise<(), capnp::Error> {
         let (since, limit, filter) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?)?;
+            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
             let limit = match req.get_limit() {
                 0 => CHANGES_LIMIT,
                 n => n.min(CHANGES_LIMIT),
@@ -245,7 +246,7 @@ impl homeassistant_v1::Server for HaBridge {
     ) -> Promise<(), capnp::Error> {
         let (since, filter, notify_hook) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?)?;
+            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
             let hook = req
                 .get_notify_me()
                 .get_as_capability::<darude_runtime::persistent::Client>()?
