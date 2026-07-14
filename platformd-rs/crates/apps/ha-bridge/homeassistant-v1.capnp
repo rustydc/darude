@@ -1,0 +1,182 @@
+@0xca4b7d7de2f0c74a;
+# homeassistant.v1 — capnp bridge to a REMOTE Home Assistant instance.
+#
+# Unlike the catalog's other bridges this grain bundles no upstream
+# binary: Home Assistant's reason to exist is ambient LAN authority
+# (mDNS/SSDP discovery, UDP, USB radios) that a darude sandbox is built
+# to deny, so HA itself stays on the user's own box/HA-OS and this
+# grain is the trust terminus for reaching it — the base URL + a
+# long-lived access token live in this grain's private state and
+# nowhere else, and every outbound call rides the per-grain egress
+# proxy (audited, host-restricted). The provider-grain pattern
+# (llm-openai-provider), pointed at the user's house.
+#
+# Wire model: what a cap can do is frozen from the session's rights at
+# handshake. Reads (states, areas, services, changes) need `read`;
+# `callService` — HA's single mutating verb, through which every
+# light/scene/script/automation action funnels — needs `write` (or
+# `owner`). A `read` grant is a genuinely look-don't-touch view of the
+# house.
+#
+# Transport: HA's REST API only. Events are cursor-polled from
+# /api/states (each entity carries last_updated), the same lossless
+# drain model as silverbullet.v1 — no WebSocket, no server push, and
+# entity *removal* is not observable (the row just stops appearing).
+# Area info comes from HA's template API (areas()/area_name()/
+# area_entities()), REST's only registry surface.
+
+interface HomeassistantV1 {
+  # === Reads ===
+
+  # Instance metadata (GET /api/config) — doubles as a liveness/auth
+  # probe: errors if the grain is unconfigured or HA is unreachable.
+  info @0 () -> (info :Info);
+
+  # The area registry with entity assignments, via the template API.
+  # Areas are HA's room model; entities inherit their device's area
+  # unless overridden.
+  listAreas @1 () -> (areas :List(Area));
+
+  # Service catalog (GET /api/services): every callable domain/service
+  # pair, e.g. ("light", "turn_on"). The discovery surface for
+  # callService.
+  listServices @2 () -> (domains :List(ServiceDomain));
+
+  # Entity states with attributes, optionally filtered. All filters
+  # are ANDed; an empty query returns everything (capped).
+  getStates @3 (req :StateQuery) -> (resp :StateList);
+
+  # Idempotent drain: entities updated since a cursor (last_updated
+  # millis), oldest-first. The Sink calls this after a `watch`
+  # notification to learn WHAT changed (the notification carries only
+  # the cursor).
+  changesSince @4 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
+
+  # Subscribe durably (docs/durable-held-caps.md). `notifyMe` is a
+  # persistable Trigger the CALLER owns; the bridge `save()`s it once
+  # and fires it (with a cursor) on each coalesced change, waking a
+  # hibernated Sink per its wakeup policy. The optional domain /
+  # entityIds filter is frozen into the subscription — an agent can
+  # watch just the motion sensors without being woken by every
+  # thermostat tick. Returns a `Watch` to stop.
+  watch @5 (req :WatchRequest) -> (watch :Watch);
+
+  # === Writes ===
+
+  # Call a Home Assistant service (POST /api/services/<domain>/<service>)
+  # — turn_on, set_temperature, activate a scene, run a script. This is
+  # HA's one mutating primitive, so it is the entire write surface.
+  # Returns the states HA reports changed by the call.
+  callService @6 (req :ServiceCall) -> (resp :ServiceResult);
+
+  # Handle to a live subscription from `watch`.
+  interface Watch {
+    # End it: forget the saved Trigger + drop the bridge's watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  # === Types ===
+
+  struct Info {
+    version @0 :Text;       # HA core version, e.g. "2026.6.1"
+    locationName @1 :Text;  # the instance's friendly name
+    timeZone @2 :Text;
+  }
+
+  struct Area {
+    id @0 :Text;             # area id ("living_room")
+    name @1 :Text;           # display name ("Living Room")
+    entityIds @2 :List(Text);
+  }
+
+  struct ServiceDomain {
+    domain @0 :Text;         # "light"
+    services @1 :List(Text); # ["turn_on", "turn_off", "toggle", …]
+  }
+
+  struct StateQuery {
+    # Restrict to one domain ("light", "sensor"). Empty = all.
+    domain @0 :Text;
+    # Exact entity ids ("light.kitchen"). Empty = no id filter.
+    entityIds @1 :List(Text);
+    # Area id or display name; resolved via the area registry. Empty =
+    # no area filter.
+    area @2 :Text;
+    # Max states returned. 0 = bridge default (500), capped at 2000.
+    limit @3 :UInt32;
+  }
+
+  struct EntityState {
+    entityId @0 :Text;
+    state @1 :Text;              # "on", "22.5", "home", …
+    friendlyName @2 :Text;       # attributes.friendly_name, "" if unset
+    # Full attributes object as raw JSON — attribute shapes are
+    # per-integration and unbounded, so they cross the wire opaque.
+    attributesJson @3 :Text;
+    lastChangedMillis @4 :Int64; # state VALUE last changed (unix millis)
+    lastUpdatedMillis @5 :Int64; # state or attributes last updated
+  }
+
+  struct StateList {
+    states @0 :List(EntityState);
+    # True when `limit` cut the result off (more matches exist).
+    truncated @1 :Bool;
+  }
+
+  struct ChangesSinceRequest {
+    sinceMillis @0 :Int64;   # exclusive cursor; 0 = from the beginning
+    limit @1 :UInt32;        # 0 = bridge default
+    # Optional filter, same semantics as StateQuery (no area — the
+    # cursor drain stays a single /api/states read).
+    domain @2 :Text;
+    entityIds @3 :List(Text);
+  }
+
+  struct ChangesSinceResponse {
+    changes @0 :List(ChangeEvent);
+    # Pass back as the next `sinceMillis` (max last_updated kept, or
+    # the request cursor when nothing changed) — lossless polling.
+    nextCursor @1 :Int64;
+  }
+
+  struct ChangeEvent {
+    kind @0 :EventKind;
+    state @1 :EntityState;
+  }
+
+  enum EventKind {
+    stateChanged @0;       # the state value changed (last_changed == last_updated)
+    attributesChanged @1;  # attributes-only update
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this
+    # schema needs no imports; the bridge casts it).
+    notifyMe @0 :Capability;
+    sinceMillis @1 :Int64;  # starting cursor; 0 = changes from now
+    # Frozen filter: fire only for entities matching these (both
+    # optional, ANDed — same semantics as ChangesSinceRequest).
+    domain @2 :Text;
+    entityIds @3 :List(Text);
+  }
+
+  struct ServiceCall {
+    domain @0 :Text;          # "light"
+    service @1 :Text;         # "turn_on"
+    # Target entities, sent as the call's entity_id. Empty is allowed —
+    # some services take no target (script.reload) or target via
+    # dataJson (area_id, device_id).
+    entityIds @2 :List(Text);
+    # Extra service data as a raw JSON object ("" = none), merged in as
+    # the request body ({"brightness": 128, "area_id": "kitchen"}).
+    # entityIds wins over any entity_id key in here.
+    dataJson @3 :Text;
+  }
+
+  struct ServiceResult {
+    # States HA reports were changed by the call. Empty doesn't mean
+    # "no effect" — some services report nothing.
+    changed @0 :List(EntityState);
+  }
+}

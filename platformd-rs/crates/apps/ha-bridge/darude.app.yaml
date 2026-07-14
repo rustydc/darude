@@ -1,0 +1,56 @@
+id: home-assistant
+name: Home Assistant
+version: 0.1.0
+rights: [read, write]
+
+# Bridge to a REMOTE Home Assistant instance (HA-OS, container,
+# wherever the user already runs it). HA itself doesn't run here — its
+# job is ambient LAN authority (mDNS/SSDP discovery, UDP, USB radios)
+# that the empty-netns sandbox exists to deny, so the devices stay with
+# the user's own box and this grain is the trust terminus for reaching
+# it: the base URL + long-lived access token are entered via the
+# grain's own web UI, live only in this grain's private state (never
+# seeded from the platform environment), and every outbound call rides
+# the per-grain egress proxy as a `net.egress` audit row. The
+# llm-provider pattern, pointed at the user's house.
+#
+# One grain = one Home Assistant instance. Sharing is a darude concern:
+# share the grain route for the config UI, or offer the
+# homeassistant.v1 cap — read vs write taken from the grant's rights
+# (enforced in the bridge), so a `read` grant can see states but never
+# call a service. Agents holding an attenuated cap is the point:
+# "watch the motion sensors" doesn't include "unlock the door".
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/ha-bridge"]
+
+routes:
+  - path: /
+    type: http
+
+provides:
+  - interface: homeassistant.v1
+    # read  → info, listAreas, listServices, getStates, changesSince
+    #         + watch (durable state-change notifications,
+    #         docs/durable-held-caps.md).
+    # write → callService (HA's single mutating verb — every light /
+    #         scene / script / lock action funnels through it).
+
+requires:
+  net:
+    # The target is one user-configured base URL, unknown at package
+    # time, so the default stays `true` (any public host — a Nabu Casa
+    # remote URL or a public hostname works out of the box). Still
+    # proxied: SSRF/metadata targets are blocked and every connection
+    # is audited.
+    #
+    # For a LAN instance, replace with the address before installing —
+    #   egress: [192.168.1.10]
+    # — which both pins the grain to that one host (least privilege)
+    # and unlocks it: the proxy refuses private-range targets unless
+    # the manifest names the IP literal verbatim. Loopback and
+    # link-local/metadata stay refused no matter what. mDNS names
+    # (homeassistant.local) resolve host-side at best — prefer a
+    # static IP or a real DNS name.
+    egress: true

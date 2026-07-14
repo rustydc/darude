@@ -604,6 +604,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-ha-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-hedgedoc-bridge"
 version = "0.0.0"
 dependencies = [
