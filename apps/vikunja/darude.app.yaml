@@ -1,0 +1,50 @@
+id: vikunja
+name: Vikunja
+version: 2.3.0
+rights: [read, write]
+
+# Vikunja — self-hosted task manager (https://vikunja.io). Multi-user
+# grain: every darude principal that touches it is auto-provisioned as
+# a Vikunja user (with their own Inbox project) via the darude token
+# endpoint patches/0001 adds, and the vikunja-bridge sibling translates
+# `vikunja.v1` capnp calls into REST as the session's principal — task
+# creators and per-user visibility stay faithful.
+#
+# Auth: local login is DISABLED (VIKUNJA_AUTH_LOCAL_ENABLED=false in
+# start.sh); the only way accounts exist is the proxy-trusted
+# X-Darude-Username header. patches/0002 teaches the web frontend to
+# mint its JWT from that endpoint silently — no login screen, ever.
+#
+# Vikunja serves TCP-only on 127.0.0.1:3456. We declare `port: 3456`,
+# so the platform runs the grain behind the static ingress bridge that
+# binds $DARUDE_HTTP_SOCKET and forwards to it (the memos/rustpad
+# path). vikunja-bridge owns session.sock.
+#
+# State: SQLite + attachment files under /darude/state — no Postgres,
+# no template needed (first boot is a fast migration chain on an empty
+# SQLite file). egress stays false (the default): reminder mails and
+# webhooks are disabled in start.sh; CalDAV clients would come IN
+# through the proxy, not out.
+#
+# Packaging: a self-contained OCI image (runtime: image), built
+# daemonlessly by fetch.sh -> scripts/pack-app-image.sh. The upstream
+# build is a single static Go binary with the Vue frontend embedded
+# (go:embed), so the image is the binary + the bridge + busybox.
+
+runtime:
+  type: image
+  image: "darude.local/vikunja"
+  archive: "img.tar"
+  command: ["/bin/sh", "/app/start.sh"]
+  port: 3456
+
+routes:
+  - path: /
+    type: http
+
+# vikunja.v1 is principal-attributed at the bridge level: per session
+# it mints a real per-user JWT from the darude token endpoint, so
+# every task lands as the session's principal. Mutations additionally
+# need the grant to carry `write` (or `owner`).
+provides:
+  - interface: vikunja.v1

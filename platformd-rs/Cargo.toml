@@ -30,6 +30,7 @@ members = [
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",
     "crates/apps/silverbullet-bridge",
+    "crates/apps/vikunja-bridge",
     "crates/apps/wave-bridge",
     "crates/apps/web-fetch",
     "crates/apps/web-search",

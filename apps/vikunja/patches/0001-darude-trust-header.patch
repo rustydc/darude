@@ -1,0 +1,130 @@
+diff --git a/pkg/routes/api/v1/darude.go b/pkg/routes/api/v1/darude.go
+new file mode 100644
+index 0000000..0700e00
+--- /dev/null
++++ b/pkg/routes/api/v1/darude.go
+@@ -0,0 +1,100 @@
++// Vikunja is a to-do list application to facilitate your life.
++// Copyright 2018-present Vikunja and contributors. All rights reserved.
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package v1
++
++import (
++	"net/http"
++
++	"code.vikunja.io/api/pkg/db"
++	"code.vikunja.io/api/pkg/models"
++	"code.vikunja.io/api/pkg/modules/auth"
++	user2 "code.vikunja.io/api/pkg/user"
++
++	"github.com/labstack/echo/v5"
++)
++
++// IssuerDarude marks users provisioned from the darude platform identity
++// headers. Non-local issuer => no password is ever set or checked.
++const IssuerDarude = "darude"
++
++// DarudeToken mints a JWT for the platform-authenticated identity.
++//
++// Trust model: this endpoint trusts the X-Darude-Username /
++// X-Darude-Display-Name headers. That is safe for exactly one reason: the
++// darude reverse proxy strips client-supplied X-Darude-* headers from every
++// request and injects the session's authenticated identity, so a header
++// reaching this handler was stamped by the platform (or by the in-grain
++// capnp bridge, which is equally trusted). Requests that somehow arrive
++// without the header (e.g. direct dev access) get a 403, not a guest
++// session.
++//
++// The matching user is looked up by username and auto-provisioned on first
++// sight (the same pattern as OpenID's getOrCreateUser, minus the OIDC
++// dance). Local auth is disabled in the darude deployment, so this is the
++// only way accounts come into existence.
++func DarudeToken(c *echo.Context) (err error) {
++	username := c.Request().Header.Get("X-Darude-Username")
++	if username == "" {
++		return c.JSON(http.StatusForbidden, models.Message{Message: "No platform identity on this request."})
++	}
++	displayName := c.Request().Header.Get("X-Darude-Display-Name")
++
++	s := db.NewSession()
++	defer s.Close()
++
++	u, err := user2.GetUserByUsername(s, username)
++	if err != nil && !user2.IsErrUserDoesNotExist(err) {
++		_ = s.Rollback()
++		return err
++	}
++	if user2.IsErrUserDoesNotExist(err) {
++		u, err = user2.CreateUser(s, &user2.User{
++			Username: username,
++			// Synthetic and undeliverable by construction (RFC 2606
++			// reserves .invalid); the mailer is disabled in this
++			// deployment anyway. CreateUser requires a non-empty email.
++			Email:   username + "@grain.invalid",
++			Name:    displayName,
++			Issuer:  IssuerDarude,
++			Subject: username,
++		})
++		if err != nil {
++			_ = s.Rollback()
++			return err
++		}
++		// Same as RegisterUser: every account starts with an Inbox
++		// project (new tasks default into it).
++		if err := models.CreateNewProjectForUser(s, u); err != nil {
++			_ = s.Rollback()
++			return err
++		}
++	}
++
++	if u.Status == user2.StatusDisabled || u.Status == user2.StatusAccountLocked {
++		_ = s.Rollback()
++		return &user2.ErrAccountDisabled{UserID: u.ID}
++	}
++
++	if err := s.Commit(); err != nil {
++		_ = s.Rollback()
++		return err
++	}
++
++	// Long session: grains hibernate and browsers return days later; the
++	// refresh-token cookie handles renewal within the session lifetime.
++	return auth.NewUserAuthTokenResponse(u, c, true)
++}
+diff --git a/pkg/routes/routes.go b/pkg/routes/routes.go
+index 98bd687..ea74ab4 100644
+--- a/pkg/routes/routes.go
++++ b/pkg/routes/routes.go
+@@ -303,6 +303,7 @@ var unauthenticatedAPIPaths = map[string]bool{
+ 	"/api/v1/user/confirm":                   true,
+ 	"/api/v1/login":                          true,
+ 	"/api/v1/user/token/refresh":             true,
++	"/api/v1/darude/token":                   true,
+ 	"/api/v1/auth/openid/:provider/callback": true,
+ 	"/api/v1/test/:table":                    true,
+ 	"/api/v1/info":                           true,
+@@ -385,6 +386,11 @@ func registerAPIRoutes(a *echo.Group) {
+ 	// token cookie instead of a JWT bearer token.
+ 	ur.POST("/user/token/refresh", apiv1.RefreshToken)
+ 
++	// Darude platform identity: mints a JWT from the proxy-injected
++	// X-Darude-Username header (the proxy strips client-supplied
++	// X-Darude-* headers, so trusting it here is trusting the proxy).
++	ur.POST("/darude/token", apiv1.DarudeToken)
++
+ 	if config.AuthOpenIDEnabled.GetBool() {
+ 		ur.POST("/auth/openid/:provider/callback", openid.HandleCallback)
+ 	}

@@ -125,6 +125,11 @@ by a small Rust `*-bridge`):
   Another egress consumer: HTTP Request nodes honor the injected
   `HTTPS_PROXY`, so flow egress rides the per-grain forward proxy.
 - **memos** — markdown notes / micro-blog.
+- **vikunja** — task manager (projects, due dates, labels), the
+  agent's todo surface. Every principal is auto-provisioned via a
+  darude token endpoint the auth patch adds (no login screen; local
+  auth disabled). `vikunja.v1` gives agents principal-attributed task
+  CRUD, Vikunja's filter language, and durable change watches.
 - **silverbullet** — markdown personal knowledge base (a space = a
   folder of plain markdown files), upstream binary unpatched: it's
   single-user per space, which is exactly the per-user grain model.

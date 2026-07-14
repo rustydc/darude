@@ -1,0 +1,39 @@
+diff --git a/frontend/src/stores/auth.ts b/frontend/src/stores/auth.ts
+index e257676..21b8232 100644
+--- a/frontend/src/stores/auth.ts
++++ b/frontend/src/stores/auth.ts
+@@ -296,6 +296,22 @@ export const useAuthStore = defineStore('auth', () => {
+ 	/**
+ 	 * Populates user information from jwt token saved in local storage in store
+ 	 */
++	// Darude platform auto-login: the platform proxy authenticates every
++	// request reaching this grain, so a missing JWT just means we haven't
++	// asked the API to mint one yet — no login screen needed. The endpoint
++	// 403s when the identity header is absent (e.g. direct dev access),
++	// in which case the normal login flow takes over.
++	async function darudeAutoLogin(): Promise<boolean> {
++		try {
++			const HTTP = HTTPFactory()
++			const response = await HTTP.post('darude/token')
++			saveToken(response.data.token, true)
++			return true
++		} catch {
++			return false
++		}
++	}
++
+ 	async function checkAuth() {
+ 		const now = new Date()
+ 		const oneMinuteAgo = new Date(new Date().setMinutes(now.getMinutes() - 1))
+@@ -308,7 +324,10 @@ export const useAuthStore = defineStore('auth', () => {
+ 			return
+ 		}
+ 
+-		const jwt = getToken()
++		let jwt = getToken()
++		if (!jwt && await darudeAutoLogin()) {
++			jwt = getToken()
++		}
+ 		let isAuthenticated = false
+ 		let jwtUserType: number | undefined
+ 		if (jwt) {
