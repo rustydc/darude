@@ -10,7 +10,16 @@
 //   * blocks SSRF / metadata targets (loopback, RFC1918, link-local
 //     169.254.0.0/16 — which includes the cloud metadata endpoint —
 //     CGNAT, ULA, multicast, …) on the *resolved* address, so a
-//     public name that resolves to an internal IP is still refused,
+//     public name that resolves to an internal IP is still refused.
+//     The one carve-out: a *private-range* IP literal named verbatim
+//     in the allowlist (`egress: [192.168.1.10]`) is permitted — a
+//     manifest declaring a LAN target (a Home Assistant box, a NAS)
+//     is the opposite of an SSRF surprise; it's a user-approved,
+//     audited capability. Loopback, link-local/metadata, and the
+//     other hard-blocked ranges stay refused even when allowlisted,
+//     and a *name* that resolves to a private address is still
+//     refused (that's the rebinding vector the resolve-side check
+//     exists for),
 //   * rejects bare IP-literal CONNECT targets unless the literal is
 //     explicitly allowlisted (an IP literal bypasses name filtering),
 //   * resolves DNS itself — the grain never does, so "resolve a name,
@@ -41,7 +50,10 @@ pub struct EgressPolicy {
     /// Host allowlist. Empty = any host (still SSRF-filtered + audited).
     /// Entries may be exact (`api.openai.com`), apex+subdomain wildcards
     /// (`*.openai.com` or `.openai.com`), or — to permit a raw IP
-    /// literal target — the literal itself (`10.0.0.5`).
+    /// literal target — the literal itself (`10.0.0.5`). An allowlisted
+    /// literal in a private range (RFC1918/CGNAT/ULA) is reachable; the
+    /// hard-blocked ranges (loopback, link-local/metadata, multicast, …)
+    /// are refused no matter what the allowlist says.
     pub allow: Vec<String>,
 }
 
@@ -224,7 +236,13 @@ async fn handle_conn(
 /// Apply policy to a host, resolve it, SSRF-filter the addresses, and
 /// connect — returning the open upstream stream or a `Deny`.
 async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result<TcpStream, Deny> {
-    check_host(host, policy)?;
+    let target = check_host(host, policy)?;
+    // An explicitly allowlisted IP literal may sit in a private range
+    // (a manifest naming a LAN device is a declared capability, not an
+    // SSRF). Names never get this: a public name resolving to a
+    // private address is exactly the rebinding attack this check
+    // refuses.
+    let allow_private = target == Target::AllowlistedIpLiteral;
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| Deny::Unresolvable)?
@@ -234,7 +252,7 @@ async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result
     }
     let mut saw_blocked = false;
     for addr in addrs {
-        if ip_is_blocked(addr.ip()) {
+        if ip_is_blocked(addr.ip(), allow_private) {
             saw_blocked = true;
             continue;
         }
@@ -249,8 +267,17 @@ async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result
     }
 }
 
+/// What kind of target passed the allowlist — the resolve-side SSRF
+/// filter is stricter for names than for explicitly allowlisted IP
+/// literals.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Name,
+    AllowlistedIpLiteral,
+}
+
 /// Allowlist check on the *name* the grain asked for (pre-resolution).
-fn check_host(host: &str, policy: &EgressPolicy) -> Result<(), Deny> {
+fn check_host(host: &str, policy: &EgressPolicy) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
     let is_ip_literal = host.parse::<IpAddr>().is_ok()
         // bracketed IPv6 literal, e.g. [::1]
@@ -261,16 +288,16 @@ fn check_host(host: &str, policy: &EgressPolicy) -> Result<(), Deny> {
         // explicitly — never permitted by an empty ("any host") policy.
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if policy.allow.iter().any(|a| a.trim_start_matches('[').trim_end_matches(']') == bare) {
-            return Ok(());
+            return Ok(Target::AllowlistedIpLiteral);
         }
         return Err(Deny::IpLiteralNotAllowlisted);
     }
 
     if policy.allow.is_empty() {
-        return Ok(()); // any host (still SSRF-filtered after resolve)
+        return Ok(Target::Name); // any host (still SSRF-filtered after resolve)
     }
     if policy.allow.iter().any(|entry| host_matches(host, entry)) {
-        Ok(())
+        Ok(Target::Name)
     } else {
         Err(Deny::NotAllowlisted)
     }
@@ -293,17 +320,26 @@ fn host_matches(host: &str, entry: &str) -> bool {
 }
 
 /// SSRF guard: is this a non-public address the proxy must refuse?
-fn ip_is_blocked(ip: IpAddr) -> bool {
+/// `allow_private` — set only for an explicitly allowlisted IP literal
+/// — permits the merely-private ranges (RFC1918, CGNAT, ULA: real LAN
+/// destinations a manifest can legitimately name) but never the hard
+/// block (loopback, link-local/metadata, multicast, reserved: platform
+/// sockets and cloud credentials, not devices).
+fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
+    if ip_is_hard_blocked(ip) {
+        return true;
+    }
+    !allow_private && ip_is_private(ip)
+}
+
+/// Ranges no egress target may ever be, allowlisted or not.
+fn ip_is_hard_blocked(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             o[0] == 0                                   // 0.0.0.0/8 "this network"
-                || o[0] == 10                           // 10/8 private
                 || o[0] == 127                          // loopback
                 || (o[0] == 169 && o[1] == 254)         // link-local incl 169.254.169.254 metadata
-                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16/12 private
-                || (o[0] == 192 && o[1] == 168)         // 192.168/16 private
-                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF
                 || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // TEST-NET-1
                 || o[0] >= 224 // multicast (224/4) + reserved/broadcast (240/4, 255…)
@@ -311,14 +347,32 @@ fn ip_is_blocked(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             // v4-mapped (::ffff:a.b.c.d) → apply v4 rules.
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return ip_is_blocked(IpAddr::V4(v4));
+                return ip_is_hard_blocked(IpAddr::V4(v4));
             }
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Private-use ranges: refused for resolved names, permitted for an
+/// explicitly allowlisted IP literal.
+fn ip_is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 10                                  // 10/8 private
+                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16/12 private
+                || (o[0] == 192 && o[1] == 168)         // 192.168/16 private
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_private(IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xfe00) == 0xfc00       // fc00::/7 unique-local
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
         }
     }
 }
@@ -416,32 +470,64 @@ mod tests {
     #[test]
     fn ssrf_blocks_internal_v4() {
         for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
-            assert!(ip_is_blocked(s.parse().unwrap()), "{s} should be blocked");
+            assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} should be blocked");
         }
     }
 
     #[test]
     fn ssrf_allows_public_v4() {
         for s in ["1.1.1.1", "8.8.8.8", "140.82.121.4", "172.15.0.1", "172.32.0.1"] {
-            assert!(!ip_is_blocked(s.parse().unwrap()), "{s} should be allowed");
+            assert!(!ip_is_blocked(s.parse().unwrap(), false), "{s} should be allowed");
         }
     }
 
     #[test]
     fn ssrf_blocks_internal_v6() {
-        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-        assert!(ip_is_blocked("fc00::1".parse().unwrap())); // ULA
-        assert!(ip_is_blocked("fe80::1".parse().unwrap())); // link-local
-        assert!(ip_is_blocked("ff02::1".parse().unwrap())); // multicast
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST), false));
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED), false));
+        assert!(ip_is_blocked("fc00::1".parse().unwrap(), false)); // ULA
+        assert!(ip_is_blocked("fe80::1".parse().unwrap(), false)); // link-local
+        assert!(ip_is_blocked("ff02::1".parse().unwrap(), false)); // multicast
         // v4-mapped metadata address
-        assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap(), false));
     }
 
     #[test]
     fn ssrf_allows_public_v6() {
-        assert!(!ip_is_blocked("2606:4700:4700::1111".parse().unwrap()));
-        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!ip_is_blocked("2606:4700:4700::1111".parse().unwrap(), false));
+        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), false));
+    }
+
+    #[test]
+    fn allowlisted_literal_unlocks_private_but_not_hard_blocked() {
+        // The carve-out: merely-private ranges open up for an explicitly
+        // allowlisted IP literal (a manifest naming a LAN device)…
+        for s in ["10.1.2.3", "172.16.0.1", "192.168.1.10", "100.64.0.1", "fc00::1", "::ffff:192.168.1.10"] {
+            assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} blocked without carve-out");
+            assert!(!ip_is_blocked(s.parse().unwrap(), true), "{s} allowed when allowlisted");
+        }
+        // …but the hard block holds no matter what: loopback reaches
+        // platform sockets, link-local reaches cloud metadata.
+        for s in ["127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1", "fe80::1"] {
+            assert!(ip_is_blocked(s.parse().unwrap(), true), "{s} must stay blocked");
+        }
+    }
+
+    #[test]
+    fn check_host_classifies_literals_vs_names() {
+        // An allowlisted literal is what unlocks the private-range
+        // carve-out in resolve_checked; a name never does, even when
+        // allowlisted — a public name resolving to a private address
+        // is the rebinding attack the resolve-side check refuses.
+        let p = policy(&["192.168.1.10", "ha.example.com"]);
+        assert_eq!(check_host("192.168.1.10", &p), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("ha.example.com", &p), Ok(Target::Name));
+        assert_eq!(check_host("192.168.1.11", &p), Err(Deny::IpLiteralNotAllowlisted));
+        // Empty ("any host") policy: names pass as names, literals still
+        // need an explicit entry.
+        let any = policy(&[]);
+        assert_eq!(check_host("anything.example", &any), Ok(Target::Name));
+        assert_eq!(check_host("192.168.1.10", &any), Err(Deny::IpLiteralNotAllowlisted));
     }
 
     #[test]
