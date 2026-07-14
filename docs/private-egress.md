@@ -1,0 +1,66 @@
+# Private egress: the admin-controlled LAN whitelist
+
+The per-grain forward proxy SSRF-filters every resolved target, which
+blanket-refuses private ranges (RFC1918, CGNAT 100.64/10, ULA fc00::/7)
+alongside the hard-blocked ones (loopback, link-local — including the
+169.254.169.254 cloud metadata endpoint — multicast, reserved). That's
+the right default, but it makes legitimate LAN destinations — a Home
+Assistant box, a NAS, a printer — unreachable even for a grain whose
+whole job is talking to one.
+
+The manifest is not the place to fix that. `egress: [hosts]` is written
+by the app author and accepted by whoever installs the app, and on a
+multi-user darude *any* user can install an app. If a manifest could
+open a private range, "install this helpful app" would be a LAN
+foothold. So:
+
+**A manifest can never open a private range.** A private literal in an
+`egress:` allowlist passes the name-side check and then resolves
+blocked, same as any other private target.
+
+**An admin grant is the only override.** A `private_egress` row in the
+control plane authorizes *one instance* to reach *one private IP
+literal*:
+
+- **Per instance, not per package** — different users' instances of the
+  same app target different LAN hosts; a package-wide grant would leak
+  one user's authorization to every install.
+- **IP literals only, validated at grant time** (`egress::
+  private_egress_grantable`). Names are refused — the proxy resolves
+  names itself and refuses private resolutions, which is exactly the
+  DNS-rebinding defense, and a granted *name* would re-open it. Public
+  addresses are refused (that's what the manifest allowlist is for).
+  Hard-blocked addresses are never grantable: loopback reaches platform
+  sockets, link-local reaches cloud credentials.
+- **Consulted live, per connection.** The proxy re-reads the instance's
+  grants on every proxied connection, so a revoke cuts the *next*
+  connection — the same discipline as severing a capability, no grain
+  restart involved. (One indexed SQLite lookup per connection; egress
+  connections are not that hot.)
+- **Audited both ways.** Granting and revoking emit `private_egress.*`
+  audit rows next to the `net.egress` connection log, so "who opened
+  the LAN to this grain, when, and what did it reach" is one audit
+  stream.
+
+## Operating it
+
+Shell → **egress** tab (admin-only): pick an egress-capable grain,
+enter the private IP, give a reason, grant. Revoke from the same table.
+Or over HTTP:
+
+```
+GET  /api/admin/egress                 → { grants, instances }
+POST /api/admin/egress/grant          { instanceId, host, reason }
+POST /api/admin/egress/revoke         { instanceId, host? }   # host omitted = all
+```
+
+The grain still needs `egress: true` (or an allowlist) in its manifest
+— a grant adds a reachable private host to an egress-capable grain; it
+does not conjure egress for a grain that declared none. Both checks
+apply: the connection must pass the manifest allowlist shape (an IP
+literal is admissible either by being granted or by being allowlisted)
+*and* the resolve-side filter (private only when granted).
+
+First consumer: the **home-assistant** bridge grain
+(`platformd-rs/crates/apps/ha-bridge`), whose base URL is a
+user-configured LAN address in the common self-hosted case.

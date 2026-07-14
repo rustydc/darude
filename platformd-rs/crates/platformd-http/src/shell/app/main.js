@@ -29,11 +29,12 @@ import {
   PowerboxTab,
   UsersTab,
   IsolationTab,
+  EgressTab,
   ShareDialog,
 } from "@app/dashboard.js";
 import { ConsoleTab } from "@app/console.js";
 
-const SHELL_TABS = ["instances", "apps", "agents", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation"];
+const SHELL_TABS = ["instances", "apps", "agents", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation", "egress"];
 
 const TAB_COMPONENTS = {
   instances: InstancesTab,
@@ -46,10 +47,11 @@ const TAB_COMPONENTS = {
   console: ConsoleTab,
   users: UsersTab,
   isolation: IsolationTab,
+  egress: EgressTab,
 };
 
 // Admin-only dashboard tabs (hidden from the nav for non-admins).
-const ADMIN_TABS = ["users", "isolation"];
+const ADMIN_TABS = ["users", "isolation", "egress"];
 // Platform-served interfaces the platform grants at launch; never a
 // slot the launcher fills (mirrors rpc::is_platform_synth server-side).
 const PLATFORM_SYNTH = [

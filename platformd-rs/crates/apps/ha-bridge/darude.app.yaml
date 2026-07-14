@@ -40,17 +40,17 @@ provides:
 requires:
   net:
     # The target is one user-configured base URL, unknown at package
-    # time, so the default stays `true` (any public host — a Nabu Casa
-    # remote URL or a public hostname works out of the box). Still
-    # proxied: SSRF/metadata targets are blocked and every connection
-    # is audited.
+    # time, so this stays `true` (any public host — a Nabu Casa remote
+    # URL or a public hostname works out of the box). Still proxied:
+    # SSRF/metadata targets are blocked and every connection is audited.
     #
-    # For a LAN instance, replace with the address before installing —
-    #   egress: [192.168.1.10]
-    # — which both pins the grain to that one host (least privilege)
-    # and unlocks it: the proxy refuses private-range targets unless
-    # the manifest names the IP literal verbatim. Loopback and
-    # link-local/metadata stay refused no matter what. mDNS names
+    # A LAN instance (http://192.168.1.10:8123) additionally needs an
+    # ADMIN private-egress grant for this grain — the proxy refuses
+    # private-range targets no matter what a manifest allowlists,
+    # because a manifest is installer-controlled and installing an app
+    # must never open the LAN. An admin grants the exact IP literal
+    # from the shell's egress tab (docs/private-egress.md); loopback
+    # and link-local/metadata stay refused even then. mDNS names
     # (homeassistant.local) resolve host-side at best — prefer a
     # static IP or a real DNS name.
     egress: true

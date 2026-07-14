@@ -124,9 +124,10 @@ fn page(cfg: &Config) -> String {
   <button id="save">Save</button>
   <button id="test">Test connection</button>
   <div id="result"></div>
-  <p class="muted">A LAN address (192.168.…) must also be named in this
-  app's manifest egress allowlist — the sandbox refuses private targets
-  the package didn't declare.</p>
+  <p class="muted">A LAN address (192.168.…) also needs a platform admin
+  to grant this grain private egress to that exact IP (shell &rarr;
+  egress tab) — the sandbox refuses private targets otherwise. Public
+  hostnames (Nabu Casa) need no grant.</p>
 <script>
   const result = document.getElementById("result");
   document.getElementById("save").addEventListener("click", async () => {{

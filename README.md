@@ -105,11 +105,13 @@ First-party grains (`platformd-rs/crates/apps/`):
   private state, every call an audited egress hop. `homeassistant.v1`
   gives agents states/areas/services reads, durable state-change
   watches (cursor-polled from `/api/states`), and — behind `write` —
-  `callService`, HA's single mutating verb. A LAN instance is reached
-  by naming its IP in the manifest's egress allowlist: the forward
-  proxy admits an explicitly allowlisted private *literal* while still
-  refusing loopback/metadata targets and private *resolutions* (the
-  rebinding vector).
+  `callService`, HA's single mutating verb. A LAN instance needs an
+  **admin private-egress grant** (`docs/private-egress.md`): manifests
+  can never open private ranges — installing an app must not open the
+  LAN — so an admin authorizes the one grain to reach the one IP
+  literal, checked live per connection (revoke cuts the next
+  connection), with loopback/metadata and private *resolutions* (the
+  rebinding vector) still refused.
 - **immich** — self-hosted photos as a single `runtime: compose` grain
   (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
   it exercises the compose runtime but the rootless-under-bwrap
