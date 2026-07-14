@@ -90,6 +90,27 @@ export async function removeAvatar() {
   return { ok: r.ok, status: r.status, data };
 }
 
+// Agent avatars: an agent can never log in, so its face is set by its
+// owner (or an admin) through the agents tab. Same raw-image PUT shape
+// as uploadAvatar; the server enforces the owner-or-admin gate.
+export async function uploadAgentAvatar(agentId, file) {
+  const r = await fetch(`/api/service-accounts/${encodeURIComponent(agentId)}/avatar`, {
+    method: "PUT",
+    headers: { "content-type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  const data = await readJson(r);
+  return { ok: r.ok, status: r.status, data, error: data.error };
+}
+
+export async function removeAgentAvatar(agentId) {
+  const r = await fetch(`/api/service-accounts/${encodeURIComponent(agentId)}/avatar`, {
+    method: "DELETE",
+  });
+  const data = await readJson(r);
+  return { ok: r.ok, status: r.status, data, error: data.error };
+}
+
 // --- cache-populating loaders -----------------------------------------
 
 // Current user. On 401 the shell bounces to /login (same as the old

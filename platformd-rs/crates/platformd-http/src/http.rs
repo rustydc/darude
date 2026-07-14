@@ -700,6 +700,83 @@ async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: Head
     json(StatusCode::OK, sanitize_user(&user, None))
 }
 
+/// PUT /api/service-accounts/:id/avatar — give an agent a face. An agent
+/// can never log in, so /api/me/avatar can't reach it; the agent's OWNER
+/// (or an admin) sets it here. Everything downstream needs no wiring: the
+/// grain paths (/_darude/avatar/{id}.webp and by-handle/) and the shell
+/// lists all read the same user_avatars row.
+async fn route_api_service_account_avatar_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match darude_platformd_lib::users::get_user_by_id(&state.db, &id) {
+        Ok(Some(u)) if u.is_agent() => u,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such agent"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !user.is_admin {
+        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
+            .ok()
+            .flatten();
+        if owner.as_deref() != Some(user.id.as_str()) {
+            return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
+        }
+    }
+    let declared = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
+    };
+    let Some(ct) = darude_platformd_lib::users::avatar_content_type(&declared, &bytes) else {
+        return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
+    };
+    if let Err(e) = darude_platformd_lib::users::set_user_avatar(&state.db, &target.id, ct, &bytes) {
+        tracing::error!("set agent avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "store avatar");
+    }
+    let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &target.id).ok().flatten();
+    json(StatusCode::OK, sanitize_user(&target, av))
+}
+
+/// DELETE /api/service-accounts/:id/avatar — back to generated initials.
+/// Same owner-or-admin gate as the PUT.
+async fn route_api_service_account_avatar_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match darude_platformd_lib::users::get_user_by_id(&state.db, &id) {
+        Ok(Some(u)) if u.is_agent() => u,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such agent"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !user.is_admin {
+        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
+            .ok()
+            .flatten();
+        if owner.as_deref() != Some(user.id.as_str()) {
+            return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
+        }
+    }
+    if let Err(e) = darude_platformd_lib::users::delete_user_avatar(&state.db, &target.id) {
+        tracing::error!("delete agent avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "delete avatar");
+    }
+    json(StatusCode::OK, sanitize_user(&target, None))
+}
+
 /// Any logged-in member may view another member's avatar (avatars aren't
 /// secret within the platform). 404 when none — the shell knows from
 /// `avatar_updated_at` and renders initials client-side instead.
@@ -2582,7 +2659,13 @@ async fn route_api_service_accounts_get(
                         serde_json::json!({ "instance_id": instance_id, "cap_id": cap_id })
                     })
                     .collect();
-            let mut v = sanitize_user(&u, None);
+            // Real avatar_updated_at, not None: agents can carry an
+            // owner-uploaded avatar (route_api_service_account_avatar_put)
+            // and the tab both gates the <img> and cache-busts on it.
+            let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id)
+                .ok()
+                .flatten();
+            let mut v = sanitize_user(&u, av);
             v["root_cap_id"] = serde_json::json!(root_cap_id);
             v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
             v["owner_id"] = serde_json::json!(owner_id);
@@ -4079,6 +4162,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/service-accounts/:id/unbind",
             post(route_api_service_account_unbind),
+        )
+        .route(
+            "/api/service-accounts/:id/avatar",
+            axum::routing::put(route_api_service_account_avatar_put)
+                .delete(route_api_service_account_avatar_delete),
         )
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))

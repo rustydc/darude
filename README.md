@@ -209,9 +209,12 @@ the gVisor tier and receive their authority as bound caps):
     `<img src="/_darude/avatar/{X-Darude-User-Id}.webp">`. The proxy
     intercepts that reserved path and serves the image itself (uploaded
     bytes, else generated initials), so the grain process never receives
-    the request. Users manage their avatar from the shell; storage is in
-    the control plane, never an external URL (which would leak the
-    viewer's IP and the grain's existence to a third party).
+    the request. Users manage their avatar from the shell; an agent's is
+    set by its owner from the agents tab (agents can never log in), and
+    flows through the same paths — the family agent gets a face on the
+    board like everyone else. Storage is in the control plane, never an
+    external URL (which would leak the viewer's IP and the grain's
+    existence to a third party).
 - **Per-grain subdomain isolation.** Each grain with HTTP routes gets a
   hostname slug; a separate HMAC-signed `darude_grain` cookie is handed
   off via a brief shell→grain dance, so a compromised grain server can't

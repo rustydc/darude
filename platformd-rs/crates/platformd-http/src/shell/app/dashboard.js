@@ -14,6 +14,8 @@ import {
   loadCaps,
   loadUsers,
   loadAgents,
+  uploadAgentAvatar,
+  removeAgentAvatar,
 } from "@app/api.js";
 import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, LogPanel } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
@@ -759,9 +761,37 @@ function AgentRow({ agent, me, instances, onChanged }) {
   const candidates = (instances || []).filter(
     (i) => !i.deleted && (i.provides || []).includes("accept_cap.v1") && !boundIds.has(i.id),
   );
+  // The agent's face: its owner (or an admin) can set it — agents can't
+  // log in, so there's no /api/me path for them. Click the avatar to
+  // pick an image; the file input stays hidden.
+  const canEditAvatar = me.is_admin || agent.owner_id === me.id;
+  const avatarInput = useRef(null);
+  async function onPickAgentAvatar(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const r = await uploadAgentAvatar(agent.id, file);
+    if (!r.ok) { alert(r.error || "avatar upload failed"); return; }
+    onChanged();
+  }
   return html`<${Fragment}>
     <tr key=${agent.id}>
-      <td><span class="user-cell"><${Avatar} user=${agent} /> ${agent.display_name}</span></td>
+      <td><span class="user-cell">
+        ${canEditAvatar
+          ? html`<button
+                class="avatar-btn"
+                title="change @${agent.handle}'s avatar…"
+                onClick=${() => avatarInput.current && avatarInput.current.click()}
+              ><${Avatar} user=${agent} /></button>
+              <input
+                ref=${avatarInput}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                style="display:none"
+                onChange=${onPickAgentAvatar}
+              />`
+          : html`<${Avatar} user=${agent} />`}
+        ${" "}${agent.display_name}</span></td>
       <td>@${agent.handle}</td>
       <td>${ownerLabel}</td>
       <td>${bound.length === 0
@@ -775,6 +805,16 @@ function AgentRow({ agent, me, instances, onChanged }) {
           <button onClick=${() => setOpen(!open)}>
             authority${held.length ? ` (${held.length})` : " (0)"}
           </button>
+          ${canEditAvatar && agent.avatar_updated_at
+            ? html`<${AsyncButton}
+                busy="removing…"
+                onClick=${async () => {
+                  const r = await removeAgentAvatar(agent.id);
+                  if (!r.ok) alert(r.error || "error");
+                  onChanged();
+                }}
+              >remove avatar<//>`
+            : null}
           ${agent.suspended
             ? null
             : html`<${AsyncButton}
