@@ -1018,6 +1018,7 @@ dependencies = [
  "darude-runtime",
  "darude-wire",
  "futures",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

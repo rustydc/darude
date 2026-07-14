@@ -51,6 +51,8 @@ const CHANGES_LIMIT: u32 = 100;
 /// queryPages result cap: default when the request says 0, and hard max.
 const DEFAULT_QUERY_LIMIT: u32 = 100;
 const HARD_QUERY_LIMIT: u32 = 1000;
+/// Matching lines returned per page when the request says 0.
+const DEFAULT_MATCHES_PER_PAGE: usize = 5;
 /// Concurrent page reads while evaluating one queryPages call.
 const QUERY_READ_CONCURRENCY: usize = 8;
 
@@ -314,7 +316,7 @@ impl silverbullet_v1::Server for SilverbulletBridge {
         params: silverbullet_v1::QueryPagesParams,
         mut results: silverbullet_v1::QueryPagesResults,
     ) -> Promise<(), capnp::Error> {
-        let (tag, wheres, prefix, limit) = pry!((|| {
+        let (tag, wheres, prefix, limit, pattern, max_matches) = pry!((|| {
             let req = params.get()?.get_req()?;
             let tag = req.get_tag()?.to_str()?.trim_start_matches('#').to_string();
             let wr = req.get_where()?;
@@ -331,7 +333,29 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                 0 => DEFAULT_QUERY_LIMIT,
                 n => n.min(HARD_QUERY_LIMIT),
             };
-            Ok::<_, capnp::Error>((tag, wheres, prefix, limit))
+            // Content grep is optional; compile up front so a bad
+            // pattern fails the call instead of every page read. The
+            // engine is linear-time and the size limit bounds compile
+            // cost, so caller-supplied patterns can't wedge the bridge.
+            let pattern_src = req.get_pattern()?.to_str()?;
+            let pattern = if pattern_src.is_empty() {
+                None
+            } else {
+                Some(
+                    regex::RegexBuilder::new(pattern_src)
+                        .case_insensitive(!req.get_case_sensitive())
+                        .size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| {
+                            capnp::Error::failed(format!("queryPages pattern: {e}"))
+                        })?,
+                )
+            };
+            let max_matches = match req.get_max_matches_per_page() {
+                0 => DEFAULT_MATCHES_PER_PAGE,
+                n => n as usize,
+            };
+            Ok::<_, capnp::Error>((tag, wheres, prefix, limit, pattern, max_matches))
         })());
         let inner = self.inner.clone();
         Promise::from_future(async move {
@@ -341,7 +365,8 @@ impl silverbullet_v1::Server for SilverbulletBridge {
             let mut listing = inner.fetch_listing().await?;
             listing.retain(|f| is_page(&f.name) && f.name.starts_with(&prefix));
 
-            let mut kept: Vec<(WireFile, pages::ParsedPage)> =
+            let pattern = &pattern;
+            let mut kept: Vec<(WireFile, pages::ParsedPage, Vec<pages::LineMatch>)> =
                 futures::stream::iter(listing.into_iter().map(|f| {
                     let inner = inner.clone();
                     async move {
@@ -354,12 +379,27 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                                 return None;
                             }
                         };
-                        Some((f, pages::parse_page(&text)))
+                        let parsed = pages::parse_page(&text);
+                        // Content grep, ANDed with the parse filters. No
+                        // pattern -> no line matches, page passes on
+                        // tag/attrs alone.
+                        let line_matches = match pattern {
+                            Some(re) => {
+                                let hits =
+                                    pages::collect_line_matches(&text, re, max_matches);
+                                if hits.is_empty() {
+                                    return None;
+                                }
+                                hits
+                            }
+                            None => Vec::new(),
+                        };
+                        Some((f, parsed, line_matches))
                     }
                 }))
                 .buffer_unordered(QUERY_READ_CONCURRENCY)
                 .filter_map(|x| async { x })
-                .filter(|(_, parsed)| {
+                .filter(|(_, parsed, _)| {
                     let hit = pages::matches(parsed, &tag, &wheres);
                     async move { hit }
                 })
@@ -372,7 +412,7 @@ impl silverbullet_v1::Server for SilverbulletBridge {
             let mut out = results.get().init_resp();
             out.set_truncated(truncated);
             let mut list = out.init_pages(kept.len() as u32);
-            for (i, (file, parsed)) in kept.iter().enumerate() {
+            for (i, (file, parsed, line_matches)) in kept.iter().enumerate() {
                 let mut b = list.reborrow().get(i as u32);
                 b.set_name(file.name.strip_suffix(".md").unwrap_or(&file.name));
                 {
@@ -387,6 +427,14 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                         let mut a = attrs.reborrow().get(j as u32);
                         a.set_key(k);
                         a.set_value(v);
+                    }
+                }
+                {
+                    let mut hits = b.reborrow().init_matches(line_matches.len() as u32);
+                    for (j, m) in line_matches.iter().enumerate() {
+                        let mut h = hits.reborrow().get(j as u32);
+                        h.set_line(m.line);
+                        h.set_text(&m.text);
                     }
                 }
                 write_meta(file, b.init_meta());

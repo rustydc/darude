@@ -66,14 +66,18 @@ interface SilverbulletV1 {
 
   # === Structured page queries (bridge-side) ===
 
-  # Query pages by tag and frontmatter attributes. SilverBullet's own
-  # object index lives in connected clients (there is no server-side
-  # index without the Chromium runtime API), so the bridge evaluates
-  # this itself over the files: it parses YAML frontmatter + inline
-  # #tags from every candidate page per call. Deliberately smaller
-  # than Space Lua queries — equality-only filters, pages only (not
-  # tasks/items/paragraphs) — and O(pages read) per call, which is
-  # fine at personal-space scale.
+  # Query pages by tag, frontmatter attributes, and/or content regex.
+  # SilverBullet's own object index lives in connected clients (there
+  # is no server-side index without the Chromium runtime API), so the
+  # bridge evaluates this itself over the files: it parses YAML
+  # frontmatter + inline #tags from every candidate page per call, and
+  # greps the raw text when `pattern` is set. All filters are ANDed.
+  # Deliberately smaller than Space Lua queries — equality-only
+  # attribute filters, pages only (not tasks/items/paragraphs) — and
+  # O(pages read) per call, which is fine at personal-space scale.
+  # The regex engine is linear-time (no backtracking), so caller-
+  # supplied patterns can't wedge the bridge; an invalid or oversized
+  # pattern errors the call.
   queryPages @10 (req :PageQuery) -> (resp :PageQueryResponse);
 
   # Handle to a live subscription from `watch`.
@@ -141,6 +145,17 @@ interface SilverbulletV1 {
     prefix @2 :Text;
     # Max pages returned. 0 = bridge default (100), capped at 1000.
     limit @3 :UInt32;
+    # Content regex (Rust `regex` syntax), evaluated per line of the
+    # raw file (frontmatter lines included — grep semantics). A page
+    # matches when any line does; matching lines come back in
+    # PageObject.matches. Empty = no content filter.
+    pattern @4 :Text;
+    # Pattern case sensitivity. Default false = case-insensitive,
+    # the agent-friendly default.
+    caseSensitive @5 :Bool;
+    # Max matching lines returned per page. 0 = bridge default (5).
+    # A page returning exactly this many may have more.
+    maxMatchesPerPage @6 :UInt32;
   }
 
   struct AttrMatch {
@@ -167,10 +182,18 @@ interface SilverbulletV1 {
     # Frontmatter scalars, stringified, dotted paths for nesting.
     # List values appear as one entry per element (same key).
     attributes @3 :List(Attr);
+    # Lines matching PageQuery.pattern (empty when no pattern was
+    # set). Capped at maxMatchesPerPage; long lines are truncated.
+    matches @4 :List(LineMatch);
   }
 
   struct Attr {
     key @0 :Text;
     value @1 :Text;
+  }
+
+  struct LineMatch {
+    line @0 :UInt32;  # 1-based line number in the raw file
+    text @1 :Text;    # the matching line, truncated to ~500 chars
   }
 }

@@ -105,6 +105,42 @@ fn flatten_value(key: &str, value: &serde_yaml::Value, page: &mut ParsedPage) {
     }
 }
 
+/// One content-regex hit for queryPages: 1-based line number + the
+/// (possibly truncated) line text.
+pub struct LineMatch {
+    pub line: u32,
+    pub text: String,
+}
+
+/// Cap on returned line text — a match inside a giant single-line page
+/// must not balloon the capnp response.
+const LINE_TEXT_CAP: usize = 500;
+
+/// Grep the raw file text: lines matching `re`, 1-based, up to `max`
+/// hits. A page returning exactly `max` may have more.
+pub fn collect_line_matches(text: &str, re: &regex::Regex, max: usize) -> Vec<LineMatch> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if out.len() >= max {
+            break;
+        }
+        if re.is_match(line) {
+            out.push(LineMatch {
+                line: (i + 1) as u32,
+                text: truncate_chars(line, LINE_TEXT_CAP),
+            });
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
 /// Collect inline #tags: a '#' at start-of-text or after whitespace/'(',
 /// immediately followed by a tag character. Tag chars are SilverBullet's
 /// [letters, digits, '/', '_', '-']. Headings ("# Title", "##…") don't
@@ -192,6 +228,28 @@ mod tests {
         assert!(!matches(&p, "done", &[]));
         // Empty query matches everything.
         assert!(matches(&p, "", &[]));
+    }
+
+    #[test]
+    fn line_matches_are_one_based_capped_and_truncated() {
+        let re = regex::RegexBuilder::new("postgres")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let text = "intro\nPostgres migration\nnothing\npostgres again\npostgres third\n";
+        let hits = collect_line_matches(text, &re, 2);
+        // 1-based lines, capped at 2 (the third hit is dropped).
+        assert_eq!(
+            hits.iter().map(|m| m.line).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(hits[0].text, "Postgres migration");
+        // Giant single-line pages come back truncated, not verbatim —
+        // and cut on a char boundary, not mid-UTF-8.
+        let long = format!("postgres {}", "é".repeat(1000));
+        let hits = collect_line_matches(&long, &re, 5);
+        assert!(hits[0].text.chars().count() <= 501); // cap + ellipsis
+        assert!(hits[0].text.ends_with('…'));
     }
 
     #[test]

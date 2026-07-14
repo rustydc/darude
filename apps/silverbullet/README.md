@@ -75,11 +75,16 @@ Methods:
 * `listFiles()` / `readFile(path)` / `writeFile(path, data)` /
   `deleteFile(path)` — raw files (attachments, Lua scripts, anything).
 * `queryPages(req)` — structured reads without the runtime API (below):
-  filter pages by tag and frontmatter attributes (equality, ANDed,
-  dotted paths for nesting, contains-semantics on list values). The
-  bridge parses YAML frontmatter + inline `#tags` itself, per call —
-  O(pages read), fine at personal-space scale. Deliberately smaller
-  than Space Lua queries: pages only, no tasks/items/paragraphs.
+  filter pages by tag, frontmatter attributes (equality, ANDed, dotted
+  paths for nesting, contains-semantics on list values), and/or a
+  content regex — all filters ANDed, so "pages tagged #meeting
+  mentioning postgres" is one call. Matching lines come back per page
+  (1-based, capped, long lines truncated). The regex engine is
+  linear-time (no backtracking) with a bounded compile, so caller
+  patterns can't wedge the bridge. The bridge parses YAML frontmatter
+  + inline `#tags` itself, per call — O(pages read), fine at
+  personal-space scale. Deliberately smaller than Space Lua queries:
+  pages only, no tasks/items/paragraphs.
 * `changesSince(req)` — idempotent drain: file events after a cursor
   (created/lastModified millis), oldest-first. Deletes are not
   observable (the bridge polls the listing; a deleted file just stops

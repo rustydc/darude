@@ -129,8 +129,8 @@ by a small Rust `*-bridge`):
   folder of plain markdown files), upstream binary unpatched: it's
   single-user per space, which is exactly the per-user grain model.
   `silverbullet.v1` gives agents a page read/write notebook surface
-  with tag/frontmatter queries and durable change watches; a `read`
-  grant is read-only at the cap.
+  with tag/frontmatter/regex queries and durable change watches; a
+  `read` grant is read-only at the cap.
 - **photoprism** — self-hosted photo library (SQLite index, bundled CPU
   tensorflow; upstream's prebuilt package, unpatched — the shell's
   grain boundary is the auth model). `photoprism.v1` lets agents
