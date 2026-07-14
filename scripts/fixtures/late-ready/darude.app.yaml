@@ -1,0 +1,22 @@
+id: late-ready
+name: Late Ready (e2e fixture)
+version: 0.0.1
+
+# e2e fixture for the readiness watcher (scripts/e2e-late-ready-rs.sh).
+# serve.sh sleeps 8s before binding http.sock; ready_secs is pinned
+# BELOW that on purpose, so a healthy boot always misses its gate. The
+# supervisor must treat the missed gate as an alert, keep watching the
+# live child, and mark the grain ready late — not abandon it wedged at
+# `starting` (the pre-fix behavior). Installed only by the e2e.
+default_grain: app
+
+grains:
+  - id: app
+    auto_start: true
+    runtime:
+      type: command
+      command: ["/bin/sh", "serve.sh"]
+    routes:
+      - path: /
+        type: http
+    ready_secs: 2

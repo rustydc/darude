@@ -38,6 +38,14 @@ routes:
     # be held to.
     require: [write]
 
+# Match the platform's readiness gate to start.sh's own patience: it
+# waits up to 240s for photoprism to bind :2342 (SQLite migrations +
+# loading the bundled TF models), which on a cold-cache host blows well
+# past the 30s default. A missed gate is only an alert now (the
+# supervisor keeps watching a live child), but the gate should still
+# reflect an honest boot budget.
+ready_secs: 240
+
 # photoprism.v1 capability surface: a Rust sidecar
 # (crates/apps/photoprism-bridge, launched from start.sh) translates
 # capnp calls into REST against photoprism on loopback. Lets agent
