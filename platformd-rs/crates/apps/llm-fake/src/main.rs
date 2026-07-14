@@ -107,6 +107,124 @@ impl ModelClient for DirectiveClient {
     }
 }
 
+/// Demo-script mode: a keyless, deterministic stand-in for a live
+/// model on the STREAMING path, so the chat UI can be driven for
+/// rehearsals and screen recordings without an API key — while every
+/// tool call stays real (introspection → membrane → grain → audit).
+///
+/// `$DARUDE_STATE_DIR/demo_script.json`, re-read on every turn (edit
+/// between takes, no restart):
+///
+///   {"turns": [{"match": "chicken",
+///               "steps": [{"tool": "groceries_search_recipes",
+///                          "args": {"req": {"query": "chicken"}}}],
+///               "say": "Chicken parm it is — list updated."}]}
+///
+/// The first turn whose `match` is a case-insensitive substring of the
+/// last user message drives the reply: its steps become real tool
+/// calls through the SAME agent loop a live provider uses (badges,
+/// args, results, audit rows — all real), then `say` streams word by
+/// word as the closing text. No match → the plain fake-stream echo.
+#[derive(serde::Deserialize)]
+struct DemoScript {
+    turns: Vec<DemoTurn>,
+}
+
+#[derive(serde::Deserialize)]
+struct DemoTurn {
+    #[serde(rename = "match")]
+    match_: String,
+    #[serde(default)]
+    steps: Vec<DemoStep>,
+    say: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DemoStep {
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+fn load_demo_turn(last_user: &str) -> Option<(Vec<ToolCall>, String)> {
+    let dir = std::env::var("DARUDE_STATE_DIR").ok()?;
+    let bytes = std::fs::read(std::path::Path::new(&dir).join("demo_script.json")).ok()?;
+    let script: DemoScript = serde_json::from_slice(&bytes).ok()?;
+    let needle = last_user.to_lowercase();
+    let turn = script
+        .turns
+        .into_iter()
+        .find(|t| !t.match_.is_empty() && needle.contains(&t.match_.to_lowercase()))?;
+    let calls = turn
+        .steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| ToolCall {
+            id: format!("call_demo_{}", i + 1),
+            name: s.tool,
+            args_json: s.args.to_string(),
+        })
+        .collect();
+    Some((calls, turn.say))
+}
+
+/// Scripted model for demo turns: emits the scripted tool calls one
+/// per model turn (same counting as DirectiveClient), then streams the
+/// scripted closing text through the sink at a watchable pace.
+struct ScriptClient {
+    calls: Vec<ToolCall>,
+    say: String,
+}
+
+impl ModelClient for ScriptClient {
+    fn step<'a>(
+        &'a self,
+        conv: &'a [Turn],
+        _tools: &'a [ToolDef],
+        _model: &'a str,
+        _temperature: Option<f32>,
+        _max_output_tokens: Option<u32>,
+        sink: Option<&'a text_writer::Client>,
+    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        Box::pin(async move {
+            let since = conv
+                .iter()
+                .rposition(|t| matches!(t, Turn::User(_)))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let step_no = conv[since..]
+                .iter()
+                .filter(|t| matches!(t, Turn::Assistant { .. }))
+                .count();
+            if let Some(call) = self.calls.get(step_no) {
+                return Ok(ModelTurn {
+                    text: String::new(),
+                    tool_calls: vec![call.clone()],
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Default::default()
+                });
+            }
+            if let Some(sink) = sink {
+                for chunk in split_for_streaming(&self.say) {
+                    let mut req = sink.append_request();
+                    req.get().set_text(&chunk);
+                    if req.send().promise.await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                }
+            }
+            Ok(ModelTurn {
+                text: self.say.clone(),
+                input_tokens: 15,
+                output_tokens: self.say.split_whitespace().count() as u32,
+                ..Default::default()
+            })
+        })
+    }
+}
+
 // LlmChatV1 extends(Persistent); the default save() returns
 // "unimplemented" which is what we want — the platform's caretaker
 // (not the raw provider) handles save.
@@ -172,6 +290,18 @@ impl llm_chat_v1::Server for FakeLlm {
             .find(|m| m.role == "user")
             .map(|m| m.joined_text())
             .unwrap_or_default();
+        // Demo-script mode works on the non-stream path too (no sink —
+        // the closing text lands whole in resp.text).
+        if let Some((calls, say)) = load_demo_turn(&last_user) {
+            let steps_needed = calls.len() as u32 + 1;
+            input.max_steps = input.max_steps.max(steps_needed);
+            let client = ScriptClient { calls, say };
+            return Promise::from_future(async move {
+                let out = agent_core::run_agent(&client, input, None, None).await;
+                agent_core::write_agent_response(results.get().init_resp(), out);
+                Ok(())
+            });
+        }
         let directives = parse_directives(&last_user);
         if directives.is_empty() {
             // No directives: no tool calls, no loop — echo the user
@@ -228,6 +358,21 @@ impl llm_chat_v1::Server for FakeLlm {
         } else {
             None
         };
+        // Demo-script mode: a matching scripted turn drives the REAL
+        // agent loop (real tool dispatch, real membrane crossings, real
+        // badges) with scripted text — the key-free rehearsal path.
+        if let Some((calls, say)) = load_demo_turn(&last_user) {
+            let mut input =
+                pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
+            let steps_needed = calls.len() as u32 + 1;
+            input.max_steps = input.max_steps.max(steps_needed);
+            let client = ScriptClient { calls, say };
+            return Promise::from_future(async move {
+                let out = agent_core::run_agent(&client, input, Some(sink), events).await;
+                agent_core::write_agent_response(results.get().init_resp(), out);
+                Ok(())
+            });
+        }
         let full = format!("fake-stream: {last_user}");
         let chunks: Vec<String> = split_for_streaming(&full);
         Promise::from_future(async move {

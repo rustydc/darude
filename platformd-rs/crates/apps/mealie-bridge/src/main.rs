@@ -802,12 +802,16 @@ struct WireRecipe {
     slug: String,
     #[serde(default)]
     name: String,
+    // Option, not String: Mealie sends EXPLICIT nulls for unset recipe
+    // fields (`"totalTime": null` on any recipe without a time), and
+    // `#[serde(default)]` only covers absent keys — a bare String here
+    // fails the whole searchRecipes/getRecipe parse on such recipes.
     #[serde(default)]
-    description: String,
+    description: Option<String>,
     #[serde(default, rename = "totalTime")]
-    total_time: String,
+    total_time: Option<String>,
     #[serde(default, rename = "recipeYield")]
-    recipe_yield: String,
+    recipe_yield: Option<String>,
 }
 
 // === Wire -> capnp writers ===
@@ -847,9 +851,9 @@ fn write_recipe(src: &WireRecipe, mut dest: mealie_v1::recipe::Builder) {
     dest.set_id(&src.id);
     dest.set_slug(&src.slug);
     dest.set_name(&src.name);
-    dest.set_description(&src.description);
-    dest.set_total_time(&src.total_time);
-    dest.set_recipe_yield(&src.recipe_yield);
+    dest.set_description(src.description.as_deref().unwrap_or(""));
+    dest.set_total_time(src.total_time.as_deref().unwrap_or(""));
+    dest.set_recipe_yield(src.recipe_yield.as_deref().unwrap_or(""));
 }
 
 /// Parse an RFC3339-ish timestamp to unix millis. Reads the leading
