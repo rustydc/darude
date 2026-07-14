@@ -1,6 +1,7 @@
 id: agent
 name: Agent
 version: 0.1.0
+icon: icon.svg
 
 # The user-facing grain the shell opens when the app is clicked. The
 # provider/router/tool grains are plumbing; `chat` is the surface.

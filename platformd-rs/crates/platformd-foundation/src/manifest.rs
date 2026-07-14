@@ -47,6 +47,14 @@ pub struct Manifest {
     /// launchable via the API for tests, but filtered out of the
     /// shell's Apps tab so users only see top-level launchable apps.
     pub hidden: bool,
+    /// App icon: a path RELATIVE TO THE APP DIR (png/svg/jpeg/webp/ico,
+    /// e.g. `icon.svg` or `dist/x/static/icon.png` for fetched assets).
+    /// Served by the shell at /api/apps/:pkg/icon and
+    /// /api/instances/:id/icon, and used as the grain's /favicon.ico
+    /// fallback when the grain itself doesn't serve one. Optional — an
+    /// absent or missing file falls back to a generated letter tile, so
+    /// every app has SOMETHING in the catalog.
+    pub icon: Option<String>,
     pub grains: Vec<GrainConfig>,
     /// The user-facing "default" grain — the one the shell opens when an
     /// app row is clicked. Required for multi-grain packages (validated
@@ -416,6 +424,8 @@ struct RawManifest {
     version: String,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    icon: Option<String>,
     runtime: Option<RuntimeSpec>,
     #[serde(default)]
     routes: Vec<HttpRoute>,
@@ -628,6 +638,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         name: raw_m.name,
         version: raw_m.version,
         hidden: raw_m.hidden,
+        icon: raw_m.icon,
         grains,
         default_grain,
         config: raw_m.config,

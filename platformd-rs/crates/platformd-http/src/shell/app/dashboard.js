@@ -17,7 +17,7 @@ import {
   uploadAgentAvatar,
   removeAgentAvatar,
 } from "@app/api.js";
-import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, LogPanel } from "@app/ui.js";
+import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, AppIcon, LogPanel } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 
 // --- instances: "my apps" ---------------------------------------------
@@ -254,7 +254,7 @@ export function AppsTab() {
       <tbody>
         ${apps.map(
           (a) => html`<tr key=${a.id}>
-            <td>${a.name || a.app_id}</td>
+            <td><span class="user-cell"><${AppIcon} packageId=${a.id} /> ${a.name || a.app_id}</span></td>
             <td><code class="id">${short(a.id)}</code></td>
             <td>${(a.provides || []).join(", ") || "—"}</td>
             <td>${requiresLabel(a.requires)}</td>
@@ -710,7 +710,8 @@ function ConsentRequests({ sources }) {
       const options = sources.filter((s) => s.value.split("|")[1] === req.interface);
       return html`<div class="consent-card" key=${req.id}>
         <div class="consent-head">
-          <strong>${req.instanceName || short(req.instanceId)}</strong>
+          <${AppIcon} instanceId=${req.instanceId} />
+          <strong> ${req.instanceName || short(req.instanceId)}</strong>
           wants <code>${req.interface}</code>
           ${req.slot ? html` for slot <code>${req.slot}</code>` : null}
           as <em>${req.label}</em>

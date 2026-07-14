@@ -700,6 +700,115 @@ async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: Head
     json(StatusCode::OK, sanitize_user(&user, None))
 }
 
+// --- app icons ----------------------------------------------------------
+//
+// The manifest's optional `icon:` (a file inside the app dir), served by
+// package (/api/apps/:pkg/icon — the catalog/install UI, where no grain
+// is running) and by instance (/api/instances/:id/icon — the shell's
+// grain lists and powerbox dialogs). A missing field or file falls back
+// to a generated letter tile seeded by the package id, so every app has
+// something. Grain-tab favicons stay the GRAIN's business (normal HTTP —
+// it serves its own /favicon.ico through the proxy); the subdomain proxy
+// only substitutes the app icon when the grain answers 404.
+
+fn icon_content_type(rel: &str) -> &'static str {
+    match std::path::Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+const ICON_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The icon for a package: manifest `icon:` file if present and sane,
+/// else a generated letter tile (same generator as avatars — hue seeded
+/// by the package id, letters from the app name).
+fn icon_response_for_package(state: &AppState, package_id: &str) -> Response {
+    let manifest =
+        darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, package_id).ok();
+    let name = manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
+    if let Some(m) = &manifest {
+        if let Some(rel) = &m.icon {
+            let relp = std::path::Path::new(rel);
+            // Stay inside the app dir: relative, no parent traversal.
+            let sane = !relp.is_absolute()
+                && !relp.components().any(|c| matches!(c, std::path::Component::ParentDir));
+            if sane {
+                if let Ok(Some(app_dir)) = state.db.with(|c| -> anyhow::Result<Option<String>> {
+                    let url: Option<String> = c
+                        .query_row(
+                            "SELECT source_url FROM app_packages WHERE id = ?1",
+                            rusqlite::params![package_id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    Ok(url.and_then(|u| u.strip_prefix("file://").map(|s| s.to_string())))
+                }) {
+                    let path = std::path::Path::new(&app_dir).join(relp);
+                    let small = std::fs::metadata(&path)
+                        .map(|md| md.is_file() && md.len() <= ICON_MAX_BYTES)
+                        .unwrap_or(false);
+                    if small {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            return avatar_bytes_response(icon_content_type(rel), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    avatar_svg_response(initials_avatar_svg(&name, package_id))
+}
+
+/// The shell's own favicon: an inline dune-crest mark on the accent
+/// blue. Grain hosts get their app's icon through the proxy fallback;
+/// this covers the shell origin (dashboard, login, setup).
+async fn route_shell_favicon() -> Response {
+    avatar_svg_response(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#2563eb"/>
+  <path d="M8 44 C 20 20, 30 20, 38 32 C 44 41, 52 41, 56 36 L 56 48 L 8 48 Z"
+        fill="#ffffff" opacity="0.92"/>
+</svg>"##
+            .to_string(),
+    )
+}
+
+/// GET /api/apps/:package_id/icon — the catalog's install/launch UI.
+async fn route_api_app_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    icon_response_for_package(&state, &package_id)
+}
+
+/// GET /api/instances/:id/icon — grain lists, powerbox dialogs.
+async fn route_api_instance_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    icon_response_for_package_of_instance(&state, &id)
+}
+
 /// Inject the grain's PERSONA into an outbound proxy request: when the
 /// instance is bound to an agent ("acts as" — a live `acts-as` broker
 /// cap), the grain learns who it speaks as through the same header
@@ -3484,17 +3593,47 @@ async fn route_grain_subdomain(
         req.uri().path(),
         req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
     );
+    let is_favicon = req.uri().path() == "/favicon.ico";
     let result = if is_websocket_upgrade(req.headers()) {
         proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
     } else {
         proxy_to_uds(&sock, &path_and_query, req, out_headers).await
     };
     match result {
+        // Favicons are the grain's business (normal HTTP through the
+        // proxy) — but a grain that doesn't serve one gets its app's
+        // manifest icon instead of a browser-default blank, so every
+        // grain tab wears SOMETHING. Only on 404: a grain that answers
+        // /favicon.ico keeps full control.
+        Ok(r) if is_favicon && r.status() == StatusCode::NOT_FOUND => {
+            icon_response_for_package_of_instance(&state, &entry.instance_id)
+        }
         Ok(r) => rewrite_grain_set_cookies(strip_frame_headers(r), &state),
         Err(e) => {
             tracing::warn!("grain proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
         }
+    }
+}
+
+/// The app icon for an instance (via its package) — the grain-favicon
+/// fallback and the /api/instances/:id/icon body.
+fn icon_response_for_package_of_instance(state: &AppState, instance_id: &str) -> Response {
+    let pkg: Option<String> = state
+        .db
+        .with(|c| -> anyhow::Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT package_id FROM app_instances WHERE id = ?1",
+                rusqlite::params![instance_id],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+        .ok()
+        .flatten();
+    match pkg {
+        Some(p) => icon_response_for_package(state, &p),
+        None => err(StatusCode::NOT_FOUND, "no such instance"),
     }
 }
 
@@ -4152,6 +4291,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/shell", get(route_root))
         .route("/shell/", get(route_root))
         .route("/shell/*rest", get(route_root))
+        // The shell's own favicon (grain hosts serve their app's icon
+        // via the subdomain proxy's 404 fallback; this is the SHELL
+        // origin, which no grain backs). No auth — it's just branding,
+        // and the login page needs it too.
+        .route("/favicon.ico", get(route_shell_favicon))
         // Auth.
         .route("/login", get(route_login_get).post(route_login_post))
         .route("/logout", post(route_logout))
@@ -4217,6 +4361,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
+        .route("/api/apps/:package_id/icon", get(route_api_app_icon))
+        .route("/api/instances/:id/icon", get(route_api_instance_icon))
         .route(
             "/api/share-links",
             get(route_api_share_links_get),

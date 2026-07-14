@@ -1,6 +1,7 @@
 id: basic-chat
 name: Basic Chat
 version: 0.1.0
+icon: icon.svg
 rights: [edit, view]
 
 # Hidden building block: a bare chat UI with an unbound `requires: llm`,

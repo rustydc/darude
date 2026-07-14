@@ -17,7 +17,7 @@ import {
   uploadAvatar,
   removeAvatar,
 } from "@app/api.js";
-import { useInterval, Avatar, LogPanel } from "@app/ui.js";
+import { useInterval, Avatar, AppIcon, LogPanel } from "@app/ui.js";
 import { AppCtx } from "@app/ctx.js";
 import {
   InstancesTab,
@@ -735,6 +735,7 @@ function AppNode(props) {
     >
       <span class="caret" onClick=${(e) => { e.stopPropagation(); setOpen(!open); }}>${open ? "▾" : "▸"}</span>
       <span class=${"dot " + node.status}></span>
+      <${AppIcon} instanceId=${node.id} size=${14} />
       <span class="app-name">${label}</span>
     </div>
     ${open
@@ -824,6 +825,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPause
     >
       <span class="caret"></span>
       <span class=${"dot " + inst.status}></span>
+      <${AppIcon} instanceId=${inst.id} size=${14} />
       <span class="grain-name">${label}</span>
     </a>
   </li>`;
@@ -833,6 +835,7 @@ function AppRow({ app, onLaunch }) {
   const [busy, setBusy] = useState(false);
   const label = app.name || app.app_id;
   return html`<li>
+    <${AppIcon} packageId=${app.id} size=${14} />
     <span class="app-name" title=${label}>${label}</span>
     <button
       class="app-add"
