@@ -72,50 +72,62 @@ for name, clips, vokey in SEGMENTS:
 
     vlen = dur(joined)
     speed = vlen / target
+    # VIDEO ONLY here: per-segment AAC encodes carry priming/padding
+    # silence that clicks at every concat boundary. The full audio
+    # timeline is built in ONE pass below instead.
     if speed > 1.0:
-        s = min(speed, MAX_SPEED)
-        vf = f"setpts=PTS/{s:.4f}"
-        run(["-i", str(joined), "-i", str(vo),
-             "-filter_complex", f"[0:v]{vf}[v]",
-             "-map", "[v]", "-map", "1:a", "-t", f"{target:.3f}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-             "-c:a", "aac", "-b:a", "160k", str(seg)])
+        sp = min(speed, MAX_SPEED)
+        vf = f"setpts=PTS/{sp:.4f}"
     else:
-        # hold the last frame until the narration finishes
         pad = target - vlen
-        run(["-i", str(joined), "-i", str(vo),
-             "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={pad + 0.2:.3f}[v]",
-             "-map", "[v]", "-map", "1:a", "-t", f"{target:.3f}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-             "-c:a", "aac", "-b:a", "160k", str(seg)])
-    parts.append(seg)
+        vf = f"tpad=stop_mode=clone:stop_duration={pad + 0.2:.3f}"
+    run(["-i", str(joined),
+         "-filter_complex", f"[0:v]{vf}[v]",
+         "-map", "[v]", "-an", "-t", f"{target:.3f}",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", str(seg)])
+    parts.append((seg, vo))
     print(f"  {name}: clip {vlen:5.1f}s -> {target:5.1f}s (speed {min(speed, MAX_SPEED):.2f}x)")
 
 lst = OUT / "final-list.txt"
-lst.write_text("".join(f"file '{p.name}'\n" for p in parts))
+lst.write_text("".join(f"file '{seg.name}'\n" for seg, _ in parts))
 concat = OUT / "concat.mp4"
 run(["-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(concat)])
+total = dur(concat)
+
+# One continuous audio timeline: every VO line dropped at its scene's
+# actual offset (measured from the encoded segments, so drift can't
+# accumulate), the music bedded underneath, ONE aac encode — no
+# per-boundary priming gaps, no dropouts between scenes.
+offsets, at = [], 0.0
+for seg, vo in parts:
+    offsets.append(at)
+    at += dur(seg)
 
 final = OUT / "darude-demo.mp4"
 music = HERE / "music" / "sandstorm.mp3"
+inputs, chains, mix = ["-i", str(concat)], [], []
+for i, ((seg, vo), off) in enumerate(zip(parts, offsets)):
+    inputs += ["-i", str(vo)]
+    ms = int(off * 1000)
+    chains.append(f"[{i + 1}:a]aresample=48000,adelay={ms}:all=1[v{i}]")
+    mix.append(f"[v{i}]")
+n = len(parts)
 if music.exists():
-    # Bed the track under the narration: louder over the title card,
-    # ducked through the body, swelling again for the closer. Piecewise
-    # ramps (2–6 s) rather than steps so the moves read as mixing.
-    total = dur(concat)
     up2 = total - 24
     vol = (f"if(lt(t,15),0.30,"
            f"if(lt(t,21),0.30-(t-15)*0.0333,"
            f"if(lt(t,{up2:.1f}),0.10,"
            f"if(lt(t,{up2 + 6:.1f}),0.10+(t-{up2:.1f})*0.0283,0.27))))")
-    run(["-i", str(concat), "-i", str(music),
-         "-filter_complex",
-         f"[1:a]volume='{vol}':eval=frame,afade=t=out:st={total - 3:.1f}:d=3[m];"
-         f"[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-         "-map", "0:v", "-map", "[a]",
-         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(final)])
-    print("music: mixed under narration")
+    inputs += ["-i", str(music)]
+    chains.append(
+        f"[{n + 1}:a]aresample=48000,volume='{vol}':eval=frame,"
+        f"afade=t=out:st={total - 3:.1f}:d=3[m]")
+    mix.append("[m]")
+    print("music: bedded under narration")
 else:
-    concat.rename(final)
     print("music: none found (demo/video/music/sandstorm.mp3) — narration only")
+fc = ";".join(chains) + ";" + "".join(mix) +      f"amix=inputs={len(mix)}:duration=longest:normalize=0,apad,atrim=0:{total:.3f}[a]"
+run([*inputs, "-filter_complex", fc,
+     "-map", "0:v", "-map", "[a]",
+     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(final)])
 print(f"final: {final} ({dur(final):.1f}s, {final.stat().st_size // (1 << 20)} MiB)")

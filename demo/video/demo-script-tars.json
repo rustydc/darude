@@ -145,13 +145,13 @@
    "match": "packing",
    "steps": [
     {
-     "tool": "trip_replaceAll",
+     "tool": "trip_appendText",
      "args": {
-      "text": "# Lake Reunion \u2014 Packing List\n\n*Camping, five families, three days. Drafted by TARS \u2014 edit away.*\n\n## Shelter & sleep\n- [ ] Tents (one per family + the spare 3-person)\n- [ ] Sleeping bags & pads, pillows\n- [ ] Tarps + paracord, mallet, spare stakes\n\n## Kitchen crew (Rossi family leads)\n- [ ] Two camp stoves + propane\n- [ ] Cast iron, big pot, coffee kit\n- [ ] Cooler plan: meat/dairy vs drinks\n- [ ] Saturday: chicken parm night \u2014 sauce made ahead\n\n## Kids' gear\n- [ ] Life vests (check sizes!), water shoes\n- [ ] Glow sticks, headlamps, card games\n- [ ] First-aid kit + the good tweezers\n\n## Don't forget\n- [ ] Sunscreen, bug spray, batteries\n- [ ] The inflatable flamingo. Non-negotiable.\n"
+      "text": "\n\n# Lake Reunion \u2014 Packing List\n\n*Camping, five families, three days. Drafted by TARS \u2014 edit away.*\n\n## Shelter & sleep\n- [ ] Tents (one per family + the spare 3-person)\n- [ ] Sleeping bags & pads, pillows\n- [ ] Tarps + paracord, mallet, spare stakes\n\n## Kitchen crew (Rossi family leads)\n- [ ] Two camp stoves + propane\n- [ ] Cast iron, big pot, coffee kit\n- [ ] Cooler plan: meat/dairy vs drinks\n- [ ] Saturday: chicken parm night \u2014 sauce made ahead\n\n## Kids' gear\n- [ ] Life vests (check sizes!), water shoes\n- [ ] Glow sticks, headlamps, card games\n- [ ] First-aid kit + the good tweezers\n\n## Don't forget\n- [ ] Sunscreen, bug spray, batteries\n- [ ] The inflatable flamingo. Non-negotiable.\n"
      }
     }
    ],
-   "say": "Drafted \u2014 shelter, a kitchen crew section, kids' gear, and the flamingo. It's live in the trip doc now; tell everyone to pile in."
+   "say": "Drafted \u2014 shelter, a kitchen crew section, kids' gear, and the flamingo. I added it below what's already there; tell everyone to pile in."
   },
   {
    "match": "another photo",
