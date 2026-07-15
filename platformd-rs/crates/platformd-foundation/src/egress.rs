@@ -10,9 +10,22 @@
 //   * blocks SSRF / metadata targets (loopback, RFC1918, link-local
 //     169.254.0.0/16 — which includes the cloud metadata endpoint —
 //     CGNAT, ULA, multicast, …) on the *resolved* address, so a
-//     public name that resolves to an internal IP is still refused,
+//     public name that resolves to an internal IP is still refused.
+//     The manifest can NEVER open a private range — a manifest is
+//     author/installer-controlled, and "any user installs an app" must
+//     not become "any user reaches the LAN". The one override is an
+//     ADMIN grant: a broker `private_egress` row authorizing this
+//     instance to reach one private IP literal (a Home Assistant box,
+//     a NAS — see docs/private-egress.md). Grants are consulted live
+//     per connection, so a revoke cuts the next connection, the same
+//     discipline as severing a capability. Loopback, link-local/
+//     metadata, and the other hard-blocked ranges stay refused even
+//     when granted, and a *name* that resolves to a private address is
+//     always refused (that's the rebinding vector the resolve-side
+//     check exists for),
 //   * rejects bare IP-literal CONNECT targets unless the literal is
-//     explicitly allowlisted (an IP literal bypasses name filtering),
+//     explicitly allowlisted or admin-granted (an IP literal bypasses
+//     name filtering),
 //   * resolves DNS itself — the grain never does, so "resolve a name,
 //     connect to a different IP" is not a move it can make,
 //   * audits every connection (allowed or denied) into the broker's
@@ -41,7 +54,11 @@ pub struct EgressPolicy {
     /// Host allowlist. Empty = any host (still SSRF-filtered + audited).
     /// Entries may be exact (`api.openai.com`), apex+subdomain wildcards
     /// (`*.openai.com` or `.openai.com`), or — to permit a raw IP
-    /// literal target — the literal itself (`10.0.0.5`).
+    /// literal target — the literal itself (`1.2.3.4`). Private-range
+    /// literals here still resolve BLOCKED: only an admin `private_egress`
+    /// grant (checked per connection against the broker) opens a private
+    /// range, and the hard-blocked ranges (loopback, link-local/metadata,
+    /// multicast, …) are refused no matter what.
     pub allow: Vec<String>,
 }
 
@@ -65,7 +82,10 @@ impl Deny {
         match self {
             Deny::NotAllowlisted => "host not in egress allowlist",
             Deny::IpLiteralNotAllowlisted => "ip-literal target not allowlisted",
-            Deny::BlockedAddress => "target resolves to a blocked (private/metadata) address",
+            Deny::BlockedAddress => {
+                "target resolves to a blocked (private/metadata) address \
+                 (private ranges need an admin private-egress grant)"
+            }
             Deny::Unresolvable => "host did not resolve",
         }
     }
@@ -140,10 +160,15 @@ async fn handle_conn(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
 
+    // The instance's live admin-granted private hosts, read fresh per
+    // connection (one indexed query) so a revoke applies to the NEXT
+    // connection — no restart. A read failure fails closed: no grants.
+    let private_allow = broker.private_egress_for_instance(&subject).unwrap_or_default();
+
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        match resolve_checked(&host, port, &policy).await {
+        match resolve_checked(&host, port, &policy, &private_allow).await {
             Ok(upstream) => {
                 audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
                 client
@@ -179,7 +204,7 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        match resolve_checked(&host, port, &policy).await {
+        match resolve_checked(&host, port, &policy, &private_allow).await {
             Ok(mut upstream) => {
                 audit(
                     &broker,
@@ -223,8 +248,22 @@ async fn handle_conn(
 
 /// Apply policy to a host, resolve it, SSRF-filter the addresses, and
 /// connect — returning the open upstream stream or a `Deny`.
-async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result<TcpStream, Deny> {
-    check_host(host, policy)?;
+/// `private_allow` is the instance's live admin-granted private hosts
+/// (broker `private_egress` rows).
+async fn resolve_checked(
+    host: &str,
+    port: u16,
+    policy: &EgressPolicy,
+    private_allow: &[String],
+) -> Result<TcpStream, Deny> {
+    let target = check_host(host, policy, private_allow)?;
+    // Only an admin-granted IP literal may sit in a private range —
+    // the grant names the exact address, so nothing is resolved on the
+    // grain's behalf. Manifest allowlist entries never get this (a
+    // manifest is author/installer-controlled), and names never get
+    // this: a public name resolving to a private address is exactly
+    // the rebinding attack this check refuses.
+    let allow_private = target == Target::PrivateGranted;
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| Deny::Unresolvable)?
@@ -234,7 +273,7 @@ async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result
     }
     let mut saw_blocked = false;
     for addr in addrs {
-        if ip_is_blocked(addr.ip()) {
+        if ip_is_blocked(addr.ip(), allow_private) {
             saw_blocked = true;
             continue;
         }
@@ -249,8 +288,24 @@ async fn resolve_checked(host: &str, port: u16, policy: &EgressPolicy) -> Result
     }
 }
 
+/// What kind of target passed the name-side check — only an
+/// admin-granted IP literal unlocks the private ranges at resolve time.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Name,
+    /// IP literal permitted by the manifest allowlist (public use only —
+    /// a private one still resolves blocked).
+    AllowlistedIpLiteral,
+    /// IP literal permitted by an admin `private_egress` grant.
+    PrivateGranted,
+}
+
 /// Allowlist check on the *name* the grain asked for (pre-resolution).
-fn check_host(host: &str, policy: &EgressPolicy) -> Result<(), Deny> {
+fn check_host(
+    host: &str,
+    policy: &EgressPolicy,
+    private_allow: &[String],
+) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
     let is_ip_literal = host.parse::<IpAddr>().is_ok()
         // bracketed IPv6 literal, e.g. [::1]
@@ -260,20 +315,47 @@ fn check_host(host: &str, policy: &EgressPolicy) -> Result<(), Deny> {
         // IP literals bypass name allowlisting, so they must be named
         // explicitly — never permitted by an empty ("any host") policy.
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if policy.allow.iter().any(|a| a.trim_start_matches('[').trim_end_matches(']') == bare) {
-            return Ok(());
+        let strip = |a: &str| a.trim_start_matches('[').trim_end_matches(']').to_string();
+        if private_allow.iter().any(|a| strip(a) == bare) {
+            return Ok(Target::PrivateGranted);
+        }
+        if policy.allow.iter().any(|a| strip(a) == bare) {
+            return Ok(Target::AllowlistedIpLiteral);
         }
         return Err(Deny::IpLiteralNotAllowlisted);
     }
 
     if policy.allow.is_empty() {
-        return Ok(()); // any host (still SSRF-filtered after resolve)
+        return Ok(Target::Name); // any host (still SSRF-filtered after resolve)
     }
     if policy.allow.iter().any(|entry| host_matches(host, entry)) {
-        Ok(())
+        Ok(Target::Name)
     } else {
         Err(Deny::NotAllowlisted)
     }
+}
+
+/// Grant-time validation for the admin surface: a private-egress grant
+/// must name a private-range IP literal — a real LAN destination. Names
+/// are refused (they'd re-open the rebinding vector the resolve-side
+/// check closes), public addresses are refused (the manifest allowlist
+/// already handles those), and hard-blocked addresses (loopback,
+/// link-local/metadata) are refused outright — the proxy would ignore
+/// such a grant anyway, but it should never exist.
+pub fn private_egress_grantable(host: &str) -> Result<(), String> {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = bare
+        .parse()
+        .map_err(|_| format!("{host:?} is not an IP literal — private-egress grants name the exact address, never a DNS name"))?;
+    if ip_is_hard_blocked(ip) {
+        return Err(format!("{host} is loopback/link-local/metadata — never grantable"));
+    }
+    if !ip_is_private(ip) {
+        return Err(format!(
+            "{host} is a public address — use the manifest's egress allowlist for public hosts"
+        ));
+    }
+    Ok(())
 }
 
 /// Does `host` match allowlist `entry`? Exact (case-insensitive), or a
@@ -293,17 +375,26 @@ fn host_matches(host: &str, entry: &str) -> bool {
 }
 
 /// SSRF guard: is this a non-public address the proxy must refuse?
-fn ip_is_blocked(ip: IpAddr) -> bool {
+/// `allow_private` — set only for an IP literal carrying an admin
+/// `private_egress` grant — permits the merely-private ranges (RFC1918,
+/// CGNAT, ULA: real LAN destinations an admin can authorize) but never
+/// the hard block (loopback, link-local/metadata, multicast, reserved:
+/// platform sockets and cloud credentials, not devices).
+fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
+    if ip_is_hard_blocked(ip) {
+        return true;
+    }
+    !allow_private && ip_is_private(ip)
+}
+
+/// Ranges no egress target may ever be, allowlisted or not.
+fn ip_is_hard_blocked(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             o[0] == 0                                   // 0.0.0.0/8 "this network"
-                || o[0] == 10                           // 10/8 private
                 || o[0] == 127                          // loopback
                 || (o[0] == 169 && o[1] == 254)         // link-local incl 169.254.169.254 metadata
-                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16/12 private
-                || (o[0] == 192 && o[1] == 168)         // 192.168/16 private
-                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF
                 || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // TEST-NET-1
                 || o[0] >= 224 // multicast (224/4) + reserved/broadcast (240/4, 255…)
@@ -311,14 +402,32 @@ fn ip_is_blocked(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             // v4-mapped (::ffff:a.b.c.d) → apply v4 rules.
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return ip_is_blocked(IpAddr::V4(v4));
+                return ip_is_hard_blocked(IpAddr::V4(v4));
             }
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Private-use ranges: refused for resolved names and manifest entries,
+/// permitted for an admin-granted IP literal.
+fn ip_is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 10                                  // 10/8 private
+                || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16/12 private
+                || (o[0] == 192 && o[1] == 168)         // 192.168/16 private
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_private(IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xfe00) == 0xfc00       // fc00::/7 unique-local
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
         }
     }
 }
@@ -365,37 +474,42 @@ mod tests {
         EgressPolicy::new(allow.iter().map(|s| s.to_string()).collect())
     }
 
+    /// check_host with no admin private-egress grants (the common case).
+    fn check(host: &str, p: &EgressPolicy) -> Result<Target, Deny> {
+        check_host(host, p, &[])
+    }
+
     #[test]
     fn empty_allowlist_permits_any_name() {
-        assert!(check_host("api.openai.com", &policy(&[])).is_ok());
-        assert!(check_host("example.org", &policy(&[])).is_ok());
+        assert!(check("api.openai.com", &policy(&[])).is_ok());
+        assert!(check("example.org", &policy(&[])).is_ok());
     }
 
     #[test]
     fn empty_allowlist_still_rejects_ip_literals() {
         // An IP literal must never be reachable under "any host".
-        assert_eq!(check_host("1.2.3.4", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
-        assert_eq!(check_host("[2606:4700::1]", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(check("1.2.3.4", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(check("[2606:4700::1]", &policy(&[])), Err(Deny::IpLiteralNotAllowlisted));
     }
 
     #[test]
     fn exact_allowlist() {
         let p = policy(&["api.openai.com"]);
-        assert!(check_host("api.openai.com", &p).is_ok());
-        assert_eq!(check_host("evil.com", &p), Err(Deny::NotAllowlisted));
+        assert!(check("api.openai.com", &p).is_ok());
+        assert_eq!(check("evil.com", &p), Err(Deny::NotAllowlisted));
         // exact entry does not match subdomains
-        assert_eq!(check_host("x.api.openai.com", &p), Err(Deny::NotAllowlisted));
+        assert_eq!(check("x.api.openai.com", &p), Err(Deny::NotAllowlisted));
     }
 
     #[test]
     fn wildcard_allowlist_matches_apex_and_subdomains() {
         for entry in ["*.openai.com", ".openai.com"] {
             let p = policy(&[entry]);
-            assert!(check_host("openai.com", &p).is_ok(), "{entry} apex");
-            assert!(check_host("api.openai.com", &p).is_ok(), "{entry} sub");
-            assert!(check_host("a.b.openai.com", &p).is_ok(), "{entry} deep");
-            assert_eq!(check_host("openai.com.evil.com", &p), Err(Deny::NotAllowlisted));
-            assert_eq!(check_host("notopenai.com", &p), Err(Deny::NotAllowlisted));
+            assert!(check("openai.com", &p).is_ok(), "{entry} apex");
+            assert!(check("api.openai.com", &p).is_ok(), "{entry} sub");
+            assert!(check("a.b.openai.com", &p).is_ok(), "{entry} deep");
+            assert_eq!(check("openai.com.evil.com", &p), Err(Deny::NotAllowlisted));
+            assert_eq!(check("notopenai.com", &p), Err(Deny::NotAllowlisted));
         }
     }
 
@@ -403,45 +517,99 @@ mod tests {
     fn ip_literal_must_be_explicitly_allowlisted() {
         let p = policy(&["10.0.0.5"]);
         // allowlisted literal passes the *name* check (SSRF still applies later)
-        assert!(check_host("10.0.0.5", &p).is_ok());
-        assert_eq!(check_host("10.0.0.6", &p), Err(Deny::IpLiteralNotAllowlisted));
+        assert!(check("10.0.0.5", &p).is_ok());
+        assert_eq!(check("10.0.0.6", &p), Err(Deny::IpLiteralNotAllowlisted));
     }
 
     #[test]
     fn trailing_dot_is_ignored() {
         let p = policy(&["api.openai.com"]);
-        assert!(check_host("api.openai.com.", &p).is_ok());
+        assert!(check("api.openai.com.", &p).is_ok());
     }
 
     #[test]
     fn ssrf_blocks_internal_v4() {
         for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
-            assert!(ip_is_blocked(s.parse().unwrap()), "{s} should be blocked");
+            assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} should be blocked");
         }
     }
 
     #[test]
     fn ssrf_allows_public_v4() {
         for s in ["1.1.1.1", "8.8.8.8", "140.82.121.4", "172.15.0.1", "172.32.0.1"] {
-            assert!(!ip_is_blocked(s.parse().unwrap()), "{s} should be allowed");
+            assert!(!ip_is_blocked(s.parse().unwrap(), false), "{s} should be allowed");
         }
     }
 
     #[test]
     fn ssrf_blocks_internal_v6() {
-        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-        assert!(ip_is_blocked("fc00::1".parse().unwrap())); // ULA
-        assert!(ip_is_blocked("fe80::1".parse().unwrap())); // link-local
-        assert!(ip_is_blocked("ff02::1".parse().unwrap())); // multicast
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::LOCALHOST), false));
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::UNSPECIFIED), false));
+        assert!(ip_is_blocked("fc00::1".parse().unwrap(), false)); // ULA
+        assert!(ip_is_blocked("fe80::1".parse().unwrap(), false)); // link-local
+        assert!(ip_is_blocked("ff02::1".parse().unwrap(), false)); // multicast
         // v4-mapped metadata address
-        assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap(), false));
     }
 
     #[test]
     fn ssrf_allows_public_v6() {
-        assert!(!ip_is_blocked("2606:4700:4700::1111".parse().unwrap()));
-        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!ip_is_blocked("2606:4700:4700::1111".parse().unwrap(), false));
+        assert!(!ip_is_blocked(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), false));
+    }
+
+    #[test]
+    fn admin_grant_unlocks_private_but_not_hard_blocked() {
+        // The carve-out: merely-private ranges open up for an IP literal
+        // carrying an admin private-egress grant…
+        for s in ["10.1.2.3", "172.16.0.1", "192.168.1.10", "100.64.0.1", "fc00::1", "::ffff:192.168.1.10"] {
+            assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} blocked without a grant");
+            assert!(!ip_is_blocked(s.parse().unwrap(), true), "{s} allowed when granted");
+        }
+        // …but the hard block holds no matter what: loopback reaches
+        // platform sockets, link-local reaches cloud metadata.
+        for s in ["127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1", "fe80::1"] {
+            assert!(ip_is_blocked(s.parse().unwrap(), true), "{s} must stay blocked");
+        }
+    }
+
+    #[test]
+    fn check_host_classifies_granted_vs_manifest_vs_names() {
+        // Only an admin private-egress grant yields PrivateGranted — the
+        // classification that unlocks private ranges in resolve_checked.
+        // A manifest-allowlisted literal stays AllowlistedIpLiteral
+        // (usable for public pins; a private one still resolves
+        // blocked), and a name never unlocks anything even when
+        // allowlisted — a public name resolving to a private address is
+        // the rebinding attack the resolve-side check refuses.
+        let p = policy(&["192.168.1.10", "1.2.3.4", "ha.example.com"]);
+        let grants = vec!["192.168.1.20".to_string()];
+        assert_eq!(check_host("192.168.1.20", &p, &grants), Ok(Target::PrivateGranted));
+        assert_eq!(check_host("192.168.1.10", &p, &grants), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("1.2.3.4", &p, &grants), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("ha.example.com", &p, &grants), Ok(Target::Name));
+        assert_eq!(check_host("192.168.1.11", &p, &grants), Err(Deny::IpLiteralNotAllowlisted));
+        // A grant also serves as the literal's name-side permit under an
+        // empty ("any host") policy — no manifest entry needed.
+        let any = policy(&[]);
+        assert_eq!(check_host("192.168.1.20", &any, &grants), Ok(Target::PrivateGranted));
+        assert_eq!(check_host("anything.example", &any, &grants), Ok(Target::Name));
+        assert_eq!(check_host("192.168.1.10", &any, &grants), Err(Deny::IpLiteralNotAllowlisted));
+    }
+
+    #[test]
+    fn grantable_hosts_are_private_literals_only() {
+        // Grant-time validation for the admin surface.
+        assert!(private_egress_grantable("192.168.1.10").is_ok());
+        assert!(private_egress_grantable("10.0.0.5").is_ok());
+        assert!(private_egress_grantable("[fc00::1]").is_ok());
+        // Names would re-open the rebinding vector.
+        assert!(private_egress_grantable("ha.local").is_err());
+        // Public addresses belong in the manifest allowlist.
+        assert!(private_egress_grantable("1.2.3.4").is_err());
+        // Hard-blocked addresses are never grantable.
+        assert!(private_egress_grantable("127.0.0.1").is_err());
+        assert!(private_egress_grantable("169.254.169.254").is_err());
     }
 
     #[test]
@@ -508,6 +676,22 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(assert_denied(&[], b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn manifest_allowlisted_private_literal_is_still_denied() {
+        // The load-bearing property: a manifest (author/installer-
+        // controlled) naming a private literal does NOT open the LAN.
+        // The literal passes the name-side allowlist, then resolves
+        // blocked — only an admin private_egress row would unlock it,
+        // and the test broker has none.
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(assert_denied(
+                &["192.168.1.10"],
+                b"CONNECT 192.168.1.10:8123 HTTP/1.1\r\n\r\n",
+            ))
             .await;
     }
 

@@ -1074,6 +1074,88 @@ export function IsolationTab() {
   </section>`;
 }
 
+// --- private egress (admin: the LAN whitelist) -------------------------
+
+export function EgressTab() {
+  const app = useApp();
+  const { data, reload } = useLoader(() => getJson("/api/admin/egress"), [app.tick]);
+  const grants = data?.grants || [];
+  const instances = data?.instances || [];
+  const [instanceId, setInstanceId] = useState("");
+  const [host, setHost] = useState("");
+
+  async function grant() {
+    if (!instanceId || !host.trim()) {
+      alert("pick an instance and enter a private IP");
+      return;
+    }
+    const reason = prompt(`Reason for letting this grain reach ${host.trim()}?`, "");
+    if (reason === null) return;
+    const r = await post("/api/admin/egress/grant", {
+      instanceId,
+      host: host.trim(),
+      reason,
+    });
+    if (!r.ok) alert(r.data.error || "grant failed");
+    else setHost("");
+    reload();
+  }
+  async function revoke(g) {
+    const r = await post("/api/admin/egress/revoke", {
+      instanceId: g.instanceId,
+      host: g.host,
+    });
+    if (!r.ok) alert(r.data.error || "revoke failed");
+    reload();
+  }
+
+  return html`<section>
+    <h2>private egress</h2>
+    <p class="status">
+      The egress proxy refuses LAN/private targets no matter what an
+      app's manifest allowlists — installing an app must never open the
+      LAN. A grant here authorizes ONE grain to reach ONE private IP
+      literal (a Home Assistant box, a NAS). Checked per connection:
+      revoking cuts the next connection, no restart. See
+      docs/private-egress.md.
+    </p>
+    <div class="row">
+      <select value=${instanceId} onChange=${(e) => setInstanceId(e.target.value)}>
+        <option value="">— egress-capable grain —</option>
+        ${instances.map(
+          (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
+            ${i.name} (${i.appId})
+          </option>`,
+        )}
+      </select>
+      <input
+        placeholder="192.168.1.10"
+        value=${host}
+        onInput=${(e) => setHost(e.target.value)}
+      />
+      <button onClick=${grant}>grant</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th>grain</th><th>host</th><th>reason</th><th>granted by</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${grants.length === 0
+          ? html`<tr><td colspan="5" class="status">no private-egress grants — the LAN is shut</td></tr>`
+          : grants.map(
+              (g) => html`<tr key=${g.id}>
+                <td>${g.instanceName || html`<code class="id">${g.instanceId.slice(0, 8)}</code>`}</td>
+                <td><code>${g.host}</code></td>
+                <td>${g.reason || "—"}</td>
+                <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
+                <td><button onClick=${() => revoke(g)}>revoke</button></td>
+              </tr>`,
+            )}
+      </tbody>
+    </table>
+  </section>`;
+}
+
 // --- dialogs -----------------------------------------------------------
 
 // Drive a native <dialog> from a boolean `open` prop. Returns the ref to

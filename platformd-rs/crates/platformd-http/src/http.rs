@@ -1858,6 +1858,177 @@ async fn route_api_admin_isolation_revoke(
     }
 }
 
+// --- admin: private egress (the LAN whitelist) --------------------------
+//
+// The egress proxy refuses private-range targets no matter what a
+// manifest allowlists — a manifest is author/installer-controlled, so
+// "any user installs an app" must never become "any user reaches the
+// LAN". A `private_egress` grant is the only override: an admin
+// authorizes ONE instance to reach ONE private IP literal. Consulted
+// live per connection, so revoking cuts the next connection. See
+// docs/private-egress.md.
+
+/// GET /api/admin/egress — live grants, plus the egress-capable
+/// instances an admin might grant to (for the dashboard's picker).
+async fn route_api_admin_egress_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let rows: Vec<(String, String, String)> = match state.db.with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, package_id, name FROM app_instances
+             WHERE deleted_at IS NULL ORDER BY created_at ASC",
+        )?;
+        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut instance_names: HashMap<String, String> = HashMap::new();
+    let mut instances = Vec::new();
+    for (id, package_id, name) in rows {
+        instance_names.insert(id.clone(), name.clone());
+        // Only egress-capable grains can use a grant; keep the picker
+        // to those.
+        let Ok(manifest) =
+            darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &package_id)
+        else {
+            continue;
+        };
+        if !darude_platformd_lib::manifest::grain_egress(manifest.primary_grain()) {
+            continue;
+        }
+        instances.push(serde_json::json!({
+            "instanceId": id,
+            "name": name,
+            "appId": manifest.id,
+        }));
+    }
+    let grants = match state.broker.list_private_egress() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let grants: Vec<_> = grants
+        .into_iter()
+        .map(|(id, instance_id, host, reason, granted_by, created_at)| {
+            serde_json::json!({
+                "id": id,
+                "instanceId": instance_id,
+                "instanceName": instance_names.get(&instance_id),
+                "host": host,
+                "reason": reason,
+                "grantedBy": granted_by,
+                "createdAt": created_at,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "grants": grants, "instances": instances }))
+}
+
+#[derive(Deserialize)]
+struct EgressGrantPayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    host: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// POST /api/admin/egress/grant — authorize an instance to reach one
+/// private IP literal.
+async fn route_api_admin_egress_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressGrantPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    // Grants name a private-range IP literal, nothing else — names
+    // would re-open rebinding, public hosts belong in the manifest,
+    // and loopback/metadata are never grantable.
+    if let Err(reason) = darude_platformd_lib::egress::private_egress_grantable(&body.host) {
+        return err(StatusCode::BAD_REQUEST, reason);
+    }
+    // Store the canonical literal so the proxy's exact-match comparison
+    // can't be defeated by formatting ("[fc00::1]" vs "fc00::1").
+    let host = body
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| body.host.trim().to_string());
+    // The grant must reference a real, live instance.
+    let exists: bool = match state.db.with(|c| -> Result<bool> {
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![body.instance_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return err(StatusCode::NOT_FOUND, "no such instance");
+    }
+    match state.broker.private_egress_for_instance(&body.instance_id) {
+        Ok(hosts) if hosts.iter().any(|h| h == &host) => {
+            return err(StatusCode::CONFLICT, "already granted");
+        }
+        Ok(_) => {}
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    match state.broker.grant_private_egress(&body.instance_id, &host, &body.reason, &user.id) {
+        Ok(id) => json(StatusCode::OK, serde_json::json!({ "id": id })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EgressRevokePayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    /// Omit to revoke every host granted to the instance.
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// POST /api/admin/egress/revoke — shut the LAN again. Applies to the
+/// instance's next proxied connection; no restart needed.
+async fn route_api_admin_egress_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressRevokePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state
+        .broker
+        .revoke_private_egress(&body.instance_id, body.host.as_deref(), &user.id)
+    {
+        Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 struct SharePayload {
     handle: String,
@@ -3738,6 +3909,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
+        .route("/api/admin/egress", get(route_api_admin_egress_get))
+        .route("/api/admin/egress/grant", post(route_api_admin_egress_grant))
+        .route("/api/admin/egress/revoke", post(route_api_admin_egress_revoke))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))

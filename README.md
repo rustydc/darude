@@ -97,6 +97,26 @@ First-party grains (`platformd-rs/crates/apps/`):
   web.fetch(url=...)`), dispatched dynamically via runtime schema
   introspection.
 - **cap-echo** — hidden test grain exercising cap-param delegation.
+- **home-assistant** — bridge to a *remote* Home Assistant instance
+  (the user's existing HA-OS box; HA itself can't usefully run in a
+  grain — its job is ambient LAN authority the sandbox exists to deny).
+  The provider pattern pointed at the user's house: base URL +
+  long-lived access token entered via the grain's web UI, held in
+  private state, every call an audited egress hop. `homeassistant.v1`
+  gives agents states/areas reads (with context-lean options —
+  attribute-omitting surveys, template render for HA-side
+  aggregation), per-service signatures for correct payloads, history
+  for diagnostics, durable state-change watches (cursor-polled from
+  `/api/states`), and — behind `write` — `callService` plus
+  `writeConfig`/`deleteConfig`, so an agent can author its own HA
+  automations/scripts/scenes (HA's config REST API), not just drive
+  devices. A LAN instance needs an
+  **admin private-egress grant** (`docs/private-egress.md`): manifests
+  can never open private ranges — installing an app must not open the
+  LAN — so an admin authorizes the one grain to reach the one IP
+  literal, checked live per connection (revoke cuts the next
+  connection), with loopback/metadata and private *resolutions* (the
+  rebinding vector) still refused.
 - **immich** — self-hosted photos as a single `runtime: compose` grain
   (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
   it exercises the compose runtime but the rootless-under-bwrap

@@ -439,6 +439,125 @@ impl Broker {
         })
     }
 
+    // --- Private egress (the admin-controlled LAN whitelist) ---
+    //
+    // The per-grain forward proxy refuses private-range targets
+    // (RFC1918/CGNAT/ULA) regardless of the manifest allowlist — the
+    // manifest is author/installer-controlled and must never open the
+    // LAN. A `private_egress` row is the only override: an admin
+    // authorizes one INSTANCE to reach one private IP literal. The
+    // proxy consults live rows per connection, so revoking cuts the
+    // next connection — the capability-sever discipline, no restart.
+
+    /// Admin grants an instance egress to one private IP literal.
+    /// Returns the grant id. Emits an audit row. The HTTP layer
+    /// validates the host is actually a private-range literal (the
+    /// proxy's hard block — loopback, metadata — holds regardless).
+    pub fn grant_private_egress(
+        &self,
+        instance_id: &str,
+        host: &str,
+        reason: &str,
+        granted_by: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO private_egress
+                   (id, instance_id, host, reason, granted_by, created_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![id, instance_id, host, reason, granted_by, now],
+            )?;
+            Ok(())
+        })?;
+        // Opening the LAN is a security-relevant admin action; log it
+        // next to capability/egress events.
+        let _ = self.audit(&AuditInput {
+            caretaker_id: id.clone(),
+            subject_id: instance_id.to_string(),
+            session_id: Some(granted_by.to_string()),
+            interface: Some("net.egress".to_string()),
+            operation: format!("private_egress.grant {host}"),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        Ok(id)
+    }
+
+    /// Revoke live private-egress grants for an instance — one host, or
+    /// every host when `host` is None. The next proxied connection is
+    /// refused. Emits an audit row. Returns the number revoked.
+    pub fn revoke_private_egress(
+        &self,
+        instance_id: &str,
+        host: Option<&str>,
+        revoked_by: &str,
+    ) -> Result<usize> {
+        let now = (self.now)();
+        let n = self.db.with(|c| -> Result<usize> {
+            let n = match host {
+                Some(h) => c.execute(
+                    "UPDATE private_egress SET revoked_at = ?1
+                     WHERE instance_id = ?2 AND host = ?3 AND revoked_at IS NULL",
+                    params![now, instance_id, h],
+                )?,
+                None => c.execute(
+                    "UPDATE private_egress SET revoked_at = ?1
+                     WHERE instance_id = ?2 AND revoked_at IS NULL",
+                    params![now, instance_id],
+                )?,
+            };
+            Ok(n)
+        })?;
+        if n > 0 {
+            let _ = self.audit(&AuditInput {
+                caretaker_id: instance_id.to_string(),
+                subject_id: instance_id.to_string(),
+                session_id: Some(revoked_by.to_string()),
+                interface: Some("net.egress".to_string()),
+                operation: format!(
+                    "private_egress.revoke {}",
+                    host.unwrap_or("*")
+                ),
+                status: AuditStatus::Ok,
+                error: None,
+            });
+        }
+        Ok(n)
+    }
+
+    /// The private hosts this instance may currently reach — what the
+    /// forward proxy consults on every connection. Empty for the
+    /// (overwhelmingly common) ungranted case.
+    pub fn private_egress_for_instance(&self, instance_id: &str) -> Result<Vec<String>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT host FROM private_egress
+                 WHERE instance_id = ?1 AND revoked_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let it = stmt.query_map(params![instance_id], |r| r.get::<_, String>(0))?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    /// Every live grant, for the admin dashboard:
+    /// (id, instance_id, host, reason, granted_by, created_at).
+    pub fn list_private_egress(&self) -> Result<Vec<(String, String, String, String, String, i64)>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, instance_id, host, reason, granted_by, created_at
+                 FROM private_egress WHERE revoked_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let it = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
     // --- Launch authority (package launch policy + per-principal grants) ---
     //
     // Mirrors privileged isolation: a package's `launch_policy` is the
@@ -2063,6 +2182,45 @@ mod tests {
         );
         // A different digest is unaffected — grants are per content digest.
         assert_eq!(b.privileged_tier_for_digest(Some("sha256:other")).unwrap(), None);
+    }
+
+    // --- private egress --------------------------------------------------
+
+    #[test]
+    fn private_egress_default_is_empty() {
+        // No grant → the proxy sees no private hosts → LAN stays shut.
+        let b = fresh();
+        assert!(b.private_egress_for_instance("inst-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn private_egress_grant_query_revoke() {
+        let b = fresh();
+        b.grant_private_egress("inst-1", "192.168.1.10", "rusty's HA box", "admin1").unwrap();
+        b.grant_private_egress("inst-1", "192.168.1.11", "the NAS", "admin1").unwrap();
+        b.grant_private_egress("inst-2", "10.0.0.5", "other grain", "admin1").unwrap();
+        assert_eq!(
+            b.private_egress_for_instance("inst-1").unwrap(),
+            vec!["192.168.1.10".to_string(), "192.168.1.11".to_string()]
+        );
+        // Grants are per instance — inst-2's host never leaks to inst-1.
+        assert_eq!(b.private_egress_for_instance("inst-2").unwrap(), vec!["10.0.0.5".to_string()]);
+
+        // Revoke one host; the other survives.
+        assert_eq!(b.revoke_private_egress("inst-1", Some("192.168.1.10"), "admin1").unwrap(), 1);
+        assert_eq!(
+            b.private_egress_for_instance("inst-1").unwrap(),
+            vec!["192.168.1.11".to_string()]
+        );
+        // Revoke-all sweeps the rest; revoking again is a no-op.
+        assert_eq!(b.revoke_private_egress("inst-1", None, "admin1").unwrap(), 1);
+        assert!(b.private_egress_for_instance("inst-1").unwrap().is_empty());
+        assert_eq!(b.revoke_private_egress("inst-1", None, "admin1").unwrap(), 0);
+        // The dashboard listing shows only live grants.
+        let live = b.list_private_egress().unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].1, "inst-2");
+        assert_eq!(live[0].2, "10.0.0.5");
     }
 
     // --- state templates ------------------------------------------------
