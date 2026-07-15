@@ -7,6 +7,7 @@
 using Intro = import "introspectable.capnp";
 using TextWriter = import "text-writer.capnp".TextWriter;
 using Persistent = import "persistent.capnp".Persistent;
+using Blob = import "blob.capnp".Blob;
 
 # extends(Persistent) lets a grain holding an LlmChatV1 cap call
 # `cap.save()` directly to mint a SturdyRef token, without having to
@@ -83,25 +84,15 @@ interface LlmChatV1 extends(Persistent) {
   }
 
   # One piece of a message's content. A message is an ordered list of
-  # parts: text interleaved with binary attachments (images, PDFs).
-  # Providers render each part into their vendor's content-block shape
-  # (Anthropic image/document blocks, OpenAI input_image/input_file).
+  # parts: text interleaved with binary attachments (the shared Blob —
+  # see blob.capnp). Providers render each part into their vendor's
+  # content-block shape: image/* becomes a vision block, application/pdf
+  # a document block (OpenAI input_image/input_file), anything else is
+  # degraded to an in-band note.
   struct Part {
     union {
       text @0 :Text;
-      blob :group {
-        # MIME type drives rendering: image/* becomes a vision block,
-        # application/pdf a document block. Anything else is rejected
-        # by the provider with an in-band error.
-        mimeType @1 :Text;
-        # Original file name (display + type hints for PDF readers).
-        fileName @2 :Text;
-        # Raw bytes — base64 encoding happens at the provider's HTTP
-        # layer, never on the capnp wire. Practical ceiling is the
-        # capnp message read limit; providers also enforce their
-        # vendor's per-image/document limits in-band.
-        data     @3 :Data;
-      }
+      blob @1 :Blob;
     }
   }
 

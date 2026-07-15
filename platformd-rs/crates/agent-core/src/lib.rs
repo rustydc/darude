@@ -908,10 +908,10 @@ const MAX_TOOL_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 /// Marshal a result `Value` to JSON, registering any caps it carries
 /// (so they become callable tools + cap-ref strings). Binary payloads
-/// that follow the `(data :Data, contentType :Text)` convention (e.g.
-/// photoprism `getThumbnail`, web-fetch's binary responses) are pulled
-/// out into `blobs` so the provider can attach them to the tool result
-/// as vision/document blocks; the JSON keeps a placeholder note.
+/// carried as the platform-shared `Blob` struct (schemas/blob.capnp —
+/// photoprism `getThumbnail`, web-fetch's binary responses, ...) are
+/// pulled out into `blobs` so the provider can attach them to the tool
+/// result as vision/document blocks; the JSON keeps a placeholder note.
 fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Value {
     match v {
         IValue::Null => Value::Null,
@@ -938,46 +938,11 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Valu
             if is_opaque_cap(&fields) {
                 return json!(register_opaque_cap(fields, st));
             }
-            let attachment_mime = attachment_mime(&fields);
-            let file_name = fields_file_name(&fields);
+            if let Some(placeholder) = try_extract_blob(&fields, blobs) {
+                return placeholder;
+            }
             let mut obj = serde_json::Map::new();
             for (k, val) in fields {
-                // The attachment convention: this struct's `data` is a
-                // binary payload typed by its `contentType` sibling.
-                let is_attachment_data =
-                    attachment_mime.is_some() && k == "data" && matches!(val, IValue::Data(_));
-                if is_attachment_data {
-                    let mime = attachment_mime.clone().unwrap_or_default();
-                    let IValue::Data(d) = val else { unreachable!() };
-                    if d.is_empty() {
-                        continue; // e.g. web-fetch text responses
-                    }
-                    if d.len() > MAX_TOOL_BLOB_BYTES {
-                        obj.insert(
-                            k,
-                            json!(format!(
-                                "<{} bytes — too large to attach; request a smaller \
-                                 size/thumbnail if available>",
-                                d.len()
-                            )),
-                        );
-                        continue;
-                    }
-                    obj.insert(
-                        k,
-                        json!(format!(
-                            "<{} bytes of {mime} — attached to this tool result; you can \
-                             see it>",
-                            d.len()
-                        )),
-                    );
-                    blobs.push(Part::Blob {
-                        mime_type: mime,
-                        file_name: file_name.clone(),
-                        data: d,
-                    });
-                    continue;
-                }
                 obj.insert(k, result_to_json(val, st, blobs));
             }
             Value::Object(obj)
@@ -985,33 +950,48 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Valu
     }
 }
 
-/// If this struct follows the attachment convention — a non-empty
-/// `data :Data` next to a `contentType :Text` naming a renderable MIME
-/// type — return that MIME type (parameters like `; charset=` stripped).
-fn attachment_mime(fields: &[(String, IValue)]) -> Option<String> {
-    let has_data = fields
-        .iter()
-        .any(|(k, v)| k == "data" && matches!(v, IValue::Data(d) if !d.is_empty()));
-    if !has_data {
+/// If this struct is the platform-shared `Blob` (schemas/blob.capnp:
+/// exactly `mimeType :Text`, `fileName :Text`, `data :Data` — matched
+/// structurally, same trick as `is_opaque_cap`), extract it: viewable
+/// payloads are pushed onto `blobs` for the provider to attach, and
+/// the returned JSON tells the model what happened. `None` when the
+/// struct isn't a Blob.
+fn try_extract_blob(fields: &[(String, IValue)], blobs: &mut Vec<Part>) -> Option<Value> {
+    if fields.len() != 3 {
         return None;
     }
-    let ct = fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        ("contentType", IValue::Text(s)) => Some(s.clone()),
-        _ => None,
-    })?;
-    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    Part::is_supported_blob(&mime).then_some(mime)
-}
-
-/// Optional `fileName :Text` sibling on an attachment struct.
-fn fields_file_name(fields: &[(String, IValue)]) -> String {
-    fields
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("fileName", IValue::Text(s)) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
+    let mut mime = None;
+    let mut name = None;
+    let mut data = None;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("mimeType", IValue::Text(s)) => mime = Some(s.clone()),
+            ("fileName", IValue::Text(s)) => name = Some(s.clone()),
+            ("data", IValue::Data(d)) => data = Some(d),
+            _ => return None,
+        }
+    }
+    let (mime, name, data) = (mime?, name?, data?);
+    if data.is_empty() {
+        // An unset Blob field (e.g. a text web-fetch response).
+        return Some(Value::Null);
+    }
+    let mime_norm = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !Part::is_supported_blob(&mime_norm) {
+        return Some(json!(format!("<{} bytes of {mime} — not viewable here>", data.len())));
+    }
+    if data.len() > MAX_TOOL_BLOB_BYTES {
+        return Some(json!(format!(
+            "<{} bytes of {mime} — too large to attach; request a smaller size/thumbnail \
+             if available>",
+            data.len()
+        )));
+    }
+    blobs.push(Part::Blob { mime_type: mime_norm, file_name: name, data: data.clone() });
+    Some(json!(format!(
+        "<{} bytes of {mime} — attached to this tool result; you can see it>",
+        data.len()
+    )))
 }
 
 fn is_opaque_cap(fields: &[(String, IValue)]) -> bool {
@@ -1081,6 +1061,7 @@ pub fn read_message(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessag
                 parts.push(Part::Text(t?.to_str()?.to_string()));
             }
             llm_chat_v1::part::Which::Blob(b) => {
+                let b = b?;
                 parts.push(Part::Blob {
                     mime_type: b.get_mime_type()?.to_str()?.to_string(),
                     file_name: b.get_file_name()?.to_str()?.to_string(),
@@ -1230,6 +1211,47 @@ mod tests {
             max_output_tokens: None,
             max_steps,
         }
+    }
+
+    #[test]
+    fn blob_shaped_results_are_extracted() {
+        let mut blobs = Vec::new();
+        // A viewable Blob → attached + placeholder note.
+        let fields = vec![
+            ("mimeType".to_string(), IValue::Text("image/jpeg".into())),
+            ("fileName".to_string(), IValue::Text("cat.jpg".into())),
+            ("data".to_string(), IValue::Data(vec![1, 2, 3])),
+        ];
+        let ph = try_extract_blob(&fields, &mut blobs).unwrap();
+        assert!(ph.as_str().unwrap().contains("attached"), "{ph}");
+        assert_eq!(blobs.len(), 1);
+        assert!(matches!(&blobs[0], Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
+
+        // An unset Blob field (all-empty struct) → null, nothing attached.
+        let unset = vec![
+            ("mimeType".to_string(), IValue::Text(String::new())),
+            ("fileName".to_string(), IValue::Text(String::new())),
+            ("data".to_string(), IValue::Data(Vec::new())),
+        ];
+        assert_eq!(try_extract_blob(&unset, &mut blobs), Some(Value::Null));
+        assert_eq!(blobs.len(), 1);
+
+        // A non-viewable type → note, nothing attached.
+        let video = vec![
+            ("mimeType".to_string(), IValue::Text("video/mp4".into())),
+            ("fileName".to_string(), IValue::Text(String::new())),
+            ("data".to_string(), IValue::Data(vec![9])),
+        ];
+        let ph = try_extract_blob(&video, &mut blobs).unwrap();
+        assert!(ph.as_str().unwrap().contains("not viewable"), "{ph}");
+        assert_eq!(blobs.len(), 1);
+
+        // Anything not exactly Blob-shaped passes through untouched.
+        let other = vec![
+            ("data".to_string(), IValue::Data(vec![1])),
+            ("x".to_string(), IValue::Int(1)),
+        ];
+        assert!(try_extract_blob(&other, &mut blobs).is_none());
     }
 
     #[test]

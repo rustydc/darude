@@ -81,8 +81,11 @@ impl web_fetch_v1::Server for WebFetch {
                                         HARD_MAX_BYTES,
                                     ));
                                 } else {
-                                    resp.set_data(&bytes);
                                     resp.set_error("");
+                                    let mut blob = resp.init_blob();
+                                    blob.set_mime_type(&content_type);
+                                    blob.set_file_name(&file_name_from_url(&url));
+                                    blob.set_data(&bytes);
                                 }
                             }
                             Err(e) => {
@@ -121,11 +124,20 @@ impl web_fetch_v1::Server for WebFetch {
     }
 }
 
-/// Content types that ride the binary `data` field instead of the
+/// Content types that ride the binary `blob` field instead of the
 /// decoded-text `body`: what the agent loop can show a model directly.
 fn is_binary(content_type: &str) -> bool {
     let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     mime.starts_with("image/") || mime == "application/pdf"
+}
+
+/// Best-effort file name for a fetched blob: the URL's last path
+/// segment, query stripped. Display/type-hint only — empty is fine.
+fn file_name_from_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next()
+        .filter(|seg| seg.contains('.') && !seg.contains(':'))
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8

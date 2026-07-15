@@ -342,9 +342,9 @@ impl photoprism_v1::Server for PhotoprismBridge {
                     "thumbnail",
                 )
                 .await?;
-            let mut out = results.get();
-            out.set_data(&data);
-            out.set_content_type(&content_type);
+            let mut blob = results.get().init_blob();
+            blob.set_mime_type(&content_type);
+            blob.set_data(&data);
             Ok(())
         })
     }
@@ -364,9 +364,9 @@ impl photoprism_v1::Server for PhotoprismBridge {
                     "download",
                 )
                 .await?;
-            let mut out = results.get();
-            out.set_data(&data);
-            out.set_content_type(&content_type);
+            let mut blob = results.get().init_blob();
+            blob.set_mime_type(&content_type);
+            blob.set_data(&data);
             Ok(())
         })
     }
@@ -1010,7 +1010,8 @@ mod tests {
             req.get().set_size("");
             let resp = req.send().promise.await.unwrap();
             let r = resp.get().unwrap();
-            assert_eq!(r.get_data().unwrap(), b"x");
+            let blob = r.get_blob().unwrap();
+            assert_eq!(blob.get_data().unwrap(), b"x");
             let reqs = mock.requests.lock().unwrap();
             assert_eq!(reqs.len(), 2, "{reqs:?}");
             assert!(reqs[1].starts_with("GET /api/v1/t/abc123/pt1/tile_500"), "{}", reqs[1]);
