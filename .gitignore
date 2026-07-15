@@ -12,3 +12,8 @@ data/
 # First-party grain OCI archives — build artifacts from scripts/pack-first-party.sh
 platformd-rs/crates/apps/*/img.tar
 platformd-rs/crates/apps/agent/*.tar
+# Demo video production artifacts (demo/video/README.md)
+demo/video/takes/
+demo/video/vo/
+demo/video/out/
+demo/video/world.env

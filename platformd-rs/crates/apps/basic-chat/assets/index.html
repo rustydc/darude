@@ -778,14 +778,20 @@
         if (eventName === "done") {
           // Final metadata: stamp reply provenance (which model the
           // provider reported actually running) onto the streamed
-          // message's role line.
+          // message's role line...
           try {
             const meta = JSON.parse(data);
             if (meta.model && assistantEl._modelEl) {
               assistantEl._modelEl.textContent = "· " + meta.model;
             }
           } catch {}
-          continue;
+          // ...then the turn is over. Return rather than waiting for
+          // stream EOF: the body only closes when every server-side
+          // clone of the channel drops, and a provider that holds its
+          // sink caps past the turn (llm-fake does) would otherwise
+          // wedge the send button forever.
+          reader.cancel().catch(() => {});
+          return;
         }
         if (eventName === "tool") {
           // Live per-tool-call status (started/finished), keyed by
@@ -797,9 +803,10 @@
         }
         if (eventName === "error") {
           appendText(assistantEl, `\n\n[error: ${data}]`);
-        } else {
-          appendText(assistantEl, data);
+          reader.cancel().catch(() => {});
+          return;
         }
+        appendText(assistantEl, data);
       }
     }
   }
