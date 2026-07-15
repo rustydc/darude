@@ -15,7 +15,9 @@ as wiring chat → router → provider.
 
 The design rationale lives in [`docs/plan.md`](docs/plan.md). For a
 hosted deployment recipe (EC2 + Docker Compose + wildcard TLS), see
-[`deploy/README.md`](deploy/README.md).
+[`deploy/README.md`](deploy/README.md). Adding an app to the catalog?
+Start at [`docs/grain-authoring.md`](docs/grain-authoring.md) — the
+grain contract, the five boots, and the ship checklist.
 
 ```text
 chat ──llm.chat.v1──> router ──llm.chat.v1──> provider ──HTTPS──> OpenAI
