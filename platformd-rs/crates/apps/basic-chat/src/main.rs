@@ -1351,13 +1351,14 @@ fn wire_content(m: &Message) -> String {
     }
 }
 
-/// The wire parts for one message: the (author-prefixed) text, then
-/// each attachment decoded from its base64 transport form into a raw
-/// blob part. Undecodable attachments are dropped with a warning
-/// (validation on the send path should have rejected them already).
+/// The wire parts for one message: its text (already model-ready —
+/// `build_context` bakes the author prefix in), then each attachment
+/// decoded from its base64 transport form into a raw blob part.
+/// Undecodable attachments are dropped with a warning (validation on
+/// the send path should have rejected them already).
 fn wire_parts(m: &Message) -> Vec<agent_core::Part> {
     let mut parts = Vec::new();
-    let text = wire_content(m);
+    let text = m.content.clone();
     if !text.is_empty() || m.attachments.is_empty() {
         parts.push(agent_core::Part::Text(text));
     }
