@@ -31,9 +31,11 @@ mod notify;
 mod store;
 
 use anyhow::Result;
+use base64::prelude::*;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
+use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
@@ -79,10 +81,27 @@ struct StashedCap {
     schema: Vec<u8>,
 }
 
+/// One binary attachment on a user message: an image or a PDF the
+/// sender added in the composer. `data` is base64 (it rides JSON to and
+/// from the browser and the store); the capnp send paths decode it into
+/// a raw blob part.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Attachment {
+    #[serde(rename = "mimeType")]
+    mime_type: String,
+    #[serde(rename = "fileName", default)]
+    file_name: String,
+    data: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Message {
     role: String,
     content: String,
+    /// Images/PDFs attached to a user message. Rendered in the UI and
+    /// sent to the model as blob parts alongside the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<Attachment>,
     /// Display name of the author for a user message (empty for
     /// assistant/system). basic-chat is multi-user: a single shared
     /// conversation can carry messages from several collaborators, so
@@ -100,6 +119,19 @@ struct Message {
     /// to the client.
     #[serde(rename = "authorId", default, skip_serializing_if = "String::is_empty")]
     author_id: String,
+}
+
+impl Message {
+    /// A plain text message with no attachments.
+    fn text(role: &str, content: impl Into<String>, author: &str, author_id: &str) -> Self {
+        Message {
+            role: role.into(),
+            content: content.into(),
+            attachments: Vec::new(),
+            author: author.into(),
+            author_id: author_id.into(),
+        }
+    }
 }
 
 /// One model the upstream `llm.chat.v1` advertises (from listModels).
@@ -356,22 +388,8 @@ impl AppCtx {
 
     /// Append a message to a shared conversation in both the in-memory
     /// cache and the store. Returns the message's index in the
-    /// conversation. `author` is the display name for user messages
-    /// (empty for assistant/system). Assumes the room is loaded.
-    fn push_message(
-        &self,
-        idx: usize,
-        role: &str,
-        author: &str,
-        author_id: &str,
-        content: &str,
-    ) -> usize {
-        let m = Message {
-            role: role.into(),
-            content: content.into(),
-            author: author.into(),
-            author_id: author_id.into(),
-        };
+    /// conversation. Assumes the room is loaded.
+    fn push_message(&self, idx: usize, m: Message) -> usize {
         let (conv_id, mi) = {
             let mut room = self.room.borrow_mut();
             let conv = &mut room.conversations[idx];
@@ -481,17 +499,8 @@ impl AppCtx {
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
         let idx = idx_of(&conv_id)?;
-        self.push_message(idx, "user", "", "", task);
-        self.broadcast_message(
-            &conv_id,
-            "",
-            &Message {
-                role: "user".into(),
-                content: task.to_string(),
-                author: String::new(),
-                author_id: String::new(),
-            },
-        );
+        self.push_message(idx, Message::text("user", task, "", ""));
+        self.broadcast_message(&conv_id, "", &Message::text("user", task, "", ""));
         let context_msgs = self.build_context(&llm, idx_of(&conv_id)?).await;
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
@@ -499,22 +508,16 @@ impl AppCtx {
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
             Ok((text, _inp, _out, steps)) => {
                 let idx = idx_of(&conv_id)?;
-                let mi = self.push_message(idx, "assistant", "", "", &text);
+                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                 self.record_steps(idx, mi, &steps);
-                self.broadcast_message(
-                    &conv_id,
-                    "",
-                    &Message {
-                        role: "assistant".into(),
-                        content: text.clone(),
-                        author: String::new(),
-                        author_id: String::new(),
-                    },
-                );
+                self.broadcast_message(&conv_id, "", &Message::text("assistant", text.as_str(), "", ""));
                 Ok((text, steps.len() as u32))
             }
             Err(e) => {
-                self.push_message(idx_of(&conv_id)?, "assistant", "", "", &format!("[error] {e}"));
+                self.push_message(
+                    idx_of(&conv_id)?,
+                    Message::text("assistant", format!("[error] {e}"), "", ""),
+                );
                 Err(e)
             }
         }
@@ -543,17 +546,15 @@ impl AppCtx {
             .position(|c| c.id == rem.conversation_id)
             .unwrap_or(0);
         let prompt = format!("[notification] {}\n{}", rem.memo, describe_payloads(payloads));
-        self.push_message(idx, "user", &rem.user_name, &rem.user_id, &prompt);
+        self.push_message(
+            idx,
+            Message::text("user", prompt.as_str(), &rem.user_name, &rem.user_id),
+        );
         let conv_id = self.room.borrow().conversations[idx].id.clone();
         self.broadcast_message(
             &conv_id,
             "",
-            &Message {
-                role: "user".into(),
-                content: prompt,
-                author: rem.user_name.clone(),
-                author_id: rem.user_id.clone(),
-            },
+            &Message::text("user", prompt, &rem.user_name, &rem.user_id),
         );
         let Some(llm) = self.llm.borrow().clone() else {
             tracing::warn!("fired trigger: llm not bound; left the notification in the thread");
@@ -564,18 +565,9 @@ impl AppCtx {
         let model = self.selected_model(&rem.user_id);
         match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
             Ok((text, _inp, _out, steps)) => {
-                let mi = self.push_message(idx, "assistant", "", "", &text);
+                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                 self.record_steps(idx, mi, &steps);
-                self.broadcast_message(
-                    &conv_id,
-                    "",
-                    &Message {
-                        role: "assistant".into(),
-                        content: text,
-                        author: String::new(),
-                        author_id: String::new(),
-                    },
-                );
+                self.broadcast_message(&conv_id, "", &Message::text("assistant", text, "", ""));
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
         }
@@ -606,15 +598,7 @@ impl AppCtx {
     fn prepend_personality(&self, user_id: &str, msgs: &mut Vec<Message>) {
         let p = self.personality(user_id);
         if !p.trim().is_empty() {
-            msgs.insert(
-                0,
-                Message {
-                    role: "system".into(),
-                    content: p,
-                    author: String::new(),
-                    author_id: String::new(),
-                },
-            );
+            msgs.insert(0, Message::text("system", p, "", ""));
         }
     }
 
@@ -718,7 +702,7 @@ impl AppCtx {
         let fold_end = messages.len().saturating_sub(self.keep_recent);
         if fold_end > covered {
             let tail_tokens: usize = est_tokens(&summary_text)
-                + messages[covered..].iter().map(|m| est_tokens(&m.content)).sum::<usize>();
+                + messages[covered..].iter().map(est_msg_tokens).sum::<usize>();
             if tail_tokens > self.compact_tokens {
                 let chunk = &messages[covered..fold_end];
                 match summarize(llm, &summary_text, chunk).await {
@@ -769,6 +753,7 @@ impl AppCtx {
         out.extend(tail.iter().map(|m| Message {
             role: m.role.clone(),
             content: wire_content(m),
+            attachments: m.attachments.clone(),
             author: m.author.clone(),
             author_id: m.author_id.clone(),
         }));
@@ -783,7 +768,11 @@ impl AppCtx {
             let mut room = self.room.borrow_mut();
             let conv = &mut room.conversations[idx];
             if conv.title == "new chat" {
-                conv.title = first_user_msg.chars().take(40).collect();
+                conv.title = if first_user_msg.trim().is_empty() {
+                    "(attachment)".to_string()
+                } else {
+                    first_user_msg.chars().take(40).collect()
+                };
                 Some((conv.id.clone(), conv.title.clone()))
             } else {
                 None
@@ -1171,12 +1160,8 @@ async fn send_chat(
     {
         let mut req_b = req.get().init_req();
         req_b.set_model(model);
-        let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
-        for (i, m) in messages.iter().enumerate() {
-            let mut entry = msgs_b.reborrow().get(i as u32);
-            entry.set_role(role_for(m));
-            entry.set_content(&m.content);
-        }
+        let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+        write_wire_messages(msgs_b, messages);
     }
     let resp = req.send().promise.await.map_err(|e| e.to_string())?;
     let r = resp.get().map_err(|e| e.to_string())?;
@@ -1206,12 +1191,8 @@ async fn send_agent(
         let mut req_b = req.get().init_req();
         req_b.set_model(model);
         // Messages.
-        let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
-        for (i, m) in messages.iter().enumerate() {
-            let mut entry = msgs_b.reborrow().get(i as u32);
-            entry.set_role(role_for(m));
-            entry.set_content(&m.content);
-        }
+        let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+        write_wire_messages(msgs_b, messages);
         // Tools: one OpaqueCap per stashed cap, plus any per-turn `extra`
         // tools (e.g. the self_notify mint tool — see the send handler).
         let s = stash.borrow();
@@ -1346,14 +1327,15 @@ fn est_tokens(s: &str) -> usize {
     s.len() / 4 + 1
 }
 
+/// A message's estimated tokens: its text plus a flat per-attachment
+/// charge (a vision block costs on the order of a thousand tokens).
+fn est_msg_tokens(m: &Message) -> usize {
+    est_tokens(&m.content) + m.attachments.len() * 1500
+}
+
 /// A system message (no author).
 fn sys_msg(content: &str) -> Message {
-    Message {
-        role: "system".into(),
-        content: content.into(),
-        author: String::new(),
-        author_id: String::new(),
-    }
+    Message::text("system", content, "", "")
 }
 
 /// The content as the model should see it. In the shared, multi-user
@@ -1367,6 +1349,75 @@ fn wire_content(m: &Message) -> String {
     } else {
         m.content.clone()
     }
+}
+
+/// The wire parts for one message: the (author-prefixed) text, then
+/// each attachment decoded from its base64 transport form into a raw
+/// blob part. Undecodable attachments are dropped with a warning
+/// (validation on the send path should have rejected them already).
+fn wire_parts(m: &Message) -> Vec<agent_core::Part> {
+    let mut parts = Vec::new();
+    let text = wire_content(m);
+    if !text.is_empty() || m.attachments.is_empty() {
+        parts.push(agent_core::Part::Text(text));
+    }
+    for a in &m.attachments {
+        match BASE64_STANDARD.decode(&a.data) {
+            Ok(data) => parts.push(agent_core::Part::Blob {
+                mime_type: a.mime_type.clone(),
+                file_name: a.file_name.clone(),
+                data,
+            }),
+            Err(e) => tracing::warn!("attachment {} dropped: bad base64: {e}", a.file_name),
+        }
+    }
+    parts
+}
+
+/// Write a message list into a capnp messages builder. Shared by the
+/// chat(), agent(), and agentStream() send paths.
+fn write_wire_messages(
+    mut list: capnp::struct_list::Builder<'_, llm_chat_v1::message::Owned>,
+    messages: &[Message],
+) {
+    for (i, m) in messages.iter().enumerate() {
+        agent_core::write_message(list.reborrow().get(i as u32), role_for(m), &wire_parts(m));
+    }
+}
+
+/// Per-attachment size cap (decoded bytes). Providers cap harder for
+/// tool results; this just keeps someone from posting a 100 MB file
+/// into the room store.
+const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 8;
+
+/// Reject unsupported/oversized/undecodable attachments in-band so the
+/// sender gets a clear 400 instead of a provider error mid-turn.
+fn validate_attachments(attachments: &[Attachment]) -> Result<(), String> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(format!("too many attachments (max {MAX_ATTACHMENTS})"));
+    }
+    for a in attachments {
+        if !(a.mime_type.starts_with("image/") || a.mime_type == "application/pdf") {
+            return Err(format!(
+                "unsupported attachment type {} ({}): images and PDFs only",
+                a.mime_type,
+                if a.file_name.is_empty() { "unnamed" } else { &a.file_name },
+            ));
+        }
+        match BASE64_STANDARD.decode(&a.data) {
+            Ok(bytes) if bytes.len() > MAX_ATTACHMENT_BYTES => {
+                return Err(format!(
+                    "attachment {} is {} bytes (max {MAX_ATTACHMENT_BYTES})",
+                    if a.file_name.is_empty() { "(unnamed)" } else { &a.file_name },
+                    bytes.len(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("attachment data is not valid base64: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// Fold a prior summary plus a chunk of messages into one updated
@@ -1388,6 +1439,13 @@ async fn summarize(
         }
         rendered.push_str(": ");
         rendered.push_str(&m.content);
+        for a in &m.attachments {
+            rendered.push_str(&format!(
+                " [attached: {} ({})]",
+                if a.file_name.is_empty() { "file" } else { &a.file_name },
+                a.mime_type,
+            ));
+        }
         rendered.push('\n');
     }
     let prior_disp = if prior.trim().is_empty() { "(none)" } else { prior };
@@ -1397,15 +1455,7 @@ async fn summarize(
                assistant can continue the conversation seamlessly. Output only \
                the summary, no preamble.";
     let user = format!("Prior summary:\n{prior_disp}\n\nNew messages:\n{rendered}");
-    let msgs = vec![
-        sys_msg(sys),
-        Message {
-            role: "user".into(),
-            content: user,
-            author: String::new(),
-            author_id: String::new(),
-        },
-    ];
+    let msgs = vec![sys_msg(sys), Message::text("user", user, "", "")];
     // Summarization uses the upstream default model (cheap, and
     // independent of the user's chat model choice).
     let (text, _model, _inp, _out) = send_chat(llm, &msgs, "").await?;
@@ -1592,12 +1642,8 @@ fn start_streaming_send(
         {
             let mut req_b = req.get().init_req();
             req_b.set_model(&model);
-            let mut msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
-            for (i, m) in messages.iter().enumerate() {
-                let mut entry = msgs_b.reborrow().get(i as u32);
-                entry.set_role(role_for(m));
-                entry.set_content(&m.content);
-            }
+            let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
+            write_wire_messages(msgs_b, &messages);
             // Tools from the stash plus per-turn extras (the subagent
             // manager), same as send_agent.
             let s = stash.borrow();
@@ -1657,7 +1703,8 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let mi = ctx_done.push_message(idx, "assistant", "", "", &text);
+                    let mi =
+                        ctx_done.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.note_model_used(&user_id_done, &model);
@@ -1666,12 +1713,7 @@ fn start_streaming_send(
                     ctx_done.broadcast_message(
                         &conv_id_done,
                         &client_id_done,
-                        &Message {
-                            role: "assistant".into(),
-                            content: text.clone(),
-                            author: String::new(),
-                            author_id: String::new(),
-                        },
+                        &Message::text("assistant", text.as_str(), "", ""),
                     );
                     let meta = serde_json::json!({
                         "reply": text,
@@ -2026,6 +2068,8 @@ async fn handle(
                     content: Option<String>,
                     #[serde(rename = "clientId")]
                     client_id: Option<String>,
+                    #[serde(default)]
+                    attachments: Vec<Attachment>,
                 }
                 let body = serde_json::from_slice::<SendBody>(&body_bytes).ok();
                 let content = body
@@ -2038,8 +2082,12 @@ async fn handle(
                     .as_ref()
                     .and_then(|s| s.client_id.clone())
                     .unwrap_or_default();
-                if content.trim().is_empty() {
+                let attachments = body.map(|s| s.attachments).unwrap_or_default();
+                if content.trim().is_empty() && attachments.is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
+                }
+                if let Err(msg) = validate_attachments(&attachments) {
+                    return Ok(err_resp(StatusCode::BAD_REQUEST, &msg));
                 }
 
                 // Push user message (cache + store), attributed to the
@@ -2048,10 +2096,11 @@ async fn handle(
                 let user_msg = Message {
                     role: "user".into(),
                     content: content.clone(),
+                    attachments,
                     author: u.display_name.clone(),
                     author_id: u.user_id.clone(),
                 };
-                ctx.push_message(idx, "user", &u.display_name, &u.user_id, &content);
+                ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg);
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
@@ -2119,12 +2168,12 @@ async fn handle(
                         Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
                         Err(msg) => {
                             if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
-                                conv.messages.push(Message {
-                                    role: "assistant".into(),
-                                    content: format!("[error] {msg}"),
-                                    author: String::new(),
-                                    author_id: String::new(),
-                                });
+                                conv.messages.push(Message::text(
+                                    "assistant",
+                                    format!("[error] {msg}"),
+                                    "",
+                                    "",
+                                ));
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
@@ -2134,18 +2183,18 @@ async fn handle(
                         Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
                         Err(msg) => {
                             if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
-                                conv.messages.push(Message {
-                                    role: "assistant".into(),
-                                    content: format!("[error] {msg}"),
-                                    author: String::new(),
-                                    author_id: String::new(),
-                                });
+                                conv.messages.push(Message::text(
+                                    "assistant",
+                                    format!("[error] {msg}"),
+                                    "",
+                                    "",
+                                ));
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     }
                 };
-                let mi = ctx.push_message(idx, "assistant", "", "", &text);
+                let mi = ctx.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
@@ -2153,12 +2202,7 @@ async fn handle(
                 ctx.broadcast_message(
                     id,
                     &client_id,
-                    &Message {
-                        role: "assistant".into(),
-                        content: text.clone(),
-                        author: String::new(),
-                        author_id: String::new(),
-                    },
+                    &Message::text("assistant", text.as_str(), "", ""),
                 );
                 return Ok(json_resp(
                     StatusCode::OK,

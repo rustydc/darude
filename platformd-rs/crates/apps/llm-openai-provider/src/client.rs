@@ -1,13 +1,21 @@
 // OpenAI adapter: the `ModelClient` seam for agent-core.
 //
 // Translates agent-core's neutral conversation + tool defs into the
-// OpenAI chat-completions wire shape, performs one model turn (buffered
-// or streaming), and parses the response back into a neutral ModelTurn.
+// OpenAI Responses wire shape, performs one model turn (buffered or
+// streaming), and parses the response back into a neutral ModelTurn.
 // Everything provider-specific about "talk to OpenAI" lives here +
 // openai.rs; the loop itself is in agent-core.
+//
+// Why Responses (not chat-completions): tool results can carry image
+// content parts (chat-completions' `tool` role is text-only forever),
+// and reasoning models round-trip their reasoning items across the
+// steps of a tool loop. We run it stateless — `store: false`, the
+// full conversation resent each step, encrypted reasoning content
+// requested so nothing depends on server-side state.
 
-use agent_core::{ModelClient, ModelTurn, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, Part, ToolCall, ToolDef, Turn};
 use anyhow::{anyhow, Result};
+use base64::prelude::*;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use serde_json::{json, Value};
@@ -27,11 +35,25 @@ impl ModelClient for OpenAIClient {
         tools: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
+        max_output_tokens: Option<u32>,
         sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
-            let mut body = json!({ "model": model, "messages": conv_to_openai(conv) });
+            let mut body = json!({
+                "model": model,
+                "input": conv_to_openai(conv),
+                // Stateless: the loop owns the conversation and resends
+                // it each step. Nothing persists at OpenAI, matching the
+                // platform's the-provider-holds-no-state posture.
+                "store": false,
+                // With store:false, reasoning models hand their
+                // reasoning state back as encrypted content on the
+                // reasoning items, which we replay verbatim (see the
+                // vendor payload). Non-reasoning models just don't
+                // produce reasoning items.
+                "include": ["reasoning.encrypted_content"],
+            });
             if !tools.is_empty() {
                 body["tools"] = Value::Array(tools.iter().map(tooldef_to_openai).collect());
                 body["tool_choice"] = json!("auto");
@@ -39,10 +61,12 @@ impl ModelClient for OpenAIClient {
             if let Some(t) = temperature {
                 body["temperature"] = json!(t);
             }
+            if let Some(m) = max_output_tokens {
+                body["max_output_tokens"] = json!(m);
+            }
 
             let resp = if let Some(sink) = sink {
                 body["stream"] = json!(true);
-                body["stream_options"] = json!({ "include_usage": true });
                 let sink = sink.clone();
                 openai::post_stream(&self.http, &self.api_key, &body, move |chunk| {
                     let sink = sink.clone();
@@ -63,75 +87,261 @@ impl ModelClient for OpenAIClient {
     }
 }
 
-/// Neutral turns → OpenAI `messages` array.
-fn conv_to_openai(conv: &[Turn]) -> Vec<Value> {
-    conv.iter()
-        .map(|t| match t {
-            Turn::System(s) => json!({ "role": "system", "content": s }),
-            Turn::User(s) => json!({ "role": "user", "content": s }),
-            Turn::Assistant { text, tool_calls } => {
-                let mut m = json!({ "role": "assistant", "content": text });
-                if !tool_calls.is_empty() {
-                    m["tool_calls"] = Value::Array(
-                        tool_calls
-                            .iter()
-                            .map(|tc| {
-                                json!({
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": { "name": tc.name, "arguments": tc.args_json },
-                                })
-                            })
-                            .collect(),
-                    );
-                }
-                m
+/// One input content part for a message part. `in_tool_result`
+/// restricts blobs to what a function_call_output accepts everywhere
+/// (text + images); PDFs there degrade to a text note — same policy as
+/// the Anthropic adapter, so tool behavior is provider-independent.
+fn part_content(p: &Part, in_tool_result: bool) -> Value {
+    match p {
+        Part::Text(t) => json!({ "type": "input_text", "text": t }),
+        Part::Blob { mime_type, file_name, data } => {
+            if mime_type.starts_with("image/") {
+                let url = format!("data:{mime_type};base64,{}", BASE64_STANDARD.encode(data));
+                json!({ "type": "input_image", "image_url": url })
+            } else if mime_type == "application/pdf" && !in_tool_result {
+                let url = format!("data:{mime_type};base64,{}", BASE64_STANDARD.encode(data));
+                json!({
+                    "type": "input_file",
+                    "filename": if file_name.is_empty() { "document.pdf" } else { file_name },
+                    "file_data": url,
+                })
+            } else {
+                json!({
+                    "type": "input_text",
+                    "text": format!(
+                        "[attachment {} of type {} cannot be shown here]",
+                        if file_name.is_empty() { "(unnamed)" } else { file_name },
+                        mime_type,
+                    ),
+                })
             }
-            Turn::Tool { call_id, content } => {
-                json!({ "role": "tool", "tool_call_id": call_id, "content": content })
-            }
-        })
-        .collect()
+        }
+    }
 }
 
-/// Neutral tool def → OpenAI `{type:function, function:{...}}` envelope.
+/// A user/system input message item. Single-text messages use the
+/// plain-string content form; anything richer becomes a part array.
+pub(crate) fn input_message(role: &str, parts: &[Part]) -> Value {
+    if let [Part::Text(t)] = parts {
+        return json!({ "role": role, "content": t });
+    }
+    let content: Vec<Value> = parts.iter().map(|p| part_content(p, false)).collect();
+    json!({ "role": role, "content": content })
+}
+
+/// Neutral turns → Responses `input` item array.
+fn conv_to_openai(conv: &[Turn]) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    for t in conv {
+        match t {
+            Turn::System(s) => items.push(json!({ "role": "system", "content": s })),
+            Turn::User(parts) => items.push(input_message("user", parts)),
+            Turn::Assistant { text, tool_calls, vendor } => {
+                // Replay the verbatim output items from the step that
+                // produced this turn — message, function_call, and
+                // reasoning items (whose encrypted content is how a
+                // reasoning model keeps its state across the loop).
+                if let Some(Value::Array(prior)) = vendor {
+                    if !prior.is_empty() {
+                        items.extend(prior.iter().cloned());
+                        continue;
+                    }
+                }
+                if !text.is_empty() {
+                    items.push(json!({
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    }));
+                }
+                for tc in tool_calls {
+                    items.push(json!({
+                        "type": "function_call",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.args_json,
+                    }));
+                }
+            }
+            Turn::Tool { call_id, content, blobs } => {
+                let output = if blobs.is_empty() {
+                    json!(content)
+                } else {
+                    let mut parts = vec![json!({ "type": "input_text", "text": content })];
+                    parts.extend(blobs.iter().map(|b| part_content(b, true)));
+                    Value::Array(parts)
+                };
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }));
+            }
+        }
+    }
+    items
+}
+
+/// Neutral tool def → Responses function tool (flat, no `function`
+/// envelope — that was the chat-completions shape).
 fn tooldef_to_openai(d: &ToolDef) -> Value {
     json!({
         "type": "function",
-        "function": {
-            "name": d.name,
-            "description": d.description,
-            "parameters": d.parameters,
-        },
+        "name": d.name,
+        "description": d.description,
+        "parameters": d.parameters,
     })
 }
 
-/// OpenAI response JSON (buffered or reassembled stream) → ModelTurn.
+/// The response's assistant text: every output_text part of every
+/// message item, concatenated.
+pub(crate) fn output_text(j: &Value) -> String {
+    let mut text = String::new();
+    if let Some(items) = j.get("output").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for p in parts {
+                    if p.get("type").and_then(Value::as_str) == Some("output_text") {
+                        text.push_str(p.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+            }
+        }
+    }
+    text
+}
+
+/// Responses JSON (buffered or streamed-then-reassembled) → ModelTurn.
+/// The full output-item array is kept as the turn's vendor payload so
+/// the next step can replay it verbatim (reasoning items included).
 fn parse_response(j: &Value) -> ModelTurn {
-    let text = j
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let mut tool_calls = Vec::new();
-    if let Some(arr) = j.pointer("/choices/0/message/tool_calls").and_then(Value::as_array) {
-        for tc in arr {
-            tool_calls.push(ToolCall {
-                id: tc.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                name: tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("").to_string(),
-                args_json: tc
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}")
-                    .to_string(),
-            });
+    if let Some(items) = j.get("output").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                tool_calls.push(ToolCall {
+                    id: item.get("call_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    args_json: item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string(),
+                });
+            }
         }
     }
     ModelTurn {
-        text,
+        text: output_text(j),
         tool_calls,
-        input_tokens: j.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
-        output_tokens: j.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0)
+        input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
             as u32,
+        vendor: j.get("output").filter(|o| o.as_array().is_some_and(|a| !a.is_empty())).cloned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conv_renders_input_items() {
+        let conv = vec![
+            Turn::System("manual".into()),
+            Turn::User(vec![
+                Part::Text("look".into()),
+                Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![1] },
+                Part::Blob {
+                    mime_type: "application/pdf".into(),
+                    file_name: "r.pdf".into(),
+                    data: vec![2],
+                },
+            ]),
+            Turn::Assistant {
+                text: "checking".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    args_json: "{\"x\":1}".into(),
+                }],
+                vendor: None,
+            },
+            Turn::Tool {
+                call_id: "c1".into(),
+                content: "{\"ok\":true}".into(),
+                blobs: vec![Part::Blob {
+                    mime_type: "image/jpeg".into(),
+                    file_name: "".into(),
+                    data: vec![3],
+                }],
+            },
+        ];
+        let items = conv_to_openai(&conv);
+        assert_eq!(items[0]["role"], "system");
+        // Rich user message: parts array with image + file.
+        let content = items[1]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_image");
+        assert!(content[1]["image_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(content[2]["type"], "input_file");
+        assert_eq!(content[2]["filename"], "r.pdf");
+        // Assistant text + function_call are separate items.
+        assert_eq!(items[2]["role"], "assistant");
+        assert_eq!(items[3]["type"], "function_call");
+        assert_eq!(items[3]["call_id"], "c1");
+        // Tool result with an image → content-part array output.
+        assert_eq!(items[4]["type"], "function_call_output");
+        let out = items[4]["output"].as_array().unwrap();
+        assert_eq!(out[0]["type"], "input_text");
+        assert_eq!(out[1]["type"], "input_image");
+    }
+
+    #[test]
+    fn assistant_vendor_items_replay_verbatim() {
+        let vendor = json!([
+            { "type": "reasoning", "id": "rs_1", "encrypted_content": "opaque" },
+            { "type": "function_call", "call_id": "c1", "name": "t", "arguments": "{}" },
+        ]);
+        let conv = vec![
+            Turn::user_text("go"),
+            Turn::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall { id: "c1".into(), name: "t".into(), args_json: "{}".into() }],
+                vendor: Some(vendor.clone()),
+            },
+        ];
+        let items = conv_to_openai(&conv);
+        // The vendor items replace the reconstructed forms entirely.
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1], vendor[0]);
+        assert_eq!(items[2], vendor[1]);
+    }
+
+    #[test]
+    fn parses_message_and_function_call_items() {
+        let resp = json!({
+            "status": "completed",
+            "output": [
+                { "type": "reasoning", "id": "rs_1", "summary": [] },
+                { "type": "message", "role": "assistant", "content": [
+                    { "type": "output_text", "text": "hello " },
+                    { "type": "output_text", "text": "world" },
+                ]},
+                { "type": "function_call", "call_id": "c9", "name": "web_fetch",
+                  "arguments": "{\"url\":\"x\"}" },
+            ],
+            "usage": { "input_tokens": 12, "output_tokens": 7 },
+        });
+        let turn = parse_response(&resp);
+        assert_eq!(turn.text, "hello world");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "c9");
+        assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
+        assert_eq!(turn.input_tokens, 12);
+        assert_eq!(turn.output_tokens, 7);
+        assert_eq!(turn.vendor.as_ref().unwrap().as_array().unwrap().len(), 3);
     }
 }

@@ -1233,6 +1233,35 @@ mod tests {
     }
 
     #[test]
+    fn wire_message_round_trips_parts() {
+        let parts = vec![
+            Part::Text("hello".into()),
+            Part::Blob {
+                mime_type: "image/png".into(),
+                file_name: "a.png".into(),
+                data: vec![1, 2, 3],
+            },
+        ];
+        let mut msg = capnp::message::Builder::new_default();
+        let b = msg.init_root::<llm_chat_v1::message::Builder>();
+        write_message(b, llm_chat_v1::Role::User, &parts);
+        let r = msg.get_root_as_reader::<llm_chat_v1::message::Reader>().unwrap();
+        let got = read_message(r).unwrap();
+        assert_eq!(got.role, "user");
+        assert_eq!(got.parts.len(), 2);
+        assert!(matches!(&got.parts[0], Part::Text(t) if t == "hello"));
+        match &got.parts[1] {
+            Part::Blob { mime_type, file_name, data } => {
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(file_name, "a.png");
+                assert_eq!(data, &vec![1, 2, 3]);
+            }
+            other => panic!("expected blob, got {other:?}"),
+        }
+        assert_eq!(got.joined_text(), "hello");
+    }
+
+    #[test]
     fn loop_returns_text_with_no_tools() {
         let client = FakeClient::default();
         let out = futures::executor::block_on(run_agent(

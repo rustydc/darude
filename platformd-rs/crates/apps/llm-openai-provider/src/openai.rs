@@ -1,20 +1,21 @@
-// HTTPS POST to the OpenAI chat-completions endpoint, in two flavors:
-// a plain request/response (`post`) and a streaming one (`post_stream`)
-// that parses the SSE event stream, delivering each content delta to a
+// HTTPS POST to the OpenAI Responses endpoint, in two flavors: a plain
+// request/response (`post`) and a streaming one (`post_stream`) that
+// parses the SSE event stream, delivering each output-text delta to a
 // caller-supplied async sink as it arrives.
 //
-// The streaming path reassembles the streamed deltas into the same
-// non-streamed-shape JSON the plain path returns (one
-// choices[0].message with the fully concatenated content + assembled
-// tool_calls), so the agent loop's response parsing is identical for
-// both.
+// The Responses API (unlike the legacy chat-completions API it
+// replaces here) makes the streaming path trivial to reassemble: the
+// terminal `response.completed` / `response.failed` /
+// `response.incomplete` event carries the complete response object, so
+// both flavors return the identical non-streamed shape and the
+// adapter's parsing is shared.
 
 use anyhow::{anyhow, Result};
 use futures::future::LocalBoxFuture;
 use futures::StreamExt;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+const ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const MODELS_ENDPOINT: &str = "https://api.openai.com/v1/models";
 
 /// GET the live model catalog. Returns the raw model ids OpenAI
@@ -66,13 +67,14 @@ pub async fn post(client: &reqwest::Client, api_key: &str, body: &Value) -> Resu
             text.chars().take(500).collect::<String>()
         ));
     }
-    res.json::<Value>().await.map_err(|e| anyhow!("openai parse: {e}"))
+    let j: Value = res.json().await.map_err(|e| anyhow!("openai parse: {e}"))?;
+    finished_response(j)
 }
 
-/// Streaming POST. `body` should set `"stream": true`. Each assistant
-/// content delta is handed to `on_chunk` (awaited, so the caller can
-/// push it through a capnp sink). Returns the reassembled
-/// non-streamed-shape response once the stream completes.
+/// Streaming POST. `body` should set `"stream": true`. Each output-text
+/// delta is handed to `on_chunk` (awaited, so the caller can push it
+/// through a capnp sink). Returns the complete response object from the
+/// stream's terminal event.
 pub async fn post_stream(
     client: &reqwest::Client,
     api_key: &str,
@@ -96,13 +98,12 @@ pub async fn post_stream(
         ));
     }
 
-    let mut content = String::new();
-    let mut tool_calls: Vec<ToolCallAcc> = Vec::new();
-    let mut prompt_tokens: u64 = 0;
-    let mut completion_tokens: u64 = 0;
+    let mut final_response: Option<Value> = None;
 
     // SSE frames can split across byte chunks, so buffer and only act on
-    // complete `\n`-terminated lines.
+    // complete `\n`-terminated lines. Every Responses stream event also
+    // carries its type inside the JSON payload, so `event:` lines can
+    // be skipped.
     let mut buf = String::new();
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -121,75 +122,61 @@ pub async fn post_stream(
             let Ok(event) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            if let Some(delta) = event.pointer("/choices/0/delta/content").and_then(Value::as_str) {
-                if !delta.is_empty() {
-                    content.push_str(delta);
-                    on_chunk(delta.to_string()).await?;
+            match event.get("type").and_then(Value::as_str) {
+                Some("response.output_text.delta") => {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            on_chunk(delta.to_string()).await?;
+                        }
+                    }
                 }
-            }
-            if let Some(tcs) = event
-                .pointer("/choices/0/delta/tool_calls")
-                .and_then(Value::as_array)
-            {
-                for tc in tcs {
-                    accumulate_tool_call(&mut tool_calls, tc);
+                // Terminal events all carry the full response object.
+                Some("response.completed")
+                | Some("response.failed")
+                | Some("response.incomplete") => {
+                    if let Some(r) = event.get("response") {
+                        final_response = Some(r.clone());
+                    }
                 }
-            }
-            if let Some(u) = event.get("usage").filter(|u| !u.is_null()) {
-                prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(prompt_tokens);
-                completion_tokens =
-                    u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(completion_tokens);
+                Some("error") => {
+                    let msg = event
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown stream error");
+                    return Err(anyhow!("openai stream error: {msg}"));
+                }
+                _ => {}
             }
         }
     }
 
-    let mut message = json!({ "role": "assistant", "content": content });
-    if !tool_calls.is_empty() {
-        message["tool_calls"] = Value::Array(
-            tool_calls
-                .into_iter()
-                .map(|t| {
-                    json!({
-                        "id": t.id,
-                        "type": "function",
-                        "function": { "name": t.name, "arguments": t.arguments },
-                    })
-                })
-                .collect(),
-        );
+    match final_response {
+        Some(r) => finished_response(r),
+        None => Err(anyhow!("openai stream ended without a terminal response event")),
     }
-    Ok(json!({
-        "choices": [{ "message": message }],
-        "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens },
-    }))
 }
 
-struct ToolCallAcc {
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-// OpenAI streams tool calls as deltas keyed by `index`: the id + name
-// arrive once, the arguments JSON string arrives in fragments. Stitch
-// them back together by index.
-fn accumulate_tool_call(accs: &mut Vec<ToolCallAcc>, tc: &Value) {
-    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-    while accs.len() <= idx {
-        accs.push(ToolCallAcc { id: String::new(), name: String::new(), arguments: String::new() });
-    }
-    let acc = &mut accs[idx];
-    if let Some(id) = tc.get("id").and_then(Value::as_str) {
-        if !id.is_empty() {
-            acc.id = id.to_string();
+/// Reject a response the API itself marked as failed/incomplete, so the
+/// agent loop surfaces the real reason instead of an empty turn.
+fn finished_response(j: Value) -> Result<Value> {
+    match j.get("status").and_then(Value::as_str) {
+        Some("failed") => {
+            let msg = j
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("no error detail");
+            Err(anyhow!("openai response failed: {msg}"))
         }
-    }
-    if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
-        if !name.is_empty() {
-            acc.name = name.to_string();
+        Some("incomplete") => {
+            let reason = j
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            // Incomplete (e.g. max_output_tokens hit) still carries the
+            // partial output; log and hand it back rather than erroring.
+            tracing::warn!("openai response incomplete: {reason}");
+            Ok(j)
         }
-    }
-    if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
-        acc.arguments.push_str(args);
+        _ => Ok(j),
     }
 }

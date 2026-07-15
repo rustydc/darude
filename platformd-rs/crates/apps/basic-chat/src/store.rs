@@ -149,11 +149,12 @@ impl Store {
              );",
         )?;
         // Migrate older databases: `author` (message attribution for the
-        // multi-user thread) and later `author_id` (the author's opaque
-        // user id, for avatar display) were added after the initial schema.
+        // multi-user thread), `author_id` (the author's opaque user id,
+        // for avatar display), and `attachments` (base64 image/PDF
+        // payloads, as a JSON array) were added after the initial schema.
         // `CREATE TABLE IF NOT EXISTS` won't add them, so ALTER and ignore
         // the "duplicate column" error on dbs that already have them.
-        for col in ["author", "author_id"] {
+        for col in ["author", "author_id", "attachments"] {
             if let Err(e) = conn.execute(
                 &format!("ALTER TABLE messages ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
                 [],
@@ -288,11 +289,25 @@ impl Store {
         idx: usize,
         m: &Message,
     ) -> rusqlite::Result<()> {
+        let attachments = if m.attachments.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&m.attachments).unwrap_or_default()
+        };
         self.conn.borrow().execute(
             "INSERT OR REPLACE INTO messages
-               (user_id, conversation_id, idx, role, content, author, author_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![user_id, conv_id, idx as i64, m.role, m.content, m.author, m.author_id],
+               (user_id, conversation_id, idx, role, content, author, author_id, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                user_id,
+                conv_id,
+                idx as i64,
+                m.role,
+                m.content,
+                m.author,
+                m.author_id,
+                attachments
+            ],
         )?;
         Ok(())
     }
@@ -493,13 +508,15 @@ fn load_messages(
     conv_id: &str,
 ) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, author, author_id FROM messages
+        "SELECT role, content, author, author_id, attachments FROM messages
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map(params![user_id, conv_id], |r| {
+        let attachments: String = r.get(4)?;
         Ok(Message {
             role: r.get(0)?,
             content: r.get(1)?,
+            attachments: serde_json::from_str(&attachments).unwrap_or_default(),
             author: r.get(2)?,
             author_id: r.get(3)?,
         })
@@ -544,12 +561,7 @@ mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str) -> Message {
-        Message {
-            role: role.into(),
-            content: content.into(),
-            author: String::new(),
-            author_id: String::new(),
-        }
+        Message::text(role, content, "", "")
     }
 
     fn conv(id: &str, title: &str) -> Conversation {
@@ -597,12 +609,7 @@ mod tests {
         // carry none.
         let store = Store::open(None).unwrap();
         store.insert_conversation("room", &conv("c1", "t")).unwrap();
-        let user = Message {
-            role: "user".into(),
-            content: "hi".into(),
-            author: "Alice".into(),
-            author_id: "opaque-alice".into(),
-        };
+        let user = Message::text("user", "hi", "Alice", "opaque-alice");
         store.append_message("room", "c1", 0, &user).unwrap();
         store.append_message("room", "c1", 1, &msg("assistant", "hello")).unwrap();
 
@@ -611,6 +618,28 @@ mod tests {
         assert_eq!(convs[0].messages[0].author_id, "opaque-alice");
         assert_eq!(convs[0].messages[1].author, "");
         assert_eq!(convs[0].messages[1].author_id, "");
+    }
+
+    #[test]
+    fn attachments_round_trip() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        let mut m = msg("user", "look at this");
+        m.attachments.push(crate::Attachment {
+            mime_type: "image/png".into(),
+            file_name: "a.png".into(),
+            data: "aGVsbG8=".into(),
+        });
+        store.append_message("u1", "c1", 0, &m).unwrap();
+        store.append_message("u1", "c1", 1, &msg("assistant", "nice")).unwrap();
+
+        let (convs, _) = store.load_user("u1").unwrap();
+        let got = &convs[0].messages[0].attachments;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].mime_type, "image/png");
+        assert_eq!(got[0].file_name, "a.png");
+        assert_eq!(got[0].data, "aGVsbG8=");
+        assert!(convs[0].messages[1].attachments.is_empty());
     }
 
     #[test]

@@ -107,6 +107,34 @@
   }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
+  /* Composer attachments: pending chips above the input row. */
+  #pending { max-width: 720px; margin: 0 auto 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+  #pending:empty { display: none; }
+  .pchip {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); border-radius: 8px; padding: 3px 6px;
+    background: var(--bg); font-size: 11px; max-width: 220px;
+  }
+  .pchip img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+  .pchip .pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pchip .px {
+    cursor: pointer; border: none; background: none; color: var(--muted);
+    font-size: 13px; padding: 0 2px;
+  }
+  .pchip .px:hover { color: var(--fg); }
+  #attachBtn { background: transparent; color: var(--muted); font-size: 16px; padding: 8px 6px; }
+  #attachBtn:hover { color: var(--fg); }
+  /* Attachments rendered inside a message. */
+  .msg .atts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; white-space: normal; }
+  .msg .atts img {
+    max-width: 320px; max-height: 240px; border-radius: 6px;
+    border: 1px solid var(--border); display: block;
+  }
+  .msg .atts .filechip {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+    background: var(--bg); font-size: 12px; color: var(--fg); text-decoration: none;
+  }
   /* Per-tool-call status badges inside an assistant message: a pill
      per call (running / ok / err), click to expand args + result.
      Badge rows interleave with the text at the point the calls
@@ -220,7 +248,10 @@
   <div class="modelrow">
     <select id="modelSelect" title="model" hidden></select>
   </div>
+  <div id="pending"></div>
   <div class="row">
+    <button id="attachBtn" title="attach an image or PDF">📎</button>
+    <input id="fileInput" type="file" accept="image/*,application/pdf" multiple hidden />
     <textarea id="input" placeholder="message..." rows="1"></textarea>
     <button id="send">send</button>
   </div>
@@ -245,6 +276,9 @@
   const toolsPanel = document.getElementById("tools");
   const toolsList = document.getElementById("toolsList");
   const toolsCount = document.getElementById("toolsCount");
+  const attachBtn = document.getElementById("attachBtn");
+  const fileInput = document.getElementById("fileInput");
+  const pendingEl = document.getElementById("pending");
   let conversationId = null;
   // This browser tab's identity for the live stream: the server tags
   // each broadcast with the sender's clientId and skips echoing a
@@ -266,7 +300,7 @@
         input.disabled = true; sendBtn.disabled = true;
         input.placeholder = "read-only access";
         personalityInput.disabled = true; savePersonality.disabled = true;
-        modelSelect.disabled = true;
+        modelSelect.disabled = true; attachBtn.disabled = true;
       }
     } catch {
       who.textContent = "(identity unavailable)";
@@ -335,7 +369,7 @@
     log.innerHTML = "";
     c.messages.forEach((m, i) => {
       const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId);
+      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments);
       let sawText = false;
       for (const s of steps) {
         if (s.kind === "toolResult") {
@@ -491,7 +525,7 @@
   // Append a live message from a collaborator, keeping it above the
   // debug panel (which always renders last).
   function appendLiveMessage(m) {
-    const el = makeMsgEl(m.role, m.content, m.author, m.authorId);
+    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments);
     const dbg = log.querySelector(".debug");
     if (dbg) log.insertBefore(el, dbg);
     else log.appendChild(el);
@@ -549,7 +583,32 @@
     return det;
   }
 
-  function makeMsgEl(role, text, author, authorId) {
+  // Render a message's attachments: inline previews for images, a
+  // labeled chip for PDFs. `a.data` is base64 (as stored/sent).
+  function attachmentsEl(attachments) {
+    const wrap = document.createElement("div");
+    wrap.className = "atts";
+    for (const a of attachments) {
+      const url = `data:${a.mimeType};base64,${a.data}`;
+      if (a.mimeType.startsWith("image/")) {
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = a.fileName || "attached image";
+        img.title = a.fileName || "";
+        wrap.appendChild(img);
+      } else {
+        const chip = document.createElement("a");
+        chip.className = "filechip";
+        chip.href = url;
+        chip.download = a.fileName || "attachment";
+        chip.textContent = `📄 ${a.fileName || "attachment"}`;
+        wrap.appendChild(chip);
+      }
+    }
+    return wrap;
+  }
+
+  function makeMsgEl(role, text, author, authorId, attachments) {
     const div = document.createElement("div");
     div.className = "msg " + role;
     const roleEl = document.createElement("div");
@@ -574,6 +633,9 @@
     textEl._raw = text;
     renderBody(textEl, role, text);
     div.appendChild(textEl);
+    if (attachments && attachments.length) {
+      div.appendChild(attachmentsEl(attachments));
+    }
     div._textEl = textEl;
     div._role = role;
     div._lastSeg = "text";
@@ -626,17 +688,104 @@
     }
   }
 
+  // Attachments queued in the composer, each {mimeType, fileName, data}
+  // with data base64-encoded — the exact shape the send body carries.
+  const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+  let pendingAttachments = [];
+
+  function renderPending() {
+    pendingEl.innerHTML = "";
+    pendingAttachments.forEach((a, i) => {
+      const chip = document.createElement("span");
+      chip.className = "pchip";
+      if (a.mimeType.startsWith("image/")) {
+        const img = document.createElement("img");
+        img.src = `data:${a.mimeType};base64,${a.data}`;
+        chip.appendChild(img);
+      } else {
+        const ico = document.createElement("span");
+        ico.textContent = "📄";
+        chip.appendChild(ico);
+      }
+      const name = document.createElement("span");
+      name.className = "pname";
+      name.textContent = a.fileName || a.mimeType;
+      chip.appendChild(name);
+      const x = document.createElement("button");
+      x.className = "px";
+      x.textContent = "×";
+      x.title = "remove";
+      x.addEventListener("click", () => {
+        pendingAttachments.splice(i, 1);
+        renderPending();
+      });
+      chip.appendChild(x);
+      pendingEl.appendChild(chip);
+    });
+  }
+
+  function addFiles(files) {
+    for (const f of files) {
+      const type = f.type || "";
+      if (!(type.startsWith("image/") || type === "application/pdf")) {
+        err.textContent = `unsupported file type: ${type || f.name} (images and PDFs only)`;
+        continue;
+      }
+      if (f.size > MAX_ATTACHMENT_BYTES) {
+        err.textContent = `${f.name}: too large (max ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB)`;
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        // result is "data:<mime>;base64,<data>" — keep just the base64.
+        const data = String(reader.result).split(",", 2)[1] || "";
+        pendingAttachments.push({ mimeType: type, fileName: f.name || "", data });
+        renderPending();
+      };
+      reader.readAsDataURL(f);
+    }
+  }
+
+  attachBtn.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", () => {
+    addFiles(Array.from(fileInput.files || []));
+    fileInput.value = "";
+  });
+  // Paste an image straight into the composer.
+  input.addEventListener("paste", (ev) => {
+    const files = Array.from(ev.clipboardData?.items || [])
+      .filter((it) => it.kind === "file")
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      ev.preventDefault();
+      addFiles(files);
+    }
+  });
+  // Or drop files onto it.
+  input.addEventListener("dragover", (ev) => ev.preventDefault());
+  input.addEventListener("drop", (ev) => {
+    const files = Array.from(ev.dataTransfer?.files || []);
+    if (files.length) {
+      ev.preventDefault();
+      addFiles(files);
+    }
+  });
+
   async function send() {
     const content = input.value.trim();
-    if (!content) return;
+    const attachments = pendingAttachments;
+    if (!content && attachments.length === 0) return;
     input.value = "";
+    pendingAttachments = [];
+    renderPending();
     err.textContent = "";
     sendBtn.disabled = true;
     try {
       // Append the user message + a placeholder assistant message
       // up-front; we'll mutate the assistant message's text in
       // place as SSE chunks arrive.
-      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId));
+      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments));
       const assistantEl = makeMsgEl("assistant", "");
       log.appendChild(assistantEl);
       log.scrollTop = log.scrollHeight;
@@ -646,7 +795,7 @@
           "content-type": "application/json",
           "accept": "text/event-stream",
         },
-        body: JSON.stringify({ content, clientId }),
+        body: JSON.stringify({ content, clientId, attachments }),
       });
       if (!r.ok) {
         const e = await r.json().catch(() => ({}));

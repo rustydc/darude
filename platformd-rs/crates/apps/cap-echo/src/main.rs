@@ -78,7 +78,8 @@ impl cap_echo::Server for CapEcho {
                 let mut msgs = r.reborrow().init_messages(1);
                 let mut m = msgs.reborrow().get(0);
                 m.set_role(llm_chat_v1::Role::User);
-                m.set_content(&prompt);
+                let mut parts = m.init_parts(1);
+                parts.reborrow().get(0).set_text(&prompt);
                 r.set_model("");
                 r.set_temperature(0.0);
                 r.set_max_output_tokens(0);
