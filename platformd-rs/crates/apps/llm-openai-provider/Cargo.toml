@@ -10,6 +10,7 @@ name = "llm-openai-provider"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 agent-core = { path = "../../agent-core", package = "darude-agent-core" }
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }

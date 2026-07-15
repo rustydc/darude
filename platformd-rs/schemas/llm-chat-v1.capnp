@@ -82,9 +82,32 @@ interface LlmChatV1 extends(Persistent) {
     provider    @2 :Text;  # originating provider, e.g. "OpenAI" — group key
   }
 
+  # One piece of a message's content. A message is an ordered list of
+  # parts: text interleaved with binary attachments (images, PDFs).
+  # Providers render each part into their vendor's content-block shape
+  # (Anthropic image/document blocks, OpenAI input_image/input_file).
+  struct Part {
+    union {
+      text @0 :Text;
+      blob :group {
+        # MIME type drives rendering: image/* becomes a vision block,
+        # application/pdf a document block. Anything else is rejected
+        # by the provider with an in-band error.
+        mimeType @1 :Text;
+        # Original file name (display + type hints for PDF readers).
+        fileName @2 :Text;
+        # Raw bytes — base64 encoding happens at the provider's HTTP
+        # layer, never on the capnp wire. Practical ceiling is the
+        # capnp message read limit; providers also enforce their
+        # vendor's per-image/document limits in-band.
+        data     @3 :Data;
+      }
+    }
+  }
+
   struct Message {
-    role    @0 :Role;
-    content @1 :Text;
+    role  @0 :Role;
+    parts @1 :List(Part);
   }
 
   enum Role {
@@ -124,6 +147,8 @@ interface LlmChatV1 extends(Persistent) {
     # Optional model + temperature, same shape as Request.
     model           @3 :Text;
     temperature     @4 :Float32;
+    # Per-model-turn output token cap. 0 = provider default.
+    maxOutputTokens @5 :UInt32;
   }
 
   struct AgentResponse {

@@ -29,6 +29,8 @@ use capnp::introspect::{Type, TypeVariant};
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp::traits::HasTypeId;
+use capnp::capability::FromClientHook;
+use darude_runtime::accept_cap;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
 use darude_runtime::llm_chat_v1;
 use darude_runtime::llm_chat_v1::agent_event_sink;
@@ -71,6 +73,9 @@ with its own id that you can use on later turns.
 lets you forward other capabilities in so the script can call them. Use it to \
 compose several capability calls into one step; for a single simple action, \
 call the capability's method directly.
+- Tool results can carry binary payloads (a photo thumbnail, a fetched image \
+or PDF). When a result says a file is attached, it is shown to you directly — \
+look at it rather than asking the user to describe it.
 
 How to act: be transparent about anything that touches the user's resources — \
 briefly say what you're about to do, then do it, then report the result. Prefer \
@@ -119,6 +124,51 @@ pub fn read_models(reader: llm_chat_v1::list_models_results::Reader) -> Result<V
     Ok(out)
 }
 
+// -- neutral content parts -----------------------------------------
+
+/// One piece of a message's content: text, or a binary attachment
+/// (image, PDF). Mirrors `llm.chat.v1`'s `Part`; each provider renders
+/// blobs into its vendor's content-block shape.
+#[derive(Debug, Clone)]
+pub enum Part {
+    Text(String),
+    Blob { mime_type: String, file_name: String, data: Vec<u8> },
+}
+
+impl Part {
+    /// True if a provider can actually show this blob to a model:
+    /// images become vision blocks, PDFs become document blocks.
+    pub fn is_supported_blob(mime_type: &str) -> bool {
+        mime_type.starts_with("image/") || mime_type == "application/pdf"
+    }
+}
+
+/// One conversation message as read off the wire: a role plus ordered
+/// content parts.
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub parts: Vec<Part>,
+}
+
+impl ChatMessage {
+    pub fn text(role: &str, text: &str) -> Self {
+        Self { role: role.to_string(), parts: vec![Part::Text(text.to_string())] }
+    }
+
+    /// The message's text parts, concatenated. Blobs don't render to
+    /// text — callers that need them walk `parts`.
+    pub fn joined_text(&self) -> String {
+        let mut out = String::new();
+        for p in &self.parts {
+            if let Part::Text(t) = p {
+                out.push_str(t);
+            }
+        }
+        out
+    }
+}
+
 // -- the model seam ------------------------------------------------
 
 /// One neutral conversation turn. Each `ModelClient` renders these into
@@ -126,10 +176,42 @@ pub fn read_models(reader: llm_chat_v1::list_models_results::Reader) -> Result<V
 #[derive(Debug, Clone)]
 pub enum Turn {
     System(String),
-    User(String),
-    Assistant { text: String, tool_calls: Vec<ToolCall> },
-    /// A tool's result, answering the `ToolCall` with the same `call_id`.
-    Tool { call_id: String, content: String },
+    /// A user message: text parts interleaved with image/PDF blobs.
+    User(Vec<Part>),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+        /// Provider-opaque replay payload: the vendor's verbatim
+        /// representation of this assistant turn (Anthropic content
+        /// blocks incl. thinking, OpenAI Responses output items incl.
+        /// reasoning). The adapter that produced it replays it in later
+        /// steps of the same loop so signed thinking/reasoning state
+        /// round-trips; anything else ignores it.
+        vendor: Option<Value>,
+    },
+    /// A tool's result, answering the `ToolCall` with the same
+    /// `call_id`. `blobs` carries binary payloads (e.g. a photo
+    /// thumbnail a tool returned) extracted from the result so the
+    /// model can *see* them; `content` is the JSON the model reads,
+    /// with each extracted payload replaced by a note.
+    Tool { call_id: String, content: String, blobs: Vec<Part> },
+}
+
+impl Turn {
+    pub fn user_text(text: &str) -> Self {
+        Turn::User(vec![Part::Text(text.to_string())])
+    }
+
+    /// A user turn's text parts, concatenated (test/fake helper).
+    pub fn user_joined_text(parts: &[Part]) -> String {
+        let mut out = String::new();
+        for p in parts {
+            if let Part::Text(t) = p {
+                out.push_str(t);
+            }
+        }
+        out
+    }
 }
 
 /// A tool call the model emitted: a stable id, the tool name, and the
@@ -152,13 +234,15 @@ pub struct ToolDef {
 }
 
 /// What one model turn produced: final/partial text, any tool calls,
-/// and token usage.
+/// and token usage. `vendor` is the adapter's verbatim replay payload
+/// for this turn (see `Turn::Assistant::vendor`).
 #[derive(Debug, Clone, Default)]
 pub struct ModelTurn {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    pub vendor: Option<Value>,
 }
 
 /// The vendor-specific seam. One method: perform a single model turn.
@@ -167,12 +251,14 @@ pub struct ModelTurn {
 /// object-safe — the loop calls it through `&dyn ModelClient` — and so
 /// the future can stay `!Send`, matching capnp's single-threaded model.
 pub trait ModelClient {
+    #[allow(clippy::too_many_arguments)]
     fn step<'a>(
         &'a self,
         conv: &'a [Turn],
         tools: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
+        max_output_tokens: Option<u32>,
         sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>>;
 }
@@ -241,6 +327,7 @@ struct AgentState {
     conversation: Vec<Turn>,
     model: String,
     temperature: Option<f32>,
+    max_output_tokens: Option<u32>,
     max_steps: u32,
     steps: Vec<StepRecord>,
     final_text: String,
@@ -259,6 +346,7 @@ impl AgentState {
             conversation: Vec::new(),
             model: String::new(),
             temperature: None,
+            max_output_tokens: None,
             max_steps: DEFAULT_MAX_STEPS,
             steps: Vec::new(),
             final_text: String::new(),
@@ -271,25 +359,35 @@ impl AgentState {
     }
 }
 
-/// Run the agent loop against `client` and return its outcome. `model`
-/// is passed through to the client (which applies its own default if
-/// empty). `sink`, if set, receives streamed text deltas. `events`, if
-/// set, receives a started/finished ToolEvent pair per dispatched tool
-/// call (best-effort: a failing sink never fails the loop).
+/// Everything one agent run needs, as read off the wire by
+/// `read_agent_request` (the caller may still override `model`).
+pub struct AgentInput {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolInput>,
+    pub model: String,
+    pub temperature: Option<f32>,
+    pub max_output_tokens: Option<u32>,
+    pub max_steps: u32,
+}
+
+/// Run the agent loop against `client` and return its outcome. The
+/// input's `model` is passed through to the client (which applies its
+/// own default if empty). `sink`, if set, receives streamed text
+/// deltas. `events`, if set, receives a started/finished ToolEvent
+/// pair per dispatched tool call (best-effort: a failing sink never
+/// fails the loop).
 pub async fn run_agent(
     client: &dyn ModelClient,
-    messages: Vec<(String, String)>,
-    tools: Vec<ToolInput>,
-    model: String,
-    temperature: Option<f32>,
-    max_steps: u32,
+    input: AgentInput,
     sink: Option<text_writer::Client>,
     events: Option<agent_event_sink::Client>,
 ) -> AgentOutput {
+    let AgentInput { messages, tools, model, temperature, max_output_tokens, max_steps } = input;
     let mut st = AgentState::new();
     st.max_steps = if max_steps > 0 { max_steps } else { DEFAULT_MAX_STEPS };
     st.model = model;
     st.temperature = temperature;
+    st.max_output_tokens = max_output_tokens;
 
     for t in tools {
         if let Err(e) = st.cache.load(&t.schema) {
@@ -323,11 +421,15 @@ pub async fn run_agent(
         st.conversation.push(Turn::System(lines.join("\n")));
     }
 
-    for (role, content) in messages {
-        st.conversation.push(match role.as_str() {
-            "system" => Turn::System(content),
-            "assistant" => Turn::Assistant { text: content, tool_calls: Vec::new() },
-            _ => Turn::User(content),
+    for m in messages {
+        st.conversation.push(match m.role.as_str() {
+            // System and assistant history are text: blobs only make
+            // sense on user turns (and tool results, inside the loop).
+            "system" => Turn::System(m.joined_text()),
+            "assistant" => {
+                Turn::Assistant { text: m.joined_text(), tool_calls: Vec::new(), vendor: None }
+            }
+            _ => Turn::User(m.parts),
         });
     }
 
@@ -345,7 +447,7 @@ async fn run_loop(
     while step <= st.max_steps {
         // Borrows of `st` here end at the `.await`, before we mutate it.
         let turn = match client
-            .step(&st.conversation, &st.tools, &st.model, st.temperature, sink)
+            .step(&st.conversation, &st.tools, &st.model, st.temperature, st.max_output_tokens, sink)
             .await
         {
             Ok(t) => t,
@@ -363,8 +465,11 @@ async fn run_loop(
             input_tokens: turn.input_tokens,
             output_tokens: turn.output_tokens,
         });
-        st.conversation
-            .push(Turn::Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() });
+        st.conversation.push(Turn::Assistant {
+            text: turn.text.clone(),
+            tool_calls: turn.tool_calls.clone(),
+            vendor: turn.vendor.clone(),
+        });
 
         if turn.tool_calls.is_empty() {
             st.final_text = turn.text;
@@ -405,11 +510,13 @@ async fn run_loop(
                 (i, outcome)
             });
         }
-        let mut results: Vec<Option<Value>> = (0..turn.tool_calls.len()).map(|_| None).collect();
+        let mut results: Vec<Option<(Value, Vec<Part>)>> =
+            (0..turn.tool_calls.len()).map(|_| None).collect();
         while let Some((i, outcome)) = futs.next().await {
             let call = &turn.tool_calls[i];
+            let mut blobs: Vec<Part> = Vec::new();
             let result_json = match outcome {
-                Ok(v) => result_to_json(v, st),
+                Ok(v) => result_to_json(v, st, &mut blobs),
                 Err(e) => e,
             };
             let is_error = result_json.get("error").is_some();
@@ -423,16 +530,16 @@ async fn run_loop(
                 is_error,
             )
             .await;
-            results[i] = Some(result_json);
+            results[i] = Some((result_json, blobs));
         }
         drop(futs);
 
         // Record steps + feed results back in the model's call order,
         // regardless of completion order.
         for (i, call) in turn.tool_calls.iter().enumerate() {
-            let result_json = results[i]
+            let (result_json, blobs) = results[i]
                 .take()
-                .unwrap_or_else(|| json!({ "error": "dispatch produced no result" }));
+                .unwrap_or_else(|| (json!({ "error": "dispatch produced no result" }), Vec::new()));
             st.steps.push(StepRecord {
                 kind: StepKind::ToolResult,
                 text: result_json.to_string(),
@@ -441,8 +548,11 @@ async fn run_loop(
                 input_tokens: 0,
                 output_tokens: 0,
             });
-            st.conversation
-                .push(Turn::Tool { call_id: call.id.clone(), content: result_json.to_string() });
+            st.conversation.push(Turn::Tool {
+                call_id: call.id.clone(),
+                content: result_json.to_string(),
+                blobs,
+            });
         }
 
         step += 1;
@@ -791,9 +901,18 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
     })
 }
 
+/// Per-blob ceiling for tool results handed to the model as vision
+/// input. Anthropic caps images at ~5 MB and OpenAI data-URLs are
+/// similarly bounded; past this, tell the model to fetch smaller.
+const MAX_TOOL_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
 /// Marshal a result `Value` to JSON, registering any caps it carries
-/// (so they become callable tools + cap-ref strings).
-fn result_to_json(v: IValue, st: &mut AgentState) -> Value {
+/// (so they become callable tools + cap-ref strings). Binary payloads
+/// that follow the `(data :Data, contentType :Text)` convention (e.g.
+/// photoprism `getThumbnail`, web-fetch's binary responses) are pulled
+/// out into `blobs` so the provider can attach them to the tool result
+/// as vision/document blocks; the JSON keeps a placeholder note.
+fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Value {
     match v {
         IValue::Null => Value::Null,
         IValue::Bool(b) => json!(b),
@@ -801,10 +920,16 @@ fn result_to_json(v: IValue, st: &mut AgentState) -> Value {
         IValue::UInt(u) => json!(u),
         IValue::Float(f) => json!(f),
         IValue::Text(s) => json!(s),
-        IValue::Data(d) => Value::String(String::from_utf8_lossy(&d).into_owned()),
+        // A bare Data field with no contentType sibling: show it as
+        // text when it is text, otherwise just describe it — mojibake
+        // in the context helps nobody.
+        IValue::Data(d) => match String::from_utf8(d) {
+            Ok(s) => Value::String(s),
+            Err(e) => Value::String(format!("<{} bytes of binary data>", e.as_bytes().len())),
+        },
         IValue::Enum(s) => json!(s),
         IValue::List(items) => {
-            Value::Array(items.into_iter().map(|x| result_to_json(x, st)).collect())
+            Value::Array(items.into_iter().map(|x| result_to_json(x, st, blobs)).collect())
         }
         // Typed-cap return: schema bytes aren't in scope here. Callable
         // from this loop, but not forwardable as an OpaqueCap downstream.
@@ -813,13 +938,80 @@ fn result_to_json(v: IValue, st: &mut AgentState) -> Value {
             if is_opaque_cap(&fields) {
                 return json!(register_opaque_cap(fields, st));
             }
+            let attachment_mime = attachment_mime(&fields);
+            let file_name = fields_file_name(&fields);
             let mut obj = serde_json::Map::new();
             for (k, val) in fields {
-                obj.insert(k, result_to_json(val, st));
+                // The attachment convention: this struct's `data` is a
+                // binary payload typed by its `contentType` sibling.
+                let is_attachment_data =
+                    attachment_mime.is_some() && k == "data" && matches!(val, IValue::Data(_));
+                if is_attachment_data {
+                    let mime = attachment_mime.clone().unwrap_or_default();
+                    let IValue::Data(d) = val else { unreachable!() };
+                    if d.is_empty() {
+                        continue; // e.g. web-fetch text responses
+                    }
+                    if d.len() > MAX_TOOL_BLOB_BYTES {
+                        obj.insert(
+                            k,
+                            json!(format!(
+                                "<{} bytes — too large to attach; request a smaller \
+                                 size/thumbnail if available>",
+                                d.len()
+                            )),
+                        );
+                        continue;
+                    }
+                    obj.insert(
+                        k,
+                        json!(format!(
+                            "<{} bytes of {mime} — attached to this tool result; you can \
+                             see it>",
+                            d.len()
+                        )),
+                    );
+                    blobs.push(Part::Blob {
+                        mime_type: mime,
+                        file_name: file_name.clone(),
+                        data: d,
+                    });
+                    continue;
+                }
+                obj.insert(k, result_to_json(val, st, blobs));
             }
             Value::Object(obj)
         }
     }
+}
+
+/// If this struct follows the attachment convention — a non-empty
+/// `data :Data` next to a `contentType :Text` naming a renderable MIME
+/// type — return that MIME type (parameters like `; charset=` stripped).
+fn attachment_mime(fields: &[(String, IValue)]) -> Option<String> {
+    let has_data = fields
+        .iter()
+        .any(|(k, v)| k == "data" && matches!(v, IValue::Data(d) if !d.is_empty()));
+    if !has_data {
+        return None;
+    }
+    let ct = fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("contentType", IValue::Text(s)) => Some(s.clone()),
+        _ => None,
+    })?;
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    Part::is_supported_blob(&mime).then_some(mime)
+}
+
+/// Optional `fileName :Text` sibling on an attachment struct.
+fn fields_file_name(fields: &[(String, IValue)]) -> String {
+    fields
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("fileName", IValue::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn is_opaque_cap(fields: &[(String, IValue)]) -> bool {
@@ -864,6 +1056,109 @@ fn field_name(field: capnp::schema::Field) -> Option<String> {
     Some(field.get_proto().get_name().ok()?.to_str().ok()?.to_string())
 }
 
+// -- wire helpers (llm.chat.v1 <-> neutral types) -------------------
+//
+// Every llm.chat.v1 server (both real providers, llm-fake) reads the
+// same request shapes and writes the same response shape; these live
+// here so the wire schema has exactly one marshaling site.
+
+/// The wire role as its lowercase string.
+pub fn role_str(role: llm_chat_v1::Role) -> &'static str {
+    match role {
+        llm_chat_v1::Role::System => "system",
+        llm_chat_v1::Role::User => "user",
+        llm_chat_v1::Role::Assistant => "assistant",
+    }
+}
+
+/// Read one wire `Message` (role + parts) into a `ChatMessage`.
+pub fn read_message(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessage> {
+    let role = role_str(m.get_role()?).to_string();
+    let mut parts = Vec::new();
+    for p in m.get_parts()?.iter() {
+        match p.which()? {
+            llm_chat_v1::part::Which::Text(t) => {
+                parts.push(Part::Text(t?.to_str()?.to_string()));
+            }
+            llm_chat_v1::part::Which::Blob(b) => {
+                parts.push(Part::Blob {
+                    mime_type: b.get_mime_type()?.to_str()?.to_string(),
+                    file_name: b.get_file_name()?.to_str()?.to_string(),
+                    data: b.get_data()?.to_vec(),
+                });
+            }
+        }
+    }
+    Ok(ChatMessage { role, parts })
+}
+
+/// Write one wire `Message` from role + parts.
+pub fn write_message(mut b: llm_chat_v1::message::Builder, role: llm_chat_v1::Role, parts: &[Part]) {
+    b.set_role(role);
+    let mut list = b.init_parts(parts.len() as u32);
+    for (i, p) in parts.iter().enumerate() {
+        let mut e = list.reborrow().get(i as u32);
+        match p {
+            Part::Text(t) => e.set_text(t),
+            Part::Blob { mime_type, file_name, data } => {
+                let mut blob = e.init_blob();
+                blob.set_mime_type(mime_type);
+                blob.set_file_name(file_name);
+                blob.set_data(data);
+            }
+        }
+    }
+}
+
+/// Pull everything the agent loop needs out of an AgentRequest reader
+/// (the cap hooks included) into owned values, so the loop can run in
+/// a `'static` async block after the reader is gone.
+pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Result<AgentInput> {
+    let mut messages = Vec::new();
+    for m in req.get_messages()?.iter() {
+        messages.push(read_message(m)?);
+    }
+    let mut tools = Vec::new();
+    for oc in req.get_tools()?.iter() {
+        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
+        tools.push(ToolInput {
+            interface_id: oc.get_interface_id(),
+            schema: oc.get_schema()?.to_vec(),
+            label: oc.get_label()?.to_str()?.to_string(),
+            hook: cap.into_client_hook(),
+        });
+    }
+    let temp = req.get_temperature();
+    let max_out = req.get_max_output_tokens();
+    Ok(AgentInput {
+        messages,
+        tools,
+        model: req.get_model()?.to_str()?.to_string(),
+        temperature: if temp.is_nan() { None } else { Some(temp) },
+        max_output_tokens: (max_out != 0).then_some(max_out),
+        max_steps: req.get_max_steps(),
+    })
+}
+
+/// Write an agent loop's outcome into an AgentResponse builder.
+pub fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
+    resp.reborrow().set_text(&out.text);
+    resp.reborrow().set_error(&out.error);
+    let mut steps = resp.init_steps(out.steps.len() as u32);
+    for (i, s) in out.steps.iter().enumerate() {
+        let mut e = steps.reborrow().get(i as u32);
+        e.set_kind(match s.kind {
+            StepKind::ModelTurn => llm_chat_v1::StepKind::ModelTurn,
+            StepKind::ToolResult => llm_chat_v1::StepKind::ToolResult,
+        });
+        e.set_text(&s.text);
+        e.set_tool_name(&s.tool_name);
+        e.set_tool_args(&s.tool_args);
+        e.set_input_tokens(s.input_tokens);
+        e.set_output_tokens(s.output_tokens);
+    }
+}
+
 // -- fake client (test + no-key stand-in) --------------------------
 
 /// A provider-agnostic fake `ModelClient`. With a `script` set, it
@@ -882,6 +1177,7 @@ impl ModelClient for FakeClient {
         tools: &'a [ToolDef],
         _model: &'a str,
         _temperature: Option<f32>,
+        _max_output_tokens: Option<u32>,
         _sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
@@ -908,6 +1204,7 @@ impl ModelClient for FakeClient {
                     }],
                     input_tokens: 10,
                     output_tokens: 5,
+                    ..Default::default()
                 });
             }
             Ok(ModelTurn {
@@ -924,16 +1221,23 @@ impl ModelClient for FakeClient {
 mod tests {
     use super::*;
 
+    fn input(messages: Vec<ChatMessage>, max_steps: u32) -> AgentInput {
+        AgentInput {
+            messages,
+            tools: vec![],
+            model: String::new(),
+            temperature: None,
+            max_output_tokens: None,
+            max_steps,
+        }
+    }
+
     #[test]
     fn loop_returns_text_with_no_tools() {
         let client = FakeClient::default();
         let out = futures::executor::block_on(run_agent(
             &client,
-            vec![("user".into(), "hi".into())],
-            vec![],
-            "m".into(),
-            None,
-            4,
+            input(vec![ChatMessage::text("user", "hi")], 4),
             None,
             None,
         ));
@@ -955,11 +1259,7 @@ mod tests {
         // No tools, so the loop ends on the first text turn.
         let out = futures::executor::block_on(run_agent(
             &client,
-            vec![("user".into(), "go".into())],
-            vec![],
-            String::new(),
-            None,
-            4,
+            input(vec![ChatMessage::text("user", "go")], 4),
             None,
             None,
         ));
@@ -1026,11 +1326,7 @@ mod tests {
 
         let out = futures::executor::block_on(run_agent(
             &client,
-            vec![("user".into(), "go".into())],
-            vec![],
-            String::new(),
-            None,
-            4,
+            input(vec![ChatMessage::text("user", "go")], 4),
             None,
             Some(events),
         ));

@@ -126,6 +126,10 @@ pub async fn post_stream(
                     if let Some(name) = cb.and_then(|c| c.get("name")).and_then(Value::as_str) {
                         blocks[idx].name = name.to_string();
                     }
+                    // redacted_thinking arrives whole on the start event.
+                    if let Some(data) = cb.and_then(|c| c.get("data")).and_then(Value::as_str) {
+                        blocks[idx].data = data.to_string();
+                    }
                 }
                 Some("content_block_delta") => {
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -147,6 +151,23 @@ pub async fn post_stream(
                                 blocks[idx].json.push_str(p);
                             }
                         }
+                        // Thinking blocks: kept so the reassembled
+                        // response replays faithfully on later steps
+                        // (never streamed to the user's sink).
+                        Some("thinking_delta") => {
+                            if let Some(t) =
+                                delta.and_then(|d| d.get("thinking")).and_then(Value::as_str)
+                            {
+                                blocks[idx].text.push_str(t);
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(s) =
+                                delta.and_then(|d| d.get("signature")).and_then(Value::as_str)
+                            {
+                                blocks[idx].signature.push_str(s);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -163,13 +184,16 @@ pub async fn post_stream(
 
     let content: Vec<Value> = blocks
         .into_iter()
-        .map(|b| {
-            if b.kind == "tool_use" {
+        .map(|b| match b.kind.as_str() {
+            "tool_use" => {
                 let input: Value = serde_json::from_str(&b.json).unwrap_or_else(|_| json!({}));
                 json!({ "type": "tool_use", "id": b.id, "name": b.name, "input": input })
-            } else {
-                json!({ "type": "text", "text": b.text })
             }
+            "thinking" => {
+                json!({ "type": "thinking", "thinking": b.text, "signature": b.signature })
+            }
+            "redacted_thinking" => json!({ "type": "redacted_thinking", "data": b.data }),
+            _ => json!({ "type": "text", "text": b.text }),
         })
         .collect();
 
@@ -186,6 +210,8 @@ struct BlockAcc {
     name: String,
     text: String,
     json: String,
+    signature: String,
+    data: String,
 }
 
 fn ensure(blocks: &mut Vec<BlockAcc>, idx: usize) {

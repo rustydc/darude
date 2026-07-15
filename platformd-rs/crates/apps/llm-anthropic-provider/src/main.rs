@@ -18,12 +18,12 @@ mod client;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use agent_core::{AgentOutput, ModelClient, ToolInput};
+use agent_core::ModelClient;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{accept_cap, llm_chat_v1, persistent};
+use darude_runtime::{llm_chat_v1, persistent};
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "claude-haiku-4-5";
@@ -55,15 +55,17 @@ impl llm_chat_v1::Server for AnthropicProvider {
         let mut system = String::new();
         let mut messages: Vec<Value> = Vec::new();
         for m in pry!(req.get_messages()).iter() {
-            let role = role_str(pry!(m.get_role()));
-            let content = pry!(pry!(m.get_content()).to_str()).to_string();
-            if role == "system" {
+            let msg = pry!(agent_core::read_message(m));
+            if msg.role == "system" {
                 if !system.is_empty() {
                     system.push_str("\n\n");
                 }
-                system.push_str(&content);
+                system.push_str(&msg.joined_text());
             } else {
-                messages.push(json!({ "role": role, "content": content }));
+                messages.push(json!({
+                    "role": msg.role,
+                    "content": client::parts_to_content(&msg.parts),
+                }));
             }
         }
         let model = self.resolve_model(pry!(pry!(req.get_model()).to_str()).to_string());
@@ -174,23 +176,12 @@ impl llm_chat_v1::Server for AnthropicProvider {
         params: llm_chat_v1::AgentParams,
         mut results: llm_chat_v1::AgentResults,
     ) -> Promise<(), capnp::Error> {
-        let (messages, tools, model, temperature, max_steps) =
-            pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
-        let model = self.resolve_model(model);
+        let mut input = pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
+        input.model = self.resolve_model(input.model);
         let client = self.model_client();
         Promise::from_future(async move {
-            let out = agent_core::run_agent(
-                client.as_ref(),
-                messages,
-                tools,
-                model,
-                temperature,
-                max_steps,
-                None,
-                None,
-            )
-            .await;
-            write_agent_response(results.get().init_resp(), out);
+            let out = agent_core::run_agent(client.as_ref(), input, None, None).await;
+            agent_core::write_agent_response(results.get().init_resp(), out);
             Ok(())
         })
     }
@@ -205,23 +196,12 @@ impl llm_chat_v1::Server for AnthropicProvider {
         // Optional live tool-event sink — absent callers just get no
         // per-call events.
         let events = if p.has_events() { Some(pry!(p.get_events())) } else { None };
-        let (messages, tools, model, temperature, max_steps) =
-            pry!(read_agent_request(pry!(p.get_req())));
-        let model = self.resolve_model(model);
+        let mut input = pry!(agent_core::read_agent_request(pry!(p.get_req())));
+        input.model = self.resolve_model(input.model);
         let client = self.model_client();
         Promise::from_future(async move {
-            let out = agent_core::run_agent(
-                client.as_ref(),
-                messages,
-                tools,
-                model,
-                temperature,
-                max_steps,
-                Some(sink),
-                events,
-            )
-            .await;
-            write_agent_response(results.get().init_resp(), out);
+            let out = agent_core::run_agent(client.as_ref(), input, Some(sink), events).await;
+            agent_core::write_agent_response(results.get().init_resp(), out);
             Ok(())
         })
     }
@@ -271,57 +251,6 @@ fn anthropic_models() -> Vec<agent_core::ModelInfo> {
         provider: "Anthropic".to_string(),
     })
     .collect()
-}
-
-fn role_str(role: llm_chat_v1::Role) -> &'static str {
-    match role {
-        llm_chat_v1::Role::System => "system",
-        llm_chat_v1::Role::User => "user",
-        llm_chat_v1::Role::Assistant => "assistant",
-    }
-}
-
-fn read_agent_request(
-    req: llm_chat_v1::agent_request::Reader,
-) -> Result<(Vec<(String, String)>, Vec<ToolInput>, String, Option<f32>, u32), capnp::Error> {
-    let mut messages = Vec::new();
-    for m in req.get_messages()?.iter() {
-        let role = role_str(m.get_role()?);
-        messages.push((role.to_string(), m.get_content()?.to_str()?.to_string()));
-    }
-    let mut tools = Vec::new();
-    for oc in req.get_tools()?.iter() {
-        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
-        tools.push(ToolInput {
-            interface_id: oc.get_interface_id(),
-            schema: oc.get_schema()?.to_vec(),
-            label: oc.get_label()?.to_str()?.to_string(),
-            hook: cap.into_client_hook(),
-        });
-    }
-    let model = req.get_model()?.to_str()?.to_string();
-    let temp = req.get_temperature();
-    let temperature = if temp.is_nan() { None } else { Some(temp) };
-    let max_steps = req.get_max_steps();
-    Ok((messages, tools, model, temperature, max_steps))
-}
-
-fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
-    resp.reborrow().set_text(&out.text);
-    resp.reborrow().set_error(&out.error);
-    let mut steps = resp.init_steps(out.steps.len() as u32);
-    for (i, s) in out.steps.iter().enumerate() {
-        let mut e = steps.reborrow().get(i as u32);
-        e.set_kind(match s.kind {
-            agent_core::StepKind::ModelTurn => llm_chat_v1::StepKind::ModelTurn,
-            agent_core::StepKind::ToolResult => llm_chat_v1::StepKind::ToolResult,
-        });
-        e.set_text(&s.text);
-        e.set_tool_name(&s.tool_name);
-        e.set_tool_args(&s.tool_args);
-        e.set_input_tokens(s.input_tokens);
-        e.set_output_tokens(s.output_tokens);
-    }
 }
 
 fn main() -> Result<()> {

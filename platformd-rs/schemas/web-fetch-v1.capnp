@@ -36,5 +36,11 @@ interface WebFetchV1 {
     body        @2 :Text;     # decoded text body, possibly truncated
     error       @3 :Text;     # non-empty on transport/decode failure
     truncated   @4 :Bool;     # true if body was cut at maxBytes
+    # Raw bytes for binary responses (image/*, application/pdf):
+    # `body` stays empty and the payload rides here instead, so an
+    # agent loop can hand the image/document to the model as a vision
+    # block. Binary responses aren't truncated — one that exceeds the
+    # size cap errors in-band instead (a cut image is garbage).
+    data        @5 :Data;
   }
 }
