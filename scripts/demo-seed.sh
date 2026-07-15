@@ -745,6 +745,40 @@ else
   fi
 fi
 
+# --- 3e. HedgeDoc: the Reunion Trip Plan (the friends beat) -------------
+# Grain-per-doc live markdown. Seeded EMPTY on purpose: Vignette III
+# has TARS draft the packing list on camera through hedgedoc.v1's
+# realtime writer while a friend co-edits via the share link below.
+HD_ID=""
+HD_LINK=""
+HD_PKG=$(pkg_for hedgedoc)
+if [ -z "$HD_PKG" ]; then
+  note "SKIP HedgeDoc: not in the catalog"
+elif [ ! -f "$ROOT/apps/hedgedoc/img.tar" ] && [ ! -d "$ROOT/apps/hedgedoc/dist" ]; then
+  note "SKIP HedgeDoc: not built — run apps/hedgedoc/fetch.sh first"
+else
+  HD_ID=$(instance_of_app "$COOKIES" hedgedoc)
+  if [ -n "$HD_ID" ]; then
+    note "reusing existing HedgeDoc instance ($HD_ID)"
+  else
+    HD_ID=$(api -X POST -H 'content-type: application/json' \
+      --data '{"name":"Reunion Trip Plan"}' "$BASE/api/apps/$HD_PKG/launch" \
+      | jq_py "print(json.load(sys.stdin)['instanceId'])") \
+      || die "launch hedgedoc"
+    note "launched Reunion Trip Plan ($HD_ID)"
+  fi
+  wait_ready "$COOKIES" "$HD_ID" 120 "Reunion Trip Plan" || die "hedgedoc not ready"
+
+  # The friend's way in: an anonymous-redemption share link (write —
+  # co-editing is the point). Sever the link and every redemption dies.
+  HD_LINK=$(api -X POST -H 'content-type: application/json' \
+    --data '{"permissions":["read","write"],"allowAnonymous":true,"tag":"friend","maxUses":10}' \
+    "$BASE/api/instances/$HD_ID/share-link" | jq_py "
+print(json.load(sys.stdin).get('url',''))" || true)
+  [ -n "$HD_LINK" ] && note "minted the friend's trip-doc link" \
+    || note "WARN: trip-doc share link failed"
+fi
+
 # --- 4. offers: give TARS its hands -----------------------------------
 offer() { # jar target source label rights_json_or_empty
   local jar="$1" target="$2" source="$3" label="$4" rights="$5" body
@@ -781,6 +815,11 @@ if [ -n "$MF_ID" ]; then
   offer "$COOKIES" "$CHAT_ID" "$MF_ID" feeds "" \
     && note "offered miniflux.v1 -> TARS (label: feeds)" \
     || note "WARN: miniflux offer into TARS failed"
+fi
+if [ -n "$HD_ID" ]; then
+  offer "$COOKIES" "$CHAT_ID" "$HD_ID" trip "" \
+    && note "offered hedgedoc.v1 -> TARS (label: trip)" \
+    || note "WARN: hedgedoc offer into TARS failed"
 fi
 
 # --- 5. shares: the family lattice ------------------------------------
@@ -885,7 +924,7 @@ fi
 cat <<EOF
 
 ────────────────────────────────────────────────────────────────────
-  The Family Agent — demo world is seeded.
+  "Mine, Ours, Everyone's" — demo world is seeded.
 
   Tier: $([ -n "$GRANTED_DIGESTS" ] && echo "host-kernel (crun/bwrap) — granted per digest, revocable in the shell" || echo "gVisor (the fail-safe default)")
 
@@ -903,6 +942,7 @@ EOF
 [ -n "$MEMOS_ID" ]  && echo "    Family Board      $BASE/app/$MEMOS_ID/   (memos.v1 -> TARS)"
 [ -n "$GRIST_ID" ]  && echo "    Family Budget     $BASE/app/$GRIST_ID/   (grist.v1 -> TARS)"
 [ -n "$MF_ID" ]     && echo "    Family Feeds      $BASE/app/$MF_ID/   (miniflux.v1 -> TARS, egress via proxy)"
+[ -n "$HD_ID" ]     && echo "    Reunion Trip Plan $BASE/app/$HD_ID/   (hedgedoc.v1 -> TARS, starts empty)"
 echo "    TARS              $BASE/app/$CHAT_ID/"
 [ -n "$KID_CHAT" ]  && echo "    CASE (kid)        $BASE/app/$KID_CHAT/"
 [ -n "$GRANDMA_URL" ] && cat <<EOF
@@ -910,21 +950,27 @@ echo "    TARS              $BASE/app/$CHAT_ID/"
   Grandma's link (anonymous, severable):
     $BASE$GRANDMA_URL
 EOF
+[ -n "$HD_LINK" ] && cat <<EOF
+  The friend's trip-doc link (anonymous, co-edit, severable):
+    $BASE$HD_LINK
+EOF
 cat <<EOF
 
-  Demo beats (docs/demo-video.md):
-    2  TARS: "Pick a recipe for Thursday and put what we need on the
-       grocery list"  — then watch Groceries update as @$PARTNER_HANDLE
-    2b TARS: "Remind me Wednesday night to defrost the chicken"
-    2c TARS: "What's new on the family board?" / "Post a note: soccer
-       carpool is us this week" — notes attribute to @tars
-    2d TARS: "How much have we spent eating out this month?" (it can
-       query the Budget sheet) / "Add the \$84 Costco run"
-    2e TARS: "Anything good in the feeds this morning?" — then show
-       the net.egress audit rows the feed polls left behind
-    3  TARS: "Make an album of the lake weekend" — then send the link
-    4  shell -> capabilities: sever TARS's photos grant, ask again
-    5  CASE: try "add candy to the grocery list" (read-only refusal),
-       then keep chatting until the ${KID_BUDGET_TOKENS}-token budget trips
+  Vignettes (docs/demo-video.md):
+    I   MINE — TARS: "Anything good in the feeds?" / "What's on the
+        board today?" / "How much have we spent eating out?" /
+        "Remind me Wednesday to defrost the chicken" — then the
+        audit tab: every answer is a row
+    II  OURS — "Pick a recipe for Thursday and put what we're missing
+        on the grocery list" (watch Groceries update as
+        @$PARTNER_HANDLE); then CASE: "add candy to the list" is
+        refused read-only, and the ${KID_BUDGET_TOKENS}-token ceiling
+        is CASE's own enforcer
+    III EVERYONE'S — "Make an album of the lake weekend" + Grandma's
+        link; open the trip doc with the friend's link in a second
+        browser, then TARS: "Start a packing list in the trip doc" —
+        live co-editing; sever the link when the trip's done
+    ⛓   THE LEASH — audit log (incl. net.egress feed polls), then
+        sever TARS's photos grant and ask again
 ────────────────────────────────────────────────────────────────────
 EOF

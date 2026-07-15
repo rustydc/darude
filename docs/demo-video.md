@@ -1,31 +1,34 @@
-# Demo video: "The Family Agent"
+# Demo video: "Mine, Ours, Everyone's"
 
-A ~3 minute demo video pitch for Darude. The angle: **not** another
-AI-platform infra demo — a *home*. One box in the closet, one family,
-one agent that's genuinely a member of the household, with membership
-the family controls.
+A ~3 minute demo video pitch for Darude, told as **three vignettes at
+three scales** — your own stuff, your household, and the people you
+let in — strung on one through-line: every scene ends with the same
+gesture (a grant, an audit row, a sever), because it's the same
+machinery at every scale.
 
 ## Positioning
 
 **The one-liner:**
 
 > An AI assistant is only useful if you hand it your life — your
-> photos, your grocery list, your notes, your kids' stuff. Darude is
-> the home server where you can actually do that: the agent's entire
-> authority is a set of capabilities you granted, every call it makes
-> is a line in the audit log, and any grant dies with one click.
+> feeds, your photos, your budget, your kids' stuff, your friends'
+> weekend plans. Darude is the home server where you can actually do
+> that: the agent's entire authority is a set of capabilities you
+> granted, every call it makes is a line in the audit log, and any
+> grant dies with one click.
 
 **The emotional core** (what the viewer should feel): everyone wants
-the sci-fi house computer. Nobody wants to pipe their family's photo
-library through a SaaS agent with god-mode OAuth scopes. The demo
-resolves that tension on screen — the agent does delightful family
-things, and then we *show the leash*.
+the sci-fi house computer. Nobody wants to pipe their life through a
+SaaS agent with god-mode OAuth scopes. The demo resolves that tension
+on screen — the agent does delightful things at each scale of your
+life, and each time we *show the leash*.
 
 **Taglines** (pick one for the closer):
 
-- *Your family's AI, on your family's terms.*
+- *Yours. Ours. Everyone's. One box, one leash.*
 - *An agent you can hire — and fire.*
 - *The house computer, finally. With an off switch for every promise.*
+- *Your family's AI, on your family's terms.* (if the cut skews family)
 
 **Music:** it would be professional negligence not to. The build-up of
 *Sandstorm* under the cold open; the drop lands exactly when the first
@@ -33,10 +36,13 @@ agent tool-call fires. (Noisestorm's *Crab Rave* for the blooper reel.)
 
 ## Cast & set
 
-- **The narrator/parent** — drives the laptop (the shell).
+- **The narrator** — drives the laptop (the shell). Vignette I is
+  theirs alone.
 - **The partner** — phone at the grocery store (Mealie UI).
 - **The kid** — their own login, their own (budget-capped) agent,
   named **CASE**.
+- **The friend** — co-editing the trip doc from their own laptop, via
+  a share link.
 - **Grandma** — a phone and a share link. No account.
 - **The agent** — **TARS**, a named household member (`@tars` is the
   service account `dev-setup.sh` already creates and binds to the
@@ -61,120 +67,109 @@ your files, act on your behalf"). Beat. Narrator:
 
 Cut to the bookshelf mini-PC. Title card: **Darude**.
 
-### Beat 1 (0:20–0:40) — the shelf
+### Vignette I — MINE (0:20–1:00) — the chief of staff
 
-Log in, land on the **shelf** — the family's home screen. Grains
-visible: *Family Photos* (PhotoPrism), *Family Recipes* (Mealie),
-*Family Board* (Memos), *Family Budget* (Grist), *TARS*. Point out,
-quickly: each of these is a per-user grain in its own sandbox; the
-shelf isn't a folder, it's a live projection of the capabilities you
-hold.
+Morning light, coffee, one person, one laptop. Log in, land on the
+**shelf** — grains visible: *Family Photos*, *Family Recipes*,
+*Family Board*, *Family Budget*, *Family Feeds*, *TARS*. One line of
+setup: each is a sandboxed grain; the shelf is a live projection of
+the capabilities you hold. "And that chat grain is TARS."
 
-> "Everyone in the family logs into their own shelf. The apps have no
-> passwords — the shell owns identity. And that chat grain? That's
-> our house agent. Meet TARS."
+Then just… use it, quick cuts, args-preview badges streaming:
 
-### Beat 2 (0:40–1:20) — Thursday dinner (the delight beat)
-
-In the agent chat, typed live:
-
-> **"What should we do with the chicken in the freezer this week?
-> Pick something from our recipes and put everything we don't have on
-> the grocery list."**
-
-The agent calls `mealie.v1`: `searchRecipes` → `getRecipe` →
-`addRecipeToList` (the recipe→list expansion is one capnp call).
-Split screen: as the tool calls stream in the chat, the items **appear
-live in the Mealie shopping list** on the partner's phone in the
-grocery aisle — they tap items off (`setItemChecked`, "the
-grocery-aisle action", per the schema comment).
-
-Then the kicker, still in chat:
-
-> **"Remind me Wednesday night to defrost the chicken."**
-
-The agent's `self_notify` tool mints a scheduled trigger
-(`schedule.v1`); jump-cut to "Wednesday 6pm", the reminder fires back
-into the conversation. Narrator: "It can plan across days — the
-schedule is a capability too, and revoking the cap cancels the timer."
-
-### Beat 2½ (optional 10-second montage) — the household hum
-
-Quick cuts, no narration, just the args-preview badges streaming:
-
-> **"What's new on the family board?"** — TARS reads the Memos grain;
-> the kid's *"pancakes saturday?? 🥞"* gets its beat of screen time.
+> **"Morning. Anything good in the feeds?"** — `miniflux.v1
+> listEntries`; xkcd gets its two seconds.
+> **"What's on the board for today?"** — the dishwasher-repair note.
 > **"How much have we spent eating out this month?"** — TARS runs
-> `grist.v1 sql` against the Budget sheet and answers with a number.
-> **"Add the $84 Costco run to the budget."** — `addRecords`; the row
-> appears in the Grist UI.
-> **"Anything good in the feeds this morning?"** — TARS reads the
-> Miniflux grain (`listEntries`); xkcd gets its two seconds.
+> `grist.v1 sql` on the Budget sheet and answers with a number.
+> **"Remind me Wednesday night to defrost the chicken."** — the
+> `self_notify` tool mints a `schedule.v1` trigger; jump-cut to
+> Wednesday, the reminder fires back into the conversation.
 
-More apps, zero new concepts — same offers, same audit rows, and the
-board post attributes to **@tars** because the agent is a real
-principal. (Memos is patched to trust the proxy's identity header, so
-every note on the board carries its true author — the kid's note says
-the kid wrote it.) The feeds grain quietly sets up Beat 4: it's the
-catalog's egress demo, so by the time the audit log is on screen it's
-full of `net.egress` rows from feed polls.
+**The gesture** (5 seconds): flip to the audit tab. Every answer it
+just gave is a row — tool, grain, timestamp, `@tars`. "It works for
+me, and it writes everything down."
 
-### Beat 3 (1:20–1:50) — Grandma (the sharing beat)
+### Vignette II — OURS (1:00–1:50) — the household
 
-> **"Make an album of last weekend at the lake and send it to
-> Grandma."**
+Hard cut: kitchen chaos. This is the delight beat; give it room.
 
-Agent calls `photoprism.v1`: `searchPhotos` → `createAlbum` →
-`addToAlbum`. Then the *human* does the send — the parent shares the
-Photos grain by URL from the shell (`/shared/<token>`, anonymous
-redemption on). Cut to Grandma's phone: taps the link, sees the album.
-No account, no app install.
+> **"What should we do with the chicken in the freezer? Pick
+> something from our recipes and put what we're missing on the
+> grocery list."**
 
-> "That link *is* the capability. Every person who redeems it becomes
-> a child grant under the link — revoke one grandkid-in-law, or the
-> whole link, with a single sever."
+`mealie.v1`: `searchRecipes` → `getRecipe` → `addRecipeToList` (the
+recipe→list expansion is one capnp call). Split screen: the items
+**appear live on the partner's phone in the grocery aisle** — they
+tap items off. TARS posts *"Chicken parm Thursday 🍝"* to the family
+board, and the note attributes to **@tars**, right under the kid's
+*"pancakes saturday?? 🥞"* — the agent is a real principal posting
+next to real people.
 
-### Beat 4 (1:50–2:20) — the leash (the trust beat)
+Then the kid's login: the kid has *their own* agent, **CASE** — same
+package, smaller hands. Its Mealie cap is **read-only** (it can find
+recipes; "add candy to the list" gets a polite refusal — rights come
+from the grant), and its token budget is a hard ceiling in its own
+enforcer grain.
 
-This is the money shot; slow down for it. Open the shell's
-**capabilities tab**: the live delegation forest — the agent's entire
-authority visible as a subtree under the parent's own root cap ("only
-humans are roots of authority" is a *structural* rule, not a policy).
-Open the **audit log**: every `mealie.v1.addRecipeToList`, every
-`photoprism.v1.searchPhotos` the agent made, attributed to the agent's
-handle, right next to the humans' actions — and between them, the
-`net.egress` rows from the feeds grain's polls, because outbound
-network is a held capability that audits like any other. "The server
-knows every host this thing dialed. It never saw the plaintext — a
-CONNECT is a blind tunnel — but nothing leaves this box unlogged."
+**The gesture**: the capabilities tab, zoomed on the forest — CASE's
+authority is a subtree of the kid's, the kid's a subtree of yours.
+"Only humans are roots of authority. That's structure, not policy."
 
-Then, on camera, **click sever** on the agent's Photos capability. Back
-in chat: "add another photo to Grandma's album" → the agent gets a
-clean error and says it no longer has photo access.
+### Vignette III — EVERYONE'S (1:50–2:35) — friends & guests
+
+The lake-weekend group chat wants the photos, and the same crew is
+planning next summer's reunion.
+
+> **"Make an album of the lake weekend."** — `photoprism.v1`:
+> `searchPhotos` → `createAlbum` → `addToAlbum`. The parent shares it
+> by URL from the shell (`/shared/<token>`, anonymous redemption).
+> Cut to Grandma's phone: tap, album, done. No account, no app.
+
+Then the reunion doc: a HedgeDoc grain, shared by link. Split screen —
+**the friend's cursor is typing in the doc** from their own laptop
+while the narrator tells TARS:
+
+> **"Start a packing list in the trip doc — camping, five families,
+> three days."**
+
+TARS writes into the *same live document* through `hedgedoc.v1`
+(`openWriter` — the bridge speaks the app's own realtime protocol), a
+section growing paragraph by paragraph under the friend's cursor.
+Human and agent, co-editing, each with a revocable grant.
+
+**The gesture**: trip's over. One sever on the share link — every
+redemption under it dies at once, the friend's tab politely locks.
+"That link was the capability. Every guest who tapped it became a
+child grant under it. One click undoes all of them."
+
+### The leash (2:35–2:55) — the trust beat
+
+The money shot; slow down for it. The **audit log**, full screen:
+`mealie.v1.addRecipeToList`, `photoprism.v1.searchPhotos`,
+`hedgedoc.v1.insertText`, attributed to `@tars` right next to the
+humans' actions — and between them, `net.egress` rows from the feeds
+grain's polls, because outbound network is a held capability that
+audits like any other. "The server knows every host this thing
+dialed. It never saw the plaintext — a CONNECT is a blind tunnel —
+but nothing leaves this box unlogged."
+
+Then, on camera, **click sever** on TARS's Photos capability. Back in
+chat: "add another photo to the album" → a clean error; TARS says it
+no longer has photo access.
 
 > "Not a settings page it can route around. The reference itself is
-> dead. And it cascades — sever the agent's root and everything it was
-> ever given, and everything it delegated onward, dies transitively."
+> dead. And it cascades — sever the agent's root and everything it
+> was ever given, and everything it delegated onward, dies
+> transitively."
 
-### Beat 5 (2:20–2:45) — the kid (the attenuation beat)
+Optional 5-second flex for the technical crowd: "plan the whole
+week's meals — spawn helpers if you need." `subagent_spawn`; a child
+agent grain appears in the shell **nested under the parent**; click
+in, read its transcript. "Delegation all the way down, and every
+level is a fresh, capped, severable grant."
 
-The kid's login. The kid has *their own* agent — same package, but:
-
-- its Mealie cap is **read-only** (rights come from the grant, so it
-  can find recipes but can't touch the list),
-- its **token budget** is a hard ceiling in its own enforcer grain
-  (`init.dat` `budgetTokens`, seeded by `scripts/demo-seed.sh`) — show
-  the budget bar, or a friendly "budget exhausted" refusal after a
-  homework-avoidance marathon.
-
-Optional flex for the technical audience, 5 seconds: the parent asks
-their agent to plan the whole week's meals; it calls
-`subagent_spawn`, and a **child agent grain appears in the shell
-nested under the parent** — click into it, read its full transcript.
-"Delegation all the way down, and every level is a fresh, capped,
-severable grant."
-
-### Closer (2:45–3:00)
+### Closer (2:55–3:10)
 
 Bookshelf PC again. Rapid-fire text over the shot:
 
@@ -187,16 +182,17 @@ Tagline. Logo. *Sandstorm* outro.
 
 ## Why each beat is honest (what it proves)
 
-| Beat | Real machinery on screen |
+| Scene | Real machinery on screen |
 | --- | --- |
 | Shelf | `docs/shelf.md` — shelf as projection of the cap lattice |
-| Grocery | `mealie-v1.capnp` (`addRecipeToList`, `setItemChecked`); cap offered into the chat via powerbox / `accept_cap.v1` |
-| Reminder | `self_notify` tool in `basic-chat` + `schedule.v1` (`rpc/schedule.rs`) |
-| Board / Budget | `memos.v1` (forward-auth attribution) + `grist.v1` (`sql`, `addRecords` — `docs/grist-tool-surface.md`) |
-| Grandma | `photoprism.v1` + share links (`/shared/<token>`, `e2e-share-link-*.sh`) |
-| Audit + sever | broker caretakers: per-call audit rows, transitive sever (`e2e-multiuser-rs.sh`, `e2e-tags-rs.sh`) |
-| Kid's budget | `llm-enforcer` private-state token ceiling (`e2e-subagent-budget-rs.sh`) |
-| Subagents | `docs/subagents.md`, `subagent_spawn` (`e2e-subagent-rs.sh`) |
+| I: feeds / board / budget | `miniflux.v1` (`listEntries`, egress-audited polls), `memos.v1` (forward-auth attribution), `grist.v1` (`sql`, `addRecords` — `docs/grist-tool-surface.md`) |
+| I: reminder | `self_notify` tool in `basic-chat` + `schedule.v1` (`rpc/schedule.rs`) |
+| II: grocery | `mealie-v1.capnp` (`addRecipeToList`, `setItemChecked`); cap offered into the chat via powerbox / `accept_cap.v1` |
+| II: kid's agent | read-only grant rights + `llm-enforcer` private-state token ceiling (`e2e-subagent-budget-rs.sh`) |
+| III: album link | `photoprism.v1` + share links (`/shared/<token>`, anon redemption, `e2e-share-link-*.sh`) |
+| III: trip doc | `hedgedoc.v1` live-text bridge (`openWriter`, `listen`) — agent and human co-edit one realtime doc |
+| Leash: audit + sever | broker caretakers: per-call audit rows, `net.egress` rows, transitive sever (`e2e-multiuser-rs.sh`, `e2e-tags-rs.sh`) |
+| Leash: subagents | `docs/subagents.md`, `subagent_spawn` (`e2e-subagent-rs.sh`) |
 
 ## Prep checklist (augmentations before filming)
 
@@ -215,12 +211,15 @@ Ordered by demo-criticality:
    offered into TARS — 8 caps / 60 tools with search+fetch+code —
    family shares (kid's Mealie share is READ-ONLY), the kid's own
    budget-capped agent bound to `@case` with an attenuated read-only
-   `mealie.v1`, and Grandma's anonymous share link. Run
+   `mealie.v1`, Grandma's anonymous album link, and the Reunion Trip
+   Plan (HedgeDoc, seeded EMPTY on purpose — Vignette III has TARS
+   draft it live) with the friend's anonymous co-edit link. Run
    `dev-setup.sh -y`, then `demo-seed.sh`.
-2. **Dry-run the two cap offers** (`mealie.v1`/`photoprism.v1` →
-   agent chat via `accept_cap.v1`) with a real provider key — the
-   whole delight section rides on the model picking these tools up
-   cleanly, and on `addRecipeToList` behaving on seeded data.
+2. **Dry-run the cap offers with a real provider key** — the delight
+   beats ride on the model picking the tools up cleanly: `mealie.v1
+   addRecipeToList` on seeded data (Vignette II), `grist.v1 sql`
+   (Vignette I), and `hedgedoc.v1 openWriter` visibly typing into
+   the trip doc (Vignette III).
 3. **Chat UI tool-call rendering** — DONE. Collapsed badges now show
    a one-line args preview (`note: milk, quantity: 1`) next to the
    tool name, live and in reloaded transcripts, so the audience can
@@ -245,11 +244,12 @@ Ordered by demo-criticality:
    grains → bwrap; everything else stays on gVisor), then *proves*
    the tier by bouncing the agent cluster — on hosts where crun
    can't run (hybrid cgroups) it auto-revokes and recovers on
-   gVisor. `DEMO_HOST_TIER=0` opts out. Bonus narration for Beat 4:
-   the tier grant is itself a revocable, audited, per-digest grant.
+   gVisor. `DEMO_HOST_TIER=0` opts out. Bonus narration for the
+   leash: the tier grant is itself a revocable, audited, per-digest
+   grant.
 8. **Budget bar (nice-to-have)** — the enforcer tracks tokens; a tiny
    read-out in the kid's chat header ("12k / 50k this week") makes
-   Beat 5 land visually with zero narration.
+   Vignette II's CASE moment land visually with zero narration.
 9. **Album share polish (nice-to-have)** — the demo shares the whole
    Photos grain by link; a per-album share would be tighter but is
    *not* required for the script above.
