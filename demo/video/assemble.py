@@ -24,7 +24,8 @@ SEGMENTS = [
     ("s06", ["s06.webm"], "s06_case"),
     ("s07", ["s07.webm"], "s07_forest"),
     ("s08", ["s08.webm", "s08b-grandma.webm"], "s08_album"),
-    ("s09", ["s09.webm"], "s09_tripdoc"),
+    ("s09", ["s09-friend.webm"], "s09_tripdoc"),
+    ("s10b", ["s10b.webm"], "s10b_lowering"),
     ("s10", ["s10.webm"], "s10_sever_link"),
     ("s11", ["s11.webm"], "s11_leash_audit"),
     ("s12", ["s12.webm"], "s12_sever"),
@@ -92,6 +93,29 @@ for name, clips, vokey in SEGMENTS:
 
 lst = OUT / "final-list.txt"
 lst.write_text("".join(f"file '{p.name}'\n" for p in parts))
+concat = OUT / "concat.mp4"
+run(["-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(concat)])
+
 final = OUT / "darude-demo.mp4"
-run(["-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(final)])
+music = HERE / "music" / "sandstorm.mp3"
+if music.exists():
+    # Bed the track under the narration: louder over the title card,
+    # ducked through the body, swelling again for the closer. Piecewise
+    # ramps (2–6 s) rather than steps so the moves read as mixing.
+    total = dur(concat)
+    up2 = total - 24
+    vol = (f"if(lt(t,15),0.30,"
+           f"if(lt(t,21),0.30-(t-15)*0.0333,"
+           f"if(lt(t,{up2:.1f}),0.10,"
+           f"if(lt(t,{up2 + 6:.1f}),0.10+(t-{up2:.1f})*0.0283,0.27))))")
+    run(["-i", str(concat), "-i", str(music),
+         "-filter_complex",
+         f"[1:a]volume='{vol}':eval=frame,afade=t=out:st={total - 3:.1f}:d=3[m];"
+         f"[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+         "-map", "0:v", "-map", "[a]",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(final)])
+    print("music: mixed under narration")
+else:
+    concat.rename(final)
+    print("music: none found (demo/video/music/sandstorm.mp3) — narration only")
 print(f"final: {final} ({dur(final):.1f}s, {final.stat().st_size // (1 << 20)} MiB)")

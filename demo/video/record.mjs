@@ -142,9 +142,17 @@ const SCENES = {
       "weren't consulted", { settle: 2500 });
     // show the result where the family sees it: the grocery list + board
     await openGrain(page, 'Family Recipes');
-    await page.waitForTimeout(7000);
+    await page.waitForTimeout(4000);
+    const mealie = frameOf(page);
+    await mealie.locator('text=Shopping Lists').first().click().catch(() => {});
+    await page.waitForTimeout(2500);
+    await mealie.locator('text=Groceries').first().click().catch(() => {});
+    await page.waitForTimeout(3000);
+    // Mealie renders the list grouped by label, collapsed — open it
+    await mealie.locator('text=No Label').first().click().catch(() => {});
+    await page.waitForTimeout(6000);
     await openGrain(page, 'Family Board');
-    await page.waitForTimeout(7000);
+    await page.waitForTimeout(6000);
   },
   async s06(page) {
     await login(page);
@@ -202,22 +210,44 @@ const SCENES = {
     });
     const fp = await friend.newPage();
     await fp.goto(`${BASE}${link}`);
-    await fp.waitForTimeout(6000);
-    // friend types a line, human-style
-    await fp.keyboard.type('who is bringing the kayaks?', { delay: 60 }).catch(() => {});
-    // meanwhile TARS drafts the packing list (scripted turn, via API)
+    await fp.waitForTimeout(7000);
+    // friend clicks into the editor pane and types, human-style
+    await fp.locator('.CodeMirror').first().click().catch(async () => {
+      await fp.locator('textarea, [contenteditable]').first().click().catch(() => {});
+    });
+    await fp.keyboard.type('also: who is bringing the kayaks?\n\n', { delay: 70 }).catch(() => {});
+    await fp.waitForTimeout(1500);
+    // meanwhile TARS drafts the packing list (scripted turn, via API) —
+    // the replaceAll lands in the same live doc under the friend's cursor
     await page.evaluate(async (chat) => {
       await fetch(`/app/${chat}/api/conversations/c1/send`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ content: 'Start a packing list in the trip doc — camping, five families, three days.' }),
       });
     }, env.VTARS);
-    await fp.waitForTimeout(14000);   // the replaceAll lands; content appears live
+    await fp.waitForTimeout(15000);
     const v = fp.video(); await friend.close();
     if (v) {
       const { renameSync } = await import('node:fs');
-      renameSync(await v.path(), path.join(TAKES, 's09.webm'));
+      // distinct name: the outer scene() wrapper writes s09.webm from the
+      // MAIN page's recording and would clobber this file otherwise
+      renameSync(await v.path(), path.join(TAKES, 's09-friend.webm'));
     }
+  },
+  async s10b(page) {
+    // the tool-lowering beat: TARS's caps panel, every capability
+    // lowered to the tool chips the model (and code-exec, and Grist
+    // formulas) actually call — docs/tool-calling-conventions.md
+    await login(page);
+    await openGrain(page, 'TARS');
+    await tidyChat(page);
+    const frame = frameOf(page);
+    await frame.locator('#toolsBtn').click();
+    await page.waitForTimeout(9000);
+    await frame.locator('#tools .inner').evaluate((el) => {
+      el.parentElement.scrollTop = el.parentElement.scrollHeight / 3;
+    }).catch(() => {});
+    await page.waitForTimeout(9000);
   },
   async s10(page) {
     await login(page);

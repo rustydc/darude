@@ -39,7 +39,7 @@ use std::time::Duration;
 
 const DEFAULT_BASE: &str = "http://127.0.0.1:9000";
 // Mealie's well-known first-run admin (changeable in start.sh / env).
-const DEFAULT_USER: &str = "changeme@example.com";
+const DEFAULT_USER: &str = "admin";
 const DEFAULT_PASSWORD: &str = "MyPassword";
 const DEFAULT_PER_PAGE: u32 = 50;
 /// How often the durable-watch poller checks the household's items while

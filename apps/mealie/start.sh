@@ -122,7 +122,10 @@ export PGID="${PGID:-911}"
 # the UI and set MEALIE_PASSWORD here to match (or wire a long-lived API
 # token — see README).
 export MEALIE_BASE="http://127.0.0.1:9000"
-export MEALIE_USERNAME="${MEALIE_USERNAME:-changeme@example.com}"
+# Log in by USERNAME, not email: the first-login banner tells owners to
+# change the default email, and an email-keyed login would break on the
+# next boot when they do. `admin` is stable.
+export MEALIE_USERNAME="${MEALIE_USERNAME:-admin}"
 export MEALIE_PASSWORD="${MEALIE_PASSWORD:-MyPassword}"
 
 # --- 1. launch Mealie (its own entrypoint: Caddy + gunicorn) ---

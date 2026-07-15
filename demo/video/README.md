@@ -46,8 +46,9 @@ the preinstalled /opt/pw-browsers).
 
 ## Caveats
 
-- Music: none. The doc calls for *Sandstorm*; that's a licensing
-  decision for a human with an editor.
+- Music: assemble.py beds `music/sandstorm.mp3` (gitignored — supply
+  your own licensed copy) under the narration: louder over the title
+  card, ducked through the body, swelling for the closer.
 - The Vignette I reminder line narrates `self_notify` minting the
   trigger (real); the fired-reminder jump-cut is not staged.
 - takes/, vo/, out/, world.env are environment artifacts — gitignored.
