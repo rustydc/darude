@@ -84,12 +84,13 @@ interface PhotoprismV1 {
   }
 
   struct UploadRequest {
-    # Bare file name (no directories); gives the import a stable
-    # original name and its extension drives type detection.
-    fileName @0 :Text;
-    data @1 :Data;
+    # The file to import. `blob.fileName` must be a bare name (no
+    # directories); it gives the import a stable original name and its
+    # extension drives type detection. `blob.mimeType` is advisory —
+    # PhotoPrism types by extension.
+    blob @0 :Blob;
     # Optional album to file the upload into.
-    albumUid @2 :Text;
+    albumUid @1 :Text;
   }
 
   struct UpdatePhotoRequest {

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 darude-runtime = { path = "../runtime" }
 darude-wire = { path = "../wire" }
 capnp.workspace = true

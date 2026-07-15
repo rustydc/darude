@@ -45,6 +45,12 @@ function collectField(node) {
   if (kind === "bool") return input.checked;
   if (kind === "integer") return input.value === "" ? 0 : parseInt(input.value, 10);
   if (kind === "number") return input.value === "" ? 0 : parseFloat(input.value);
+  if (kind === "blob") {
+    // BlobField stashes the picked file as JSON {mimeType, fileName,
+    // data(base64)} in its hidden input; no file picked → leave unset.
+    if (!input.value) return undefined;
+    try { return JSON.parse(input.value); } catch { return undefined; }
+  }
   return input.value; // string / enum
 }
 
@@ -76,6 +82,84 @@ function ScalarField({ label, schema, path }) {
   return html`<div class="con-field" data-path=${path} data-kind=${kind}>
     ${label ? html`<label>${label}</label>` : null}${input}
   </div>`;
+}
+
+// A Blob param (`x-blob` on the lowered schema — the platform-shared
+// blob.capnp): a file picker instead of three bare fields. The picked
+// file is read to base64 and stashed as {mimeType, fileName, data}
+// JSON in a hidden .con-input, which collectField parses back out.
+function BlobField({ label, path }) {
+  const [picked, setPicked] = useState(null);
+  return html`<div class="con-field" data-path=${path} data-kind="blob">
+    ${label ? html`<label>${label}</label>` : null}
+    <input class="con-input" type="hidden" />
+    <input
+      type="file"
+      onChange=${(e) => {
+        const el = e.target;
+        const hidden = el.parentNode.querySelector(":scope > .con-input");
+        const f = el.files && el.files[0];
+        if (!f) {
+          hidden.value = "";
+          setPicked(null);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          // result is "data:<mime>;base64,<data>" — keep the base64.
+          const data = String(reader.result).split(",", 2)[1] || "";
+          hidden.value = JSON.stringify({
+            mimeType: f.type || "application/octet-stream",
+            fileName: f.name || "",
+            data,
+          });
+          setPicked({ name: f.name, size: f.size, type: f.type });
+        };
+        reader.readAsDataURL(f);
+      }}
+    />
+    ${picked
+      ? html`<div class="status" style="font-size:11px">${picked.name} · ${picked.type || "?"} · ${picked.size} bytes</div>`
+      : null}
+  </div>`;
+}
+
+// A Blob in a result: the server wraps it as {"$blob": {mimeType,
+// fileName, data(base64)}}. Images render inline; everything else gets
+// a download link. Used by renderResult below.
+function BlobResult({ blob }) {
+  const url = `data:${blob.mimeType || "application/octet-stream"};base64,${blob.data}`;
+  const name = blob.fileName || "blob";
+  const bytes = Math.ceil((blob.data.length * 3) / 4);
+  if ((blob.mimeType || "").startsWith("image/")) {
+    return html`<div style="margin:6px 0">
+      <img src=${url} alt=${name} style="max-width:360px;max-height:280px;border:1px solid var(--border);border-radius:6px;display:block" />
+      <div class="status" style="font-size:11px">
+        <a href=${url} download=${name}>${name}</a> · ${blob.mimeType} · ~${bytes} bytes
+      </div>
+    </div>`;
+  }
+  return html`<div class="status" style="margin:6px 0">
+    📄 <a href=${url} download=${name}>${name}</a> · ${blob.mimeType || "?"} · ~${bytes} bytes
+  </div>`;
+}
+
+// Walk a result JSON tree: replace every {"$blob": …} node with a short
+// placeholder string (so the JSON stays readable instead of a wall of
+// base64) and collect the blobs for rendering below the JSON.
+function extractBlobs(node, blobs) {
+  if (Array.isArray(node)) return node.map((x) => extractBlobs(x, blobs));
+  if (node && typeof node === "object") {
+    if (node.$blob && typeof node.$blob === "object") {
+      blobs.push(node.$blob);
+      const b = node.$blob;
+      return `<blob #${blobs.length}: ${b.fileName || "unnamed"} (${b.mimeType || "?"})>`;
+    }
+    const out = {};
+    for (const k of Object.keys(node)) out[k] = extractBlobs(node[k], blobs);
+    return out;
+  }
+  return node;
 }
 
 function CapRefField({ label, schema, path, grains, stashedCaps }) {
@@ -123,6 +207,9 @@ export function SchemaField({ label, schema, path, grains, stashedCaps, flex }) 
   const style = flex ? "flex:1" : undefined;
   if (schema["x-cap-ref"]) {
     return html`<${CapRefWrap} style=${style}><${CapRefField} label=${label} schema=${schema} path=${path} grains=${grains} stashedCaps=${stashedCaps} /><//>`;
+  }
+  if (schema["x-blob"]) {
+    return html`<div style=${style}><${BlobField} label=${label} path=${path} /></div>`;
   }
   if (schema.type === "object") {
     const props = schema.properties || {};
@@ -211,8 +298,13 @@ export function ConsoleTab() {
     if (r.ok) {
       const caps = body.caps || [];
       if (caps.length) setStashedCaps((s) => [...s, ...caps]);
+      // Pull returned blobs out of the JSON (placeholder strings keep
+      // it readable) and render each as a preview / download below.
+      const blobs = [];
+      const display = extractBlobs(body.result, blobs);
       setResult(html`<div>
-        <pre class="mono" style="white-space:pre-wrap;font-size:12px;">${JSON.stringify(body.result, null, 2)}</pre>
+        <pre class="mono" style="white-space:pre-wrap;font-size:12px;">${JSON.stringify(display, null, 2)}</pre>
+        ${blobs.map((b, i) => html`<${BlobResult} key=${i} blob=${b} />`)}
         ${caps.map(
           (c, i) => html`<div key=${i} class="status" style="font-size:11px">returned cap: <code>${c.ref}</code>${c.interface ? ` (${c.interface})` : ""}</div>`,
         )}
@@ -266,8 +358,9 @@ export function ConsoleTab() {
       Pick one of your grains, an interface it provides, and a method; the
       platform builds a form from the capnp schema and dispatches the call
       under your identity (audited like any caretaker call). Only interfaces
-      the platform has a schema for appear. Capability-typed parameters
-      aren't fillable from the form yet.
+      the platform has a schema for appear. Capability-typed parameters offer
+      your matching grains; binary (Blob) parameters take a file upload, and
+      Blob results render as image previews / downloads.
     </p>
     <div class="powerbox-form">
       <label>grain</label>

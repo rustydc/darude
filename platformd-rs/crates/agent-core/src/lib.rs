@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use base64::prelude::*;
 use capnp::introspect::{Type, TypeVariant};
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
@@ -845,7 +846,14 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
         ),
         Float32 | Float64 => IValue::Float(jv.as_f64()?),
         Text => IValue::Text(jv.as_str()?.to_string()),
-        Data => IValue::Data(jv.as_str()?.as_bytes().to_vec()),
+        Data => {
+            // The lowered tool schema advertises Data fields as base64
+            // (`contentEncoding: base64`), so decode when the value
+            // parses as base64; fall back to the raw bytes so a model
+            // that writes plain text into a Data field still works.
+            let s = jv.as_str()?;
+            IValue::Data(BASE64_STANDARD.decode(s).unwrap_or_else(|_| s.as_bytes().to_vec()))
+        }
         Enum(_) => {
             if let Some(s) = jv.as_str() {
                 IValue::Enum(s.to_string())

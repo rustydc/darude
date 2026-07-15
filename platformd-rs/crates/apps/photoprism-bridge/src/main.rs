@@ -410,8 +410,9 @@ impl photoprism_v1::Server for PhotoprismBridge {
             return Promise::err(e);
         }
         let req = pry!(pry!(params.get()).get_req());
-        let file_name = pry!(pry!(req.get_file_name()).to_str()).to_string();
-        let data = pry!(req.get_data()).to_vec();
+        let blob = pry!(req.get_blob());
+        let file_name = pry!(pry!(blob.get_file_name()).to_str()).to_string();
+        let data = pry!(blob.get_data()).to_vec();
         let album_uid = pry!(pry!(req.get_album_uid()).to_str()).to_string();
         let inner = self.inner.clone();
         Promise::from_future(async move {
@@ -965,8 +966,12 @@ mod tests {
             let mut req = client.upload_photo_request();
             {
                 let mut r = req.get().init_req();
-                r.set_file_name("IMG_42.jpg");
-                r.set_data(b"jpegbytes");
+                {
+                    let mut blob = r.reborrow().init_blob();
+                    blob.set_file_name("IMG_42.jpg");
+                    blob.set_mime_type("image/jpeg");
+                    blob.set_data(b"jpegbytes");
+                }
                 r.set_album_uid("aqalbum1");
             }
             req.send().promise.await.unwrap();

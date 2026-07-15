@@ -440,6 +440,7 @@ name = "darude-agent-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "darude-runtime",
