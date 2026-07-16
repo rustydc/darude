@@ -13,6 +13,7 @@
 # orchestrates its caps with real control flow.
 
 using Intro = import "introspectable.capnp";
+using Blob = import "blob.capnp".Blob;
 
 interface CodeExecV1 {
   # Run `script` to completion. The per-call CapSet is the grain's
@@ -24,13 +25,28 @@ interface CodeExecV1 {
   # exceeded, timeout) come back in-band as `error`, not a capnp
   # error, so the agent gets a result it can debug rather than an
   # exception that aborts the loop.
-  run @0 (script :Text, tools :List(Intro.OpaqueCap)) -> (resp :RunResponse);
+  #
+  # `blobs` carries binary payloads into the sandbox: each appears in
+  # the script's `blobs` global dict under its name, as a dict
+  # {"mimeType", "fileName", "data"} with `data` as Python bytes —
+  # the same shape a cap method returning a Blob produces, so a
+  # payload can flow attachment → script → cap param unchanged. The
+  # agent lowers this so the model passes blob:// refs; the loop
+  # resolves them to bytes before the call.
+  run @0 (script :Text, tools :List(Intro.OpaqueCap), blobs :List(NamedBlob)) -> (resp :RunResponse);
+
+  struct NamedBlob {
+    # Key in the script's `blobs` global.
+    name @0 :Text;
+    blob @1 :Blob;
+  }
 
   struct RunResponse {
     ok     @0 :Bool;
     # Repr of the script's final value. Caps embedded in the value
     # tree show up as "<cap:N>" placeholders, where N indexes into
-    # `returnCaps` below.
+    # `returnCaps` below; binary payloads as "<blob:N>" indexing into
+    # `returnBlobs`.
     result @1 :Text;
     stdout @2 :Text;   # captured print() output
     error  @3 :Text;   # non-empty on exception / limit / timeout
@@ -41,5 +57,13 @@ interface CodeExecV1 {
     # to new tools, so the model can keep calling them after the
     # script exits.
     returnCaps @4 :List(Intro.OpaqueCap);
+    # Binary payloads the script returned: any bytes value in the
+    # return tree (packaged as an untyped octet-stream Blob), or any
+    # dict shaped {"mimeType", "fileName", "data"} (a typed Blob —
+    # e.g. one that came from a cap call, or that the script built to
+    # give its output a real type). The agent registers each as a
+    # blob-ref the model can view or forward, same as any Blob-typed
+    # method return.
+    returnBlobs @5 :List(Blob);
   }
 }

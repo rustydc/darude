@@ -1311,7 +1311,7 @@ fn blobify_schema(v: Value) -> Value {
 /// forwarder" (params include `tools :List`, typically List(OpaqueCap)).
 /// This guidance is model-agnostic, so it lives in the shared core.
 fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> String {
-    let (has_script, has_tools, has_task) = inspect_params(param);
+    let (has_script, has_tools, has_task, has_blobs) = inspect_params(param);
     if has_task && has_tools {
         return "Spawn a subagent: a fresh, isolated agent instance that runs one \
             task to completion and returns its final answer.\n\
@@ -1329,10 +1329,10 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
         let mut desc = "Run a Python script in a Monty sandbox.\n\
             \n\
             The sandbox is regular Python with no file/network access \
-            except through caps the host injects. Cap method calls are \
-            synchronous from the script's view — call them as \
-            `cap.method(arg=value)`, no `await`. Each call returns a \
-            dict of the method's result fields.\n"
+            except through caps the host injects. Cap methods are async: \
+            call them as `await cap.method(arg=value)` (fan out with \
+            `asyncio.gather`). Each call returns a dict of the method's \
+            result fields.\n"
             .to_string();
         if has_tools {
             desc.push_str(
@@ -1340,7 +1340,20 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
                 Pass cap-refs (e.g. \"cap://4\") in the `tools` parameter to \
                 forward caps to the script; each appears as a Python global \
                 named after the cap's label. Caps you don't forward aren't \
-                visible to the script.",
+                visible to the script.\n",
+            );
+        }
+        if has_blobs {
+            desc.push_str(
+                "\n\
+                Pass binary payloads in the `blobs` parameter as \
+                [{name, blob}] with `blob` a blob:// id you hold; each \
+                appears in the script's `blobs` global dict as \
+                blobs[name] = {\"mimeType\", \"fileName\", \"data\"} with \
+                `data` as Python bytes. The same dict shape works in \
+                reverse: bytes or {\"mimeType\", \"fileName\", \"data\"} \
+                dicts in the script's final value come back to you as new \
+                blob:// refs instead of raw bytes.",
             );
         }
         desc
@@ -1349,11 +1362,12 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
     }
 }
 
-fn inspect_params(schema: StructSchema) -> (bool, bool, bool) {
-    let Ok(fields) = schema.get_fields() else { return (false, false, false) };
+fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool) {
+    let Ok(fields) = schema.get_fields() else { return (false, false, false, false) };
     let mut has_script = false;
     let mut has_tools = false;
     let mut has_task = false;
+    let mut has_blobs = false;
     for i in 0..fields.len() {
         let f = fields.get(i);
         let Ok(name_reader) = f.get_proto().get_name() else { continue };
@@ -1364,9 +1378,11 @@ fn inspect_params(schema: StructSchema) -> (bool, bool, bool) {
             has_tools = true;
         } else if name == "task" {
             has_task = true;
+        } else if name == "blobs" {
+            has_blobs = true;
         }
     }
-    (has_script, has_tools, has_task)
+    (has_script, has_tools, has_task, has_blobs)
 }
 
 // -- JSON <-> introspect Value -------------------------------------
