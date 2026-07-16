@@ -45,10 +45,18 @@ use serde_json::{json, Value};
 
 const DEFAULT_MAX_STEPS: u32 = 8;
 const CAP_REF_PREFIX: &str = "cap://";
+const BLOB_REF_PREFIX: &str = "blob://";
 /// Schema id of `introspectable.OpaqueCap`. When the model passes a
 /// cap-ref string into an OpaqueCap-typed field we look the id up in
 /// `cap_registry` and synthesize a Value::Struct from the entry.
 const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Reader<'static> as HasTypeId>::TYPE_ID;
+/// Schema id of the platform-shared `Blob` (schemas/blob.capnp). When
+/// the model passes a blob-ref string into a Blob-typed field we look
+/// it up in `blob_registry` and synthesize the struct — so binary
+/// payloads flow tool-to-tool by reference, never through the model's
+/// own output.
+const BLOB_TYPE_ID: u64 =
+    <darude_runtime::blob::Reader<'static> as HasTypeId>::TYPE_ID;
 
 /// Base operating manual prepended to every agent loop. Teaches the
 /// model the capability model it runs under — that its tools are real
@@ -70,6 +78,10 @@ rather than guessing or pretending.
 - Capabilities are named by `cap://N` ids. When a tool argument asks for a \
 cap-ref, pass one of those ids. A tool result may hand back a new capability \
 with its own id that you can use on later turns.
+- Binary payloads (images, PDFs) are named by `blob://N` ids: a tool result \
+or message attachment that carries one states its id. Pass that id string \
+wherever a tool parameter takes a blob — never try to reproduce the bytes \
+yourself.
 - If you have a code-execution tool, it runs a short script in a sandbox and \
 lets you forward other capabilities in so the script can call them. Use it to \
 compose several capability calls into one step; for a single simple action, \
@@ -290,6 +302,10 @@ pub struct StepRecord {
     pub tool_args: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// For ToolResult steps: the binary payloads the result carried
+    /// (each named by a `blob://N` placeholder inside `text`), so a UI
+    /// can show the user what the model saw.
+    pub blobs: Vec<Part>,
 }
 
 /// The loop's outcome.
@@ -318,6 +334,11 @@ struct AgentState {
     registry: HashMap<String, (String, MethodInfo)>,
     /// "cap://N" -> the live cap + its interface id.
     cap_registry: HashMap<String, CapEntry>,
+    /// "blob://N" -> a binary payload the model has seen (a tool-result
+    /// blob or a user attachment), resolvable back into a Blob-typed
+    /// tool param. Bytes stay here; the model only handles the id.
+    blob_registry: HashMap<String, Part>,
+    next_blob_id: u32,
     /// Tool defs (neutral); grows as new caps surface in results.
     tools: Vec<ToolDef>,
     /// Shared handle allocation — same rule the Grist/Monty surfaces use,
@@ -341,6 +362,8 @@ impl AgentState {
             cache: SchemaCache::new(),
             registry: HashMap::new(),
             cap_registry: HashMap::new(),
+            blob_registry: HashMap::new(),
+            next_blob_id: 1,
             tools: Vec::new(),
             handles: HandleAllocator::new(),
             next_cap_id: 1,
@@ -423,15 +446,37 @@ pub async fn run_agent(
     }
 
     for m in messages {
-        st.conversation.push(match m.role.as_str() {
+        let turn = match m.role.as_str() {
             // System and assistant history are text: blobs only make
             // sense on user turns (and tool results, inside the loop).
             "system" => Turn::System(m.joined_text()),
             "assistant" => {
                 Turn::Assistant { text: m.joined_text(), tool_calls: Vec::new(), vendor: None }
             }
-            _ => Turn::User(m.parts),
-        });
+            _ => {
+                // Register each attachment as a blob-ref and tell the
+                // model its id, so an attached file can be passed into
+                // a Blob-typed tool param ("add this photo to my
+                // library") without round-tripping bytes.
+                let mut parts = m.parts;
+                let mut notes = Vec::new();
+                for p in &parts {
+                    if let Part::Blob { mime_type, file_name, .. } = p {
+                        let id = register_blob(&mut st, p.clone());
+                        let label = if file_name.is_empty() { mime_type } else { file_name };
+                        notes.push(format!(
+                            "(the attached file {label} is {id}; pass that id where a tool \
+                             parameter takes a blob)"
+                        ));
+                    }
+                }
+                if !notes.is_empty() {
+                    parts.push(Part::Text(notes.join(" ")));
+                }
+                Turn::User(parts)
+            }
+        };
+        st.conversation.push(turn);
     }
 
     run_loop(&mut st, client, sink.as_ref(), events.as_ref()).await;
@@ -465,6 +510,7 @@ async fn run_loop(
             tool_args: String::new(),
             input_tokens: turn.input_tokens,
             output_tokens: turn.output_tokens,
+            blobs: Vec::new(),
         });
         st.conversation.push(Turn::Assistant {
             text: turn.text.clone(),
@@ -502,6 +548,7 @@ async fn run_loop(
                     &args_str,
                     "",
                     false,
+                    &[],
                 )
                 .await;
                 let outcome = match prepared {
@@ -529,6 +576,7 @@ async fn run_loop(
                 "",
                 &result_json.to_string(),
                 is_error,
+                &blobs,
             )
             .await;
             results[i] = Some((result_json, blobs));
@@ -548,6 +596,7 @@ async fn run_loop(
                 tool_args: call.args_json.clone(),
                 input_tokens: 0,
                 output_tokens: 0,
+                blobs: blobs.clone(),
             });
             st.conversation.push(Turn::Tool {
                 call_id: call.id.clone(),
@@ -567,6 +616,7 @@ async fn run_loop(
 /// Emit one ToolEvent to the (optional) event sink. Best-effort: a
 /// missing sink is a no-op and a failing one is ignored — live status
 /// is advisory, the step trace stays canonical.
+#[allow(clippy::too_many_arguments)]
 async fn send_tool_event(
     events: Option<&agent_event_sink::Client>,
     call_id: &str,
@@ -575,6 +625,7 @@ async fn send_tool_event(
     args: &str,
     result: &str,
     is_error: bool,
+    blobs: &[Part],
 ) {
     let Some(ev) = events else { return };
     let mut req = ev.tool_event_request();
@@ -586,8 +637,25 @@ async fn send_tool_event(
         e.set_args(args);
         e.set_result(result);
         e.set_is_error(is_error);
+        write_blob_list(e.init_blobs(blobs.len() as u32), blobs);
     }
     let _ = req.send().promise.await;
+}
+
+/// Write blob Parts into a wire `List(Blob)` builder. Non-blob parts
+/// are written empty (callers only pass blob parts).
+fn write_blob_list(
+    mut list: capnp::struct_list::Builder<'_, darude_runtime::blob::Owned>,
+    blobs: &[Part],
+) {
+    for (i, p) in blobs.iter().enumerate() {
+        if let Part::Blob { mime_type, file_name, data } = p {
+            let mut b = list.reborrow().get(i as u32);
+            b.set_mime_type(mime_type);
+            b.set_file_name(file_name);
+            b.set_data(data);
+        }
+    }
 }
 
 /// Everything one tool dispatch needs, resolved up-front against the
@@ -724,6 +792,15 @@ fn register_cap(
     cap_id
 }
 
+/// Register a binary payload under a fresh `blob://N` id so the model
+/// can pass it (by id) into a Blob-typed tool param later.
+fn register_blob(st: &mut AgentState, blob: Part) -> String {
+    let id = format!("{BLOB_REF_PREFIX}{}", st.next_blob_id);
+    st.next_blob_id += 1;
+    st.blob_registry.insert(id.clone(), blob);
+    id
+}
+
 // -- tool-def lowering (neutral) -----------------------------------
 
 /// Build the neutral tool definition for one method named
@@ -745,8 +822,33 @@ pub fn lower_method(
     Ok(Some(ToolDef {
         name: format!("{prefix}_{method_name}"),
         description: describe_method(prefix, method_name, param),
-        parameters: lower::lower_struct(param)?,
+        parameters: blobify_schema(lower::lower_struct(param)?),
     }))
+}
+
+/// Rewrite Blob-typed params (tagged `x-blob` by the shared JSON-Schema
+/// lowering) into the blob-ref string form the model actually supplies.
+/// The console keeps the object form (it renders a file picker); the
+/// model passes `blob://N` ids and the loop resolves them to bytes.
+fn blobify_schema(v: Value) -> Value {
+    match v {
+        Value::Object(mut m) => {
+            if m.get("x-blob").and_then(Value::as_bool) == Some(true) {
+                return json!({
+                    "type": "string",
+                    "description": "A blob:// id naming a binary payload (image/PDF) from \
+                                    a prior tool result or message attachment",
+                });
+            }
+            for (_, val) in m.iter_mut() {
+                let taken = std::mem::take(val);
+                *val = blobify_schema(taken);
+            }
+            Value::Object(m)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(blobify_schema).collect()),
+        other => other,
+    }
 }
 
 /// Best-effort method description. Two shapes get special guidance
@@ -864,6 +966,26 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
         Struct(rbs) => {
             let s: StructSchema = rbs.into();
             let schema_id = s.get_proto().get_id();
+            // Blob-typed field: the model passes a blob-ref string from
+            // a prior tool result / attachment; synthesize the Blob
+            // struct from the registry. (An inline object still works —
+            // it falls through to the plain struct marshaling, where
+            // the Data arm accepts base64.)
+            if schema_id == BLOB_TYPE_ID {
+                if let Some(refstr) = jv.as_str() {
+                    let Some(Part::Blob { mime_type, file_name, data }) =
+                        st.blob_registry.get(refstr)
+                    else {
+                        tracing::warn!("blob-ref {refstr:?} not in blob_registry");
+                        return None;
+                    };
+                    return Some(IValue::Struct(vec![
+                        ("mimeType".to_string(), IValue::Text(mime_type.clone())),
+                        ("fileName".to_string(), IValue::Text(file_name.clone())),
+                        ("data".to_string(), IValue::Data(data.clone())),
+                    ]));
+                }
+            }
             // OpaqueCap-typed field: the model passes a cap-ref string;
             // synthesize the OpaqueCap struct from the cap_registry
             // entry. Caps without schema bytes (typed-cap returns) can't
@@ -946,7 +1068,7 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Valu
             if is_opaque_cap(&fields) {
                 return json!(register_opaque_cap(fields, st));
             }
-            if let Some(placeholder) = try_extract_blob(&fields, blobs) {
+            if let Some(placeholder) = try_extract_blob(&fields, st, blobs) {
                 return placeholder;
             }
             let mut obj = serde_json::Map::new();
@@ -961,10 +1083,15 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Valu
 /// If this struct is the platform-shared `Blob` (schemas/blob.capnp:
 /// exactly `mimeType :Text`, `fileName :Text`, `data :Data` — matched
 /// structurally, same trick as `is_opaque_cap`), extract it: viewable
-/// payloads are pushed onto `blobs` for the provider to attach, and
-/// the returned JSON tells the model what happened. `None` when the
-/// struct isn't a Blob.
-fn try_extract_blob(fields: &[(String, IValue)], blobs: &mut Vec<Part>) -> Option<Value> {
+/// payloads are pushed onto `blobs` for the provider to attach AND
+/// registered under a `blob://N` id the model can pass into another
+/// tool's Blob param; the returned JSON tells the model both. `None`
+/// when the struct isn't a Blob.
+fn try_extract_blob(
+    fields: &[(String, IValue)],
+    st: &mut AgentState,
+    blobs: &mut Vec<Part>,
+) -> Option<Value> {
     if fields.len() != 3 {
         return None;
     }
@@ -985,19 +1112,30 @@ fn try_extract_blob(fields: &[(String, IValue)], blobs: &mut Vec<Part>) -> Optio
         return Some(Value::Null);
     }
     let mime_norm = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let part = Part::Blob { mime_type: mime_norm.clone(), file_name: name, data: data.clone() };
     if !Part::is_supported_blob(&mime_norm) {
-        return Some(json!(format!("<{} bytes of {mime} — not viewable here>", data.len())));
-    }
-    if data.len() > MAX_TOOL_BLOB_BYTES {
+        // Not viewable, but still forwardable by reference.
+        let id = register_blob(st, part);
         return Some(json!(format!(
-            "<{} bytes of {mime} — too large to attach; request a smaller size/thumbnail \
-             if available>",
+            "<{id}: {} bytes of {mime} — not viewable here; pass \"{id}\" where a tool \
+             parameter takes a blob>",
             data.len()
         )));
     }
-    blobs.push(Part::Blob { mime_type: mime_norm, file_name: name, data: data.clone() });
+    if data.len() > MAX_TOOL_BLOB_BYTES {
+        let id = register_blob(st, part);
+        return Some(json!(format!(
+            "<{id}: {} bytes of {mime} — too large to show; request a smaller \
+             size/thumbnail to look at it, or pass \"{id}\" where a tool parameter \
+             takes a blob>",
+            data.len()
+        )));
+    }
+    blobs.push(part.clone());
+    let id = register_blob(st, part);
     Some(json!(format!(
-        "<{} bytes of {mime} — attached to this tool result; you can see it>",
+        "<{id}: {} bytes of {mime}, attached to this tool result — you can see it; pass \
+         \"{id}\" where a tool parameter takes a blob>",
         data.len()
     )))
 }
@@ -1145,7 +1283,27 @@ pub fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out:
         e.set_tool_args(&s.tool_args);
         e.set_input_tokens(s.input_tokens);
         e.set_output_tokens(s.output_tokens);
+        write_blob_list(e.init_blobs(s.blobs.len() as u32), &s.blobs);
     }
+}
+
+/// Read a wire `List(Blob)` into blob Parts (empty entries skipped).
+pub fn read_blob_list(
+    list: capnp::struct_list::Reader<'_, darude_runtime::blob::Owned>,
+) -> capnp::Result<Vec<Part>> {
+    let mut out = Vec::new();
+    for b in list.iter() {
+        let data = b.get_data()?.to_vec();
+        if data.is_empty() {
+            continue;
+        }
+        out.push(Part::Blob {
+            mime_type: b.get_mime_type()?.to_str()?.to_string(),
+            file_name: b.get_file_name()?.to_str()?.to_string(),
+            data,
+        });
+    }
+    Ok(out)
 }
 
 // -- fake client (test + no-key stand-in) --------------------------
@@ -1222,18 +1380,25 @@ mod tests {
     }
 
     #[test]
-    fn blob_shaped_results_are_extracted() {
+    fn blob_shaped_results_are_extracted_and_registered() {
+        let mut st = AgentState::new();
         let mut blobs = Vec::new();
-        // A viewable Blob → attached + placeholder note.
+        // A viewable Blob → attached + placeholder note carrying its
+        // blob-ref id, and the payload is resolvable via the registry.
         let fields = vec![
             ("mimeType".to_string(), IValue::Text("image/jpeg".into())),
             ("fileName".to_string(), IValue::Text("cat.jpg".into())),
             ("data".to_string(), IValue::Data(vec![1, 2, 3])),
         ];
-        let ph = try_extract_blob(&fields, &mut blobs).unwrap();
+        let ph = try_extract_blob(&fields, &mut st, &mut blobs).unwrap();
         assert!(ph.as_str().unwrap().contains("attached"), "{ph}");
+        assert!(ph.as_str().unwrap().contains("blob://1"), "{ph}");
         assert_eq!(blobs.len(), 1);
         assert!(matches!(&blobs[0], Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
+        assert!(matches!(
+            st.blob_registry.get("blob://1"),
+            Some(Part::Blob { data, .. }) if data == &vec![1, 2, 3]
+        ));
 
         // An unset Blob field (all-empty struct) → null, nothing attached.
         let unset = vec![
@@ -1241,25 +1406,97 @@ mod tests {
             ("fileName".to_string(), IValue::Text(String::new())),
             ("data".to_string(), IValue::Data(Vec::new())),
         ];
-        assert_eq!(try_extract_blob(&unset, &mut blobs), Some(Value::Null));
+        assert_eq!(try_extract_blob(&unset, &mut st, &mut blobs), Some(Value::Null));
         assert_eq!(blobs.len(), 1);
 
-        // A non-viewable type → note, nothing attached.
+        // A non-viewable type → note (still registered), nothing attached.
         let video = vec![
             ("mimeType".to_string(), IValue::Text("video/mp4".into())),
             ("fileName".to_string(), IValue::Text(String::new())),
             ("data".to_string(), IValue::Data(vec![9])),
         ];
-        let ph = try_extract_blob(&video, &mut blobs).unwrap();
+        let ph = try_extract_blob(&video, &mut st, &mut blobs).unwrap();
         assert!(ph.as_str().unwrap().contains("not viewable"), "{ph}");
         assert_eq!(blobs.len(), 1);
+        assert!(st.blob_registry.contains_key("blob://2"));
 
         // Anything not exactly Blob-shaped passes through untouched.
         let other = vec![
             ("data".to_string(), IValue::Data(vec![1])),
             ("x".to_string(), IValue::Int(1)),
         ];
-        assert!(try_extract_blob(&other, &mut blobs).is_none());
+        assert!(try_extract_blob(&other, &mut st, &mut blobs).is_none());
+    }
+
+    #[test]
+    fn blob_refs_resolve_into_blob_typed_params() {
+        // Drill to the shared Blob's StructSchema via llm.chat.v1's
+        // Part union (chat params → req → messages → parts → blob).
+        let (iface_id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(iface_id).unwrap();
+        let chat = info.method("chat").unwrap();
+        let params = cache.struct_schema(chat.param_type_id).unwrap();
+        let blob_type = find_field_type(params, &["req", "messages", "parts", "blob"]);
+
+        let mut st = AgentState::new();
+        let id = register_blob(
+            &mut st,
+            Part::Blob {
+                mime_type: "image/png".into(),
+                file_name: "a.png".into(),
+                data: vec![7, 8],
+            },
+        );
+        // A blob-ref string resolves to the registered payload.
+        let v = json_to_field_value(&json!(id), blob_type, &st).expect("resolved");
+        let IValue::Struct(fields) = v else { panic!("expected struct") };
+        assert!(fields.iter().any(|(k, v)| k == "data" && v == &IValue::Data(vec![7, 8])));
+        // An unknown ref drops the field rather than sending garbage.
+        assert!(json_to_field_value(&json!("blob://999"), blob_type, &st).is_none());
+    }
+
+    /// Walk nested struct fields (lists step into their element type)
+    /// to a named field's declared Type.
+    fn find_field_type(schema: StructSchema, path: &[&str]) -> Type {
+        let mut schema = schema;
+        let mut ty = None;
+        for name in path {
+            let fields = schema.get_fields().unwrap();
+            let field = (0..fields.len())
+                .map(|i| fields.get(i))
+                .find(|f| f.get_proto().get_name().unwrap().to_str().unwrap() == *name)
+                .unwrap_or_else(|| panic!("no field {name}"));
+            let mut t = field.get_type();
+            if let TypeVariant::List(el) = t.which() {
+                t = el;
+            }
+            ty = Some(t);
+            if let TypeVariant::Struct(rbs) = t.which() {
+                schema = rbs.into();
+            }
+        }
+        ty.expect("non-empty path")
+    }
+
+    #[test]
+    fn blob_params_lower_to_ref_strings_for_the_model() {
+        // photoprism-style upload(req: {blob :Blob, albumUid :Text}) —
+        // approximated here by llm.chat.v1's Part (has a blob field).
+        let (iface_id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(iface_id).unwrap();
+        let chat = info.method("chat").unwrap();
+        let params = cache.struct_schema(chat.param_type_id).unwrap();
+        let def = lower_method("chat", "chat", params, params).unwrap().unwrap();
+        let blob = &def.parameters["properties"]["req"]["properties"]["messages"]["items"]
+            ["properties"]["parts"]["items"]["properties"]["blob"];
+        assert_eq!(blob["type"], "string", "{blob}");
+        assert!(blob["description"].as_str().unwrap().contains("blob://"), "{blob}");
     }
 
     #[test]

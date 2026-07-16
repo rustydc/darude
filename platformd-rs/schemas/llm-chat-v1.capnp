@@ -171,6 +171,11 @@ interface LlmChatV1 extends(Persistent) {
     toolArgs     @3 :Text;
     inputTokens  @4 :UInt32;
     outputTokens @5 :UInt32;
+    # For kind=toolResult: binary payloads the result carried (each is
+    # named by a `blob://N` placeholder inside `text`). Carried so the
+    # UI can show the user what the model saw — a generated image, a
+    # photo thumbnail, a fetched PDF.
+    blobs        @6 :List(Blob);
   }
 
   enum StepKind {
@@ -203,5 +208,8 @@ interface LlmChatV1 extends(Persistent) {
     result   @4 :Text;
     # On `finished`: the result is an error payload.
     isError  @5 :Bool;
+    # On `finished`: binary payloads the result carried (mirrors
+    # Step.blobs), so a live UI can render them as they land.
+    blobs    @6 :List(Blob);
   }
 }

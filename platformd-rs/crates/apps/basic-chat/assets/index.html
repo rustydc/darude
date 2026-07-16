@@ -124,13 +124,14 @@
   .pchip .px:hover { color: var(--fg); }
   #attachBtn { background: transparent; color: var(--muted); font-size: 16px; padding: 8px 6px; }
   #attachBtn:hover { color: var(--fg); }
-  /* Attachments rendered inside a message. */
-  .msg .atts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; white-space: normal; }
-  .msg .atts img {
+  /* Attachments rendered inside a message, a tool badge, or the debug
+     panel (message attachments and binary tool results share the shape). */
+  .atts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; white-space: normal; }
+  .atts img {
     max-width: 320px; max-height: 240px; border-radius: 6px;
     border: 1px solid var(--border); display: block;
   }
-  .msg .atts .filechip {
+  .atts .filechip {
     display: inline-flex; align-items: center; gap: 6px;
     border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
     background: var(--bg); font-size: 12px; color: var(--fg); text-decoration: none;
@@ -376,6 +377,7 @@
           const badge = makeToolBadge(s.toolName);
           if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
           badgeSection(badge, "result", s.content || "(empty)");
+          if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
           setBadgeStatus(badge, !stepLooksLikeError(s.content));
           appendBadge(div, badge);
         } else if (s.content) {
@@ -430,6 +432,20 @@
     const pre = document.createElement("pre");
     pre.textContent = text;
     badge._body.appendChild(pre);
+  }
+
+  // Binary payloads a tool result carried (what the model saw): shown
+  // inside the badge body — a generated image, a photo thumbnail, a
+  // fetched PDF — and the badge pill gets a 🖼 marker so it's clear
+  // there's something to look at even while collapsed.
+  function badgeBlobs(badge, blobs) {
+    badge._body.appendChild(attachmentsEl(blobs));
+    if (!badge._hasBlobMark) {
+      badge._hasBlobMark = true;
+      const mark = document.createElement("span");
+      mark.textContent = "🖼";
+      badge.querySelector("summary").appendChild(mark);
+    }
   }
 
   function setBadgeStatus(badge, ok) {
@@ -494,6 +510,7 @@
       if (ev.args) badgeSection(badge, "args", ev.args);
     } else if (ev.phase === "finished") {
       badgeSection(badge, "result", ev.result || "(empty)");
+      if (ev.blobs && ev.blobs.length) badgeBlobs(badge, ev.blobs);
       setBadgeStatus(badge, !ev.isError);
     }
     log.scrollTop = log.scrollHeight;
@@ -575,6 +592,7 @@
           detail = s.content || "(tool call only)";
         }
         it.innerHTML = `<span class="tag">${escapeHtml(label)}</span><pre>${escapeHtml(detail)}</pre>`;
+        if (s.blobs && s.blobs.length) it.appendChild(attachmentsEl(s.blobs));
         body.appendChild(it);
       }
     }

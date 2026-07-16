@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::{Conversation, Message, Step, SummaryState};
+use crate::{Attachment, Conversation, Message, Step, SummaryState};
 
 const DB_FILE: &str = "chat.db";
 
@@ -70,6 +70,10 @@ pub struct StepRow {
     pub input_tokens: i64,
     #[serde(rename = "outputTokens")]
     pub output_tokens: i64,
+    /// Binary payloads the tool result carried (base64), rendered in
+    /// the tool badge / debug UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<Attachment>,
 }
 
 pub struct Store {
@@ -163,6 +167,16 @@ impl Store {
                 if !msg.contains("duplicate column") {
                     return Err(e.into());
                 }
+            }
+        }
+        // Same treatment for `steps.blobs` (binary tool-result payloads,
+        // as a JSON array of base64 attachments).
+        if let Err(e) = conn
+            .execute("ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''", [])
+        {
+            let msg = e.to_string();
+            if !msg.contains("duplicate column") {
+                return Err(e.into());
             }
         }
         Ok(Self { conn: RefCell::new(conn) })
@@ -358,11 +372,16 @@ impl Store {
     ) -> rusqlite::Result<()> {
         let conn = self.conn.borrow();
         for (i, s) in steps.iter().enumerate() {
+            let blobs = if s.blobs.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&s.blobs).unwrap_or_default()
+            };
             conn.execute(
                 "INSERT OR REPLACE INTO steps
                    (user_id, conversation_id, message_idx, step_idx, kind,
-                    tool_name, tool_args, content, input_tokens, output_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    tool_name, tool_args, content, input_tokens, output_tokens, blobs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     user_id,
                     conv_id,
@@ -374,6 +393,7 @@ impl Store {
                     s.content,
                     s.input_tokens as i64,
                     s.output_tokens as i64,
+                    blobs,
                 ],
             )?;
         }
@@ -405,11 +425,12 @@ impl Store {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
-                    content, input_tokens, output_tokens
+                    content, input_tokens, output_tokens, blobs
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
              ORDER BY message_idx ASC, step_idx ASC",
         )?;
         let rows = stmt.query_map(params![user_id, conv_id], |r| {
+            let blobs: String = r.get(8)?;
             Ok(StepRow {
                 message_idx: r.get(0)?,
                 step_idx: r.get(1)?,
@@ -419,6 +440,7 @@ impl Store {
                 content: r.get(5)?,
                 input_tokens: r.get(6)?,
                 output_tokens: r.get(7)?,
+                blobs: serde_json::from_str(&blobs).unwrap_or_default(),
             })
         })?;
         rows.collect()
@@ -582,6 +604,7 @@ mod tests {
             content: content.into(),
             input_tokens: 1,
             output_tokens: 2,
+            blobs: Vec::new(),
         }
     }
 
@@ -745,6 +768,26 @@ mod tests {
         assert_eq!(steps[0].kind, "modelTurn");
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
+    }
+
+    #[test]
+    fn step_blobs_round_trip() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        let mut s = step("toolResult", "photoprism_getThumbnail", "{}", "{\"blob\":\"<blob://1>\"}");
+        s.blobs.push(Attachment {
+            mime_type: "image/jpeg".into(),
+            file_name: "cat.jpg".into(),
+            data: "aGVsbG8=".into(),
+        });
+        store.insert_steps("u1", "c1", 0, &[s, step("modelTurn", "", "", "done")]).unwrap();
+
+        let rows = store.all_steps("u1", "c1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].blobs.len(), 1);
+        assert_eq!(rows[0].blobs[0].mime_type, "image/jpeg");
+        assert_eq!(rows[0].blobs[0].data, "aGVsbG8=");
+        assert!(rows[1].blobs.is_empty());
     }
 
     #[test]

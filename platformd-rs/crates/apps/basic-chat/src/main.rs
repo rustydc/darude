@@ -158,7 +158,7 @@ struct SummaryState {
 /// model turn or a dispatched tool call with its args + result.
 /// Captured from `AgentResponse.steps` and persisted so the tool
 /// inputs/outputs stay inspectable in the UI.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Step {
     kind: String,
     #[serde(rename = "toolName")]
@@ -170,6 +170,10 @@ struct Step {
     input_tokens: u32,
     #[serde(rename = "outputTokens")]
     output_tokens: u32,
+    /// Binary payloads a tool result carried (base64, like message
+    /// attachments) — what the model saw, rendered in the tool badge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blobs: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1308,6 +1312,17 @@ fn collect_steps(
         let ot = s.get_output_tokens();
         input_tokens = input_tokens.saturating_add(it);
         output_tokens = output_tokens.saturating_add(ot);
+        let blobs = s
+            .get_blobs()
+            .ok()
+            .map(|list| {
+                agent_core::read_blob_list(list)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(part_to_attachment)
+                    .collect()
+            })
+            .unwrap_or_default();
         steps.push(Step {
             kind,
             tool_name: text_of(s.get_tool_name()),
@@ -1315,9 +1330,22 @@ fn collect_steps(
             content: text_of(s.get_text()),
             input_tokens: it,
             output_tokens: ot,
+            blobs,
         });
     }
     Ok((steps, input_tokens, output_tokens))
+}
+
+/// A blob Part as the base64 Attachment the UI/store side uses.
+fn part_to_attachment(p: &agent_core::Part) -> Option<Attachment> {
+    match p {
+        agent_core::Part::Blob { mime_type, file_name, data } => Some(Attachment {
+            mime_type: mime_type.clone(),
+            file_name: file_name.clone(),
+            data: BASE64_STANDARD.encode(data),
+        }),
+        agent_core::Part::Text(_) => None,
+    }
 }
 
 /// Cheap token estimate (~4 chars/token) for the compaction trigger.
@@ -1506,6 +1534,17 @@ impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
             Ok(llm_chat_v1::ToolEventPhase::Finished) => "finished",
             Err(_) => "unknown",
         };
+        let blobs: Vec<Attachment> = ev
+            .get_blobs()
+            .ok()
+            .map(|list| {
+                agent_core::read_blob_list(list)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(part_to_attachment)
+                    .collect()
+            })
+            .unwrap_or_default();
         let data = serde_json::json!({
             "callId": text_of(ev.get_call_id()),
             "toolName": text_of(ev.get_tool_name()),
@@ -1513,6 +1552,7 @@ impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
             "args": text_of(ev.get_args()),
             "result": text_of(ev.get_result()),
             "isError": ev.get_is_error(),
+            "blobs": blobs,
         });
         // Closed receiver (client disconnected) is fine — drop the event.
         let _ = self.tx.send(sse_event("tool", &data.to_string()));
