@@ -71,7 +71,8 @@ fn main() -> Result<()> {
             let mut msgs = req.init_messages(1);
             let mut m = msgs.reborrow().get(0);
             m.set_role(llm_chat_v1::Role::User);
-            m.set_content("ping");
+            let mut parts = m.init_parts(1);
+            parts.reborrow().get(0).set_text("ping");
         }
         let cresp = creq.send().promise.await.context("chat() call")?;
         let resp = cresp.get()?.get_resp()?;

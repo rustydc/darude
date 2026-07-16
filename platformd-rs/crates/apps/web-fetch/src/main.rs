@@ -65,6 +65,37 @@ impl web_fetch_v1::Server for WebFetch {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
+                    // Binary responses (images, PDFs) return raw bytes in
+                    // `data` so an agent loop can show them to the model.
+                    // Truncating binary yields garbage, so an oversized
+                    // response errors in-band instead.
+                    if is_binary(&content_type) {
+                        match r.bytes().await {
+                            Ok(bytes) => {
+                                resp.set_status(status);
+                                resp.set_content_type(&content_type);
+                                if bytes.len() > HARD_MAX_BYTES {
+                                    resp.set_error(&format!(
+                                        "binary response of {} bytes exceeds the {} byte cap",
+                                        bytes.len(),
+                                        HARD_MAX_BYTES,
+                                    ));
+                                } else {
+                                    resp.set_error("");
+                                    let mut blob = resp.init_blob();
+                                    blob.set_mime_type(&content_type);
+                                    blob.set_file_name(&file_name_from_url(&url));
+                                    blob.set_data(&bytes);
+                                }
+                            }
+                            Err(e) => {
+                                resp.set_status(status);
+                                resp.set_content_type(&content_type);
+                                resp.set_error(&format!("body read failed: {e}"));
+                            }
+                        }
+                        return Ok(());
+                    }
                     // reqwest's text() decodes per the charset; we
                     // then truncate on a char boundary.
                     match r.text().await {
@@ -91,6 +122,22 @@ impl web_fetch_v1::Server for WebFetch {
             Ok(())
         })
     }
+}
+
+/// Content types that ride the binary `blob` field instead of the
+/// decoded-text `body`: what the agent loop can show a model directly.
+fn is_binary(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.starts_with("image/") || mime == "application/pdf"
+}
+
+/// Best-effort file name for a fetched blob: the URL's last path
+/// segment, query stripped. Display/type-hint only — empty is fine.
+fn file_name_from_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next()
+        .filter(|seg| seg.contains('.') && !seg.contains(':'))
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8

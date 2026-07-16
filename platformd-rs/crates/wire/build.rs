@@ -17,6 +17,7 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let files = [
         "accept-cap.capnp",
+        "blob.capnp",
         "byte-writer.capnp",
         "cap-echo-v1.capnp",
         "change-listener.capnp",

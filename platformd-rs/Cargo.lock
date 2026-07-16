@@ -440,6 +440,7 @@ name = "darude-agent-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "darude-runtime",
@@ -454,6 +455,7 @@ name = "darude-basic-chat"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "darude-agent-core",
@@ -651,6 +653,7 @@ name = "darude-llm-anthropic-provider"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "darude-agent-core",
@@ -701,6 +704,7 @@ name = "darude-llm-openai-provider"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "capnpc",

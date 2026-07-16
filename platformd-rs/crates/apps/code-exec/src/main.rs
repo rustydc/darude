@@ -101,11 +101,15 @@ struct CapSet {
 
 impl CapSet {
     fn new() -> Self {
+        let allocator = RefCell::new(HandleAllocator::new());
+        // `blobs` is the script global carrying the caller's binary
+        // payloads; keep cap handles from ever shadowing it.
+        allocator.borrow_mut().reserve("blobs");
         Self {
             cache: SchemaCache::new(),
             caps: RefCell::new(Vec::new()),
             schemas_by_id: RefCell::new(HashMap::new()),
-            allocator: RefCell::new(HandleAllocator::new()),
+            allocator,
         }
     }
 
@@ -222,6 +226,18 @@ struct CodeExec {
     static_caps: Rc<RefCell<Vec<StaticCap>>>,
 }
 
+/// A binary payload on its way into or out of the sandbox. Incoming
+/// (the run's `blobs` param) each becomes an entry in the script's
+/// `blobs` global; outgoing (bytes / blob-shaped dicts in the return
+/// value) each becomes a RunResponse.returnBlobs entry.
+struct NamedBlob {
+    /// Script-side key (incoming only; empty on the way out).
+    name: String,
+    mime_type: String,
+    file_name: String,
+    data: Vec<u8>,
+}
+
 impl code_exec_v1::Server for CodeExec {
     fn run(
         &mut self,
@@ -230,6 +246,16 @@ impl code_exec_v1::Server for CodeExec {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let script = pry!(pry!(p.get_script()).to_str()).to_string();
+        let mut in_blobs: Vec<NamedBlob> = Vec::new();
+        for nb in pry!(p.get_blobs()).iter() {
+            let b = pry!(nb.get_blob());
+            in_blobs.push(NamedBlob {
+                name: pry!(pry!(nb.get_name()).to_str()).to_string(),
+                mime_type: pry!(pry!(b.get_mime_type()).to_str()).to_string(),
+                file_name: pry!(pry!(b.get_file_name()).to_str()).to_string(),
+                data: pry!(b.get_data()).to_vec(),
+            });
+        }
 
         // Build a per-call CapSet: static `requires` set + the
         // OpaqueCaps the agent chose to forward in this call.
@@ -289,7 +315,7 @@ impl code_exec_v1::Server for CodeExec {
         let caps = Rc::new(set);
         let caps_for_resp = caps.clone();
         Promise::from_future(async move {
-            let out = drive(script, caps).await;
+            let out = drive(script, caps, in_blobs).await;
             let mut resp = results.get().init_resp();
             resp.set_ok(out.ok);
             resp.set_result(&out.result);
@@ -300,27 +326,38 @@ impl code_exec_v1::Server for CodeExec {
             // receives these via its usual is_opaque_cap detection in
             // result_to_json, registers each as a new cap-ref, and
             // surfaces them to the model alongside the result text.
-            let mut rc_b = resp.init_return_caps(out.return_caps.len() as u32);
-            let caps_vec = caps_for_resp.caps.borrow();
-            for (i, handle) in out.return_caps.iter().enumerate() {
-                let injected = match caps_vec.get(*handle as usize) {
-                    Some(c) => c,
-                    None => {
-                        tracing::warn!("return_cap handle {handle} out of range");
-                        continue;
+            {
+                let mut rc_b = resp.reborrow().init_return_caps(out.return_caps.len() as u32);
+                let caps_vec = caps_for_resp.caps.borrow();
+                for (i, handle) in out.return_caps.iter().enumerate() {
+                    let injected = match caps_vec.get(*handle as usize) {
+                        Some(c) => c,
+                        None => {
+                            tracing::warn!("return_cap handle {handle} out of range");
+                            continue;
+                        }
+                    };
+                    if injected.schema_bytes.is_empty() {
+                        tracing::warn!(
+                            cap = %injected.name,
+                            "return_cap has no schema bytes; receiver won't be able to dispatch"
+                        );
                     }
-                };
-                if injected.schema_bytes.is_empty() {
-                    tracing::warn!(
-                        cap = %injected.name,
-                        "return_cap has no schema bytes; receiver won't be able to dispatch"
-                    );
+                    let mut oc = rc_b.reborrow().get(i as u32);
+                    oc.set_interface_id(injected.interface_id);
+                    oc.set_label(&injected.name);
+                    oc.set_schema(&injected.schema_bytes);
+                    oc.reborrow().init_cap().set_as_capability(injected.hook.add_ref());
                 }
-                let mut oc = rc_b.reborrow().get(i as u32);
-                oc.set_interface_id(injected.interface_id);
-                oc.set_label(&injected.name);
-                oc.set_schema(&injected.schema_bytes);
-                oc.reborrow().init_cap().set_as_capability(injected.hook.add_ref());
+            }
+            // Write the blob returns; the provider's structural Blob
+            // detection registers each as a blob-ref (view/forward).
+            let mut rb_b = resp.init_return_blobs(out.return_blobs.len() as u32);
+            for (i, b) in out.return_blobs.iter().enumerate() {
+                let mut bb = rb_b.reborrow().get(i as u32);
+                bb.set_mime_type(&b.mime_type);
+                bb.set_file_name(&b.file_name);
+                bb.set_data(&b.data);
             }
             Ok(())
         })
@@ -332,7 +369,8 @@ struct Outcome {
     ok: bool,
     /// Script's return value formatted as text. Caps embedded in the
     /// return value show up as "<cap:N>" placeholders, with N
-    /// indexing into `return_caps`.
+    /// indexing into `return_caps`; binary payloads as "<blob:N>"
+    /// indexing into `return_blobs`.
     result: String,
     stdout: String,
     error: String,
@@ -340,6 +378,9 @@ struct Outcome {
     /// These get packaged as OpaqueCaps in the run handler — the
     /// agent receives them as freshly-mintable cap-refs.
     return_caps: Vec<u64>,
+    /// Binary payloads the script returned: bytes values (untyped
+    /// octet-stream) and blob-shaped dicts (typed).
+    return_blobs: Vec<NamedBlob>,
 }
 
 /// Drive the Monty script to completion, routing cap method calls to
@@ -347,9 +388,37 @@ struct Outcome {
 /// `.await`ed capnp calls on the LocalSet. Cap calls run concurrently —
 /// the script is resumed with a pending future on each call, and the
 /// in-flight requests are driven when the script blocks awaiting them.
-async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
-    let objs = caps.initial_dataclasses();
-    let runner = match MontyRun::new(script, "agent.py", caps.initial_names()) {
+async fn drive(script: String, caps: Rc<CapSet>, blobs: Vec<NamedBlob>) -> Outcome {
+    // The `blobs` global: name → {"mimeType", "fileName", "data"} with
+    // `data` as bytes — the same dict shape a cap method returning a
+    // Blob produces, so payloads pipe between the two unchanged.
+    // Always present (empty dict when no blobs), so scripts can probe
+    // it without a NameError.
+    let mut names = caps.initial_names();
+    let mut objs = caps.initial_dataclasses();
+    names.push("blobs".into());
+    objs.push(MontyObject::Dict(DictPairs::from(
+        blobs
+            .iter()
+            .map(|b| {
+                (
+                    MontyObject::String(b.name.clone()),
+                    MontyObject::Dict(DictPairs::from(vec![
+                        (
+                            MontyObject::String("mimeType".into()),
+                            MontyObject::String(b.mime_type.clone()),
+                        ),
+                        (
+                            MontyObject::String("fileName".into()),
+                            MontyObject::String(b.file_name.clone()),
+                        ),
+                        (MontyObject::String("data".into()), MontyObject::Bytes(b.data.clone())),
+                    ])),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )));
+    let runner = match MontyRun::new(script, "agent.py", names) {
         Ok(r) => r,
         Err(e) => {
             return Outcome { ok: false, error: format!("compile error: {e}"), ..Default::default() }
@@ -377,15 +446,18 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
             RunProgress::Complete(v) => {
                 // Walk the script's return value: build the text
                 // representation and collect any cap dataclasses
-                // along the way as cap returns.
+                // along the way as cap returns, and any binary
+                // payloads as blob returns.
                 let mut return_caps = Vec::new();
-                let result = format_with_caps(&v, &caps, &mut return_caps);
+                let mut return_blobs = Vec::new();
+                let result = format_with_caps(&v, &caps, &mut return_caps, &mut return_blobs);
                 return Outcome {
                     ok: true,
                     result,
                     stdout,
                     error: String::new(),
                     return_caps,
+                    return_blobs,
                 };
             }
             RunProgress::FunctionCall(call) => match prepare_call(&call, &caps) {
@@ -477,10 +549,18 @@ async fn drive(script: String, caps: Rc<CapSet>) -> Outcome {
 }
 
 /// Walks a Monty value tree, formatting it as a text repr while
-/// collecting any cap dataclasses along the way. Each cap encountered
-/// becomes a "<cap:N>" placeholder in the text and gets its handle
-/// appended to `found` (the handle is its index in `caps.caps`).
-fn format_with_caps(v: &MontyObject, caps: &CapSet, found: &mut Vec<u64>) -> String {
+/// collecting any cap dataclasses along the way as cap returns and any
+/// binary payloads as blob returns. Each cap encountered becomes a
+/// "<cap:N>" placeholder in the text (its handle appended to `found`,
+/// the handle being its index in `caps.caps`); each bytes value or
+/// blob-shaped dict becomes "<blob:N>" (appended to `blobs`) — raw
+/// bytes never land in the text repr the model reads.
+fn format_with_caps(
+    v: &MontyObject,
+    caps: &CapSet,
+    found: &mut Vec<u64>,
+    blobs: &mut Vec<NamedBlob>,
+) -> String {
     match v {
         MontyObject::Dataclass { type_id, name, .. } => {
             // Is this handle in the CapSet? If so, it's a cap.
@@ -492,12 +572,26 @@ fn format_with_caps(v: &MontyObject, caps: &CapSet, found: &mut Vec<u64>) -> Str
             }
             format!("{v}")
         }
+        MontyObject::Bytes(b) => {
+            // Untyped bytes: return as an octet-stream blob. The agent
+            // can still view (if it's really text) or forward it.
+            let idx = blobs.len();
+            blobs.push(NamedBlob {
+                name: String::new(),
+                mime_type: "application/octet-stream".into(),
+                file_name: String::new(),
+                data: b.clone(),
+            });
+            format!("<blob:{idx}>")
+        }
         MontyObject::List(items) => {
-            let parts: Vec<String> = items.iter().map(|x| format_with_caps(x, caps, found)).collect();
+            let parts: Vec<String> =
+                items.iter().map(|x| format_with_caps(x, caps, found, blobs)).collect();
             format!("[{}]", parts.join(", "))
         }
         MontyObject::Tuple(items) => {
-            let parts: Vec<String> = items.iter().map(|x| format_with_caps(x, caps, found)).collect();
+            let parts: Vec<String> =
+                items.iter().map(|x| format_with_caps(x, caps, found, blobs)).collect();
             if parts.len() == 1 {
                 format!("({},)", parts[0])
             } else {
@@ -505,16 +599,55 @@ fn format_with_caps(v: &MontyObject, caps: &CapSet, found: &mut Vec<u64>) -> Str
             }
         }
         MontyObject::Dict(pairs) => {
+            if let Some(rb) = blob_shaped(pairs) {
+                let idx = blobs.len();
+                blobs.push(rb);
+                return format!("<blob:{idx}>");
+            }
             let parts: Vec<String> = (pairs)
                 .into_iter()
                 .map(|(k, val)| {
-                    format!("{}: {}", format_with_caps(k, caps, found), format_with_caps(val, caps, found))
+                    format!(
+                        "{}: {}",
+                        format_with_caps(k, caps, found, blobs),
+                        format_with_caps(val, caps, found, blobs)
+                    )
                 })
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
         _ => format!("{v}"),
     }
+}
+
+/// A dict shaped exactly {"mimeType": str, "fileName": str, "data":
+/// bytes} is a Blob — the shape cap methods return them in and the
+/// `blobs` global carries them in, matched structurally like the
+/// provider does.
+fn blob_shaped(pairs: &DictPairs) -> Option<NamedBlob> {
+    let mut mime = None;
+    let mut name = None;
+    let mut data = None;
+    let mut n = 0;
+    for (k, v) in pairs.into_iter() {
+        n += 1;
+        match (k, v) {
+            (MontyObject::String(s), MontyObject::String(x)) if s == "mimeType" => {
+                mime = Some(x.clone())
+            }
+            (MontyObject::String(s), MontyObject::String(x)) if s == "fileName" => {
+                name = Some(x.clone())
+            }
+            (MontyObject::String(s), MontyObject::Bytes(b)) if s == "data" => {
+                data = Some(b.clone())
+            }
+            _ => return None,
+        }
+    }
+    if n != 3 {
+        return None;
+    }
+    Some(NamedBlob { name: String::new(), mime_type: mime?, file_name: name?, data: data? })
 }
 
 fn cap_dataclass(iface: &str, handle: u64) -> MontyObject {
@@ -723,6 +856,20 @@ fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
         MontyObject::List(items) | MontyObject::Tuple(items) => Value::List(
             items.iter().map(monty_to_value).collect::<Result<Vec<_>, _>>()?,
         ),
+        // Dicts marshal as structs (string keys → field names), so a
+        // script can pass structured params — including a blob dict
+        // ({"mimeType", "fileName", "data"}, e.g. from the `blobs`
+        // global or a prior cap result) into a Blob-typed cap param.
+        MontyObject::Dict(pairs) => {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            for (k, v) in pairs.into_iter() {
+                let MontyObject::String(name) = k else {
+                    return Err(format!("cap method arg dicts need string keys, got {k:?}"));
+                };
+                fields.push((name.clone(), monty_to_value(v)?));
+            }
+            Value::Struct(fields)
+        }
         other => return Err(format!("cannot pass {other:?} to a cap method")),
     })
 }
@@ -863,7 +1010,7 @@ mod tests {
         }
     }
 
-    fn run_script(script: &str) -> Outcome {
+    fn run_script_with_blobs(script: &str, blobs: Vec<NamedBlob>) -> Outcome {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -873,8 +1020,12 @@ mod tests {
             let web: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
             let set = CapSet::new();
             set.add("web", "web.fetch.v1", web.into_client_hook()).unwrap();
-            drive(script.to_string(), Rc::new(set)).await
+            drive(script.to_string(), Rc::new(set), blobs).await
         })
+    }
+
+    fn run_script(script: &str) -> Outcome {
+        run_script_with_blobs(script, Vec::new())
     }
 
     #[test]
@@ -964,6 +1115,78 @@ str(r["status"]) + "/" + str(r["truncated"])
         );
         assert!(out.ok, "error: {}", out.error);
         assert_eq!(out.result, "200/False");
+    }
+
+    #[test]
+    fn injected_blobs_are_readable() {
+        // The `blobs` global carries the caller's payloads: bytes plus
+        // metadata, keyed by name.
+        let out = run_script_with_blobs(
+            r#"
+b = blobs["photo"]
+str(len(b["data"])) + "/" + b["mimeType"] + "/" + b["fileName"]
+"#,
+            vec![NamedBlob {
+                name: "photo".into(),
+                mime_type: "image/png".into(),
+                file_name: "p.png".into(),
+                data: vec![1, 2, 3],
+            }],
+        );
+        assert!(out.ok, "error: {}", out.error);
+        assert_eq!(out.result, "3/image/png/p.png");
+    }
+
+    #[test]
+    fn blobs_global_is_empty_dict_when_none_passed() {
+        let out = run_script("len(blobs)");
+        assert!(out.ok, "error: {}", out.error);
+        assert_eq!(out.result, "0");
+    }
+
+    #[test]
+    fn returned_blob_dicts_and_bytes_become_return_blobs() {
+        // A blob-shaped dict returns typed; bare bytes return as
+        // octet-stream. Neither dumps raw bytes into the text repr.
+        let out = run_script_with_blobs(
+            r#"
+[blobs["photo"], b"abc"]
+"#,
+            vec![NamedBlob {
+                name: "photo".into(),
+                mime_type: "image/png".into(),
+                file_name: "p.png".into(),
+                data: vec![9, 9],
+            }],
+        );
+        assert!(out.ok, "error: {}", out.error);
+        assert_eq!(out.result, "[<blob:0>, <blob:1>]");
+        assert_eq!(out.return_blobs.len(), 2);
+        assert_eq!(out.return_blobs[0].mime_type, "image/png");
+        assert_eq!(out.return_blobs[0].file_name, "p.png");
+        assert_eq!(out.return_blobs[0].data, vec![9, 9]);
+        assert_eq!(out.return_blobs[1].mime_type, "application/octet-stream");
+        assert_eq!(out.return_blobs[1].data, b"abc".to_vec());
+    }
+
+    #[test]
+    fn dict_args_marshal_as_structs() {
+        // monty_to_value turns string-keyed dicts into struct values, so
+        // blob dicts (and any nested struct) can flow into cap params.
+        let v = monty_to_value(&MontyObject::Dict(DictPairs::from(vec![
+            (MontyObject::String("mimeType".into()), MontyObject::String("image/png".into())),
+            (MontyObject::String("fileName".into()), MontyObject::String("p.png".into())),
+            (MontyObject::String("data".into()), MontyObject::Bytes(vec![1])),
+        ])))
+        .unwrap();
+        match v {
+            Value::Struct(fields) => {
+                assert_eq!(fields.len(), 3);
+                assert_eq!(fields[0].0, "mimeType");
+                assert!(matches!(&fields[2].1, Value::Data(d) if d == &vec![1]));
+            }
+            other => panic!("expected struct, got {other:?}"),
+        }
     }
 
     #[test]

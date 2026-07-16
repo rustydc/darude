@@ -4,12 +4,12 @@
 // fake mode produces so MVP-era assertions
 // (fake-echo: <msg>, model=gpt-4o-mini-fake, etc.) still hold.
 
-use agent_core::{AgentOutput, ModelClient, ModelTurn, ToolCall, ToolDef, ToolInput, Turn};
+use agent_core::{ModelClient, ModelTurn, ToolCall, ToolDef, Turn};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{accept_cap, llm_chat_v1, persistent};
+use darude_runtime::{llm_chat_v1, persistent};
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use std::rc::Rc;
@@ -61,6 +61,7 @@ impl ModelClient for DirectiveClient {
         _tools: &'a [ToolDef],
         _model: &'a str,
         _temperature: Option<f32>,
+        _max_output_tokens: Option<u32>,
         _sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
@@ -82,6 +83,7 @@ impl ModelClient for DirectiveClient {
                     tool_calls: vec![call.clone()],
                     input_tokens: 10,
                     output_tokens: 5,
+                    ..Default::default()
                 });
             }
             // Closing turn: surface the raw tool results so callers
@@ -103,52 +105,6 @@ impl ModelClient for DirectiveClient {
     }
 }
 
-/// Pull the agent request into owned values (mirrors the real
-/// providers' read_agent_request).
-fn read_agent_request(
-    req: llm_chat_v1::agent_request::Reader,
-) -> capnp::Result<(Vec<(String, String)>, Vec<ToolInput>, String, u32)> {
-    let mut messages = Vec::new();
-    for m in req.get_messages()?.iter() {
-        let role = match m.get_role()? {
-            llm_chat_v1::Role::System => "system",
-            llm_chat_v1::Role::Assistant => "assistant",
-            llm_chat_v1::Role::User => "user",
-        };
-        messages.push((role.to_string(), m.get_content()?.to_str()?.to_string()));
-    }
-    let mut tools = Vec::new();
-    for oc in req.get_tools()?.iter() {
-        let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
-        tools.push(ToolInput {
-            interface_id: oc.get_interface_id(),
-            schema: oc.get_schema()?.to_vec(),
-            label: oc.get_label()?.to_str()?.to_string(),
-            hook: cap.into_client_hook(),
-        });
-    }
-    let model = req.get_model()?.to_str()?.to_string();
-    Ok((messages, tools, model, req.get_max_steps()))
-}
-
-fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
-    resp.reborrow().set_text(&out.text);
-    resp.reborrow().set_error(&out.error);
-    let mut steps = resp.init_steps(out.steps.len() as u32);
-    for (i, s) in out.steps.iter().enumerate() {
-        let mut e = steps.reborrow().get(i as u32);
-        e.set_kind(match s.kind {
-            agent_core::StepKind::ModelTurn => llm_chat_v1::StepKind::ModelTurn,
-            agent_core::StepKind::ToolResult => llm_chat_v1::StepKind::ToolResult,
-        });
-        e.set_text(&s.text);
-        e.set_tool_name(&s.tool_name);
-        e.set_tool_args(&s.tool_args);
-        e.set_input_tokens(s.input_tokens);
-        e.set_output_tokens(s.output_tokens);
-    }
-}
-
 // LlmChatV1 extends(Persistent); the default save() returns
 // "unimplemented" which is what we want — the platform's caretaker
 // (not the raw provider) handles save.
@@ -165,9 +121,9 @@ impl llm_chat_v1::Server for FakeLlm {
         let mut last_user = String::new();
         let msgs = pry!(req.get_messages());
         for i in (0..msgs.len()).rev() {
-            let m = msgs.get(i);
-            if matches!(pry!(m.get_role()), llm_chat_v1::Role::User) {
-                last_user = pry!(pry!(m.get_content()).to_str()).to_string();
+            let m = pry!(agent_core::read_message(msgs.get(i)));
+            if m.role == "user" {
+                last_user = m.joined_text();
                 break;
             }
         }
@@ -206,13 +162,13 @@ impl llm_chat_v1::Server for FakeLlm {
         params: llm_chat_v1::AgentParams,
         mut results: llm_chat_v1::AgentResults,
     ) -> Promise<(), capnp::Error> {
-        let (messages, tools, model, max_steps) =
-            pry!(read_agent_request(pry!(pry!(params.get()).get_req())));
-        let directives = messages
+        let mut input = pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
+        let directives = input
+            .messages
             .iter()
             .rev()
-            .find(|(role, _)| role == "user")
-            .map(|(_, content)| parse_directives(content))
+            .find(|m| m.role == "user")
+            .map(|m| parse_directives(&m.joined_text()))
             .unwrap_or_default();
         if directives.is_empty() {
             // No directives: keep the historical fixed reply — no
@@ -228,20 +184,11 @@ impl llm_chat_v1::Server for FakeLlm {
         // model, so a tool call travels the same path a live
         // provider's would — through the membrane and back.
         let steps_needed = directives.len() as u32 + 1;
+        input.max_steps = input.max_steps.max(steps_needed);
         let client = DirectiveClient { directives };
         Promise::from_future(async move {
-            let out = agent_core::run_agent(
-                &client,
-                messages,
-                tools,
-                model,
-                None,
-                max_steps.max(steps_needed),
-                None,
-                None,
-            )
-            .await;
-            write_agent_response(results.get().init_resp(), out);
+            let out = agent_core::run_agent(&client, input, None, None).await;
+            agent_core::write_agent_response(results.get().init_resp(), out);
             Ok(())
         })
     }
@@ -258,9 +205,9 @@ impl llm_chat_v1::Server for FakeLlm {
         let mut last_user = String::new();
         let msgs = pry!(req.get_messages());
         for i in (0..msgs.len()).rev() {
-            let m = msgs.get(i);
-            if matches!(pry!(m.get_role()), llm_chat_v1::Role::User) {
-                last_user = pry!(pry!(m.get_content()).to_str()).to_string();
+            let m = pry!(agent_core::read_message(msgs.get(i)));
+            if m.role == "user" {
+                last_user = m.joined_text();
                 break;
             }
         }

@@ -11,9 +11,17 @@
 //     message so roles still alternate.
 // agent-core's neutral `Turn` list makes all of that a pure translation;
 // the loop itself is untouched.
+//
+// Multimodal: user parts and tool-result blobs render as content
+// blocks — `image` for image/*, `document` for PDFs (user turns only;
+// tool_result accepts text + image blocks). Assistant turns replay
+// their `vendor` payload (the verbatim content-block array from the
+// prior step, thinking blocks included) so signed thinking state
+// round-trips through multi-step tool use.
 
-use agent_core::{ModelClient, ModelTurn, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, Part, ToolCall, ToolDef, Turn};
 use anyhow::{anyhow, Result};
+use base64::prelude::*;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use serde_json::{json, Value};
@@ -21,9 +29,8 @@ use serde_json::{json, Value};
 use crate::anthropic;
 use crate::DEFAULT_MODEL;
 
-/// Anthropic requires `max_tokens`; the neutral seam doesn't carry it
-/// yet, so use a sane cap. (A future trait tweak could thread the
-/// request's maxOutputTokens through.)
+/// Anthropic requires `max_tokens`; used when the request doesn't
+/// carry a maxOutputTokens of its own.
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 pub struct AnthropicClient {
@@ -38,6 +45,7 @@ impl ModelClient for AnthropicClient {
         tools: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
+        max_output_tokens: Option<u32>,
         sink: Option<&'a text_writer::Client>,
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
@@ -45,7 +53,7 @@ impl ModelClient for AnthropicClient {
             let (system, messages) = conv_to_anthropic(conv);
             let mut body = json!({
                 "model": model,
-                "max_tokens": DEFAULT_MAX_TOKENS,
+                "max_tokens": max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
                 "messages": messages,
             });
             if !system.is_empty() {
@@ -80,6 +88,97 @@ impl ModelClient for AnthropicClient {
     }
 }
 
+/// One content block for a message part. `in_tool_result` restricts
+/// the vocabulary to what a tool_result's content accepts (text +
+/// image); PDFs there degrade to a text note — the Tool arm routes
+/// them around as sibling document blocks instead, so this arm only
+/// fires if one slips through.
+fn part_block(p: &Part, in_tool_result: bool) -> Value {
+    match p {
+        Part::Text(t) => json!({ "type": "text", "text": t }),
+        Part::Blob { mime_type, file_name, data } => {
+            if mime_type.starts_with("image/") {
+                json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": BASE64_STANDARD.encode(data),
+                    },
+                })
+            } else if Part::is_texty(mime_type) {
+                // Text decodes straight into a text block, headed by
+                // the file name so the model knows what it's reading.
+                match std::str::from_utf8(data) {
+                    Ok(text) => json!({
+                        "type": "text",
+                        "text": format!(
+                            "--- {} ({mime_type}) ---\n{text}",
+                            if file_name.is_empty() { "attached file" } else { file_name },
+                        ),
+                    }),
+                    Err(_) => json!({
+                        "type": "text",
+                        "text": format!(
+                            "[attachment {} claims {mime_type} but is not valid UTF-8]",
+                            if file_name.is_empty() { "(unnamed)" } else { file_name },
+                        ),
+                    }),
+                }
+            } else if mime_type == "application/pdf" && !in_tool_result {
+                let mut block = json!({
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": BASE64_STANDARD.encode(data),
+                    },
+                });
+                if !file_name.is_empty() {
+                    block["title"] = json!(file_name);
+                }
+                block
+            } else {
+                json!({
+                    "type": "text",
+                    "text": format!(
+                        "[attachment {} of type {} cannot be shown here]",
+                        if file_name.is_empty() { "(unnamed)" } else { file_name },
+                        mime_type,
+                    ),
+                })
+            }
+        }
+    }
+}
+
+/// A forgotten blob's payload is blanked in place (see agent-core's
+/// blob_forget); skip those when rendering.
+fn blob_is_blank(p: &Part) -> bool {
+    matches!(p, Part::Blob { data, .. } if data.is_empty())
+}
+
+/// Blobs that nest inside a tool_result's content (text + images). PDFs
+/// don't — they ride as sibling document blocks in the same user
+/// message instead.
+fn inlines_in_tool_result(p: &Part) -> bool {
+    match p {
+        Part::Text(_) => true,
+        Part::Blob { mime_type, .. } => {
+            mime_type.starts_with("image/") || Part::is_texty(mime_type)
+        }
+    }
+}
+
+/// A user message's content: a plain string for the common single-text
+/// case, else an array of content blocks.
+pub(crate) fn parts_to_content(parts: &[Part]) -> Value {
+    if let [Part::Text(t)] = parts {
+        return json!(t);
+    }
+    Value::Array(parts.iter().filter(|p| !blob_is_blank(p)).map(|p| part_block(p, false)).collect())
+}
+
 /// Neutral turns → (system string, Anthropic `messages` array).
 /// System turns fold into the top-level system field; tool results are
 /// merged into a single trailing user message so roles alternate.
@@ -96,12 +195,21 @@ fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
                 }
                 system.push_str(s);
             }
-            Turn::User(s) => {
+            Turn::User(parts) => {
                 flush_results(&mut messages, &mut pending_results);
-                messages.push(json!({ "role": "user", "content": s }));
+                messages.push(json!({ "role": "user", "content": parts_to_content(parts) }));
             }
-            Turn::Assistant { text, tool_calls } => {
+            Turn::Assistant { text, tool_calls, vendor } => {
                 flush_results(&mut messages, &mut pending_results);
+                // Replay the verbatim content-block array from the step
+                // that produced this turn (thinking blocks included —
+                // Anthropic requires them back unchanged in tool loops).
+                if let Some(v) = vendor {
+                    if v.as_array().is_some_and(|a| !a.is_empty()) {
+                        messages.push(json!({ "role": "assistant", "content": v }));
+                        continue;
+                    }
+                }
                 let mut content: Vec<Value> = Vec::new();
                 if !text.is_empty() {
                     content.push(json!({ "type": "text", "text": text }));
@@ -117,10 +225,28 @@ fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
                     messages.push(json!({ "role": "assistant", "content": content }));
                 }
             }
-            Turn::Tool { call_id, content } => {
+            Turn::Tool { call_id, content, blobs } => {
+                // Anthropic only allows text + image blocks inside a
+                // tool_result's content. PDFs ride as sibling document
+                // blocks in the same user message, right after their
+                // tool_result (the result text carries the blob:// id
+                // tying them together).
+                let live: Vec<&Part> = blobs.iter().filter(|b| !blob_is_blank(b)).collect();
+                let (inline, siblings): (Vec<&&Part>, Vec<&&Part>) =
+                    live.iter().partition(|b| inlines_in_tool_result(b));
+                let content_val = if inline.is_empty() {
+                    json!(content)
+                } else {
+                    // Text first (the JSON the model reads, with the
+                    // placeholder note), then the payloads themselves.
+                    let mut blocks = vec![json!({ "type": "text", "text": content })];
+                    blocks.extend(inline.iter().map(|b| part_block(b, true)));
+                    Value::Array(blocks)
+                };
                 pending_results.push(json!({
-                    "type": "tool_result", "tool_use_id": call_id, "content": content,
+                    "type": "tool_result", "tool_use_id": call_id, "content": content_val,
                 }));
+                pending_results.extend(siblings.iter().map(|b| part_block(b, false)));
             }
         }
     }
@@ -144,6 +270,8 @@ fn tooldef_to_anthropic(d: &ToolDef) -> Value {
 }
 
 /// Anthropic response JSON (buffered or reassembled stream) → ModelTurn.
+/// The full content-block array is kept as the turn's vendor payload
+/// so the next step can replay it verbatim.
 fn parse_response(j: &Value) -> ModelTurn {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
@@ -165,6 +293,7 @@ fn parse_response(j: &Value) -> ModelTurn {
         tool_calls,
         input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
     }
 }
 
@@ -177,16 +306,17 @@ mod tests {
         let conv = vec![
             Turn::System("manual".into()),
             Turn::System("cap-refs".into()),
-            Turn::User("do it".into()),
+            Turn::user_text("do it"),
             Turn::Assistant {
                 text: String::new(),
                 tool_calls: vec![
                     ToolCall { id: "a".into(), name: "t1".into(), args_json: "{}".into() },
                     ToolCall { id: "b".into(), name: "t2".into(), args_json: "{\"x\":1}".into() },
                 ],
+                vendor: None,
             },
-            Turn::Tool { call_id: "a".into(), content: "r1".into() },
-            Turn::Tool { call_id: "b".into(), content: "r2".into() },
+            Turn::Tool { call_id: "a".into(), content: "r1".into(), blobs: vec![] },
+            Turn::Tool { call_id: "b".into(), content: "r2".into(), blobs: vec![] },
         ];
         let (system, messages) = conv_to_anthropic(&conv);
         // System turns folded into the top-level field.
@@ -194,6 +324,7 @@ mod tests {
         // user, assistant(2 tool_use), user(2 tool_result merged).
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "do it");
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["content"].as_array().unwrap().len(), 2);
         assert_eq!(messages[2]["role"], "user");
@@ -220,5 +351,95 @@ mod tests {
         assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
         assert_eq!(turn.input_tokens, 12);
         assert_eq!(turn.output_tokens, 7);
+        // The whole content array is kept for verbatim replay.
+        assert_eq!(turn.vendor.as_ref().unwrap().as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn user_blobs_render_as_image_and_document_blocks() {
+        let conv = vec![Turn::User(vec![
+            Part::Text("look at these".into()),
+            Part::Blob { mime_type: "image/png".into(), file_name: "a.png".into(), data: vec![1, 2] },
+            Part::Blob {
+                mime_type: "application/pdf".into(),
+                file_name: "r.pdf".into(),
+                data: vec![3],
+            },
+        ])];
+        let (_, messages) = conv_to_anthropic(&conv);
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[2]["type"], "document");
+        assert_eq!(content[2]["title"], "r.pdf");
+    }
+
+    #[test]
+    fn tool_result_blobs_render_images_inline_and_pdfs_as_siblings() {
+        let conv = vec![
+            Turn::user_text("go"),
+            Turn::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall { id: "a".into(), name: "t".into(), args_json: "{}".into() }],
+                vendor: None,
+            },
+            Turn::Tool {
+                call_id: "a".into(),
+                content: "{\"ok\":true}".into(),
+                blobs: vec![
+                    Part::Blob { mime_type: "image/jpeg".into(), file_name: "".into(), data: vec![9] },
+                    Part::Blob {
+                        mime_type: "application/pdf".into(),
+                        file_name: "x.pdf".into(),
+                        data: vec![9],
+                    },
+                    // Forgotten (blanked) blobs are dropped entirely.
+                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
+                ],
+            },
+        ];
+        let (_, messages) = conv_to_anthropic(&conv);
+        let results = messages[2]["content"].as_array().unwrap();
+        // tool_result + sibling document, in one user message.
+        assert_eq!(results.len(), 2);
+        let blocks = results[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        // PDFs aren't accepted inside tool_result content — they ride
+        // as sibling document blocks in the same user message.
+        assert_eq!(results[1]["type"], "document");
+        assert_eq!(results[1]["title"], "x.pdf");
+    }
+
+    #[test]
+    fn text_blobs_decode_into_headed_text_blocks() {
+        let conv = vec![Turn::User(vec![Part::Blob {
+            mime_type: "application/json".into(),
+            file_name: "cfg.json".into(),
+            data: b"{\"a\":1}".to_vec(),
+        }])];
+        let (_, messages) = conv_to_anthropic(&conv);
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("--- cfg.json (application/json) ---\n"));
+        assert!(text.ends_with("{\"a\":1}"));
+    }
+
+    #[test]
+    fn assistant_vendor_payload_replays_verbatim() {
+        let vendor = json!([
+            { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+            { "type": "text", "text": "hi" },
+        ]);
+        let conv = vec![
+            Turn::user_text("go"),
+            Turn::Assistant { text: "hi".into(), tool_calls: vec![], vendor: Some(vendor.clone()) },
+        ];
+        let (_, messages) = conv_to_anthropic(&conv);
+        assert_eq!(messages[1]["content"], vendor);
     }
 }

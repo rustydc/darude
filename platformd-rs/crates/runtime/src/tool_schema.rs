@@ -33,6 +33,16 @@ pub fn opaque_cap_type_id() -> u64 {
     <opaque_cap::Reader<'static> as HasTypeId>::TYPE_ID
 }
 
+/// Schema id of the platform-shared `Blob` (schemas/blob.capnp). Blob
+/// params keep their full object shape but get an `x-blob: true`
+/// annotation, so the console renders a file picker instead of three
+/// bare fields (models just fill the object; the annotation is inert
+/// to them).
+pub fn blob_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <crate::blob::Reader<'static> as HasTypeId>::TYPE_ID
+}
+
 /// JSON Schema for a struct: an object with one property per field, all
 /// listed as required (capnp has no "optional field" concept at this
 /// layer — absent fields take their defaults).
@@ -112,7 +122,13 @@ pub fn lower_type(ty: Type) -> Result<Value> {
             if s.get_proto().get_id() == opaque_cap_type_id() {
                 cap_ref_schema("a cap the caller holds")
             } else {
-                lower_struct(s)?
+                let mut lowered = lower_struct(s)?;
+                if s.get_proto().get_id() == blob_type_id() {
+                    if let Value::Object(m) = &mut lowered {
+                        m.insert("x-blob".into(), json!(true));
+                    }
+                }
+                lowered
             }
         }
         Capability => cap_ref_schema("a capability from a prior result"),
@@ -159,4 +175,33 @@ fn type_has_unsupported(ty: Type, visited: &mut HashSet<u64>) -> Result<bool> {
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::introspect::SchemaCache;
+
+    #[test]
+    fn blob_params_are_annotated() {
+        // llm.chat.v1's chat(req).messages[].parts[].blob is the shared
+        // Blob; the lowering keeps its object shape (models fill the
+        // fields) but tags it x-blob so the console renders a file
+        // picker.
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(id).unwrap();
+        let chat = info.method("chat").expect("chat method");
+        let params = cache.struct_schema(chat.param_type_id).unwrap();
+        let j = lower_struct(params).unwrap();
+        let blob = &j["properties"]["req"]["properties"]["messages"]["items"]["properties"]
+            ["parts"]["items"]["properties"]["blob"];
+        assert_eq!(blob["x-blob"], serde_json::json!(true), "blob schema: {blob}");
+        assert_eq!(blob["type"], "object");
+        assert!(blob["properties"].get("mimeType").is_some());
+        // Data lowers as a base64 string.
+        assert_eq!(blob["properties"]["data"]["contentEncoding"], "base64");
+    }
 }

@@ -131,6 +131,13 @@ fn lower_walk(v: &Value, caps: &mut Vec<Json>, schema_bytes: &'static [u8]) -> J
             Json::Array(items.iter().map(|x| lower_walk(x, caps, schema_bytes)).collect())
         }
         Value::Struct(fields) => {
+            // The platform-shared Blob (schemas/blob.capnp), matched by
+            // shape like the agent loop does: wrap it as `{"$blob": …}`
+            // so the console can render a preview / download instead of
+            // a wall of base64.
+            if let Some(b) = blob_json(fields) {
+                return b;
+            }
             let mut obj = serde_json::Map::new();
             for (k, val) in fields {
                 obj.insert(k.clone(), lower_walk(val, caps, schema_bytes));
@@ -140,6 +147,36 @@ fn lower_walk(v: &Value, caps: &mut Vec<Json>, schema_bytes: &'static [u8]) -> J
         // Scalars: defer to value_to_json (no caps inside).
         other => value_to_json(other),
     }
+}
+
+/// If `fields` is exactly the Blob shape (mimeType/fileName/data), lower
+/// it to `{"$blob": {mimeType, fileName, data: <base64>}}` — or `null`
+/// for an unset Blob field (all-empty struct).
+fn blob_json(fields: &[(String, Value)]) -> Option<Json> {
+    if fields.len() != 3 {
+        return None;
+    }
+    let mut mime = None;
+    let mut name = None;
+    let mut data = None;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("mimeType", Value::Text(s)) => mime = Some(s.clone()),
+            ("fileName", Value::Text(s)) => name = Some(s.clone()),
+            ("data", Value::Data(d)) => data = Some(d),
+            _ => return None,
+        }
+    }
+    let (mime, name, data) = (mime?, name?, data?);
+    if data.is_empty() {
+        return Some(Json::Null);
+    }
+    use base64::Engine;
+    Some(json!({ "$blob": {
+        "mimeType": mime,
+        "fileName": name,
+        "data": base64::engine::general_purpose::STANDARD.encode(data),
+    }}))
 }
 
 /// List the introspectable methods of every interface in
@@ -565,6 +602,39 @@ mod tests {
         let llm = &echo["params"]["properties"]["llm"];
         assert_eq!(llm["x-cap-ref"], true);
         assert_eq!(llm["x-cap-interface"], "llm.chat.v1");
+    }
+
+    #[test]
+    fn blob_shaped_results_lower_to_dollar_blob() {
+        // A Blob-shaped struct (schemas/blob.capnp) wraps as {"$blob": …}
+        // with base64 data, so the console can preview/download it.
+        let v = Value::struct_of([
+            ("mimeType".to_string(), Value::Text("image/png".into())),
+            ("fileName".to_string(), Value::Text("a.png".into())),
+            ("data".to_string(), Value::Data(vec![1, 2, 3])),
+        ]);
+        let (json, caps) = lower_result_with_caps(&v, &[]);
+        assert!(caps.is_empty());
+        assert_eq!(json["$blob"]["mimeType"], "image/png");
+        assert_eq!(json["$blob"]["fileName"], "a.png");
+        assert_eq!(json["$blob"]["data"], "AQID"); // base64 of [1,2,3]
+
+        // An unset Blob field lowers to null, not an empty base64 wall.
+        let unset = Value::struct_of([
+            ("mimeType".to_string(), Value::Text(String::new())),
+            ("fileName".to_string(), Value::Text(String::new())),
+            ("data".to_string(), Value::Data(Vec::new())),
+        ]);
+        let (json, _) = lower_result_with_caps(&unset, &[]);
+        assert!(json.is_null());
+
+        // Non-Blob structs keep their plain object shape.
+        let other = Value::struct_of([
+            ("data".to_string(), Value::Data(vec![1])),
+            ("x".to_string(), Value::UInt(1)),
+        ]);
+        let (json, _) = lower_result_with_caps(&other, &[]);
+        assert!(json.is_object());
     }
 
     #[test]

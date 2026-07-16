@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,13 +40,19 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
 use crate::pty;
 
-/// How much output we keep buffered per process for attach-replay, and the
-/// broadcast tail depth. Bounded so a chatty, never-attached process can't
-/// grow without limit; an attach replays at most this many bytes of recent
-/// output. (v1: simple byte cap; a smarter ring/log comes with the monitor
-/// grain.)
+/// How much output we keep buffered in memory per process for
+/// attach-replay, and the broadcast tail depth. Bounded so a chatty,
+/// never-attached process can't grow without limit; an attach replays at
+/// most this many bytes of recent output.
 const BUFFER_CAP: usize = 256 * 1024;
 const BROADCAST_DEPTH: usize = 1024;
+
+/// How much output we spool to disk per process — the FULL record that
+/// `read_output` pages and `exec` returns, so a failure can be
+/// interrogated after the fact instead of re-run. Generous (a test-suite
+/// log is a few MB); past it the spool stops (keeping the head) and is
+/// flagged truncated, while the in-memory ring still tracks the tail.
+const SPOOL_CAP: u64 = 64 * 1024 * 1024;
 
 /// What to launch. `argv` empty → the grain's default shell; `cwd` None →
 /// the manager's default dir.
@@ -108,6 +114,17 @@ struct Buffered {
     /// everything after arrives on the new receiver). Chunks are `Bytes`
     /// so fan-out to multiple subscribers is a refcount bump, not a copy.
     template: broadcast::Receiver<Bytes>,
+    /// Full-output spool on disk (None if creating the file failed —
+    /// then `spool_truncated` starts true). Appended under this same
+    /// lock, and `spooled` advances only after the write lands, so a
+    /// concurrent `read_output` at offset < spooled always sees
+    /// fully-written bytes.
+    spool: Option<std::fs::File>,
+    /// Bytes durably in the spool (== the readable length).
+    spooled: u64,
+    /// The spool hit SPOOL_CAP (or a write failed) and stopped; the
+    /// head is retained, the tail is only in `buffer`.
+    spool_truncated: bool,
 }
 
 /// Where a process's stdin goes: a pipe (pipe-backed) or the shared PTY
@@ -128,6 +145,8 @@ struct ProcHandle {
     /// Present only for PTY launches — the master fd, for resize().
     pty_master: Option<Arc<AsyncFd<OwnedFd>>>,
     buffered: Arc<Mutex<Buffered>>,
+    /// Where this process's full output spool lives on disk.
+    spool_path: PathBuf,
     exit_rx: watch::Receiver<Option<Exit>>,
 }
 
@@ -155,10 +174,22 @@ pub struct OutputStream {
     pub tail: broadcast::Receiver<Bytes>,
 }
 
+/// One page of a process's spooled output (see `read_output`).
+pub struct OutputSlice {
+    pub data: Vec<u8>,
+    /// Full spooled size — the range `read_output` can address.
+    pub total: u64,
+    pub running: bool,
+    /// The spool overflowed SPOOL_CAP; `total` is the retained head.
+    pub truncated: bool,
+}
+
 /// Registry of launched processes for one workspace grain.
 pub struct ProcessManager {
     default_cwd: PathBuf,
     default_shell: String,
+    /// Per-manager dir holding one full-output spool file per process.
+    spool_dir: PathBuf,
     next: AtomicU64,
     /// Insertion-ordered ids (oldest first) alongside the handles.
     procs: Mutex<(Vec<String>, HashMap<String, Arc<ProcHandle>>)>,
@@ -166,12 +197,38 @@ pub struct ProcessManager {
 
 impl ProcessManager {
     pub fn new(default_cwd: PathBuf) -> Arc<Self> {
+        // Spools live under the state dir in a grain (wiped each boot —
+        // the process registry is in-memory, so old spools are orphans)
+        // or under a per-manager temp dir otherwise (tests run many
+        // managers in one process; unique dirs keep them apart).
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let spool_dir = match std::env::var("DARUDE_STATE_DIR") {
+            Ok(d) => {
+                let root = PathBuf::from(d).join("run/proc-out");
+                let _ = std::fs::remove_dir_all(&root);
+                root
+            }
+            Err(_) => std::env::temp_dir().join(format!(
+                "darude-proc-out-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            )),
+        };
+        if let Err(e) = std::fs::create_dir_all(&spool_dir) {
+            tracing::warn!("process spool dir {}: {e}; output pull disabled", spool_dir.display());
+        }
         Arc::new(Self {
             default_cwd,
             default_shell: std::env::var("SHELL").unwrap_or_else(|_| "bash".into()),
+            spool_dir,
             next: AtomicU64::new(1),
             procs: Mutex::new((Vec::new(), HashMap::new())),
         })
+    }
+
+    /// The dir launches (and workspace.v1 file paths) resolve against.
+    pub fn default_dir(&self) -> &Path {
+        &self.default_cwd
     }
 
     /// Spawn a process and register its handle. Returns the new id.
@@ -188,10 +245,26 @@ impl ProcessManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.default_cwd.clone());
 
-        // One output channel + buffer, fed by whichever reader(s) the
-        // launch mode wires up.
+        let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed));
+
+        // One output channel + buffer + full-output spool, fed by
+        // whichever reader(s) the launch mode wires up.
         let (tx, template) = broadcast::channel::<Bytes>(BROADCAST_DEPTH);
-        let buffered = Arc::new(Mutex::new(Buffered { buffer: Vec::new(), template }));
+        let spool_path = self.spool_dir.join(format!("{id}.out"));
+        let spool = match std::fs::File::create(&spool_path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                tracing::warn!("spool {}: {e}; output pull disabled for {id}", spool_path.display());
+                None
+            }
+        };
+        let buffered = Arc::new(Mutex::new(Buffered {
+            buffer: Vec::new(),
+            template,
+            spool_truncated: spool.is_none(),
+            spool,
+            spooled: 0,
+        }));
 
         let (child, stdin, pty_master) = if spec.pty {
             spawn_pty(&argv, &cwd, &spec, tx, buffered.clone())?
@@ -213,7 +286,6 @@ impl ProcessManager {
             let _ = exit_tx.send(Some(exit));
         });
 
-        let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed));
         let handle = Arc::new(ProcHandle {
             id: id.clone(),
             pid,
@@ -224,6 +296,7 @@ impl ProcessManager {
             stdin,
             pty_master,
             buffered,
+            spool_path,
             exit_rx,
         });
         let mut g = self.procs.lock().unwrap();
@@ -266,6 +339,33 @@ impl ProcessManager {
         let h = self.get(id)?;
         let g = h.buffered.lock().unwrap();
         Some(OutputStream { backlog: g.buffer.clone(), tail: g.template.resubscribe() })
+    }
+
+    /// Page through a process's full-output spool — the pull-style
+    /// sibling of subscribe(), readable while the process runs. Bytes
+    /// below `total` are stable (the spool is append-only and `spooled`
+    /// advances after the write), so pollers can walk `offset` forward
+    /// without re-reads.
+    pub fn read_output(&self, id: &str, offset: u64, limit: usize) -> Result<OutputSlice> {
+        use std::io::{Read, Seek, SeekFrom};
+        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
+        let (total, truncated) = {
+            let g = h.buffered.lock().unwrap();
+            (g.spooled, g.spool_truncated)
+        };
+        let running = h.exit_rx.borrow().is_none();
+        let start = offset.min(total);
+        let want = (total - start).min(limit as u64) as usize;
+        let mut data = Vec::with_capacity(want);
+        if want > 0 {
+            let mut f = std::fs::File::open(&h.spool_path)
+                .map_err(|e| anyhow!("open spool for {id}: {e}"))?;
+            f.seek(SeekFrom::Start(start)).map_err(|e| anyhow!("seek spool for {id}: {e}"))?;
+            f.take(want as u64)
+                .read_to_end(&mut data)
+                .map_err(|e| anyhow!("read spool for {id}: {e}"))?;
+        }
+        Ok(OutputSlice { data, total, running, truncated })
     }
 
     /// Write to the process's stdin (pipe or PTY master). Errors if the id
@@ -437,15 +537,30 @@ fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<Bytes>,
     });
 }
 
-/// Append bytes to the replay buffer and broadcast them under one lock, so
-/// an attach can't slot in between and miss or double-count a chunk.
+/// Append bytes to the replay buffer, the full-output spool, and the
+/// broadcast — all under one lock, so an attach can't slot in between
+/// and miss or double-count a chunk, and a read_output at offset <
+/// spooled always sees landed bytes.
 fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<Bytes>, bytes: &[u8]) {
+    use std::io::Write;
     let chunk = Bytes::copy_from_slice(bytes);
     let mut g = buffered.lock().unwrap();
     g.buffer.extend_from_slice(bytes);
     if g.buffer.len() > BUFFER_CAP {
         let cut = g.buffer.len() - BUFFER_CAP;
         g.buffer.drain(..cut);
+    }
+    if !g.spool_truncated {
+        if g.spooled + bytes.len() as u64 > SPOOL_CAP {
+            g.spool_truncated = true;
+        } else {
+            let ok = g.spool.as_mut().is_some_and(|f| f.write_all(bytes).is_ok());
+            if ok {
+                g.spooled += bytes.len() as u64;
+            } else {
+                g.spool_truncated = true;
+            }
+        }
     }
     let _ = tx.send(chunk);
 }
@@ -527,6 +642,37 @@ mod tests {
                 Err(RecvError::Lagged(_)) => {}
             }
         }
+    }
+
+    // The spool is the FULL record: bigger than the in-memory attach
+    // ring, byte-exact, and pageable by offset after (or during) the run.
+    #[tokio::test]
+    async fn spool_retains_more_than_ring_and_pages() {
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        // ~400 KiB of output — past BUFFER_CAP (256 KiB) but tiny for the spool.
+        let n: usize = 400 * 1024;
+        let id = mgr
+            .launch(spec(&["sh", "-c", &format!("head -c {n} /dev/zero | tr '\\0' 'x'")]))
+            .unwrap();
+        mgr.wait(&id).await.unwrap();
+        // Readers may land the last chunk just after the exit; settle.
+        for _ in 0..100 {
+            if mgr.read_output(&id, 0, 0).unwrap().total == n as u64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let head = mgr.read_output(&id, 0, 16).unwrap();
+        assert_eq!(head.total, n as u64, "full output spooled");
+        assert!(!head.truncated);
+        assert_eq!(head.data, vec![b'x'; 16]);
+        // The in-memory ring only kept the tail.
+        assert!(mgr.subscribe(&id).unwrap().backlog.len() <= BUFFER_CAP);
+        // Paging: an offset near the end returns the remainder.
+        let tail = mgr.read_output(&id, n as u64 - 5, 1024).unwrap();
+        assert_eq!(tail.data.len(), 5);
+        // Past-the-end offset is an empty page, not an error.
+        assert!(mgr.read_output(&id, n as u64 + 100, 1024).unwrap().data.is_empty());
     }
 
     #[tokio::test]

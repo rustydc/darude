@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::{Conversation, Message, Step, SummaryState};
+use crate::{Attachment, Conversation, Message, Step, SummaryState};
 
 const DB_FILE: &str = "chat.db";
 
@@ -70,6 +70,10 @@ pub struct StepRow {
     pub input_tokens: i64,
     #[serde(rename = "outputTokens")]
     pub output_tokens: i64,
+    /// Binary payloads the tool result carried (base64), rendered in
+    /// the tool badge / debug UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<Attachment>,
 }
 
 pub struct Store {
@@ -149,11 +153,12 @@ impl Store {
              );",
         )?;
         // Migrate older databases: `author` (message attribution for the
-        // multi-user thread) and later `author_id` (the author's opaque
-        // user id, for avatar display) were added after the initial schema.
+        // multi-user thread), `author_id` (the author's opaque user id,
+        // for avatar display), and `attachments` (base64 image/PDF
+        // payloads, as a JSON array) were added after the initial schema.
         // `CREATE TABLE IF NOT EXISTS` won't add them, so ALTER and ignore
         // the "duplicate column" error on dbs that already have them.
-        for col in ["author", "author_id"] {
+        for col in ["author", "author_id", "attachments"] {
             if let Err(e) = conn.execute(
                 &format!("ALTER TABLE messages ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
                 [],
@@ -162,6 +167,16 @@ impl Store {
                 if !msg.contains("duplicate column") {
                     return Err(e.into());
                 }
+            }
+        }
+        // Same treatment for `steps.blobs` (binary tool-result payloads,
+        // as a JSON array of base64 attachments).
+        if let Err(e) = conn
+            .execute("ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''", [])
+        {
+            let msg = e.to_string();
+            if !msg.contains("duplicate column") {
+                return Err(e.into());
             }
         }
         Ok(Self { conn: RefCell::new(conn) })
@@ -288,11 +303,25 @@ impl Store {
         idx: usize,
         m: &Message,
     ) -> rusqlite::Result<()> {
+        let attachments = if m.attachments.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&m.attachments).unwrap_or_default()
+        };
         self.conn.borrow().execute(
             "INSERT OR REPLACE INTO messages
-               (user_id, conversation_id, idx, role, content, author, author_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![user_id, conv_id, idx as i64, m.role, m.content, m.author, m.author_id],
+               (user_id, conversation_id, idx, role, content, author, author_id, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                user_id,
+                conv_id,
+                idx as i64,
+                m.role,
+                m.content,
+                m.author,
+                m.author_id,
+                attachments
+            ],
         )?;
         Ok(())
     }
@@ -343,11 +372,16 @@ impl Store {
     ) -> rusqlite::Result<()> {
         let conn = self.conn.borrow();
         for (i, s) in steps.iter().enumerate() {
+            let blobs = if s.blobs.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&s.blobs).unwrap_or_default()
+            };
             conn.execute(
                 "INSERT OR REPLACE INTO steps
                    (user_id, conversation_id, message_idx, step_idx, kind,
-                    tool_name, tool_args, content, input_tokens, output_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    tool_name, tool_args, content, input_tokens, output_tokens, blobs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     user_id,
                     conv_id,
@@ -359,6 +393,7 @@ impl Store {
                     s.content,
                     s.input_tokens as i64,
                     s.output_tokens as i64,
+                    blobs,
                 ],
             )?;
         }
@@ -390,11 +425,12 @@ impl Store {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
-                    content, input_tokens, output_tokens
+                    content, input_tokens, output_tokens, blobs
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
              ORDER BY message_idx ASC, step_idx ASC",
         )?;
         let rows = stmt.query_map(params![user_id, conv_id], |r| {
+            let blobs: String = r.get(8)?;
             Ok(StepRow {
                 message_idx: r.get(0)?,
                 step_idx: r.get(1)?,
@@ -404,6 +440,7 @@ impl Store {
                 content: r.get(5)?,
                 input_tokens: r.get(6)?,
                 output_tokens: r.get(7)?,
+                blobs: serde_json::from_str(&blobs).unwrap_or_default(),
             })
         })?;
         rows.collect()
@@ -493,13 +530,15 @@ fn load_messages(
     conv_id: &str,
 ) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, author, author_id FROM messages
+        "SELECT role, content, author, author_id, attachments FROM messages
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map(params![user_id, conv_id], |r| {
+        let attachments: String = r.get(4)?;
         Ok(Message {
             role: r.get(0)?,
             content: r.get(1)?,
+            attachments: serde_json::from_str(&attachments).unwrap_or_default(),
             author: r.get(2)?,
             author_id: r.get(3)?,
         })
@@ -544,12 +583,7 @@ mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str) -> Message {
-        Message {
-            role: role.into(),
-            content: content.into(),
-            author: String::new(),
-            author_id: String::new(),
-        }
+        Message::text(role, content, "", "")
     }
 
     fn conv(id: &str, title: &str) -> Conversation {
@@ -570,6 +604,7 @@ mod tests {
             content: content.into(),
             input_tokens: 1,
             output_tokens: 2,
+            blobs: Vec::new(),
         }
     }
 
@@ -597,12 +632,7 @@ mod tests {
         // carry none.
         let store = Store::open(None).unwrap();
         store.insert_conversation("room", &conv("c1", "t")).unwrap();
-        let user = Message {
-            role: "user".into(),
-            content: "hi".into(),
-            author: "Alice".into(),
-            author_id: "opaque-alice".into(),
-        };
+        let user = Message::text("user", "hi", "Alice", "opaque-alice");
         store.append_message("room", "c1", 0, &user).unwrap();
         store.append_message("room", "c1", 1, &msg("assistant", "hello")).unwrap();
 
@@ -611,6 +641,28 @@ mod tests {
         assert_eq!(convs[0].messages[0].author_id, "opaque-alice");
         assert_eq!(convs[0].messages[1].author, "");
         assert_eq!(convs[0].messages[1].author_id, "");
+    }
+
+    #[test]
+    fn attachments_round_trip() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        let mut m = msg("user", "look at this");
+        m.attachments.push(crate::Attachment {
+            mime_type: "image/png".into(),
+            file_name: "a.png".into(),
+            data: "aGVsbG8=".into(),
+        });
+        store.append_message("u1", "c1", 0, &m).unwrap();
+        store.append_message("u1", "c1", 1, &msg("assistant", "nice")).unwrap();
+
+        let (convs, _) = store.load_user("u1").unwrap();
+        let got = &convs[0].messages[0].attachments;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].mime_type, "image/png");
+        assert_eq!(got[0].file_name, "a.png");
+        assert_eq!(got[0].data, "aGVsbG8=");
+        assert!(convs[0].messages[1].attachments.is_empty());
     }
 
     #[test]
@@ -716,6 +768,26 @@ mod tests {
         assert_eq!(steps[0].kind, "modelTurn");
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
+    }
+
+    #[test]
+    fn step_blobs_round_trip() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        let mut s = step("toolResult", "photoprism_getThumbnail", "{}", "{\"blob\":\"<blob://1>\"}");
+        s.blobs.push(Attachment {
+            mime_type: "image/jpeg".into(),
+            file_name: "cat.jpg".into(),
+            data: "aGVsbG8=".into(),
+        });
+        store.insert_steps("u1", "c1", 0, &[s, step("modelTurn", "", "", "done")]).unwrap();
+
+        let rows = store.all_steps("u1", "c1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].blobs.len(), 1);
+        assert_eq!(rows[0].blobs[0].mime_type, "image/jpeg");
+        assert_eq!(rows[0].blobs[0].data, "aGVsbG8=");
+        assert!(rows[1].blobs.is_empty());
     }
 
     #[test]

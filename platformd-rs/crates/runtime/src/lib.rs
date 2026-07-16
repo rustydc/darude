@@ -47,6 +47,7 @@ pub mod sessions;
 pub mod watch;
 
 pub use darude_wire::accept_cap_capnp::accept_cap;
+pub use darude_wire::blob_capnp::blob;
 pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
 pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::change_listener_capnp::{change_listener, subscription};

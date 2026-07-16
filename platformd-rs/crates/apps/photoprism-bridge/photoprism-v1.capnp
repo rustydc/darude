@@ -10,10 +10,13 @@
 # search, fetch metadata, thumbnails, and originals; a `write` cap can
 # also upload, edit metadata, label, and curate albums.
 #
-# Binary payloads (thumbnail/download/upload) ride capnp Data fields.
-# Practical ceiling is the capnp message read limit (~64 MiB) — plenty
-# for photos; videos may exceed it, in which case download errors
-# rather than truncates.
+# Binary payloads (thumbnail/download) ride the platform-shared Blob
+# (see schemas/blob.capnp) — the shape the agent loop shows to a model
+# as vision input. Practical ceiling is the capnp message read limit
+# (~64 MiB) — plenty for photos; videos may exceed it, in which case
+# download errors rather than truncates.
+
+using Blob = import "/blob.capnp".Blob;
 
 interface PhotoprismV1 {
   # === Reads ===
@@ -29,11 +32,11 @@ interface PhotoprismV1 {
   # JPEG preview of a photo, by the photo's file hash (Photo.hash).
   # `size` is a PhotoPrism thumb name: tile_50 tile_100 tile_224
   # tile_500 fit_720 fit_1280 fit_1920 fit_2048 ... Empty = tile_500.
-  getThumbnail @2 (hash :Text, size :Text) -> (data :Data, contentType :Text);
+  getThumbnail @2 (hash :Text, size :Text) -> (blob :Blob);
 
   # Original file bytes, by file hash. Errors (rather than truncates)
   # if the file exceeds the capnp message ceiling.
-  download @3 (hash :Text) -> (data :Data, contentType :Text);
+  download @3 (hash :Text) -> (blob :Blob);
 
   # Search albums. Empty query lists them all (newest first).
   searchAlbums @4 (query :Text, count :UInt32) -> (albums :List(Album));
@@ -81,12 +84,13 @@ interface PhotoprismV1 {
   }
 
   struct UploadRequest {
-    # Bare file name (no directories); gives the import a stable
-    # original name and its extension drives type detection.
-    fileName @0 :Text;
-    data @1 :Data;
+    # The file to import. `blob.fileName` must be a bare name (no
+    # directories); it gives the import a stable original name and its
+    # extension drives type detection. `blob.mimeType` is advisory —
+    # PhotoPrism types by extension.
+    blob @0 :Blob;
     # Optional album to file the upload into.
-    albumUid @2 :Text;
+    albumUid @1 :Text;
   }
 
   struct UpdatePhotoRequest {

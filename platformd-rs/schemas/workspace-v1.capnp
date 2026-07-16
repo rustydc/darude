@@ -23,6 +23,7 @@
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ByteWriter = import "byte-writer.capnp".ByteWriter;
+using Blob = import "blob.capnp".Blob;
 
 interface WorkspaceV1 {
   # Start a process. `req.argv[0]` is the program; empty argv launches the
@@ -33,6 +34,48 @@ interface WorkspaceV1 {
   # recently-exited), newest first. The read side a monitor leans on so it
   # doesn't have to hold a Process cap per child.
   list   @1 () -> (processes :List(ProcessInfo));
+
+  # File exchange as the platform-shared Blob (blob.capnp): the seam an
+  # LLM agent's blob-refs flow through, so a chat attachment can land in
+  # the working tree ("put this CSV in the repo") and a build artifact
+  # can come back out as a viewable/forwardable payload. Relative paths
+  # resolve against the repos dir; absolute paths (/tmp/scratch.json)
+  # and "~/" (the persistent home) work too — the grain is the boundary,
+  # and launch() can already touch anything inside it. Both require
+  # 'control' rights, same as launch: file access is the same authority
+  # as running a command, and observe-only holders (the monitor) keep
+  # their process-watching scope.
+
+  # Read a file. The blob's mimeType is guessed from the extension
+  # (UTF-8 sniff → text/plain as fallback); fileName is the path's
+  # final segment. Errors if missing, a directory, or over the size
+  # ceiling (launch a process to slice big files instead).
+  readFile  @2 (path :Text) -> (blob :Blob);
+
+  # Write blob.data to `path`, creating parent directories. Overwrites.
+  # The blob's mimeType/fileName are advisory here — the path names the
+  # file on disk.
+  writeFile @3 (path :Text, blob :Blob) -> ();
+
+  # Run a command to completion and hand back everything: the exit
+  # status plus the COMPLETE captured output (stdout+stderr merged) as
+  # a text/plain Blob. Deliberately not a truncated tail — output is
+  # spooled in full (up to the spool ceiling) so a failure can be
+  # interrogated after the fact instead of re-running: an agent holding
+  # the blob reads slices of it (the error summary at the end first),
+  # and `process.output()` pages the byte-exact spool. The Blob's data
+  # is lossy-UTF-8 (a text payload that is always viewable); raw bytes
+  # live on process.output().
+  #
+  # `timeoutMs` bounds the wait (0 = 300s default). On timeout nothing
+  # is lost: exec returns timedOut = true with the output so far, and
+  # `process` is still running — attach to it, poll process.output(),
+  # signal it, or wait() for it. On completion `process` is the exited
+  # handle (info/output still work). The returned Blob carries at most
+  # the LAST 16 MiB; `outputBytes` is the full spooled size.
+  # Requires 'control' rights, same as launch.
+  exec @4 (req :LaunchRequest, timeoutMs :UInt32)
+      -> (process :Process, exit :ExitStatus, output :Blob, outputBytes :UInt64, timedOut :Bool);
 
   # A single launched process. Holding the cap holds the handle; dropping
   # it does NOT kill the process (lifetime is explicit via signal()) — but
@@ -70,6 +113,17 @@ interface WorkspaceV1 {
     # Resolve when the process exits, with its final status. Returns
     # immediately if it has already exited.
     wait   @5 () -> (exit :ExitStatus);
+
+    # Page through the process's captured output — the pull-style
+    # sibling of attach, readable at any time (including while the
+    # process runs, so a caller can poll progress without a sink cap).
+    # The spool is byte-exact stdout+stderr since launch, retained in
+    # full up to a ceiling (64 MiB; `spoolTruncated` reports overflow —
+    # the spool keeps the HEAD, the live attach ring keeps the tail).
+    # `limit` = 0 means the 64 KiB default; capped at 1 MiB per call.
+    # Reads are 'observe'-scoped, same as attach.
+    output @8 (offset :UInt64, limit :UInt32)
+        -> (data :Data, totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
 
     # === Durable exit notification (docs/durable-held-caps.md) ===
 

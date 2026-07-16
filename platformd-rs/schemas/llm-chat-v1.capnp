@@ -7,6 +7,7 @@
 using Intro = import "introspectable.capnp";
 using TextWriter = import "text-writer.capnp".TextWriter;
 using Persistent = import "persistent.capnp".Persistent;
+using Blob = import "blob.capnp".Blob;
 
 # extends(Persistent) lets a grain holding an LlmChatV1 cap call
 # `cap.save()` directly to mint a SturdyRef token, without having to
@@ -82,9 +83,22 @@ interface LlmChatV1 extends(Persistent) {
     provider    @2 :Text;  # originating provider, e.g. "OpenAI" — group key
   }
 
+  # One piece of a message's content. A message is an ordered list of
+  # parts: text interleaved with binary attachments (the shared Blob —
+  # see blob.capnp). Providers render each part into their vendor's
+  # content-block shape: image/* becomes a vision block, application/pdf
+  # a document block (OpenAI input_image/input_file), anything else is
+  # degraded to an in-band note.
+  struct Part {
+    union {
+      text @0 :Text;
+      blob @1 :Blob;
+    }
+  }
+
   struct Message {
-    role    @0 :Role;
-    content @1 :Text;
+    role  @0 :Role;
+    parts @1 :List(Part);
   }
 
   enum Role {
@@ -124,6 +138,20 @@ interface LlmChatV1 extends(Persistent) {
     # Optional model + temperature, same shape as Request.
     model           @3 :Text;
     temperature     @4 :Float32;
+    # Per-model-turn output token cap. 0 = provider default.
+    maxOutputTokens @5 :UInt32;
+    # Pre-registered blobs: conversation attachments the caller replays
+    # BY REFERENCE instead of re-inlining their bytes into `messages`
+    # every turn. Each is registered under its `id` in the loop's blob
+    # registry, so the model can `blob_view` it or pass the id into a
+    # Blob-typed tool param. The caller states each id inline in the
+    # message text where the attachment originally sat.
+    blobs @6 :List(SeedBlob);
+
+    struct SeedBlob {
+      id   @0 :Text;   # e.g. "blob://h2-0" — any unique ref string
+      blob @1 :Blob;
+    }
   }
 
   struct AgentResponse {
@@ -155,6 +183,11 @@ interface LlmChatV1 extends(Persistent) {
     toolArgs     @3 :Text;
     inputTokens  @4 :UInt32;
     outputTokens @5 :UInt32;
+    # For kind=toolResult: binary payloads the result carried (each is
+    # named by a `blob://N` placeholder inside `text`). Carried so the
+    # UI can show the user what the model saw — a generated image, a
+    # photo thumbnail, a fetched PDF.
+    blobs        @6 :List(Blob);
   }
 
   enum StepKind {
@@ -187,5 +220,8 @@ interface LlmChatV1 extends(Persistent) {
     result   @4 :Text;
     # On `finished`: the result is an error payload.
     isError  @5 :Bool;
+    # On `finished`: binary payloads the result carried (mirrors
+    # Step.blobs), so a live UI can render them as they land.
+    blobs    @6 :List(Blob);
   }
 }
