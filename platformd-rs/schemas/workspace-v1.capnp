@@ -23,6 +23,7 @@
 
 using TextWriter = import "text-writer.capnp".TextWriter;
 using ByteWriter = import "byte-writer.capnp".ByteWriter;
+using Blob = import "blob.capnp".Blob;
 
 interface WorkspaceV1 {
   # Start a process. `req.argv[0]` is the program; empty argv launches the
@@ -33,6 +34,27 @@ interface WorkspaceV1 {
   # recently-exited), newest first. The read side a monitor leans on so it
   # doesn't have to hold a Process cap per child.
   list   @1 () -> (processes :List(ProcessInfo));
+
+  # File exchange as the platform-shared Blob (blob.capnp): the seam an
+  # LLM agent's blob-refs flow through, so a chat attachment can land in
+  # the working tree ("put this CSV in the repo") and a build artifact
+  # can come back out as a viewable/forwardable payload. Paths are
+  # relative to the repos dir; absolute paths and ".." components are
+  # rejected (interface hygiene — the real boundary is the grain).
+  # Both require 'control' rights, same as launch: file access is the
+  # same authority as running a command, and observe-only holders (the
+  # monitor) keep their process-watching scope.
+
+  # Read a file. The blob's mimeType is guessed from the extension
+  # (UTF-8 sniff → text/plain as fallback); fileName is the path's
+  # final segment. Errors if missing, a directory, or over the size
+  # ceiling (launch a process to slice big files instead).
+  readFile  @2 (path :Text) -> (blob :Blob);
+
+  # Write blob.data to `path`, creating parent directories. Overwrites.
+  # The blob's mimeType/fileName are advisory here — the path names the
+  # file on disk.
+  writeFile @3 (path :Text, blob :Blob) -> ();
 
   # A single launched process. Holding the cap holds the handle; dropping
   # it does NOT kill the process (lifetime is explicit via signal()) — but

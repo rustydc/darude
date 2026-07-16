@@ -205,6 +205,123 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         }
         Promise::ok(())
     }
+
+    fn read_file(
+        &mut self,
+        params: workspace_v1::ReadFileParams,
+        mut results: workspace_v1::ReadFileResults,
+    ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("readFile requires 'control' rights".into()));
+        }
+        let rel = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_string();
+        let path = match resolve_rel(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => return Promise::err(Error::failed(format!("readFile {rel}: {e}"))),
+        };
+        if meta.is_dir() {
+            return Promise::err(Error::failed(format!("readFile {rel}: is a directory")));
+        }
+        if meta.len() > MAX_FILE_BLOB_BYTES {
+            return Promise::err(Error::failed(format!(
+                "readFile {rel}: {} bytes exceeds the {MAX_FILE_BLOB_BYTES}-byte ceiling — \
+                 launch a process to slice it instead",
+                meta.len()
+            )));
+        }
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => return Promise::err(Error::failed(format!("readFile {rel}: {e}"))),
+        };
+        let file_name =
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut b = results.get().init_blob();
+        b.set_mime_type(guess_mime(&file_name, &data));
+        b.set_file_name(&file_name);
+        b.set_data(&data);
+        Promise::ok(())
+    }
+
+    fn write_file(
+        &mut self,
+        params: workspace_v1::WriteFileParams,
+        _results: workspace_v1::WriteFileResults,
+    ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("writeFile requires 'control' rights".into()));
+        }
+        let p = pry!(params.get());
+        let rel = pry!(pry!(p.get_path()).to_str()).to_string();
+        let data = pry!(pry!(p.get_blob()).get_data()).to_vec();
+        let path = match resolve_rel(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Promise::err(Error::failed(format!("writeFile {rel}: mkdir: {e}")));
+            }
+        }
+        match std::fs::write(&path, &data) {
+            Ok(()) => Promise::ok(()),
+            Err(e) => Promise::err(Error::failed(format!("writeFile {rel}: {e}"))),
+        }
+    }
+}
+
+/// Per-file ceiling for readFile — generous for source/data files while
+/// keeping a single capnp message (and the agent's blob registry) sane.
+const MAX_FILE_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Resolve a caller path against the repos dir, rejecting absolute
+/// paths and ".." components. Interface hygiene, not a security
+/// boundary — the grain is the sandbox; launch() can already run
+/// anything inside it.
+fn resolve_rel(base: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    if rel.is_empty() {
+        return Err("path is required".into());
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!("path must be relative to the repos dir: {rel}"));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("path may not contain '..': {rel}"));
+    }
+    Ok(base.join(p))
+}
+
+/// Extension-keyed mime guess, with a UTF-8 sniff → text/plain fallback
+/// so shell scripts, Makefiles and other extension-less text still read
+/// as text; anything else is octet-stream.
+fn guess_mime(file_name: &str, data: &[u8]) -> &'static str {
+    let ext = file_name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "txt" | "rs" | "py" | "go" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java"
+        | "rb" | "sh" | "sql" | "capnp" | "lock" | "cfg" | "ini" | "log" => "text/plain",
+        _ if std::str::from_utf8(data).is_ok() => "text/plain",
+        _ => "application/octet-stream",
+    }
 }
 
 /// A single launched process. Holds the manager + the process id; the
@@ -448,6 +565,85 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn resolve_rel_confines_to_base() {
+        let base = Path::new("/w/repos");
+        assert_eq!(resolve_rel(base, "a/b.txt").unwrap(), Path::new("/w/repos/a/b.txt"));
+        assert!(resolve_rel(base, "").is_err());
+        assert!(resolve_rel(base, "/etc/passwd").is_err());
+        assert!(resolve_rel(base, "../escape").is_err());
+        assert!(resolve_rel(base, "a/../../escape").is_err());
+    }
+
+    #[test]
+    fn guess_mime_by_extension_then_sniff() {
+        assert_eq!(guess_mime("p.PNG", b"\x89bin"), "image/png");
+        assert_eq!(guess_mime("r.pdf", b"%PDF"), "application/pdf");
+        assert_eq!(guess_mime("d.csv", b"a,b"), "text/csv");
+        assert_eq!(guess_mime("main.rs", b"fn main() {}"), "text/plain");
+        // Extension-less UTF-8 sniffs as text; binary falls to octet-stream.
+        assert_eq!(guess_mime("Makefile", b"all:\n\ttrue"), "text/plain");
+        assert_eq!(guess_mime("blob.bin", &[0xff, 0xfe, 0x00]), "application/octet-stream");
+    }
+
+    // writeFile then readFile through the capnp surface: bytes round-trip,
+    // parents are created, metadata (mime/fileName) is derived, and an
+    // observe-only holder is rejected on both.
+    #[tokio::test]
+    async fn write_then_read_file_roundtrips() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir =
+                    std::env::temp_dir().join(format!("ws-files-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                let mgr = ProcessManager::new(dir.clone());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr.clone(),
+                    "tester".into(),
+                    true,
+                    test_watches("files"),
+                ));
+
+                let mut wreq = ws.write_file_request();
+                {
+                    let mut p = wreq.get();
+                    p.set_path("sub/report.csv");
+                    let mut b = p.init_blob();
+                    b.set_mime_type("text/csv");
+                    b.set_file_name("report.csv");
+                    b.set_data(b"a,b\n1,2");
+                }
+                wreq.send().promise.await.unwrap();
+
+                let mut rreq = ws.read_file_request();
+                rreq.get().set_path("sub/report.csv");
+                let reply = rreq.send().promise.await.unwrap();
+                let blob = reply.get().unwrap().get_blob().unwrap();
+                assert_eq!(blob.get_data().unwrap(), b"a,b\n1,2");
+                assert_eq!(blob.get_mime_type().unwrap(), "text/csv");
+                assert_eq!(blob.get_file_name().unwrap(), "report.csv");
+
+                // Escapes and absolute paths are rejected in-band.
+                let mut bad = ws.read_file_request();
+                bad.get().set_path("../escape");
+                assert!(bad.send().promise.await.is_err());
+
+                // Observe-only holders get neither method.
+                let obs: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("files-obs"),
+                ));
+                let mut oreq = obs.read_file_request();
+                oreq.get().set_path("sub/report.csv");
+                assert!(oreq.send().promise.await.is_err());
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
 
     /// A TextWriter that records appended text (covers the text attach).
     struct RecordSink(Rc<RefCell<String>>);

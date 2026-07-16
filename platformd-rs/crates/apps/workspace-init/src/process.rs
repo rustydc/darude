@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,6 +172,11 @@ impl ProcessManager {
             next: AtomicU64::new(1),
             procs: Mutex::new((Vec::new(), HashMap::new())),
         })
+    }
+
+    /// The dir launches (and workspace.v1 file paths) resolve against.
+    pub fn default_dir(&self) -> &Path {
+        &self.default_cwd
     }
 
     /// Spawn a process and register its handle. Returns the new id.
