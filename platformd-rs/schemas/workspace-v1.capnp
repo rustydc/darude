@@ -38,12 +38,13 @@ interface WorkspaceV1 {
   # File exchange as the platform-shared Blob (blob.capnp): the seam an
   # LLM agent's blob-refs flow through, so a chat attachment can land in
   # the working tree ("put this CSV in the repo") and a build artifact
-  # can come back out as a viewable/forwardable payload. Paths are
-  # relative to the repos dir; absolute paths and ".." components are
-  # rejected (interface hygiene — the real boundary is the grain).
-  # Both require 'control' rights, same as launch: file access is the
-  # same authority as running a command, and observe-only holders (the
-  # monitor) keep their process-watching scope.
+  # can come back out as a viewable/forwardable payload. Relative paths
+  # resolve against the repos dir; absolute paths (/tmp/scratch.json)
+  # and "~/" (the persistent home) work too — the grain is the boundary,
+  # and launch() can already touch anything inside it. Both require
+  # 'control' rights, same as launch: file access is the same authority
+  # as running a command, and observe-only holders (the monitor) keep
+  # their process-watching scope.
 
   # Read a file. The blob's mimeType is guessed from the extension
   # (UTF-8 sniff → text/plain as fallback); fileName is the path's

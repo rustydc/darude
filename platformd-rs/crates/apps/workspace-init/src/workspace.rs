@@ -277,21 +277,21 @@ impl workspace_v1::Server for WorkspaceV1Impl {
 /// keeping a single capnp message (and the agent's blob registry) sane.
 const MAX_FILE_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Resolve a caller path against the repos dir, rejecting absolute
-/// paths and ".." components. Interface hygiene, not a security
-/// boundary — the grain is the sandbox; launch() can already run
+/// Resolve a caller path: absolute paths pass through, "~/" expands to
+/// the (persistent) home, anything else resolves against the repos dir.
+/// No confinement — the grain is the sandbox; launch() can already run
 /// anything inside it.
 fn resolve_rel(base: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
-    use std::path::Component;
     if rel.is_empty() {
         return Err("path is required".into());
     }
     let p = Path::new(rel);
     if p.is_absolute() {
-        return Err(format!("path must be relative to the repos dir: {rel}"));
+        return Ok(p.to_path_buf());
     }
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!("path may not contain '..': {rel}"));
+    if rel == "~" || rel.starts_with("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        return Ok(Path::new(&home).join(rel.trim_start_matches('~').trim_start_matches('/')));
     }
     Ok(base.join(p))
 }
@@ -567,13 +567,15 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn resolve_rel_confines_to_base() {
+    fn resolve_rel_anchors_relative_and_passes_absolute() {
         let base = Path::new("/w/repos");
         assert_eq!(resolve_rel(base, "a/b.txt").unwrap(), Path::new("/w/repos/a/b.txt"));
+        assert_eq!(resolve_rel(base, "/tmp/scratch.json").unwrap(), Path::new("/tmp/scratch.json"));
         assert!(resolve_rel(base, "").is_err());
-        assert!(resolve_rel(base, "/etc/passwd").is_err());
-        assert!(resolve_rel(base, "../escape").is_err());
-        assert!(resolve_rel(base, "a/../../escape").is_err());
+        // "~/" expands against $HOME.
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        assert_eq!(resolve_rel(base, "~/notes.txt").unwrap(), Path::new(&home).join("notes.txt"));
+        assert_eq!(resolve_rel(base, "~").unwrap(), Path::new(&home).to_path_buf());
     }
 
     #[test]
@@ -624,9 +626,20 @@ mod tests {
                 assert_eq!(blob.get_mime_type().unwrap(), "text/csv");
                 assert_eq!(blob.get_file_name().unwrap(), "report.csv");
 
-                // Escapes and absolute paths are rejected in-band.
+                // Absolute paths work — the grain is the boundary.
+                let mut wabs = ws.write_file_request();
+                {
+                    let mut p = wabs.get();
+                    let abs = dir.join("abs.txt");
+                    p.set_path(abs.to_str().unwrap());
+                    p.init_blob().set_data(b"abs");
+                }
+                wabs.send().promise.await.unwrap();
+                assert_eq!(std::fs::read(dir.join("abs.txt")).unwrap(), b"abs");
+
+                // A missing file errors in-band.
                 let mut bad = ws.read_file_request();
-                bad.get().set_path("../escape");
+                bad.get().set_path("no/such/file");
                 assert!(bad.send().promise.await.is_err());
 
                 // Observe-only holders get neither method.
