@@ -143,6 +143,51 @@ impl WorkspaceV1Impl {
     }
 }
 
+/// Parse a LaunchRequest reader into a LaunchSpec — shared by launch()
+/// and exec().
+fn parse_launch(
+    req: workspace_v1::launch_request::Reader<'_>,
+    principal: &str,
+) -> Result<LaunchSpec, Error> {
+    let argv_r = req.get_argv()?;
+    let mut argv = Vec::with_capacity(argv_r.len() as usize);
+    for i in 0..argv_r.len() {
+        argv.push(argv_r.get(i)?.to_str()?.to_string());
+    }
+    let cwd = req.get_cwd()?.to_str()?.to_string();
+    let env_r = req.get_env()?;
+    let mut env = Vec::with_capacity(env_r.len() as usize);
+    for i in 0..env_r.len() {
+        let e = env_r.get(i);
+        let name = e.get_name()?.to_str()?.to_string();
+        let value = e.get_value()?.to_str()?.to_string();
+        env.push((name, value));
+    }
+    Ok(LaunchSpec {
+        argv,
+        cwd: if cwd.is_empty() { None } else { Some(cwd) },
+        env,
+        pty: req.get_pty(),
+        cols: req.get_cols(),
+        rows: req.get_rows(),
+        principal: principal.to_string(),
+    })
+}
+
+/// exec()'s default wait bound when the caller passes timeoutMs = 0.
+const EXEC_DEFAULT_TIMEOUT_MS: u32 = 300_000;
+
+/// Process.output() page size when the caller passes limit = 0, and the
+/// per-call ceiling (one page lands in a caller's context — an agent
+/// that wants more walks `offset`).
+const OUTPUT_DEFAULT_LIMIT: usize = 64 * 1024;
+const OUTPUT_MAX_LIMIT: usize = 1024 * 1024;
+
+/// Ceiling on the output Blob exec() returns (the spool keeps up to
+/// SPOOL_CAP; the blob carries the most recent EXEC_BLOB_BYTES of it —
+/// the tail is where a failure summary lives. Same ceiling as readFile).
+const EXEC_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
 impl workspace_v1::Server for WorkspaceV1Impl {
     fn launch(
         &mut self,
@@ -152,32 +197,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         if !self.allow_control {
             return Promise::err(Error::failed("launch requires 'control' rights".into()));
         }
-        let req = pry!(pry!(params.get()).get_req());
-
-        let argv_r = pry!(req.get_argv());
-        let mut argv = Vec::with_capacity(argv_r.len() as usize);
-        for i in 0..argv_r.len() {
-            argv.push(pry!(pry!(argv_r.get(i)).to_str()).to_string());
-        }
-        let cwd = pry!(pry!(req.get_cwd()).to_str()).to_string();
-        let env_r = pry!(req.get_env());
-        let mut env = Vec::with_capacity(env_r.len() as usize);
-        for i in 0..env_r.len() {
-            let e = env_r.get(i);
-            let name = pry!(pry!(e.get_name()).to_str()).to_string();
-            let value = pry!(pry!(e.get_value()).to_str()).to_string();
-            env.push((name, value));
-        }
-        let spec = LaunchSpec {
-            argv,
-            cwd: if cwd.is_empty() { None } else { Some(cwd) },
-            env,
-            pty: req.get_pty(),
-            cols: req.get_cols(),
-            rows: req.get_rows(),
-            principal: self.principal.clone(),
-        };
-
+        let spec = pry!(parse_launch(pry!(pry!(params.get()).get_req()), &self.principal));
         let id = match self.mgr.launch(spec) {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
@@ -191,6 +211,88 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let client: workspace_v1::process::Client = capnp_rpc::new_client(proc);
         results.get().set_process(client);
         Promise::ok(())
+    }
+
+    fn exec(
+        &mut self,
+        params: workspace_v1::ExecParams,
+        mut results: workspace_v1::ExecResults,
+    ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("exec requires 'control' rights".into()));
+        }
+        let p = pry!(params.get());
+        let spec = pry!(parse_launch(pry!(p.get_req()), &self.principal));
+        let timeout_ms = p.get_timeout_ms();
+        let timeout_ms = if timeout_ms == 0 { EXEC_DEFAULT_TIMEOUT_MS } else { timeout_ms };
+        let id = match self.mgr.launch(spec) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        let mgr = self.mgr.clone();
+        let watches = self.watches.clone();
+        let allow_control = self.allow_control;
+        Promise::from_future(async move {
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms as u64),
+                mgr.wait(&id),
+            )
+            .await;
+            let (exit, timed_out) = match waited {
+                Ok(Ok(e)) => (Some(e), false),
+                Ok(Err(e)) => return Err(Error::failed(e.to_string())),
+                // Timed out: the process keeps running; the caller gets
+                // the output so far plus the live handle to keep
+                // interrogating (or kill).
+                Err(_) => (None, true),
+            };
+            if !timed_out {
+                // wait() resolves on child exit, but the pipe readers may
+                // not have landed the final chunks in the spool yet. Drain
+                // the tail until the broadcast closes (readers done), with
+                // a short grace so a grandchild holding the pipe open
+                // can't stall exec.
+                if let Some(mut s) = mgr.subscribe(&id) {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            match s.tail.recv().await {
+                                Err(RecvError::Closed) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
+            // The complete spool, tail-windowed into the blob ceiling.
+            // Lossy-UTF-8 so the blob is always a viewable text payload;
+            // byte-exact access stays on process.output().
+            let total = mgr.read_output(&id, 0, 0).map(|s| s.total).unwrap_or(0);
+            let start = total.saturating_sub(EXEC_BLOB_BYTES as u64);
+            let slice = mgr
+                .read_output(&id, start, EXEC_BLOB_BYTES)
+                .map_err(|e| Error::failed(e.to_string()))?;
+            let text = String::from_utf8_lossy(&slice.data);
+
+            let mut r = results.get();
+            r.set_timed_out(timed_out);
+            r.set_output_bytes(slice.total);
+            {
+                let mut e = r.reborrow().init_exit();
+                e.set_code(exit.map(|e| e.code).unwrap_or(-1));
+                e.set_signal(exit.map(|e| e.signal).unwrap_or(0));
+            }
+            {
+                let mut b = r.reborrow().init_output();
+                b.set_mime_type("text/plain");
+                b.set_file_name("output.log");
+                b.set_data(text.as_bytes());
+            }
+            let proc = ProcessImpl { mgr, id, allow_control, watches };
+            let client: workspace_v1::process::Client = capnp_rpc::new_client(proc);
+            r.set_process(client);
+            Ok(())
+        })
     }
 
     fn list(
@@ -381,6 +483,29 @@ impl workspace_v1::process::Server for ProcessImpl {
         };
         // Byte-exact sibling of attach: forward raw bytes, no decode.
         tokio::task::spawn_local(forward_raw(sink, stream));
+        Promise::ok(())
+    }
+
+    fn output(
+        &mut self,
+        params: workspace_v1::process::OutputParams,
+        mut results: workspace_v1::process::OutputResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(params.get());
+        let offset = p.get_offset();
+        let limit = match p.get_limit() {
+            0 => OUTPUT_DEFAULT_LIMIT,
+            l => (l as usize).min(OUTPUT_MAX_LIMIT),
+        };
+        let slice = match self.mgr.read_output(&self.id, offset, limit) {
+            Ok(s) => s,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        let mut r = results.get();
+        r.set_data(&slice.data);
+        r.set_total_bytes(slice.total);
+        r.set_running(slice.running);
+        r.set_spool_truncated(slice.truncated);
         Promise::ok(())
     }
 
@@ -587,6 +712,95 @@ mod tests {
         // Extension-less UTF-8 sniffs as text; binary falls to octet-stream.
         assert_eq!(guess_mime("Makefile", b"all:\n\ttrue"), "text/plain");
         assert_eq!(guess_mime("blob.bin", &[0xff, 0xfe, 0x00]), "application/octet-stream");
+    }
+
+    // exec runs to completion and returns the exit status plus the FULL
+    // output as a text blob — stderr included, nothing truncated — and
+    // the exited process handle still serves output() pages.
+    #[tokio::test]
+    async fn exec_returns_exit_and_complete_output() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mgr = ProcessManager::new(std::env::temp_dir());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "tester".into(),
+                    true,
+                    test_watches("exec"),
+                ));
+                let mut req = ws.exec_request();
+                {
+                    let mut r = req.get().init_req();
+                    let mut a = r.reborrow().init_argv(3);
+                    a.set(0, "sh");
+                    a.set(1, "-c");
+                    a.set(2, "echo out-line; echo err-line >&2; exit 3");
+                }
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(!r.get_timed_out());
+                assert_eq!(r.get_exit().unwrap().get_code(), 3);
+                let blob = r.get_output().unwrap();
+                assert_eq!(blob.get_mime_type().unwrap(), "text/plain");
+                let text = std::str::from_utf8(blob.get_data().unwrap()).unwrap();
+                assert!(text.contains("out-line"), "output: {text:?}");
+                assert!(text.contains("err-line"), "output: {text:?}");
+                assert_eq!(r.get_output_bytes(), blob.get_data().unwrap().len() as u64);
+
+                // The returned handle pages the byte-exact spool.
+                let proc = r.get_process().unwrap();
+                let mut oreq = proc.output_request();
+                oreq.get().set_offset(0);
+                let out = oreq.send().promise.await.unwrap();
+                let o = out.get().unwrap();
+                assert!(!o.get_running());
+                assert!(!o.get_spool_truncated());
+                assert_eq!(o.get_total_bytes(), r.get_output_bytes());
+            })
+            .await;
+    }
+
+    // A timed-out exec is not a dead end: it returns the output so far
+    // and a LIVE process handle the caller can poll, signal, and wait on.
+    #[tokio::test]
+    async fn exec_timeout_returns_live_handle() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mgr = ProcessManager::new(std::env::temp_dir());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "tester".into(),
+                    true,
+                    test_watches("exec-timeout"),
+                ));
+                let mut req = ws.exec_request();
+                {
+                    let mut p = req.get();
+                    p.set_timeout_ms(100);
+                    let mut r = p.init_req();
+                    let mut a = r.reborrow().init_argv(3);
+                    a.set(0, "sh");
+                    a.set(1, "-c");
+                    a.set(2, "echo started; sleep 30");
+                }
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(r.get_timed_out());
+                let text =
+                    std::str::from_utf8(r.get_output().unwrap().get_data().unwrap()).unwrap();
+                assert!(text.contains("started"), "output so far: {text:?}");
+
+                let proc = r.get_process().unwrap();
+                let info = proc.info_request().send().promise.await.unwrap();
+                assert!(info.get().unwrap().get_info().unwrap().get_running());
+                // Kill it through the handle; wait resolves with the signal.
+                let mut sig = proc.signal_request();
+                sig.get().set_sig(9);
+                sig.send().promise.await.unwrap();
+                let w = proc.wait_request().send().promise.await.unwrap();
+                assert_eq!(w.get().unwrap().get_exit().unwrap().get_signal(), 9);
+            })
+            .await;
     }
 
     // writeFile then readFile through the capnp surface: bytes round-trip,

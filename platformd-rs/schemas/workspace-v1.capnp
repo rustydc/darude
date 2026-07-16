@@ -57,6 +57,26 @@ interface WorkspaceV1 {
   # file on disk.
   writeFile @3 (path :Text, blob :Blob) -> ();
 
+  # Run a command to completion and hand back everything: the exit
+  # status plus the COMPLETE captured output (stdout+stderr merged) as
+  # a text/plain Blob. Deliberately not a truncated tail — output is
+  # spooled in full (up to the spool ceiling) so a failure can be
+  # interrogated after the fact instead of re-running: an agent holding
+  # the blob reads slices of it (the error summary at the end first),
+  # and `process.output()` pages the byte-exact spool. The Blob's data
+  # is lossy-UTF-8 (a text payload that is always viewable); raw bytes
+  # live on process.output().
+  #
+  # `timeoutMs` bounds the wait (0 = 300s default). On timeout nothing
+  # is lost: exec returns timedOut = true with the output so far, and
+  # `process` is still running — attach to it, poll process.output(),
+  # signal it, or wait() for it. On completion `process` is the exited
+  # handle (info/output still work). The returned Blob carries at most
+  # the LAST 16 MiB; `outputBytes` is the full spooled size.
+  # Requires 'control' rights, same as launch.
+  exec @4 (req :LaunchRequest, timeoutMs :UInt32)
+      -> (process :Process, exit :ExitStatus, output :Blob, outputBytes :UInt64, timedOut :Bool);
+
   # A single launched process. Holding the cap holds the handle; dropping
   # it does NOT kill the process (lifetime is explicit via signal()) — but
   # severing the workspace session tears the grain, and everything in it,
@@ -93,6 +113,17 @@ interface WorkspaceV1 {
     # Resolve when the process exits, with its final status. Returns
     # immediately if it has already exited.
     wait   @5 () -> (exit :ExitStatus);
+
+    # Page through the process's captured output — the pull-style
+    # sibling of attach, readable at any time (including while the
+    # process runs, so a caller can poll progress without a sink cap).
+    # The spool is byte-exact stdout+stderr since launch, retained in
+    # full up to a ceiling (64 MiB; `spoolTruncated` reports overflow —
+    # the spool keeps the HEAD, the live attach ring keeps the tail).
+    # `limit` = 0 means the 64 KiB default; capped at 1 MiB per call.
+    # Reads are 'observe'-scoped, same as attach.
+    output @8 (offset :UInt64, limit :UInt32)
+        -> (data :Data, totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
 
     # === Durable exit notification (docs/durable-held-caps.md) ===
 

@@ -247,6 +247,19 @@ The model isn't the only consumer — the user should see what the agent saw.
   boundary, not the API. Mime on read is extension-guessed with a UTF-8
   sniff → `text/plain` fallback.
 
+  Process output follows the same gather-everything-then-interrogate
+  philosophy: each process's full stdout+stderr is spooled to disk
+  (byte-exact, 64 MiB ceiling, head-retained on overflow; the 256 KiB
+  in-memory ring still serves live `attach` replay). `exec(req,
+  timeoutMs)` runs a command to completion and returns the exit status
+  plus the COMPLETE output as a `text/plain` Blob (lossy-UTF-8; last
+  16 MiB) — deliberately never a truncated tail summary, so "the tests
+  failed" can be interrogated via `blob_view` slices instead of re-run.
+  On timeout nothing is lost: output-so-far plus the still-running
+  Process cap come back. `Process.output(offset, limit)` pages the
+  byte-exact spool at any time, including mid-run — pull-style progress
+  without a sink cap.
+
 Both are pure schema+grain work; the agent plumbing (param lowering, result
 extraction, UI delivery) engaged automatically.
 
@@ -276,9 +289,6 @@ For anyone touching a provider adapter or adding a Blob surface:
 
 - An e2e leg driving an attachment through the real stack (chat HTTP API →
   agent → llm-fake echoing part shapes → store/UI assertions).
-- `workspace.exec(argv) -> (exitCode, output)` — today an agent can read and
-  write files but can't capture a command's output (attach needs a TextWriter
-  sink the model can't supply).
 - An image-generation grain returning a Blob (designed: egress-mediated,
   provider-symmetric; deliberately *not* the vendors' built-in image tools,
   which would bypass audit/sever/attenuation).
