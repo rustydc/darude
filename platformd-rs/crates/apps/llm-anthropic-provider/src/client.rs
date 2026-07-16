@@ -90,25 +90,48 @@ impl ModelClient for AnthropicClient {
 
 /// One content block for a message part. `in_tool_result` restricts
 /// the vocabulary to what a tool_result's content accepts (text +
-/// image); PDFs there degrade to a text note rather than a rejected
-/// request.
+/// image); PDFs there degrade to a text note — the Tool arm routes
+/// them around as sibling document blocks instead, so this arm only
+/// fires if one slips through.
 fn part_block(p: &Part, in_tool_result: bool) -> Value {
     match p {
         Part::Text(t) => json!({ "type": "text", "text": t }),
         Part::Blob { mime_type, file_name, data } => {
-            let b64 = BASE64_STANDARD.encode(data);
             if mime_type.starts_with("image/") {
                 json!({
                     "type": "image",
-                    "source": { "type": "base64", "media_type": mime_type, "data": b64 },
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": BASE64_STANDARD.encode(data),
+                    },
                 })
+            } else if Part::is_texty(mime_type) {
+                // Text decodes straight into a text block, headed by
+                // the file name so the model knows what it's reading.
+                match std::str::from_utf8(data) {
+                    Ok(text) => json!({
+                        "type": "text",
+                        "text": format!(
+                            "--- {} ({mime_type}) ---\n{text}",
+                            if file_name.is_empty() { "attached file" } else { file_name },
+                        ),
+                    }),
+                    Err(_) => json!({
+                        "type": "text",
+                        "text": format!(
+                            "[attachment {} claims {mime_type} but is not valid UTF-8]",
+                            if file_name.is_empty() { "(unnamed)" } else { file_name },
+                        ),
+                    }),
+                }
             } else if mime_type == "application/pdf" && !in_tool_result {
                 let mut block = json!({
                     "type": "document",
                     "source": {
                         "type": "base64",
                         "media_type": "application/pdf",
-                        "data": b64,
+                        "data": BASE64_STANDARD.encode(data),
                     },
                 });
                 if !file_name.is_empty() {
@@ -129,13 +152,31 @@ fn part_block(p: &Part, in_tool_result: bool) -> Value {
     }
 }
 
+/// A forgotten blob's payload is blanked in place (see agent-core's
+/// blob_forget); skip those when rendering.
+fn blob_is_blank(p: &Part) -> bool {
+    matches!(p, Part::Blob { data, .. } if data.is_empty())
+}
+
+/// Blobs that nest inside a tool_result's content (text + images). PDFs
+/// don't — they ride as sibling document blocks in the same user
+/// message instead.
+fn inlines_in_tool_result(p: &Part) -> bool {
+    match p {
+        Part::Text(_) => true,
+        Part::Blob { mime_type, .. } => {
+            mime_type.starts_with("image/") || Part::is_texty(mime_type)
+        }
+    }
+}
+
 /// A user message's content: a plain string for the common single-text
 /// case, else an array of content blocks.
 pub(crate) fn parts_to_content(parts: &[Part]) -> Value {
     if let [Part::Text(t)] = parts {
         return json!(t);
     }
-    Value::Array(parts.iter().map(|p| part_block(p, false)).collect())
+    Value::Array(parts.iter().filter(|p| !blob_is_blank(p)).map(|p| part_block(p, false)).collect())
 }
 
 /// Neutral turns → (system string, Anthropic `messages` array).
@@ -185,18 +226,27 @@ fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
                 }
             }
             Turn::Tool { call_id, content, blobs } => {
-                let content_val = if blobs.is_empty() {
+                // Anthropic only allows text + image blocks inside a
+                // tool_result's content. PDFs ride as sibling document
+                // blocks in the same user message, right after their
+                // tool_result (the result text carries the blob:// id
+                // tying them together).
+                let live: Vec<&Part> = blobs.iter().filter(|b| !blob_is_blank(b)).collect();
+                let (inline, siblings): (Vec<&&Part>, Vec<&&Part>) =
+                    live.iter().partition(|b| inlines_in_tool_result(b));
+                let content_val = if inline.is_empty() {
                     json!(content)
                 } else {
                     // Text first (the JSON the model reads, with the
                     // placeholder note), then the payloads themselves.
                     let mut blocks = vec![json!({ "type": "text", "text": content })];
-                    blocks.extend(blobs.iter().map(|b| part_block(b, true)));
+                    blocks.extend(inline.iter().map(|b| part_block(b, true)));
                     Value::Array(blocks)
                 };
                 pending_results.push(json!({
                     "type": "tool_result", "tool_use_id": call_id, "content": content_val,
                 }));
+                pending_results.extend(siblings.iter().map(|b| part_block(b, false)));
             }
         }
     }
@@ -327,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_blobs_render_images_inline_and_degrade_pdfs() {
+    fn tool_result_blobs_render_images_inline_and_pdfs_as_siblings() {
         let conv = vec![
             Turn::user_text("go"),
             Turn::Assistant {
@@ -345,16 +395,38 @@ mod tests {
                         file_name: "x.pdf".into(),
                         data: vec![9],
                     },
+                    // Forgotten (blanked) blobs are dropped entirely.
+                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
                 ],
             },
         ];
         let (_, messages) = conv_to_anthropic(&conv);
         let results = messages[2]["content"].as_array().unwrap();
+        // tool_result + sibling document, in one user message.
+        assert_eq!(results.len(), 2);
         let blocks = results[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[1]["type"], "image");
-        // PDFs aren't accepted inside tool_result content — text note.
-        assert_eq!(blocks[2]["type"], "text");
+        // PDFs aren't accepted inside tool_result content — they ride
+        // as sibling document blocks in the same user message.
+        assert_eq!(results[1]["type"], "document");
+        assert_eq!(results[1]["title"], "x.pdf");
+    }
+
+    #[test]
+    fn text_blobs_decode_into_headed_text_blocks() {
+        let conv = vec![Turn::User(vec![Part::Blob {
+            mime_type: "application/json".into(),
+            file_name: "cfg.json".into(),
+            data: b"{\"a\":1}".to_vec(),
+        }])];
+        let (_, messages) = conv_to_anthropic(&conv);
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("--- cfg.json (application/json) ---\n"));
+        assert!(text.ends_with("{\"a\":1}"));
     }
 
     #[test]

@@ -1190,13 +1190,18 @@ async fn send_agent(
     messages: &[Message],
     model: &str,
 ) -> Result<(String, u32, u32, Vec<Step>), String> {
+    // Prior turns' attachments replay by reference (SeedBlob); only the
+    // newest message's ride inline.
+    let mut messages = messages.to_vec();
+    let seeds = seed_prior_attachments(&mut messages);
     let mut req = llm.agent_request();
     {
         let mut req_b = req.get().init_req();
         req_b.set_model(model);
         // Messages.
         let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
-        write_wire_messages(msgs_b, messages);
+        write_wire_messages(msgs_b, &messages);
+        write_seed_blobs(req_b.reborrow().init_blobs(seeds.len() as u32), &seeds);
         // Tools: one OpaqueCap per stashed cap, plus any per-turn `extra`
         // tools (e.g. the self_notify mint tool — see the send handler).
         let s = stash.borrow();
@@ -1414,6 +1419,71 @@ fn write_wire_messages(
     }
 }
 
+/// Rewrite prior turns' attachments into blob references: the bytes go
+/// into AgentRequest.blobs (one SeedBlob each) instead of being
+/// re-inlined into `messages` on every turn, and the message text gains
+/// a note naming the id where the attachment sat. Only the newest
+/// message keeps its attachments inline — agent-core registers those
+/// itself and shows them to the model eagerly.
+///
+/// Ids are content-addressed (FNV-1a of the payload), so the same file
+/// keeps the same id across turns — the model's earlier replies that
+/// mention an id stay coherent — and identical attachments dedupe into
+/// one seed. Agent paths only: plain chat() has no blob registry, so
+/// there the attachments stay inline.
+fn seed_prior_attachments(messages: &mut [Message]) -> Vec<(String, Attachment)> {
+    let mut seeds: Vec<(String, Attachment)> = Vec::new();
+    let last = messages.len().saturating_sub(1);
+    for m in messages.iter_mut().take(last) {
+        if m.attachments.is_empty() {
+            continue;
+        }
+        let mut notes = Vec::new();
+        for a in m.attachments.drain(..) {
+            let id = format!("blob://f{:016x}", fnv1a(a.data.as_bytes()));
+            notes.push(format!(
+                "[attached file {} ({}) is {id} — call blob_view(\"{id}\") to see it, or \
+                 pass the id where a tool parameter takes a blob]",
+                if a.file_name.is_empty() { "unnamed" } else { &a.file_name },
+                a.mime_type,
+            ));
+            if !seeds.iter().any(|(sid, _)| sid == &id) {
+                seeds.push((id, a));
+            }
+        }
+        if !m.content.is_empty() {
+            m.content.push('\n');
+        }
+        m.content.push_str(&notes.join("\n"));
+    }
+    seeds
+}
+
+/// FNV-1a 64-bit — cheap, dependency-free content hash for blob ids.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Write seeded attachments into an AgentRequest's `blobs` list.
+fn write_seed_blobs(
+    mut list: capnp::struct_list::Builder<'_, llm_chat_v1::agent_request::seed_blob::Owned>,
+    seeds: &[(String, Attachment)],
+) {
+    for (i, (id, a)) in seeds.iter().enumerate() {
+        let mut sb = list.reborrow().get(i as u32);
+        sb.set_id(id);
+        let mut b = sb.init_blob();
+        b.set_mime_type(&a.mime_type);
+        b.set_file_name(&a.file_name);
+        b.set_data(&BASE64_STANDARD.decode(&a.data).unwrap_or_default());
+    }
+}
+
 /// Per-attachment size cap (decoded bytes). Providers cap harder for
 /// tool results; this just keeps someone from posting a 100 MB file
 /// into the room store.
@@ -1421,29 +1491,43 @@ const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 
 /// Reject unsupported/oversized/undecodable attachments in-band so the
-/// sender gets a clear 400 instead of a provider error mid-turn.
-fn validate_attachments(attachments: &[Attachment]) -> Result<(), String> {
+/// sender gets a clear 400 instead of a provider error mid-turn. Also
+/// normalizes types: browsers report empty/`application/octet-stream`
+/// for half of real text files, so those are sniffed for UTF-8 and
+/// relabeled `text/plain` (which is why this takes `&mut`).
+fn validate_attachments(attachments: &mut [Attachment]) -> Result<(), String> {
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(format!("too many attachments (max {MAX_ATTACHMENTS})"));
     }
     for a in attachments {
-        if !(a.mime_type.starts_with("image/") || a.mime_type == "application/pdf") {
+        let bytes = BASE64_STANDARD
+            .decode(&a.data)
+            .map_err(|e| format!("attachment data is not valid base64: {e}"))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(format!(
-                "unsupported attachment type {} ({}): images and PDFs only",
+                "attachment {} is {} bytes (max {MAX_ATTACHMENT_BYTES})",
+                if a.file_name.is_empty() { "(unnamed)" } else { &a.file_name },
+                bytes.len(),
+            ));
+        }
+        if (a.mime_type.is_empty() || a.mime_type == "application/octet-stream")
+            && std::str::from_utf8(&bytes).is_ok()
+        {
+            a.mime_type = "text/plain".into();
+        }
+        if !agent_core::Part::is_supported_blob(&a.mime_type) {
+            return Err(format!(
+                "unsupported attachment type {} ({}): images, PDFs, and text files only",
                 a.mime_type,
                 if a.file_name.is_empty() { "unnamed" } else { &a.file_name },
             ));
         }
-        match BASE64_STANDARD.decode(&a.data) {
-            Ok(bytes) if bytes.len() > MAX_ATTACHMENT_BYTES => {
-                return Err(format!(
-                    "attachment {} is {} bytes (max {MAX_ATTACHMENT_BYTES})",
-                    if a.file_name.is_empty() { "(unnamed)" } else { &a.file_name },
-                    bytes.len(),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => return Err(format!("attachment data is not valid base64: {e}")),
+        if agent_core::Part::is_texty(&a.mime_type) && std::str::from_utf8(&bytes).is_err() {
+            return Err(format!(
+                "attachment {} claims {} but is not valid UTF-8",
+                if a.file_name.is_empty() { "(unnamed)" } else { &a.file_name },
+                a.mime_type,
+            ));
         }
     }
     Ok(())
@@ -1678,13 +1762,18 @@ fn start_streaming_send(
         let events: llm_chat_v1::agent_event_sink::Client =
             capnp_rpc::new_client(ToolEventSink { tx: tool_event_tx });
 
-        // Build the agent_stream request.
+        // Build the agent_stream request. Prior turns' attachments
+        // replay by reference (SeedBlob); only the newest message's
+        // ride inline.
+        let mut messages = messages;
+        let seeds = seed_prior_attachments(&mut messages);
         let mut req = llm.agent_stream_request();
         {
             let mut req_b = req.get().init_req();
             req_b.set_model(&model);
             let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
             write_wire_messages(msgs_b, &messages);
+            write_seed_blobs(req_b.reborrow().init_blobs(seeds.len() as u32), &seeds);
             // Tools from the stash plus per-turn extras (the subagent
             // manager), same as send_agent.
             let s = stash.borrow();
@@ -2123,11 +2212,11 @@ async fn handle(
                     .as_ref()
                     .and_then(|s| s.client_id.clone())
                     .unwrap_or_default();
-                let attachments = body.map(|s| s.attachments).unwrap_or_default();
+                let mut attachments = body.map(|s| s.attachments).unwrap_or_default();
                 if content.trim().is_empty() && attachments.is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
-                if let Err(msg) = validate_attachments(&attachments) {
+                if let Err(msg) = validate_attachments(&mut attachments) {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, &msg));
                 }
 

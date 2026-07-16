@@ -140,6 +140,18 @@ interface LlmChatV1 extends(Persistent) {
     temperature     @4 :Float32;
     # Per-model-turn output token cap. 0 = provider default.
     maxOutputTokens @5 :UInt32;
+    # Pre-registered blobs: conversation attachments the caller replays
+    # BY REFERENCE instead of re-inlining their bytes into `messages`
+    # every turn. Each is registered under its `id` in the loop's blob
+    # registry, so the model can `blob_view` it or pass the id into a
+    # Blob-typed tool param. The caller states each id inline in the
+    # message text where the attachment originally sat.
+    blobs @6 :List(SeedBlob);
+
+    struct SeedBlob {
+      id   @0 :Text;   # e.g. "blob://h2-0" — any unique ref string
+      blob @1 :Blob;
+    }
   }
 
   struct AgentResponse {

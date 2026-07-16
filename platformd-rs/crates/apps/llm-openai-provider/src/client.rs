@@ -98,6 +98,25 @@ fn part_content(p: &Part, in_tool_result: bool) -> Value {
             if mime_type.starts_with("image/") {
                 let url = format!("data:{mime_type};base64,{}", BASE64_STANDARD.encode(data));
                 json!({ "type": "input_image", "image_url": url })
+            } else if Part::is_texty(mime_type) {
+                // Text decodes straight into an input_text part, headed
+                // by the file name so the model knows what it's reading.
+                match std::str::from_utf8(data) {
+                    Ok(text) => json!({
+                        "type": "input_text",
+                        "text": format!(
+                            "--- {} ({mime_type}) ---\n{text}",
+                            if file_name.is_empty() { "attached file" } else { file_name },
+                        ),
+                    }),
+                    Err(_) => json!({
+                        "type": "input_text",
+                        "text": format!(
+                            "[attachment {} claims {mime_type} but is not valid UTF-8]",
+                            if file_name.is_empty() { "(unnamed)" } else { file_name },
+                        ),
+                    }),
+                }
             } else if mime_type == "application/pdf" && !in_tool_result {
                 let url = format!("data:{mime_type};base64,{}", BASE64_STANDARD.encode(data));
                 json!({
@@ -119,13 +138,33 @@ fn part_content(p: &Part, in_tool_result: bool) -> Value {
     }
 }
 
+/// A forgotten blob's payload is blanked in place (see agent-core's
+/// blob_forget); skip those when rendering.
+fn blob_is_blank(p: &Part) -> bool {
+    matches!(p, Part::Blob { data, .. } if data.is_empty())
+}
+
+/// Blobs that nest inside a function_call_output (text + images). PDFs
+/// don't — they ride as a sibling user message right after it. Same
+/// policy as the Anthropic adapter, so tool behavior is
+/// provider-independent.
+fn inlines_in_tool_result(p: &Part) -> bool {
+    match p {
+        Part::Text(_) => true,
+        Part::Blob { mime_type, .. } => {
+            mime_type.starts_with("image/") || Part::is_texty(mime_type)
+        }
+    }
+}
+
 /// A user/system input message item. Single-text messages use the
 /// plain-string content form; anything richer becomes a part array.
 pub(crate) fn input_message(role: &str, parts: &[Part]) -> Value {
     if let [Part::Text(t)] = parts {
         return json!({ "role": role, "content": t });
     }
-    let content: Vec<Value> = parts.iter().map(|p| part_content(p, false)).collect();
+    let content: Vec<Value> =
+        parts.iter().filter(|p| !blob_is_blank(p)).map(|p| part_content(p, false)).collect();
     json!({ "role": role, "content": content })
 }
 
@@ -163,11 +202,18 @@ fn conv_to_openai(conv: &[Turn]) -> Vec<Value> {
                 }
             }
             Turn::Tool { call_id, content, blobs } => {
-                let output = if blobs.is_empty() {
+                // function_call_output content accepts text + images.
+                // PDFs ride as a sibling user message right after it
+                // (the result text carries the blob:// id tying them
+                // together).
+                let live: Vec<&Part> = blobs.iter().filter(|b| !blob_is_blank(b)).collect();
+                let (inline, siblings): (Vec<&&Part>, Vec<&&Part>) =
+                    live.iter().partition(|b| inlines_in_tool_result(b));
+                let output = if inline.is_empty() {
                     json!(content)
                 } else {
                     let mut parts = vec![json!({ "type": "input_text", "text": content })];
-                    parts.extend(blobs.iter().map(|b| part_content(b, true)));
+                    parts.extend(inline.iter().map(|b| part_content(b, true)));
                     Value::Array(parts)
                 };
                 items.push(json!({
@@ -175,6 +221,11 @@ fn conv_to_openai(conv: &[Turn]) -> Vec<Value> {
                     "call_id": call_id,
                     "output": output,
                 }));
+                if !siblings.is_empty() {
+                    let content: Vec<Value> =
+                        siblings.iter().map(|b| part_content(b, false)).collect();
+                    items.push(json!({ "role": "user", "content": content }));
+                }
             }
         }
     }
@@ -297,6 +348,55 @@ mod tests {
         let out = items[4]["output"].as_array().unwrap();
         assert_eq!(out[0]["type"], "input_text");
         assert_eq!(out[1]["type"], "input_image");
+    }
+
+    #[test]
+    fn tool_result_pdfs_ride_as_sibling_user_message() {
+        let conv = vec![
+            Turn::user_text("go"),
+            Turn::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall { id: "c1".into(), name: "t".into(), args_json: "{}".into() }],
+                vendor: None,
+            },
+            Turn::Tool {
+                call_id: "c1".into(),
+                content: "{\"ok\":true}".into(),
+                blobs: vec![
+                    Part::Blob {
+                        mime_type: "application/pdf".into(),
+                        file_name: "x.pdf".into(),
+                        data: vec![9],
+                    },
+                    // Forgotten (blanked) blobs are dropped entirely.
+                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
+                ],
+            },
+        ];
+        let items = conv_to_openai(&conv);
+        // No inline blobs → plain-string output, then the sibling.
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["output"], "{\"ok\":true}");
+        assert_eq!(items[3]["role"], "user");
+        let content = items[3]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "input_file");
+        assert_eq!(content[0]["filename"], "x.pdf");
+    }
+
+    #[test]
+    fn text_blobs_decode_into_headed_input_text() {
+        let conv = vec![Turn::User(vec![Part::Blob {
+            mime_type: "text/csv".into(),
+            file_name: "d.csv".into(),
+            data: b"a,b\n1,2".to_vec(),
+        }])];
+        let items = conv_to_openai(&conv);
+        let content = items[0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("--- d.csv (text/csv) ---\n"));
+        assert!(text.ends_with("a,b\n1,2"));
     }
 
     #[test]

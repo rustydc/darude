@@ -78,10 +78,12 @@ rather than guessing or pretending.
 - Capabilities are named by `cap://N` ids. When a tool argument asks for a \
 cap-ref, pass one of those ids. A tool result may hand back a new capability \
 with its own id that you can use on later turns.
-- Binary payloads (images, PDFs) are named by `blob://N` ids: a tool result \
-or message attachment that carries one states its id. Pass that id string \
-wherever a tool parameter takes a blob — never try to reproduce the bytes \
-yourself.
+- Binary payloads (images, PDFs, files) are named by `blob://N` ids: a tool \
+result or message attachment that carries one states its id. Pass that id \
+string wherever a tool parameter takes a blob — never try to reproduce the \
+bytes yourself. If you have blob_view/blob_forget tools: blob_view shows you \
+a blob you can't currently see (or reads slices of a text file), and \
+blob_forget drops one you're done with to save context.
 - If you have a code-execution tool, it runs a short script in a sandbox and \
 lets you forward other capabilities in so the script can call them. Use it to \
 compose several capability calls into one step; for a single simple action, \
@@ -150,9 +152,30 @@ pub enum Part {
 
 impl Part {
     /// True if a provider can actually show this blob to a model:
-    /// images become vision blocks, PDFs become document blocks.
+    /// images become vision blocks, PDFs become document blocks, and
+    /// text decodes straight into the context.
     pub fn is_supported_blob(mime_type: &str) -> bool {
-        mime_type.starts_with("image/") || mime_type == "application/pdf"
+        mime_type.starts_with("image/")
+            || mime_type == "application/pdf"
+            || Part::is_texty(mime_type)
+    }
+
+    /// MIME types whose payload is text the model reads directly (no
+    /// vision block). Browsers report empty/unknown types for half of
+    /// real text files, so callers should also fall back to a UTF-8
+    /// sniff and normalize to text/plain.
+    pub fn is_texty(mime_type: &str) -> bool {
+        mime_type.starts_with("text/")
+            || matches!(
+                mime_type,
+                "application/json"
+                    | "application/xml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+                    | "application/javascript"
+                    | "application/csv"
+            )
     }
 }
 
@@ -315,6 +338,31 @@ pub struct AgentOutput {
     pub steps: Vec<StepRecord>,
 }
 
+/// A loop-internal tool: handled in-process by the loop itself, not
+/// dispatched through a capability. None of these touch anything
+/// outside data that already crossed the membrane through an audited
+/// call, so they carry no audit story of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    /// Look at a registered blob (attach image/PDF, return text).
+    BlobView,
+    /// Drop a blob from context replay.
+    BlobForget,
+    /// Lazy mode: lower a pending capability's methods into the tool
+    /// list for the rest of this loop.
+    Expand,
+}
+
+/// Where a blob's bytes sit in the conversation. Forgetting blanks the
+/// payload in place, so recorded indices never shift.
+#[derive(Debug, Clone, Copy)]
+enum BlobLoc {
+    /// `parts[part]` of the user turn at `conversation[turn]`.
+    UserPart { turn: usize, part: usize },
+    /// `blobs[blob]` of the tool turn at `conversation[turn]`.
+    ToolBlob { turn: usize, blob: usize },
+}
+
 struct CapEntry {
     hook: Box<dyn ClientHook>,
     interface_id: u64,
@@ -339,6 +387,20 @@ struct AgentState {
     /// tool param. Bytes stay here; the model only handles the id.
     blob_registry: HashMap<String, Part>,
     next_blob_id: u32,
+    /// Where each blob's bytes sit in the conversation, so blob_forget
+    /// can strip them from replay (payloads are blanked in place —
+    /// indices stay valid).
+    blob_locations: HashMap<String, Vec<BlobLoc>>,
+    /// Refs the model explicitly forgot — kept so a later use gets a
+    /// "you forgot this" error instead of a confusing unknown-ref one.
+    forgotten_blobs: HashSet<String>,
+    /// Loop-internal tools (blob_view / blob_forget / expand): handled
+    /// in-process, never dispatched through a cap. Checked before the
+    /// cap registry at dispatch.
+    builtins: HashMap<String, Builtin>,
+    /// Lazy mode: per-handle tool sets not yet shown to the model.
+    /// `expand(handle)` moves an entry into `registry` + `tools`.
+    pending_tools: HashMap<String, Vec<(String, String, MethodInfo, ToolDef)>>,
     /// Tool defs (neutral); grows as new caps surface in results.
     tools: Vec<ToolDef>,
     /// Shared handle allocation — same rule the Grist/Monty surfaces use,
@@ -364,6 +426,10 @@ impl AgentState {
             cap_registry: HashMap::new(),
             blob_registry: HashMap::new(),
             next_blob_id: 1,
+            blob_locations: HashMap::new(),
+            forgotten_blobs: HashSet::new(),
+            builtins: HashMap::new(),
+            pending_tools: HashMap::new(),
             tools: Vec::new(),
             handles: HandleAllocator::new(),
             next_cap_id: 1,
@@ -392,6 +458,13 @@ pub struct AgentInput {
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
     pub max_steps: u32,
+    /// Pre-registered blobs (id, payload): conversation attachments the
+    /// caller replays by reference instead of re-inlining bytes.
+    pub seed_blobs: Vec<(String, Part)>,
+    /// Tool-count threshold above which cap methods lower lazily
+    /// (behind `expand`). `DEFAULT_LAZY_TOOL_THRESHOLD` from the wire;
+    /// tests override directly.
+    pub lazy_tool_threshold: usize,
 }
 
 /// Run the agent loop against `client` and return its outcome. The
@@ -406,19 +479,65 @@ pub async fn run_agent(
     sink: Option<text_writer::Client>,
     events: Option<agent_event_sink::Client>,
 ) -> AgentOutput {
-    let AgentInput { messages, tools, model, temperature, max_output_tokens, max_steps } = input;
+    let AgentInput {
+        messages,
+        tools,
+        model,
+        temperature,
+        max_output_tokens,
+        max_steps,
+        seed_blobs,
+        lazy_tool_threshold,
+    } = input;
     let mut st = AgentState::new();
     st.max_steps = if max_steps > 0 { max_steps } else { DEFAULT_MAX_STEPS };
     st.model = model;
     st.temperature = temperature;
     st.max_output_tokens = max_output_tokens;
 
+    // Pre-registered blobs: attachments the caller replays by
+    // reference (their ids are stated inline in the message text).
+    for (id, part) in seed_blobs {
+        st.blob_registry.insert(id, part);
+    }
+
+    // Register every cap; commit the lowered tools eagerly while the
+    // total stays under the lazy threshold, else park them behind
+    // `expand` so a big grant set doesn't flood every model call with
+    // schemas it won't use.
+    let mut staged: Vec<(String, String, Vec<(String, MethodInfo, ToolDef)>)> = Vec::new();
     for t in tools {
         if let Err(e) = st.cache.load(&t.schema) {
             st.error_text = format!("load schema failed: {e}");
             return st.into_output();
         }
-        register_cap(&mut st, t.hook, t.interface_id, &t.label, t.schema);
+        let (cap_id, handle, additions) =
+            register_cap_entry(&mut st, t.hook, t.interface_id, &t.label, t.schema);
+        staged.push((cap_id, handle, additions));
+    }
+    let total_tools: usize = staged.iter().map(|(_, _, a)| a.len()).sum();
+    let lazy = total_tools > lazy_tool_threshold;
+    let mut handles_by_cap: HashMap<String, String> = HashMap::new();
+    for (cap_id, handle, additions) in staged {
+        handles_by_cap.insert(cap_id.clone(), handle.clone());
+        if lazy {
+            let entries = additions
+                .into_iter()
+                .map(|(name, m, def)| (name, cap_id.clone(), m, def))
+                .collect();
+            st.pending_tools.insert(handle, entries);
+        } else {
+            commit_tools(&mut st, &cap_id, additions);
+        }
+    }
+    if lazy {
+        add_builtin(&mut st, Builtin::Expand);
+    }
+    // The blob tools ride along whenever the model can hold blobs at
+    // all (any tool could return one; seeds may already exist).
+    if !st.tools.is_empty() || !st.pending_tools.is_empty() || !st.blob_registry.is_empty() {
+        add_builtin(&mut st, Builtin::BlobView);
+        add_builtin(&mut st, Builtin::BlobForget);
     }
 
     // Base operating manual first: teach the model the capability model
@@ -437,11 +556,23 @@ pub async fn run_agent(
         for (id, entry) in entries {
             let iface = interface_label(&st.cache, entry.interface_id);
             let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };
-            lines.push(format!("  {id} — {lbl} ({iface})"));
+            if lazy {
+                let handle = handles_by_cap.get(id).cloned().unwrap_or_default();
+                lines.push(format!("  {id} — {lbl} ({iface}); tools under handle \"{handle}\""));
+            } else {
+                lines.push(format!("  {id} — {lbl} ({iface})"));
+            }
         }
         lines.push(
             "Use these ids when a tool's parameter description asks for a cap-ref.".to_string(),
         );
+        if lazy {
+            lines.push(
+                "Tool definitions are loaded on demand: call expand(handle) with one of the \
+                 handles above to get that capability's tools for the rest of this task."
+                    .to_string(),
+            );
+        }
         st.conversation.push(Turn::System(lines.join("\n")));
     }
 
@@ -457,13 +588,33 @@ pub async fn run_agent(
                 // Register each attachment as a blob-ref and tell the
                 // model its id, so an attached file can be passed into
                 // a Blob-typed tool param ("add this photo to my
-                // library") without round-tripping bytes.
+                // library") without round-tripping bytes. Big text
+                // files stay ref-only (the user wants them worked ON,
+                // not read whole into context); everything else
+                // inlines eagerly, with its location tracked so
+                // blob_forget can strip it later.
+                let turn_idx = st.conversation.len();
                 let mut parts = m.parts;
                 let mut notes = Vec::new();
-                for p in &parts {
-                    if let Part::Blob { mime_type, file_name, .. } = p {
-                        let id = register_blob(&mut st, p.clone());
-                        let label = if file_name.is_empty() { mime_type } else { file_name };
+                for (pi, p) in parts.iter_mut().enumerate() {
+                    let Part::Blob { mime_type, file_name, data } = p else { continue };
+                    let (mime, label, size) = (
+                        mime_type.clone(),
+                        if file_name.is_empty() { mime_type.clone() } else { file_name.clone() },
+                        data.len(),
+                    );
+                    let id = register_blob(&mut st, p.clone());
+                    if Part::is_texty(&mime) && size > TEXT_INLINE_BYTES {
+                        *p = Part::Text(format!(
+                            "[attached file {label} ({size} bytes, {mime}) is {id} — call \
+                             blob_view(\"{id}\") to read slices of it, or pass the id where \
+                             a tool parameter takes a blob]"
+                        ));
+                    } else {
+                        st.blob_locations
+                            .entry(id.clone())
+                            .or_default()
+                            .push(BlobLoc::UserPart { turn: turn_idx, part: pi });
                         notes.push(format!(
                             "(the attached file {label} is {id}; pass that id where a tool \
                              parameter takes a blob)"
@@ -490,7 +641,17 @@ async fn run_loop(
     events: Option<&agent_event_sink::Client>,
 ) {
     let mut step = 1u32;
+    let mut iterations = 0u32;
+    // Turns that only introspect (expand / blob_view / blob_forget)
+    // don't count against maxSteps, but a hard iteration cap keeps a
+    // pathological expand-forever model bounded.
+    let iteration_cap = st.max_steps.saturating_mul(2).saturating_add(8);
     while step <= st.max_steps {
+        iterations += 1;
+        if iterations > iteration_cap {
+            st.error_text = format!("exceeded iteration cap ({iteration_cap})");
+            return;
+        }
         // Borrows of `st` here end at the `.await`, before we mutate it.
         let turn = match client
             .step(&st.conversation, &st.tools, &st.model, st.temperature, st.max_output_tokens, sink)
@@ -523,15 +684,54 @@ async fn run_loop(
             return;
         }
 
-        // Dispatch every tool call from this turn concurrently:
-        // prepare each against the current state (so registry/schema
-        // lookups see the same snapshot the model did), launch the
-        // cap calls together, then marshal each result back as it
-        // completes. The prepared futures own everything they touch,
-        // which is what lets us keep mutating `st` between
-        // completions (result marshaling can register new caps).
+        let mut results: Vec<Option<(Value, Vec<(String, Part)>)>> =
+            (0..turn.tool_calls.len()).map(|_| None).collect();
+
+        // Pass 1 — loop-internal tools, serially (they mutate the
+        // loop's own state: registries, pending tools, conversation).
+        for (i, call) in turn.tool_calls.iter().enumerate() {
+            let Some(kind) = st.builtins.get(&call.name).copied() else { continue };
+            send_tool_event(
+                events,
+                &call.id,
+                &call.name,
+                llm_chat_v1::ToolEventPhase::Started,
+                &call.args_json,
+                "",
+                false,
+                &[],
+            )
+            .await;
+            let args: Value = serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
+            let (result_json, blobs) = run_builtin(st, kind, &args);
+            let is_error = result_json.get("error").is_some();
+            let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
+            send_tool_event(
+                events,
+                &call.id,
+                &call.name,
+                llm_chat_v1::ToolEventPhase::Finished,
+                "",
+                &result_json.to_string(),
+                is_error,
+                &parts,
+            )
+            .await;
+            results[i] = Some((result_json, blobs));
+        }
+
+        // Pass 2 — cap-backed tools, concurrently: prepare each
+        // against the current state (so registry/schema lookups see
+        // the same snapshot the model did), launch the cap calls
+        // together, then marshal each result back as it completes.
+        // The prepared futures own everything they touch, which is
+        // what lets us keep mutating `st` between completions (result
+        // marshaling can register new caps).
         let mut futs = futures::stream::FuturesUnordered::new();
         for (i, call) in turn.tool_calls.iter().enumerate() {
+            if results[i].is_some() {
+                continue; // handled as a builtin
+            }
             let args_json: Value =
                 serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
             let prepared = prepare_dispatch(st, &call.name, &args_json);
@@ -558,16 +758,15 @@ async fn run_loop(
                 (i, outcome)
             });
         }
-        let mut results: Vec<Option<(Value, Vec<Part>)>> =
-            (0..turn.tool_calls.len()).map(|_| None).collect();
         while let Some((i, outcome)) = futs.next().await {
             let call = &turn.tool_calls[i];
-            let mut blobs: Vec<Part> = Vec::new();
+            let mut blobs: Vec<(String, Part)> = Vec::new();
             let result_json = match outcome {
                 Ok(v) => result_to_json(v, st, &mut blobs),
                 Err(e) => e,
             };
             let is_error = result_json.get("error").is_some();
+            let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
             send_tool_event(
                 events,
                 &call.id,
@@ -576,7 +775,7 @@ async fn run_loop(
                 "",
                 &result_json.to_string(),
                 is_error,
-                &blobs,
+                &parts,
             )
             .await;
             results[i] = Some((result_json, blobs));
@@ -584,11 +783,22 @@ async fn run_loop(
         drop(futs);
 
         // Record steps + feed results back in the model's call order,
-        // regardless of completion order.
+        // regardless of completion order. The blob locations are
+        // recorded against the turn index each Tool turn lands at, so
+        // blob_forget can blank the payload in place later.
         for (i, call) in turn.tool_calls.iter().enumerate() {
             let (result_json, blobs) = results[i]
                 .take()
                 .unwrap_or_else(|| (json!({ "error": "dispatch produced no result" }), Vec::new()));
+            let turn_idx = st.conversation.len();
+            let mut parts: Vec<Part> = Vec::with_capacity(blobs.len());
+            for (bi, (id, part)) in blobs.into_iter().enumerate() {
+                st.blob_locations
+                    .entry(id)
+                    .or_default()
+                    .push(BlobLoc::ToolBlob { turn: turn_idx, blob: bi });
+                parts.push(part);
+            }
             st.steps.push(StepRecord {
                 kind: StepKind::ToolResult,
                 text: result_json.to_string(),
@@ -596,16 +806,21 @@ async fn run_loop(
                 tool_args: call.args_json.clone(),
                 input_tokens: 0,
                 output_tokens: 0,
-                blobs: blobs.clone(),
+                blobs: parts.clone(),
             });
             st.conversation.push(Turn::Tool {
                 call_id: call.id.clone(),
                 content: result_json.to_string(),
-                blobs,
+                blobs: parts,
             });
         }
 
-        step += 1;
+        // Pure-introspection turns don't consume an action step.
+        let all_builtin =
+            turn.tool_calls.iter().all(|c| st.builtins.contains_key(&c.name));
+        if !all_builtin {
+            step += 1;
+        }
     }
 
     if st.final_text.is_empty() && st.error_text.is_empty() {
@@ -747,27 +962,28 @@ async fn execute_dispatch(p: PreparedDispatch) -> Result<IValue, Value> {
 
 // -- cap registry --------------------------------------------------
 
-/// Register a cap: mint a cap-ref id, lower its interface's methods to
-/// tools (so the model can call them), and record dispatch entries.
-/// Returns the cap-ref id the model uses to refer to this cap later.
-fn register_cap(
+/// Register a cap's registry entry and compute — but do NOT commit —
+/// its lowered tools. Returns (cap-ref id, tool handle, additions);
+/// the caller either commits them (eager) or parks them in
+/// `pending_tools` for `expand` (lazy).
+fn register_cap_entry(
     st: &mut AgentState,
     hook: Box<dyn ClientHook>,
     interface_id: u64,
     label: &str,
     schema_bytes: Vec<u8>,
-) -> String {
+) -> (String, String, Vec<(String, MethodInfo, ToolDef)>) {
     let cap_id = format!("{CAP_REF_PREFIX}{}", st.next_cap_id);
     st.next_cap_id += 1;
 
+    let mut handle = String::new();
+    let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
     if let Ok(info) = st.cache.interface(interface_id) {
         // Shared handle allocation (same as Grist/Monty): the offer label,
         // else the interface name; collisions qualified by interface.
-        let prefix = st
+        handle = st
             .handles
             .assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
-
-        let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
         for m in &info.methods {
             let (Some(param), Some(result)) = (
                 st.cache.struct_schema(m.param_type_id),
@@ -775,13 +991,9 @@ fn register_cap(
             ) else {
                 continue;
             };
-            if let Ok(Some(def)) = lower_method(&prefix, &m.name, param, result) {
+            if let Ok(Some(def)) = lower_method(&handle, &m.name, param, result) {
                 additions.push((def.name.clone(), m.clone(), def));
             }
-        }
-        for (tool_name, method, def) in additions {
-            st.registry.insert(tool_name, (cap_id.clone(), method));
-            st.tools.push(def);
         }
     }
 
@@ -789,6 +1001,29 @@ fn register_cap(
         cap_id.clone(),
         CapEntry { hook, interface_id, label: label.to_string(), schema: schema_bytes },
     );
+    (cap_id, handle, additions)
+}
+
+/// Commit lowered tools: the model can call them from the next step.
+fn commit_tools(st: &mut AgentState, cap_id: &str, additions: Vec<(String, MethodInfo, ToolDef)>) {
+    for (tool_name, method, def) in additions {
+        st.registry.insert(tool_name, (cap_id.to_string(), method));
+        st.tools.push(def);
+    }
+}
+
+/// Register a cap eagerly: entry + tools in one go. Used for caps that
+/// surface mid-loop from tool results (the model asked for those — no
+/// point making it expand them too).
+fn register_cap(
+    st: &mut AgentState,
+    hook: Box<dyn ClientHook>,
+    interface_id: u64,
+    label: &str,
+    schema_bytes: Vec<u8>,
+) -> String {
+    let (cap_id, _handle, additions) = register_cap_entry(st, hook, interface_id, label, schema_bytes);
+    commit_tools(st, &cap_id, additions);
     cap_id
 }
 
@@ -799,6 +1034,225 @@ fn register_blob(st: &mut AgentState, blob: Part) -> String {
     st.next_blob_id += 1;
     st.blob_registry.insert(id.clone(), blob);
     id
+}
+
+// -- loop-internal tools --------------------------------------------
+
+/// Add one loop-internal tool: its def joins the model's tool list and
+/// its name routes to `run_builtin` at dispatch.
+fn add_builtin(st: &mut AgentState, kind: Builtin) {
+    let (name, description, parameters) = match kind {
+        Builtin::BlobView => (
+            "blob_view",
+            "Look at a binary or text payload by its blob:// id. Images and PDFs are \
+             attached to the result so you can see them; text files return their \
+             contents (use offset/limit for large ones). Use this for blobs that were \
+             not shown to you directly — large text attachments, older attachments \
+             replayed by reference, oversized tool results.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "The blob:// id to view" },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Text only: byte offset to start reading from (default 0)",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Text only: max bytes to return (default 32768)",
+                    },
+                },
+                "required": ["ref"],
+            }),
+        ),
+        Builtin::BlobForget => (
+            "blob_forget",
+            "Drop a blob:// payload you no longer need from your context: its bytes \
+             stop being replayed to you (freeing budget) and the reference becomes \
+             unusable. Use after you've extracted what you need from an image or file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "The blob:// id to forget" },
+                },
+                "required": ["ref"],
+            }),
+        ),
+        Builtin::Expand => (
+            "expand",
+            "Load a capability's tool definitions for the rest of this task. The \
+             capabilities you hold are listed with their handles; call this with a \
+             handle to get that capability's tools.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "The capability handle to expand (see the cap list)",
+                    },
+                },
+                "required": ["handle"],
+            }),
+        ),
+    };
+    st.builtins.insert(name.to_string(), kind);
+    st.tools.push(ToolDef {
+        name: name.to_string(),
+        description: description.to_string(),
+        parameters,
+    });
+}
+
+/// Execute one loop-internal tool. Returns the result JSON plus any
+/// (id, payload) blobs to attach to the tool result.
+fn run_builtin(st: &mut AgentState, kind: Builtin, args: &Value) -> (Value, Vec<(String, Part)>) {
+    match kind {
+        Builtin::BlobView => builtin_blob_view(st, args),
+        Builtin::BlobForget => (builtin_blob_forget(st, args), Vec::new()),
+        Builtin::Expand => (builtin_expand(st, args), Vec::new()),
+    }
+}
+
+fn builtin_blob_view(st: &mut AgentState, args: &Value) -> (Value, Vec<(String, Part)>) {
+    let Some(refstr) = args.get("ref").and_then(Value::as_str) else {
+        return (json!({ "error": "blob_view needs a `ref` (a blob:// id)" }), Vec::new());
+    };
+    if st.forgotten_blobs.contains(refstr) {
+        return (
+            (json!({ "error": format!("{refstr} was forgotten via blob_forget") })),
+            Vec::new(),
+        );
+    }
+    let Some(part) = st.blob_registry.get(refstr).cloned() else {
+        return (json!({ "error": format!("unknown blob ref {refstr}") }), Vec::new());
+    };
+    let Part::Blob { mime_type, file_name, data } = &part else {
+        return (json!({ "error": format!("{refstr} is not a blob") }), Vec::new());
+    };
+    let mime = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+
+    // Text: decode and return a byte window straight in the result.
+    if Part::is_texty(&mime) {
+        let Ok(text) = std::str::from_utf8(data) else {
+            return (
+                json!({ "error": format!("{refstr} claims {mime} but is not valid UTF-8") }),
+                Vec::new(),
+            );
+        };
+        let total = text.len();
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|l| l as usize)
+            .unwrap_or(TEXT_VIEW_DEFAULT_LIMIT);
+        let start = floor_char_boundary(text, offset.min(total));
+        let end = floor_char_boundary(text, start.saturating_add(limit).min(total));
+        return (
+            json!({
+                "blobRef": refstr,
+                "fileName": file_name,
+                "mimeType": mime_type,
+                "totalBytes": total,
+                "offset": start,
+                "text": &text[start..end],
+                "truncated": end < total,
+            }),
+            Vec::new(),
+        );
+    }
+
+    // Images / PDFs: attach so the model can see them.
+    if mime.starts_with("image/") || mime == "application/pdf" {
+        if data.len() > MAX_TOOL_BLOB_BYTES {
+            return (
+                json!({ "error": format!(
+                    "{refstr} is {} bytes — too large to show; fetch a smaller version",
+                    data.len()
+                ) }),
+                Vec::new(),
+            );
+        }
+        return (
+            json!(format!("{refstr} is attached to this result — you can see it now")),
+            vec![(refstr.to_string(), part.clone())],
+        );
+    }
+
+    (
+        json!({ "error": format!(
+            "{refstr} is {mime}, which can't be shown; it can still be passed where a \
+             tool parameter takes a blob"
+        ) }),
+        Vec::new(),
+    )
+}
+
+/// Largest index ≤ `i` that is a char boundary of `s`.
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn builtin_blob_forget(st: &mut AgentState, args: &Value) -> Value {
+    let Some(refstr) = args.get("ref").and_then(Value::as_str) else {
+        return json!({ "error": "blob_forget needs a `ref` (a blob:// id)" });
+    };
+    if st.forgotten_blobs.contains(refstr) {
+        return json!({ "forgotten": refstr, "note": "was already forgotten" });
+    }
+    if st.blob_registry.remove(refstr).is_none() {
+        return json!({ "error": format!("unknown blob ref {refstr}") });
+    }
+    st.forgotten_blobs.insert(refstr.to_string());
+    // Blank the payload wherever it sits in the conversation, so it
+    // stops being replayed to the model from the next step on.
+    for loc in st.blob_locations.remove(refstr).unwrap_or_default() {
+        match loc {
+            BlobLoc::UserPart { turn, part } => {
+                if let Some(Turn::User(parts)) = st.conversation.get_mut(turn) {
+                    if let Some(p) = parts.get_mut(part) {
+                        *p = Part::Text(format!("[attachment {refstr} removed from view]"));
+                    }
+                }
+            }
+            BlobLoc::ToolBlob { turn, blob } => {
+                if let Some(Turn::Tool { blobs, .. }) = st.conversation.get_mut(turn) {
+                    if let Some(Part::Blob { data, .. }) = blobs.get_mut(blob) {
+                        data.clear();
+                    }
+                }
+            }
+        }
+    }
+    json!({ "forgotten": refstr })
+}
+
+fn builtin_expand(st: &mut AgentState, args: &Value) -> Value {
+    let Some(handle) = args.get("handle").and_then(Value::as_str) else {
+        return json!({ "error": "expand needs a `handle` (see the capability list)" });
+    };
+    if let Some(entries) = st.pending_tools.remove(handle) {
+        let listed: Vec<Value> = entries
+            .iter()
+            .map(|(name, _, _, def)| json!({ "name": name, "description": def.description }))
+            .collect();
+        for (name, cap_id, method, def) in entries {
+            st.registry.insert(name, (cap_id, method));
+            st.tools.push(def);
+        }
+        return json!({ "expanded": handle, "tools": listed });
+    }
+    // Already expanded? Report idempotently rather than erroring.
+    let prefix = format!("{handle}_");
+    if st.registry.keys().any(|k| k.starts_with(&prefix)) {
+        return json!({ "expanded": handle, "note": "already expanded" });
+    }
+    let available: Vec<&String> = st.pending_tools.keys().collect();
+    json!({ "error": format!("unknown handle {handle:?}; unexpanded handles: {available:?}") })
 }
 
 // -- tool-def lowering (neutral) -----------------------------------
@@ -1036,13 +1490,30 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
 /// similarly bounded; past this, tell the model to fetch smaller.
 const MAX_TOOL_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
+/// Text blobs at or under this decode straight into the context (a
+/// small JSON snippet isn't worth a blob_view round trip); larger ones
+/// stay ref-only until the model reads slices via blob_view.
+const TEXT_INLINE_BYTES: usize = 32 * 1024;
+
+/// Default byte window one blob_view returns for a text blob when the
+/// model doesn't pass its own limit.
+const TEXT_VIEW_DEFAULT_LIMIT: usize = 32 * 1024;
+
+/// When the caps' lowered tool defs exceed this many tools, switch to
+/// lazy mode: the model sees the cap handles (in the preamble) plus an
+/// `expand` tool, and methods are lowered on demand. At or below it,
+/// everything inlines up front (an expand round trip costs more than
+/// the schemas save).
+const DEFAULT_LAZY_TOOL_THRESHOLD: usize = 24;
+
 /// Marshal a result `Value` to JSON, registering any caps it carries
 /// (so they become callable tools + cap-ref strings). Binary payloads
 /// carried as the platform-shared `Blob` struct (schemas/blob.capnp —
 /// photoprism `getThumbnail`, web-fetch's binary responses, ...) are
-/// pulled out into `blobs` so the provider can attach them to the tool
-/// result as vision/document blocks; the JSON keeps a placeholder note.
-fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Value {
+/// pulled out into `blobs` (with their minted blob-ref ids) so the
+/// provider can attach them to the tool result as vision/document
+/// blocks; the JSON keeps a placeholder note naming the id.
+fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<(String, Part)>) -> Value {
     match v {
         IValue::Null => Value::Null,
         IValue::Bool(b) => json!(b),
@@ -1090,7 +1561,7 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<Part>) -> Valu
 fn try_extract_blob(
     fields: &[(String, IValue)],
     st: &mut AgentState,
-    blobs: &mut Vec<Part>,
+    blobs: &mut Vec<(String, Part)>,
 ) -> Option<Value> {
     if fields.len() != 3 {
         return None;
@@ -1112,7 +1583,39 @@ fn try_extract_blob(
         return Some(Value::Null);
     }
     let mime_norm = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let part = Part::Blob { mime_type: mime_norm.clone(), file_name: name, data: data.clone() };
+    let part =
+        Part::Blob { mime_type: mime_norm.clone(), file_name: name.clone(), data: data.clone() };
+
+    // Text decodes straight into the result JSON (small) or stays
+    // ref-only for blob_view slicing (large) — no vision block needed.
+    if Part::is_texty(&mime_norm) {
+        let id = register_blob(st, part);
+        return Some(match std::str::from_utf8(data) {
+            Ok(text) if text.len() <= TEXT_INLINE_BYTES => json!({
+                "blobRef": id,
+                "fileName": name,
+                "mimeType": mime,
+                "text": text,
+            }),
+            Ok(text) => json!({
+                "blobRef": id,
+                "fileName": name,
+                "mimeType": mime,
+                "totalBytes": text.len(),
+                "note": format!(
+                    "text too large to inline — call blob_view(\"{id}\", offset, limit) \
+                     to read slices"
+                ),
+            }),
+            Err(_) => json!({
+                "blobRef": id,
+                "fileName": name,
+                "mimeType": mime,
+                "note": "claims a text type but is not valid UTF-8",
+            }),
+        });
+    }
+
     if !Part::is_supported_blob(&mime_norm) {
         // Not viewable, but still forwardable by reference.
         let id = register_blob(st, part);
@@ -1131,8 +1634,8 @@ fn try_extract_blob(
             data.len()
         )));
     }
-    blobs.push(part.clone());
-    let id = register_blob(st, part);
+    let id = register_blob(st, part.clone());
+    blobs.push((id.clone(), part));
     Some(json!(format!(
         "<{id}: {} bytes of {mime}, attached to this tool result — you can see it; pass \
          \"{id}\" where a tool parameter takes a blob>",
@@ -1255,6 +1758,22 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
             hook: cap.into_client_hook(),
         });
     }
+    let mut seed_blobs = Vec::new();
+    for sb in req.get_blobs()?.iter() {
+        let b = sb.get_blob()?;
+        let data = b.get_data()?.to_vec();
+        if data.is_empty() {
+            continue;
+        }
+        seed_blobs.push((
+            sb.get_id()?.to_str()?.to_string(),
+            Part::Blob {
+                mime_type: b.get_mime_type()?.to_str()?.to_string(),
+                file_name: b.get_file_name()?.to_str()?.to_string(),
+                data,
+            },
+        ));
+    }
     let temp = req.get_temperature();
     let max_out = req.get_max_output_tokens();
     Ok(AgentInput {
@@ -1264,6 +1783,8 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
         temperature: if temp.is_nan() { None } else { Some(temp) },
         max_output_tokens: (max_out != 0).then_some(max_out),
         max_steps: req.get_max_steps(),
+        seed_blobs,
+        lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
     })
 }
 
@@ -1376,6 +1897,8 @@ mod tests {
             temperature: None,
             max_output_tokens: None,
             max_steps,
+            seed_blobs: vec![],
+            lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
         }
     }
 
@@ -1394,7 +1917,10 @@ mod tests {
         assert!(ph.as_str().unwrap().contains("attached"), "{ph}");
         assert!(ph.as_str().unwrap().contains("blob://1"), "{ph}");
         assert_eq!(blobs.len(), 1);
-        assert!(matches!(&blobs[0], Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
+        assert_eq!(blobs[0].0, "blob://1");
+        assert!(
+            matches!(&blobs[0].1, Part::Blob { mime_type, .. } if mime_type == "image/jpeg")
+        );
         assert!(matches!(
             st.blob_registry.get("blob://1"),
             Some(Part::Blob { data, .. }) if data == &vec![1, 2, 3]

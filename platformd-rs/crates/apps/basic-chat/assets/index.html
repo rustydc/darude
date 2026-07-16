@@ -252,7 +252,7 @@
   <div id="pending"></div>
   <div class="row">
     <button id="attachBtn" title="attach an image or PDF">📎</button>
-    <input id="fileInput" type="file" accept="image/*,application/pdf" multiple hidden />
+    <input id="fileInput" type="file" multiple hidden />
     <textarea id="input" placeholder="message..." rows="1"></textarea>
     <button id="send">send</button>
   </div>
@@ -742,11 +742,26 @@
     });
   }
 
+  // Types the server accepts (see validate_attachments): images, PDFs,
+  // and text. Files the browser can't type (empty/octet-stream) are
+  // sent anyway — the server sniffs them for UTF-8 and relabels
+  // text/plain, or rejects with a clear error.
+  function typeAccepted(type) {
+    return (
+      type.startsWith("image/") ||
+      type === "application/pdf" ||
+      type.startsWith("text/") ||
+      ["application/json", "application/xml", "application/yaml",
+       "application/toml", "application/javascript", "application/csv",
+       "", "application/octet-stream"].includes(type)
+    );
+  }
+
   function addFiles(files) {
     for (const f of files) {
       const type = f.type || "";
-      if (!(type.startsWith("image/") || type === "application/pdf")) {
-        err.textContent = `unsupported file type: ${type || f.name} (images and PDFs only)`;
+      if (!typeAccepted(type)) {
+        err.textContent = `unsupported file type: ${type || f.name} (images, PDFs, and text files only)`;
         continue;
       }
       if (f.size > MAX_ATTACHMENT_BYTES) {
