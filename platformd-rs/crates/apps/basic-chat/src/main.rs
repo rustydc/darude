@@ -381,8 +381,16 @@ impl AppCtx {
     /// repeated unattended replies coalesce to one card per grain, and
     /// arms the latch the viewer-attach acknowledgement keys on.
     fn notify_unattended(&self, forced: bool, reply: &str) {
-        if !forced && !self.subscribers.borrow().is_empty() {
-            return;
+        if !forced {
+            // Prune dead connections BEFORE deciding "attended": a
+            // closed tab's subscriber row lingers until a send to it
+            // fails, so probe with an SSE comment frame (invisible to
+            // EventSource clients) and drop whoever it bounces off.
+            let mut subs = self.subscribers.borrow_mut();
+            subs.retain(|s| s.tx.send(Bytes::from(": ping\n\n")).is_ok());
+            if !subs.is_empty() {
+                return;
+            }
         }
         let Some(cap) = self.notify_cap.borrow().clone() else { return };
         let title = if forced { "Agent update" } else { "Agent finished" };
