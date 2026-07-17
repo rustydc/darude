@@ -23,6 +23,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::process::{LaunchSpec, OutputStream, ProcInfo, ProcState, ProcessManager};
+use crate::search;
 
 // ---------------------------------------------------------------------
 // Durable exit notifications (docs/durable-held-caps.md)
@@ -313,10 +314,12 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         params: workspace_v1::ReadFileParams,
         mut results: workspace_v1::ReadFileResults,
     ) -> Promise<(), Error> {
-        if !self.allow_control {
-            return Promise::err(Error::failed("readFile requires 'control' rights".into()));
-        }
-        let rel = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_string();
+        // 'observe'-scoped: reading the tree is the read-only tier's
+        // authority, like reading process output.
+        let p = pry!(params.get());
+        let rel = pry!(pry!(p.get_path()).to_str()).to_string();
+        let offset = p.get_offset();
+        let limit = p.get_limit();
         let path = match resolve_rel(self.mgr.default_dir(), &rel) {
             Ok(p) => p,
             Err(e) => return Promise::err(Error::failed(e)),
@@ -328,20 +331,28 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         if meta.is_dir() {
             return Promise::err(Error::failed(format!("readFile {rel}: is a directory")));
         }
-        if meta.len() > MAX_FILE_BLOB_BYTES {
+        let total = meta.len();
+        if limit == 0 && total > MAX_FILE_BLOB_BYTES {
             return Promise::err(Error::failed(format!(
-                "readFile {rel}: {} bytes exceeds the {MAX_FILE_BLOB_BYTES}-byte ceiling — \
-                 launch a process to slice it instead",
-                meta.len()
+                "readFile {rel}: {total} bytes exceeds the {MAX_FILE_BLOB_BYTES}-byte ceiling — \
+                 pass offset/limit to read a range instead"
             )));
         }
-        let data = match std::fs::read(&path) {
+        let want = if limit == 0 {
+            total as usize
+        } else {
+            (limit as usize).min(MAX_FILE_BLOB_BYTES as usize)
+        };
+        let data = match read_range(&path, offset, want) {
             Ok(d) => d,
             Err(e) => return Promise::err(Error::failed(format!("readFile {rel}: {e}"))),
         };
         let file_name =
             path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut b = results.get().init_blob();
+        let mut r = results.get();
+        r.set_total_bytes(total);
+        r.set_truncated((data.len() as u64) < total);
+        let mut b = r.init_blob();
         b.set_mime_type(guess_mime(&file_name, &data));
         b.set_file_name(&file_name);
         b.set_data(&data);
@@ -373,11 +384,115 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             Err(e) => Promise::err(Error::failed(format!("writeFile {rel}: {e}"))),
         }
     }
+
+    fn search(
+        &mut self,
+        params: workspace_v1::SearchParams,
+        mut results: workspace_v1::SearchResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like readFile: code browsing is the
+        // read-only tier's authority.
+        let req = pry!(pry!(params.get()).get_req());
+        let pattern = pry!(pry!(req.get_pattern()).to_str()).to_string();
+        if pattern.is_empty() {
+            return Promise::err(Error::failed("search: pattern is required".into()));
+        }
+        let rel = pry!(pry!(req.get_path()).to_str()).to_string();
+        let root = match resolve_root(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        let spec = search::SearchSpec {
+            pattern,
+            glob: pry!(pry!(req.get_glob()).to_str()).to_string(),
+            max_results: match req.get_max_results() {
+                0 => search::SEARCH_DEFAULT_MAX,
+                m => (m as usize).min(search::SEARCH_MAX_MAX),
+            },
+            case_insensitive: req.get_case_insensitive(),
+            fixed_string: req.get_fixed_string(),
+        };
+        Promise::from_future(async move {
+            // spawn_blocking: a big tree must not stall the grain's
+            // single-threaded executor (every other session shares it).
+            let (matches, truncated) =
+                tokio::task::spawn_blocking(move || search::run_search(&root, &spec))
+                    .await
+                    .map_err(|e| Error::failed(format!("search: {e}")))?
+                    .map_err(|e| Error::failed(format!("search: {e}")))?;
+            let mut resp = results.get().init_resp();
+            resp.set_truncated(truncated);
+            let mut list = resp.init_matches(matches.len() as u32);
+            for (i, m) in matches.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_path(m.path.as_str());
+                b.set_line(m.line);
+                b.set_text(m.text.as_str());
+            }
+            Ok(())
+        })
+    }
+
+    fn glob(
+        &mut self,
+        params: workspace_v1::GlobParams,
+        mut results: workspace_v1::GlobResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, same tier as search.
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        if pattern.is_empty() {
+            return Promise::err(Error::failed("glob: pattern is required".into()));
+        }
+        let rel = pry!(pry!(p.get_path()).to_str()).to_string();
+        let root = match resolve_root(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        let max = match p.get_max_results() {
+            0 => search::GLOB_DEFAULT_MAX,
+            m => (m as usize).min(search::GLOB_MAX_MAX),
+        };
+        Promise::from_future(async move {
+            let (paths, truncated) =
+                tokio::task::spawn_blocking(move || search::run_glob(&root, &pattern, max))
+                    .await
+                    .map_err(|e| Error::failed(format!("glob: {e}")))?
+                    .map_err(|e| Error::failed(format!("glob: {e}")))?;
+            let mut r = results.get();
+            r.set_truncated(truncated);
+            let mut list = r.init_paths(paths.len() as u32);
+            for (i, path) in paths.iter().enumerate() {
+                list.set(i as u32, path.as_str());
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Per-file ceiling for readFile — generous for source/data files while
 /// keeping a single capnp message (and the agent's blob registry) sane.
 const MAX_FILE_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Resolve the optional search/glob root: empty means the repos dir,
+/// anything else resolves like a readFile path.
+fn resolve_root(base: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    if rel.is_empty() {
+        return Ok(base.to_path_buf());
+    }
+    resolve_rel(base, rel)
+}
+
+/// Byte-range read: up to `want` bytes from `offset` (fewer at EOF,
+/// empty past it) — readFile's paging primitive.
+fn read_range(path: &Path, offset: u64, want: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut data = Vec::new();
+    f.take(want as u64).read_to_end(&mut data)?;
+    Ok(data)
+}
 
 /// Resolve a caller path: absolute paths pass through, "~/" expands to
 /// the (persistent) home, anything else resolves against the repos dir.
@@ -856,7 +971,8 @@ mod tests {
                 bad.get().set_path("no/such/file");
                 assert!(bad.send().promise.await.is_err());
 
-                // Observe-only holders get neither method.
+                // Observe-only holders read (the read-only tier's
+                // authority) but never write.
                 let obs: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
                     mgr,
                     "obs".into(),
@@ -865,7 +981,130 @@ mod tests {
                 ));
                 let mut oreq = obs.read_file_request();
                 oreq.get().set_path("sub/report.csv");
-                assert!(oreq.send().promise.await.is_err());
+                let oreply = oreq.send().promise.await.unwrap();
+                assert_eq!(
+                    oreply.get().unwrap().get_blob().unwrap().get_data().unwrap(),
+                    b"a,b\n1,2"
+                );
+                let mut owreq = obs.write_file_request();
+                {
+                    let mut p = owreq.get();
+                    p.set_path("sub/report.csv");
+                    p.init_blob().set_data(b"clobber");
+                }
+                assert!(owreq.send().promise.await.is_err(), "observe-only write must be rejected");
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
+    // readFile's offset/limit page through a file the way output()
+    // pages the spool: ranged reads report totalBytes + truncated, and
+    // limit = 0 keeps whole-file semantics.
+    #[tokio::test]
+    async fn read_file_pages_byte_ranges() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = std::env::temp_dir().join(format!("ws-range-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                std::fs::write(dir.join("digits.txt"), b"0123456789").unwrap();
+                let mgr = ProcessManager::new(dir.clone());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "tester".into(),
+                    true,
+                    test_watches("range"),
+                ));
+
+                // A middle slice.
+                let mut req = ws.read_file_request();
+                {
+                    let mut p = req.get();
+                    p.set_path("digits.txt");
+                    p.set_offset(2);
+                    p.set_limit(3);
+                }
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert_eq!(r.get_blob().unwrap().get_data().unwrap(), b"234");
+                assert_eq!(r.get_total_bytes(), 10);
+                assert!(r.get_truncated());
+
+                // A range past EOF is empty, not an error.
+                let mut req = ws.read_file_request();
+                {
+                    let mut p = req.get();
+                    p.set_path("digits.txt");
+                    p.set_offset(50);
+                    p.set_limit(3);
+                }
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert_eq!(r.get_blob().unwrap().get_data().unwrap(), b"");
+                assert_eq!(r.get_total_bytes(), 10);
+
+                // limit = 0 still reads the whole file.
+                let mut req = ws.read_file_request();
+                req.get().set_path("digits.txt");
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert_eq!(r.get_blob().unwrap().get_data().unwrap(), b"0123456789");
+                assert!(!r.get_truncated());
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
+    // search/glob over the capnp surface: structured matches with
+    // line numbers come back, and an observe-only holder may call both.
+    #[tokio::test]
+    async fn search_and_glob_serve_observe_holders() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = std::env::temp_dir().join(format!("ws-search-rpc-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("src")).unwrap();
+                std::fs::write(dir.join("src/lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+                std::fs::write(dir.join("README.md"), "alpha docs\n").unwrap();
+                let mgr = ProcessManager::new(dir.clone());
+                // Observe-only on purpose: the read-only tier holds both.
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("search-rpc"),
+                ));
+
+                let mut req = ws.search_request();
+                {
+                    let mut r = req.get().init_req();
+                    r.set_pattern("alpha");
+                    r.set_glob("*.rs");
+                }
+                let reply = req.send().promise.await.unwrap();
+                let resp = reply.get().unwrap().get_resp().unwrap();
+                assert!(!resp.get_truncated());
+                let matches = resp.get_matches().unwrap();
+                assert_eq!(matches.len(), 1);
+                let m = matches.get(0);
+                assert_eq!(m.get_path().unwrap(), "src/lib.rs");
+                assert_eq!(m.get_line(), 1);
+                assert_eq!(m.get_text().unwrap(), "fn alpha() {}");
+
+                // An empty pattern errors in-band.
+                let bad = ws.search_request();
+                assert!(bad.send().promise.await.is_err());
+
+                let mut greq = ws.glob_request();
+                greq.get().set_pattern("**/*.rs");
+                let reply = greq.send().promise.await.unwrap();
+                let g = reply.get().unwrap();
+                assert!(!g.get_truncated());
+                let paths = g.get_paths().unwrap();
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths.get(0).unwrap(), "src/lib.rs");
 
                 let _ = std::fs::remove_dir_all(&dir);
             })

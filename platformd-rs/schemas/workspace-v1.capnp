@@ -41,20 +41,30 @@ interface WorkspaceV1 {
   # can come back out as a viewable/forwardable payload. Relative paths
   # resolve against the repos dir; absolute paths (/tmp/scratch.json)
   # and "~/" (the persistent home) work too — the grain is the boundary,
-  # and launch() can already touch anything inside it. Both require
-  # 'control' rights, same as launch: file access is the same authority
-  # as running a command, and observe-only holders (the monitor) keep
-  # their process-watching scope.
+  # and launch() can already touch anything inside it.
+  #
+  # Rights split: reading the tree (readFile / search / glob) is
+  # 'observe'-scoped, like reading process output — so a read-only
+  # holder (the monitor, or an explorer subagent delegated an
+  # attenuated cap) can browse code without command-execution
+  # authority. Mutation (writeFile) requires 'control', same as launch.
 
-  # Read a file. The blob's mimeType is guessed from the extension
-  # (UTF-8 sniff → text/plain as fallback); fileName is the path's
-  # final segment. Errors if missing, a directory, or over the size
-  # ceiling (launch a process to slice big files instead).
-  readFile  @2 (path :Text) -> (blob :Blob);
+  # Read a file, optionally a byte range of it. `offset`/`limit` page
+  # through big files the way Process.output() pages the spool:
+  # limit = 0 means the whole file (an error above the size ceiling —
+  # pass a range to slice instead); limit > 0 returns up to that many
+  # bytes from `offset` (capped at the ceiling per call). `totalBytes`
+  # is the file's full size and `truncated` reports whether the blob
+  # carries less than the whole file, so a caller knows to keep paging.
+  # The blob's mimeType is guessed from the extension (UTF-8 sniff →
+  # text/plain as fallback); fileName is the path's final segment.
+  # Errors if missing or a directory.
+  readFile  @2 (path :Text, offset :UInt64, limit :UInt32)
+      -> (blob :Blob, totalBytes :UInt64, truncated :Bool);
 
   # Write blob.data to `path`, creating parent directories. Overwrites.
   # The blob's mimeType/fileName are advisory here — the path names the
-  # file on disk.
+  # file on disk. Requires 'control' rights.
   writeFile @3 (path :Text, blob :Blob) -> ();
 
   # Run a command to completion and hand back everything: the exit
@@ -76,6 +86,50 @@ interface WorkspaceV1 {
   # Requires 'control' rights, same as launch.
   exec @4 (req :LaunchRequest, timeoutMs :UInt32)
       -> (process :Process, exit :ExitStatus, output :Blob, outputBytes :UInt64, timedOut :Bool);
+
+  # Regex search over the working tree (ripgrep's engine: gitignore-
+  # respecting walk, binary files skipped), returning structured,
+  # bounded matches instead of shell-scraped exec output. 'observe'-
+  # scoped — the read-only tier's code-browsing primitive.
+  search @5 (req :SearchRequest) -> (resp :SearchResponse);
+
+  # List files under the tree matching a glob (e.g. "**/*.rs" or
+  # "src/**"), gitignore-respecting, paths sorted, relative to the
+  # searched root. 'observe'-scoped, same tier as search.
+  glob @6 (pattern :Text, path :Text, maxResults :UInt32)
+      -> (paths :List(Text), truncated :Bool);
+
+  struct SearchRequest {
+    # The regex (ripgrep syntax). Required.
+    pattern @0 :Text;
+    # Optional glob filter on file paths, e.g. "*.rs" or "src/**/*.ts".
+    glob @1 :Text;
+    # Subtree to search: resolves like readFile paths (relative →
+    # repos dir, absolute and "~/" pass through). Empty = repos dir.
+    path @2 :Text;
+    # Result ceiling; 0 = the 200 default. Capped server-side at 1000.
+    maxResults @3 :UInt32;
+    caseInsensitive @4 :Bool;
+    # Treat `pattern` as a literal string, not a regex.
+    fixedString @5 :Bool;
+  }
+
+  struct SearchResponse {
+    matches @0 :List(Match);
+    # True when maxResults cut the walk short — narrow the pattern or
+    # the glob rather than paging (matches are walk-ordered, not
+    # ranked, so "the rest" isn't a meaningful page).
+    truncated @1 :Bool;
+
+    struct Match {
+      # Path relative to the searched root (as glob() returns them).
+      path @0 :Text;
+      # 1-based line number of the match.
+      line @1 :UInt64;
+      # The matching line's text (long lines clipped server-side).
+      text @2 :Text;
+    }
+  }
 
   # A single launched process. Holding the cap holds the handle; dropping
   # it does NOT kill the process (lifetime is explicit via signal()) — but
