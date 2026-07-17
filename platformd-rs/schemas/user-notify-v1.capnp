@@ -36,4 +36,14 @@ interface UserNotifyV1 {
   # should NOT retry on 0. Errors: severed cap, rate limit exceeded,
   # or a grain with no resolvable owner (platform-owned grains).
   notify @0 (title :Text, body :Text, tag :Text) -> (delivered :UInt32);
+
+  # Retract: close the notification carrying `tag` on ALL of the
+  # owner's devices — the cross-device acknowledgement ("read it on
+  # the phone, the tablet goes quiet"). Delivered as a silent push the
+  # service worker turns into close-by-tag; browsers budget silent
+  # pushes, so call this on real acknowledgement (the owner actually
+  # viewed the thing), not speculatively. Empty tag = the same
+  # per-grain default tag notify() uses. Draws from the same rate
+  # budget and honors the same sever/owner gates as notify().
+  dismiss @1 (tag :Text) -> ();
 }

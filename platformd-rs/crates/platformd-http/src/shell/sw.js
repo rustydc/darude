@@ -17,6 +17,18 @@ self.addEventListener("push", (event) => {
   } catch (_) {
     /* non-JSON push: show the generic notification */
   }
+  // A retraction: the owner acknowledged this tag on another device —
+  // close the matching card here and show nothing. (Silent pushes draw
+  // on a browser quota; the platform only sends these on real
+  // acknowledgement, so the budget holds.)
+  if (data.kind === "dismiss") {
+    event.waitUntil(
+      self.registration
+        .getNotifications({ tag: data.tag || undefined })
+        .then((ns) => ns.forEach((n) => n.close()))
+    );
+    return;
+  }
   event.waitUntil(
     self.registration.showNotification(data.title || "Darude", {
       body: data.body || "",

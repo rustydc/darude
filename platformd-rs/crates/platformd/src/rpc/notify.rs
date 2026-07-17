@@ -147,6 +147,51 @@ impl user_notify_v1::Server for NotifyImpl {
             Ok(())
         })
     }
+
+    fn dismiss(
+        &mut self,
+        params: user_notify_v1::DismissParams,
+        _results: user_notify_v1::DismissResults,
+    ) -> Promise<(), capnp::Error> {
+        // Same gate order as notify(), same budget: an acknowledgement
+        // is still a push the grain spends, so a dismiss storm can't
+        // outrun the limiter either.
+        if self.broker.is_severed(&self.authority_cap_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "notify: capability {} has been revoked",
+                self.authority_cap_id
+            )));
+        }
+        let tag = pry!(pry!(pry!(params.get()).get_tag()).to_str()).trim().to_string();
+        let owner = match crate::owners::get_owner(&self.db, &self.instance_id) {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                return Promise::err(capnp::Error::failed(
+                    "notify: this grain has no owner to notify".into(),
+                ))
+            }
+            Err(e) => return Promise::err(capnp::Error::failed(format!("notify: owner: {e:#}"))),
+        };
+        if !self.limiter.try_acquire(&self.authority_cap_id, Instant::now()) {
+            return Promise::err(capnp::Error::overloaded(format!(
+                "notify: rate limited ({RATE_MAX} per {}s per capability)",
+                RATE_WINDOW.as_secs()
+            )));
+        }
+        let tag = if tag.is_empty() { format!("grain:{}", self.instance_id) } else { tag };
+        let (db, push, instance_id) = (self.db.clone(), self.push.clone(), self.instance_id.clone());
+        Promise::from_future(async move {
+            push::send_dismiss_to_user(&push, &db, &owner, &tag)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("notify dismiss: {e:#}")))?;
+            tracing::info!(
+                target: "darude::notify",
+                grain = %instance_id, owner = %owner, tag = %tag,
+                "user-notify: dismissed"
+            );
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -274,9 +319,25 @@ mod tests {
                 let e = notify(&cap, "spam").await.map(|_| ()).unwrap_err();
                 assert!(e.to_string().contains("rate limited"), "{e}");
 
-                // ...and severing beats everything.
+                // dismiss shares the SAME budget — the spent limiter
+                // rejects it too...
+                let mut dreq = cap.dismiss_request();
+                dreq.get().set_tag("x");
+                let e = dreq.send().promise.await.map(|_| ()).unwrap_err();
+                assert!(e.to_string().contains("rate limited"), "{e}");
+
+                // ...but a fresh-budget impl dismisses fine with no
+                // devices (delivery is a no-op, gates all ran).
+                let cap2 = mk("inst-owned", &cap_id);
+                let dreq = cap2.dismiss_request();
+                dreq.send().promise.await.unwrap();
+
+                // ...and severing beats everything, dismiss included.
                 broker.sever(&cap_id, "test mute").unwrap();
                 let e = notify(&cap, "after sever").await.map(|_| ()).unwrap_err();
+                assert!(e.to_string().contains("revoked"), "{e}");
+                let dreq = cap2.dismiss_request();
+                let e = dreq.send().promise.await.map(|_| ()).unwrap_err();
                 assert!(e.to_string().contains("revoked"), "{e}");
             })
             .await;

@@ -316,12 +316,36 @@ pub async fn send_to_user(
     user_id: &str,
     note: &Notification<'_>,
 ) -> Result<usize> {
+    send_payload_to_user(ctx, db, user_id, &serde_json::to_vec(note)?).await
+}
+
+/// The retraction half: tell every one of `user_id`'s devices to CLOSE
+/// the notification carrying `tag` — the cross-device acknowledgement.
+/// The service worker recognizes `kind: "dismiss"` and closes by tag
+/// instead of showing anything. Silent pushes draw on a browser-side
+/// quota, so callers should send these on real acknowledgement only.
+pub async fn send_dismiss_to_user(
+    ctx: &PushCtx,
+    db: &Db,
+    user_id: &str,
+    tag: &str,
+) -> Result<usize> {
+    let payload = serde_json::to_vec(&serde_json::json!({ "kind": "dismiss", "tag": tag }))?;
+    send_payload_to_user(ctx, db, user_id, &payload).await
+}
+
+/// Shared delivery loop for both message kinds.
+async fn send_payload_to_user(
+    ctx: &PushCtx,
+    db: &Db,
+    user_id: &str,
+    payload: &[u8],
+) -> Result<usize> {
     let Some(vapid) = &ctx.vapid else { return Ok(0) };
-    let payload = serde_json::to_vec(note)?;
     let subs = subscriptions_for_user(db, user_id)?;
     let mut delivered = 0;
     for sub in subs {
-        match send_one(ctx, vapid, &sub, &payload).await {
+        match send_one(ctx, vapid, &sub, payload).await {
             Ok(true) => delivered += 1,
             Ok(false) => {
                 tracing::info!(endpoint = %sub.endpoint, "push: subscription gone, pruning");
@@ -367,19 +391,42 @@ async fn send_one(
 // Powerbox watcher
 // ---------------------------------------------------------------------
 
+/// What one powerbox poke should do, computed purely so it's
+/// testable: which requests are NEW (ping their owner) and which
+/// owners just went from having pending requests to having none
+/// (dismiss their "powerbox" card everywhere). All powerbox pings
+/// share one tag, so the card is dismissed only when the QUEUE is
+/// empty for that owner — a single resolution with more pending just
+/// leaves the (replaced) card standing.
+fn powerbox_delta(
+    seen: &std::collections::HashSet<String>,
+    prev_owners: &std::collections::HashSet<String>,
+    pending: &[(String, String, String)],
+) -> (Vec<(String, String, String)>, Vec<String>) {
+    let owners_now: std::collections::HashSet<String> =
+        pending.iter().map(|(_, o, _)| o.clone()).collect();
+    let new: Vec<(String, String, String)> =
+        pending.iter().filter(|(id, _, _)| !seen.contains(id)).cloned().collect();
+    let cleared: Vec<String> =
+        prev_owners.iter().filter(|o| !owners_now.contains(*o)).cloned().collect();
+    (new, cleared)
+}
+
 /// Follow the shell EventBus and push on every NEW pending powerbox
-/// request — the "an agent is parked on your consent" ping. Level-
-/// triggered like the bus itself: each poke re-lists pending requests
-/// and pushes for ids not yet notified. Seeded with the already-pending
-/// ids so a platformd restart doesn't re-ping (requests can only be
-/// filed while platformd is up, so nothing is missed by seeding).
+/// request — the "an agent is parked on your consent" ping — and
+/// retract the card once an owner's queue empties (resolved anywhere,
+/// dismissed everywhere). Level-triggered like the bus itself: each
+/// poke re-lists pending requests and diffs against what was already
+/// notified. Seeded with the already-pending ids so a platformd
+/// restart doesn't re-ping (requests can only be filed while platformd
+/// is up, so nothing is missed by seeding).
 pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
     use crate::events::BusEvent;
-    let mut seen: std::collections::HashSet<String> = pending_requests(&state.db)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, _, _)| id)
-        .collect();
+    let initial = pending_requests(&state.db).unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> =
+        initial.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut prev_owners: std::collections::HashSet<String> =
+        initial.iter().map(|(_, o, _)| o.clone()).collect();
     let mut rx = state.events.subscribe();
     loop {
         match rx.recv().await {
@@ -396,20 +443,21 @@ pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
                 continue;
             }
         };
-        // Drop tombstones for resolved requests, then ping the new ones.
-        let live: std::collections::HashSet<String> =
-            pending.iter().map(|(id, _, _)| id.clone()).collect();
-        seen.retain(|id| live.contains(id));
-        for (id, owner, interface) in pending {
-            if !seen.insert(id) {
-                continue;
-            }
+        let (new, cleared) = powerbox_delta(&seen, &prev_owners, &pending);
+        seen = pending.iter().map(|(id, _, _)| id.clone()).collect();
+        prev_owners = pending.iter().map(|(_, o, _)| o.clone()).collect();
+        for (_, owner, interface) in new {
             let title = "Capability request";
             let body = format!("A grain is asking for {interface} — open the shell to decide.");
             let note =
                 Notification { title, body: &body, url: "/shell/powerbox", tag: "powerbox" };
             if let Err(e) = send_to_user(&ctx, &state.db, &owner, &note).await {
                 tracing::warn!("push: powerbox ping: {e:#}");
+            }
+        }
+        for owner in cleared {
+            if let Err(e) = send_dismiss_to_user(&ctx, &state.db, &owner, "powerbox").await {
+                tracing::warn!("push: powerbox dismiss: {e:#}");
             }
         }
     }
@@ -552,6 +600,29 @@ mod tests {
         assert_eq!(claims["sub"], "https://darude.example");
         assert!(claims["exp"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The powerbox poke diff: new requests ping, an owner's queue
+    // emptying dismisses, a partial resolution does neither.
+    #[test]
+    fn powerbox_delta_pings_new_and_dismisses_emptied_owners() {
+        use std::collections::HashSet;
+        let req = |id: &str, owner: &str| (id.to_string(), owner.to_string(), "web.fetch.v1".to_string());
+        let seen: HashSet<String> = ["r1".into(), "r2".into()].into();
+        let prev: HashSet<String> = ["alice".into(), "bob".into()].into();
+
+        // Bob's r1 was resolved (his queue empties), Alice still has
+        // r2 pending, and Carol files a brand-new r3.
+        let pending = vec![req("r2", "alice"), req("r3", "carol")];
+        let (new, cleared) = powerbox_delta(&seen, &prev, &pending);
+        assert_eq!(new, vec![req("r3", "carol")], "only the unseen request pings");
+        assert_eq!(cleared, vec!["bob".to_string()], "only the emptied owner dismisses");
+
+        // Nothing pending at all: no pings, both prior owners clear.
+        let (new, mut cleared) = powerbox_delta(&seen, &prev, &[]);
+        assert!(new.is_empty());
+        cleared.sort();
+        assert_eq!(cleared, vec!["alice".to_string(), "bob".to_string()]);
     }
 
     // Subscription rows: validation, upsert-by-endpoint, owner-scoped

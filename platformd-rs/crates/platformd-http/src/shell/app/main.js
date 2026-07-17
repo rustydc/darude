@@ -181,11 +181,16 @@ function App() {
     if (!inst || !inst.route_url) return;
     setCurrentGrain(inst);
     navigate({ type: "grain", id: inst.id }, mode);
+    // Viewing the grain acknowledges its notifications on THIS device
+    // (zero-cost local close; cross-device retraction is the grain's
+    // dismiss() call).
+    closeLocalNotifications((n) => n.data && n.data.url === `/shell/grain/${inst.id}`);
   }
 
   function goTab(tab, mode = "push") {
     setCurrentGrain(null);
     navigate({ type: "tab", tab }, mode);
+    if (tab === "powerbox") closeLocalNotifications((n) => n.tag === "powerbox");
   }
 
   function goHome() {
@@ -1137,6 +1142,17 @@ function ActiveTab({ tab }) {
 }
 
 // --- web push (client half; server half is push.rs) -------------------
+
+// Close this device's shown notifications matching `pred` — the local
+// half of acknowledgement (no push, no quota). Best-effort: no SW, no
+// permission, no problem.
+function closeLocalNotifications(pred) {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.ready
+    .then((reg) => reg.getNotifications())
+    .then((ns) => ns.filter(pred).forEach((n) => n.close()))
+    .catch(() => {});
+}
 
 // The VAPID key arrives base64url; subscribe() wants raw bytes.
 function b64urlToBytes(b64) {
