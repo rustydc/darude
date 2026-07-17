@@ -31,8 +31,8 @@ use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
+use crate::state::AppState;
 use darude_broker::Db;
-use darude_platformd_lib::state::AppState;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -274,7 +274,13 @@ pub struct PushCtx {
 
 impl PushCtx {
     pub fn init(state: &AppState) -> Self {
-        let vapid = match Vapid::load_or_create(&state.data_dir) {
+        Self::from_parts(&state.data_dir, &state.public_scheme, &state.public_host)
+    }
+
+    /// The pieces without an AppState — the supervisor's notify cap
+    /// builds from its own copies of these.
+    pub fn from_parts(data_dir: &Path, public_scheme: &str, public_host: &str) -> Self {
+        let vapid = match Vapid::load_or_create(data_dir) {
             Ok(v) => Some(v),
             Err(e) => {
                 tracing::warn!("push: vapid key unavailable, push disabled: {e:#}");
@@ -285,7 +291,7 @@ impl PushCtx {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client");
-        let contact = format!("{}://{}", state.public_scheme, state.public_host);
+        let contact = format!("{public_scheme}://{public_host}");
         Self { vapid, client, contact }
     }
 }
@@ -368,7 +374,7 @@ async fn send_one(
 /// ids so a platformd restart doesn't re-ping (requests can only be
 /// filed while platformd is up, so nothing is missed by seeding).
 pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
-    use darude_platformd_lib::events::BusEvent;
+    use crate::events::BusEvent;
     let mut seen: std::collections::HashSet<String> = pending_requests(&state.db)
         .unwrap_or_default()
         .into_iter()

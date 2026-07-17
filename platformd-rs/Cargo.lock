@@ -975,6 +975,7 @@ dependencies = [
 name = "darude-platformd"
 version = "0.0.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "axum",
@@ -990,13 +991,16 @@ dependencies = [
  "futures",
  "futures-util",
  "hex",
+ "hkdf",
  "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
+ "p256",
  "pathdiff",
  "rand 0.8.6",
+ "reqwest",
  "rusqlite",
  "scrypt",
  "serde",
@@ -1045,7 +1049,6 @@ dependencies = [
 name = "darude-platformd-http"
 version = "0.0.0"
 dependencies = [
- "aes-gcm",
  "anyhow",
  "axum",
  "base64",
@@ -1059,7 +1062,6 @@ dependencies = [
  "darude-wire",
  "futures",
  "futures-util",
- "hkdf",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1070,7 +1072,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

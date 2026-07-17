@@ -2445,6 +2445,34 @@ fn main() -> Result<()> {
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {
                         *ctx_for_factory.spawner.borrow_mut() = Some(sp);
                     }
+                    // The platform's user-notify.v1 (the `notify`
+                    // require) goes straight into the tool stash: the
+                    // model sees an ordinary `notify` tool — "ping my
+                    // owner's devices" — and can forward it into
+                    // code-exec like any stashed cap. Dedup like the
+                    // accept path: re-handshakes replace, not stack.
+                    if let Some(nc) = requires
+                        .take::<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>("notify")
+                    {
+                        if let Some((iface_id, schema)) =
+                            darude_wire::compiled_schema_for_interface("user-notify.v1")
+                        {
+                            let mut stash = stash_for_factory.borrow_mut();
+                            let entry = StashedCap {
+                                cap: nc.into_client_hook(),
+                                iface_id,
+                                label: "notify".to_string(),
+                                schema: schema.to_vec(),
+                            };
+                            match stash
+                                .iter()
+                                .position(|s| s.iface_id == iface_id && s.label == "notify")
+                            {
+                                Some(i) => stash[i] = entry,
+                                None => stash.push(entry),
+                            }
+                        }
+                    }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
                         subscribers: ctx_for_factory.subscribers.clone(),

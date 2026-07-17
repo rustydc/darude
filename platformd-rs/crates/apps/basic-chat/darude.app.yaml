@@ -47,4 +47,12 @@ requires:
   # time as severable child grants — see schemas/spawn.capnp.
   spawner:
     interface: spawn.v1
+  # The attention channel: platform-served user-notify.v1, launch-
+  # granted (never powerbox-mediated — consent lives at the device
+  # subscription, the severable grant row, and the platform rate
+  # limit). Lands in the tool stash, so the model gets a `notify`
+  # tool: "tell me when the build is done" with no new machinery.
+  notify:
+    interface: user-notify.v1
+    rights: [notify]
 

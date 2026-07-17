@@ -469,6 +469,8 @@ pub async fn launch_auto_start_grains(
         grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
         // Powerbox-request caps (the consent flow's grain-side door).
         grant_powerbox_caps(broker, my_instance, grain)?;
+        // User-notify caps (the attention channel: ping the owner).
+        grant_user_notify_caps(broker, my_instance, grain)?;
     }
 
     Ok(launched)
@@ -669,6 +671,39 @@ pub fn grant_powerbox_caps(
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:powerbox".into()),
+            offerer_username: None,
+            offer_label: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant UserNotify caps for `requires:` entries whose interface
+/// is "user-notify.v1". Same shape as grant_powerbox_caps: platform-
+/// vended, self-referenced, parentless — so a grain's ability to ping
+/// its owner is severable on its own (mute = sever) without touching
+/// anything else. The owner is resolved at CALL time, not captured
+/// here, so ownership transfer moves the pings with it.
+pub fn grant_user_notify_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "user-notify.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: instance_id.into(),
+            rights: vec!["notify".into()],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:notify".into()),
             offerer_username: None,
             offer_label: None,
         })?;

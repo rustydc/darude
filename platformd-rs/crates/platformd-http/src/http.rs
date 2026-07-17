@@ -163,8 +163,8 @@ struct PushUnsubscribePayload {
 }
 
 fn push_ctx_or_503(
-    ext: &Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
-) -> Result<&crate::push::PushCtx, Response> {
+    ext: &Option<axum::Extension<std::sync::Arc<darude_platformd_lib::push::PushCtx>>>,
+) -> Result<&darude_platformd_lib::push::PushCtx, Response> {
     match ext {
         Some(axum::Extension(ctx)) if ctx.vapid.is_some() => Ok(ctx),
         _ => Err(err(StatusCode::SERVICE_UNAVAILABLE, "push is not available on this server")),
@@ -173,7 +173,7 @@ fn push_ctx_or_503(
 
 async fn route_api_push_vapid_key(
     State(state): State<AppState>,
-    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    ext: Option<axum::Extension<std::sync::Arc<darude_platformd_lib::push::PushCtx>>>,
     headers: HeaderMap,
 ) -> Response {
     if session_user(&state, &headers).is_none() {
@@ -189,7 +189,7 @@ async fn route_api_push_vapid_key(
 
 async fn route_api_push_subscribe(
     State(state): State<AppState>,
-    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    ext: Option<axum::Extension<std::sync::Arc<darude_platformd_lib::push::PushCtx>>>,
     headers: HeaderMap,
     Json(p): Json<PushSubscribePayload>,
 ) -> Response {
@@ -200,7 +200,7 @@ async fn route_api_push_subscribe(
         return r;
     }
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    match crate::push::add_subscription(
+    match darude_platformd_lib::push::add_subscription(
         &state.db,
         &user.id,
         &p.endpoint,
@@ -221,7 +221,7 @@ async fn route_api_push_unsubscribe(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    match crate::push::remove_subscription(&state.db, &user.id, &p.endpoint) {
+    match darude_platformd_lib::push::remove_subscription(&state.db, &user.id, &p.endpoint) {
         Ok(removed) => json(StatusCode::OK, serde_json::json!({ "removed": removed })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("unsubscribe: {e:#}")),
     }
@@ -229,7 +229,7 @@ async fn route_api_push_unsubscribe(
 
 async fn route_api_push_test(
     State(state): State<AppState>,
-    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    ext: Option<axum::Extension<std::sync::Arc<darude_platformd_lib::push::PushCtx>>>,
     headers: HeaderMap,
 ) -> Response {
     let Some(user) = session_user(&state, &headers) else {
@@ -239,13 +239,13 @@ async fn route_api_push_test(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let note = crate::push::Notification {
+    let note = darude_platformd_lib::push::Notification {
         title: "Darude",
         body: "Test notification — push is working on this device.",
         url: "/shell/",
         tag: "test",
     };
-    match crate::push::send_to_user(ctx, &state.db, &user.id, &note).await {
+    match darude_platformd_lib::push::send_to_user(ctx, &state.db, &user.id, &note).await {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "delivered": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("push test: {e:#}")),
     }
@@ -4191,8 +4191,8 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
     // routes, and a watcher that pings owners about pending powerbox
     // requests. Missing VAPID key ⇒ ctx.vapid = None ⇒ push routes 503
     // and the watcher no-ops, but the shell still serves.
-    let push_ctx = std::sync::Arc::new(crate::push::PushCtx::init(&state));
-    tokio::task::spawn_local(crate::push::watch_powerbox(state.clone(), push_ctx.clone()));
+    let push_ctx = std::sync::Arc::new(darude_platformd_lib::push::PushCtx::init(&state));
+    tokio::task::spawn_local(darude_platformd_lib::push::watch_powerbox(state.clone(), push_ctx.clone()));
     let app = build_router(state).layer(axum::Extension(push_ctx));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("platformd: http listener {addr}");
@@ -4935,8 +4935,8 @@ mod tests {
         // With it: key round-trips, subscribe stores, unsubscribe removes.
         let dir = std::env::temp_dir().join(format!("push-http-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let ctx = std::sync::Arc::new(crate::push::PushCtx {
-            vapid: Some(crate::push::Vapid::load_or_create(&dir).unwrap()),
+        let ctx = std::sync::Arc::new(darude_platformd_lib::push::PushCtx {
+            vapid: Some(darude_platformd_lib::push::Vapid::load_or_create(&dir).unwrap()),
             client: reqwest::Client::new(),
             contact: "http://localhost:7777".into(),
         });
@@ -5000,7 +5000,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        assert_eq!(crate::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(), 1);
+        assert_eq!(darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(), 1);
 
         let r = with_push(state.clone())
             .oneshot(
@@ -5018,7 +5018,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        assert!(crate::push::subscriptions_for_user(&state.db, &user.id).unwrap().is_empty());
+        assert!(darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

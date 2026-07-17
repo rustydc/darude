@@ -44,6 +44,9 @@ pub mod shelf_capnp {
 pub mod powerbox_request_capnp {
     include!(concat!(env!("OUT_DIR"), "/powerbox_request_capnp.rs"));
 }
+pub mod user_notify_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/user_notify_v1_capnp.rs"));
+}
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
@@ -119,6 +122,8 @@ pub const SHELF_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
+pub const USER_NOTIFY_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/user-notify-v1.schema.bin"));
 pub const PERSISTENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
 pub const RESTORABLE_SCHEMA: &[u8] =
@@ -203,6 +208,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("shelf.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
         compiled!("factory.v1", shelf_capnp::factory::Client, SHELF_SCHEMA);
         compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
+        compiled!("user-notify.v1", user_notify_v1_capnp::user_notify_v1::Client, USER_NOTIFY_V1_SCHEMA);
         m
     })
 }
@@ -248,6 +254,9 @@ const PLATFORM_SEEDED: &[&str] = &[
     "factory.v1",
     // The consent flow's grain-side door; platform-served.
     "powerbox_request.v1",
+    // The attention channel (ping the grain owner's devices);
+    // platform-served, lowered into agent tool lists.
+    "user-notify.v1",
 ];
 
 struct Registry {

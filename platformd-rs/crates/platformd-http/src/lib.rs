@@ -9,4 +9,7 @@
 #![allow(dead_code)]
 
 pub mod http;
-pub mod push;
+// The Web Push machinery (crypto, subscriptions, delivery, watcher)
+// lives in the core crate — `darude_platformd_lib::push` — so the
+// supervisor's user-notify.v1 platform cap can send too. The routes
+// here are just its HTTP face.

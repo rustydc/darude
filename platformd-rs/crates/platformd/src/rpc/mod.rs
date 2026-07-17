@@ -14,6 +14,7 @@ pub mod console;
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
+pub mod notify;
 pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
@@ -39,6 +40,7 @@ pub fn is_platform_synth(interface: &str) -> bool {
             | "shelf.v1"
             | "factory.v1"
             | "powerbox_request.v1"
+            | "user-notify.v1"
     )
 }
 

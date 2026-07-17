@@ -48,15 +48,8 @@ base64 = "0.22"
 url = "2"
 urlencoding = "2"
 
-# Web Push (push.rs): RFC 8291 payload encryption + RFC 8292 VAPID.
-# RustCrypto rather than ring so the RFC test vectors run verbatim —
-# ring can't import a fixed ECDH private key, RustCrypto can.
-p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
-hkdf = "0.12"
-sha2.workspace = true
-aes-gcm = "0.10"
-rand.workspace = true
-# Delivery to the browser's push service (an outbound HTTPS POST).
+# The push routes construct darude_platformd_lib::push::PushCtx, whose
+# client field is a reqwest::Client.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 [dev-dependencies]
@@ -64,3 +57,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 futures-util = "0.3"
 sha1 = "0.10"
+# The push-route test fabricates a browser-side subscription keypair.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand.workspace = true
