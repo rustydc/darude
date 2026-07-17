@@ -296,6 +296,17 @@
   // each broadcast with the sender's clientId and skips echoing a
   // message back to the tab that sent it (so we don't double-render).
   const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  // Report focus flips: a hidden tab doesn't count as watching (the
+  // grain may ping the owner's phone about a reply nobody saw), and
+  // flipping back to visible counts as reading it — which retracts
+  // the notification on every device.
+  document.addEventListener("visibilitychange", () => {
+    fetch("/api/visibility", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ clientId, visible: document.visibilityState === "visible" }),
+    }).catch(() => {});
+  });
   let myDisplayName = "you";
   let myUserId = "";
   let evtSource = null;
@@ -533,8 +544,12 @@
   // clientId), so this only delivers other people's turns.
   function subscribeEvents() {
     if (evtSource) evtSource.close();
+    // Carry this tab's Page Visibility state: a backgrounded tab keeps
+    // the stream but doesn't count as "someone saw the reply" (the
+    // grain pings the owner's phone about unattended turns).
+    const vis = document.visibilityState === "visible" ? "1" : "0";
     evtSource = new EventSource(
-      `/api/conversations/${conversationId}/events?clientId=${encodeURIComponent(clientId)}`
+      `/api/conversations/${conversationId}/events?clientId=${encodeURIComponent(clientId)}&visible=${vis}`
     );
     evtSource.addEventListener("message", (e) => {
       let m;

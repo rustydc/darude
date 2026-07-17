@@ -239,6 +239,10 @@ const ROOM_KEY: &str = "__room__";
 /// push collaborator messages to every connected client so the view
 /// live-updates without a reload.
 struct Subscriber {
+    /// Whether the tab is foregrounded (Page Visibility, reported at
+    /// subscribe time and on visibilitychange). A hidden tab keeps its
+    /// stream but does not count as "someone saw the reply".
+    visible: bool,
     /// The conversation the client is watching.
     conv_id: String,
     /// The originating browser tab's id. Broadcasts carry the sender's
@@ -388,7 +392,9 @@ impl AppCtx {
             // EventSource clients) and drop whoever it bounces off.
             let mut subs = self.subscribers.borrow_mut();
             subs.retain(|s| s.tx.send(Bytes::from(": ping\n\n")).is_ok());
-            if !subs.is_empty() {
+            // Attended means a FOREGROUND tab is watching — a backgrounded
+            // tab keeps its stream but nobody is looking at it.
+            if subs.iter().any(|s| s.visible) {
                 return;
             }
         }
@@ -423,20 +429,42 @@ impl AppCtx {
         });
     }
 
+    /// Page Visibility report from a tab: mark that client's
+    /// subscriber rows, and treat a hidden->visible flip as a viewing
+    /// (the user brought the chat back to the foreground) — the moment
+    /// the cross-device acknowledgement should fire.
+    fn set_visibility(&self, client_id: &str, visible: bool) {
+        let mut became_visible = false;
+        for sub in self.subscribers.borrow_mut().iter_mut() {
+            if sub.client_id == client_id {
+                became_visible |= visible && !sub.visible;
+                sub.visible = visible;
+            }
+        }
+        if became_visible {
+            self.dismiss_notified();
+        }
+    }
+
     /// subscriber and return a streaming response whose body drains the
     /// subscriber's channel. Each collaborator message broadcast to
     /// `conv_id` arrives as a `message` event. The subscriber is pruned
     /// when the client disconnects (the next broadcast finds a closed
     /// channel).
-    fn subscribe_events(&self, conv_id: &str, client_id: &str) -> Response<ChatBody> {
-        // A viewer just attached: acknowledge any outstanding
-        // unattended-turn notification across all devices.
-        self.dismiss_notified();
+    fn subscribe_events(&self, conv_id: &str, client_id: &str, visible: bool) -> Response<ChatBody> {
+        // A FOREGROUND viewer just attached: acknowledge any
+        // outstanding unattended-turn notification across all devices.
+        // A background tab's auto-reconnect is not a viewing — its ack
+        // waits for the visibility flip (set_visibility).
+        if visible {
+            self.dismiss_notified();
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
         // A leading comment opens the stream so the browser's
         // EventSource fires `onopen` promptly.
         let _ = tx.send(Bytes::from_static(b": connected\n\n"));
         self.subscribers.borrow_mut().push(Subscriber {
+            visible,
             conv_id: conv_id.to_string(),
             client_id: client_id.to_string(),
             tx,
@@ -2149,6 +2177,26 @@ async fn handle(
             &serde_json::json!({ "models": models, "selected": selected, "recents": recents }),
         ));
     }
+    // Page Visibility report: {clientId, visible}. Flipping a tab to
+    // visible counts as viewing (cross-device ack); read-tier like the
+    // event stream itself.
+    if method == Method::POST && path == "/api/visibility" {
+        let body_bytes = match req.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+        };
+        #[derive(Deserialize)]
+        struct VisBody {
+            #[serde(rename = "clientId")]
+            client_id: String,
+            visible: bool,
+        }
+        let Some(v) = serde_json::from_slice::<VisBody>(&body_bytes).ok() else {
+            return Ok(err_resp(StatusCode::BAD_REQUEST, "expected {clientId, visible}"));
+        };
+        ctx.set_visibility(&v.client_id, v.visible);
+        return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })));
+    }
     if method == Method::PUT && path == "/api/models/select" {
         if !u.has_write() {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
@@ -2177,14 +2225,19 @@ async fn handle(
     if method == Method::GET {
         if let Some(rest) = path.strip_prefix("/api/conversations/") {
             if let Some(conv_id) = rest.strip_suffix("/events") {
-                let client_id = req
-                    .uri()
-                    .query()
-                    .and_then(|q| {
-                        url_decode_query(q).into_iter().find(|(k, _)| k == "clientId").map(|(_, v)| v)
-                    })
+                let q = req.uri().query().map(url_decode_query).unwrap_or_default();
+                let client_id = q
+                    .iter()
+                    .find(|(k, _)| k == "clientId")
+                    .map(|(_, v)| v.clone())
                     .unwrap_or_default();
-                return Ok(ctx.subscribe_events(conv_id, &client_id));
+                // Absent = visible: old clients and curl behave as before.
+                let visible = q
+                    .iter()
+                    .find(|(k, _)| k == "visible")
+                    .map(|(_, v)| v != "0" && v != "false")
+                    .unwrap_or(true);
+                return Ok(ctx.subscribe_events(conv_id, &client_id, visible));
             }
         }
     }
