@@ -36,6 +36,12 @@ import { ConsoleTab } from "@app/console.js";
 
 const SHELL_TABS = ["instances", "apps", "agents", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation", "egress"];
 
+// PWA: the service worker makes the shell installable and receives Web
+// Push. Registration is idempotent; failure just means no push.
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("sw register:", e));
+}
+
 const TAB_COMPONENTS = {
   instances: InstancesTab,
   apps: AppsTab,
@@ -119,6 +125,9 @@ function App() {
   // runs an invisible grain), so no real row exists yet — these give
   // the sidebar something to show until the grain arrives.
   const [launching, setLaunching] = useState([]);
+  // Mobile: whether the sidebar drawer is slid open (no effect on
+  // desktop, where the sidebar is static and #nav-btn is hidden).
+  const [navOpen, setNavOpen] = useState(false);
 
   const grainsRef = useRef([]);
   grainsRef.current = grains;
@@ -172,11 +181,16 @@ function App() {
     if (!inst || !inst.route_url) return;
     setCurrentGrain(inst);
     navigate({ type: "grain", id: inst.id }, mode);
+    // Viewing the grain acknowledges its notifications on THIS device
+    // (zero-cost local close; cross-device retraction is the grain's
+    // dismiss() call).
+    closeLocalNotifications((n) => n.data && n.data.url === `/shell/grain/${inst.id}`);
   }
 
   function goTab(tab, mode = "push") {
     setCurrentGrain(null);
     navigate({ type: "tab", tab }, mode);
+    if (tab === "powerbox") closeLocalNotifications((n) => n.tag === "powerbox");
   }
 
   function goHome() {
@@ -389,25 +403,40 @@ function App() {
 
   const ctx = { me, tick, openGrain: (i) => openGrain(i), goTab, openShare, launch, setPaused };
 
+  // Any sidebar navigation closes the mobile drawer.
+  const closeNav = () => setNavOpen(false);
+
   return html`<${AppCtx.Provider} value=${ctx}>
     <div id="layout">
       <${Sidebar}
         me=${me}
+        open=${navOpen}
         grains=${grains}
         launching=${launching}
         apps=${apps}
         shelf=${shelf}
         currentId=${route.type === "grain" ? route.id : null}
-        onOpen=${(i) => openGrain(i)}
+        onOpen=${(i) => {
+          closeNav();
+          openGrain(i);
+        }}
         onRename=${rename}
-        onLaunch=${launch}
-        onHome=${goHome}
+        onLaunch=${(...a) => {
+          closeNav();
+          launch(...a);
+        }}
+        onHome=${() => {
+          closeNav();
+          goHome();
+        }}
         setPaused=${setPaused}
       />
+      ${navOpen ? html`<div id="nav-backdrop" onClick=${closeNav} />` : null}
       <main>
         <${Topbar}
           me=${me}
           onMe=${setMe}
+          onNav=${() => setNavOpen((o) => !o)}
           grain=${route.type === "grain" ? currentGrain : null}
           onHome=${goHome}
           onRename=${rename}
@@ -556,7 +585,7 @@ function buildForest(grains, shelfIdx) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, grains, launching, apps, shelf, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+function Sidebar({ me, open, grains, launching, apps, shelf, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
   // The shelf is the home surface: it orders the grain forest, hides
   // what the user hid, relabels what they relabeled, and lists the
   // factories the launch policy grants them. `grains` (the live
@@ -576,7 +605,7 @@ function Sidebar({ me, grains, launching, apps, shelf, currentId, onOpen, onRena
   const factories = entries.filter((e) => e.kind === "factory" && !e.hidden);
   const { childrenOf, roots, nameCounts } = buildForest(visible, shelfIdx);
   const pending = launching || [];
-  return html`<aside id="sidebar">
+  return html`<aside id="sidebar" class=${open ? "open" : ""}>
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
     <div class="sidebar-scroll">
       <div class="sidebar-head">grains</div>
@@ -823,7 +852,7 @@ function AppRow({ app, onLaunch }) {
 
 // --- top bar ----------------------------------------------------------
 
-function Topbar({ me, onMe, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
+function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
   const [renaming, setRenaming] = useState(false);
   const [value, setValue] = useState("");
@@ -913,7 +942,37 @@ function Topbar({ me, onMe, grain, onHome, onRename, onShare, onRestart, onStop,
 
   const who = `${me.display_name} (@${me.handle})${me.is_admin ? " · admin" : ""}`;
 
+  // Web Push state for the account menu: null = unknown/unsupported
+  // (controls hidden), else whether this browser holds a subscription.
+  const [pushOn, setPushOn] = useState(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  useEffect(() => {
+    pushSubscription().then((s) => setPushOn(s === undefined ? null : !!s)).catch(() => {});
+  }, []);
+  async function togglePush() {
+    setPushBusy(true);
+    try {
+      if (pushOn) {
+        await disablePush();
+        setPushOn(false);
+      } else {
+        await enablePush();
+        setPushOn(true);
+      }
+    } catch (e) {
+      alert("notifications: " + (e && e.message ? e.message : e));
+    } finally {
+      setPushBusy(false);
+    }
+  }
+  async function testPush() {
+    setAcctOpen(false);
+    const res = await post("/api/push/test", {});
+    if (!res.ok) alert("test notification failed");
+  }
+
   return html`<header id="topbar">
+    <button id="nav-btn" title="menu" aria-label="toggle navigation" onClick=${onNav}>☰</button>
     ${grain && renaming
       ? html`<input
           class="grain-title-input"
@@ -974,6 +1033,12 @@ function Topbar({ me, onMe, grain, onHome, onRename, onShare, onRestart, onStop,
               ${me.avatar_updated_at
                 ? html`<button onClick=${onRemoveAvatar}>remove avatar</button>`
                 : null}
+              ${pushOn !== null
+                ? html`<button disabled=${pushBusy} onClick=${togglePush}>
+                    ${pushOn ? "disable notifications" : "enable notifications…"}
+                  </button>`
+                : null}
+              ${pushOn ? html`<button onClick=${testPush}>test notification</button>` : null}
             </div>`
           : null}
       </div>
@@ -1074,6 +1139,57 @@ function ActiveTab({ tab }) {
   const C = TAB_COMPONENTS[tab] || InstancesTab;
   // Key by tab so switching remounts the view (fresh loader run).
   return html`<${C} key=${tab} />`;
+}
+
+// --- web push (client half; server half is push.rs) -------------------
+
+// Close this device's shown notifications matching `pred` — the local
+// half of acknowledgement (no push, no quota). Best-effort: no SW, no
+// permission, no problem.
+function closeLocalNotifications(pred) {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.ready
+    .then((reg) => reg.getNotifications())
+    .then((ns) => ns.filter(pred).forEach((n) => n.close()))
+    .catch(() => {});
+}
+
+// The VAPID key arrives base64url; subscribe() wants raw bytes.
+function b64urlToBytes(b64) {
+  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+// undefined = this browser can't do push; null = supported, not
+// subscribed; else the live PushSubscription.
+async function pushSubscription() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return undefined;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function enablePush() {
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("permission was not granted");
+  const reg = await navigator.serviceWorker.ready;
+  const { key } = await getJson("/api/push/vapid-key");
+  const sub = await reg.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: b64urlToBytes(key),
+  });
+  const res = await post("/api/push/subscribe", sub.toJSON());
+  if (!res.ok) {
+    await sub.unsubscribe();
+    throw new Error("the server rejected the subscription");
+  }
+}
+
+async function disablePush() {
+  const sub = await pushSubscription();
+  if (!sub) return;
+  await post("/api/push/unsubscribe", { endpoint: sub.endpoint });
+  await sub.unsubscribe();
 }
 
 render(html`<${App} />`, document.getElementById("app"));

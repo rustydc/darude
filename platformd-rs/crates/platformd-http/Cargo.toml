@@ -48,8 +48,15 @@ base64 = "0.22"
 url = "2"
 urlencoding = "2"
 
+# The push routes construct darude_platformd_lib::push::PushCtx, whose
+# client field is a reqwest::Client.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 [dev-dependencies]
 # WebSocket client + mock upstream for the ws_proxy integration test.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 futures-util = "0.3"
 sha1 = "0.10"
+# The push-route test fabricates a browser-side subscription keypair.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand.workspace = true

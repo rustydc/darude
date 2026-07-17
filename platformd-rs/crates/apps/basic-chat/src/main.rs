@@ -44,6 +44,7 @@ use darude_wire::restorable_capnp::restorable;
 use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
 use darude_wire::text_writer_capnp::text_writer;
+use darude_wire::user_notify_v1_capnp::user_notify_v1;
 use futures::StreamExt;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -53,7 +54,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -238,6 +239,10 @@ const ROOM_KEY: &str = "__room__";
 /// push collaborator messages to every connected client so the view
 /// live-updates without a reload.
 struct Subscriber {
+    /// Whether the tab is foregrounded (Page Visibility, reported at
+    /// subscribe time and on visibilitychange). A hidden tab keeps its
+    /// stream but does not count as "someone saw the reply".
+    visible: bool,
     /// The conversation the client is watching.
     conv_id: String,
     /// The originating browser tab's id. Broadcasts carry the sender's
@@ -261,6 +266,14 @@ struct AppCtx {
     /// declares one. Held for the subagent manager tool — the model
     /// never touches it directly.
     spawner: Rc<RefCell<Option<spawn::Client>>>,
+    /// The platform's user-notify.v1 (the `notify` require) — the
+    /// attention channel to the grain owner's devices. Mirrored into
+    /// the stash so the model gets it as a tool; held here for the
+    /// app-level unattended-turn pings and viewed-acknowledgements.
+    notify_cap: Rc<RefCell<Option<user_notify_v1::Client>>>,
+    /// Latched when an unattended-turn ping went out; the next viewer
+    /// attach clears it and retracts the card on every device.
+    notified: Rc<Cell<bool>>,
     /// This grain's depth in a subagent tree: 0 for a launched chat,
     /// parent depth + 1 for a spawned one (read from init.dat). Gates
     /// the manager tool so recursion bottoms out.
@@ -363,17 +376,95 @@ impl AppCtx {
     }
 
     /// Open a long-lived SSE stream for a conversation: register a
+    /// Ping the grain owner's devices about a completed agent turn
+    /// they likely didn't see: always for trigger-fired turns
+    /// (`forced` — the owner was absent by definition), otherwise only
+    /// when no live client is attached at completion (they sent, then
+    /// closed the tab). Fire-and-forget: a failed or rate-limited ping
+    /// never fails the turn. Uses the grain's default tag (empty), so
+    /// repeated unattended replies coalesce to one card per grain, and
+    /// arms the latch the viewer-attach acknowledgement keys on.
+    fn notify_unattended(&self, forced: bool, reply: &str) {
+        if !forced {
+            // Prune dead connections BEFORE deciding "attended": a
+            // closed tab's subscriber row lingers until a send to it
+            // fails, so probe with an SSE comment frame (invisible to
+            // EventSource clients) and drop whoever it bounces off.
+            let mut subs = self.subscribers.borrow_mut();
+            subs.retain(|s| s.tx.send(Bytes::from(": ping\n\n")).is_ok());
+            // Attended means a FOREGROUND tab is watching — a backgrounded
+            // tab keeps its stream but nobody is looking at it.
+            if subs.iter().any(|s| s.visible) {
+                return;
+            }
+        }
+        let Some(cap) = self.notify_cap.borrow().clone() else { return };
+        let title = if forced { "Agent update" } else { "Agent finished" };
+        let body: String = reply.chars().take(200).collect();
+        self.notified.set(true);
+        tokio::task::spawn_local(async move {
+            let mut req = cap.notify_request();
+            req.get().set_title(title);
+            req.get().set_body(&body);
+            if let Err(e) = req.send().promise.await {
+                tracing::debug!("notify_unattended ping failed: {e}");
+            }
+        });
+    }
+
+    /// Viewer-attach acknowledgement: if an unattended-turn ping went
+    /// out since the last view, retract the card on EVERY device (the
+    /// platform pushes a dismiss; each service worker closes by tag).
+    /// The latch bounds dismiss traffic to at most one per ping, so
+    /// SSE reconnect churn can't drain the notify rate budget.
+    fn dismiss_notified(&self) {
+        if !self.notified.replace(false) {
+            return;
+        }
+        let Some(cap) = self.notify_cap.borrow().clone() else { return };
+        tokio::task::spawn_local(async move {
+            if let Err(e) = cap.dismiss_request().send().promise.await {
+                tracing::debug!("notify dismiss failed: {e}");
+            }
+        });
+    }
+
+    /// Page Visibility report from a tab: mark that client's
+    /// subscriber rows, and treat a hidden->visible flip as a viewing
+    /// (the user brought the chat back to the foreground) — the moment
+    /// the cross-device acknowledgement should fire.
+    fn set_visibility(&self, client_id: &str, visible: bool) {
+        let mut became_visible = false;
+        for sub in self.subscribers.borrow_mut().iter_mut() {
+            if sub.client_id == client_id {
+                became_visible |= visible && !sub.visible;
+                sub.visible = visible;
+            }
+        }
+        if became_visible {
+            self.dismiss_notified();
+        }
+    }
+
     /// subscriber and return a streaming response whose body drains the
     /// subscriber's channel. Each collaborator message broadcast to
     /// `conv_id` arrives as a `message` event. The subscriber is pruned
     /// when the client disconnects (the next broadcast finds a closed
     /// channel).
-    fn subscribe_events(&self, conv_id: &str, client_id: &str) -> Response<ChatBody> {
+    fn subscribe_events(&self, conv_id: &str, client_id: &str, visible: bool) -> Response<ChatBody> {
+        // A FOREGROUND viewer just attached: acknowledge any
+        // outstanding unattended-turn notification across all devices.
+        // A background tab's auto-reconnect is not a viewing — its ack
+        // waits for the visibility flip (set_visibility).
+        if visible {
+            self.dismiss_notified();
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
         // A leading comment opens the stream so the browser's
         // EventSource fires `onopen` promptly.
         let _ = tx.send(Bytes::from_static(b": connected\n\n"));
         self.subscribers.borrow_mut().push(Subscriber {
+            visible,
             conv_id: conv_id.to_string(),
             client_id: client_id.to_string(),
             tx,
@@ -571,6 +662,10 @@ impl AppCtx {
             Ok((text, _inp, _out, steps)) => {
                 let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                 self.record_steps(idx, mi, &steps);
+                // A trigger-fired turn is unattended by definition —
+                // this is exactly the "agent replied while you were
+                // away" moment the phone should hear about.
+                self.notify_unattended(true, text.as_str());
                 self.broadcast_message(&conv_id, "", &Message::text("assistant", text, "", ""));
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
@@ -1845,6 +1940,8 @@ fn start_streaming_send(
                         &client_id_done,
                         &Message::text("assistant", text.as_str(), "", ""),
                     );
+                    // Same unattended rule as the non-streaming path.
+                    ctx_done.notify_unattended(false, &text);
                     let meta = serde_json::json!({
                         "reply": text,
                         "inputTokens": in_tok,
@@ -2080,6 +2177,26 @@ async fn handle(
             &serde_json::json!({ "models": models, "selected": selected, "recents": recents }),
         ));
     }
+    // Page Visibility report: {clientId, visible}. Flipping a tab to
+    // visible counts as viewing (cross-device ack); read-tier like the
+    // event stream itself.
+    if method == Method::POST && path == "/api/visibility" {
+        let body_bytes = match req.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+        };
+        #[derive(Deserialize)]
+        struct VisBody {
+            #[serde(rename = "clientId")]
+            client_id: String,
+            visible: bool,
+        }
+        let Some(v) = serde_json::from_slice::<VisBody>(&body_bytes).ok() else {
+            return Ok(err_resp(StatusCode::BAD_REQUEST, "expected {clientId, visible}"));
+        };
+        ctx.set_visibility(&v.client_id, v.visible);
+        return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })));
+    }
     if method == Method::PUT && path == "/api/models/select" {
         if !u.has_write() {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
@@ -2108,14 +2225,19 @@ async fn handle(
     if method == Method::GET {
         if let Some(rest) = path.strip_prefix("/api/conversations/") {
             if let Some(conv_id) = rest.strip_suffix("/events") {
-                let client_id = req
-                    .uri()
-                    .query()
-                    .and_then(|q| {
-                        url_decode_query(q).into_iter().find(|(k, _)| k == "clientId").map(|(_, v)| v)
-                    })
+                let q = req.uri().query().map(url_decode_query).unwrap_or_default();
+                let client_id = q
+                    .iter()
+                    .find(|(k, _)| k == "clientId")
+                    .map(|(_, v)| v.clone())
                     .unwrap_or_default();
-                return Ok(ctx.subscribe_events(conv_id, &client_id));
+                // Absent = visible: old clients and curl behave as before.
+                let visible = q
+                    .iter()
+                    .find(|(k, _)| k == "visible")
+                    .map(|(_, v)| v != "0" && v != "false")
+                    .unwrap_or(true);
+                return Ok(ctx.subscribe_events(conv_id, &client_id, visible));
             }
         }
     }
@@ -2328,6 +2450,9 @@ async fn handle(
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
+                // The sender may have closed the tab mid-turn; ping
+                // only if nobody is attached anymore.
+                ctx.notify_unattended(false, &text);
                 // Fan the assistant reply out to the other watchers.
                 ctx.broadcast_message(
                     id,
@@ -2413,6 +2538,8 @@ fn main() -> Result<()> {
             subscribers: Rc::new(RefCell::new(Vec::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
+            notify_cap: Rc::new(RefCell::new(None)),
+            notified: Rc::new(Cell::new(false)),
             depth,
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: stash.clone(),
@@ -2444,6 +2571,35 @@ fn main() -> Result<()> {
                     }
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {
                         *ctx_for_factory.spawner.borrow_mut() = Some(sp);
+                    }
+                    // The platform's user-notify.v1 (the `notify`
+                    // require) goes straight into the tool stash: the
+                    // model sees an ordinary `notify` tool — "ping my
+                    // owner's devices" — and can forward it into
+                    // code-exec like any stashed cap. Dedup like the
+                    // accept path: re-handshakes replace, not stack.
+                    if let Some(nc) = requires
+                        .take::<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>("notify")
+                    {
+                        *ctx_for_factory.notify_cap.borrow_mut() = Some(nc.clone());
+                        if let Some((iface_id, schema)) =
+                            darude_wire::compiled_schema_for_interface("user-notify.v1")
+                        {
+                            let mut stash = stash_for_factory.borrow_mut();
+                            let entry = StashedCap {
+                                cap: nc.into_client_hook(),
+                                iface_id,
+                                label: "notify".to_string(),
+                                schema: schema.to_vec(),
+                            };
+                            match stash
+                                .iter()
+                                .position(|s| s.iface_id == iface_id && s.label == "notify")
+                            {
+                                Some(i) => stash[i] = entry,
+                                None => stash.push(entry),
+                            }
+                        }
                     }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,

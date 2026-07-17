@@ -37,6 +37,15 @@ darude-platformd-foundation = { path = "../platformd-foundation" }
 scrypt = { version = "0.11", default-features = false, features = ["std"] }
 hmac = "0.12"
 base64 = "0.22"
+
+# Web Push (push.rs): RFC 8291 payload encryption + RFC 8292 VAPID.
+# RustCrypto rather than ring so the RFC test vectors run verbatim —
+# ring can't import a fixed ECDH private key, RustCrypto can.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+# Delivery to the browser's push service (an outbound HTTPS POST).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 url = "2"
 urlencoding = "2"
 pathdiff = "0.2"

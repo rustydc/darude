@@ -4236,6 +4236,34 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
+                if interface == "user-notify.v1" {
+                    use darude_wire::user_notify_v1_capnp::user_notify_v1;
+                    use capnp::capability::FromClientHook;
+                    // A fresh PushCtx per handshake is fine: grain boots
+                    // are rare, the VAPID key is one file read, and the
+                    // rate limiter is process-global by row id so a
+                    // reconnect never refills a budget.
+                    let push = std::sync::Arc::new(crate::push::PushCtx::from_parts(
+                        &self.sup.data_dir,
+                        &self.sup.public_scheme,
+                        &self.sup.public_host,
+                    ));
+                    let client: user_notify_v1::Client =
+                        capnp_rpc::new_client(crate::rpc::notify::NotifyImpl {
+                            db: self.sup.broker.db(),
+                            broker: self.sup.broker.clone(),
+                            instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                            push,
+                            limiter: crate::rpc::notify::global_limiter(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
                 if interface == "shelf.v1" {
                     use darude_wire::shelf_capnp::shelf;
                     use capnp::capability::FromClientHook;
