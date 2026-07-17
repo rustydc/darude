@@ -48,6 +48,17 @@ base64 = "0.22"
 url = "2"
 urlencoding = "2"
 
+# Web Push (push.rs): RFC 8291 payload encryption + RFC 8292 VAPID.
+# RustCrypto rather than ring so the RFC test vectors run verbatim —
+# ring can't import a fixed ECDH private key, RustCrypto can.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+sha2.workspace = true
+aes-gcm = "0.10"
+rand.workspace = true
+# Delivery to the browser's push service (an outbound HTTPS POST).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 [dev-dependencies]
 # WebSocket client + mock upstream for the ws_proxy integration test.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

@@ -53,8 +53,18 @@ const VENDOR_PREACT_JS: &str = include_str!("shell/vendor/preact.module.js");
 const VENDOR_HOOKS_JS: &str = include_str!("shell/vendor/hooks.module.js");
 const VENDOR_HTM_JS: &str = include_str!("shell/vendor/htm.module.js");
 
+// PWA plumbing. The manifest + icons make the shell installable on a
+// phone; the service worker (served at root scope, /sw.js) receives Web
+// Push and shows notifications. All static, no secrets.
+const MANIFEST_JSON: &str = include_str!("shell/manifest.webmanifest");
+const SW_JS: &str = include_str!("shell/sw.js");
+const ICON_192: &[u8] = include_bytes!("shell/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("shell/icon-512.png");
+
 const CT_HTML: &str = "text/html; charset=utf-8";
 const CT_JS: &str = "text/javascript; charset=utf-8";
+const CT_MANIFEST: &str = "application/manifest+json";
+const CT_PNG: &str = "image/png";
 
 /// A static shell asset addressed by its `/shell/<name>` path, returning
 /// the content-type and embedded body. Matching is exact (an allowlist),
@@ -85,6 +95,160 @@ fn static_response(content_type: &'static str, body: &'static str) -> Response {
         .header("content-type", content_type)
         .body(Body::from(body))
         .unwrap()
+}
+
+// --- PWA static endpoints ---------------------------------------------------
+//
+// Served at ROOT paths, not under /shell/: a service worker's maximum
+// scope is its script's directory, and we want scope "/" so one worker
+// covers the whole shell origin. Unauthenticated like the other shell
+// assets. sw.js is no-store so a deploy's new worker is picked up on
+// the next visit instead of after the HTTP cache expires.
+
+async fn route_sw_js() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", CT_JS)
+        .header("cache-control", "no-store")
+        .body(Body::from(SW_JS))
+        .unwrap()
+}
+
+async fn route_manifest() -> Response {
+    static_response(CT_MANIFEST, MANIFEST_JSON)
+}
+
+async fn route_icon_192() -> Response {
+    static_bytes_response(CT_PNG, ICON_192)
+}
+
+async fn route_icon_512() -> Response {
+    static_bytes_response(CT_PNG, ICON_512)
+}
+
+fn static_bytes_response(content_type: &'static str, body: &'static [u8]) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", content_type)
+        .header("cache-control", "public, max-age=86400")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+// --- Web Push API -----------------------------------------------------------
+//
+// The subscription flow (crypto + delivery live in push.rs): the page
+// asks for the VAPID public key, subscribes with the browser's push
+// service, and hands the resulting endpoint + keys back here, stored
+// against the logged-in user. `test` round-trips a real notification so
+// a phone can be verified end-to-end from the account menu. The PushCtx
+// arrives via Extension (installed in serve()); when absent (VAPID key
+// unavailable, or a bare test router), push routes answer 503.
+
+#[derive(Deserialize)]
+struct PushSubscribePayload {
+    endpoint: String,
+    keys: PushSubscribeKeys,
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribePayload {
+    endpoint: String,
+}
+
+fn push_ctx_or_503(
+    ext: &Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+) -> Result<&crate::push::PushCtx, Response> {
+    match ext {
+        Some(axum::Extension(ctx)) if ctx.vapid.is_some() => Ok(ctx),
+        _ => Err(err(StatusCode::SERVICE_UNAVAILABLE, "push is not available on this server")),
+    }
+}
+
+async fn route_api_push_vapid_key(
+    State(state): State<AppState>,
+    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    headers: HeaderMap,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    let ctx = match push_ctx_or_503(&ext) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let key = ctx.vapid.as_ref().expect("checked").public_key_b64();
+    json(StatusCode::OK, serde_json::json!({ "key": key }))
+}
+
+async fn route_api_push_subscribe(
+    State(state): State<AppState>,
+    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    headers: HeaderMap,
+    Json(p): Json<PushSubscribePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(r) = push_ctx_or_503(&ext) {
+        return r;
+    }
+    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    match crate::push::add_subscription(
+        &state.db,
+        &user.id,
+        &p.endpoint,
+        &p.keys.p256dh,
+        &p.keys.auth,
+        ua,
+    ) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("subscribe: {e:#}")),
+    }
+}
+
+async fn route_api_push_unsubscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(p): Json<PushUnsubscribePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    match crate::push::remove_subscription(&state.db, &user.id, &p.endpoint) {
+        Ok(removed) => json(StatusCode::OK, serde_json::json!({ "removed": removed })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("unsubscribe: {e:#}")),
+    }
+}
+
+async fn route_api_push_test(
+    State(state): State<AppState>,
+    ext: Option<axum::Extension<std::sync::Arc<crate::push::PushCtx>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let ctx = match push_ctx_or_503(&ext) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let note = crate::push::Notification {
+        title: "Darude",
+        body: "Test notification — push is working on this device.",
+        url: "/shell/",
+        tag: "test",
+    };
+    match crate::push::send_to_user(ctx, &state.db, &user.id, &note).await {
+        Ok(n) => json(StatusCode::OK, serde_json::json!({ "delivered": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("push test: {e:#}")),
+    }
 }
 
 fn html(body: &'static str) -> Response {
@@ -3871,6 +4035,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/signup", get(route_signup_get).post(route_signup_post))
         // API.
         .route("/healthz", get(route_healthz))
+        // PWA plumbing at root scope (see the handlers' comment).
+        .route("/sw.js", get(route_sw_js))
+        .route("/manifest.webmanifest", get(route_manifest))
+        .route("/icon-192.png", get(route_icon_192))
+        .route("/icon-512.png", get(route_icon_512))
+        .route("/api/push/vapid-key", get(route_api_push_vapid_key))
+        .route("/api/push/subscribe", post(route_api_push_subscribe))
+        .route("/api/push/unsubscribe", post(route_api_push_unsubscribe))
+        .route("/api/push/test", post(route_api_push_test))
         .route("/api/me", get(route_api_me))
         .route(
             "/api/me/avatar",
@@ -4014,7 +4187,13 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
             "platformd: no admin yet. Visit: http://{addr}/setup?token={tok}"
         );
     }
-    let app = build_router(state);
+    // Web Push: one shared context (VAPID key + HTTP client) for the
+    // routes, and a watcher that pings owners about pending powerbox
+    // requests. Missing VAPID key ⇒ ctx.vapid = None ⇒ push routes 503
+    // and the watcher no-ops, but the shell still serves.
+    let push_ctx = std::sync::Arc::new(crate::push::PushCtx::init(&state));
+    tokio::task::spawn_local(crate::push::watch_powerbox(state.clone(), push_ctx.clone()));
+    let app = build_router(state).layer(axum::Extension(push_ctx));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("platformd: http listener {addr}");
     axum::serve(listener, app).await?;
@@ -4708,5 +4887,139 @@ mod tests {
         let e = share_parent_for(&st, &alice, "inst", Some("coder"), &["read".into()], None)
             .unwrap_err();
         assert_eq!(e.0, StatusCode::FORBIDDEN);
+    }
+
+    // The Web Push API surface: PWA plumbing serves unauthenticated,
+    // push routes are session-gated, subscribe validates + stores, and
+    // a router without a PushCtx extension answers 503 instead of 500.
+    #[tokio::test]
+    async fn push_routes_gate_store_and_degrade() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use base64::Engine;
+
+        let state = test_state();
+        let user = create_user(&state.db, "carol", "C", "hunter2hunter2", false).unwrap();
+        let session = darude_platformd_lib::auth::create_session(&state.db, &user.id, None).unwrap();
+        let cookie = format!("{SESSION_COOKIE_NAME}={}", session.id);
+
+        // PWA plumbing is unauthenticated and typed.
+        for (path, ct) in [
+            ("/sw.js", "text/javascript; charset=utf-8"),
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/icon-192.png", "image/png"),
+            ("/icon-512.png", "image/png"),
+        ] {
+            let app = build_router(state.clone());
+            let r = app
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(r.headers().get("content-type").unwrap(), ct, "{path}");
+        }
+
+        // Without the PushCtx extension (bare router): 503, not a panic.
+        let app = build_router(state.clone());
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/push/vapid-key")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+
+        // With it: key round-trips, subscribe stores, unsubscribe removes.
+        let dir = std::env::temp_dir().join(format!("push-http-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ctx = std::sync::Arc::new(crate::push::PushCtx {
+            vapid: Some(crate::push::Vapid::load_or_create(&dir).unwrap()),
+            client: reqwest::Client::new(),
+            contact: "http://localhost:7777".into(),
+        });
+        let with_push =
+            |s: AppState| build_router(s).layer(axum::Extension(ctx.clone()));
+
+        let r = with_push(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/push/vapid-key")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let key = B64.decode(v["key"].as_str().unwrap()).unwrap();
+        assert_eq!(key.len(), 65, "uncompressed P-256 point");
+        assert_eq!(key[0], 0x04);
+
+        // A well-formed subscription without a session is refused (the
+        // Json extractor 422s malformed bodies before auth — fine).
+        let ua_secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let payload = serde_json::json!({
+            "endpoint": "https://fcm.googleapis.com/fcm/send/tok1",
+            "expirationTime": null,
+            "keys": {
+                "p256dh": B64.encode(
+                    p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
+                        &ua_secret.public_key(), false).as_bytes()),
+                "auth": B64.encode([3u8; 16]),
+            },
+        });
+        let r = with_push(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/push/subscribe")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // With the session it lands a row for that user.
+        let r = with_push(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/push/subscribe")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(crate::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(), 1);
+
+        let r = with_push(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/push/unsubscribe")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"endpoint": "https://fcm.googleapis.com/fcm/send/tok1"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(crate::push::subscriptions_for_user(&state.db, &user.id).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

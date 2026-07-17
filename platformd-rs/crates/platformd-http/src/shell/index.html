@@ -3,7 +3,11 @@
 <head>
 <meta charset="utf-8" />
 <title>Darude · shell</title>
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#121212" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" href="/icon-192.png" />
+<link rel="apple-touch-icon" href="/icon-192.png" />
 <style>
   :root {
     color-scheme: light dark;
@@ -15,7 +19,7 @@
     :root { --fg:#f0f0f0; --muted:#a0a0a0; --bg:#121212; --card:#1c1c1c; --border:#2a2a2a; --ok:#86efac; --danger:#fca5a5; }
   }
   * { box-sizing: border-box; }
-  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
   #app { display: contents; }
   #topbar { flex: none; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--card); display: flex; align-items: center; gap: 12px; }
   #topbar .right { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted); }
@@ -159,6 +163,27 @@
   .tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
   .tab-btn { background: none; border: none; padding: 6px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; border-radius: 0; }
   .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  /* --- mobile: the sidebar becomes a slide-over drawer -------------- */
+  #nav-btn { display: none; }
+  #nav-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 35; }
+  @media (min-width: 721px) { #nav-backdrop { display: none; } }
+  @media (max-width: 720px) {
+    #topbar { padding: 8px 10px; padding-top: calc(8px + env(safe-area-inset-top)); gap: 8px; }
+    #nav-btn { display: inline-flex; font-size: 16px; line-height: 1; padding: 4px 9px; flex: none; }
+    #sidebar {
+      position: fixed; top: 0; bottom: 0; left: 0; z-index: 40;
+      width: min(80vw, 300px); transform: translateX(-105%);
+      transition: transform 0.18s ease; box-shadow: 4px 0 24px rgba(0,0,0,0.35);
+      padding-top: env(safe-area-inset-top);
+    }
+    #sidebar.open { transform: none; }
+    .grain-title { max-width: 42vw; }
+    #tabviews { padding: 0 12px 20px; }
+    /* Wide tables scroll inside themselves instead of the page. */
+    #tabviews table { display: block; overflow-x: auto; }
+    dialog { width: 94vw; }
+    button { padding: 6px 12px; }  /* comfortable touch targets */
+  }
 </style>
 <script type="importmap">
 {
