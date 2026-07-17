@@ -43,6 +43,7 @@
 mod bridge;
 mod process;
 mod pty;
+mod search;
 mod workspace;
 
 use anyhow::{anyhow, Result};
@@ -357,9 +358,11 @@ fn main() -> Result<()> {
             let mgr = mgr_f.clone();
             let watches = watches_f.clone();
             let principal = sctx.principal.username.clone();
-            // observe = read-only (list/info/attach); control gates the
-            // mutating surface (launch/write/signal/resize). A read-only
-            // holder like the monitor never gets launch/kill. `owner` is
+            // observe = read-only (list/info/attach, plus reading the
+            // tree: readFile/search/glob); control gates the mutating
+            // surface (launch/exec/writeFile/write/signal/resize). A
+            // read-only holder — the monitor, or an explorer subagent
+            // holding an attenuated cap — never gets launch/kill. `owner` is
             // the whole-grain right owner sessions carry (the shell
             // console dispatches an owner's calls under it), so it
             // implies control — the forgejo bridge's write||owner
