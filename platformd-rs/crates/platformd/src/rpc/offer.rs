@@ -83,6 +83,23 @@ pub struct OfferParams {
     pub slot: Option<String>,
 }
 
+/// The source grain's default offerable interface: the first provide
+/// that isn't platform plumbing. `accept_cap.v1` (the receive inlet)
+/// and `restorable.v1` (the wake-rebuild hook) are advertised by any
+/// grain that receives caps or holds durable ones — neither is ever
+/// the thing a user means to share, so the default skips them. Used
+/// by both the initial offer (when the caller doesn't pin an
+/// interface) and the replay-on-ready (which re-derives the
+/// interface from the manifest every time).
+fn primary_offerable_interface(grain: &crate::manifest::GrainConfig) -> Option<String> {
+    grain
+        .provides
+        .iter()
+        .map(|p| p.interface.as_str())
+        .find(|i| *i != "accept_cap.v1" && *i != "restorable.v1")
+        .map(str::to_string)
+}
+
 /// A `many:` requires slot on the offer target that the offered
 /// interface can bind into.
 struct MatchingSlot {
@@ -230,13 +247,12 @@ pub async fn offer_cap(
             }
             iface.to_string()
         }
-        None => advertised
-            .iter()
-            .find(|iface| **iface != "accept_cap.v1")
-            .ok_or_else(|| {
-                anyhow!("source grain {source} has no non-acceptCap interface; pin one explicitly to offer accept_cap.v1")
-            })?
-            .to_string(),
+        None => primary_offerable_interface(source_grain).ok_or_else(|| {
+            anyhow!(
+                "source grain {source} has no offerable interface; pin one \
+                 explicitly to offer accept_cap.v1 or restorable.v1"
+            )
+        })?,
     };
 
     // Effective rights for this offer. The source grain declares its
@@ -505,15 +521,10 @@ pub async fn replay_auto_offers_for_target(
         let iface = match read_manifest_and_grain_for_instance(db, &source) {
             Ok((m, gid)) => {
                 let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                let pick = g
-                    .provides
-                    .iter()
-                    .find(|p| p.interface != "accept_cap.v1")
-                    .map(|p| p.interface.clone());
-                match pick {
+                match primary_offerable_interface(g) {
                     Some(i) => i,
                     None => {
-                        tracing::warn!(source = %source, "replay: source has no non-acceptCap interface");
+                        tracing::warn!(source = %source, "replay: source has no offerable interface");
                         continue;
                     }
                 }
