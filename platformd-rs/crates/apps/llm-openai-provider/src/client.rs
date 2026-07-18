@@ -291,6 +291,7 @@ fn parse_response(j: &Value) -> ModelTurn {
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
             as u32,
         vendor: j.get("output").filter(|o| o.as_array().is_some_and(|a| !a.is_empty())).cloned(),
+        model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
 }
 

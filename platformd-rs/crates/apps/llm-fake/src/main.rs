@@ -83,6 +83,7 @@ impl ModelClient for DirectiveClient {
                     tool_calls: vec![call.clone()],
                     input_tokens: 10,
                     output_tokens: 5,
+                    model: "gpt-4o-mini-fake".into(),
                     ..Default::default()
                 });
             }
@@ -99,6 +100,7 @@ impl ModelClient for DirectiveClient {
                 text: format!("fake-tools: [{}]", results.join(", ")),
                 input_tokens: 15,
                 output_tokens: 4,
+                model: "gpt-4o-mini-fake".into(),
                 ..Default::default()
             })
         })
@@ -180,6 +182,7 @@ impl llm_chat_v1::Server for FakeLlm {
             let mut resp = results.get().init_resp();
             resp.set_text(&format!("fake-agent: {last_user}"));
             resp.set_error("");
+            resp.set_model("gpt-4o-mini-fake");
             let _ = resp.init_steps(0);
             return Promise::ok(());
         }

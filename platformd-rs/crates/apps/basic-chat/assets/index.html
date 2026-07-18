@@ -48,6 +48,9 @@
     white-space: pre-wrap; word-wrap: break-word;
   }
   .msg .role { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+  /* Reply provenance: the model the provider reported actually using
+     (the request often leaves the pick to the router). */
+  .msg .role .model { font-weight: 400; text-transform: none; letter-spacing: 0; opacity: 0.75; }
   .msg .role .avatar { width: 18px; height: 18px; border-radius: 50%; object-fit: cover; background: var(--border); flex: none; }
   .msg.user { background: rgba(37, 99, 235, 0.07); border-color: rgba(37, 99, 235, 0.2); }
   /* Markdown-rendered message bodies (assistant turns). The parser
@@ -392,7 +395,7 @@
     log.innerHTML = "";
     c.messages.forEach((m, i) => {
       const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments);
+      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model);
       let sawText = false;
       for (const s of steps) {
         if (s.kind === "toolResult") {
@@ -568,7 +571,7 @@
   // Append a live message from a collaborator, keeping it above the
   // debug panel (which always renders last).
   function appendLiveMessage(m) {
-    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments);
+    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model);
     const dbg = log.querySelector(".debug");
     if (dbg) log.insertBefore(el, dbg);
     else log.appendChild(el);
@@ -652,7 +655,7 @@
     return wrap;
   }
 
-  function makeMsgEl(role, text, author, authorId, attachments) {
+  function makeMsgEl(role, text, author, authorId, attachments, model) {
     const div = document.createElement("div");
     div.className = "msg " + role;
     const roleEl = document.createElement("div");
@@ -672,6 +675,13 @@
     const nameEl = document.createElement("span");
     nameEl.textContent = roleLabel(role, author);
     roleEl.appendChild(nameEl);
+    // Assistant provenance: which model actually produced this reply
+    // (provider-reported; the streaming path fills it in at `done`).
+    const modelEl = document.createElement("span");
+    modelEl.className = "model";
+    if (role === "assistant" && model) modelEl.textContent = "· " + model;
+    roleEl.appendChild(modelEl);
+    div._modelEl = modelEl;
     div.appendChild(roleEl);
     const textEl = document.createElement("div");
     textEl._raw = text;
@@ -712,7 +722,15 @@
         }
         const data = dataLines.join("\n");
         if (eventName === "done") {
-          // Final metadata event; nothing to render but flush.
+          // Final metadata: stamp reply provenance (which model the
+          // provider reported actually running) onto the streamed
+          // message's role line.
+          try {
+            const meta = JSON.parse(data);
+            if (meta.model && assistantEl._modelEl) {
+              assistantEl._modelEl.textContent = "· " + meta.model;
+            }
+          } catch {}
           continue;
         }
         if (eventName === "tool") {

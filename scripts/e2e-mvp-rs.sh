@@ -107,6 +107,10 @@ echo "chat reply: $REPLY"
 # turn echoes the (author-prefixed) user message.
 echo "$REPLY" | grep -q 'fake-agent: Alice: hello' \
   || { echo "FAIL: chat reply unexpected"; exit 1; }
+# Reply provenance: the provider-reported model rides AgentResponse
+# up through the enforcer relay into the reply JSON.
+echo "$REPLY" | grep -q '"model":"gpt-4o-mini-fake"' \
+  || { echo "FAIL: reported model missing from reply"; exit 1; }
 echo "PASS: chat → enforcer → provider chain delivered a reply"
 
 # Audit: at least 2 ok 'chat' rows (chat-caretaker + enforcer-caretaker).

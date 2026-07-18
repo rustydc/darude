@@ -120,9 +120,23 @@ struct Message {
     /// to the client.
     #[serde(rename = "authorId", default, skip_serializing_if = "String::is_empty")]
     author_id: String,
+    /// For assistant messages: the model id the provider reported
+    /// actually using — reply provenance (the request's model is often
+    /// empty and a router picks). Empty for user/system messages and
+    /// for providers that don't report one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model: String,
 }
 
 impl Message {
+    /// An assistant reply stamped with the provider-reported model
+    /// (empty when the provider didn't say).
+    fn assistant(content: impl Into<String>, model: impl Into<String>) -> Self {
+        let mut m = Message::text("assistant", content, "", "");
+        m.model = model.into();
+        m
+    }
+
     /// A plain text message with no attachments.
     fn text(role: &str, content: impl Into<String>, author: &str, author_id: &str) -> Self {
         Message {
@@ -131,6 +145,7 @@ impl Message {
             attachments: Vec::new(),
             author: author.into(),
             author_id: author_id.into(),
+            model: String::new(),
         }
     }
 }
@@ -624,11 +639,12 @@ impl AppCtx {
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
-            Ok((text, _inp, _out, steps)) => {
+            Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(&conv_id)?;
-                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+                let reply = Message::assistant(text.as_str(), reported_model);
+                let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
-                self.broadcast_message(&conv_id, "", &Message::text("assistant", text.as_str(), "", ""));
+                self.broadcast_message(&conv_id, "", &reply);
                 Ok((text, steps.len() as u32, conv_id))
             }
             Err(e) => {
@@ -682,14 +698,15 @@ impl AppCtx {
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
         match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
-            Ok((text, _inp, _out, steps)) => {
-                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+            Ok((text, reported_model, _inp, _out, steps)) => {
+                let reply = Message::assistant(text.as_str(), reported_model);
+                let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 // A trigger-fired turn is unattended by definition —
                 // this is exactly the "agent replied while you were
                 // away" moment the phone should hear about.
                 self.notify_unattended(true, text.as_str());
-                self.broadcast_message(&conv_id, "", &Message::text("assistant", text, "", ""));
+                self.broadcast_message(&conv_id, "", &reply);
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
         }
@@ -878,6 +895,7 @@ impl AppCtx {
             attachments: m.attachments.clone(),
             author: m.author.clone(),
             author_id: m.author_id.clone(),
+            model: m.model.clone(),
         }));
         out
     }
@@ -1359,13 +1377,17 @@ async fn send_chat(
 /// each tool_call dynamically. Returns (text, input_tokens,
 /// output_tokens, steps) — the step trace is captured so the chat can
 /// persist + show the tool inputs/outputs.
+/// Returns (text, reported model, input tokens, output tokens, steps).
+/// The reported model is the provider's own statement of what ran —
+/// distinct from the `model` argument, the caller's request (often
+/// empty = router/provider default).
 async fn send_agent(
     llm: &llm_chat_v1::Client,
     stash: &Rc<RefCell<Vec<StashedCap>>>,
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
-) -> Result<(String, u32, u32, Vec<Step>), String> {
+) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
     let mut messages = messages.to_vec();
@@ -1401,8 +1423,9 @@ async fn send_agent(
     if !err.is_empty() && text.is_empty() {
         return Err(err.to_string());
     }
+    let reported_model = text_of(inner.get_model());
     let (steps, input_tokens, output_tokens) = collect_steps(inner)?;
-    Ok((text, input_tokens, output_tokens, steps))
+    Ok((text, reported_model, input_tokens, output_tokens, steps))
 }
 
 /// Adapts the grain's `run_fired_turn` to the `notify::SelfFire` seam so the
@@ -1972,6 +1995,7 @@ fn start_streaming_send(
                 let inner = r.as_ref().and_then(|r| r.get_resp().ok());
                 let mut text = String::new();
                 let mut err_text = String::new();
+                let mut reported_model = String::new();
                 let mut in_tok = 0u32;
                 let mut out_tok = 0u32;
                 let mut steps: Vec<Step> = Vec::new();
@@ -1988,6 +2012,7 @@ fn start_streaming_send(
                         .and_then(|t| t.to_str().ok())
                         .map(|s| s.to_string())
                         .unwrap_or_default();
+                    reported_model = text_of(inner.get_model());
                     if let Ok((s, i, o)) = collect_steps(inner) {
                         steps = s;
                         in_tok = i;
@@ -2009,22 +2034,19 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let mi =
-                        ctx_done.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+                    let reply = Message::assistant(text.as_str(), reported_model.as_str());
+                    let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.note_model_used(&user_id_done, &model);
                     // Fan the completed reply out to other watchers
                     // (the sender already streamed it to its own tab).
-                    ctx_done.broadcast_message(
-                        &conv_id_done,
-                        &client_id_done,
-                        &Message::text("assistant", text.as_str(), "", ""),
-                    );
+                    ctx_done.broadcast_message(&conv_id_done, &client_id_done, &reply);
                     // Same unattended rule as the non-streaming path.
                     ctx_done.notify_unattended(false, &text);
                     let meta = serde_json::json!({
                         "reply": text,
+                        "model": reported_model,
                         "inputTokens": in_tok,
                         "outputTokens": out_tok,
                     });
@@ -2432,6 +2454,7 @@ async fn handle(
                     attachments,
                     author: u.display_name.clone(),
                     author_id: u.user_id.clone(),
+                    model: String::new(),
                 };
                 ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg);
@@ -2475,30 +2498,24 @@ async fn handle(
                 }
                 // Branch: if the user has offered any caps into this
                 // chat (via powerbox), use the agent() loop so the
-                // LLM can dispatch them as tools. Otherwise fall
-                // back to plain chat() — same wire shape, lower
-                // overhead, preserves the existing e2e behavior.
-                let has_tools = !ctx.stash.borrow().is_empty();
-                // When the user has offered a sink tool (so we're in agent
-                // mode), also vend the self_notify mint tool, bound to THIS
-                // conversation + user — the model can mint a durable callback
-                // and hand it to any sink (e.g. outline.watch). Pure-chat turns
-                // stay on send_chat, unchanged.
-                let mut extra_tools = if has_tools {
-                    vec![ctx.self_notify_tool(id, &u)]
-                } else {
-                    Vec::new()
-                };
-                // Agent turns can also spawn attenuated subagents when
-                // the grain holds a spawner (see subagent_mgr_tool).
-                if has_tools {
-                    if let Some(mgr) = ctx.subagent_mgr_tool() {
-                        extra_tools.push(mgr);
-                    }
+                // LLM can dispatch them as tools. This is always the
+                // agent() path: the platform notify tool is stashed at
+                // every handshake, so the plain chat() fallback was
+                // unreachable — it survives only as summarize()'s
+                // deliberate tool-free call.
+                //
+                // Per-turn extras: the self_notify mint tool, bound to
+                // THIS conversation + user (the model can mint a durable
+                // callback and hand it to any sink, e.g. outline.watch),
+                // and the subagent manager when the grain holds a
+                // spawner.
+                let mut extra_tools = vec![ctx.self_notify_tool(id, &u)];
+                if let Some(mgr) = ctx.subagent_mgr_tool() {
+                    extra_tools.push(mgr);
                 }
-                let (text, model, inp, out, steps) = if has_tools {
+                let (text, model, inp, out, steps) =
                     match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
-                        Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
+                        Ok(r) => r,
                         Err(msg) => {
                             if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
                                 conv.messages.push(Message::text(
@@ -2510,24 +2527,9 @@ async fn handle(
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
-                    }
-                } else {
-                    match send_chat(&llm, &context_msgs, &req_model).await {
-                        Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
-                        Err(msg) => {
-                            if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
-                                conv.messages.push(Message::text(
-                                    "assistant",
-                                    format!("[error] {msg}"),
-                                    "",
-                                    "",
-                                ));
-                            }
-                            return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
-                        }
-                    }
-                };
-                let mi = ctx.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+                    };
+                let reply_msg = Message::assistant(text.as_str(), model.as_str());
+                let mi = ctx.push_message(idx, reply_msg.clone());
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
@@ -2535,11 +2537,7 @@ async fn handle(
                 // only if nobody is attached anymore.
                 ctx.notify_unattended(false, &text);
                 // Fan the assistant reply out to the other watchers.
-                ctx.broadcast_message(
-                    id,
-                    &client_id,
-                    &Message::text("assistant", text.as_str(), "", ""),
-                );
+                ctx.broadcast_message(id, &client_id, &reply_msg);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
