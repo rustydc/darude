@@ -126,11 +126,59 @@ mints the spawned instance's ownership cap with the grain's declared
 rights (not empty), so a spawned provider's cap is re-delegatable into
 a consumer's typed slot exactly like a launch-wired one.
 
+## Long-lived children (keep + re-drive)
+
+**Status:** implemented (`scripts/e2e-subagent-keep-rs.sh`). By
+default `subagent_mgr.spawn` stays one round trip (spawn → run →
+answer; the child instance persists for audit but the parent keeps no
+handle). Pass `keep: true` and the child becomes a **persistent,
+assignable worker**:
+
+- After the spawn call returns, the parent's stash holds the child's
+  `subagent.v1` cap under the child's `name`, so the model has a
+  `<name>_run` tool for follow-up tasks. No new mechanism: `spawn.v1`
+  gained a `keep` flag, and the platform honors it by running the
+  ordinary powerbox offer *back at the spawner* — a durable
+  `powerbox:<child>` broker row, parented under the spawner's
+  ownership row, delivered through the spawner's `accept_cap.v1`.
+- Durability on both ends is the existing machinery. The parent's
+  replay-on-ready re-delivers the row into its stash on every wake;
+  the caretaker's LazyProvider dials (and wakes) the child on every
+  call. The keep e2e proves the hold across a full platformd restart.
+- **Re-drive keeps context.** `subagent.v1.run` gained
+  `conversationId` (in and out): empty starts a fresh thread in the
+  child (one run = one thread in its UI, as before); passing a prior
+  run's id appends the task to that thread, so the child sees its
+  earlier work. An unknown id fails loudly rather than silently
+  forking.
+- **Blobs travel.** `run` and `spawn` both take `blobs :List(Blob)`
+  (the model passes `blob://` refs it holds; the loop resolves them at
+  the boundary, docs/blobs.md) and they land as ordinary attachments
+  on the child's task turn — size/type-policed by the same validation
+  as composer uploads.
+- **Sever is the leash.** The keep row chains under the ownership row,
+  which chains under the parent's spawn authority — severing any of
+  them cuts the re-drive path with a clean revocation error while the
+  parent's own tools keep working. `keep` requires a non-empty `name`
+  (it's the tool handle) and a spawner grain that provides
+  `accept_cap.v1`; both are validated before the child exists.
+
+One shared fix rode along: the powerbox default-interface pick (initial
+offer *and* replay) now skips `restorable.v1` in addition to
+`accept_cap.v1`, so offering a chat grain yields `subagent.v1` — the
+drive surface — instead of the platform's wake-rebuild hook.
+
 ## Deferred
 
-- **Long-lived children / re-drive.** `subagent_mgr.spawn` is one
-  round trip (spawn → run → answer); the child instance persists and
-  its `subagent.v1` cap could be stashed for follow-up `run()`s, but
-  the manager doesn't keep it yet.
 - **Per-method attenuation.** Rights stay grain-level; each tool being
   its own grain makes that adequate today.
+- **Child-initiated completion pings.** run() is still a blocking round
+  trip; a kept child that should work unattended and ping its parent
+  (or the user, via user-notify.v1) when done wants a fire-and-forget
+  run mode plus the durable-trigger machinery. The pieces exist
+  (docs/durable-held-caps.md); the wiring doesn't.
+- **Owner access to a spawned child's UI.** The transcript is readable
+  in the child's own web UI only via the shell of a user who holds a
+  cap on the child — spawned children are parent-held, so today the
+  human inspects the transcript through the parent (or the store
+  directly). A "surface my children to my owner" grant is future work.

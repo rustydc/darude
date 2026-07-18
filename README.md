@@ -69,7 +69,11 @@ First-party grains (`platformd-rs/crates/apps/`):
   a `subagent_spawn` tool spawns a sibling chat grain whose entire
   authority — the llm backend plus whichever tools the model selects —
   is delegated at spawn time as fresh, severable broker grants chained
-  under the parent's own (`docs/subagents.md`).
+  under the parent's own. Spawning with `keep: true` makes the child
+  **long-lived**: it stays in the parent's stash as a `<name>_run`
+  tool for follow-up tasks (with per-thread context, attachments, and
+  a hold that survives hibernation on both ends) until its grant is
+  severed (`docs/subagents.md`).
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK. Doubles as the
   subagent body: it provides `subagent.v1` (`run(task)` over capnp), so

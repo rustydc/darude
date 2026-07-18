@@ -292,7 +292,9 @@ For anyone touching a provider adapter or adding a Blob surface:
 - An image-generation grain returning a Blob (designed: egress-mediated,
   provider-symmetric; deliberately *not* the vendors' built-in image tools,
   which would bypass audit/sever/attenuation).
-- `blobs` param on the subagent spawn tool, mirroring code-exec's, so a
-  subagent can be handed an attachment.
+- ~~`blobs` param on the subagent spawn tool, mirroring code-exec's, so a
+  subagent can be handed an attachment.~~ Done — `subagent_mgr.spawn` and
+  `subagent.v1.run` both take `List(Blob)`; the payloads land as
+  attachments on the child's task turn (docs/subagents.md, the keep e2e).
 - Downscaling for over-4 MiB images (today the model is told to fetch a
   smaller version; a resize step would let it view anything it holds).
