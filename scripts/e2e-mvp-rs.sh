@@ -4,7 +4,7 @@
 # Same assertions as the TS script:
 #   - all three instances reach 'ready'
 #   - basic-chat reverse-proxies to a working chain
-#   - a chat message round-trips and returns "fake-echo: hello"
+#   - a chat message round-trips and returns "fake-agent: Alice: hello"
 #   - >= 2 audit hops recorded (chat-caretaker + enforcer-caretaker)
 #   - severing the chat's llm cap blocks subsequent chat calls
 #   - enforcer + provider stay 'ready' after the sever
@@ -102,7 +102,10 @@ REPLY=$(api -X POST -H 'content-type: application/json' \
 # basic-chat is multi-user: each user turn is prefixed with the sender's
 # display name (here "Alice") so the model — and the fake echo — see it.
 echo "chat reply: $REPLY"
-echo "$REPLY" | grep -q 'fake-echo: Alice: hello' \
+# The reply rides the agent() path — basic-chat always has at least
+# the platform notify tool stashed — and llm-fake's no-directive agent
+# turn echoes the (author-prefixed) user message.
+echo "$REPLY" | grep -q 'fake-agent: Alice: hello' \
   || { echo "FAIL: chat reply unexpected"; exit 1; }
 echo "PASS: chat → enforcer → provider chain delivered a reply"
 
