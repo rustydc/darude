@@ -186,9 +186,9 @@ echo "PASS: worker_run re-drove the same child (no new instance)"
 
 # --- conversation continuation: same thread, growing context --------
 # The child's transcript is its ordinary chat store; assert against
-# it directly (same style as the control.sqlite reads). A spawned
-# grain's HTTP UI is parent-held, not user-held, so there's no
-# cookie-path in.
+# it directly (same style as the control.sqlite reads — index-exact,
+# no HTTP shape in the way). The owner-facing HTTP path into a child
+# is covered by e2e-subagent-surface-rs.sh.
 CHILD_DB="$DATA_DIR/instances/$CHILD_ID/state/chat.db"
 child_conv() { # newest subagent conversation: "<id> <message count>"
   python3 - "$CHILD_DB" <<'EOF'

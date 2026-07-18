@@ -168,6 +168,41 @@ offer *and* replay) now skips `restorable.v1` in addition to
 `accept_cap.v1`, so offering a chat grain yields `subagent.v1` — the
 drive surface — instead of the platform's wake-rebuild hook.
 
+## Surfacing children to their humans (derived access)
+
+**Status:** implemented (`scripts/e2e-subagent-surface-rs.sh`).
+Spawned grains are **grain-held**: the ownership row's subject is the
+spawning grain, and no user ever gets a capability row on the child.
+Humans reach them anyway, by one rule evaluated live at each request:
+
+> **Whoever can reach a grain can reach everything it spawned.**
+
+`check_app_access_full` (and the shell's instance listing) fall back
+to walking `app_instances.parent_id` upward; the nearest ancestor the
+user holds a live grant on supplies the access — its **rights** (a
+view-only collaborator on the chat is view-only in every child), its
+**cap id** (onward shares of a child chain under — and sever with —
+the user's own parent access), and its share tag. No rows are minted,
+so nothing can drift: severing or attenuating the parent grant
+re-shapes the whole subtree view at the next request, with per-child
+bookkeeping structurally impossible to get wrong. It also means a
+parent grain can never hide children from the human above it — an
+anti-confinement guarantee, not a courtesy.
+
+Two deliberate consequences, written down so nobody rediscovers them:
+
+- **`app_instances.parent_id` is an authorization input now**, not
+  just the shell's nesting hint. It is platform-written
+  (`create_instance`, from the spawner id) and never grain-settable;
+  unit tests pin the walk's cycle/tombstone behavior.
+- **A severed child stays auditable.** The walk keys on the *user's*
+  ancestor access, not the child's (possibly severed) ownership row —
+  so after the kill switch, the child's caps are dead but its
+  transcript is still readable. Post-mortem beats amnesia.
+
+This is HTTP/shell-surface derivation only; the capnp membrane is
+untouched — grains still reach nothing they weren't handed.
+
 ## Deferred
 
 - **Per-method attenuation.** Rights stay grain-level; each tool being
@@ -177,8 +212,7 @@ drive surface — instead of the platform's wake-rebuild hook.
   (or the user, via user-notify.v1) when done wants a fire-and-forget
   run mode plus the durable-trigger machinery. The pieces exist
   (docs/durable-held-caps.md); the wiring doesn't.
-- **Owner access to a spawned child's UI.** The transcript is readable
-  in the child's own web UI only via the shell of a user who holds a
-  cap on the child — spawned children are parent-held, so today the
-  human inspects the transcript through the parent (or the store
-  directly). A "surface my children to my owner" grant is future work.
+- **Private children.** The derivation rule makes "a grain with
+  children its accessors can't see" impossible by construction. If a
+  hide-from-collaborators story is ever wanted, it needs a different
+  mechanism (UI-level hiding, not authorization).
