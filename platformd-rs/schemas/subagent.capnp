@@ -13,13 +13,28 @@
 # conversation in the child grain, so a human can open the child's UI
 # and watch (or audit) the subagent's work after the fact.
 
+using Blob = import "blob.capnp".Blob;
+
 interface SubagentV1 {
   # Run one task to completion through the child's agent loop and
   # return the final text. `model` is passed through to the llm
   # require (empty = upstream default). A loop failure comes back in
   # `error` with empty `result`. `steps` counts the loop's recorded
   # steps (model turns + tool dispatches) for the parent's trace.
-  run @0 (task :Text, model :Text) -> (result :Text, error :Text, steps :UInt32);
+  #
+  # `conversationId` selects the thread the task runs in. Empty =
+  # a fresh conversation (one run() = one thread in the child's UI).
+  # Passing a prior run's returned `conversationId` appends the task
+  # to that thread instead, so a re-driven child keeps its context —
+  # the follow-up run sees everything the earlier runs saw. An
+  # unknown id fails the call rather than silently starting over.
+  #
+  # `blobs` are binary payloads (images, PDFs, files) attached to
+  # the task turn, exactly like attachments on a user message: the
+  # child's model sees them as parts and can pass them onward to its
+  # own Blob-taking tools.
+  run @0 (task :Text, model :Text, conversationId :Text, blobs :List(Blob))
+      -> (result :Text, error :Text, steps :UInt32, conversationId :Text);
 }
 
 # subagent_mgr.v1 — the PARENT-side tool surface.
@@ -49,6 +64,20 @@ interface SubagentMgr {
   # nor, through it, blow the parent's. Requires the parent's package
   # to contain an `enforcer` grain (the agent package does); zero =
   # share the parent's enforcer, as before (docs/subagents.md).
-  spawn @0 (task :Text, tools :List(Text), name :Text, budgetTokens :UInt64)
+  #
+  # `keep`, when true, makes the child LONG-LIVED: the platform
+  # offers the child's subagent.v1 back to the parent as a durable
+  # stash cap labeled `name`, so after this call returns the parent's
+  # model holds a `<name>_run` tool it can call to assign follow-up
+  # tasks. The stash row survives both grains' hibernation (it rides
+  # the same replay-on-ready as any powerbox cap, and calls through
+  # it wake the child), and severing it — or anything above it —
+  # cuts the child loose. keep=false is the one-shot behavior: the
+  # child instance persists for audit but the parent keeps no handle.
+  #
+  # `blobs` are attachments handed to the child's first task turn
+  # (see SubagentV1.run).
+  spawn @0 (task :Text, tools :List(Text), name :Text, budgetTokens :UInt64,
+            keep :Bool, blobs :List(Blob))
         -> (result :Text, instanceId :Text, error :Text, steps :UInt32);
 }

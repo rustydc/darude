@@ -1311,7 +1311,7 @@ fn blobify_schema(v: Value) -> Value {
 /// forwarder" (params include `tools :List`, typically List(OpaqueCap)).
 /// This guidance is model-agnostic, so it lives in the shared core.
 fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> String {
-    let (has_script, has_tools, has_task, has_blobs) = inspect_params(param);
+    let (has_script, has_tools, has_task, has_blobs, has_conversation) = inspect_params(param);
     if has_task && has_tools {
         return "Spawn a subagent: a fresh, isolated agent instance that runs one \
             task to completion and returns its final answer.\n\
@@ -1322,8 +1322,28 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
             [\"search\", \"fetch\"]); it holds nothing else, and cannot use \
             tools you don't pass. `name` labels it for the user. Use this to \
             delegate a self-contained subtask with only the capabilities that \
-            subtask needs; the call blocks until the subagent finishes."
+            subtask needs; the call blocks until the subagent finishes.\n\
+            \n\
+            `keep: true` makes the subagent long-lived: after this call you \
+            hold a `<name>_run` tool for assigning it follow-up tasks (it \
+            keeps its transcript, so it remembers earlier runs). Keep a \
+            subagent when the work is ongoing; omit `keep` for one-shot \
+            delegation. `blobs` hands it binary payloads (blob:// ids you \
+            hold) as attachments on the task."
             .to_string();
+    }
+    if has_task && has_conversation {
+        return format!(
+            "Assign a task to `{prefix}`, a persistent subagent you hold. The \
+            call blocks until it finishes and returns its final answer plus a \
+            `conversationId`.\n\
+            \n\
+            The subagent does NOT see this conversation — `task` must carry \
+            everything it needs. By default each task starts a fresh thread; \
+            pass a prior call's `conversationId` to continue that thread \
+            instead, so the subagent sees its earlier work. `blobs` attaches \
+            binary payloads (blob:// ids you hold) to the task."
+        );
     }
     if has_script {
         let mut desc = "Run a Python script in a Monty sandbox.\n\
@@ -1362,12 +1382,13 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
     }
 }
 
-fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool) {
-    let Ok(fields) = schema.get_fields() else { return (false, false, false, false) };
+fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool, bool) {
+    let Ok(fields) = schema.get_fields() else { return (false, false, false, false, false) };
     let mut has_script = false;
     let mut has_tools = false;
     let mut has_task = false;
     let mut has_blobs = false;
+    let mut has_conversation = false;
     for i in 0..fields.len() {
         let f = fields.get(i);
         let Ok(name_reader) = f.get_proto().get_name() else { continue };
@@ -1380,9 +1401,11 @@ fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool) {
             has_task = true;
         } else if name == "blobs" {
             has_blobs = true;
+        } else if name == "conversationId" {
+            has_conversation = true;
         }
     }
-    (has_script, has_tools, has_task, has_blobs)
+    (has_script, has_tools, has_task, has_blobs, has_conversation)
 }
 
 // -- JSON <-> introspect Value -------------------------------------

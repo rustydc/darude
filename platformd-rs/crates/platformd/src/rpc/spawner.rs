@@ -261,6 +261,7 @@ impl spawn::Server for SpawnImpl {
         let init_params = pry!(p.get_params()).to_vec();
         let instance_name = pry!(pry!(p.get_name()).to_str()).to_string();
         let grain_hint = pry!(pry!(p.get_grain_id()).to_str()).to_string();
+        let keep = p.get_keep();
 
         // Extract the spawn-time grants. The row-id recovery happens
         // here, while the params (and their cap table) are live; the
@@ -349,6 +350,7 @@ impl spawn::Server for SpawnImpl {
                 grants,
                 instance_name,
                 grain_hint,
+                keep,
                 &mut results,
             )
             .await
@@ -376,6 +378,7 @@ async fn do_spawn(
     grants: Vec<GrantSpec>,
     instance_name: String,
     grain_hint: String,
+    keep: bool,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
     // 1. Look up the package + its manifest, then pick the grain
@@ -411,6 +414,26 @@ async fn do_spawn(
         }
     };
     let grain_id = grain.id.clone();
+
+    // 1b. A keep-spawn ends with the child's interface offered back
+    //     through the spawner's accept_cap.v1 inlet — validate the
+    //     inlet exists BEFORE the instance is created, so a keep that
+    //     can't be honored fails with no orphan (same fail-closed
+    //     posture as grant validation).
+    if keep {
+        let (spawner_manifest, spawner_grain_id) =
+            crate::rpc::offer::read_manifest_and_grain_for_instance(&db, &spawner_id)
+                .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
+        let spawner_grain = spawner_manifest
+            .grain(&spawner_grain_id)
+            .unwrap_or_else(|| spawner_manifest.primary_grain());
+        if !spawner_grain.provides.iter().any(|p| p.interface == "accept_cap.v1") {
+            anyhow::bail!(
+                "keep: spawner grain does not provide accept_cap.v1, so the kept \
+                 child cap has nowhere to land"
+            );
+        }
+    }
 
     // 2. Materialize a fresh app_instance row for that grain.
     let installed_pkg = crate::install::InstalledPackage {
@@ -550,6 +573,39 @@ async fn do_spawn(
         )
         .await
         .with_context(|| "deliver spawn-time stash grants")?;
+    }
+
+    // 8b. keep: offer the child's `interface` back to the spawner as
+    //     a durable powerbox-style grant. offer_cap does the whole
+    //     job — mints the `powerbox:<child>` row (parented under the
+    //     ownership grant, so the sever walk covers it), wraps a
+    //     LazyProvider caretaker (calls wake a hibernated child), and
+    //     delivers it through the spawner's accept_cap.v1 now. The
+    //     replay-on-ready re-delivers from the row on every spawner
+    //     wake, which is what makes the hold durable. slot "" forces
+    //     the tool channel: a kept child is a tool, never a typed
+    //     binding. This runs BEFORE the child's first task, so a
+    //     keep-spawn whose offer fails errors out with the child
+    //     idle, not mid-work.
+    if keep {
+        crate::rpc::offer::offer_cap(
+            crate::rpc::offer::OfferParams {
+                target: spawner_id.clone(),
+                source: inst.instance_id.clone(),
+                interface: Some(interface.clone()),
+                label: Some(display_name.clone()),
+                parent_id: Some(new_cap_id.clone()),
+                offerer_username: None,
+                rights: None,
+                slot: Some(String::new()),
+            },
+            &db,
+            &broker,
+            sessions.clone(),
+            starter.clone(),
+        )
+        .await
+        .with_context(|| "keep: offer child cap back to spawner")?;
     }
 
     // 9. Build a caretaker pointing at the new instance's

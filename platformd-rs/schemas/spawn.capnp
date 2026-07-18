@@ -96,6 +96,17 @@ interface Spawn {
   # The returned cap is a fresh caretaker pointing at the new
   # instance's `interface` provider. Calls audit + sever-check
   # the same as any handshake-acquired cap.
+  #
+  # `keep` makes the spawner's hold on the child DURABLE: besides
+  # returning the session-scoped cap, the platform records a
+  # powerbox-style offer of the child's `interface` back to the
+  # spawner (label = `name`, parented under the spawner's ownership
+  # row so the sever walk covers it) and delivers it through the
+  # spawner's accept_cap.v1 before spawn returns. The replay-on-ready
+  # then re-delivers it on every wake, so the spawner still holds the
+  # child after either side hibernates. Requires the spawner's grain
+  # to provide accept_cap.v1 — validated before the instance is
+  # created, so a keep-spawn that can't be kept fails with no orphan.
   spawn @0 (
     packageId :Text,
     interface :Text,
@@ -103,5 +114,6 @@ interface Spawn {
     grants    :List(SpawnGrant),
     name      :Text,
     grainId   :Text,
+    keep      :Bool,
   ) -> (cap :Capability, instanceId :Text);
 }

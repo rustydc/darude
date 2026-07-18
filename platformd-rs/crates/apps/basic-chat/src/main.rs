@@ -558,33 +558,55 @@ impl AppCtx {
         })
     }
 
-    /// One subagent task, run in THIS grain: a fresh conversation
-    /// holding the task, one agent turn over the grain's own llm
-    /// require + tool stash, transcript persisted like any chat.
-    /// Shared by the capnp `subagent.v1.run` server (the child side
-    /// of a spawn) — a human can open this grain's UI afterwards and
-    /// read exactly what the subagent did.
-    async fn run_subagent_task(&self, task: &str, model: &str) -> Result<(String, u32), String> {
+    /// One subagent task, run in THIS grain: a task turn, one agent
+    /// turn over the grain's own llm require + tool stash, transcript
+    /// persisted like any chat. Shared by the capnp `subagent.v1.run`
+    /// server (the child side of a spawn) — a human can open this
+    /// grain's UI afterwards and read exactly what the subagent did.
+    ///
+    /// `continue_conv` empty = a fresh conversation (one run() = one
+    /// thread in the UI); a prior run's returned id = append the task
+    /// to that thread, so a re-driven child keeps its context. An
+    /// unknown id is an error, never a silent fresh start.
+    /// `attachments` land on the task turn like composer attachments.
+    /// Returns (final text, step count, conversation id).
+    async fn run_subagent_task(
+        &self,
+        task: &str,
+        model: &str,
+        continue_conv: &str,
+        mut attachments: Vec<Attachment>,
+    ) -> Result<(String, u32, String), String> {
         self.ensure_room_loaded();
         let llm = self
             .llm
             .borrow()
             .clone()
             .ok_or_else(|| "llm not bound (spawned without an llm grant?)".to_string())?;
-        // A fresh conversation per task keeps the transcript legible:
-        // one run() = one thread in the child's UI. Indices are
-        // re-resolved by id around every await — concurrent run()s
-        // (or a collaborator's /new) shift positions under us.
-        let (conv_id, conv) = {
-            let mut room = self.room.borrow_mut();
-            let title: String = task.chars().take(40).collect();
-            let c = room.fresh(&title);
-            room.conversations.insert(0, c.clone());
-            (c.id.clone(), c)
+        validate_attachments(&mut attachments)?;
+        // Indices are re-resolved by id around every await —
+        // concurrent run()s (or a collaborator's /new) shift
+        // positions under us.
+        let conv_id = if continue_conv.is_empty() {
+            let (conv_id, conv) = {
+                let mut room = self.room.borrow_mut();
+                let title: String = task.chars().take(40).collect();
+                let c = room.fresh(&title);
+                room.conversations.insert(0, c.clone());
+                (c.id.clone(), c)
+            };
+            if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
+                tracing::warn!("chat store: insert subagent conversation failed: {e}");
+            }
+            conv_id
+        } else {
+            let room = self.room.borrow();
+            room.conversations
+                .iter()
+                .find(|c| c.id == continue_conv)
+                .map(|c| c.id.clone())
+                .ok_or_else(|| format!("no conversation {continue_conv:?} in this grain"))?
         };
-        if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
-            tracing::warn!("chat store: insert subagent conversation failed: {e}");
-        }
         let idx_of = |id: &str| -> Result<usize, String> {
             self.room
                 .borrow()
@@ -593,9 +615,10 @@ impl AppCtx {
                 .position(|c| c.id == id)
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
-        let idx = idx_of(&conv_id)?;
-        self.push_message(idx, Message::text("user", task, "", ""));
-        self.broadcast_message(&conv_id, "", &Message::text("user", task, "", ""));
+        let mut task_msg = Message::text("user", task, "", "");
+        task_msg.attachments = attachments;
+        self.push_message(idx_of(&conv_id)?, task_msg.clone());
+        self.broadcast_message(&conv_id, "", &task_msg);
         let context_msgs = self.build_context(&llm, idx_of(&conv_id)?).await;
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
@@ -606,7 +629,7 @@ impl AppCtx {
                 let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
                 self.record_steps(idx, mi, &steps);
                 self.broadcast_message(&conv_id, "", &Message::text("assistant", text.as_str(), "", ""));
-                Ok((text, steps.len() as u32))
+                Ok((text, steps.len() as u32, conv_id))
             }
             Err(e) => {
                 self.push_message(
@@ -1024,27 +1047,67 @@ impl subagent_v1::Server for SubagentRunImpl {
         let p = pry!(params.get());
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
+        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
+        let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         if task.trim().is_empty() {
             return Promise::err(capnp::Error::failed("subagent run: empty task".into()));
         }
         let app = self.app.clone();
         Promise::from_future(async move {
             let mut r = results.get();
-            match app.run_subagent_task(&task, &model).await {
-                Ok((text, steps)) => {
+            match app.run_subagent_task(&task, &model, &continue_conv, attachments).await {
+                Ok((text, steps, conv_id)) => {
                     r.set_result(&text);
                     r.set_error("");
                     r.set_steps(steps);
+                    r.set_conversation_id(&conv_id);
                 }
                 Err(e) => {
                     r.set_result("");
                     r.set_error(&e);
                     r.set_steps(0);
+                    r.set_conversation_id("");
                 }
             }
             Ok(())
         })
     }
+}
+
+/// Lower a wire `List(Blob)` into the store-side Attachment shape
+/// (base64 data). Size/type policing happens in validate_attachments
+/// on the run path, same as composer attachments.
+fn read_blob_attachments(
+    list: capnp::struct_list::Reader<'_, darude_runtime::blob::Owned>,
+) -> capnp::Result<Vec<Attachment>> {
+    let mut out = Vec::with_capacity(list.len() as usize);
+    for b in list.iter() {
+        out.push(Attachment {
+            mime_type: b.get_mime_type()?.to_str()?.to_string(),
+            file_name: b.get_file_name()?.to_str()?.to_string(),
+            data: BASE64_STANDARD.encode(b.get_data()?),
+        });
+    }
+    Ok(out)
+}
+
+/// The inverse: write Attachments into a wire `List(Blob)` builder.
+/// An undecodable base64 payload fails the call — it means our own
+/// store handed us garbage, not a caller error to paper over.
+fn write_blob_list(
+    mut list: capnp::struct_list::Builder<'_, darude_runtime::blob::Owned>,
+    attachments: &[Attachment],
+) -> Result<(), String> {
+    for (i, a) in attachments.iter().enumerate() {
+        let bytes = BASE64_STANDARD
+            .decode(&a.data)
+            .map_err(|e| format!("attachment {} is not valid base64: {e}", a.file_name))?;
+        let mut b = list.reborrow().get(i as u32);
+        b.set_mime_type(&a.mime_type);
+        b.set_file_name(&a.file_name);
+        b.set_data(&bytes);
+    }
+    Ok(())
 }
 
 /// subagent_mgr.v1 server — the PARENT side. Vended per-turn as an
@@ -1067,6 +1130,8 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let name = pry!(pry!(p.get_name()).to_str()).to_string();
         let budget_tokens = p.get_budget_tokens();
+        let keep = p.get_keep();
+        let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         let mut want_tools: Vec<String> = Vec::new();
         for t in pry!(p.get_tools()).iter() {
             want_tools.push(pry!(pry!(t).to_str()).to_string());
@@ -1074,10 +1139,19 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         if task.trim().is_empty() {
             return Promise::err(capnp::Error::failed("subagent spawn: empty task".into()));
         }
+        if keep && name.trim().is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "subagent spawn: keep needs a name — it becomes the tool handle \
+                 the kept child answers to"
+                    .into(),
+            ));
+        }
         let app = self.app.clone();
         Promise::from_future(async move {
             let mut r = results.get();
-            match spawn_and_run(&app, &task, &want_tools, &name, budget_tokens).await {
+            match spawn_and_run(&app, &task, &want_tools, &name, budget_tokens, keep, attachments)
+                .await
+            {
                 Ok((text, instance_id, steps)) => {
                     r.set_result(&text);
                     r.set_instance_id(&instance_id);
@@ -1107,6 +1181,8 @@ async fn spawn_and_run(
     want_tools: &[String],
     name: &str,
     budget_tokens: u64,
+    keep: bool,
+    attachments: Vec<Attachment>,
 ) -> Result<(String, String, u32), String> {
     let spawner = app
         .spawner
@@ -1189,6 +1265,10 @@ async fn spawn_and_run(
         // the recursion limit holds without any platform bookkeeping.
         let init = serde_json::json!({ "depth": app.depth + 1 }).to_string();
         b.set_params(init.as_bytes());
+        // keep: the platform offers the child's subagent.v1 back into
+        // OUR stash (durable row + replay-on-ready), so the model gets
+        // a `<name>_run` tool for follow-up tasks.
+        b.set_keep(keep);
         let mut grants = b.init_grants(1 + picked.len() as u32);
         {
             // The llm backend fills the child's `llm` require, so a
@@ -1230,6 +1310,7 @@ async fn spawn_and_run(
         let mut b = run.get();
         b.set_task(task);
         b.set_model("");
+        write_blob_list(b.init_blobs(attachments.len() as u32), &attachments)?;
     }
     let out = run.send().promise.await.map_err(|e| format!("subagent run: {e}"))?;
     let out = out.get().map_err(|e| format!("subagent run: {e}"))?;
