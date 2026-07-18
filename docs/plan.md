@@ -277,10 +277,14 @@ does not terminate TLS — `CONNECT` is a blind tunnel. Refining `egress: true` 
 the manifest and handed to the proxy as that grain's allowlist — not new surface.
 
 Egress is thus literally a held capability: a bind-mounted socket. Don't mount it / don't
-run the proxy and the grain physically cannot reach the network. Residuals: host-level
-allowlisting only (no per-path/content DLP, no TLS interception); and **compose grains**
-keep host networking (rootless podman owns their netns), so the proxy doesn't yet cover
-them.
+run the proxy and the grain physically cannot reach the network. **Compose grains** are
+covered too: rootless podman runs inside the grain's empty netns (slirp4netns does its
+container networking in userspace against that netns, so container traffic has no route
+of its own), and containers reach the same per-grain proxy through slirp's
+host-loopback gateway (`compose-runner` pins `slirp4netns` + `allow_host_loopback` in
+containers.conf and exports the container-visible proxy address for compose-file
+interpolation). Residual: host-level allowlisting only (no per-path/content DLP, no TLS
+interception).
 
 In the MVP: chat app and enforcer get `egress: false` (empty netns); the provider gets
 `egress: true` (any host, but proxied + SSRF-filtered + audited).

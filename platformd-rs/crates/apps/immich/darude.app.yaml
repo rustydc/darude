@@ -11,10 +11,14 @@ version: 0.1.0
 #
 # STATUS: this is a target artifact. Running it needs a host with a
 # rootless container engine (podman-compose) + userns prerequisites
-# (subuid/subgid, fuse-overlayfs). The compose-runner shim, the
-# runtime:compose binding, and the http.sock<->ingress bridge are
-# implemented + unit-tested; the live rootless-under-bwrap execution
-# is the remaining integration step (see crates/compose-runner).
+# (subuid/subgid, fuse-overlayfs, slirp4netns — the pinned rootless
+# network backend). The compose-runner shim, the runtime:compose
+# binding, the http.sock<->ingress bridge, and proxied egress (the
+# grain runs in an empty netns; containers reach the platform proxy
+# via slirp's host-loopback gateway, see the compose file's
+# CONTAINER_* env) are implemented + unit-tested; the live
+# rootless-under-bwrap execution is the remaining integration step
+# (see crates/compose-runner).
 
 grains:
   - id: app

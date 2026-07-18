@@ -414,10 +414,14 @@ gVisor is *not* VM-grade isolation, and:
   rejects bare IP-literal targets unless explicitly allowlisted, and
   audits every connection next to capability calls. It does **not**
   terminate TLS — a `CONNECT` is a blind tunnel, so the platform sees the
-  host but never plaintext prompts or keys. Residuals: host-level
-  allowlisting only (no per-path/content DLP); and **compose grains**
-  (immich) still keep host networking — rootless podman owns their netns
-  — so the proxy doesn't yet cover them.
+  host but never plaintext prompts or keys. **Compose grains** are proxied
+  too: rootless podman runs inside the grain's empty netns (slirp4netns
+  does container networking in userspace against it, so containers have
+  no route of their own), and containers reach the same per-grain proxy
+  through slirp's host-loopback gateway — the compose-runner pins the
+  network backend and exports the container-visible proxy address for
+  compose-file interpolation. Residual: host-level allowlisting only (no
+  per-path/content DLP).
 - **Secrets are plaintext at rest** in the grain that holds them. An API
   key lives only in its provider grain's private state dir (a plaintext
   `openai_key` file), bind-mounted into that grain's sandbox and reachable

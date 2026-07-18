@@ -31,6 +31,14 @@ services:
       DB_DATABASE_NAME: immich
       REDIS_HOSTNAME: redis
       IMMICH_MACHINE_LEARNING_URL: http://immich-machine-learning:3003
+      # Outbound traffic rides the grain's egress proxy: the
+      # compose-runner exports the container-visible proxy address
+      # (slirp gateway → grain-netns loopback → platform proxy), and
+      # intra-project hops stay direct via NO_PROXY. Same allowlist,
+      # SSRF filter, and audit as any grain (docs/plan.md, egress).
+      HTTP_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${CONTAINER_HTTPS_PROXY:-}
+      NO_PROXY: ${CONTAINER_NO_PROXY:-},database,redis,immich-machine-learning
     depends_on:
       - redis
       - database
@@ -41,6 +49,11 @@ services:
     image: ghcr.io/immich-app/immich-machine-learning:release
     volumes:
       - model-cache:/cache
+    environment:
+      # ML model downloads go through the platform proxy too.
+      HTTP_PROXY: ${CONTAINER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${CONTAINER_HTTPS_PROXY:-}
+      NO_PROXY: ${CONTAINER_NO_PROXY:-},immich-server
     restart: unless-stopped
 
   redis:

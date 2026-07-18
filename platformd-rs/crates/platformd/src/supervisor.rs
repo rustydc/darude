@@ -717,20 +717,23 @@ impl Supervisor {
         // still does mount/pid confinement) — see the spawn below.
         let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
         let is_image = matches!(grain.runtime, crate::manifest::RuntimeSpec::Image { .. });
-        // Egress shape:
+        // Egress shape — two cases, no compose carve-out:
         //   - no egress      → empty netns, no proxy
-        //   - proxied egress → empty netns; the grain reaches the network
+        //   - egress         → empty netns; the grain reaches the network
         //     ONLY through the per-grain forward proxy on its
-        //     bind-mounted UDS (every process grain with egress)
-        //   - host egress    → keep host networking. Compose grains run
-        //     rootless podman, which owns the netns and does its own
-        //     container networking; funneling that through a 127.0.0.1
-        //     HTTP proxy isn't meaningful, so they keep host net for now
-        //     (a documented residual — see README egress caveats).
-        // Binary and image grains both take the proxied path.
-        let proxied_egress = egress && !is_compose;
-        let host_egress = egress && is_compose;
-        let unshare_net = !host_egress;
+        //     bind-mounted UDS.
+        // Compose grains take the same proxied path as everything else:
+        // rootless podman runs INSIDE the grain's empty netns (slirp4netns
+        // does container networking in userspace against that netns, so
+        // container traffic has no route out either), the egress bridge
+        // listens on the grain-netns loopback as usual, and containers
+        // reach it through slirp's gateway with allow_host_loopback=true
+        // (the compose-runner pins that in containers.conf and exports
+        // the container-visible proxy address for compose-file
+        // interpolation). Same allowlist, same SSRF filter, same audit
+        // stream as any process grain.
+        let proxied_egress = egress;
+        let unshare_net = true;
 
         // Isolation = (trust class × packaging) → concrete runtime
         // (docs/isolation-tiers.md). The admin owns the *trust class* (default
@@ -886,7 +889,9 @@ impl Supervisor {
         // mount (/darude/workspace) since the builder only binds argv[0].
         // The grain runs under `darude-egress-bridge` (as PID 1) when it needs
         // proxied egress and/or platform-supplied HTTP ingress. Egress applies
-        // to any non-compose grain with egress. Ingress applies to image
+        // to any grain with egress (compose included — the bridge sits
+        // in the grain netns; containers reach it via slirp's
+        // host-loopback gateway). Ingress applies to image
         // grains with http routes: a foreign app serves HTTP on a TCP port
         // instead of binding $DARUDE_HTTP_SOCKET, so the bridge binds the
         // socket and forwards to the app's port. (Binary/native grains bind
