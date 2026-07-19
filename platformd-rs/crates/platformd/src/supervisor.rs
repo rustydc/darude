@@ -1164,9 +1164,24 @@ impl Supervisor {
         } else {
             Duration::from_secs(grain.ready_secs.unwrap_or(30))
         };
+        // The pid THIS watcher is watching. A relaunch overwrites the
+        // instance's pid (and stop/reap clears it), which is how a stale
+        // watcher from a previous incarnation knows to retire instead of
+        // marking a successor's grain ready.
+        let watch_pid = *state.pid.borrow();
         tokio::task::spawn_local(async move {
             let deadline = tokio::time::Instant::now() + ready_deadline;
+            let mut past_gate = false;
             loop {
+                // Retire if our child is gone or superseded: the reap task
+                // owns the Stopped transition, and a newer launch owns the
+                // fresh watcher. Without this check a long-lived watcher
+                // could mark a NEW incarnation ready off the OLD sockets.
+                let current_pid =
+                    sup.state.borrow().get(&id).and_then(|s| *s.pid.borrow());
+                if current_pid != watch_pid || watch_pid.is_none() {
+                    return;
+                }
                 // RPC surface up (or none required), AND HTTP surface up (or
                 // none declared). A grain with neither is ready immediately.
                 let rpc_ready = !needs_rpc || session_sock.exists();
@@ -1197,14 +1212,27 @@ impl Supervisor {
                     sup.mark_ready(&id);
                     return;
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    tracing::warn!(instance = %manifest_id, "supervisor: readiness timed out");
+                // Missing the gate is an alert, not a verdict. The old
+                // behavior returned here, which left a slow-but-healthy
+                // boot wedged at `starting` FOREVER: the process keeps
+                // running, the sockets appear seconds later, and nothing
+                // ever promotes the instance — ensure_running blocks on a
+                // ready that can't come, wake-on-demand 503s, offer replay
+                // skips the grain. Seen live: a cold-cache gVisor wake
+                // bound session.sock 4s after a 120s gate. So keep
+                // watching while the child is alive; mark_ready's
+                // "ready after N.Ns" marker records the lateness.
+                if !past_gate && tokio::time::Instant::now() >= deadline {
+                    past_gate = true;
+                    tracing::warn!(
+                        instance = %manifest_id,
+                        "supervisor: readiness gate ({ready_deadline:?}) passed; still waiting (process alive)"
+                    );
                     if let Some(s) = sup.state.borrow().get(&id).cloned() {
                         s.log.marker(&format!(
-                            "readiness timed out after {ready_deadline:?} (expected sockets never appeared)"
+                            "readiness gate ({ready_deadline:?}) passed; still waiting (process alive)"
                         ));
                     }
-                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

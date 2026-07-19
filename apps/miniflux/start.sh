@@ -121,14 +121,6 @@ echo "miniflux: Postgres privilege-drop method: $PG_METHOD (uid $PG_UID)"
 # --- 1. bring up bundled Postgres ---
 mkdir -p "$STATE" "$PGSOCK" "$PGDATA"
 
-# Decide whether to initdb BEFORE we tighten pgdata to 0700 / uid-999: a grain's
-# uid-0 shell has no CAP_DAC_OVERRIDE, so once pgdata is mode 700 owned by 999 it
-# can't even stat PG_VERSION. A template clone lands pgdata root-readable, so
-# this check sees the sealed cluster correctly; deployment instances then skip
-# initdb entirely.
-NEED_INITDB=0
-[ -s "$PGDATA/PG_VERSION" ] || NEED_INITDB=1
-
 # Postgres requires PGDATA mode 0700/0750 and ownership == the running uid (the
 # setpriv drop is a real setuid — no userns id-mapping — so on-disk files must
 # be owned by PG_UID). Both a fresh mkdir and a template clone can land it with
@@ -140,6 +132,17 @@ if [ "$PG_METHOD" = "setpriv" ]; then
   chmod 700 "$PGDATA" 2>/dev/null || true
   chown -R "$PG_UID:$PG_GID" "$PGDATA" "$PGSOCK" 2>/dev/null || true
 fi
+
+# Decide whether to initdb. The probe must run AS the Postgres uid: after
+# hibernation the persisted pgdata is 0700 / uid-999, and the grain's uid-0
+# shell has no CAP_DAC_OVERRIDE — a root-side `[ -s PG_VERSION ]` can't even
+# stat the file, misreads a healthy cluster as absent, and the resulting
+# initdb refuses on the non-empty dir (found live: hibernate → wake boot
+# loop). On the direct/userns paths the shell IS the Postgres uid, so the
+# same probe works everywhere — run it after the normalization above so the
+# setpriv uid can actually read the tree.
+NEED_INITDB=0
+pg_run test -s "$PGDATA/PG_VERSION" >/dev/null 2>&1 || NEED_INITDB=1
 
 if [ "$NEED_INITDB" = 1 ]; then
   echo "miniflux: initializing Postgres data dir at $PGDATA ..."

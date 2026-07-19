@@ -25,6 +25,17 @@ function avatarColor(seed) {
 }
 
 // A round user avatar: the uploaded image when the user has one, else colored
+// An app/grain icon: the package's manifest `icon:` served by the
+// platform, which itself falls back to a generated letter tile — so
+// this img always renders. Pass instanceId (grain rows, powerbox
+// cards) or packageId (catalog rows).
+export function AppIcon({ instanceId, packageId, size = 16 }) {
+  const src = instanceId
+    ? `/api/instances/${encodeURIComponent(instanceId)}/icon`
+    : `/api/apps/${encodeURIComponent(packageId)}/icon`;
+  return html`<img class="app-icon" style=${`width:${size}px;height:${size}px`} src=${src} alt="" loading="lazy" />`;
+}
+
 // initials. `avatar_updated_at` (null when none) both gates the image and
 // busts its cache. Reads /api/users/:id/avatar, which any session may fetch.
 export function Avatar({ user, size = 28 }) {

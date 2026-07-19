@@ -1,6 +1,9 @@
 id: memos
 name: Memos
 version: 0.29.0
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). Path is relative to this app dir.
+icon: dist/memos-src/web/public/android-chrome-192x192.png
 rights: [read, write]
 
 # Memos — open-source, self-hosted markdown notes / micro-blog

@@ -700,6 +700,230 @@ async fn route_api_me_avatar_delete(State(state): State<AppState>, headers: Head
     json(StatusCode::OK, sanitize_user(&user, None))
 }
 
+// --- app icons ----------------------------------------------------------
+//
+// The manifest's optional `icon:` (a file inside the app dir), served by
+// package (/api/apps/:pkg/icon — the catalog/install UI, where no grain
+// is running) and by instance (/api/instances/:id/icon — the shell's
+// grain lists and powerbox dialogs). A missing field or file falls back
+// to a generated letter tile seeded by the package id, so every app has
+// something. Grain-tab favicons stay the GRAIN's business (normal HTTP —
+// it serves its own /favicon.ico through the proxy); the subdomain proxy
+// only substitutes the app icon when the grain answers 404.
+
+fn icon_content_type(rel: &str) -> &'static str {
+    match std::path::Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+const ICON_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The icon for a package: manifest `icon:` file if present and sane,
+/// else a generated letter tile (same generator as avatars — hue seeded
+/// by the package id, letters from the app name).
+fn icon_response_for_package(state: &AppState, package_id: &str) -> Response {
+    let manifest =
+        darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, package_id).ok();
+    let name = manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
+    if let Some(m) = &manifest {
+        if let Some(rel) = &m.icon {
+            let relp = std::path::Path::new(rel);
+            // Stay inside the app dir: relative, no parent traversal.
+            let sane = !relp.is_absolute()
+                && !relp.components().any(|c| matches!(c, std::path::Component::ParentDir));
+            if sane {
+                if let Ok(Some(app_dir)) = state.db.with(|c| -> anyhow::Result<Option<String>> {
+                    let url: Option<String> = c
+                        .query_row(
+                            "SELECT source_url FROM app_packages WHERE id = ?1",
+                            rusqlite::params![package_id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    Ok(url.and_then(|u| u.strip_prefix("file://").map(|s| s.to_string())))
+                }) {
+                    let path = std::path::Path::new(&app_dir).join(relp);
+                    let small = std::fs::metadata(&path)
+                        .map(|md| md.is_file() && md.len() <= ICON_MAX_BYTES)
+                        .unwrap_or(false);
+                    if small {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            return avatar_bytes_response(icon_content_type(rel), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    avatar_svg_response(initials_avatar_svg(&name, package_id))
+}
+
+/// The shell's own favicon: an inline dune-crest mark on the accent
+/// blue. Grain hosts get their app's icon through the proxy fallback;
+/// this covers the shell origin (dashboard, login, setup).
+async fn route_shell_favicon() -> Response {
+    avatar_svg_response(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#2563eb"/>
+  <path d="M8 44 C 20 20, 30 20, 38 32 C 44 41, 52 41, 56 36 L 56 48 L 8 48 Z"
+        fill="#ffffff" opacity="0.92"/>
+</svg>"##
+            .to_string(),
+    )
+}
+
+/// GET /api/apps/:package_id/icon — the catalog's install/launch UI.
+async fn route_api_app_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    icon_response_for_package(&state, &package_id)
+}
+
+/// GET /api/instances/:id/icon — grain lists, powerbox dialogs.
+async fn route_api_instance_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if session_user(&state, &headers).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    }
+    icon_response_for_package_of_instance(&state, &id)
+}
+
+/// Inject the grain's PERSONA into an outbound proxy request: when the
+/// instance is bound to an agent ("acts as" — a live `acts-as` broker
+/// cap), the grain learns who it speaks as through the same header
+/// channel that carries the caller's identity:
+///
+///   X-Darude-Acts-As:       the agent's handle (e.g. `tars`)
+///   X-Darude-Acts-As-Name:  the agent's display name
+///
+/// Both are absent when the grain isn't embodied. Re-resolved per
+/// request — exactly like the access check — so unbind, suspend, or a
+/// sever of the acts-as cap drops the persona on the very next
+/// request. Grains use it for presentation (an assistant bubble that
+/// wears the agent's face via /_darude/avatar/by-handle/); authority
+/// and audit attribution ride the capability layer, never this header.
+fn inject_acts_as_headers(
+    state: &AppState,
+    instance_id: &str,
+    out: &mut axum::http::HeaderMap,
+) {
+    let Ok(Some((agent_id, _cap_id))) = darude_platformd_lib::users::agent_for_grain(
+        &state.broker,
+        &state.db,
+        instance_id,
+    ) else {
+        return;
+    };
+    let Ok(Some(agent)) = darude_platformd_lib::users::get_user_by_id(&state.db, &agent_id)
+    else {
+        return;
+    };
+    if let Ok(v) = agent.handle.parse() {
+        out.insert("x-darude-acts-as", v);
+    }
+    if let Ok(v) = agent.display_name.parse() {
+        out.insert("x-darude-acts-as-name", v);
+    }
+}
+
+/// PUT /api/service-accounts/:id/avatar — give an agent a face. An agent
+/// can never log in, so /api/me/avatar can't reach it; the agent's OWNER
+/// (or an admin) sets it here. Everything downstream needs no wiring: the
+/// grain paths (/_darude/avatar/{id}.webp and by-handle/) and the shell
+/// lists all read the same user_avatars row.
+async fn route_api_service_account_avatar_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match darude_platformd_lib::users::get_user_by_id(&state.db, &id) {
+        Ok(Some(u)) if u.is_agent() => u,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such agent"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !user.is_admin {
+        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
+            .ok()
+            .flatten();
+        if owner.as_deref() != Some(user.id.as_str()) {
+            return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
+        }
+    }
+    let declared = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
+    };
+    let Some(ct) = darude_platformd_lib::users::avatar_content_type(&declared, &bytes) else {
+        return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
+    };
+    if let Err(e) = darude_platformd_lib::users::set_user_avatar(&state.db, &target.id, ct, &bytes) {
+        tracing::error!("set agent avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "store avatar");
+    }
+    let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &target.id).ok().flatten();
+    json(StatusCode::OK, sanitize_user(&target, av))
+}
+
+/// DELETE /api/service-accounts/:id/avatar — back to generated initials.
+/// Same owner-or-admin gate as the PUT.
+async fn route_api_service_account_avatar_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let target = match darude_platformd_lib::users::get_user_by_id(&state.db, &id) {
+        Ok(Some(u)) if u.is_agent() => u,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such agent"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !user.is_admin {
+        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
+            .ok()
+            .flatten();
+        if owner.as_deref() != Some(user.id.as_str()) {
+            return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
+        }
+    }
+    if let Err(e) = darude_platformd_lib::users::delete_user_avatar(&state.db, &target.id) {
+        tracing::error!("delete agent avatar: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "delete avatar");
+    }
+    json(StatusCode::OK, sanitize_user(&target, None))
+}
+
 /// Any logged-in member may view another member's avatar (avatars aren't
 /// secret within the platform). 404 when none — the shell knows from
 /// `avatar_updated_at` and renders initials client-side instead.
@@ -894,6 +1118,7 @@ async fn route_app_proxy(
     // not a bare `owner` token every grain has to expand itself.
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    inject_acts_as_headers(&state, &instance_id, &mut out_headers);
     let path_and_query = format!(
         "/{}{}",
         rest,
@@ -2582,7 +2807,13 @@ async fn route_api_service_accounts_get(
                         serde_json::json!({ "instance_id": instance_id, "cap_id": cap_id })
                     })
                     .collect();
-            let mut v = sanitize_user(&u, None);
+            // Real avatar_updated_at, not None: agents can carry an
+            // owner-uploaded avatar (route_api_service_account_avatar_put)
+            // and the tab both gates the <img> and cache-busts on it.
+            let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id)
+                .ok()
+                .flatten();
+            let mut v = sanitize_user(&u, av);
             v["root_cap_id"] = serde_json::json!(root_cap_id);
             v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
             v["owner_id"] = serde_json::json!(owner_id);
@@ -3356,22 +3587,53 @@ async fn route_grain_subdomain(
             out_headers.insert("x-darude-share-tag", v);
         }
     }
+    inject_acts_as_headers(&state, &entry.instance_id, &mut out_headers);
     let path_and_query = format!(
         "{}{}",
         req.uri().path(),
         req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
     );
+    let is_favicon = req.uri().path() == "/favicon.ico";
     let result = if is_websocket_upgrade(req.headers()) {
         proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
     } else {
         proxy_to_uds(&sock, &path_and_query, req, out_headers).await
     };
     match result {
+        // Favicons are the grain's business (normal HTTP through the
+        // proxy) — but a grain that doesn't serve one gets its app's
+        // manifest icon instead of a browser-default blank, so every
+        // grain tab wears SOMETHING. Only on 404: a grain that answers
+        // /favicon.ico keeps full control.
+        Ok(r) if is_favicon && r.status() == StatusCode::NOT_FOUND => {
+            icon_response_for_package_of_instance(&state, &entry.instance_id)
+        }
         Ok(r) => rewrite_grain_set_cookies(strip_frame_headers(r), &state),
         Err(e) => {
             tracing::warn!("grain proxy: {e}");
             err(StatusCode::BAD_GATEWAY, "upstream")
         }
+    }
+}
+
+/// The app icon for an instance (via its package) — the grain-favicon
+/// fallback and the /api/instances/:id/icon body.
+fn icon_response_for_package_of_instance(state: &AppState, instance_id: &str) -> Response {
+    let pkg: Option<String> = state
+        .db
+        .with(|c| -> anyhow::Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT package_id FROM app_instances WHERE id = ?1",
+                rusqlite::params![instance_id],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+        .ok()
+        .flatten();
+    match pkg {
+        Some(p) => icon_response_for_package(state, &p),
+        None => err(StatusCode::NOT_FOUND, "no such instance"),
     }
 }
 
@@ -4029,6 +4291,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/shell", get(route_root))
         .route("/shell/", get(route_root))
         .route("/shell/*rest", get(route_root))
+        // The shell's own favicon (grain hosts serve their app's icon
+        // via the subdomain proxy's 404 fallback; this is the SHELL
+        // origin, which no grain backs). No auth — it's just branding,
+        // and the login page needs it too.
+        .route("/favicon.ico", get(route_shell_favicon))
         // Auth.
         .route("/login", get(route_login_get).post(route_login_post))
         .route("/logout", post(route_logout))
@@ -4080,6 +4347,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/service-accounts/:id/unbind",
             post(route_api_service_account_unbind),
         )
+        .route(
+            "/api/service-accounts/:id/avatar",
+            axum::routing::put(route_api_service_account_avatar_put)
+                .delete(route_api_service_account_avatar_delete),
+        )
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
@@ -4089,6 +4361,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
+        .route("/api/apps/:package_id/icon", get(route_api_app_icon))
+        .route("/api/instances/:id/icon", get(route_api_instance_icon))
         .route(
             "/api/share-links",
             get(route_api_share_links_get),

@@ -2349,10 +2349,22 @@ async fn handle(
 
     let u = HeaderUser::from_headers(&req);
     if method == Method::GET && path == "/api/whoami" {
+        // The grain's persona: when this chat is bound to an agent, the
+        // platform proxy injects X-Darude-Acts-As(-Name) on every request
+        // (dropped the moment the embodiment is severed). The UI wears it
+        // on assistant bubbles — name + by-handle avatar.
+        let get = |k: &str| {
+            req.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        };
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({
             "userId": u.user_id, "username": u.username,
             "displayName": u.display_name, "permissions": u.permissions,
             "shareTag": u.share_tag,
+            "actsAs": get("x-darude-acts-as"),
+            "actsAsName": get("x-darude-acts-as-name"),
         })));
     }
 

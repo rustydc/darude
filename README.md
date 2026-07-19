@@ -15,7 +15,9 @@ as wiring chat → router → provider.
 
 The design rationale lives in [`docs/plan.md`](docs/plan.md). For a
 hosted deployment recipe (EC2 + Docker Compose + wildcard TLS), see
-[`deploy/README.md`](deploy/README.md).
+[`deploy/README.md`](deploy/README.md). Adding an app to the catalog?
+Start at [`docs/grain-authoring.md`](docs/grain-authoring.md) — the
+grain contract, the five boots, and the ship checklist.
 
 ```text
 chat ──llm.chat.v1──> router ──llm.chat.v1──> provider ──HTTPS──> OpenAI
@@ -209,9 +211,12 @@ the gVisor tier and receive their authority as bound caps):
     `<img src="/_darude/avatar/{X-Darude-User-Id}.webp">`. The proxy
     intercepts that reserved path and serves the image itself (uploaded
     bytes, else generated initials), so the grain process never receives
-    the request. Users manage their avatar from the shell; storage is in
-    the control plane, never an external URL (which would leak the
-    viewer's IP and the grain's existence to a third party).
+    the request. Users manage their avatar from the shell; an agent's is
+    set by its owner from the agents tab (agents can never log in), and
+    flows through the same paths — the family agent gets a face on the
+    board like everyone else. Storage is in the control plane, never an
+    external URL (which would leak the viewer's IP and the grain's
+    existence to a third party).
 - **Per-grain subdomain isolation.** Each grain with HTTP routes gets a
   hostname slug; a separate HMAC-signed `darude_grain` cookie is handed
   off via a brief shell→grain dance, so a compromised grain server can't
@@ -249,7 +254,12 @@ the gVisor tier and receive their authority as bound caps):
   agent's share (sever the share, the delivery dies) and attributed to
   the agent's handle — actor and authority are finally distinct in the
   audit trail. Unbinding sweeps everything delivered through the
-  binding; the grain keeps only its own bindings.
+  binding; the grain keeps only its own bindings. The grain also
+  *knows* its persona: the proxy injects `X-Darude-Acts-As` /
+  `X-Darude-Acts-As-Name` (re-resolved per request from the live
+  acts-as cap, so unbind drops it immediately) — presentation only,
+  which is how an embodied chat's assistant bubbles wear the agent's
+  name and avatar; authority still rides the capability layer.
 - **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
   capability; each redemption creates a child cap parented to the token,
   so revoking one recipient and revoking the whole link are both single

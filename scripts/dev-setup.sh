@@ -209,7 +209,7 @@ if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   # command/compose grain runs from target/release.)
   (cd platformd-rs && cargo build --release \
       --bin web-fetch --bin code-exec --bin workspace-monitor --bin llm-fake \
-      --bin compose-runner) \
+      --bin compose-runner --bin photoprism-bridge) \
     || die "cargo build (grains)"
   # The static grain bridge (egress + image ingress). Now a single artifact
   # used by *every* egress grain — the agent's providers/search/fetch

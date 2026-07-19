@@ -164,6 +164,12 @@
   }
   .toolcall > summary::-webkit-details-marker { display: none; }
   .toolcall .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+  /* Collapsed one-line args preview, so a reader can follow what the
+     agent is doing without expanding each badge. */
+  .toolcall .preview {
+    font-weight: 400; max-width: 320px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
   .toolcall.running .dot { background: #f59e0b; animation: toolpulse 1s ease-in-out infinite; }
   .toolcall.ok .dot { background: #16a34a; }
   .toolcall.err .dot { background: #dc2626; }
@@ -312,6 +318,11 @@
   });
   let myDisplayName = "you";
   let myUserId = "";
+  // The grain's persona: set when this chat is bound to an agent
+  // ("acts as"). Assistant bubbles then wear the agent's name and its
+  // by-handle avatar instead of the bare "assistant" role.
+  let actsAs = null;      // agent handle, e.g. "tars"
+  let actsAsName = null;  // agent display name, e.g. "TARS"
   let evtSource = null;
 
   async function loadWhoami() {
@@ -320,6 +331,8 @@
       const u = await r.json();
       myDisplayName = u.displayName || "you";
       myUserId = u.userId || "";
+      actsAs = u.actsAs || null;
+      actsAsName = u.actsAsName || null;
       who.textContent = `${u.displayName} (@${u.username}) · perms: ${u.permissions.join(",") || "—"}`;
       // Read-only viewers should know they can't post.
       if (!u.permissions.includes("owner") && !u.permissions.includes("edit") && !u.permissions.includes("admin")) {
@@ -376,9 +389,12 @@
 
   // The label shown above a message: a user message is attributed to
   // its author's display name (this is a shared, multi-user chat);
-  // assistant/system keep their role.
+  // system keeps its role; assistant wears the agent's name when the
+  // grain is embodied ("acts as").
   function roleLabel(role, author) {
-    return role === "user" ? (author || "user") : role;
+    if (role === "user") return author || "user";
+    if (role === "assistant" && actsAsName) return actsAsName;
+    return role;
   }
 
   async function refreshLog() {
@@ -400,6 +416,7 @@
       for (const s of steps) {
         if (s.kind === "toolResult") {
           const badge = makeToolBadge(s.toolName);
+          setBadgePreview(badge, s.toolArgs);
           if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
           badgeSection(badge, "result", s.content || "(empty)");
           if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
@@ -441,12 +458,37 @@
     const label = document.createElement("span");
     label.textContent = name || "tool";
     sum.appendChild(label);
+    const preview = document.createElement("span");
+    preview.className = "preview";
+    sum.appendChild(preview);
+    det._preview = preview;
     det.appendChild(sum);
     const body = document.createElement("div");
     body.className = "tbody";
     det.appendChild(body);
     det._body = body;
     return det;
+  }
+
+  // Compact one-line rendering of a call's JSON args for the collapsed
+  // summary: scalar fields as `key: value`, nested values elided. Falls
+  // back to the raw string (whitespace-collapsed) on non-JSON.
+  function argsPreview(args) {
+    if (!args) return "";
+    try {
+      const o = JSON.parse(args);
+      if (o && typeof o === "object" && !Array.isArray(o)) {
+        const parts = Object.entries(o).map(([k, v]) =>
+          `${k}: ${typeof v === "object" && v !== null ? "…" : String(v)}`);
+        if (parts.length) return parts.join(", ").slice(0, 400);
+      }
+    } catch (_) { /* not JSON — fall through */ }
+    return String(args).replace(/\s+/g, " ").slice(0, 400);
+  }
+
+  function setBadgePreview(badge, args) {
+    const p = argsPreview(args);
+    if (p && badge._preview) badge._preview.textContent = p;
   }
 
   function badgeSection(badge, tag, text) {
@@ -532,6 +574,7 @@
       appendBadge(msgEl, badge);
     }
     if (ev.phase === "started") {
+      setBadgePreview(badge, ev.args);
       if (ev.args) badgeSection(badge, "args", ev.args);
     } else if (ev.phase === "finished") {
       badgeSection(badge, "result", ev.result || "(empty)");
@@ -672,6 +715,17 @@
       img.src = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
       roleEl.appendChild(img);
     }
+    // Embodied chats put the agent's face on assistant bubbles — the
+    // by-handle flavor of the same platform-served path (the persona is
+    // grain-level, so the CURRENT embodiment is the right lens even for
+    // history). Not embodied → the bare role label, as before.
+    if (role === "assistant" && actsAs) {
+      const img = document.createElement("img");
+      img.className = "avatar";
+      img.alt = "";
+      img.src = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
+      roleEl.appendChild(img);
+    }
     const nameEl = document.createElement("span");
     nameEl.textContent = roleLabel(role, author);
     roleEl.appendChild(nameEl);
@@ -724,14 +778,20 @@
         if (eventName === "done") {
           // Final metadata: stamp reply provenance (which model the
           // provider reported actually running) onto the streamed
-          // message's role line.
+          // message's role line...
           try {
             const meta = JSON.parse(data);
             if (meta.model && assistantEl._modelEl) {
               assistantEl._modelEl.textContent = "· " + meta.model;
             }
           } catch {}
-          continue;
+          // ...then the turn is over. Return rather than waiting for
+          // stream EOF: the body only closes when every server-side
+          // clone of the channel drops, and a provider that holds its
+          // sink caps past the turn (llm-fake does) would otherwise
+          // wedge the send button forever.
+          reader.cancel().catch(() => {});
+          return;
         }
         if (eventName === "tool") {
           // Live per-tool-call status (started/finished), keyed by
@@ -743,9 +803,10 @@
         }
         if (eventName === "error") {
           appendText(assistantEl, `\n\n[error: ${data}]`);
-        } else {
-          appendText(assistantEl, data);
+          reader.cancel().catch(() => {});
+          return;
         }
+        appendText(assistantEl, data);
       }
     }
   }

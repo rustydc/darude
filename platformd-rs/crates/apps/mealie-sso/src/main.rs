@@ -48,7 +48,7 @@ use tower::Service as _;
 
 const DEFAULT_BASE: &str = "http://127.0.0.1:9000";
 const DEFAULT_UPSTREAM: &str = "127.0.0.1:9000";
-const DEFAULT_USER: &str = "changeme@example.com";
+const DEFAULT_USER: &str = "admin";
 const DEFAULT_PASSWORD: &str = "MyPassword";
 // The cookie Mealie's Nuxt SPA reads its access token from
 // (frontend/nuxt.config.ts: `const AUTH_TOKEN = "mealie.access_token"`).
@@ -61,6 +61,12 @@ struct AppState {
     bearer: HeaderValue,
     /// Precomputed `mealie.access_token=<token>; ...` for the SPA.
     set_cookie: HeaderValue,
+    /// Mealie's OWN Set-Cookie headers from the login response —
+    /// crucially `mealie.refresh_token` (HttpOnly). The v2 SPA decides
+    /// "am I logged in?" by POSTing /api/auth/refresh with that cookie
+    /// at boot; without it the access-token stamp alone still lands on
+    /// the /login page. Replayed on every response like the token.
+    login_cookies: Vec<HeaderValue>,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +77,7 @@ struct WireToken {
 /// Log in as the household account, retrying while Mealie warms up (first
 /// boot runs migrations + creates the default user before /api/auth/token
 /// will succeed).
-async fn login(base: &str, user: &str, pass: &str) -> Result<String> {
+async fn login(base: &str, user: &str, pass: &str) -> Result<(String, Vec<String>)> {
     // no_proxy(): loopback to Mealie; the per-grain HTTPS_PROXY is for
     // Mealie's own recipe-scraping egress, never us.
     let http = reqwest::Client::builder().no_proxy().build()?;
@@ -84,10 +90,25 @@ async fn login(base: &str, user: &str, pass: &str) -> Result<String> {
             .await
             .and_then(|r| r.error_for_status())
         {
-            Ok(resp) => match resp.json::<WireToken>().await {
-                Ok(t) => return Ok(t.access_token),
-                Err(e) => last = format!("parse: {e}"),
-            },
+            Ok(resp) => {
+                let cookies: Vec<String> = resp
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    // strip Domain= so the cookie binds to the grain host
+                    .map(|c| {
+                        c.split("; ")
+                            .filter(|a| !a.to_ascii_lowercase().starts_with("domain="))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                    .collect();
+                match resp.json::<WireToken>().await {
+                    Ok(t) => return Ok((t.access_token, cookies)),
+                    Err(e) => last = format!("parse: {e}"),
+                }
+            }
             Err(e) => last = e.to_string(),
         }
         if attempt == 0 {
@@ -117,17 +138,23 @@ async fn main() -> Result<()> {
     let user = std::env::var("MEALIE_USERNAME").unwrap_or_else(|_| DEFAULT_USER.to_string());
     let pass = std::env::var("MEALIE_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_string());
 
-    let token = login(&base, &user, &pass).await?;
+    let (token, login_cookie_strs) = login(&base, &user, &pass).await?;
     let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|e| anyhow!("mealie-sso: bad token for header: {e}"))?;
     // Not HttpOnly: the SPA's JS reads this cookie. SameSite=Lax is enough
     // — the grain is same-origin behind the platform proxy.
     let set_cookie = HeaderValue::from_str(&format!("{AUTH_COOKIE}={token}; Path=/; SameSite=Lax"))
         .map_err(|e| anyhow!("mealie-sso: bad cookie value: {e}"))?;
+    let login_cookies: Vec<HeaderValue> = login_cookie_strs
+        .iter()
+        .filter_map(|c| HeaderValue::from_str(c).ok())
+        .collect();
+    tracing::info!(n = login_cookies.len(), "mealie-sso: captured login cookies");
     let state = Arc::new(AppState {
         upstream,
         bearer,
         set_cookie,
+        login_cookies,
     });
 
     let app = Router::new().fallback(proxy).with_state(state);
@@ -189,6 +216,9 @@ async fn proxy(State(st): State<Arc<AppState>>, req: Request<Body>) -> Response 
     // Authorization on /api with our household token (drop the client's
     // first so it can't shadow ours).
     let mut out_headers = req.headers().clone();
+    // Identity encoding: the HTML injection below edits the body, so a
+    // gzipped upstream response would be garbage. Loopback — free.
+    out_headers.remove(header::ACCEPT_ENCODING);
     if is_api {
         out_headers.remove(header::AUTHORIZATION);
         out_headers.insert(header::AUTHORIZATION, st.bearer.clone());
@@ -245,6 +275,50 @@ async fn proxy_http(
     parts
         .headers
         .append(header::SET_COOKIE, st.set_cookie.clone());
+    // NOTE: Mealie's own login Set-Cookie headers are deliberately NOT
+    // replayed: its access-token cookie is HttpOnly under the SAME name,
+    // and replaying it clobbers the readable copy the localStorage seed
+    // below depends on (found live: document.cookie went empty).
+
+    // Mealie v2's SPA decides "am I logged in?" from nuxt-auth
+    // localStorage (`auth._token.local` = "Bearer <jwt>"), NOT from the
+    // AUTH_TOKEN cookie — found live: with a valid token cookie present
+    // and /api answering 200, the SPA still routes to /login. HTTP
+    // can't write another origin's localStorage, so inject a boot
+    // script into every HTML page that seeds those keys from our
+    // cookie before the app starts.
+    let is_html = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("text/html"))
+        .unwrap_or(false);
+    if is_html {
+        let collected = http_body_util::BodyExt::collect(upstream_body)
+            .await?
+            .to_bytes();
+        let html = String::from_utf8_lossy(&collected);
+        const SEED: &str = "<script>(function(){\
+var m=document.cookie.match(/(?:^|; )mealie\\.access_token=([^;]+)/);\
+if(m){localStorage.setItem('auth.strategy','local');\
+localStorage.setItem('auth._token.local','Bearer '+m[1]);\
+localStorage.setItem('auth._token_expiration.local',String(Date.now()+6*3600*1000));}\
+})();</script>";
+        let injected = if let Some(idx) = html.find("<head>") {
+            let mut s = String::with_capacity(html.len() + SEED.len());
+            s.push_str(&html[..idx + 6]);
+            s.push_str(SEED);
+            s.push_str(&html[idx + 6..]);
+            s
+        } else {
+            format!("{SEED}{html}")
+        };
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(injected.len()));
+        return Ok(Response::from_parts(parts, Body::from(injected)));
+    }
     Ok(Response::from_parts(parts, Body::new(upstream_body)))
 }
 

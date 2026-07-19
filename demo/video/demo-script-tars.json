@@ -1,0 +1,172 @@
+{
+ "turns": [
+  {
+   "match": "housekeeping reset trip",
+   "steps": [
+    {
+     "tool": "trip_replaceAll",
+     "args": {
+      "text": ""
+     }
+    }
+   ],
+   "say": "Trip doc cleared."
+  },
+  {
+   "match": "feeds",
+   "steps": [
+    {
+     "tool": "feeds_listEntries",
+     "args": {
+      "req": {
+       "status": "unread"
+      }
+     }
+    }
+   ],
+   "say": "A few things worth your coffee: NASA's Curiosity team posted a sols update, there's a new xkcd, and Smitten Kitchen has a one-pan dinner that looks suspiciously achievable. Want me to open any of them?"
+  },
+  {
+   "match": "board",
+   "steps": [
+    {
+     "tool": "family_board_list",
+     "args": {
+      "req": {
+       "includeOthers": true,
+       "pageSize": 10
+      }
+     }
+    }
+   ],
+   "say": "Two things on the board today. The dishwasher repair is Tuesday nine to eleven \u2014 someone needs to be home. And Robin is running a persistent pancake campaign for Saturday."
+  },
+  {
+   "match": "eating out",
+   "steps": [
+    {
+     "tool": "budget_sql",
+     "args": {
+      "req": {
+       "query": "SELECT ROUND(SUM(Amount),2) AS total FROM Budget WHERE Category = 'Eating out'"
+      }
+     }
+    }
+   ],
+   "say": "One hundred twenty-seven twenty-five so far this month \u2014 pizza Friday, the taco night, and the diner run. Tracking about even with June."
+  },
+  {
+   "match": "defrost",
+   "steps": [
+    {
+     "tool": "self_notify_notifyMe",
+     "args": {
+      "memo": "Defrost the chicken for Thursday's chicken parm",
+      "wake": "immediate"
+     }
+    }
+   ],
+   "say": "Done \u2014 I'll nudge this chat Wednesday evening so Thursday-you doesn't have to improvise."
+  },
+  {
+   "match": "chicken",
+   "steps": [
+    {
+     "tool": "groceries_searchRecipes",
+     "args": {
+      "req": {
+       "search": "chicken",
+       "page": 1,
+       "perPage": 5
+      }
+     }
+    },
+    {
+     "tool": "groceries_getRecipe",
+     "args": {
+      "slug": "chicken-parmesan"
+     }
+    },
+    {
+     "tool": "groceries_addRecipeToList",
+     "args": {
+      "req": {
+       "listId": "a46c9b44-5141-43ae-9c37-d5eeb59434bc",
+       "recipeId": "7fcb1587-8bb7-420b-acb7-6ef272eadfd3",
+       "scale": 1
+      }
+     }
+    },
+    {
+     "tool": "family_board_create",
+     "args": {
+      "req": {
+       "content": "Chicken parm Thursday \ud83c\udf5d \u2014 grocery list is updated",
+       "visibility": "protected",
+       "pinned": false
+      }
+     }
+    }
+   ],
+   "say": "Chicken parmesan, Thursday. I've put the nine ingredients onto the grocery list and posted the plan to the family board so nobody claims they weren't consulted."
+  },
+  {
+   "match": "album",
+   "steps": [
+    {
+     "tool": "photos_searchPhotos",
+     "args": {
+      "req": {
+       "query": "",
+       "count": 8
+      }
+     }
+    },
+    {
+     "tool": "photos_addToAlbum",
+     "args": {
+      "albumUid": "ati755273rx7kdtz",
+      "photoUids": [
+       "pti3fu8nn7z2domb",
+       "pti3fu8d07y2oeb6",
+       "pti3fu7dsyw81dow",
+       "pti3fu7walk5fbd4",
+       "pti3fu65n86bk09o",
+       "pti3fu65glc7aci4",
+       "pti3fu5u4f3dkbw4",
+       "pti3fu54dtuhjhwj"
+      ]
+     }
+    }
+   ],
+   "say": "Eight keepers from the lake weekend, all in an album called Lake Weekend. Share it from the shell whenever you're ready \u2014 Grandma's going to love the sunset one."
+  },
+  {
+   "match": "packing",
+   "steps": [
+    {
+     "tool": "trip_appendText",
+     "args": {
+      "text": "\n\n# Lake Reunion \u2014 Packing List\n\n*Camping, five families, three days. Drafted by TARS \u2014 edit away.*\n\n## Shelter & sleep\n- [ ] Tents (one per family + the spare 3-person)\n- [ ] Sleeping bags & pads, pillows\n- [ ] Tarps + paracord, mallet, spare stakes\n\n## Kitchen crew (Rossi family leads)\n- [ ] Two camp stoves + propane\n- [ ] Cast iron, big pot, coffee kit\n- [ ] Cooler plan: meat/dairy vs drinks\n- [ ] Saturday: chicken parm night \u2014 sauce made ahead\n\n## Kids' gear\n- [ ] Life vests (check sizes!), water shoes\n- [ ] Glow sticks, headlamps, card games\n- [ ] First-aid kit + the good tweezers\n\n## Don't forget\n- [ ] Sunscreen, bug spray, batteries\n- [ ] The inflatable flamingo. Non-negotiable.\n"
+     }
+    }
+   ],
+   "say": "Drafted \u2014 shelter, a kitchen crew section, kids' gear, and the flamingo. I added it below what's already there; tell everyone to pile in."
+  },
+  {
+   "match": "another photo",
+   "steps": [
+    {
+     "tool": "photos_addToAlbum",
+     "args": {
+      "albumUid": "ati755273rx7kdtz",
+      "photoUids": [
+       "pti3fu8nn7z2domb"
+      ]
+     }
+    }
+   ],
+   "say": "I tried \u2014 and the platform just told me no. My photo access has been severed; if you want me back in the library, you'd have to grant it again from the shell."
+  }
+ ]
+}

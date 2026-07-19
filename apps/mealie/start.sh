@@ -72,8 +72,17 @@ chown "${PUID:-911}:${PGID:-911}" "$RUN_DIR/mealie-priv"
 # Both of Mealie's generated signing keys: .secret (JWT) and
 # .session_secret (session middleware) — the first seal surfaced the
 # second one as a plain file in state/.
-ln -sfn "$RUN_DIR/mealie-priv/secret" "$DATA/.secret"
-ln -sfn "$RUN_DIR/mealie-priv/session-secret" "$DATA/.session_secret"
+#
+# Create-if-absent, never recreate: after the first boot $DATA is
+# 911-owned and this root has no CAP_DAC_OVERRIDE, so an unconditional
+# `ln -sfn` EACCESes on every wake (found live: hibernate → wake boot
+# loop). The template already carries both links, so on any booted
+# instance these are no-ops.
+plant_link() { # target linkpath
+  [ "$(readlink "$2" 2>/dev/null)" = "$1" ] || ln -sfn "$1" "$2"
+}
+plant_link "$RUN_DIR/mealie-priv/secret" "$DATA/.secret"
+plant_link "$RUN_DIR/mealie-priv/session-secret" "$DATA/.session_secret"
 
 # run.sh's own `chown -R /app` does NOT traverse the /app/data symlink, and
 # after the gosu drop to $PUID Mealie must own its data dir (we run as uid 0
@@ -113,7 +122,10 @@ export PGID="${PGID:-911}"
 # the UI and set MEALIE_PASSWORD here to match (or wire a long-lived API
 # token — see README).
 export MEALIE_BASE="http://127.0.0.1:9000"
-export MEALIE_USERNAME="${MEALIE_USERNAME:-changeme@example.com}"
+# Log in by USERNAME, not email: the first-login banner tells owners to
+# change the default email, and an email-keyed login would break on the
+# next boot when they do. `admin` is stable.
+export MEALIE_USERNAME="${MEALIE_USERNAME:-admin}"
 export MEALIE_PASSWORD="${MEALIE_PASSWORD:-MyPassword}"
 
 # --- 1. launch Mealie (its own entrypoint: Caddy + gunicorn) ---

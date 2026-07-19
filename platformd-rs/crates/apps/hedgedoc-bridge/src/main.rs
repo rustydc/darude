@@ -764,13 +764,27 @@ async fn fetch_session_cookie() -> Result<String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!("http://{HOST}/{NOTE_ALIAS}");
-    let resp = http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
-    for v in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-        let Ok(s) = v.to_str() else { continue };
-        if let Some(rest) = s.strip_prefix("connect.sid=") {
-            let val = rest.split(';').next().unwrap_or(rest);
-            return Ok(format!("connect.sid={val}"));
+    // On a fresh instance the fixed note doesn't exist until the first
+    // visit: HedgeDoc's free-URL path answers that GET with a bare 302
+    // back to the alias (auto-create), and only the FOLLOW-UP request
+    // serves the note page with a connect.sid. Found live: the owner
+    // session opens ~400ms after ready — before any human visit — so a
+    // single un-retried GET made every first session fail. A couple of
+    // retries ride out the create (and patch 04's create race).
+    for attempt in 0..3 {
+        let resp = http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+        for v in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            let Ok(s) = v.to_str() else { continue };
+            if let Some(rest) = s.strip_prefix("connect.sid=") {
+                let val = rest.split(';').next().unwrap_or(rest);
+                return Ok(format!("connect.sid={val}"));
+            }
         }
+        if !resp.status().is_redirection() {
+            break;
+        }
+        tracing::debug!(attempt, "hedgedoc-bridge: note auto-create redirect, retrying");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     bail!("no connect.sid in HedgeDoc response (is the grain up?)")
 }

@@ -1,6 +1,9 @@
 id: miniflux
 name: Miniflux
 version: 2.2.7
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). Path is relative to this app dir.
+icon: dist/miniflux-src/internal/ui/static/bin/icon-128.png
 rights: [read, write]
 
 # Miniflux (miniflux/v2) — a minimalist, self-hosted RSS/Atom reader

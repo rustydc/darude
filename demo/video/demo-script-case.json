@@ -1,0 +1,20 @@
+{
+ "turns": [
+  {
+   "match": "candy",
+   "steps": [
+    {
+     "tool": "groceries_addItem",
+     "args": {
+      "req": {
+       "listId": "a46c9b44-5141-43ae-9c37-d5eeb59434bc",
+       "note": "candy (a LOT)",
+       "quantity": 1
+      }
+     }
+    }
+   ],
+   "say": "So, small problem: I can read every recipe in there, but my grant on the grocery list is read-only. The platform bounced me. You could ask TARS... or a parent."
+  }
+ ]
+}

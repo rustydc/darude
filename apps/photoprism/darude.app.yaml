@@ -1,6 +1,9 @@
 id: photoprism
 name: PhotoPrism
 version: 0.1.0
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). Path is relative to this app dir.
+icon: dist/photoprism/assets/static/icons/app.svg
 rights: [read, write]
 
 # PhotoPrism — AI-powered self-hosted photo library
@@ -37,6 +40,14 @@ routes:
     # — which the bridge does enforce — and is refused the UI it can't
     # be held to.
     require: [write]
+
+# Match the platform's readiness gate to start.sh's own patience: it
+# waits up to 240s for photoprism to bind :2342 (SQLite migrations +
+# loading the bundled TF models), which on a cold-cache host blows well
+# past the 30s default. A missed gate is only an alert now (the
+# supervisor keeps watching a live child), but the gate should still
+# reflect an honest boot budget.
+ready_secs: 240
 
 # photoprism.v1 capability surface: a Rust sidecar
 # (crates/apps/photoprism-bridge, launched from start.sh) translates
