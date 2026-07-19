@@ -68,16 +68,22 @@ fn main() -> Result<()> {
             let registry = reg_f.clone();
             Box::pin(async move {
                 let mut requires = sctx.requires;
-                let logicals: Vec<String> =
-                    requires.logical_names().map(|s| s.to_string()).collect();
-                let mut set: Vec<(String, workspace_v1::Client)> = Vec::new();
-                for logical in &logicals {
-                    for (label, cap) in requires.take_all::<workspace_v1::Client>(logical) {
-                        set.push((label, cap));
+                // Bindings are platform-channel facts; each platform
+                // handshake carries the COMPLETE set, so replace the
+                // registry there. User sessions (no requires) must not
+                // wipe it.
+                if sctx.is_platform {
+                    let logicals: Vec<String> =
+                        requires.logical_names().map(|s| s.to_string()).collect();
+                    let mut set: Vec<(String, workspace_v1::Client)> = Vec::new();
+                    for logical in &logicals {
+                        for (label, cap) in requires.take_all::<workspace_v1::Client>(logical) {
+                            set.push((label, cap));
+                        }
                     }
+                    tracing::info!(count = set.len(), "workspace-monitor: workspaces wired");
+                    *registry.borrow_mut() = set;
                 }
-                tracing::info!(count = set.len(), "workspace-monitor: workspaces wired");
-                *registry.borrow_mut() = set;
                 Ok(SessionProvides::new())
             })
         });

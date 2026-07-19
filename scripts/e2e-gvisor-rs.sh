@@ -180,7 +180,7 @@ loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
 loggrep 'runtime=Runsc' || { echo "FAIL: not launched under runtime=Runsc"; exit 1; }
 echo "PASS: supervisor selected runtime=Runsc"
 
-loggrep 'session opened.*llm\.chat\.v1' \
+loggrep '(session opened|platform channel opened).*llm\.chat\.v1' \
   || { echo "FAIL: session_bootstrap handshake didn't complete (no provides llm.chat.v1)"; tail -20 "$LOG"; exit 1; }
 echo "PASS: real session_bootstrap completed across the gVisor boundary (provides llm.chat.v1)"
 
@@ -249,7 +249,7 @@ done
 [ "$WF_READY" = 1 ] || { echo "FAIL: web-fetch never reached ready under gVisor egress"; tail -40 "$LOG"; exit 1; }
 echo "PASS: egress grain reached ready under gVisor (bridge launched + handshook)"
 
-loggrep 'session opened.*web\.fetch\.v1' \
+loggrep '(session opened|platform channel opened).*web\.fetch\.v1' \
   || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
 echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
 
@@ -406,7 +406,9 @@ LF_MUSL=platformd-rs/target/x86_64-unknown-linux-musl/release/llm-fake
 if [ "$IMG_TOOLS" != 1 ]; then
   echo "SKIP: need skopeo + umoci → packed-image scenario"
 else
-  [ -x "$LF_MUSL" ] || (cd platformd-rs && cargo build --release -p darude-llm-fake --target x86_64-unknown-linux-musl)
+  # Always rebuild (incremental = cheap): a stale musl binary from
+  # before a runtime/wire change fails the handshake in confusing ways.
+  (cd platformd-rs && cargo build --release -p darude-llm-fake --target x86_64-unknown-linux-musl)
   LF_APP="apps/itest-llmfake"
   rm -rf "$LF_APP"; mkdir -p "$LF_APP"
   LF_DIGEST=$(bash scripts/pack-oci.sh --bin "$LF_MUSL" --out "$LF_APP/img.tar" --at /llm-fake --name darude.local/llm-fake --strip)
@@ -444,8 +446,9 @@ YAML
   [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
   echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
   # The capnp handshake completed for the *image* instance: a second
-  # 'session opened ... llm.chat.v1' beyond the binary llm-fake at the top.
-  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -c 'session opened.*llm\.chat\.v1' || true)
+  # platform-channel open exporting llm.chat.v1 beyond the binary
+  # llm-fake at the top (readiness = the platform handshake now).
+  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -cE '(session opened|platform channel opened).*llm\.chat\.v1' || true)
   [ "${N:-0}" -ge 2 ] \
     || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
   echo "PASS: packed-image llm-fake handshakes llm.chat.v1 across the gVisor boundary (A/B vs its binary twin)"

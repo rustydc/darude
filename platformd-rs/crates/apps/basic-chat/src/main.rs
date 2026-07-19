@@ -2641,11 +2641,11 @@ fn main() -> Result<()> {
                 Box::pin(async move {
                     let mut requires = sctx.requires;
                     if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
-                        // Last writer wins — fine while there's only
-                        // one owner session today. When per-user
-                        // sessions arrive the HTTP layer will pick
-                        // the right one rather than reading from
-                        // this single holder.
+                        // Delivered on the PLATFORM CHANNEL only (user
+                        // sessions carry no requires), so this single
+                        // holder is written once per boot — background
+                        // work attributes as the grain, the honest
+                        // actor. No more last-session-wins races.
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {

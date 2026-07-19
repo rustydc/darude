@@ -288,18 +288,14 @@ pub async fn offer_cap(
             offer_interface: Some(primary_iface.clone()),
         })?;
         // Liveness: open sessions snapshotted the old binding set at
-        // handshake time. Evict and immediately re-handshake the owner
-        // session so the grain's factory re-runs with the new binding.
-        // Best-effort — the grant is durable; a failed reopen just
-        // defers delivery to the next natural handshake.
+        // handshake time. Evict and immediately re-open the PLATFORM
+        // CHANNEL (bindings are its facts) so the grain's factory
+        // re-runs with the new set. Best-effort — the grant is
+        // durable; a failed reopen just defers delivery to the next
+        // natural handshake.
         sessions.evict_grain(&target);
-        let target_principal =
-            lookup_owner_principal(db, &target).unwrap_or_else(PrincipalKey::anonymous);
-        if let Err(e) = sessions
-            .get_or_open(&target, &target_principal, &[], &starter)
-            .await
-        {
-            tracing::warn!(target = %target, "slot bind: re-handshake: {e}");
+        if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+            tracing::warn!(target = %target, "slot bind: platform re-handshake: {e}");
         }
         tracing::info!(
             target = %target, source = %source, iface = %primary_iface, slot = %slot,
@@ -312,19 +308,17 @@ pub async fn offer_cap(
     // pulled raw — we wrap it in a caretaker below so all the
     // standard broker plumbing (audit, sever, save) applies.
     //
-    // Open (or reuse) a session to the target as its owner: the
-    // receiver-side grain processes the accept_cap call on behalf
-    // of its owner, regardless of who's offering. ensure_running
-    // happens inside get_or_open.
-    let target_principal = lookup_owner_principal(db, &target)
-        .unwrap_or_else(PrincipalKey::anonymous);
+    // Delivery rides the target's PLATFORM CHANNEL: the platform is
+    // the actor here, not a borrowed owner principal — the accept
+    // inlet is a hook, exported to the platform. ensure_running
+    // happens inside get_or_open_platform.
     let target_session = sessions
-        .get_or_open(&target, &target_principal, &[], &starter)
+        .get_or_open_platform(&target, &starter)
         .await
-        .with_context(|| format!("open owner session for target {target}"))?;
+        .with_context(|| format!("open platform channel for target {target}"))?;
     let target_accept_hook = target_session
         .get("accept_cap.v1")
-        .ok_or_else(|| anyhow!("target {target} does not provide accept_cap.v1"))?;
+        .ok_or_else(|| anyhow!("target {target} does not export accept_cap.v1"))?;
 
     // 3. Record a broker grant so the introduction shows up in the
     // audit trail and the user can revoke it later. Keyed by
@@ -474,15 +468,10 @@ pub async fn replay_auto_offers_for_target(
     // accept_cap.v1 from its provides. If the grain doesn't
     // advertise accept_cap.v1 the replay has nothing to deliver
     // into — return Ok rather than erroring.
-    let target_principal = lookup_owner_principal(db, target)
-        .unwrap_or_else(PrincipalKey::anonymous);
-    let session = match sessions
-        .get_or_open(target, &target_principal, &[], &starter)
-        .await
-    {
+    let session = match sessions.get_or_open_platform(target, &starter).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(target = %target, "replay: open owner session: {e}");
+            tracing::warn!(target = %target, "replay: open platform channel: {e}");
             return Ok(());
         }
     };
@@ -524,15 +513,11 @@ pub async fn replay_auto_offers_for_target(
             },
             _ => PrincipalKey::anonymous(),
         };
-        // Open the source session: replay routes the offered cap through
-        // the source grain, so it has to be running. (The receiver's
-        // first call would wake it anyway; doing it here surfaces a clear
-        // error if the source is gone.)
-        if let Err(e) = sessions
-            .get_or_open(&source, &source_principal, &[], &starter)
-            .await
-        {
-            tracing::warn!(target = %target, source = %source, "replay: open source session: {e}");
+        // Warm the source (liveness only — the caretaker's first call
+        // dials its own attributed session). Platform channel: this is
+        // the platform poking a grain awake, no borrowed principal.
+        if let Err(e) = sessions.get_or_open_platform(&source, &starter).await {
+            tracing::warn!(target = %target, source = %source, "replay: open source: {e}");
             continue;
         }
         // Label must match the original offer so the receiver dedups the

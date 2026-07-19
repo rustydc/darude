@@ -455,13 +455,23 @@ capability.
 ### Publish a service — not an RPC
 
 The served surface (`api:` + `hooks:`) is static, declared in the manifest, known at
-install. An app never calls "publish." The only runtime interaction is the **bootstrap handshake** at session start,
-which is bidirectional:
+install. An app never calls "publish." The runtime interaction is split across two
+channels with different lifecycles:
 
 ```text
-session start (Cap'n Web bootstrap interface):
-  platform -> app : { logical_name -> caretaker }   for each `requires:`
+PLATFORM CHANNEL (one per process boot; principal-less; the actor is the platform):
+  platform -> app : { logical_name -> caretaker }   for each `requires:`,
+                    plus re-vended durable held caps (restored)
   app -> platform : { interface -> impl_object }     for the api + each hook
+  completing it (with every declared export present) IS readiness;
+  platform work — powerbox delivery into the accept hook, restores,
+  spawn provisioning — rides this channel, never a borrowed user principal
+
+USER SESSIONS (per principal+rights; ephemeral; many):
+  platform -> app : principal + rights only
+  app -> platform : the rights-filtered provides view
+  the attribution vehicle for consuming a grain — cheap, never a
+  delivery vehicle
 ```
 
 The asymmetry preserves the floor. On the *requires* side the app receives a caretaker

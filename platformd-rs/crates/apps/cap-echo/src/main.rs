@@ -19,6 +19,7 @@ use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 use darude_wire::powerbox_request_capnp::powerbox_request;
 use darude_wire::shelf_capnp::shelf;
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 // Caps received on the accept_cap.v1 channel, counted process-wide.
@@ -237,11 +238,25 @@ fn main() -> Result<()> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
+        // Platform-cap bindings arrive once, on the platform channel;
+        // user sessions read them from this cache.
+        let shelf_cell: Rc<RefCell<Option<shelf::Client>>> = Rc::new(RefCell::new(None));
+        let powerbox_cell: Rc<RefCell<Option<powerbox_request::Client>>> =
+            Rc::new(RefCell::new(None));
         let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(|mut ctx: SessionContext| {
+            Rc::new(move |mut ctx: SessionContext| {
+                let shelf_cell = shelf_cell.clone();
+                let powerbox_cell = powerbox_cell.clone();
                 Box::pin(async move {
-                    let shelf: Option<shelf::Client> = ctx.requires.take("home");
-                    let powerbox: Option<powerbox_request::Client> = ctx.requires.take("powerbox");
+                    if let Some(s) = ctx.requires.take::<shelf::Client>("home") {
+                        *shelf_cell.borrow_mut() = Some(s);
+                    }
+                    if let Some(pb) = ctx.requires.take::<powerbox_request::Client>("powerbox") {
+                        *powerbox_cell.borrow_mut() = Some(pb);
+                    }
+                    let shelf: Option<shelf::Client> = shelf_cell.borrow().clone();
+                    let powerbox: Option<powerbox_request::Client> =
+                        powerbox_cell.borrow().clone();
                     let cap: cap_echo::Client = capnp_rpc::new_client(CapEcho {
                         shelf,
                         powerbox,

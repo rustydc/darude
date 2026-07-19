@@ -455,66 +455,55 @@ impl Supervisor {
             .set_restored_resolver(Rc::new(SupervisorRestoredResolver {
                 sup: self.clone(),
             }));
-    }
-
-    /// Open the grain's "owner session" — a session keyed by
-    /// `(grain, owner handle, [])` that the supervisor warms
-    /// at mark_ready so the grain's requires (HTTP-side LLM cap,
-    /// etc) are populated before any HTTP request lands. No-op for
-    /// grains with no recorded owner.
-    pub async fn open_owner_session(self: &Rc<Self>, instance_id: &str) -> Result<()> {
-        let Some(owner_id) = crate::owners::get_owner(&self.db, instance_id).ok().flatten()
-        else {
-            return Ok(());
-        };
-        let Some(user) = crate::users::get_user_by_id(&self.db, &owner_id).ok().flatten()
-        else {
-            return Ok(());
-        };
-        let principal = crate::rpc::PrincipalKey {
-            username: user.handle.clone(),
-            display_name: user.display_name.clone(),
-        };
-        let starter: Rc<dyn InstanceStarter> =
-            Rc::new(SupervisorStarter { sup: self.clone() });
-        // Dial under the owner cap's rights (the grain's owner
-        // vocabulary: declared rights + the `owner` marker), read from
-        // the owner grant itself. This is the SAME rights the console/
-        // HTTP owner path resolves, so the warm session and an owner-
-        // initiated request share one cached session — and grains that
-        // key an admin tier off `owner` still see it.
-        //
-        // Fallback (grant row unreadable / legacy bare-`owner` row):
-        // recompute the owner vocabulary from the manifest rather than
-        // stamping a bare `owner` token. The platform's invariant is
-        // that an owner session ALWAYS carries the concrete declared
-        // rights — bridges check `write`/`mutate`, and their `|| owner`
-        // clauses are defense-in-depth, not the contract.
-        let manifest_owner_roles = || -> Vec<String> {
-            self.state
+        // Platform-channel rights: the grain's full owner vocabulary,
+        // so rights-gated factories construct their complete surface.
+        let sup = self.clone();
+        self.sessions.set_platform_rights(Rc::new(move |grain_id: &str| {
+            sup.state
                 .borrow()
-                .get(instance_id)
+                .get(grain_id)
                 .and_then(|s| {
                     s.manifest
                         .grain(&s.row.grain_id)
                         .map(crate::manifest::grain_owner_roles)
                 })
-                .unwrap_or_else(|| vec!["owner".to_string()])
-        };
-        let rights: Vec<String> = crate::owners::check_app_access(
-            &self.broker,
-            &self.db,
-            &owner_id,
-            instance_id,
-        )
-        .ok()
-        .flatten()
-        .and_then(|rj| serde_json::from_str(&rj).ok())
-        .filter(|r: &Vec<String>| r.iter().any(|x| x != "owner"))
-        .unwrap_or_else(manifest_owner_roles);
-        self.sessions
-            .get_or_open(instance_id, &principal, &rights, &starter)
+                .unwrap_or_default()
+        }));
+    }
+
+    /// Open the grain's platform channel and validate its exports
+    /// against the manifest: every declared export (`api:` + hooks)
+    /// must be present, or the grain is not ready. Extra exports are
+    /// tolerated (warned) — the contract is "declared ⊆ exported".
+    pub async fn open_platform_channel(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });
+        let entry = self
+            .sessions
+            .get_or_open_platform_assume_running(instance_id, &starter)
             .await?;
+        let declared: Vec<String> = self
+            .state
+            .borrow()
+            .get(instance_id)
+            .and_then(|s| s.manifest.grain(&s.row.grain_id).map(|g| g.exports()))
+            .unwrap_or_default();
+        for want in &declared {
+            if entry.get(want).is_none() {
+                anyhow::bail!(
+                    "grain {instance_id} declares `{want}` (manifest api/hooks) but its                      platform handshake did not export it — declared and exported                      surfaces must match"
+                );
+            }
+        }
+        let extras: Vec<&str> = entry
+            .interface_names()
+            .filter(|n| !declared.iter().any(|d| d == n))
+            .collect();
+        if !extras.is_empty() {
+            tracing::warn!(
+                instance = %instance_id, ?extras,
+                "platform handshake exported interfaces the manifest doesn't declare"
+            );
+        }
         Ok(())
     }
 
@@ -1149,6 +1138,28 @@ impl Supervisor {
                 let rpc_ready = !needs_rpc || session_sock.exists();
                 let http_ready = http_sock.as_ref().map_or(true, |s| s.exists());
                 if rpc_ready && http_ready {
+                    // RPC grains: readiness IS the platform channel —
+                    // requires + restored delivered, exports returned and
+                    // validated against the manifest (api + hooks). A
+                    // failed handshake retries until the deadline (the
+                    // listener can be up a beat before the factory's
+                    // dependencies are).
+                    if needs_rpc {
+                        if let Err(e) = sup.open_platform_channel(&id).await {
+                            tracing::warn!(instance = %manifest_id, "platform channel: {e:#}");
+                            sup.sessions.evict_grain(&id);
+                            if tokio::time::Instant::now() >= deadline {
+                                if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                                    s.log.marker(&format!(
+                                        "readiness failed: platform channel: {e:#}"
+                                    ));
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    }
                     sup.mark_ready(&id);
                     return;
                 }
@@ -2192,13 +2203,9 @@ impl Supervisor {
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
-            // Warm the owner session first so the grain's requires
-            // (HTTP-side LLM cap, etc) are populated before any
-            // HTTP request can land. Best-effort: a grain with no
-            // recorded owner skips this silently.
-            if let Err(e) = sup.open_owner_session(&id).await {
-                tracing::warn!(target = %id, "open owner session: {e}");
-            }
+            // The platform channel is already open (readiness gates on
+            // it), so the grain's requires are provisioned before any
+            // HTTP request or user session lands.
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
             if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(

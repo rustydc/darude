@@ -540,13 +540,10 @@ async fn do_spawn(
     //    Spawn's contract is "the returned cap is usable now"; we
     //    block on session bring-up rather than rely on lazy-resolve
     //    so the first method through the cap doesn't pay the
-    //    handshake cost.
-    let spawner_principal = PrincipalKey {
-        username: spawner_id.clone(),
-        display_name: String::new(),
-    };
+    //    handshake cost. Provisioning is platform work — the child's
+    //    PLATFORM CHANNEL, not a session wearing the spawner's name.
     let entry = sessions
-        .get_or_open(&inst.instance_id, &spawner_principal, &[], &starter)
+        .get_or_open_platform(&inst.instance_id, &starter)
         .await
         .with_context(|| {
             format!(
@@ -556,7 +553,7 @@ async fn do_spawn(
         })?;
     if entry.get(&interface).is_none() {
         return Err(anyhow::anyhow!(
-            "spawned instance {} did not provide {} on its owner session",
+            "spawned instance {} did not export {} on its platform channel",
             inst.instance_id,
             interface
         ));

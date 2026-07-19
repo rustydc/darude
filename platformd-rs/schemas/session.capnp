@@ -51,6 +51,35 @@ interface SessionBootstrap {
     restored  :List(Restored),
   ) -> (provides :List(Provided));
 
+  # The PLATFORM CHANNEL — dialed once per process boot by platformd
+  # itself, before any user session. Carries the instance-lifecycle
+  # facts a grain needs exactly once per boot:
+  #   - `requires`: the manifest bindings, bound to the INSTANCE (an
+  #     anonymous principal — background work attributes as the grain,
+  #     which is the honest actor; per-user attribution rides user
+  #     sessions and offered caps, not instance bindings);
+  #   - `restored`: the durable held caps re-vended for the grain's
+  #     saved tokens (docs/durable-held-caps.md Mechanism 2) — no
+  #     longer repeated on every user handshake;
+  #   - `rights`: the grain's full owner vocabulary, so rights-gated
+  #     factories construct their complete surface.
+  # The grain returns its EXPORTS — the declared `api:` plus each
+  # `hooks:` interface — which platformd validates against the
+  # manifest: completing this handshake with every declared export
+  # present IS readiness. Platform work (powerbox delivery into
+  # accept_cap, restores, spawn provisioning) lands on this channel;
+  # it no longer borrows an owner's principal.
+  #
+  # User sessions still call handshake() above, now carrying ONLY
+  # principal + rights (their `requires`/`restored` lists are empty):
+  # a user session is an attribution + rights-filtered view, cheap to
+  # open, never a delivery vehicle.
+  platformHandshake @1 (
+    rights    :List(Text),
+    requires  :List(Required),
+    restored  :List(Restored),
+  ) -> (exports :List(Provided));
+
   struct Provided {
     name @0 :Text;
     cap  @1 :Capability;

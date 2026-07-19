@@ -244,16 +244,26 @@ fn main() -> Result<()> {
             }
         });
 
+        // The upstream binding is an INSTANCE fact: the platform
+        // channel delivers it once per boot; user sessions build
+        // their view from this cache (they carry no requires).
+        let upstream_cell: Rc<RefCell<Option<llm_chat_v1::Client>>> =
+            Rc::new(RefCell::new(None));
         let factory_ledger = ledger.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
                 let ledger = factory_ledger.clone();
+                let upstream_cell = upstream_cell.clone();
                 Box::pin(async move {
                     let mut requires = ctx.requires;
-                    let upstream: llm_chat_v1::Client = requires
-                        .take("llm")
+                    if let Some(up) = requires.take::<llm_chat_v1::Client>("llm") {
+                        *upstream_cell.borrow_mut() = Some(up);
+                    }
+                    let upstream: llm_chat_v1::Client = upstream_cell
+                        .borrow()
+                        .clone()
                         .ok_or_else(|| anyhow::anyhow!(
-                            "enforcer: session missing 'llm' requires"
+                            "enforcer: 'llm' binding not delivered yet"
                         ))?;
                     let cap: llm_chat_v1::Client = capnp_rpc::new_client(Enforcer {
                         upstream,
