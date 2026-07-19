@@ -11,14 +11,14 @@ the `agent` package — a real OpenAI/Anthropic-backed chat whose tools
 (web search, web fetch, a Python code sandbox) are ordinary capabilities:
 sandboxed, audited, severable, and attenuable. An agent spawning a
 subagent with a *subset* of its authority is the same membrane machinery
-as wiring chat → enforcer → router → provider.
+as wiring chat → router → provider.
 
 The design rationale lives in [`docs/plan.md`](docs/plan.md). For a
 hosted deployment recipe (EC2 + Docker Compose + wildcard TLS), see
 [`deploy/README.md`](deploy/README.md).
 
 ```text
-chat ──llm.chat.v1──> enforcer ──llm.chat.v1──> provider ──HTTPS──> OpenAI
+chat ──llm.chat.v1──> router ──llm.chat.v1──> provider ──HTTPS──> OpenAI
 ```
 
 Every internal arrow is a broker-minted **caretaker**: holding the
@@ -62,9 +62,9 @@ third-party apps.
 First-party grains (`platformd-rs/crates/apps/`):
 
 - **agent** — the user-facing chat, shipped as one multi-grain package:
-  OpenAI + Anthropic providers behind a model router, a budget enforcer,
-  a chat UI, and three tool grains (web search, web fetch, code exec)
-  auto-wired (chat → enforcer → router → providers) and auto-offered into
+  OpenAI + Anthropic providers behind a model router, a chat UI, and
+  three tool grains (web search, web fetch, code exec)
+  auto-wired (chat → router → providers) and auto-offered into
   the chat on launch. The chat can also spawn **attenuated subagents**:
   a `subagent_spawn` tool spawns a sibling chat grain whose entire
   authority — the llm backend plus whichever tools the model selects —
@@ -85,11 +85,15 @@ First-party grains (`platformd-rs/crates/apps/`):
   here and nowhere else.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
   `llm.chat.v1`; tracks tokens / enforces a token budget (a hard
-  ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`)
-  in its own private state. A transparent proxy the chat can't tell
-  from a raw provider — which is what lets a parent chat spawn a
-  *fresh* enforcer per subagent so a runaway child is capped at its own
-  allowance (`docs/subagents.md`).
+  ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`).
+  A transparent proxy the chat can't tell from a raw provider — which
+  is what lets a parent chat spawn a *fresh* enforcer per subagent so a
+  runaway child is capped at its own allowance (`docs/subagents.md`).
+  **Not in the agent package's default wiring**: the ledger is
+  in-memory (resets on restart/hibernation), so until that design
+  settles it ships only as a standalone building-block package —
+  powerbox one between any chat and its llm to use it; the
+  subagent-budget e2e fixture keeps the per-child mechanism covered.
 - **llm-router** — fans `llm.chat.v1` across providers with a model
   catalog and a UI picker.
 - **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for
@@ -319,6 +323,7 @@ All optional; sensible defaults shown.
 | `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
 | `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
+| `DARUDE_HIBERNATE_IDLE_SECS` | `3600` | Default idle threshold before a grain hibernates (manifest `hibernate.idle_secs` overrides; `0` in either place means never) |
 
 ## How the membrane works
 
@@ -458,7 +463,7 @@ See `docs/plan.md` for the full deferred-work list and threat model.
    │  · caretaker per cap — logs, severable,    │          │ llm.chat.v1
    │    transitive sever down the parent chain  │          ▼
    │  · readiness gating, hibernation,          │   ┌──────────────┐
-   │    scheduled triggers                      │   │ llm-enforcer │  egress:false
+   │    scheduled triggers                      │   │  llm-router  │  egress:false
    └───────────────────────────────────────────┘   └──────┬───────┘
                                                            │ llm.chat.v1
                                                            ▼

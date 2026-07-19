@@ -91,10 +91,17 @@ child gets its own from its manifest, scoped by the platform.
 
 ## Per-child budgets
 
-**Status:** implemented (`scripts/e2e-subagent-budget-rs.sh`). By
-default a subagent's delegated llm cap rides the parent's enforcer, so
-budgets are shared. Pass `budgetTokens` to `subagent_mgr.spawn` and the
-parent instead spawns a **fresh enforcer for the child**:
+**Status:** implemented, covered by the e2e fixture
+(`scripts/e2e-subagent-budget-rs.sh`, `scripts/fixtures/agent-budget`)
+— but **not available in the default agent package**, which no longer
+bundles an enforcer grain (the enforcer's ledger is in-memory and
+resets on restart/hibernation; until that design settles it ships only
+as a standalone building-block package). In a package without a
+sibling `enforcer` grain, a `budgetTokens > 0` spawn fails loudly at
+the enforcer-spawn step. With no budget, a subagent's delegated llm cap
+is a plain delegation of the parent's. In a package that does bundle
+one, pass `budgetTokens` to `subagent_mgr.spawn` and the parent spawns
+a **fresh enforcer for the child**:
 
 ```
 child chat → child enforcer (budget) → parent enforcer → provider

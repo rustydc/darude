@@ -6,7 +6,7 @@
 #   2. build the workspace (skippable)
 #   3. boot platformd and mint the first admin via /setup
 #   4. launch a few grains:
-#        - the agent cluster (provider + enforcer + chat + tools)
+#        - the agent cluster (providers + router + chat + tools)
 #        - the standalone Anthropic provider (only if a key is set)
 #   5. populate the OpenAI / Anthropic / Brave API keys into the
 #      grains that hold them (grain-private state files, then a
@@ -113,7 +113,7 @@ jq_py() { python3 -c "import sys,json;$1"; }
 die() { echo "FAIL: $*" >&2; [ -f "$LOG" ] && tail -40 "$LOG" >&2; exit 1; }
 
 # Echo the instance id of an agent sub-grain by its grain_id
-# (provider/chat/search/fetch/code/enforcer), or empty.
+# (openai/anthropic/router/chat/search/fetch/code), or empty.
 agent_grain() {
   api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
@@ -306,7 +306,7 @@ else
 fi
 
 # The Anthropic provider is a first-class agent grain behind the
-# model router (chat → enforcer → router → { openai, anthropic }) —
+# model router (chat → router → { openai, anthropic }) —
 # it serves chat turns, it is NOT a tool in the chat's stash. More
 # providers can be added at runtime by powerbox-offering any
 # llm.chat.v1 grain into the router's `providers` slot
@@ -315,7 +315,7 @@ fi
 # --- 6.5 service account: TARS ---------------------------------------
 # Bind a service account to the agent cluster's own chat grain so that
 # chat ACTS AS @tars. The chat is already wired to the cluster
-# (chat → enforcer → router → providers) and already has its tool caps
+# (chat → router → providers) and already has its tool caps
 # in hand, so there's no second chat grain to launch — we just rename
 # the agent chat to "TARS" and bind the principal to it. Beyond that
 # wiring @tars starts with no authority: share grains with @tars

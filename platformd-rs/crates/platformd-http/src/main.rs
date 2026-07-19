@@ -528,7 +528,6 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Returns the enforcer's new instance id if we just seeded it, or
 /// First-run + ongoing catalog seed. Walks a static list of known
 /// app dirs and installs each that isn't already present (keyed
 /// by source_url, the `file://<abs>` path install_app stamps on

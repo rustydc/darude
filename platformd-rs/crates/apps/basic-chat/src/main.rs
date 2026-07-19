@@ -1,6 +1,8 @@
 // Basic Chat — Rust port of apps/basic-chat/src/main.ts.
 //
-// Authority: { secret: none, egress: false, caps: [llm.chat.v1 → enforcer] }
+// Authority: { secret: none, egress: false, caps: [llm.chat.v1 → whatever
+// fills the `llm` slot: the agent package's router, a raw provider, or an
+// interposed enforcer] }
 //
 // The platform reverse-proxy authenticates the user and injects:
 //   X-Darude-User-Id   the stable platform user id
@@ -1344,12 +1346,14 @@ async fn spawn_and_run(
     let llm = app.llm.borrow().clone().ok_or_else(|| "llm not bound".to_string())?;
 
     // Per-child budget: spawn a fresh enforcer for the child, wired
-    // under OUR llm cap (so it sits between the child and our own
-    // enforcer), and point the child's llm at it. The child then runs
-    // `child chat → child enforcer(budget) → our enforcer → provider`:
-    // it can't exceed its budget, nor through it blow ours. Needs a
-    // sibling `enforcer` grain in our package (grain-addressed spawn);
-    // budget 0 keeps the shared-enforcer behavior. The enforcer cap is
+    // under OUR llm cap, and point the child's llm at it. The child
+    // then runs `child chat → child enforcer(budget) → our llm`: it
+    // can't exceed its budget, nor through it drain ours. Needs a
+    // sibling `enforcer` grain in our package (grain-addressed spawn)
+    // — the e2e budget fixture ships one; the default agent package
+    // does NOT (the enforcer left its wiring — unfinished design), so
+    // a budgeted spawn there fails loudly right here. Budget 0 skips
+    // all of this and shares our llm cap directly. The enforcer cap is
     // held by us (spawn returns a caretaker whose subject is this
     // grain), so it's delegatable into the child at the next spawn.
     let child_llm: Box<dyn ClientHook> = if budget_tokens > 0 {

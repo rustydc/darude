@@ -66,7 +66,10 @@ For isolation, issue `*.darude.example.com` via DNS-01:
 ## Step 3 — EC2
 
 - Ubuntu 24.04 LTS AMI, **t3.medium** (4 GB) or bigger. Wave's JVM
-  uses ~1.5 GB; chat + provider + enforcer add ~300 MB.
+  uses ~1.5 GB; chat + providers + router add ~300 MB. Grains
+  hibernate after an hour idle by default
+  (`DARUDE_HIBERNATE_IDLE_SECS`), so RAM scales with *concurrently
+  active* grains, not the total catalog.
 - 20 GB gp3 EBS.
 - Elastic IP attached.
 - Security group: 80/443 inbound; 22 from your IP.
@@ -210,8 +213,13 @@ share-links are how you invite people. **Do not enable
 `allowSignup` on a public link** if you have a real OpenAI key —
 anyone who clicks gets a chat grain that calls your key. Either:
 
-- Keep `DARUDE_FAKE_OPENAI=1`, or
+- Use the key-free **llm-fake** app for anything public (launch a
+  chat wired to llm-fake from the shell), or
 - Invite people via direct shares only (`/api/instances/<id>/share`
-  with their handle, no signup-via-link), or
-- Wire the enforcer's `budgetTokens` to a real persistent budget
-  (currently lives in-memory per restart; ~50 lines to persist).
+  with their handle, no signup-via-link), and
+- Set hard spend limits on the OpenAI/Anthropic dashboards. The
+  bundled llm-enforcer is no longer part of the agent's default
+  wiring (its ledger is in-memory and resets on every
+  restart/hibernation — unfinished design); it remains in the
+  catalog as a standalone package you can powerbox between a chat
+  and the router for a best-effort soft cap.

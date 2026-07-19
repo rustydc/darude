@@ -3,25 +3,31 @@ name: Agent
 version: 0.1.0
 
 # The user-facing grain the shell opens when the app is clicked. The
-# provider/enforcer/tool grains are plumbing; `chat` is the surface.
+# provider/router/tool grains are plumbing; `chat` is the surface.
 default_grain: chat
 
 # The self-contained agent, as one installable multi-grain package:
-# OpenAI + Anthropic providers behind a model router, a budget
-# enforcer, a chat UI, and three tool grains (web search, web fetch,
-# code exec). Launching it brings up the whole cluster and wires it
-# internally — chat → enforcer → router → { openai, anthropic }
-# (llm.chat.v1, via `from:`) — with no powerbox step, then
-# auto-offers each tool grain's cap into the chat (`offer_to: chat`)
-# so the agent has its tools in hand on first turn. The router's
-# `providers` slot is `many: true`, so further providers can be
-# powerbox-offered into it later without touching this manifest.
+# OpenAI + Anthropic providers behind a model router, a chat UI, and
+# three tool grains (web search, web fetch, code exec). Launching it
+# brings up the whole cluster and wires it internally —
+# chat → router → { openai, anthropic } (llm.chat.v1, via `from:`) —
+# with no powerbox step, then auto-offers each tool grain's cap into
+# the chat (`offer_to: chat`) so the agent has its tools in hand on
+# first turn. The router's `providers` slot is `many: true`, so
+# further providers can be powerbox-offered into it later without
+# touching this manifest.
+#
+# The budget enforcer is deliberately NOT part of this default chain:
+# its design isn't settled (the ledger is in-memory, resetting on
+# every restart/hibernation). The standalone llm-enforcer package
+# stays in the catalog for anyone who wants to powerbox one between a
+# chat and its llm; the subagent-budget e2e fixture still exercises
+# the per-child-enforcer mechanism.
 #
 # Each provider holds its own API key in its own private state (the
 # OpenAI grain has a web key UI; the Anthropic grain reads its state
-# file) — the chat, enforcer, and router never see either key. Every
-# grain gets a distinct `name:` so the instances list tells them
-# apart.
+# file) — the chat and router never see either key. Every grain gets
+# a distinct `name:` so the instances list tells them apart.
 
 grains:
   - id: openai
@@ -74,22 +80,6 @@ grains:
         many: true
         from: [openai, anthropic]
 
-  - id: enforcer
-    name: "Agent (budget)"
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.local/llm-enforcer"
-      archive: "enforcer.tar"
-      command: ["/llm-enforcer"]
-    rights: [complete]
-    api: llm.chat.v1
-    requires:
-      llm:
-        interface: llm.chat.v1
-        rights: [complete]
-        from: router
-
   - id: chat
     name: "Agent (chat)"
     auto_start: true
@@ -108,7 +98,7 @@ grains:
       llm:
         interface: llm.chat.v1
         rights: [complete]
-        from: enforcer
+        from: router
       # Sibling-only spawn authority: the chat's model can spawn
       # attenuated subagent chats (each born with a severable
       # delegation of the llm + whichever tools the model selects).

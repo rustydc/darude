@@ -46,9 +46,8 @@ for b in "${STANDALONE[@]}"; do pack "$b" "$APPS/$b/img.tar"; done
 pack llm-openai-provider    "$APPS/agent/openai.tar"
 pack llm-anthropic-provider "$APPS/agent/anthropic.tar"
 pack llm-router             "$APPS/agent/router.tar"
-pack llm-enforcer           "$APPS/agent/enforcer.tar"
 pack basic-chat             "$APPS/agent/chat.tar"
 pack web-search             "$APPS/agent/search.tar"
 pack web-fetch             "$APPS/agent/fetch.tar"
 
-echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 7 agent grain archives"
+echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 6 agent grain archives"

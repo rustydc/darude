@@ -40,8 +40,7 @@ grains:
       net:
         egress: true
 
-    # Hibernation: Immich is heavy (Postgres + Redis + an ML model).
-    # Sleep it after 10 min idle; HTTP wake-on-call brings the whole
-    # project back on the next request (compose up), volumes intact.
-    hibernate:
-      idle_secs: 600
+    # Hibernation: Immich is heavy (Postgres + Redis + an ML model)
+    # but the platform-default policy covers it — an hour idle, then
+    # HTTP wake-on-call brings the whole project back on the next
+    # request (compose up), volumes intact.

@@ -40,13 +40,17 @@ FIX=scripts/fixtures/agent-budget
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-# The fixture reuses the agent package's imaged enforcer + chat grains;
-# stage those archives (built by scripts/pack-first-party.sh) into it.
-for a in enforcer chat; do
-  src="platformd-rs/crates/apps/agent/$a.tar"
-  [ -f "$src" ] || { echo "FAIL: missing $src — run scripts/pack-first-party.sh"; exit 1; }
-  cp "$src" "$FIX/$a.tar"
-done
+# The fixture reuses the platform's imaged enforcer + chat grains; stage
+# those archives (built by scripts/pack-first-party.sh) into it. The
+# enforcer comes from its standalone package — the agent package no
+# longer bundles one (unfinished design; this fixture is what keeps the
+# per-child-budget mechanism covered).
+stage() { # <src> <dst-name>
+  [ -f "$1" ] || { echo "FAIL: missing $1 — run scripts/pack-first-party.sh"; exit 1; }
+  cp "$1" "$FIX/$2"
+}
+stage platformd-rs/crates/apps/llm-enforcer/img.tar enforcer.tar
+stage platformd-rs/crates/apps/agent/chat.tar chat.tar
 
 # The fixture runs llm-fake from the host build; reap strays too.
 E2E_KILL_EXTRA="release/llm-fake"
