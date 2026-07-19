@@ -91,6 +91,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (32, "0032_powerbox_requests.sql", include_str!("../migrations/0032_powerbox_requests.sql")),
     (33, "0033_private_egress.sql", include_str!("../migrations/0033_private_egress.sql")),
     (34, "0034_push_subscriptions.sql", include_str!("../migrations/0034_push_subscriptions.sql")),
+    (35, "0035_offer_interface.sql", include_str!("../migrations/0035_offer_interface.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

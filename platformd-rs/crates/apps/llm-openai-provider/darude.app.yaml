@@ -34,8 +34,7 @@ runtime:
 
 routes: []
 
-provides:
-  - interface: llm.chat.v1
+api: llm.chat.v1
 
 requires:
   net:

@@ -57,6 +57,5 @@ routes:
 # rustpad-bridge sidecar launched alongside rustpad-server in
 # start.sh. Lets other grains (notably LLM agents) read pad contents
 # and append text via the broker.
-provides:
-  - interface: rustpad.v1
+api: rustpad.v1
 

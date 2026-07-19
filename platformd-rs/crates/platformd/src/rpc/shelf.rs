@@ -417,14 +417,7 @@ impl factory::Server for FactoryImpl {
                 .find(|l| l.grain_id == default_grain_id)
                 .unwrap_or(&launched[0]);
             results.get().set_instance_id(primary.instance.instance_id.as_str());
-            let iface = manifest
-                .grain(&primary.grain_id)
-                .and_then(|g| {
-                    g.provides
-                        .iter()
-                        .map(|pr| pr.interface.clone())
-                        .find(|i| i != "accept_cap.v1")
-                });
+            let iface = manifest.grain(&primary.grain_id).and_then(|g| g.api.clone());
             if let Some(iface) = iface {
                 if let Some(hook) = grain_entry_hook(
                     &ctx,

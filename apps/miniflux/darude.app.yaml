@@ -89,13 +89,7 @@ routes:
   - path: /
     type: http
 
-provides:
-  - interface: miniflux.v1
-    # read  → list/get feeds, entries, categories; discover; changesSince
-    #         + watch (durable new-entry notifications,
-    #         docs/durable-held-caps.md).
-    # write → subscribe/unsubscribe, refresh, mark read/unread, star.
-    # The bridge enforces this split; the grant's rights select it.
+api: miniflux.v1
 
 requires:
   net:

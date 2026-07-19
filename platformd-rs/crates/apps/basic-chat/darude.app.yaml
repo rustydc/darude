@@ -20,21 +20,16 @@ routes:
   - path: /
     type: http
 
-provides:
-  # Opt in to the powerbox-offer flow: the user can hand caps to
-  # this chat via /api/powerbox/offer, which lands on
-  # AcceptCap.accept and gets stashed for the next agent() turn.
-  - interface: accept_cap.v1
-  # Durable self-notifications: the platform calls restore() to rebuild a
-  # SelfTrigger on wake, so a fired reminder/watch re-enters the chat. (The
-  # self_notify mint tool is vended per-turn as an OpaqueCap, not provided
-  # here.) See platformd-rs/docs/durable-held-caps.md.
-  - interface: restorable.v1
-  # Drive this chat as a subagent over capnp: run(task) executes one
-  # agentic task against the grain's own llm + tool stash. This is
-  # what a spawned copy of this grain is addressed through — and what
-  # makes a shared chat usable as a tool by another agent.
-  - interface: subagent.v1
+# Drive this chat as a subagent over capnp: run(task) executes one
+# agentic task against the grain's own llm + tool stash. This is what
+# a spawned copy of this grain is addressed through — and what makes
+# a shared chat usable as a tool by another agent.
+api: subagent.v1
+# accept_caps: powerbox offers land in the tool stash for the next
+# agent turn. restore: the platform rebuilds a SelfTrigger on wake,
+# so a fired reminder/watch re-enters the chat
+# (platformd-rs/docs/durable-held-caps.md).
+hooks: { accept_caps: true, restore: true }
 
 requires:
   llm:

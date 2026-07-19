@@ -168,28 +168,31 @@ pub fn mint_spawn_grant(
         g.rights.clone()
     };
 
-    // What the source grain provides — needed to route both shapes.
-    let source_provides: Vec<String> =
+    // What the source grain exports (api + hooks) — needed to route
+    // both shapes — and its declared api, the interface a stash
+    // delivery vends.
+    let (source_provides, source_api): (Vec<String>, Option<String>) =
         match crate::rpc::offer::read_manifest_and_grain_for_instance(db, &row.object_id) {
             Ok((m, gid)) => {
                 let sg = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                sg.provides.iter().map(|p| p.interface.clone()).collect()
+                (sg.exports(), sg.api.clone())
             }
             Err(e) => anyhow::bail!("grant cap {}: source manifest: {e}", row.id),
         };
 
-    let (logical, display_tag, offer_label) = if g.slot.is_empty() {
-        // Stash delivery: the readiness replay resolves the interface
-        // from the source manifest, so the source must provide one.
-        if !source_provides.iter().any(|i| i != "accept_cap.v1") {
+    let (logical, display_tag, offer_label, offer_interface) = if g.slot.is_empty() {
+        // Stash delivery: vends the source's api through the child's
+        // accept_cap inlet (persisted on the row; the readiness
+        // replay re-delivers exactly it).
+        let Some(api) = source_api else {
             anyhow::bail!(
-                "grant cap {}: source {} provides no offerable interface",
+                "grant cap {}: source {} declares no api to deliver",
                 row.id,
                 row.object_id
             );
-        }
+        };
         let label = (!g.label.is_empty()).then(|| g.label.clone());
-        (None, "powerbox:spawn".to_string(), label)
+        (None, "powerbox:spawn".to_string(), label, Some(api))
     } else {
         // Slot delivery: the child's manifest must declare the slot,
         // the source must provide its interface, and the delegated
@@ -222,7 +225,7 @@ pub fn mint_spawn_grant(
                 g.slot
             );
         }
-        (Some(g.slot.clone()), "spawn-grant".to_string(), None)
+        (Some(g.slot.clone()), "spawn-grant".to_string(), None, Some(interface.clone()))
     };
 
     // The child's row: parented to the SPAWNER'S OWN cap row (not the
@@ -239,6 +242,7 @@ pub fn mint_spawn_grant(
         display_tag: Some(display_tag),
         offerer_username: None,
         offer_label,
+        offer_interface,
     })?;
     Ok(child_cap)
 }
@@ -261,6 +265,7 @@ impl spawn::Server for SpawnImpl {
         let init_params = pry!(p.get_params()).to_vec();
         let instance_name = pry!(pry!(p.get_name()).to_str()).to_string();
         let grain_hint = pry!(pry!(p.get_grain_id()).to_str()).to_string();
+        let keep = p.get_keep();
 
         // Extract the spawn-time grants. The row-id recovery happens
         // here, while the params (and their cap table) are live; the
@@ -349,6 +354,7 @@ impl spawn::Server for SpawnImpl {
                 grants,
                 instance_name,
                 grain_hint,
+                keep,
                 &mut results,
             )
             .await
@@ -376,6 +382,7 @@ async fn do_spawn(
     grants: Vec<GrantSpec>,
     instance_name: String,
     grain_hint: String,
+    keep: bool,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
     // 1. Look up the package + its manifest, then pick the grain
@@ -389,15 +396,15 @@ async fn do_spawn(
         let g = pkg_manifest.grain(&grain_hint).ok_or_else(|| {
             anyhow::anyhow!("package {package_id} has no grain `{grain_hint}`")
         })?;
-        if !g.provides.iter().any(|p| p.interface == interface) {
-            anyhow::bail!("grain `{grain_hint}` does not advertise interface {interface}");
+        if g.api.as_deref() != Some(interface.as_str()) {
+            anyhow::bail!("grain `{grain_hint}` does not declare api {interface}");
         }
         g
     } else {
         let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
             .grains
             .iter()
-            .filter(|g| g.provides.iter().any(|p| p.interface == interface))
+            .filter(|g| g.api.as_deref() == Some(interface.as_str()))
             .collect();
         match matching.as_slice() {
             [g] => *g,
@@ -411,6 +418,26 @@ async fn do_spawn(
         }
     };
     let grain_id = grain.id.clone();
+
+    // 1b. A keep-spawn ends with the child's interface offered back
+    //     through the spawner's accept_cap.v1 inlet — validate the
+    //     inlet exists BEFORE the instance is created, so a keep that
+    //     can't be honored fails with no orphan (same fail-closed
+    //     posture as grant validation).
+    if keep {
+        let (spawner_manifest, spawner_grain_id) =
+            crate::rpc::offer::read_manifest_and_grain_for_instance(&db, &spawner_id)
+                .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
+        let spawner_grain = spawner_manifest
+            .grain(&spawner_grain_id)
+            .unwrap_or_else(|| spawner_manifest.primary_grain());
+        if !spawner_grain.hooks.accept_caps {
+            anyhow::bail!(
+                "keep: spawner grain does not accept caps (hooks.accept_caps), so \
+                 the kept child cap has nowhere to land"
+            );
+        }
+    }
 
     // 2. Materialize a fresh app_instance row for that grain.
     let installed_pkg = crate::install::InstalledPackage {
@@ -491,6 +518,7 @@ async fn do_spawn(
         display_tag: Some(format!("spawn:{}", &package_id[..8.min(package_id.len())])),
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })?;
     crate::install::grant_spawn_caps(
         &broker,
@@ -512,13 +540,10 @@ async fn do_spawn(
     //    Spawn's contract is "the returned cap is usable now"; we
     //    block on session bring-up rather than rely on lazy-resolve
     //    so the first method through the cap doesn't pay the
-    //    handshake cost.
-    let spawner_principal = PrincipalKey {
-        username: spawner_id.clone(),
-        display_name: String::new(),
-    };
+    //    handshake cost. Provisioning is platform work — the child's
+    //    PLATFORM CHANNEL, not a session wearing the spawner's name.
     let entry = sessions
-        .get_or_open(&inst.instance_id, &spawner_principal, &[], &starter)
+        .get_or_open_platform(&inst.instance_id, &starter)
         .await
         .with_context(|| {
             format!(
@@ -528,7 +553,7 @@ async fn do_spawn(
         })?;
     if entry.get(&interface).is_none() {
         return Err(anyhow::anyhow!(
-            "spawned instance {} did not provide {} on its owner session",
+            "spawned instance {} did not export {} on its platform channel",
             inst.instance_id,
             interface
         ));
@@ -552,6 +577,39 @@ async fn do_spawn(
         .with_context(|| "deliver spawn-time stash grants")?;
     }
 
+    // 8b. keep: offer the child's `interface` back to the spawner as
+    //     a durable powerbox-style grant. offer_cap does the whole
+    //     job — mints the `powerbox:<child>` row (parented under the
+    //     ownership grant, so the sever walk covers it), wraps a
+    //     LazyProvider caretaker (calls wake a hibernated child), and
+    //     delivers it through the spawner's accept_cap.v1 now. The
+    //     replay-on-ready re-delivers from the row on every spawner
+    //     wake, which is what makes the hold durable. slot "" forces
+    //     the tool channel: a kept child is a tool, never a typed
+    //     binding. This runs BEFORE the child's first task, so a
+    //     keep-spawn whose offer fails errors out with the child
+    //     idle, not mid-work.
+    if keep {
+        crate::rpc::offer::offer_cap(
+            crate::rpc::offer::OfferParams {
+                target: spawner_id.clone(),
+                source: inst.instance_id.clone(),
+                interface: Some(interface.clone()),
+                label: Some(display_name.clone()),
+                parent_id: Some(new_cap_id.clone()),
+                offerer_username: None,
+                rights: None,
+                slot: Some(String::new()),
+            },
+            &db,
+            &broker,
+            sessions.clone(),
+            starter.clone(),
+        )
+        .await
+        .with_context(|| "keep: offer child cap back to spawner")?;
+    }
+
     // 9. Build a caretaker pointing at the new instance's
     //    `interface` provider and return it. mint_caretaker
     //    wraps in the GenericCaretaker — same audit, sever,
@@ -566,6 +624,7 @@ async fn do_spawn(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -625,22 +684,19 @@ grains:
   - id: provider
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
   - id: enforcer
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       llm: { interface: llm.chat.v1, rights: [complete], from: provider }
   - id: chat
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
     routes: [{ path: /, type: http }]
-    provides:
-      - interface: accept_cap.v1
-      - interface: subagent.v1
+    api: subagent.v1
+    hooks: { accept_caps: true }
     requires:
       llm: { interface: llm.chat.v1, rights: [complete], from: enforcer }
       spawner: { interface: spawn.v1 }
@@ -974,6 +1030,7 @@ grains:
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let spec = GrantSpec {

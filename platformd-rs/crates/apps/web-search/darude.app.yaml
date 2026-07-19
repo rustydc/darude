@@ -27,8 +27,7 @@ runtime:
   archive: "img.tar"
   command: ["/web-search"]
 
-provides:
-  - interface: web.search.v1
+api: web.search.v1
 
 requires:
   net:

@@ -7,7 +7,7 @@ rights: [view, edit, admin]
 # /darude/run/http.sock; identity arrives as X-Darude-* headers per
 # request, exactly like the basic-chat node app.
 #
-# This app has no `requires:` and no `provides:`, so it never opens the
+# This app has no `requires:`, no `api:`, and no hooks, so it never opens the
 # Cap'n Web cap socket — the supervisor signals readiness from the
 # appearance of http.sock instead.
 runtime:

@@ -56,6 +56,7 @@ pub fn set_owner(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })?;
     Ok(())
 }
@@ -103,6 +104,46 @@ pub fn list_instances_for_user(
             out.push(instance_id);
         }
     }
+    // Descendants of what the user holds: spawned grains are
+    // grain-held (no user row), so surface them by the same rule
+    // check_app_access_full derives access from — an instance is
+    // visible iff some ancestor is directly held. One pass over the
+    // live tree, memoized per ancestor chain.
+    let tree: Vec<(String, Option<String>)> =
+        db.with(|c| -> Result<Vec<(String, Option<String>)>> {
+            let mut stmt = c.prepare(
+                "SELECT id, parent_id FROM app_instances
+                 WHERE deleted_at IS NULL ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+    let parent_of: std::collections::HashMap<&str, Option<&str>> = tree
+        .iter()
+        .map(|(id, p)| (id.as_str(), p.as_deref()))
+        .collect();
+    for (id, _) in &tree {
+        if seen.contains(id) {
+            continue;
+        }
+        // Walk up until a held ancestor or a root; cycle-guarded.
+        // Spawn order means ancestors sort (and get added) before
+        // their descendants, so one upward hop into `seen` usually
+        // resolves immediately.
+        let mut cur = id.as_str();
+        let mut hops = std::collections::HashSet::new();
+        while hops.insert(cur) {
+            let Some(p) = parent_of.get(cur).copied().flatten() else { break };
+            if seen.contains(p) {
+                seen.insert(id.clone());
+                out.push(id.clone());
+                break;
+            }
+            cur = p;
+        }
+    }
     Ok(out)
 }
 
@@ -144,10 +185,59 @@ pub fn check_app_access_full(
             return Ok(None);
         }
     }
-    // All unrevoked caps for this user/instance pair, owner cap first.
-    // Severed-ancestor checks only exist in the broker's in-memory
-    // chain, so walk candidates until one survives is_severed (an old
-    // severed owner cap must not mask a newer live share).
+    // Direct grant on the instance itself, or — for spawned grains,
+    // which are grain-held and never carry user rows — a derived
+    // grant from the nearest ancestor the user holds. One rule:
+    // whoever can reach a grain can reach everything it spawned.
+    // Access is evaluated live at each request, so severing or
+    // attenuating the ancestor grant re-shapes the whole subtree
+    // view with no per-child bookkeeping. The walk is bounded and
+    // cycle-guarded; app_instances.parent_id is platform-written
+    // (create_instance, from the spawner id) and never grain-
+    // settable — it is an AUTHORIZATION input here, not just the
+    // shell's nesting hint.
+    let mut cur = instance_id.to_string();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(cur.clone()) {
+        if let Some((cap_id, rights_json, parent_id, display_tag)) =
+            direct_grant(broker, db, user_id, &cur)?
+        {
+            // If this cap was minted via share-link redeem, parent_id
+            // points at the link's parent token cap which carries the
+            // display_tag.
+            let display_tag = match (display_tag, parent_id) {
+                (Some(t), _) => Some(t),
+                (None, Some(pid)) => {
+                    broker.get_capability(&pid).ok().flatten().and_then(|c| c.display_tag)
+                }
+                (None, None) => None,
+            };
+            return Ok(Some(AccessGrant {
+                rights_json,
+                display_tag,
+                cap_id: Some(cap_id),
+            }));
+        }
+        match instance_parent(db, &cur)? {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+/// The user's best live grant directly on `object_id`, if any: owner
+/// cap first. Severed-ancestor checks only exist in the broker's
+/// in-memory chain, so walk candidates until one survives is_severed
+/// (an old severed owner cap must not mask a newer live share).
+/// Returns (cap_id, rights_json, parent_id, display_tag).
+#[allow(clippy::type_complexity)]
+fn direct_grant(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    object_id: &str,
+) -> Result<Option<(String, String, Option<String>, Option<String>)>> {
     let caps: Vec<(String, String, Option<String>, Option<String>)> =
         db.with(|c| -> Result<Vec<(String, String, Option<String>, Option<String>)>> {
             let mut stmt = c.prepare(
@@ -155,7 +245,7 @@ pub fn check_app_access_full(
                  WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
                  ORDER BY (logical = 'owner') DESC, created_at DESC",
             )?;
-            let rows = stmt.query_map(params![user_id, instance_id], |r| {
+            let rows = stmt.query_map(params![user_id, object_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -165,24 +255,23 @@ pub fn check_app_access_full(
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-    let Some((cap_id, rights_json, parent_id, display_tag)) = caps
-        .into_iter()
-        .find(|(id, _, _, _)| !broker.is_severed(id))
-    else {
-        return Ok(None);
-    };
-    // If this cap was minted via share-link redeem, parent_id points
-    // at the link's parent token cap which carries the display_tag.
-    let display_tag = match (display_tag, parent_id) {
-        (Some(t), _) => Some(t),
-        (None, Some(pid)) => broker.get_capability(&pid).ok().flatten().and_then(|c| c.display_tag),
-        (None, None) => None,
-    };
-    Ok(Some(AccessGrant {
-        rights_json,
-        display_tag,
-        cap_id: Some(cap_id),
-    }))
+    Ok(caps.into_iter().find(|(id, _, _, _)| !broker.is_severed(id)))
+}
+
+/// The live parent of an instance in the app tree, or None for a
+/// root (or a deleted / unknown instance — a tombstoned link must
+/// not conduct access).
+fn instance_parent(db: &Db, instance_id: &str) -> Result<Option<String>> {
+    db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT parent_id FROM app_instances
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![instance_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten())
+    })
 }
 
 #[cfg(test)]
@@ -242,6 +331,7 @@ mod tests {
                 display_tag: tag.map(|t| t.into()),
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap()
     }
@@ -327,5 +417,115 @@ mod tests {
         let grant = check_app_access_full(&broker, &db, "alice", "inst").unwrap().unwrap();
         assert_eq!(grant.rights_json, "[\"edit\"]");
         assert_eq!(get_owner(&db, "inst").unwrap().as_deref(), Some("bob"));
+    }
+
+    // --- derived (ancestor-walk) access -----------------------------
+    // Spawned grains are grain-held: no user ever gets a row on them.
+    // Access derives, live and per-request, from the nearest ancestor
+    // the user holds. These tests pin that rule — including the parts
+    // that make it safe: severs and deletions cut the whole subtree
+    // view, cycles terminate, and the walk never conducts DOWN-tree
+    // (holding a child says nothing about the parent).
+
+    /// A spawned-grain stand-in: instance row with a parent link and
+    /// no user-subject capability rows.
+    fn seed_child(db: &Db, id: &str, parent: &str) {
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'app_instance', ?1, 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at, parent_id)
+                 VALUES (?1, 'pkg', ?1, '', '', 'running', 1, ?2)",
+                rusqlite::params![id, parent],
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn derived_access_reaches_spawned_descendants() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "child", "inst");
+        seed_child(&db, "grandchild", "child");
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
+
+        // The derived grant carries the ANCESTOR row: its rights (live
+        // attenuation) and its cap_id (so onward shares chain under —
+        // and sever with — the user's own access).
+        let owner_cap =
+            check_app_access_full(&broker, &db, "alice", "inst").unwrap().unwrap().cap_id;
+        for inst in ["child", "grandchild"] {
+            let g = check_app_access_full(&broker, &db, "alice", inst).unwrap().unwrap();
+            assert_eq!(g.rights_json, "[\"owner\"]", "{inst}");
+            assert_eq!(g.cap_id, owner_cap, "{inst}: derived cap must be the ancestor's");
+        }
+        assert_eq!(
+            list_instances_for_user(&broker, &db, "alice").unwrap(),
+            vec!["inst", "child", "grandchild"]
+        );
+        // Derivation is strictly up-tree: bob holding only the CHILD
+        // gets nothing on the parent.
+        share(&broker, "bob", "child", None);
+        assert!(check_app_access_full(&broker, &db, "bob", "inst").unwrap().is_none());
+        assert_eq!(list_instances_for_user(&broker, &db, "bob").unwrap(), vec!["child", "grandchild"]);
+    }
+
+    #[test]
+    fn derived_access_tracks_share_rights_and_sever() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "child", "inst");
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
+        let cap_id = share(&broker, "bob", "inst", Some("review"));
+
+        // A view of the parent is a view of its children, with the
+        // SAME rights and tag — a read-only collaborator stays
+        // read-only in the subtree.
+        let g = check_app_access_full(&broker, &db, "bob", "child").unwrap().unwrap();
+        assert_eq!(g.rights_json, "[\"edit\"]");
+        assert_eq!(g.display_tag.as_deref(), Some("review"));
+        assert_eq!(list_instances_for_user(&broker, &db, "bob").unwrap(), vec!["inst", "child"]);
+
+        // Severing the parent grant blanks the subtree at the next
+        // request — the revocation-correctness the runtime walk buys.
+        broker.sever(&cap_id, "test").unwrap();
+        assert!(check_app_access_full(&broker, &db, "bob", "child").unwrap().is_none());
+        assert!(list_instances_for_user(&broker, &db, "bob").unwrap().is_empty());
+        // Alice (owner) is unaffected.
+        assert!(check_app_access_full(&broker, &db, "alice", "child").unwrap().is_some());
+    }
+
+    #[test]
+    fn deleted_intermediate_does_not_conduct_access() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "child", "inst");
+        seed_child(&db, "grandchild", "child");
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET deleted_at = 99 WHERE id = 'child'", [])
+                .unwrap();
+        });
+        // A tombstoned link is not an authorization edge: the walk
+        // stops at it in both directions of use.
+        assert!(check_app_access_full(&broker, &db, "alice", "grandchild").unwrap().is_none());
+        assert_eq!(list_instances_for_user(&broker, &db, "alice").unwrap(), vec!["inst"]);
+    }
+
+    #[test]
+    fn parent_cycle_terminates_and_denies() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "a", "b");
+        seed_child(&db, "b", "a");
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
+        // A corrupt tree (never platform-written, but pinned anyway):
+        // the walk terminates and the cycle grants nothing.
+        assert!(check_app_access_full(&broker, &db, "alice", "a").unwrap().is_none());
+        assert_eq!(list_instances_for_user(&broker, &db, "alice").unwrap(), vec!["inst"]);
     }
 }

@@ -191,11 +191,25 @@ impl PrincipalInfo {
 
 /// Everything one session needs: identity, rights, and the
 /// requires caps platformd handed over.
+///
+/// Two channels share this shape (and the one factory):
+///   - the PLATFORM CHANNEL (`is_platform == true`), dialed once per
+///     boot: `requires` + `restored` are populated, `rights` is the
+///     grain's full owner vocabulary, and the returned provides are
+///     the grain's exports (validated against the manifest —
+///     completing it is readiness);
+///   - USER SESSIONS (`is_platform == false`), per (principal,
+///     rights): `requires`/`restored` are EMPTY — a user session is
+///     an attribution + rights view, never a delivery vehicle. Grains
+///     that stash bindings in instance state (`if let Some(x) =
+///     requires.take(..)`) work unchanged: the platform channel fills
+///     the stash once, and user sessions simply find nothing to take.
 pub struct SessionContext {
     pub principal: PrincipalInfo,
     pub rights: Vec<String>,
     pub requires: SessionRequires,
     pub restored: SessionRestored,
+    pub is_platform: bool,
 }
 
 /// Factory closure: given a SessionContext, return a future that
@@ -274,6 +288,88 @@ struct SessionBootstrapImpl {
     factory: SessionFactory,
 }
 
+/// Read a `List(Text)` rights field into owned strings.
+fn read_rights(
+    rights_reader: capnp::text_list::Reader<'_>,
+) -> capnp::Result<Vec<String>> {
+    let mut rights = Vec::with_capacity(rights_reader.len() as usize);
+    for i in 0..rights_reader.len() {
+        rights.push(rights_reader.get(i)?.to_str()?.to_string());
+    }
+    Ok(rights)
+}
+
+/// Read a wire `List(Required)` into SessionRequires.
+fn read_requires(
+    requires_reader: capnp::struct_list::Reader<'_, darude_wire::session_capnp::session_bootstrap::required::Owned>,
+) -> capnp::Result<SessionRequires> {
+    let mut requires = SessionRequires::default();
+    for i in 0..requires_reader.len() {
+        let r = requires_reader.get(i);
+        let name = r.get_name()?.to_str()?.to_string();
+        // Label falls back to the logical name for entries minted
+        // before the field existed (or singular requires).
+        let label = r.get_label()?.to_str()?.to_string();
+        let label = if label.is_empty() { name.clone() } else { label };
+        // Carrier type only — we immediately strip to the hook.
+        let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+            r.get_cap().get_as_capability()?;
+        requires.inner.entry(name).or_default().push((label, cap.into_client_hook()));
+    }
+    Ok(requires)
+}
+
+/// Read a wire `List(Restored)` into SessionRestored. A missing field
+/// (dialer minted before it existed) reads as "none".
+fn read_restored(
+    p_restored: capnp::Result<capnp::struct_list::Reader<'_, darude_wire::session_capnp::session_bootstrap::restored::Owned>>,
+) -> capnp::Result<SessionRestored> {
+    let mut restored = SessionRestored::default();
+    if let Ok(restored_reader) = p_restored {
+        for i in 0..restored_reader.len() {
+            let r = restored_reader.get(i);
+            let token = r.get_token()?.to_str()?.to_string();
+            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+                r.get_cap().get_as_capability()?;
+            restored.inner.insert(token, cap.into_client_hook());
+        }
+    }
+    Ok(restored)
+}
+
+/// Drive the factory and write its provides/exports into `write`.
+fn respond_with_provides(
+    factory: &SessionFactory,
+    ctx: SessionContext,
+    write: impl FnOnce(SessionProvides) -> capnp::Result<()> + 'static,
+) -> Promise<(), capnp::Error> {
+    // Kick the factory's future, then write its provides into the
+    // response. Factory failures propagate as capnp::Error::failed so
+    // the dialer's handshake call surfaces them.
+    let fut = (factory)(ctx);
+    Promise::from_future(async move {
+        let provides = fut
+            .await
+            .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
+        write(provides)
+    })
+}
+
+fn write_provides_list(
+    mut b: capnp::struct_list::Builder<'_, darude_wire::session_capnp::session_bootstrap::provided::Owned>,
+    provides: SessionProvides,
+) {
+    for (i, (name, hook, id, schema)) in provides.entries.into_iter().enumerate() {
+        let mut entry = b.reborrow().get(i as u32);
+        entry.set_name(&name);
+        entry.set_interface_id(id);
+        if !schema.is_empty() {
+            entry.set_schema(&schema);
+        }
+        entry.get_cap().set_as_capability(hook);
+    }
+}
+
 impl session_bootstrap::Server for SessionBootstrapImpl {
     fn handshake(
         &mut self,
@@ -286,77 +382,49 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         let username = pry!(pry!(principal_reader.get_username()).to_str()).to_string();
         let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
         let principal = PrincipalInfo { username, display_name };
-        // Rights list.
-        let rights_reader = pry!(p.get_rights());
-        let mut rights = Vec::with_capacity(rights_reader.len() as usize);
-        for i in 0..rights_reader.len() {
-            let r = pry!(pry!(rights_reader.get(i)).to_str()).to_string();
-            rights.push(r);
-        }
-        // Requires the dialer is offering this session.
-        let requires_reader = pry!(p.get_requires());
-        let mut requires = SessionRequires::default();
-        for i in 0..requires_reader.len() {
-            let r = requires_reader.get(i);
-            let name = pry!(pry!(r.get_name()).to_str()).to_string();
-            // Label falls back to the logical name for entries minted
-            // before the field existed (or singular requires).
-            let label = pry!(pry!(r.get_label()).to_str()).to_string();
-            let label = if label.is_empty() { name.clone() } else { label };
-            // Carrier type only — we immediately strip to the hook.
-            // accept_cap::Client is a convenient choice; the static
-            // type doesn't constrain what the hook actually points
-            // at on the wire.
-            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
-                pry!(r.get_cap().get_as_capability());
-            requires
-                .inner
-                .entry(name)
-                .or_default()
-                .push((label, cap.into_client_hook()));
-        }
-        // Durable held caps the platform is re-vending for this grain's
-        // saved tokens (Mechanism 2). Absent for grains that never saved a
-        // peer cap; the field is also absent on dialers minted before it
-        // existed, so a read error is treated as "none".
-        let mut restored = SessionRestored::default();
-        if let Ok(restored_reader) = p.get_restored() {
-            for i in 0..restored_reader.len() {
-                let r = restored_reader.get(i);
-                let token = pry!(pry!(r.get_token()).to_str()).to_string();
-                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
-                    pry!(r.get_cap().get_as_capability());
-                restored.inner.insert(token, cap.into_client_hook());
-            }
-        }
+        let rights = pry!(read_rights(pry!(p.get_rights())));
+        // User sessions carry no requires/restored anymore (those are
+        // platform-channel facts); tolerate a dialer that still sends
+        // them so the two sides can roll independently.
+        let requires = pry!(read_requires(pry!(p.get_requires())));
+        let restored = pry!(read_restored(p.get_restored()));
         tracing::debug!(
             user = %principal.username, rights = ?rights,
-            requires = ?requires.logical_names().collect::<Vec<_>>(),
-            restored = ?restored.tokens().collect::<Vec<_>>(),
             "SessionBootstrap.handshake"
         );
-        let ctx = SessionContext { principal, rights, requires, restored };
-        // Kick the factory's future, then write its provides into
-        // the response. Factory failures propagate as
-        // capnp::Error::failed so the dialer's handshake call
-        // surfaces them (and SessionPool::open_session falls into
-        // its `handshake` error context).
-        let fut = (self.factory)(ctx);
-        Promise::from_future(async move {
-            let provides = fut
-                .await
-                .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
-            let mut provides_builder =
-                results.get().init_provides(provides.entries.len() as u32);
-            for (i, (name, hook, id, schema)) in provides.entries.into_iter().enumerate() {
-                let mut entry = provides_builder.reborrow().get(i as u32);
-                entry.set_name(&name);
-                entry.set_interface_id(id);
-                if !schema.is_empty() {
-                    entry.set_schema(&schema);
-                }
-                entry.get_cap().set_as_capability(hook);
-            }
+        let ctx = SessionContext { principal, rights, requires, restored, is_platform: false };
+        respond_with_provides(&self.factory, ctx, move |provides| {
+            let b = results.get().init_provides(provides.entries.len() as u32);
+            write_provides_list(b, provides);
+            Ok(())
+        })
+    }
+
+    fn platform_handshake(
+        &mut self,
+        params: session_bootstrap::PlatformHandshakeParams,
+        mut results: session_bootstrap::PlatformHandshakeResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let rights = pry!(read_rights(pry!(p.get_rights())));
+        let requires = pry!(read_requires(pry!(p.get_requires())));
+        let restored = pry!(read_restored(p.get_restored()));
+        tracing::debug!(
+            rights = ?rights,
+            requires = ?requires.logical_names().collect::<Vec<_>>(),
+            restored = ?restored.tokens().collect::<Vec<_>>(),
+            "SessionBootstrap.platformHandshake"
+        );
+        let ctx = SessionContext {
+            principal: PrincipalInfo::default(),
+            rights,
+            requires,
+            restored,
+            is_platform: true,
+        };
+        respond_with_provides(&self.factory, ctx, move |provides| {
+            let b = results.get().init_exports(provides.entries.len() as u32);
+            write_provides_list(b, provides);
             Ok(())
         })
     }

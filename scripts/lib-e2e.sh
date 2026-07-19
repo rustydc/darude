@@ -1,3 +1,108 @@
+# ---------------------------------------------------------------------
+# Common boot/teardown harness for the platformd e2e scripts.
+#
+# Callers set DATA_DIR, PORT, LOG, BIN (and usually COOKIES) before
+# using these. A script with extra stray processes to reap lists their
+# `pkill -f` patterns in E2E_KILL_EXTRA (space-separated).
+
+# Build the release platformd if it isn't already there.
+e2e_build_bin() {
+  if [ ! -x "$BIN" ]; then
+    echo "rebuilding platformd..."
+    (cd platformd-rs && cargo build --release --bin platformd --bins) || {
+      echo "FAIL: cargo build"; exit 1; }
+  fi
+}
+
+# Kill any leftover platformd + grain processes (plus E2E_KILL_EXTRA).
+e2e_kill_stale() {
+  pkill -9 -f "$BIN" 2>/dev/null || true
+  pkill -9 -f /darude/bin/ 2>/dev/null || true
+  for p in ${E2E_KILL_EXTRA:-}; do
+    pkill -9 -f "$p" 2>/dev/null || true
+  done
+}
+
+# Fresh-run reset: build if needed, wipe DATA_DIR + the given cookie
+# jars, reap stale processes, truncate LOG.
+# Usage: e2e_reset [cookie-jar...]
+e2e_reset() {
+  e2e_build_bin
+  rm -rf "$DATA_DIR" "$@"
+  e2e_kill_stale
+  sleep 1
+  : > "$LOG"
+}
+
+# Start platformd against DATA_DIR/PORT, appending to LOG; sets
+# PLATFORMD_PID, arms the kill trap, and waits for /healthz. Safe to
+# call again after killing the first instance (restart tests) — the
+# trap re-arms on the new pid.
+start_platformd() {
+  DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
+  DARUDE_WORKSPACE="$(pwd)" \
+    "$BIN" >> "$LOG" 2>&1 &
+  PLATFORMD_PID=$!
+  trap 'kill $PLATFORMD_PID 2>/dev/null || true; e2e_kill_stale' EXIT
+  for i in $(seq 1 30); do
+    sleep 1
+    curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
+  done
+}
+
+# Create the admin from the boot log's setup token; session cookie
+# lands in the given jar.
+# Usage: e2e_setup_admin <cookie-jar> [handle] [displayName]
+e2e_setup_admin() {
+  local jar="$1" handle="${2:-alice}" display="${3:-Alice}"
+  local token
+  token=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
+  [ -n "$token" ] || { echo "FAIL: no setup token in log"; cat "$LOG"; exit 1; }
+  curl -sf -c "$jar" -H 'content-type: application/json' \
+    --data "{\"token\":\"$token\",\"handle\":\"$handle\",\"displayName\":\"$display\",\"password\":\"hunter2hunter2\"}" \
+    "http://localhost:$PORT/setup" > /dev/null
+  echo "PASS: admin created via /setup"
+}
+
+# Authenticated request with the default jar ($COOKIES).
+api() { curl -sf -b "$COOKIES" "$@"; }
+
+# Poll /api/instances until at least $1 are ready (jar $2, default
+# $COOKIES). Fails the script if they don't come up.
+e2e_wait_ready() {
+  local want="$1" jar="${2:-$COOKIES}" ready=0
+  for i in $(seq 1 45); do
+    sleep 1
+    ready=$(curl -sf -b "$jar" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" \
+      2>/dev/null || echo 0)
+    [ "$ready" -ge "$want" ] && return 0
+  done
+  echo "FAIL: only $ready/$want instances ready"; tail -60 "$LOG"; exit 1
+}
+
+# One chat turn against $CHAT_ID's conversation c1. The first line
+# dodges the multi-user "Name: " prefix (it only decorates line one);
+# `!tool` directives on later lines reach llm-fake verbatim. Optional
+# attachments ride as JSON in $2.
+# Usage: send_turn <content> [attachments-json]
+send_turn() {
+  local content="$1" attachments="${2:-[]}"
+  python3 - "$content" "$attachments" <<'EOF' > /tmp/darude-e2e-send-body.json
+import json, sys
+print(json.dumps({"content": sys.argv[1], "attachments": json.loads(sys.argv[2])}))
+EOF
+  api -X POST -H 'content-type: application/json' \
+    --data @/tmp/darude-e2e-send-body.json \
+    "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send"
+}
+
+# The chat's current tool handles (space-separated), for stash asserts.
+tool_handles() {
+  api "http://localhost:$PORT/app/$CHAT_ID/api/tools" \
+    | python3 -c "import sys,json;print(' '.join(c['handle'] for c in json.load(sys.stdin)['caps']))"
+}
+
 # Find an installed package by its manifest app_id; echoes the
 # package id.
 find_package() {

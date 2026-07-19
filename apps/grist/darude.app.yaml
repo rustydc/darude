@@ -55,18 +55,6 @@ routes:
   - path: /
     type: http
 
-provides:
-  - interface: grist.v1
-  # grist.v1 includes `watch` — a durable doc-changed notification (cursor =
-  # the doc's updatedAt, coalesced ~60s by Grist's metadata push; the Sink
-  # re-reads via sql/listTables/getTable; docs/durable-held-caps.md).
-  # Tool inlet. A `=CALL(iface, method, args)` formula reaches caps that
-  # have been *offered into* this grain (the same accept_cap.v1 channel
-  # the agent's chat grain uses for its tools). The owner powerbox-offers
-  # a cap — e.g. web.fetch — into the grain; it arrives at the bridge's
-  # accept_cap as an OpaqueCap carrying its interface id + schema bytes,
-  # and the bridge dispatches against it generically (introspect). No
-  # tool interface is named at compile or manifest time — share in
-  # whatever you want a formula to be able to call.
-  - interface: accept_cap.v1
+api: grist.v1
+hooks: { accept_caps: true }
 

@@ -273,6 +273,7 @@ mod tests {
                         display_tag: Some("platform:notify".into()),
                         offerer_username: None,
                         offer_label: None,
+                        offer_interface: None,
                     })
                     .unwrap();
 

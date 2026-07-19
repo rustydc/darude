@@ -113,6 +113,14 @@ unsubscribe* — is resolved by splitting a cap into **two independent lifetimes
 > dropping the wrapper (or hibernating) does **not** end the subscription — only
 > `forget(token)` (or a sever) does.
 
+The flip is real, not just a next-handshake artifact: after a captured
+`save()`, the platform caretaker routes subsequent `trigger.v1` fires and
+`Persistent` calls through the durable trigger wrapper (policy + restore-based
+delivery keyed by the token), so a fire that lands after the *recipient*
+hibernates or its user session is idle-evicted still delivers. Calls on the
+cap's own interface keep forwarding live; the holder's next handshake re-vends
+the equivalent durable wrapper as before.
+
 `forget` goes on `Persistent`, symmetric with `save`, intercepted by the same
 caretaker:
 

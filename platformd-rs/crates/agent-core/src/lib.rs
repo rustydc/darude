@@ -271,7 +271,9 @@ pub struct ToolDef {
 
 /// What one model turn produced: final/partial text, any tool calls,
 /// and token usage. `vendor` is the adapter's verbatim replay payload
-/// for this turn (see `Turn::Assistant::vendor`).
+/// for this turn (see `Turn::Assistant::vendor`). `model` is the
+/// model id the vendor's response named (empty if it didn't) — the
+/// loop surfaces the last one as the run's provenance.
 #[derive(Debug, Clone, Default)]
 pub struct ModelTurn {
     pub text: String,
@@ -279,6 +281,7 @@ pub struct ModelTurn {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub vendor: Option<Value>,
+    pub model: String,
 }
 
 /// The vendor-specific seam. One method: perform a single model turn.
@@ -336,6 +339,10 @@ pub struct AgentOutput {
     pub text: String,
     pub error: String,
     pub steps: Vec<StepRecord>,
+    /// The model the provider reported actually using (empty if it
+    /// never said) — reply provenance, esp. when the request's model
+    /// was empty and a router picked.
+    pub model: String,
 }
 
 /// A loop-internal tool: handled in-process by the loop itself, not
@@ -410,6 +417,10 @@ struct AgentState {
     next_cap_id: u32,
     conversation: Vec<Turn>,
     model: String,
+    /// The model id the provider actually reported using (last model
+    /// turn that named one). Distinct from `model`, which is what the
+    /// caller *requested* (often empty = provider/router default).
+    reported_model: String,
     temperature: Option<f32>,
     max_output_tokens: Option<u32>,
     max_steps: u32,
@@ -435,6 +446,7 @@ impl AgentState {
             next_cap_id: 1,
             conversation: Vec::new(),
             model: String::new(),
+            reported_model: String::new(),
             temperature: None,
             max_output_tokens: None,
             max_steps: DEFAULT_MAX_STEPS,
@@ -445,7 +457,12 @@ impl AgentState {
     }
 
     fn into_output(self) -> AgentOutput {
-        AgentOutput { text: self.final_text, error: self.error_text, steps: self.steps }
+        AgentOutput {
+            text: self.final_text,
+            error: self.error_text,
+            steps: self.steps,
+            model: self.reported_model,
+        }
     }
 }
 
@@ -663,6 +680,9 @@ async fn run_loop(
                 return;
             }
         };
+        if !turn.model.is_empty() {
+            st.reported_model = turn.model.clone();
+        }
 
         st.steps.push(StepRecord {
             kind: StepKind::ModelTurn,
@@ -1311,7 +1331,7 @@ fn blobify_schema(v: Value) -> Value {
 /// forwarder" (params include `tools :List`, typically List(OpaqueCap)).
 /// This guidance is model-agnostic, so it lives in the shared core.
 fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> String {
-    let (has_script, has_tools, has_task, has_blobs) = inspect_params(param);
+    let (has_script, has_tools, has_task, has_blobs, has_conversation) = inspect_params(param);
     if has_task && has_tools {
         return "Spawn a subagent: a fresh, isolated agent instance that runs one \
             task to completion and returns its final answer.\n\
@@ -1322,8 +1342,28 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
             [\"search\", \"fetch\"]); it holds nothing else, and cannot use \
             tools you don't pass. `name` labels it for the user. Use this to \
             delegate a self-contained subtask with only the capabilities that \
-            subtask needs; the call blocks until the subagent finishes."
+            subtask needs; the call blocks until the subagent finishes.\n\
+            \n\
+            `keep: true` makes the subagent long-lived: after this call you \
+            hold a `<name>_run` tool for assigning it follow-up tasks (it \
+            keeps its transcript, so it remembers earlier runs). Keep a \
+            subagent when the work is ongoing; omit `keep` for one-shot \
+            delegation. `blobs` hands it binary payloads (blob:// ids you \
+            hold) as attachments on the task."
             .to_string();
+    }
+    if has_task && has_conversation {
+        return format!(
+            "Assign a task to `{prefix}`, a persistent subagent you hold. The \
+            call blocks until it finishes and returns its final answer plus a \
+            `conversationId`.\n\
+            \n\
+            The subagent does NOT see this conversation — `task` must carry \
+            everything it needs. By default each task starts a fresh thread; \
+            pass a prior call's `conversationId` to continue that thread \
+            instead, so the subagent sees its earlier work. `blobs` attaches \
+            binary payloads (blob:// ids you hold) to the task."
+        );
     }
     if has_script {
         let mut desc = "Run a Python script in a Monty sandbox.\n\
@@ -1362,12 +1402,13 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
     }
 }
 
-fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool) {
-    let Ok(fields) = schema.get_fields() else { return (false, false, false, false) };
+fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool, bool) {
+    let Ok(fields) = schema.get_fields() else { return (false, false, false, false, false) };
     let mut has_script = false;
     let mut has_tools = false;
     let mut has_task = false;
     let mut has_blobs = false;
+    let mut has_conversation = false;
     for i in 0..fields.len() {
         let f = fields.get(i);
         let Ok(name_reader) = f.get_proto().get_name() else { continue };
@@ -1380,9 +1421,11 @@ fn inspect_params(schema: StructSchema) -> (bool, bool, bool, bool) {
             has_task = true;
         } else if name == "blobs" {
             has_blobs = true;
+        } else if name == "conversationId" {
+            has_conversation = true;
         }
     }
-    (has_script, has_tools, has_task, has_blobs)
+    (has_script, has_tools, has_task, has_blobs, has_conversation)
 }
 
 // -- JSON <-> introspect Value -------------------------------------
@@ -1808,6 +1851,7 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
 pub fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out: AgentOutput) {
     resp.reborrow().set_text(&out.text);
     resp.reborrow().set_error(&out.error);
+    resp.reborrow().set_model(&out.model);
     let mut steps = resp.init_steps(out.steps.len() as u32);
     for (i, s) in out.steps.iter().enumerate() {
         let mut e = steps.reborrow().get(i as u32);
@@ -1895,6 +1939,7 @@ impl ModelClient for FakeClient {
                 text: "fake-agent: done".to_string(),
                 input_tokens: 15,
                 output_tokens: 4,
+                model: "fake-model-1".to_string(),
                 ..Default::default()
             })
         })
@@ -2081,6 +2126,9 @@ mod tests {
         ));
         assert_eq!(out.text, "fake-agent: done");
         assert!(out.error.is_empty());
+        // Reply provenance: the model the client reported surfaces on
+        // the output (last turn that named one wins).
+        assert_eq!(out.model, "fake-model-1");
         // One model turn recorded; no tool results (no tools).
         assert_eq!(out.steps.iter().filter(|s| s.kind == StepKind::ModelTurn).count(), 1);
         assert_eq!(out.steps.iter().filter(|s| s.kind == StepKind::ToolResult).count(), 0);

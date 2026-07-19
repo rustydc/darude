@@ -1,3 +1,4 @@
+use darude_runtime::now_millis;
 use std::sync::Arc;
 // Supervisor — owns the lifecycle of app subprocesses. Direct port of
 // packages/platformd/src/supervisor.ts (less the inline BootstrapApi
@@ -455,66 +456,55 @@ impl Supervisor {
             .set_restored_resolver(Rc::new(SupervisorRestoredResolver {
                 sup: self.clone(),
             }));
-    }
-
-    /// Open the grain's "owner session" — a session keyed by
-    /// `(grain, owner handle, [])` that the supervisor warms
-    /// at mark_ready so the grain's requires (HTTP-side LLM cap,
-    /// etc) are populated before any HTTP request lands. No-op for
-    /// grains with no recorded owner.
-    pub async fn open_owner_session(self: &Rc<Self>, instance_id: &str) -> Result<()> {
-        let Some(owner_id) = crate::owners::get_owner(&self.db, instance_id).ok().flatten()
-        else {
-            return Ok(());
-        };
-        let Some(user) = crate::users::get_user_by_id(&self.db, &owner_id).ok().flatten()
-        else {
-            return Ok(());
-        };
-        let principal = crate::rpc::PrincipalKey {
-            username: user.handle.clone(),
-            display_name: user.display_name.clone(),
-        };
-        let starter: Rc<dyn InstanceStarter> =
-            Rc::new(SupervisorStarter { sup: self.clone() });
-        // Dial under the owner cap's rights (the grain's owner
-        // vocabulary: declared rights + the `owner` marker), read from
-        // the owner grant itself. This is the SAME rights the console/
-        // HTTP owner path resolves, so the warm session and an owner-
-        // initiated request share one cached session — and grains that
-        // key an admin tier off `owner` still see it.
-        //
-        // Fallback (grant row unreadable / legacy bare-`owner` row):
-        // recompute the owner vocabulary from the manifest rather than
-        // stamping a bare `owner` token. The platform's invariant is
-        // that an owner session ALWAYS carries the concrete declared
-        // rights — bridges check `write`/`mutate`, and their `|| owner`
-        // clauses are defense-in-depth, not the contract.
-        let manifest_owner_roles = || -> Vec<String> {
-            self.state
+        // Platform-channel rights: the grain's full owner vocabulary,
+        // so rights-gated factories construct their complete surface.
+        let sup = self.clone();
+        self.sessions.set_platform_rights(Rc::new(move |grain_id: &str| {
+            sup.state
                 .borrow()
-                .get(instance_id)
+                .get(grain_id)
                 .and_then(|s| {
                     s.manifest
                         .grain(&s.row.grain_id)
                         .map(crate::manifest::grain_owner_roles)
                 })
-                .unwrap_or_else(|| vec!["owner".to_string()])
-        };
-        let rights: Vec<String> = crate::owners::check_app_access(
-            &self.broker,
-            &self.db,
-            &owner_id,
-            instance_id,
-        )
-        .ok()
-        .flatten()
-        .and_then(|rj| serde_json::from_str(&rj).ok())
-        .filter(|r: &Vec<String>| r.iter().any(|x| x != "owner"))
-        .unwrap_or_else(manifest_owner_roles);
-        self.sessions
-            .get_or_open(instance_id, &principal, &rights, &starter)
+                .unwrap_or_default()
+        }));
+    }
+
+    /// Open the grain's platform channel and validate its exports
+    /// against the manifest: every declared export (`api:` + hooks)
+    /// must be present, or the grain is not ready. Extra exports are
+    /// tolerated (warned) — the contract is "declared ⊆ exported".
+    pub async fn open_platform_channel(self: &Rc<Self>, instance_id: &str) -> Result<()> {
+        let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });
+        let entry = self
+            .sessions
+            .get_or_open_platform_assume_running(instance_id, &starter)
             .await?;
+        let declared: Vec<String> = self
+            .state
+            .borrow()
+            .get(instance_id)
+            .and_then(|s| s.manifest.grain(&s.row.grain_id).map(|g| g.exports()))
+            .unwrap_or_default();
+        for want in &declared {
+            if entry.get(want).is_none() {
+                anyhow::bail!(
+                    "grain {instance_id} declares `{want}` (manifest api/hooks) but its                      platform handshake did not export it — declared and exported                      surfaces must match"
+                );
+            }
+        }
+        let extras: Vec<&str> = entry
+            .interface_names()
+            .filter(|n| !declared.iter().any(|d| d == n))
+            .collect();
+        if !extras.is_empty() {
+            tracing::warn!(
+                instance = %instance_id, ?extras,
+                "platform handshake exported interfaces the manifest doesn't declare"
+            );
+        }
         Ok(())
     }
 
@@ -717,20 +707,23 @@ impl Supervisor {
         // still does mount/pid confinement) — see the spawn below.
         let is_compose = matches!(grain.runtime, crate::manifest::RuntimeSpec::Compose { .. });
         let is_image = matches!(grain.runtime, crate::manifest::RuntimeSpec::Image { .. });
-        // Egress shape:
+        // Egress shape — two cases, no compose carve-out:
         //   - no egress      → empty netns, no proxy
-        //   - proxied egress → empty netns; the grain reaches the network
+        //   - egress         → empty netns; the grain reaches the network
         //     ONLY through the per-grain forward proxy on its
-        //     bind-mounted UDS (every process grain with egress)
-        //   - host egress    → keep host networking. Compose grains run
-        //     rootless podman, which owns the netns and does its own
-        //     container networking; funneling that through a 127.0.0.1
-        //     HTTP proxy isn't meaningful, so they keep host net for now
-        //     (a documented residual — see README egress caveats).
-        // Binary and image grains both take the proxied path.
-        let proxied_egress = egress && !is_compose;
-        let host_egress = egress && is_compose;
-        let unshare_net = !host_egress;
+        //     bind-mounted UDS.
+        // Compose grains take the same proxied path as everything else:
+        // rootless podman runs INSIDE the grain's empty netns (slirp4netns
+        // does container networking in userspace against that netns, so
+        // container traffic has no route out either), the egress bridge
+        // listens on the grain-netns loopback as usual, and containers
+        // reach it through slirp's gateway with allow_host_loopback=true
+        // (the compose-runner pins that in containers.conf and exports
+        // the container-visible proxy address for compose-file
+        // interpolation). Same allowlist, same SSRF filter, same audit
+        // stream as any process grain.
+        let proxied_egress = egress;
+        let unshare_net = true;
 
         // Isolation = (trust class × packaging) → concrete runtime
         // (docs/isolation-tiers.md). The admin owns the *trust class* (default
@@ -886,7 +879,9 @@ impl Supervisor {
         // mount (/darude/workspace) since the builder only binds argv[0].
         // The grain runs under `darude-egress-bridge` (as PID 1) when it needs
         // proxied egress and/or platform-supplied HTTP ingress. Egress applies
-        // to any non-compose grain with egress. Ingress applies to image
+        // to any grain with egress (compose included — the bridge sits
+        // in the grain netns; containers reach it via slirp's
+        // host-loopback gateway). Ingress applies to image
         // grains with http routes: a foreign app serves HTTP on a TCP port
         // instead of binding $DARUDE_HTTP_SOCKET, so the bridge binds the
         // socket and forwards to the app's port. (Binary/native grains bind
@@ -1144,6 +1139,28 @@ impl Supervisor {
                 let rpc_ready = !needs_rpc || session_sock.exists();
                 let http_ready = http_sock.as_ref().map_or(true, |s| s.exists());
                 if rpc_ready && http_ready {
+                    // RPC grains: readiness IS the platform channel —
+                    // requires + restored delivered, exports returned and
+                    // validated against the manifest (api + hooks). A
+                    // failed handshake retries until the deadline (the
+                    // listener can be up a beat before the factory's
+                    // dependencies are).
+                    if needs_rpc {
+                        if let Err(e) = sup.open_platform_channel(&id).await {
+                            tracing::warn!(instance = %manifest_id, "platform channel: {e:#}");
+                            sup.sessions.evict_grain(&id);
+                            if tokio::time::Instant::now() >= deadline {
+                                if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                                    s.log.marker(&format!(
+                                        "readiness failed: platform channel: {e:#}"
+                                    ));
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    }
                     sup.mark_ready(&id);
                     return;
                 }
@@ -1954,6 +1971,12 @@ impl Supervisor {
     ///
     /// Designed to be spawned once from main on the LocalSet. Loops
     /// forever; returns Future is never completed except by panic.
+    /// User sessions idle this long are dropped from the pool (they
+    /// re-open on next use). Generous: eviction is bookkeeping, not
+    /// hibernation — the grain itself stays governed by its own
+    /// hibernate policy.
+    const USER_SESSION_MAX_IDLE: Duration = Duration::from_secs(15 * 60);
+
     pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
         loop {
             tokio::time::sleep(check_interval).await;
@@ -1965,6 +1988,25 @@ impl Supervisor {
     /// running the timer loop. `pub` so out-of-crate integration tests
     /// (the durable-held-caps gVisor smoke) can force a hibernation.
     pub async fn hibernation_sweep_once(&self, now: std::time::Instant) {
+        // Ride the same clock: drop idle user sessions (identity-only
+        // views since the handshake split; platform channels exempt).
+        // A grain that's actively working — in-flight calls, or any
+        // activity inside the idle window — keeps its sessions: caps
+        // vended INTO a session (e.g. a detached subagent's `done`
+        // Trigger param) die with it, so we don't cut them out from
+        // under a grain mid-task.
+        let dropped = self
+            .sessions
+            .evict_idle_user_sessions_unless(Self::USER_SESSION_MAX_IDLE, |gid| {
+                self.state.borrow().get(gid).is_some_and(|s| {
+                    *s.active_calls.borrow() > 0
+                        || now.duration_since(*s.last_seen_at.borrow())
+                            < Self::USER_SESSION_MAX_IDLE
+                })
+            });
+        if dropped > 0 {
+            tracing::debug!(dropped, "session pool: evicted idle user sessions");
+        }
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
@@ -2187,13 +2229,9 @@ impl Supervisor {
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
-            // Warm the owner session first so the grain's requires
-            // (HTTP-side LLM cap, etc) are populated before any
-            // HTTP request can land. Best-effort: a grain with no
-            // recorded owner skips this silently.
-            if let Err(e) = sup.open_owner_session(&id).await {
-                tracing::warn!(target = %id, "open owner session: {e}");
-            }
+            // The platform channel is already open (readiness gates on
+            // it), so the grain's requires are provisioned before any
+            // HTTP request or user session lands.
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
             if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
@@ -2387,16 +2425,6 @@ fn inner_child_pid(pid: u32) -> Option<u32> {
         p = first_child(p)?;
     }
     None
-}
-
-/// Wall-clock millis since the epoch. Matches the convention used
-/// elsewhere in platformd (auth, install, main) — no chrono dep.
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Derive the OCI grain spec for the gVisor launcher — the bwrap-parity
@@ -2884,7 +2912,7 @@ fn decode_trigger_payload(bytes: Option<&[u8]>) -> darude_runtime::introspect::V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
+    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, RuntimeSpec};
     use crate::snapshot::SupervisorSnapshot;
     use darude_broker::{Broker, Db};
     use std::collections::BTreeMap;
@@ -3341,7 +3369,8 @@ mod tests {
                 binds: vec![],
             },
             routes: vec![],
-            provides: Vec::<ProvidesEntry>::new(),
+            api: None,
+            hooks: Default::default(),
             requires: BTreeMap::new(),
             rights: vec![],
             hibernate,
@@ -4158,7 +4187,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                         spawner_instance_id: grain_id.to_string(),
                         authority_cap_id: cap.id.clone(),
                         allow_packages,
-                        session_id: format!("owner-session:{}", principal.username),
+                        session_id: "platform-channel".to_string(),
                     };
                     let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
                     out.push(crate::rpc::session_pool::RequiredCap {
@@ -4287,7 +4316,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             },
                             user_id: cap.object_id.clone(),
                             authority_cap_id: cap.id.clone(),
-                            session_id: format!("owner-session:{}", principal.username),
+                            session_id: "platform-channel".to_string(),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,
@@ -4334,7 +4363,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     &cap,
                     &interface,
                     grain_id,
-                    "owner-session",
+                    "platform-channel",
                     provider,
                 ) {
                     out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });

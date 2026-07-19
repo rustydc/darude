@@ -50,5 +50,4 @@ routes:
 # /.fs HTTP API on loopback. Mutations require the grant to carry
 # `write` (or `owner`) — a `read` share is genuinely read-only at
 # the cap layer.
-provides:
-  - interface: silverbullet.v1
+api: silverbullet.v1

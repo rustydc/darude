@@ -22,6 +22,7 @@
 // you queue opaque messages), which is why rows live in the control DB
 // and are pruned eagerly.
 
+use darude_runtime::now_millis;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -181,10 +182,6 @@ pub struct SubscriptionRow {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// Upsert by endpoint: a browser re-subscribing (new permission, SW

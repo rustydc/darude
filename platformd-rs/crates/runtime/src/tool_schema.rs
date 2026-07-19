@@ -47,13 +47,37 @@ pub fn blob_type_id() -> u64 {
 /// listed as required (capnp has no "optional field" concept at this
 /// layer — absent fields take their defaults).
 pub fn lower_struct(schema: StructSchema) -> Result<Value> {
+    lower_struct_guarded(schema, &mut HashSet::new())
+}
+
+/// `lower_struct` with a cycle guard: `in_progress` tracks the struct
+/// ids on the current walk, so a RECURSIVE type (trigger.v1's
+/// TriggerValue holds a List(TriggerValue)) truncates to a permissive
+/// stub instead of recursing forever. The stub only loosens the
+/// advisory JSON Schema — dispatch-side arg coercion walks the real
+/// capnp schema against actual data, which always terminates.
+fn lower_struct_guarded(schema: StructSchema, in_progress: &mut HashSet<u64>) -> Result<Value> {
+    let id = schema.get_proto().get_id();
+    if !in_progress.insert(id) {
+        return Ok(json!({
+            "type": "object",
+            "description": "recursive occurrence of the enclosing struct type; \
+                            same shape as its outer definition",
+        }));
+    }
+    let out = lower_struct_fields(schema, in_progress);
+    in_progress.remove(&id);
+    out
+}
+
+fn lower_struct_fields(schema: StructSchema, in_progress: &mut HashSet<u64>) -> Result<Value> {
     let fields = schema.get_fields()?;
     let mut properties = Map::new();
     let mut required = Vec::new();
     for i in 0..fields.len() {
         let field = fields.get(i);
         let name = field.get_proto().get_name()?.to_str()?.to_string();
-        let mut lowered = lower_type(field.get_type())?;
+        let mut lowered = lower_type_guarded(field.get_type(), in_progress)?;
         // A typed-cap field knows which interface it wants (the id lives
         // on the field's slot, not the Type), so annotate the cap-ref
         // with the interface name — the console form uses it to offer
@@ -93,6 +117,10 @@ fn cap_field_interface_name(field: capnp::schema::Field) -> Option<String> {
 
 /// JSON Schema for one field type.
 pub fn lower_type(ty: Type) -> Result<Value> {
+    lower_type_guarded(ty, &mut HashSet::new())
+}
+
+fn lower_type_guarded(ty: Type, in_progress: &mut HashSet<u64>) -> Result<Value> {
     use TypeVariant::*;
     Ok(match ty.which() {
         Void => json!({}),
@@ -103,7 +131,7 @@ pub fn lower_type(ty: Type) -> Result<Value> {
         Float32 | Float64 => json!({ "type": "number" }),
         Text => json!({ "type": "string" }),
         Data => json!({ "type": "string", "contentEncoding": "base64" }),
-        List(el) => json!({ "type": "array", "items": lower_type(el)? }),
+        List(el) => json!({ "type": "array", "items": lower_type_guarded(el, in_progress)? }),
         Enum(es) => {
             let schema: EnumSchema = es.into();
             let enumerants = schema.get_enumerants()?;
@@ -122,7 +150,7 @@ pub fn lower_type(ty: Type) -> Result<Value> {
             if s.get_proto().get_id() == opaque_cap_type_id() {
                 cap_ref_schema("a cap the caller holds")
             } else {
-                let mut lowered = lower_struct(s)?;
+                let mut lowered = lower_struct_guarded(s, in_progress)?;
                 if s.get_proto().get_id() == blob_type_id() {
                     if let Value::Object(m) = &mut lowered {
                         m.insert("x-blob".into(), json!(true));
@@ -203,5 +231,29 @@ mod tests {
         assert!(blob["properties"].get("mimeType").is_some());
         // Data lowers as a base64 string.
         assert_eq!(blob["properties"]["data"]["contentEncoding"], "base64");
+    }
+
+    // trigger.v1's TriggerValue is RECURSIVE (list/object arms hold
+    // TriggerValue again). Lowering trigger()'s params must terminate —
+    // the cycle guard truncates the inner occurrence to a stub instead
+    // of overflowing the stack (which is exactly what happened the first
+    // time a Trigger cap was registered as an agent tool).
+    #[test]
+    fn recursive_struct_lowering_terminates() {
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("trigger.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(id).unwrap();
+        let trig = info.method("trigger").expect("trigger method");
+        let params = cache.struct_schema(trig.param_type_id).unwrap();
+        let j = lower_struct(params).unwrap();
+        // The outer payloads list lowered with real arms...
+        let payload = &j["properties"]["payloads"]["items"];
+        assert!(payload["properties"].get("list").is_some(), "schema: {j}");
+        // ...and the recursive inner occurrence is a truncated stub, not
+        // an infinite expansion.
+        let inner = &payload["properties"]["list"]["items"];
+        assert!(inner["properties"].as_object().is_none(), "inner should be a stub: {inner}");
     }
 }

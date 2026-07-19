@@ -32,36 +32,9 @@ TESTKEY="sk-darude-e2e-SECRETKEY-do-not-leak-9f3a2b"
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$COOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
-
-for i in $(seq 1 30); do
-  sleep 1
-  curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+e2e_reset "$COOKIES"
+start_platformd
+e2e_setup_admin "$COOKIES"
 
 # --- 1. the provider's config schema is advertised --------------------
 PKG=$(find_package "$COOKIES" "$PORT" llm-openai-provider)

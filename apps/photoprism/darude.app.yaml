@@ -44,8 +44,7 @@ routes:
 # grains search the library, fetch thumbnails/originals, upload, and
 # curate albums through the broker. A `read` cap is search/fetch
 # only; `write` adds upload, metadata edits, labels, and albums.
-provides:
-  - interface: photoprism.v1
+api: photoprism.v1
 
 # Indexing and ML are memory-heavy while active but the grain idles
 # cheap to wake: SQLite + one process. Sleep after 10 min idle;

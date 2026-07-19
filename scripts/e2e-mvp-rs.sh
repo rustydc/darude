@@ -4,7 +4,7 @@
 # Same assertions as the TS script:
 #   - all three instances reach 'ready'
 #   - basic-chat reverse-proxies to a working chain
-#   - a chat message round-trips and returns "fake-echo: hello"
+#   - a chat message round-trips and returns "fake-agent: Alice: hello"
 #   - >= 2 audit hops recorded (chat-caretaker + enforcer-caretaker)
 #   - severing the chat's llm cap blocks subsequent chat calls
 #   - enforcer + provider stay 'ready' after the sever
@@ -31,43 +31,11 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$COOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-pkill -9 -f llm-openai-provider 2>/dev/null || true
-pkill -9 -f llm-enforcer 2>/dev/null || true
-pkill -9 -f basic-chat 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true; pkill -9 -f llm-openai-provider 2>/dev/null || true; pkill -9 -f llm-enforcer 2>/dev/null || true; pkill -9 -f basic-chat 2>/dev/null || true" EXIT
-
-# Wait for /healthz and grab the printed setup token.
-for i in $(seq 1 30); do
-  sleep 1
-  if curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1; then
-    break
-  fi
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token in log"; cat "$LOG"; exit 1; }
-
-# Create admin + session cookie. -c COOKIES persists Set-Cookie.
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created via /setup"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+# Host-run grain binaries from pre-image runs also need reaping.
+E2E_KILL_EXTRA="llm-openai-provider llm-enforcer basic-chat"
+e2e_reset "$COOKIES"
+start_platformd
+e2e_setup_admin "$COOKIES"
 
 # Users land empty. Admin launches the chain explicitly:
 #   llm-fake → enforcer → basic-chat. The two-hop caretaker chain
@@ -85,14 +53,7 @@ CHAT_ID=$(launch_basic_chat "$COOKIES" "$PORT" "$ENF_ID")
 echo "PASS: launched provider + enforcer + chat ($CHAT_ID)"
 
 # Wait for all 3 instances ready.
-READY=0
-for i in $(seq 1 30); do
-  sleep 1
-  READY=$(api "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" = "3" ] && break
-done
-[ "$READY" = "3" ] || { echo "FAIL: only $READY/3 ready"; tail -50 "$LOG"; exit 1; }
+e2e_wait_ready 3
 echo "PASS: all three instances ready"
 
 # Send a message through the chain.
@@ -102,8 +63,15 @@ REPLY=$(api -X POST -H 'content-type: application/json' \
 # basic-chat is multi-user: each user turn is prefixed with the sender's
 # display name (here "Alice") so the model — and the fake echo — see it.
 echo "chat reply: $REPLY"
-echo "$REPLY" | grep -q 'fake-echo: Alice: hello' \
+# The reply rides the agent() path — basic-chat always has at least
+# the platform notify tool stashed — and llm-fake's no-directive agent
+# turn echoes the (author-prefixed) user message.
+echo "$REPLY" | grep -q 'fake-agent: Alice: hello' \
   || { echo "FAIL: chat reply unexpected"; exit 1; }
+# Reply provenance: the provider-reported model rides AgentResponse
+# up through the enforcer relay into the reply JSON.
+echo "$REPLY" | grep -q '"model":"gpt-4o-mini-fake"' \
+  || { echo "FAIL: reported model missing from reply"; exit 1; }
 echo "PASS: chat → enforcer → provider chain delivered a reply"
 
 # Audit: at least 2 ok 'chat' rows (chat-caretaker + enforcer-caretaker).

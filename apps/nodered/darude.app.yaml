@@ -54,21 +54,8 @@ routes:
   - path: /
     type: http
 
-provides:
-  - interface: nodered.v1
-    # read  → getFlows, getFlow, listNodes, getSettings, getContext;
-    #         watch (durable on-deploy notification, fired with the new
-    #         flows rev; docs/durable-held-caps.md).
-    # write → deployFlows, create/update/deleteFlow, deleteContext,
-    #         callEndpoint (invoke a flow's HTTP-in route).
-    # The bridge enforces this split from the grant's rights.
-  # Tool inlet (the grist accept_cap.v1 analog). The owner powerbox-offers
-  # a cap — e.g. web.fetch — into this grain; it arrives at the bridge as
-  # an OpaqueCap (interface id + schema bytes) and becomes callable from a
-  # flow's "darude call" node, dispatched generically by introspection. No
-  # tool interface is named at compile or manifest time — offer whatever
-  # you want a flow to be able to call, no stored secret.
-  - interface: accept_cap.v1
+api: nodered.v1
+hooks: { accept_caps: true }
 
 requires:
   net:

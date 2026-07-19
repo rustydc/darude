@@ -378,11 +378,7 @@ async fn run() -> Result<()> {
                                         &grain_id,
                                     )?;
                                 let grain = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                                let provides: Vec<String> = grain
-                                    .provides
-                                    .iter()
-                                    .map(|p| p.interface.clone())
-                                    .collect();
+                                let provides = grain.exports();
                                 rpc::console::list_methods(&provides)
                             })()
                             .map_err(|e: anyhow::Error| e.to_string());

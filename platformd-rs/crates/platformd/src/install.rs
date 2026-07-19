@@ -441,9 +441,9 @@ pub async fn launch_auto_start_grains(
                     .manifest
                     .grain(sibling)
                     .ok_or_else(|| anyhow!("no grain `{sibling}` in manifest"))?;
-                if !sib_grain.provides.iter().any(|p| &p.interface == interface) {
+                if !sib_grain.exports().iter().any(|e| e == interface) {
                     return Err(anyhow!(
-                        "grain `{sibling}` does not provide `{interface}` for `{}`.{logical}",
+                        "grain `{sibling}` does not export `{interface}` for `{}`.{logical}",
                         grain.id
                     ));
                 }
@@ -460,6 +460,7 @@ pub async fn launch_auto_start_grains(
                     // The sibling grain id labels this binding so a
                     // `many:` consumer can tell its upstreams apart.
                     offer_label: Some(sibling.clone()),
+                    offer_interface: None,
                 })?;
             }
         }
@@ -516,9 +517,9 @@ pub fn grant_bindings(
             .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
         if !bindee_manifest
             .primary_grain()
-            .provides
+            .exports()
             .iter()
-            .any(|p| &p.interface == interface)
+            .any(|e| e == interface)
         {
             return Err(anyhow!(
                 "grain {binding_grain} does not advertise interface {interface}"
@@ -542,6 +543,7 @@ pub fn grant_bindings(
             display_tag: None,
                     offerer_username: None,
                     offer_label: None,
+                    offer_interface: None,
         })?;
     }
     Ok(())
@@ -594,6 +596,7 @@ pub fn grant_spawn_caps(
             display_tag: Some("platform:spawn".into()),
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })?;
     }
     Ok(())
@@ -640,6 +643,7 @@ pub fn grant_shelf_caps(
             display_tag: Some("platform:shelf".into()),
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })?;
     }
     Ok(())
@@ -673,6 +677,7 @@ pub fn grant_powerbox_caps(
             display_tag: Some("platform:powerbox".into()),
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })?;
     }
     Ok(())
@@ -706,6 +711,7 @@ pub fn grant_user_notify_caps(
             display_tag: Some("platform:notify".into()),
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })?;
     }
     Ok(())
@@ -774,13 +780,11 @@ grains:
   - id: provider
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
   - id: enforcer
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       llm: { interface: llm.chat.v1, from: provider }
   - id: chat
@@ -890,8 +894,7 @@ grains:
       llm: { interface: llm.chat.v1, from: template-provider }
   - id: template-provider
     runtime: { type: command, command: ["/bin/true"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
 "#,
         )
         .unwrap();

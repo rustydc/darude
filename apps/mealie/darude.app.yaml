@@ -100,15 +100,7 @@ template: template
 # a clone boots in seconds regardless.
 ready_secs: 120
 
-provides:
-  - interface: mealie.v1
-    # read  → list/get shopping lists + items, search/get recipes;
-    #         changesSince + watch (durable item-change notifications,
-    #         docs/durable-held-caps.md — "wake my agent when someone
-    #         adds to the grocery list").
-    # write → create/delete lists, add/update/check/delete items, add a
-    #         recipe's ingredients to a list, import a recipe by URL.
-    # The bridge enforces this split; the grant's rights select it.
+api: mealie.v1
 
 requires:
   net:

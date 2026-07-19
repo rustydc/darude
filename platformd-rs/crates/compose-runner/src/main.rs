@@ -78,6 +78,50 @@ impl Engine {
     }
 }
 
+/// The compose-project view of the grain's egress proxy. The grain
+/// runs in an empty netns; the egress bridge listens on the grain-netns
+/// loopback (HTTP_PROXY/HTTPS_PROXY in our env, set by the supervisor).
+/// Containers are one hop further: their traffic rides slirp4netns,
+/// whose gateway (10.0.2.2) maps to the grain-netns loopback when
+/// allow_host_loopback is on (we pin both in containers.conf). So the
+/// container-visible proxy address is the grain's with the loopback
+/// swapped for slirp's gateway. `None` when the grain has no proxy —
+/// a no-egress compose grain, whose containers simply have no route.
+fn container_proxy_addr(grain_proxy: &str) -> Option<String> {
+    if grain_proxy.is_empty() {
+        return None;
+    }
+    Some(grain_proxy.replace("127.0.0.1", SLIRP_GATEWAY))
+}
+
+/// slirp4netns's default gateway address inside a container netns —
+/// with allow_host_loopback=true it routes to the parent (grain)
+/// netns's 127.0.0.1, where the egress bridge listens.
+const SLIRP_GATEWAY: &str = "10.0.2.2";
+
+/// Export the container-visible proxy env (CONTAINER_HTTP_PROXY /
+/// CONTAINER_HTTPS_PROXY / CONTAINER_NO_PROXY) for compose-file
+/// interpolation. A compose app opts its services into the platform
+/// proxy with ordinary compose env plumbing:
+///
+///   environment:
+///     HTTP_PROXY:  ${CONTAINER_HTTP_PROXY:-}
+///     HTTPS_PROXY: ${CONTAINER_HTTPS_PROXY:-}
+///     NO_PROXY:    ${CONTAINER_NO_PROXY:-},redis,database
+///
+/// (append sibling service names to NO_PROXY so intra-project HTTP
+/// stays direct — the proxy only resolves public names). Image pulls
+/// don't need any of this: podman runs in the grain netns and honors
+/// the grain-level HTTPS_PROXY itself.
+fn export_container_proxy_env() {
+    let grain_proxy = std::env::var("HTTPS_PROXY").unwrap_or_default();
+    let Some(addr) = container_proxy_addr(&grain_proxy) else { return };
+    std::env::set_var("CONTAINER_HTTP_PROXY", &addr);
+    std::env::set_var("CONTAINER_HTTPS_PROXY", &addr);
+    std::env::set_var("CONTAINER_NO_PROXY", "localhost,127.0.0.1,::1");
+    tracing::info!(%addr, "compose-runner: container proxy env exported");
+}
+
 /// Make podman usable inside the grain sandbox before we shell out to
 /// podman-compose. The sandbox mounts only /usr (ro) and the writable
 /// /darude dirs, so podman's defaults — /var/lib/containers storage,
@@ -87,8 +131,14 @@ impl Engine {
 ///   - storage.conf: vfs driver (overlay needs fuse-overlayfs + a
 ///     writable upper the userns can't provide), with graphroot under
 ///     the persistent state dir and runroot under the per-boot run dir;
-///   - containers.conf: runc runtime (crun is usually absent) and the
-///     cgroupfs manager (no systemd session in the sandbox).
+///   - containers.conf: runc runtime (crun is usually absent), the
+///     cgroupfs manager (no systemd session in the sandbox), and —
+///     for proxied-egress grains — slirp4netns pinned as the rootless
+///     network backend with allow_host_loopback=true, so containers
+///     can reach the egress bridge on the grain-netns loopback via
+///     the slirp gateway. (pasta, the newer default, copies host
+///     interface state and has nothing to copy in an empty netns;
+///     slirp4netns is pure-userspace and doesn't care.)
 /// and export CONTAINERS_STORAGE_CONF / CONTAINERS_CONF so every podman
 /// child (spawned by podman-compose) picks them up.
 fn setup_podman_env() -> Result<()> {
@@ -115,18 +165,29 @@ fn setup_podman_env() -> Result<()> {
     )
     .with_context(|| format!("write {storage_conf}"))?;
 
+    let proxied = std::env::var("HTTPS_PROXY").map(|v| !v.is_empty()).unwrap_or(false);
     let containers_conf = format!("{state}/containers.conf");
-    std::fs::write(
-        &containers_conf,
-        "[engine]\ncgroup_manager = \"cgroupfs\"\nruntime = \"runc\"\n",
-    )
-    .with_context(|| format!("write {containers_conf}"))?;
+    std::fs::write(&containers_conf, containers_conf_body(proxied))
+        .with_context(|| format!("write {containers_conf}"))?;
 
     // edition 2021: set_var is safe (single-threaded at this point).
     std::env::set_var("CONTAINERS_STORAGE_CONF", &storage_conf);
     std::env::set_var("CONTAINERS_CONF", &containers_conf);
     tracing::info!(%graphroot, %runroot, "compose-runner: podman storage relocated (vfs)");
     Ok(())
+}
+
+/// containers.conf for podman inside the grain sandbox. Pure — the
+/// unit tests pin both shapes. `proxied` = the grain has egress (a
+/// proxy in its env): pin slirp4netns + allow_host_loopback so
+/// containers can reach the egress bridge on the grain loopback.
+fn containers_conf_body(proxied: bool) -> String {
+    let mut conf = String::from("[engine]\ncgroup_manager = \"cgroupfs\"\nruntime = \"runc\"\n");
+    if proxied {
+        conf.push_str("network_cmd_options = [\"allow_host_loopback=true\"]\n");
+        conf.push_str("\n[network]\ndefault_rootless_network_cmd = \"slirp4netns\"\n");
+    }
+    conf
 }
 
 fn which(prog: &str) -> bool {
@@ -295,6 +356,10 @@ async fn main() -> Result<()> {
     if engine == Engine::PodmanCompose {
         setup_podman_env()?;
     }
+    // Container-visible proxy address for compose-file interpolation
+    // (no-op for a no-egress grain). Before `up`, so ${CONTAINER_*}
+    // resolves.
+    export_container_proxy_env();
     // Project name = the instance id, so each grain's compose
     // project is isolated (own network, own volumes namespace).
     let project = std::env::var("DARUDE_INSTANCE_ID").unwrap_or_else(|_| "compose-grain".into());
@@ -373,6 +438,25 @@ mod tests {
             args,
             vec!["compose", "-f", "c.yml", "-p", "proj", "port", "web", "8080"]
         );
+    }
+
+    #[test]
+    fn container_proxy_swaps_loopback_for_slirp_gateway() {
+        assert_eq!(
+            container_proxy_addr("http://127.0.0.1:3128").as_deref(),
+            Some("http://10.0.2.2:3128")
+        );
+        assert_eq!(container_proxy_addr(""), None);
+    }
+
+    #[test]
+    fn containers_conf_pins_slirp_only_when_proxied() {
+        let plain = containers_conf_body(false);
+        assert!(plain.contains("cgroup_manager"));
+        assert!(!plain.contains("slirp4netns"), "{plain}");
+        let proxied = containers_conf_body(true);
+        assert!(proxied.contains("network_cmd_options = [\"allow_host_loopback=true\"]"), "{proxied}");
+        assert!(proxied.contains("default_rootless_network_cmd = \"slirp4netns\""), "{proxied}");
     }
 
     #[test]

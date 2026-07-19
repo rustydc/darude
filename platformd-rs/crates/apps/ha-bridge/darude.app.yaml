@@ -29,13 +29,7 @@ routes:
   - path: /
     type: http
 
-provides:
-  - interface: homeassistant.v1
-    # read  → info, listAreas, listServices, getStates, changesSince
-    #         + watch (durable state-change notifications,
-    #         docs/durable-held-caps.md).
-    # write → callService (HA's single mutating verb — every light /
-    #         scene / script / lock action funnels through it).
+api: homeassistant.v1
 
 requires:
   net:

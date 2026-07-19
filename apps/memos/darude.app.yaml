@@ -34,8 +34,7 @@ routes:
 # Note for users: memos.v1 is principal-attributed at the bridge
 # level — every call lands as the session's principal, who is
 # auto-provisioned as a memos user on first touch.
-provides:
-  - interface: memos.v1
+api: memos.v1
 
 # Memos stores all state under /darude/state; no external service.
 # The admin token (bootstrap secret) is stashed by start.sh under

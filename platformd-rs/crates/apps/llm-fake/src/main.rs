@@ -83,6 +83,7 @@ impl ModelClient for DirectiveClient {
                     tool_calls: vec![call.clone()],
                     input_tokens: 10,
                     output_tokens: 5,
+                    model: "gpt-4o-mini-fake".into(),
                     ..Default::default()
                 });
             }
@@ -99,6 +100,7 @@ impl ModelClient for DirectiveClient {
                 text: format!("fake-tools: [{}]", results.join(", ")),
                 input_tokens: 15,
                 output_tokens: 4,
+                model: "gpt-4o-mini-fake".into(),
                 ..Default::default()
             })
         })
@@ -163,19 +165,24 @@ impl llm_chat_v1::Server for FakeLlm {
         mut results: llm_chat_v1::AgentResults,
     ) -> Promise<(), capnp::Error> {
         let mut input = pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
-        let directives = input
+        let last_user = input
             .messages
             .iter()
             .rev()
             .find(|m| m.role == "user")
-            .map(|m| parse_directives(&m.joined_text()))
+            .map(|m| m.joined_text())
             .unwrap_or_default();
+        let directives = parse_directives(&last_user);
         if directives.is_empty() {
-            // No directives: keep the historical fixed reply — no
-            // tool calls, no loop, same shape older e2e asserts on.
+            // No directives: no tool calls, no loop — echo the user
+            // message like the plain chat() shape does, so e2e content
+            // round-trip asserts work on the agent path too. (Every
+            // basic-chat turn is an agent turn now that the platform
+            // notify tool is always stashed.)
             let mut resp = results.get().init_resp();
-            resp.set_text("fake-agent: done");
+            resp.set_text(&format!("fake-agent: {last_user}"));
             resp.set_error("");
+            resp.set_model("gpt-4o-mini-fake");
             let _ = resp.init_steps(0);
             return Promise::ok(());
         }

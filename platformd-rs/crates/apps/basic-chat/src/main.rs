@@ -120,9 +120,23 @@ struct Message {
     /// to the client.
     #[serde(rename = "authorId", default, skip_serializing_if = "String::is_empty")]
     author_id: String,
+    /// For assistant messages: the model id the provider reported
+    /// actually using — reply provenance (the request's model is often
+    /// empty and a router picks). Empty for user/system messages and
+    /// for providers that don't report one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model: String,
 }
 
 impl Message {
+    /// An assistant reply stamped with the provider-reported model
+    /// (empty when the provider didn't say).
+    fn assistant(content: impl Into<String>, model: impl Into<String>) -> Self {
+        let mut m = Message::text("assistant", content, "", "");
+        m.model = model.into();
+        m
+    }
+
     /// A plain text message with no attachments.
     fn text(role: &str, content: impl Into<String>, author: &str, author_id: &str) -> Self {
         Message {
@@ -131,6 +145,7 @@ impl Message {
             attachments: Vec::new(),
             author: author.into(),
             author_id: author_id.into(),
+            model: String::new(),
         }
     }
 }
@@ -558,33 +573,95 @@ impl AppCtx {
         })
     }
 
-    /// One subagent task, run in THIS grain: a fresh conversation
-    /// holding the task, one agent turn over the grain's own llm
-    /// require + tool stash, transcript persisted like any chat.
-    /// Shared by the capnp `subagent.v1.run` server (the child side
-    /// of a spawn) — a human can open this grain's UI afterwards and
-    /// read exactly what the subagent did.
-    async fn run_subagent_task(&self, task: &str, model: &str) -> Result<(String, u32), String> {
+    /// One subagent task, run in THIS grain: a task turn, one agent
+    /// turn over the grain's own llm require + tool stash, transcript
+    /// persisted like any chat. Shared by the capnp `subagent.v1.run`
+    /// server (the child side of a spawn) — a human can open this
+    /// grain's UI afterwards and read exactly what the subagent did.
+    ///
+    /// `continue_conv` empty = a fresh conversation (one run() = one
+    /// thread in the UI); a prior run's returned id = append the task
+    /// to that thread, so a re-driven child keeps its context. An
+    /// unknown id is an error, never a silent fresh start.
+    /// `attachments` land on the task turn like composer attachments.
+    /// Returns (final text, step count, conversation id).
+    async fn run_subagent_task(
+        &self,
+        task: &str,
+        model: &str,
+        continue_conv: &str,
+        attachments: Vec<Attachment>,
+    ) -> Result<(String, u32, String), String> {
+        let conv_id = self.begin_subagent_task(task, continue_conv, attachments)?;
+        let (text, steps) = self.finish_subagent_task(&conv_id, model).await?;
+        Ok((text, steps, conv_id))
+    }
+
+    /// The synchronous half of a subagent run: resolve (or create) the
+    /// conversation and commit the task turn. Split out so `start()` can
+    /// do this BEFORE returning — the returned conversationId is
+    /// immediately valid — and then detach the agent turn.
+    fn begin_subagent_task(
+        &self,
+        task: &str,
+        continue_conv: &str,
+        mut attachments: Vec<Attachment>,
+    ) -> Result<String, String> {
         self.ensure_room_loaded();
+        if self.llm.borrow().is_none() {
+            return Err("llm not bound (spawned without an llm grant?)".to_string());
+        }
+        validate_attachments(&mut attachments)?;
+        let conv_id = if continue_conv.is_empty() {
+            let (conv_id, conv) = {
+                let mut room = self.room.borrow_mut();
+                let title: String = task.chars().take(40).collect();
+                let c = room.fresh(&title);
+                room.conversations.insert(0, c.clone());
+                (c.id.clone(), c)
+            };
+            if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
+                tracing::warn!("chat store: insert subagent conversation failed: {e}");
+            }
+            conv_id
+        } else {
+            let room = self.room.borrow();
+            room.conversations
+                .iter()
+                .find(|c| c.id == continue_conv)
+                .map(|c| c.id.clone())
+                .ok_or_else(|| format!("no conversation {continue_conv:?} in this grain"))?
+        };
+        let idx = self
+            .room
+            .borrow()
+            .conversations
+            .iter()
+            .position(|c| c.id == conv_id)
+            .ok_or_else(|| "subagent conversation vanished".to_string())?;
+        let mut task_msg = Message::text("user", task, "", "");
+        task_msg.attachments = attachments;
+        self.push_message(idx, task_msg.clone());
+        self.broadcast_message(&conv_id, "", &task_msg);
+        Ok(conv_id)
+    }
+
+    /// The agent-turn half of a subagent run: build context over the
+    /// committed task turn, run one agent turn, persist + broadcast the
+    /// reply (or the error). Returns (final text, step count).
+    async fn finish_subagent_task(
+        &self,
+        conv_id: &str,
+        model: &str,
+    ) -> Result<(String, u32), String> {
         let llm = self
             .llm
             .borrow()
             .clone()
             .ok_or_else(|| "llm not bound (spawned without an llm grant?)".to_string())?;
-        // A fresh conversation per task keeps the transcript legible:
-        // one run() = one thread in the child's UI. Indices are
-        // re-resolved by id around every await — concurrent run()s
-        // (or a collaborator's /new) shift positions under us.
-        let (conv_id, conv) = {
-            let mut room = self.room.borrow_mut();
-            let title: String = task.chars().take(40).collect();
-            let c = room.fresh(&title);
-            room.conversations.insert(0, c.clone());
-            (c.id.clone(), c)
-        };
-        if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
-            tracing::warn!("chat store: insert subagent conversation failed: {e}");
-        }
+        // Indices are re-resolved by id around every await —
+        // concurrent run()s (or a collaborator's /new) shift
+        // positions under us.
         let idx_of = |id: &str| -> Result<usize, String> {
             self.room
                 .borrow()
@@ -593,24 +670,22 @@ impl AppCtx {
                 .position(|c| c.id == id)
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
-        let idx = idx_of(&conv_id)?;
-        self.push_message(idx, Message::text("user", task, "", ""));
-        self.broadcast_message(&conv_id, "", &Message::text("user", task, "", ""));
-        let context_msgs = self.build_context(&llm, idx_of(&conv_id)?).await;
+        let context_msgs = self.build_context(&llm, idx_of(conv_id)?).await;
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
-            Ok((text, _inp, _out, steps)) => {
-                let idx = idx_of(&conv_id)?;
-                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+            Ok((text, reported_model, _inp, _out, steps)) => {
+                let idx = idx_of(conv_id)?;
+                let reply = Message::assistant(text.as_str(), reported_model);
+                let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
-                self.broadcast_message(&conv_id, "", &Message::text("assistant", text.as_str(), "", ""));
+                self.broadcast_message(conv_id, "", &reply);
                 Ok((text, steps.len() as u32))
             }
             Err(e) => {
                 self.push_message(
-                    idx_of(&conv_id)?,
+                    idx_of(conv_id)?,
                     Message::text("assistant", format!("[error] {e}"), "", ""),
                 );
                 Err(e)
@@ -659,14 +734,15 @@ impl AppCtx {
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
         match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
-            Ok((text, _inp, _out, steps)) => {
-                let mi = self.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+            Ok((text, reported_model, _inp, _out, steps)) => {
+                let reply = Message::assistant(text.as_str(), reported_model);
+                let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 // A trigger-fired turn is unattended by definition —
                 // this is exactly the "agent replied while you were
                 // away" moment the phone should hear about.
                 self.notify_unattended(true, text.as_str());
-                self.broadcast_message(&conv_id, "", &Message::text("assistant", text, "", ""));
+                self.broadcast_message(&conv_id, "", &reply);
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
         }
@@ -855,6 +931,7 @@ impl AppCtx {
             attachments: m.attachments.clone(),
             author: m.author.clone(),
             author_id: m.author_id.clone(),
+            model: m.model.clone(),
         }));
         out
     }
@@ -1024,27 +1101,165 @@ impl subagent_v1::Server for SubagentRunImpl {
         let p = pry!(params.get());
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
+        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
+        let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         if task.trim().is_empty() {
             return Promise::err(capnp::Error::failed("subagent run: empty task".into()));
         }
         let app = self.app.clone();
         Promise::from_future(async move {
             let mut r = results.get();
-            match app.run_subagent_task(&task, &model).await {
-                Ok((text, steps)) => {
+            match app.run_subagent_task(&task, &model, &continue_conv, attachments).await {
+                Ok((text, steps, conv_id)) => {
                     r.set_result(&text);
                     r.set_error("");
                     r.set_steps(steps);
+                    r.set_conversation_id(&conv_id);
                 }
                 Err(e) => {
                     r.set_result("");
                     r.set_error(&e);
                     r.set_steps(0);
+                    r.set_conversation_id("");
                 }
             }
             Ok(())
         })
     }
+
+    /// start() — the detached sibling of run(). Saves the caller's
+    /// `done` Trigger (making the completion durable — a trigger that
+    /// can't be saved fails the call, because a detached run whose
+    /// completion dies with a nap is silent loss), commits the task
+    /// turn, then returns (runId, conversationId) immediately and runs
+    /// the agent turn on this grain's own clock. On completion the
+    /// trigger fires with `{runId, conversationId, ok, result|error}`;
+    /// the platform's saved-cap delivery wakes the parent if it's
+    /// hibernating.
+    fn start(
+        &mut self,
+        params: subagent_v1::StartParams,
+        mut results: subagent_v1::StartResults,
+    ) -> Promise<(), capnp::Error> {
+        use darude_wire::persistent_capnp::persistent;
+        let p = pry!(params.get());
+        let task = pry!(pry!(p.get_task()).to_str()).to_string();
+        let model = pry!(pry!(p.get_model()).to_str()).to_string();
+        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
+        let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
+        let done: darude_wire::trigger_v1_capnp::trigger::Client = pry!(p.get_done());
+        if task.trim().is_empty() {
+            return Promise::err(capnp::Error::failed("subagent start: empty task".into()));
+        }
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            // Durability first: save() flips the platform-side wrapper so
+            // fires survive both grains' hibernation. Failing save fails
+            // the whole call — better a loud rejection than a completion
+            // ping that silently dies with the parent's session.
+            let pers: persistent::Client =
+                capnp::capability::FromClientHook::new(done.client.hook.add_ref());
+            pers.save_request().send().promise.await.map_err(|e| {
+                capnp::Error::failed(format!(
+                    "subagent start: the done trigger is not durable (save failed: {e}); \
+                     mint it from a durable callback (e.g. self_notify's notifyMe)"
+                ))
+            })?;
+            let conv_id = app
+                .begin_subagent_task(&task, &continue_conv, attachments)
+                .map_err(|e| capnp::Error::failed(format!("subagent start: {e}")))?;
+            let run_id = uuid::Uuid::new_v4().to_string();
+            {
+                let app = app.clone();
+                let conv_id = conv_id.clone();
+                let run_id = run_id.clone();
+                tokio::task::spawn_local(async move {
+                    let outcome = app.finish_subagent_task(&conv_id, &model).await;
+                    fire_done(&done, &run_id, &conv_id, outcome).await;
+                });
+            }
+            let mut r = results.get();
+            r.set_run_id(&run_id);
+            r.set_conversation_id(&conv_id);
+            Ok(())
+        })
+    }
+}
+
+/// Fire a detached run's `done` Trigger with the
+/// `{runId, conversationId, ok, result|error}` completion payload.
+/// Best-effort: a delivery failure is logged, and the child's own
+/// transcript remains the durable record of the run either way.
+async fn fire_done(
+    done: &darude_wire::trigger_v1_capnp::trigger::Client,
+    run_id: &str,
+    conv_id: &str,
+    outcome: Result<(String, u32), String>,
+) {
+    let (ok, key, mut text) = match outcome {
+        Ok((text, _steps)) => (true, "result", text),
+        Err(e) => (false, "error", e),
+    };
+    // The payload is completion metadata, not the deliverable: durable
+    // delivery persists it in platform rows, so keep it bounded. The
+    // full answer lives in the child's conversation (`conversationId`).
+    const MAX_CHARS: usize = 2000;
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().take(MAX_CHARS).collect::<String>() + " …[truncated]";
+    }
+    let payload = Value::Struct(vec![
+        ("runId".into(), Value::Text(run_id.into())),
+        ("conversationId".into(), Value::Text(conv_id.into())),
+        ("ok".into(), Value::Bool(ok)),
+        (key.into(), Value::Text(text)),
+    ]);
+    let mut req = done.trigger_request();
+    if let Err(e) = darude_runtime::trigger::build_trigger_value(
+        req.get().init_payloads(1).get(0),
+        &payload,
+    ) {
+        tracing::warn!("subagent start: building the done payload failed: {e}");
+        return;
+    }
+    if let Err(e) = req.send().promise.await {
+        tracing::warn!("subagent start: firing the done trigger failed: {e}");
+    }
+}
+
+/// Lower a wire `List(Blob)` into the store-side Attachment shape
+/// (base64 data). Size/type policing happens in validate_attachments
+/// on the run path, same as composer attachments.
+fn read_blob_attachments(
+    list: capnp::struct_list::Reader<'_, darude_runtime::blob::Owned>,
+) -> capnp::Result<Vec<Attachment>> {
+    let mut out = Vec::with_capacity(list.len() as usize);
+    for b in list.iter() {
+        out.push(Attachment {
+            mime_type: b.get_mime_type()?.to_str()?.to_string(),
+            file_name: b.get_file_name()?.to_str()?.to_string(),
+            data: BASE64_STANDARD.encode(b.get_data()?),
+        });
+    }
+    Ok(out)
+}
+
+/// The inverse: write Attachments into a wire `List(Blob)` builder.
+/// An undecodable base64 payload fails the call — it means our own
+/// store handed us garbage, not a caller error to paper over.
+fn write_blob_list(
+    mut list: capnp::struct_list::Builder<'_, darude_runtime::blob::Owned>,
+    attachments: &[Attachment],
+) -> Result<(), String> {
+    for (i, a) in attachments.iter().enumerate() {
+        let bytes = BASE64_STANDARD
+            .decode(&a.data)
+            .map_err(|e| format!("attachment {} is not valid base64: {e}", a.file_name))?;
+        let mut b = list.reborrow().get(i as u32);
+        b.set_mime_type(&a.mime_type);
+        b.set_file_name(&a.file_name);
+        b.set_data(&bytes);
+    }
+    Ok(())
 }
 
 /// subagent_mgr.v1 server — the PARENT side. Vended per-turn as an
@@ -1067,6 +1282,8 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let name = pry!(pry!(p.get_name()).to_str()).to_string();
         let budget_tokens = p.get_budget_tokens();
+        let keep = p.get_keep();
+        let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         let mut want_tools: Vec<String> = Vec::new();
         for t in pry!(p.get_tools()).iter() {
             want_tools.push(pry!(pry!(t).to_str()).to_string());
@@ -1074,10 +1291,19 @@ impl subagent_mgr::Server for SubagentMgrImpl {
         if task.trim().is_empty() {
             return Promise::err(capnp::Error::failed("subagent spawn: empty task".into()));
         }
+        if keep && name.trim().is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "subagent spawn: keep needs a name — it becomes the tool handle \
+                 the kept child answers to"
+                    .into(),
+            ));
+        }
         let app = self.app.clone();
         Promise::from_future(async move {
             let mut r = results.get();
-            match spawn_and_run(&app, &task, &want_tools, &name, budget_tokens).await {
+            match spawn_and_run(&app, &task, &want_tools, &name, budget_tokens, keep, attachments)
+                .await
+            {
                 Ok((text, instance_id, steps)) => {
                     r.set_result(&text);
                     r.set_instance_id(&instance_id);
@@ -1107,6 +1333,8 @@ async fn spawn_and_run(
     want_tools: &[String],
     name: &str,
     budget_tokens: u64,
+    keep: bool,
+    attachments: Vec<Attachment>,
 ) -> Result<(String, String, u32), String> {
     let spawner = app
         .spawner
@@ -1189,6 +1417,10 @@ async fn spawn_and_run(
         // the recursion limit holds without any platform bookkeeping.
         let init = serde_json::json!({ "depth": app.depth + 1 }).to_string();
         b.set_params(init.as_bytes());
+        // keep: the platform offers the child's subagent.v1 back into
+        // OUR stash (durable row + replay-on-ready), so the model gets
+        // a `<name>_run` tool for follow-up tasks.
+        b.set_keep(keep);
         let mut grants = b.init_grants(1 + picked.len() as u32);
         {
             // The llm backend fills the child's `llm` require, so a
@@ -1230,6 +1462,7 @@ async fn spawn_and_run(
         let mut b = run.get();
         b.set_task(task);
         b.set_model("");
+        write_blob_list(b.init_blobs(attachments.len() as u32), &attachments)?;
     }
     let out = run.send().promise.await.map_err(|e| format!("subagent run: {e}"))?;
     let out = out.get().map_err(|e| format!("subagent run: {e}"))?;
@@ -1278,13 +1511,17 @@ async fn send_chat(
 /// each tool_call dynamically. Returns (text, input_tokens,
 /// output_tokens, steps) — the step trace is captured so the chat can
 /// persist + show the tool inputs/outputs.
+/// Returns (text, reported model, input tokens, output tokens, steps).
+/// The reported model is the provider's own statement of what ran —
+/// distinct from the `model` argument, the caller's request (often
+/// empty = router/provider default).
 async fn send_agent(
     llm: &llm_chat_v1::Client,
     stash: &Rc<RefCell<Vec<StashedCap>>>,
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
-) -> Result<(String, u32, u32, Vec<Step>), String> {
+) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
     let mut messages = messages.to_vec();
@@ -1320,8 +1557,9 @@ async fn send_agent(
     if !err.is_empty() && text.is_empty() {
         return Err(err.to_string());
     }
+    let reported_model = text_of(inner.get_model());
     let (steps, input_tokens, output_tokens) = collect_steps(inner)?;
-    Ok((text, input_tokens, output_tokens, steps))
+    Ok((text, reported_model, input_tokens, output_tokens, steps))
 }
 
 /// Adapts the grain's `run_fired_turn` to the `notify::SelfFire` seam so the
@@ -1891,6 +2129,7 @@ fn start_streaming_send(
                 let inner = r.as_ref().and_then(|r| r.get_resp().ok());
                 let mut text = String::new();
                 let mut err_text = String::new();
+                let mut reported_model = String::new();
                 let mut in_tok = 0u32;
                 let mut out_tok = 0u32;
                 let mut steps: Vec<Step> = Vec::new();
@@ -1907,6 +2146,7 @@ fn start_streaming_send(
                         .and_then(|t| t.to_str().ok())
                         .map(|s| s.to_string())
                         .unwrap_or_default();
+                    reported_model = text_of(inner.get_model());
                     if let Ok((s, i, o)) = collect_steps(inner) {
                         steps = s;
                         in_tok = i;
@@ -1928,22 +2168,19 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let mi =
-                        ctx_done.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+                    let reply = Message::assistant(text.as_str(), reported_model.as_str());
+                    let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.note_model_used(&user_id_done, &model);
                     // Fan the completed reply out to other watchers
                     // (the sender already streamed it to its own tab).
-                    ctx_done.broadcast_message(
-                        &conv_id_done,
-                        &client_id_done,
-                        &Message::text("assistant", text.as_str(), "", ""),
-                    );
+                    ctx_done.broadcast_message(&conv_id_done, &client_id_done, &reply);
                     // Same unattended rule as the non-streaming path.
                     ctx_done.notify_unattended(false, &text);
                     let meta = serde_json::json!({
                         "reply": text,
+                        "model": reported_model,
                         "inputTokens": in_tok,
                         "outputTokens": out_tok,
                     });
@@ -2351,6 +2588,7 @@ async fn handle(
                     attachments,
                     author: u.display_name.clone(),
                     author_id: u.user_id.clone(),
+                    model: String::new(),
                 };
                 ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg);
@@ -2394,30 +2632,24 @@ async fn handle(
                 }
                 // Branch: if the user has offered any caps into this
                 // chat (via powerbox), use the agent() loop so the
-                // LLM can dispatch them as tools. Otherwise fall
-                // back to plain chat() — same wire shape, lower
-                // overhead, preserves the existing e2e behavior.
-                let has_tools = !ctx.stash.borrow().is_empty();
-                // When the user has offered a sink tool (so we're in agent
-                // mode), also vend the self_notify mint tool, bound to THIS
-                // conversation + user — the model can mint a durable callback
-                // and hand it to any sink (e.g. outline.watch). Pure-chat turns
-                // stay on send_chat, unchanged.
-                let mut extra_tools = if has_tools {
-                    vec![ctx.self_notify_tool(id, &u)]
-                } else {
-                    Vec::new()
-                };
-                // Agent turns can also spawn attenuated subagents when
-                // the grain holds a spawner (see subagent_mgr_tool).
-                if has_tools {
-                    if let Some(mgr) = ctx.subagent_mgr_tool() {
-                        extra_tools.push(mgr);
-                    }
+                // LLM can dispatch them as tools. This is always the
+                // agent() path: the platform notify tool is stashed at
+                // every handshake, so the plain chat() fallback was
+                // unreachable — it survives only as summarize()'s
+                // deliberate tool-free call.
+                //
+                // Per-turn extras: the self_notify mint tool, bound to
+                // THIS conversation + user (the model can mint a durable
+                // callback and hand it to any sink, e.g. outline.watch),
+                // and the subagent manager when the grain holds a
+                // spawner.
+                let mut extra_tools = vec![ctx.self_notify_tool(id, &u)];
+                if let Some(mgr) = ctx.subagent_mgr_tool() {
+                    extra_tools.push(mgr);
                 }
-                let (text, model, inp, out, steps) = if has_tools {
+                let (text, model, inp, out, steps) =
                     match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
-                        Ok((text, inp, out, steps)) => (text, String::new(), inp, out, steps),
+                        Ok(r) => r,
                         Err(msg) => {
                             if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
                                 conv.messages.push(Message::text(
@@ -2429,24 +2661,9 @@ async fn handle(
                             }
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
-                    }
-                } else {
-                    match send_chat(&llm, &context_msgs, &req_model).await {
-                        Ok((text, model, inp, out)) => (text, model, inp, out, Vec::new()),
-                        Err(msg) => {
-                            if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
-                                conv.messages.push(Message::text(
-                                    "assistant",
-                                    format!("[error] {msg}"),
-                                    "",
-                                    "",
-                                ));
-                            }
-                            return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
-                        }
-                    }
-                };
-                let mi = ctx.push_message(idx, Message::text("assistant", text.as_str(), "", ""));
+                    };
+                let reply_msg = Message::assistant(text.as_str(), model.as_str());
+                let mi = ctx.push_message(idx, reply_msg.clone());
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.note_model_used(&u.user_id, &req_model);
@@ -2454,11 +2671,7 @@ async fn handle(
                 // only if nobody is attached anymore.
                 ctx.notify_unattended(false, &text);
                 // Fan the assistant reply out to the other watchers.
-                ctx.broadcast_message(
-                    id,
-                    &client_id,
-                    &Message::text("assistant", text.as_str(), "", ""),
-                );
+                ctx.broadcast_message(id, &client_id, &reply_msg);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -2562,11 +2775,11 @@ fn main() -> Result<()> {
                 Box::pin(async move {
                     let mut requires = sctx.requires;
                     if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
-                        // Last writer wins — fine while there's only
-                        // one owner session today. When per-user
-                        // sessions arrive the HTTP layer will pick
-                        // the right one rather than reading from
-                        // this single holder.
+                        // Delivered on the PLATFORM CHANNEL only (user
+                        // sessions carry no requires), so this single
+                        // holder is written once per boot — background
+                        // work attributes as the grain, the honest
+                        // actor. No more last-session-wins races.
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {

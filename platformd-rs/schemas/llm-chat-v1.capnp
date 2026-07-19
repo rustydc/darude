@@ -163,6 +163,11 @@ interface LlmChatV1 extends(Persistent) {
     # Set on early termination (model error, exceeded budget,
     # cap-dispatch error). Empty on clean text response.
     error  @2 :Text;
+    # The model id the provider actually used (from its last model
+    # turn) — provenance for the caller, who may have sent an empty
+    # `model` and let a router pick. Empty when the provider doesn't
+    # report one. Relays (enforcer, router) pass it through untouched.
+    model  @3 :Text;
   }
 
   struct Step {

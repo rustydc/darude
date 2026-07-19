@@ -67,14 +67,7 @@ routes:
 # launched from start.sh) holds a socket.io connection to HedgeDoc's realtime
 # server and lets agent grains read/append/edit the note through the broker.
 # Same shape as rustpad.v1 / wave.v1.
-provides:
-  - interface: hedgedoc.v1
-    # read  → getText/getLength/getRange, listen, watch (durable change
-    #         notifications, docs/durable-held-caps.md).
-    # write → insertText/deleteRange/appendText/replaceAll + openWriter
-    #         (a TextWriter is a write surface).
-    # The bridge enforces this split; the grant's rights select it
-    # (write or the owner session's `owner` marker grants writes).
+api: hedgedoc.v1
 
 # The `rights:` list above is the permission vocabulary the share dialog
 # offers, and it is ENFORCED, not advisory, on both surfaces:

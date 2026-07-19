@@ -17,6 +17,12 @@ pub struct CapabilityRow {
     /// Read back by the replay-on-Ready path so re-delivery carries the
     /// same label the original offer did. NULL for non-offer grants.
     pub offer_label: Option<String>,
+    /// The exported interface this grant vends (the OpaqueCap's type) —
+    /// delivery metadata written at offer time, read by the replay so
+    /// re-delivery matches the grant even for pinned non-default
+    /// offers. NULL = pre-0035 row or non-offer grant; readers fall
+    /// back to the source grain's declared `api`.
+    pub offer_interface: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -34,6 +40,7 @@ impl CapabilityRow {
             display_tag: r.get("display_tag")?,
             offerer_username: r.get("offerer_username")?,
             offer_label: r.get("offer_label")?,
+            offer_interface: r.get("offer_interface")?,
             created_at: r.get("created_at")?,
             expires_at: r.get("expires_at")?,
             revoked_at: r.get("revoked_at")?,

@@ -1,8 +1,8 @@
 // Powerbox-offer driver — the platform side of `AcceptCap.accept`.
 //
 // The receiver-side capnp interface (`AcceptCap`) lives in
-// schemas/accept-cap.capnp. Any grain advertising
-// `provides: accept_cap.v1` opts in to receiving caps offered by
+// schemas/accept-cap.capnp. Any grain opting in with
+// `hooks: { accept_caps: true }` receives caps offered by
 // the user. The driver below is the *platform side* of that flow:
 //
 //   1. An HTTP handler authenticates the user, validates they own
@@ -33,11 +33,11 @@ use crate::manifest::{parse as parse_manifest, Manifest};
 pub struct OfferParams {
     pub target: String,
     pub source: String,
-    /// Which of the source's provided interfaces to introduce. None
-    /// = pick the first non-acceptCap interface (the typical case
-    /// for single-interface grains like wave). Used when the source
-    /// advertises more than one offerable interface and the user
-    /// wants to pick which.
+    /// Which of the source's exported interfaces to introduce. None
+    /// = the grain's declared `api:` (total by doctrine: one
+    /// offerable interface per grain). Some = an explicit pin, e.g.
+    /// `accept_cap.v1` to chain receivers; persisted on the grant as
+    /// offer_interface so replay re-delivers the same pick.
     pub interface: Option<String>,
     /// Human-readable name the user picked at offer time. Lands in
     /// OpaqueCap.label so the receiver can disambiguate caps of the
@@ -204,39 +204,32 @@ pub async fn offer_cap(
         .or_else(|| instance_display_name(db, &source).ok().flatten())
         .unwrap_or_else(|| source.clone());
 
-    // 1. Determine which of the source's provided interfaces to
-    // introduce. If the caller pinned one, validate it's actually
-    // advertised. Otherwise pick the first non-acceptCap entry —
-    // the typical "I want to share this wave" case; the user can
-    // explicitly pick `accept_cap.v1` to chain receivers (e.g. an
-    // automation grain that introduces caps to a chat on the
-    // user's behalf), but defaulting to it would surprise.
+    // 1. Determine which of the source's exported interfaces to
+    // introduce. The default is the grain's one declared `api:` —
+    // total and unambiguous by doctrine. A caller can still pin any
+    // export (e.g. `accept_cap.v1` to chain receivers — an automation
+    // grain that introduces caps to a chat on the user's behalf), but
+    // defaulting to a hook would surprise.
     let (manifest, source_grain_id) = read_manifest_and_grain_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
     let source_grain = manifest
         .grain(&source_grain_id)
         .unwrap_or_else(|| manifest.primary_grain());
-    let advertised: Vec<&str> = source_grain
-        .provides
-        .iter()
-        .map(|p| p.interface.as_str())
-        .collect();
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
-            if !advertised.iter().any(|a| *a == iface) {
+            if !source_grain.exports().iter().any(|a| a == iface) {
                 return Err(anyhow!(
-                    "source grain {source} does not advertise interface {iface}"
+                    "source grain {source} does not export interface {iface}"
                 ));
             }
             iface.to_string()
         }
-        None => advertised
-            .iter()
-            .find(|iface| **iface != "accept_cap.v1")
-            .ok_or_else(|| {
-                anyhow!("source grain {source} has no non-acceptCap interface; pin one explicitly to offer accept_cap.v1")
-            })?
-            .to_string(),
+        None => source_grain.api.clone().ok_or_else(|| {
+            anyhow!(
+                "source grain {source} declares no `api:`; pin an exported \
+                 interface explicitly to offer a hook"
+            )
+        })?,
     };
 
     // Effective rights for this offer. The source grain declares its
@@ -267,10 +260,7 @@ pub async fn offer_cap(
     let target_grain = target_manifest
         .grain(&target_grain_id)
         .unwrap_or_else(|| target_manifest.primary_grain());
-    let target_has_accept = target_grain
-        .provides
-        .iter()
-        .any(|p| p.interface == "accept_cap.v1");
+    let target_has_accept = target_grain.hooks.accept_caps;
     let candidates = matching_slots(target_grain, &primary_iface);
     let chosen_slot = route_offer(
         params.slot.as_deref(),
@@ -295,20 +285,17 @@ pub async fn offer_cap(
             display_tag: Some(format!("powerbox-slot:{source}")),
             offerer_username: params.offerer_username.clone(),
             offer_label: Some(label.clone()),
+            offer_interface: Some(primary_iface.clone()),
         })?;
         // Liveness: open sessions snapshotted the old binding set at
-        // handshake time. Evict and immediately re-handshake the owner
-        // session so the grain's factory re-runs with the new binding.
-        // Best-effort — the grant is durable; a failed reopen just
-        // defers delivery to the next natural handshake.
+        // handshake time. Evict and immediately re-open the PLATFORM
+        // CHANNEL (bindings are its facts) so the grain's factory
+        // re-runs with the new set. Best-effort — the grant is
+        // durable; a failed reopen just defers delivery to the next
+        // natural handshake.
         sessions.evict_grain(&target);
-        let target_principal =
-            lookup_owner_principal(db, &target).unwrap_or_else(PrincipalKey::anonymous);
-        if let Err(e) = sessions
-            .get_or_open(&target, &target_principal, &[], &starter)
-            .await
-        {
-            tracing::warn!(target = %target, "slot bind: re-handshake: {e}");
+        if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+            tracing::warn!(target = %target, "slot bind: platform re-handshake: {e}");
         }
         tracing::info!(
             target = %target, source = %source, iface = %primary_iface, slot = %slot,
@@ -321,19 +308,17 @@ pub async fn offer_cap(
     // pulled raw — we wrap it in a caretaker below so all the
     // standard broker plumbing (audit, sever, save) applies.
     //
-    // Open (or reuse) a session to the target as its owner: the
-    // receiver-side grain processes the accept_cap call on behalf
-    // of its owner, regardless of who's offering. ensure_running
-    // happens inside get_or_open.
-    let target_principal = lookup_owner_principal(db, &target)
-        .unwrap_or_else(PrincipalKey::anonymous);
+    // Delivery rides the target's PLATFORM CHANNEL: the platform is
+    // the actor here, not a borrowed owner principal — the accept
+    // inlet is a hook, exported to the platform. ensure_running
+    // happens inside get_or_open_platform.
     let target_session = sessions
-        .get_or_open(&target, &target_principal, &[], &starter)
+        .get_or_open_platform(&target, &starter)
         .await
-        .with_context(|| format!("open owner session for target {target}"))?;
+        .with_context(|| format!("open platform channel for target {target}"))?;
     let target_accept_hook = target_session
         .get("accept_cap.v1")
-        .ok_or_else(|| anyhow!("target {target} does not provide accept_cap.v1"))?;
+        .ok_or_else(|| anyhow!("target {target} does not export accept_cap.v1"))?;
 
     // 3. Record a broker grant so the introduction shows up in the
     // audit trail and the user can revoke it later. Keyed by
@@ -356,6 +341,9 @@ pub async fn offer_cap(
         offerer_username: params.offerer_username.clone(),
         // Persist the label so replay re-delivers under the same name.
         offer_label: Some(label.clone()),
+        // Persist the vended interface so replay re-delivers WHAT WAS
+        // GRANTED (an explicitly-pinned hook offer survives wakes).
+        offer_interface: Some(primary_iface.clone()),
     })?;
 
     // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
@@ -374,6 +362,7 @@ pub async fn offer_cap(
         display_tag: Some(format!("powerbox:{source}")),
         offerer_username: params.offerer_username.clone(),
         offer_label: None,
+        offer_interface: Some(primary_iface.clone()),
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -401,7 +390,8 @@ pub async fn offer_cap(
         &cap_row,
         &primary_iface,
         &target,
-        "powerbox", // session_id placeholder for audit attribution
+        // Audit actor: the platform's powerbox flow, not a user session.
+        "platform:powerbox",
         lp,
     )
     .ok_or_else(|| anyhow!("mint_caretaker returned None for {primary_iface}"))?;
@@ -479,15 +469,10 @@ pub async fn replay_auto_offers_for_target(
     // accept_cap.v1 from its provides. If the grain doesn't
     // advertise accept_cap.v1 the replay has nothing to deliver
     // into — return Ok rather than erroring.
-    let target_principal = lookup_owner_principal(db, target)
-        .unwrap_or_else(PrincipalKey::anonymous);
-    let session = match sessions
-        .get_or_open(target, &target_principal, &[], &starter)
-        .await
-    {
+    let session = match sessions.get_or_open_platform(target, &starter).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(target = %target, "replay: open owner session: {e}");
+            tracing::warn!(target = %target, "replay: open platform channel: {e}");
             return Ok(());
         }
     };
@@ -498,30 +483,29 @@ pub async fn replay_auto_offers_for_target(
 
     for row in powerbox_rows {
         let source = row.object_id.clone();
-        // The capabilities row no longer carries an interface, so
-        // pull the primary non-acceptCap interface out of the
-        // source grain's manifest — the same default the original
-        // offer flow used.
-        let iface = match read_manifest_and_grain_for_instance(db, &source) {
-            Ok((m, gid)) => {
-                let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                let pick = g
-                    .provides
-                    .iter()
-                    .find(|p| p.interface != "accept_cap.v1")
-                    .map(|p| p.interface.clone());
-                match pick {
-                    Some(i) => i,
-                    None => {
-                        tracing::warn!(source = %source, "replay: source has no non-acceptCap interface");
-                        continue;
+        // Re-deliver WHAT WAS GRANTED: the offer path persists the
+        // vended interface on the row (offer_interface — delivery
+        // metadata, not authorization). Rows minted before that
+        // column fall back to the source grain's declared api — the
+        // same default the original offer used.
+        let iface = match row.offer_interface.clone().filter(|s| !s.is_empty()) {
+            Some(i) => i,
+            None => match read_manifest_and_grain_for_instance(db, &source) {
+                Ok((m, gid)) => {
+                    let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                    match g.api.clone() {
+                        Some(i) => i,
+                        None => {
+                            tracing::warn!(source = %source, "replay: source declares no api");
+                            continue;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!(source = %source, "replay: manifest: {e}");
-                continue;
-            }
+                Err(e) => {
+                    tracing::warn!(source = %source, "replay: manifest: {e}");
+                    continue;
+                }
+            },
         };
         let source_principal = match row.offerer_username.as_deref() {
             Some(u) if !u.is_empty() => PrincipalKey {
@@ -530,15 +514,11 @@ pub async fn replay_auto_offers_for_target(
             },
             _ => PrincipalKey::anonymous(),
         };
-        // Open the source session: replay routes the offered cap through
-        // the source grain, so it has to be running. (The receiver's
-        // first call would wake it anyway; doing it here surfaces a clear
-        // error if the source is gone.)
-        if let Err(e) = sessions
-            .get_or_open(&source, &source_principal, &[], &starter)
-            .await
-        {
-            tracing::warn!(target = %target, source = %source, "replay: open source session: {e}");
+        // Warm the source (liveness only — the caretaker's first call
+        // dials its own attributed session). Platform channel: this is
+        // the platform poking a grain awake, no borrowed principal.
+        if let Err(e) = sessions.get_or_open_platform(&source, &starter).await {
+            tracing::warn!(target = %target, source = %source, "replay: open source: {e}");
             continue;
         }
         // Label must match the original offer so the receiver dedups the

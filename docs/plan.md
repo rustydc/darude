@@ -73,8 +73,8 @@ chat app  (Basic Chat)
   pure consumer
 ```
 
-Two facts make this work. **An app can `provide` an interface, not just `require` one** —
-the enforcer is an ordinary no-secret/no-egress app whose manifest declares `provides:
+Two facts make this work. **An app can serve an interface, not just `require` one** —
+the enforcer is an ordinary no-secret/no-egress app whose manifest declares `api:
 llm.chat.v1`. And **one secret = one provider app**: a provider is the minimal
 secret-holding unit, never shared; two OpenAI keys means two provider apps with two
 disjoint compromise scopes.
@@ -277,10 +277,14 @@ does not terminate TLS — `CONNECT` is a blind tunnel. Refining `egress: true` 
 the manifest and handed to the proxy as that grain's allowlist — not new surface.
 
 Egress is thus literally a held capability: a bind-mounted socket. Don't mount it / don't
-run the proxy and the grain physically cannot reach the network. Residuals: host-level
-allowlisting only (no per-path/content DLP, no TLS interception); and **compose grains**
-keep host networking (rootless podman owns their netns), so the proxy doesn't yet cover
-them.
+run the proxy and the grain physically cannot reach the network. **Compose grains** are
+covered too: rootless podman runs inside the grain's empty netns (slirp4netns does its
+container networking in userspace against that netns, so container traffic has no route
+of its own), and containers reach the same per-grain proxy through slirp's
+host-loopback gateway (`compose-runner` pins `slirp4netns` + `allow_host_loopback` in
+containers.conf and exports the container-visible proxy address for compose-file
+interpolation). Residual: host-level allowlisting only (no per-path/content DLP, no TLS
+interception).
 
 In the MVP: chat app and enforcer get `egress: false` (empty netns); the provider gets
 `egress: true` (any host, but proxied + SSRF-filtered + audited).
@@ -391,13 +395,32 @@ CREATE TABLE secrets (
 `session_id` (who actually invoked it) — so the log can show "capability minted for A,
 invoked over B's session," which is the useful shape once delegation exists.
 
+**The attribution model, in full.** Three mechanisms cover the three kinds of actor,
+with no per-user requires delivery anywhere:
+
+- **User sessions** — a consumer acting AS a user dials the provider through a
+  per-(principal, rights) session; the provider sees the identity, the audit row's
+  `session_id` carries it.
+- **Tagged caretaker children** (`Taggable.withTag`) — a multi-user grain doing work
+  *on behalf of* a user through its own instance-level binding tags the cap per user
+  (basic-chat tags its llm cap "alice" per turn); the tagged child is its own severable
+  grant row, so per-user attribution AND per-user revocation ride the lattice itself.
+- **The platform channel** — platform work (powerbox delivery, replay, restores, spawn
+  provisioning) acts as the platform and now says so (`session_id = "platform-channel"`
+  / `"platform:powerbox"`), never wearing a borrowed owner principal.
+
 ---
 
 ## App manifest
 
 `darude.app.yaml`. `requires:` is heterogeneous — interface capabilities and platform
 capabilities (`net`) — and the manifest schema and grant UI treat all of them uniformly
-as capabilities. An app may also `provide:` an interface.
+as capabilities. A grain declares at most ONE peer-facing interface as `api:` (scalar
+by design — one offerable interface per grain is doctrine; a grain wanting two splits
+into two grains), and opts into platform mechanisms under `hooks:` (semantic flags —
+`accept_caps` for the powerbox delivery inlet, `restore` for durable-cap wake rebuild;
+the platform owns the mapping to wire interfaces, so manifests never name
+`accept_cap.v1`/`restorable.v1`).
 
 ```yaml
 id: llm-enforcer
@@ -416,9 +439,8 @@ storage:
   sqlite:
     migrations: migrations/
 
-provides:
-  - interface: llm.chat.v1
-    rights: [complete]
+api: llm.chat.v1
+rights: [complete]
 
 requires:
   llm:
@@ -446,14 +468,24 @@ capability.
 
 ### Publish a service — not an RPC
 
-`provides:` is static, declared in the manifest, known at install. An app never calls
-"publish." The only runtime interaction is the **bootstrap handshake** at session start,
-which is bidirectional:
+The served surface (`api:` + `hooks:`) is static, declared in the manifest, known at
+install. An app never calls "publish." The runtime interaction is split across two
+channels with different lifecycles:
 
 ```text
-session start (Cap'n Web bootstrap interface):
-  platform -> app : { logical_name -> caretaker }   for each `requires:`
-  app -> platform : { interface -> impl_object }     for each `provides:`
+PLATFORM CHANNEL (one per process boot; principal-less; the actor is the platform):
+  platform -> app : { logical_name -> caretaker }   for each `requires:`,
+                    plus re-vended durable held caps (restored)
+  app -> platform : { interface -> impl_object }     for the api + each hook
+  completing it (with every declared export present) IS readiness;
+  platform work — powerbox delivery into the accept hook, restores,
+  spawn provisioning — rides this channel, never a borrowed user principal
+
+USER SESSIONS (per principal+rights; ephemeral; many):
+  platform -> app : principal + rights only
+  app -> platform : the rights-filtered provides view
+  the attribution vehicle for consuming a grain — cheap, never a
+  delivery vehicle
 ```
 
 The asymmetry preserves the floor. On the *requires* side the app receives a caretaker
@@ -510,7 +542,7 @@ control DB).
 
 A provided service is not callable the instant the platform mints a caretaker to it — it
 is callable once the providing process is up *and has completed its handshake* (exported
-its `provides:` object). Caretakers to a provided service must therefore be **readiness-
+its api object). Caretakers to a provided service must therefore be **readiness-
 gated**: queue or error cleanly until the provider has exported. For the MVP chain this
 means dependency-ordered startup (provider, then enforcer, then chat) or lazy/retrying
 caretakers. This is part of the app-supervisor open item.

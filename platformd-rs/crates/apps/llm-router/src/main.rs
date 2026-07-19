@@ -221,35 +221,47 @@ fn main() -> Result<()> {
         let catalog: Rc<RefCell<Catalog>> = Rc::new(RefCell::new(Catalog::default()));
         let built_for: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
 
+        // Upstream bindings are INSTANCE facts, delivered on the
+        // platform channel (which re-handshakes on slot rebinds);
+        // user sessions build their Router view from this cache.
+        let cached: Rc<RefCell<HashMap<String, llm_chat_v1::Client>>> =
+            Rc::new(RefCell::new(HashMap::new()));
         let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |ctx: SessionContext| {
             let catalog = catalog.clone();
             let built_for = built_for.clone();
+            let cached = cached.clone();
             Box::pin(async move {
                 let mut requires = ctx.requires;
                 // Every cap bound under any logical name is a provider,
                 // keyed by its binding label. (The manifest declares one
                 // `providers:` slot; reading every logical keeps a
                 // package that wires distinct singular names working.)
+                // Each platform handshake's set is COMPLETE — replace
+                // the cache, never merge.
                 let logicals: Vec<String> =
                     requires.logical_names().map(|s| s.to_string()).collect();
-                let mut upstreams: HashMap<String, llm_chat_v1::Client> = HashMap::new();
-                for logical in &logicals {
-                    for (label, client) in requires.take_all::<llm_chat_v1::Client>(logical) {
-                        // Label collisions (two offers labeled the same)
-                        // get a numeric suffix rather than shadowing.
-                        let mut key = label.clone();
-                        let mut n = 2;
-                        while upstreams.contains_key(&key) {
-                            key = format!("{label}-{n}");
-                            n += 1;
+                if !logicals.is_empty() {
+                    let mut fresh: HashMap<String, llm_chat_v1::Client> = HashMap::new();
+                    for logical in &logicals {
+                        for (label, client) in requires.take_all::<llm_chat_v1::Client>(logical) {
+                            // Label collisions (two offers labeled the same)
+                            // get a numeric suffix rather than shadowing.
+                            let mut key = label.clone();
+                            let mut n = 2;
+                            while fresh.contains_key(&key) {
+                                key = format!("{label}-{n}");
+                                n += 1;
+                            }
+                            fresh.insert(key, client);
                         }
-                        upstreams.insert(key, client);
                     }
+                    *cached.borrow_mut() = fresh;
                 }
+                let upstreams: HashMap<String, llm_chat_v1::Client> = cached.borrow().clone();
                 let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
                 ordered.sort(); // deterministic default
                 if upstreams.is_empty() {
-                    return Err(anyhow::anyhow!("router: no llm.chat.v1 upstreams in requires"));
+                    return Err(anyhow::anyhow!("router: no llm.chat.v1 upstreams bound yet"));
                 }
 
                 // (Re)build the shared catalog when the binding set

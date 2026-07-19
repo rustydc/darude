@@ -28,10 +28,12 @@ use capnp_rpc::{local, pry};
 use darude_broker::{Broker, CapabilityRow, Db};
 use darude_runtime::introspect::{dynamic_call, SchemaCache, Value};
 use darude_wire::schedule_v1_capnp::deliver;
-use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
+use darude_wire::trigger_v1_capnp::trigger;
+
+use darude_runtime::now_millis;
 
 use super::lazy_provider::{InstanceStarter, LazyProvider};
-use super::session_pool::{PrincipalKey, SessionPool};
+use super::session_pool::SessionPool;
 
 /// Restore a saved-Trigger token to a live, caretaker-wrapped cap, or
 /// None if the token is unknown, its parent grant is severed, or the
@@ -51,8 +53,7 @@ pub async fn restore_for_fire(
     let Some(row) = broker.restore_sturdy_ref_privileged(token)? else {
         return Ok(None);
     };
-    let owner_principal = lookup_owner_principal(db, &row.provider_id)
-        .unwrap_or_else(PrincipalKey::anonymous);
+    let owner_principal = super::offer::owner_principal_for(db, &row.provider_id);
     let lp = match &row.object_id {
         Some(b64) => {
             let object_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -90,6 +91,7 @@ pub async fn restore_for_fire(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -294,16 +296,6 @@ pub async fn fire_durable(
             deliver(token, &values, db, broker, sessions, starter).await
         }
     }
-}
-
-/// Current epoch millis. Mirrors `schedule::now_millis` / the broker's
-/// `chrono_millis`; duplicated to keep those modules' surfaces unchanged.
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// The trigger.v1 `Trigger` interface id, for routing a `trigger()` call
@@ -776,6 +768,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let t1 = broker
@@ -998,6 +991,7 @@ mod tests {
                     display_tag: None,
                     offerer_username: None,
                     offer_label: None,
+                    offer_interface: None,
                 })
                 .unwrap();
             let obj_b64 =
@@ -1027,16 +1021,4 @@ mod tests {
                 "the grain's Trigger must receive the coalesced payload");
         });
     }
-}
-
-/// Resolve the owner principal for the grain that owns a token's target.
-/// Mirrors offer.rs's same-named helper; duplicated rather than made pub
-/// to keep the offer module's surface unchanged.
-fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
-    let owner_id = crate::owners::get_owner(db, instance_id).ok().flatten()?;
-    let user = crate::users::get_user_by_id(db, &owner_id).ok().flatten()?;
-    Some(PrincipalKey {
-        username: user.handle,
-        display_name: user.display_name,
-    })
 }

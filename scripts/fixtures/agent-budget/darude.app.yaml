@@ -20,8 +20,7 @@ grains:
       type: command
       command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
 
   - id: enforcer
     name: "budget-test (enforcer)"
@@ -32,8 +31,7 @@ grains:
       archive: "enforcer.tar"
       command: ["/llm-enforcer"]
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       llm:
         interface: llm.chat.v1
@@ -52,9 +50,8 @@ grains:
       - path: /
         type: http
     rights: [edit, view]
-    provides:
-      - interface: accept_cap.v1
-      - interface: subagent.v1
+    api: subagent.v1
+    hooks: { accept_caps: true }
     requires:
       llm:
         interface: llm.chat.v1

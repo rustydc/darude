@@ -69,7 +69,11 @@ First-party grains (`platformd-rs/crates/apps/`):
   a `subagent_spawn` tool spawns a sibling chat grain whose entire
   authority — the llm backend plus whichever tools the model selects —
   is delegated at spawn time as fresh, severable broker grants chained
-  under the parent's own (`docs/subagents.md`).
+  under the parent's own. Spawning with `keep: true` makes the child
+  **long-lived**: it stays in the parent's stash as a `<name>_run`
+  tool for follow-up tasks (with per-thread context, attachments, and
+  a hold that survives hibernation on both ends) until its grant is
+  severed (`docs/subagents.md`).
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK. Doubles as the
   subagent body: it provides `subagent.v1` (`run(task)` over capnp), so
@@ -410,10 +414,14 @@ gVisor is *not* VM-grade isolation, and:
   rejects bare IP-literal targets unless explicitly allowlisted, and
   audits every connection next to capability calls. It does **not**
   terminate TLS — a `CONNECT` is a blind tunnel, so the platform sees the
-  host but never plaintext prompts or keys. Residuals: host-level
-  allowlisting only (no per-path/content DLP); and **compose grains**
-  (immich) still keep host networking — rootless podman owns their netns
-  — so the proxy doesn't yet cover them.
+  host but never plaintext prompts or keys. **Compose grains** are proxied
+  too: rootless podman runs inside the grain's empty netns (slirp4netns
+  does container networking in userspace against it, so containers have
+  no route of their own), and containers reach the same per-grain proxy
+  through slirp's host-loopback gateway — the compose-runner pins the
+  network backend and exports the container-visible proxy address for
+  compose-file interpolation. Residual: host-level allowlisting only (no
+  per-path/content DLP).
 - **Secrets are plaintext at rest** in the grain that holds them. An API
   key lives only in its provider grain's private state dir (a plaintext
   `openai_key` file), bind-mounted into that grain's sandbox and reachable

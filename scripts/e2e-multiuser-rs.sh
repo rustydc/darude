@@ -82,7 +82,7 @@ REPLY=$(curl -s -b "$ACOOK" -X POST -H 'content-type: application/json' \
   "${ACHAT_URL}api/conversations/c1/send")
 # Multi-user: alice's turn is prefixed with her display name ("Alice")
 # before it reaches the model (and the fake echo).
-echo "$REPLY" | grep -q "fake-echo: Alice: hi" || { echo "FAIL: chain"; echo "$REPLY"; exit 1; }
+echo "$REPLY" | grep -q "fake-agent: Alice: hi" || { echo "FAIL: chain"; echo "$REPLY"; exit 1; }
 echo "PASS: chain chat → enforcer → provider delivered a reply"
 
 # alice creates bob.

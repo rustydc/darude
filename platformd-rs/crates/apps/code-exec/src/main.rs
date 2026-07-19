@@ -937,24 +937,28 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Each session gets its own CodeExec impl with a freshly
-        // populated static-caps list. The `web` cap comes off the
-        // session's requires already principal-bound, so scripts
-        // that touch `web` attribute back to the calling user.
+        // populated static-caps list. The `web` binding is an
+        // INSTANCE fact delivered on the platform channel; user
+        // sessions read it from this cache.
+        let web_cell: Rc<RefCell<Option<web_fetch_v1::Client>>> = Rc::new(RefCell::new(None));
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
+                let web_cell = web_cell.clone();
                 Box::pin(async move {
+                    if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
+                        *web_cell.borrow_mut() = Some(web);
+                    }
                     let static_caps: Rc<RefCell<Vec<StaticCap>>> =
                         Rc::new(RefCell::new(Vec::new()));
-                    if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
+                    if let Some(web) = web_cell.borrow().as_ref() {
                         static_caps.borrow_mut().push(StaticCap {
                             monty_name: "web".into(),
                             interface: "web.fetch.v1".into(),
-                            hook: web.into_client_hook(),
+                            hook: web.clone().into_client_hook(),
                         });
-                    } else {
+                    } else if !ctx.is_platform {
                         tracing::warn!(
-                            "code-exec: session for `{}` has no `web` cap — scripts that touch `web` will error",
-                            ctx.principal.username
+                            "code-exec: no `web` binding yet — scripts that touch `web` will error"
                         );
                     }
                     // Any other tool the script needs (grist, etc.) comes in

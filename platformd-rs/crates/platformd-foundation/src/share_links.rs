@@ -99,6 +99,7 @@ pub fn create_share_link(
         display_tag: opts.display_tag.clone(),
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })?;
     broker.db().with(|c| -> Result<()> {
         c.execute(
@@ -207,6 +208,7 @@ pub fn redeem_share_token(broker: &Broker, token: &str, user_id: &str) -> Result
             display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })?;
         broker.db().with(|c| -> Result<()> {
             c.execute(

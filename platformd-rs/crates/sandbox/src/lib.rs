@@ -21,11 +21,15 @@ pub struct SandboxSpec {
     /// from inside an otherwise-empty network namespace.
     pub egress: bool,
     /// Put the grain in a fresh, empty network namespace (lo only, no
-    /// route out). True for every grain except those that manage their
-    /// own host networking (compose grains with egress, where podman
-    /// owns the netns). A no-egress grain and a proxied-egress grain are
-    /// identical at the bwrap layer — both empty — the difference is
-    /// purely whether platformd runs a proxy and injects the bridge.
+    /// route out). The supervisor sets this for every grain — compose
+    /// included: rootless podman runs inside the empty netns and
+    /// slirp4netns does container networking in userspace against it,
+    /// so container traffic is confined exactly like the grain's own.
+    /// A no-egress grain and a proxied-egress grain are identical at
+    /// the bwrap layer — both empty — the difference is purely whether
+    /// platformd runs a proxy and injects the bridge. (The field stays
+    /// so tests can pin both shapes; nothing sets it false in
+    /// production anymore.)
     pub unshare_net: bool,
     pub env: Vec<(String, String)>,
     pub extra_readonly_binds: Vec<PathBuf>,
@@ -672,14 +676,21 @@ mod tests {
     }
 
     #[test]
-    fn host_egress_keeps_net() {
-        // Only grains that manage their own host networking (compose
-        // with egress) skip the netns.
+    fn compose_egress_is_proxied_not_host() {
+        // A compose grain with egress is confined like any proxied
+        // grain: empty netns (+ CAP_NET_ADMIN so the injected bridge
+        // can bring `lo` up), TLS roots bound for the tools that
+        // verify through the proxy's CONNECT tunnel — and NO userns
+        // of bwrap's own (podman unshare owns it).
         let mut s = base_spec();
+        s.compose = true;
         s.egress = true;
-        s.unshare_net = false;
-        let argv = build_bwrap_argv(&s).unwrap();
-        assert!(!argv.iter().any(|a| a == "--unshare-net"));
+        s.unshare_net = true;
+        let joined = build_bwrap_argv(&s).unwrap().join(" ");
+        assert!(joined.contains("--unshare-net"));
+        assert!(joined.contains("--cap-add CAP_NET_ADMIN"));
+        assert!(joined.contains("--ro-bind-try /etc/ssl /etc/ssl"));
+        assert!(!joined.contains("--unshare-user"));
     }
 
     #[test]

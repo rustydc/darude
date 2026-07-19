@@ -126,11 +126,134 @@ mints the spawned instance's ownership cap with the grain's declared
 rights (not empty), so a spawned provider's cap is re-delegatable into
 a consumer's typed slot exactly like a launch-wired one.
 
+## Long-lived children (keep + re-drive)
+
+**Status:** implemented (`scripts/e2e-subagent-keep-rs.sh`). By
+default `subagent_mgr.spawn` stays one round trip (spawn → run →
+answer; the child instance persists for audit but the parent keeps no
+handle). Pass `keep: true` and the child becomes a **persistent,
+assignable worker**:
+
+- After the spawn call returns, the parent's stash holds the child's
+  `subagent.v1` cap under the child's `name`, so the model has a
+  `<name>_run` tool for follow-up tasks. No new mechanism: `spawn.v1`
+  gained a `keep` flag, and the platform honors it by running the
+  ordinary powerbox offer *back at the spawner* — a durable
+  `powerbox:<child>` broker row, parented under the spawner's
+  ownership row, delivered through the spawner's `accept_cap.v1`.
+- Durability on both ends is the existing machinery. The parent's
+  replay-on-ready re-delivers the row into its stash on every wake;
+  the caretaker's LazyProvider dials (and wakes) the child on every
+  call. The keep e2e proves the hold across a full platformd restart.
+- **Re-drive keeps context.** `subagent.v1.run` gained
+  `conversationId` (in and out): empty starts a fresh thread in the
+  child (one run = one thread in its UI, as before); passing a prior
+  run's id appends the task to that thread, so the child sees its
+  earlier work. An unknown id fails loudly rather than silently
+  forking.
+- **Blobs travel.** `run` and `spawn` both take `blobs :List(Blob)`
+  (the model passes `blob://` refs it holds; the loop resolves them at
+  the boundary, docs/blobs.md) and they land as ordinary attachments
+  on the child's task turn — size/type-policed by the same validation
+  as composer uploads.
+- **Sever is the leash.** The keep row chains under the ownership row,
+  which chains under the parent's spawn authority — severing any of
+  them cuts the re-drive path with a clean revocation error while the
+  parent's own tools keep working. `keep` requires a non-empty `name`
+  (it's the tool handle) and a spawner grain that provides
+  `accept_cap.v1`; both are validated before the child exists.
+
+One shared fix rode along: the powerbox default-interface pick (initial
+offer *and* replay) now skips `restorable.v1` in addition to
+`accept_cap.v1`, so offering a chat grain yields `subagent.v1` — the
+drive surface — instead of the platform's wake-rebuild hook.
+
+## Async runs (start + done trigger)
+
+**Status:** implemented (`scripts/e2e-subagent-async-rs.sh`).
+`subagent.v1` gained `start()` — the detached sibling of `run()` and
+the reference implementation of the **detachable operation** shape
+(docs/tool-calling-conventions.md):
+
+```capnp
+start @1 (task, model, conversationId, blobs, done :Trigger)
+      -> (runId :Text, conversationId :Text);
+```
+
+- The parent's model mints a durable callback with its existing
+  `self_notify` tool (`notifyMe(memo, wake) -> Trigger`) and passes it
+  as `done` — a cap-ref tool argument, the same inbox pattern every
+  watch source uses. No new parent-side machinery at all.
+- The child `save()`s the trigger **before accepting the task**. A
+  trigger whose save fails fails the whole call: a detached run whose
+  completion ping can't outlive a nap is silent loss, not a degraded
+  mode. The task turn (and its conversation, when fresh) is committed
+  before `start()` returns, so the returned `conversationId` is
+  immediately valid for watching the child's UI or a follow-up run.
+- On completion the child fires `done` with
+  `{runId, conversationId, ok, result|error}` (result bounded — the
+  child's transcript is the full record). The fire routes through the
+  platform's saved-cap delivery: restore dials the *parent's*
+  `restorable.v1`, rebuilds its SelfTrigger, and re-enters the chat.
+  Because a trigger-fired turn is unattended by definition, the
+  owner's phone hears about it via the existing notify path.
+- Both grains can hibernate mid-run and the completion still lands:
+  `save()` flips the platform-side wrapper to durable routing (the
+  captured-save flip, docs/durable-held-caps.md), and three platform
+  fixes rode along to make the long-run case real — vat bookkeeping on
+  captured saves (the membrane now tracks which vat a captured cap
+  actually points into across nested crossings, so the sturdy ref
+  restores against the grain that HOSTS the trigger — the parent — not
+  whatever grain the wrapping caretaker fronted), a subject-side busy
+  mark so a grain
+  awaiting its own outbound calls isn't hibernated mid-task, and a
+  busy-skip in user-session eviction so live caps vended into a
+  working grain's session aren't cut from under it.
+
+## Surfacing children to their humans (derived access)
+
+**Status:** implemented (`scripts/e2e-subagent-surface-rs.sh`).
+Spawned grains are **grain-held**: the ownership row's subject is the
+spawning grain, and no user ever gets a capability row on the child.
+Humans reach them anyway, by one rule evaluated live at each request:
+
+> **Whoever can reach a grain can reach everything it spawned.**
+
+`check_app_access_full` (and the shell's instance listing) fall back
+to walking `app_instances.parent_id` upward; the nearest ancestor the
+user holds a live grant on supplies the access — its **rights** (a
+view-only collaborator on the chat is view-only in every child), its
+**cap id** (onward shares of a child chain under — and sever with —
+the user's own parent access), and its share tag. No rows are minted,
+so nothing can drift: severing or attenuating the parent grant
+re-shapes the whole subtree view at the next request, with per-child
+bookkeeping structurally impossible to get wrong. It also means a
+parent grain can never hide children from the human above it — an
+anti-confinement guarantee, not a courtesy.
+
+Two deliberate consequences, written down so nobody rediscovers them:
+
+- **`app_instances.parent_id` is an authorization input now**, not
+  just the shell's nesting hint. It is platform-written
+  (`create_instance`, from the spawner id) and never grain-settable;
+  unit tests pin the walk's cycle/tombstone behavior.
+- **A severed child stays auditable.** The walk keys on the *user's*
+  ancestor access, not the child's (possibly severed) ownership row —
+  so after the kill switch, the child's caps are dead but its
+  transcript is still readable. Post-mortem beats amnesia.
+
+This is HTTP/shell-surface derivation only; the capnp membrane is
+untouched — grains still reach nothing they weren't handed.
+
 ## Deferred
 
-- **Long-lived children / re-drive.** `subagent_mgr.spawn` is one
-  round trip (spawn → run → answer); the child instance persists and
-  its `subagent.v1` cap could be stashed for follow-up `run()`s, but
-  the manager doesn't keep it yet.
 - **Per-method attenuation.** Rights stay grain-level; each tool being
   its own grain makes that adequate today.
+- **Progress pings mid-run.** start() fires `done` once, at the end.
+  A long child that should stream progress wants either periodic fires
+  on the same trigger (the payload shape allows it) or a second
+  `progress` trigger; neither is wired.
+- **Private children.** The derivation rule makes "a grain with
+  children its accessors can't see" impossible by construction. If a
+  hide-from-collaborators story is ever wanted, it needs a different
+  mechanism (UI-level hiding, not authorization).

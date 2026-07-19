@@ -28,9 +28,9 @@
 // works, nothing persists across restart — i.e. exactly the old
 // behavior.
 
+use darude_runtime::now_millis;
 use std::cell::RefCell;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -154,11 +154,13 @@ impl Store {
         )?;
         // Migrate older databases: `author` (message attribution for the
         // multi-user thread), `author_id` (the author's opaque user id,
-        // for avatar display), and `attachments` (base64 image/PDF
-        // payloads, as a JSON array) were added after the initial schema.
-        // `CREATE TABLE IF NOT EXISTS` won't add them, so ALTER and ignore
-        // the "duplicate column" error on dbs that already have them.
-        for col in ["author", "author_id", "attachments"] {
+        // for avatar display), `attachments` (base64 image/PDF
+        // payloads, as a JSON array), and `model` (the provider-reported
+        // model on assistant replies) were added after the initial
+        // schema. `CREATE TABLE IF NOT EXISTS` won't add them, so ALTER
+        // and ignore the "duplicate column" error on dbs that already
+        // have them.
+        for col in ["author", "author_id", "attachments", "model"] {
             if let Err(e) = conn.execute(
                 &format!("ALTER TABLE messages ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
                 [],
@@ -310,8 +312,8 @@ impl Store {
         };
         self.conn.borrow().execute(
             "INSERT OR REPLACE INTO messages
-               (user_id, conversation_id, idx, role, content, author, author_id, attachments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (user_id, conversation_id, idx, role, content, author, author_id, attachments, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 user_id,
                 conv_id,
@@ -320,7 +322,8 @@ impl Store {
                 m.content,
                 m.author,
                 m.author_id,
-                attachments
+                attachments,
+                m.model
             ],
         )?;
         Ok(())
@@ -530,7 +533,7 @@ fn load_messages(
     conv_id: &str,
 ) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, author, author_id, attachments FROM messages
+        "SELECT role, content, author, author_id, attachments, model FROM messages
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map(params![user_id, conv_id], |r| {
@@ -541,6 +544,7 @@ fn load_messages(
             attachments: serde_json::from_str(&attachments).unwrap_or_default(),
             author: r.get(2)?,
             author_id: r.get(3)?,
+            model: r.get(5)?,
         })
     })?;
     rows.collect()
@@ -572,10 +576,6 @@ fn latest_summary(
 /// 0, which only affects list ordering, never correctness.
 fn seq_of(id: &str) -> i64 {
     id.trim_start_matches('c').parse().unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

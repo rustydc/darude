@@ -81,8 +81,7 @@ routes:
 # header path the browser uses) and calls /api/* as the principal. The grant's
 # rights select the read/write split — a read-only cap rejects createDocument /
 # updateDocument in the bridge.
-provides:
-  - interface: outline.v1
+api: outline.v1
 
 # permission strings the share dialog can attach to share-link rights. The proxy
 # plugin maps these onto Outline roles: owner -> Admin, edit -> Member,

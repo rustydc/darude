@@ -1338,7 +1338,7 @@ async fn route_api_apps_list(
             // chat/tool grains) are hidden from the shell's Apps tab;
             // still listed here so tests + the API can launch them.
             "hidden": manifest.hidden,
-            "provides": primary.provides.iter().map(|p| &p.interface).collect::<Vec<_>>(),
+            "provides": primary.exports(),
             "requires": requires,
             // First-run config fields — the shell renders a form for
             // these before launch (secret fields as password inputs).
@@ -1412,7 +1412,7 @@ fn launched_response(
                 && l.instance
                     .manifest
                     .grain(&l.grain_id)
-                    .map(|g| g.provides.iter().any(|p| p.interface == "accept_cap.v1"))
+                    .map(|g| g.hooks.accept_caps)
                     .unwrap_or(false)
         })
         .or_else(|| launched.iter().find(|l| l.instance.route_host.is_some()))
@@ -2484,6 +2484,7 @@ async fn route_share_instance(
         display_tag: body.tag.clone(),
         offerer_username: Some(offerer_handle),
         offer_label: None,
+        offer_interface: None,
     }) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2785,7 +2786,7 @@ async fn route_api_service_account_bind(
         .ok()
         .map(|(manifest, grain_id)| {
             let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
-            grain.provides.iter().any(|p| p.interface == "accept_cap.v1")
+            grain.hooks.accept_caps
                 || grain.requires.iter().any(|(_, r)| {
                     matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
                 })
@@ -3645,7 +3646,7 @@ async fn route_api_powerbox_request_approve(
         .ok()
         .map(|(m, gid)| {
             m.grain(&gid)
-                .map(|g| g.provides.iter().any(|p| p.interface == req.interface))
+                .map(|g| g.exports().iter().any(|e| *e == req.interface))
                 .unwrap_or(false)
         })
         .unwrap_or(false);
@@ -4789,7 +4790,7 @@ mod tests {
     const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
         runtime: { type: command, command: [/bin/true] }\n\
         rights: [read, write]\n\
-        provides:\n  - interface: forge.v1\n";
+        api: forge.v1\n";
 
     /// An agent-share delivery attenuates to the share's rights ∩ the
     /// grain's declared rights (now one vocabulary). None only when the
@@ -4818,7 +4819,7 @@ mod tests {
             "prov",
             "id: p\nname: P\nversion: '0'\n\
              runtime: { type: command, command: [/bin/true] }\n\
-             provides:\n  - interface: llm.chat.v1\n",
+             api: llm.chat.v1\n",
         );
         assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);
     }
@@ -4862,6 +4863,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: Some("alice".into()),
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
 

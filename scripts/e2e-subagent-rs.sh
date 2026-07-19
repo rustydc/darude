@@ -40,38 +40,9 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$COOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
-
-for i in $(seq 1 30); do
-  sleep 1
-  if curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1; then
-    break
-  fi
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token in log"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created via /setup"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+e2e_reset "$COOKIES"
+start_platformd
+e2e_setup_admin "$COOKIES"
 
 # --- launch: fake llm → parent chat, plus two cap-echo tool grains --
 FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT")
@@ -84,14 +55,7 @@ EXTRA_ID=$(launch_app "$COOKIES" "$PORT" cap-echo extra-tool)
 [ -n "$EXTRA_ID" ] || { echo "FAIL: couldn't launch second cap-echo"; tail -50 "$LOG"; exit 1; }
 echo "PASS: launched llm-fake + chat + two cap-echo tools"
 
-READY=0
-for i in $(seq 1 45); do
-  sleep 1
-  READY=$(api "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" = "4" ] && break
-done
-[ "$READY" = "4" ] || { echo "FAIL: only $READY/4 ready"; tail -60 "$LOG"; exit 1; }
+e2e_wait_ready 4
 echo "PASS: all four instances ready"
 
 # Offer both tools into the parent chat's stash (handles: echo, extra).
@@ -105,21 +69,8 @@ api -X POST -H 'content-type: application/json' \
   || { echo "FAIL: offer extra"; exit 1; }
 echo "PASS: offered echo + extra into the parent chat"
 
-# One chat turn. The first line dodges the multi-user "Name: " prefix
-# (it only decorates line one); the !tool directives on later lines
-# reach llm-fake verbatim. The subagent task itself embeds a directive
-# for the CHILD's fake model: call the delegated echo tool.
-send_turn() {
-  local content="$1"
-  python3 - "$content" <<'EOF' > /tmp/darude-subagent-body.json
-import json, sys
-print(json.dumps({"content": sys.argv[1]}))
-EOF
-  api -X POST -H 'content-type: application/json' \
-    --data @/tmp/darude-subagent-body.json \
-    "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send"
-}
-
+# The subagent task below embeds a directive for the CHILD's fake
+# model: call the delegated echo tool.
 TASK='hello child
 !tool echo_ping {"msg": "storm"}'
 SPAWN_ARGS=$(python3 - "$TASK" <<'EOF'

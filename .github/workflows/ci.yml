@@ -192,6 +192,23 @@ jobs:
       # while the parent keeps working. Path-routed.
       - name: e2e — per-child subagent budgets
         run: bash scripts/e2e-subagent-budget-rs.sh
+      # Long-lived subagents: spawn(keep) stashes the child as a durable
+      # `<name>_run` tool, re-drive + conversation continuation + blobs,
+      # the hold surviving a platformd restart, and a clean sever.
+      - name: e2e — long-lived subagents (keep + re-drive)
+        run: bash scripts/e2e-subagent-keep-rs.sh
+      # Async subagents: subagent.v1 start() + a durable done Trigger —
+      # detached completion delivered through the platform's saved-cap
+      # restore path, params-direction host/holder bookkeeping, and a
+      # loud refusal of a non-durable callback.
+      - name: e2e — async subagents (start + done trigger)
+        run: bash scripts/e2e-subagent-async-rs.sh
+      # Spawned-children surfacing: derived ancestor-walk access — a
+      # non-admin owner sees and opens spawned children, a view-only
+      # share of the parent yields a view-only child, severs blank the
+      # subtree, and a severed child's transcript stays auditable.
+      - name: e2e — spawned-children surfacing (derived access)
+        run: bash scripts/e2e-subagent-surface-rs.sh
       # The agent-coding workspace story (agent principal + forgejo +
       # workspace + attenuated reviewer delegation). Self-skips here: the
       # forgejo/workspace image artifacts aren't staged in this job (they

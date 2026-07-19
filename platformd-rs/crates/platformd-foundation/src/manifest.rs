@@ -2,15 +2,16 @@
 // extended for multi-grain packages.
 //
 // A package declares a list of `grains`, each its own sandboxed
-// process with its own runtime/provides/requires/routes/hibernate.
+// process with its own runtime/api/hooks/requires/routes/hibernate.
 // `auto_start: true` grains are instantiated at install; the rest are
 // templates, only brought to life via the Spawn cap. Intra-package
 // wiring uses `requires: { x: { interface: ..., from: <sibling-id> } }`.
 //
-// Backward compat: a "flat" manifest (top-level runtime/provides/etc,
+// Backward compat: a "flat" manifest (top-level runtime/api/etc,
 // no `grains:` list) is auto-promoted to a single grain with id
-// "main" and auto_start: true. Every pre-multigrain manifest keeps
-// working unchanged.
+// "main" and auto_start: true. (The pre-`api:` `provides:` shape is
+// NOT accepted — it fails with a pointer at the new fields; all
+// manifests are in-repo, swept in one commit.)
 
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -90,7 +91,14 @@ pub struct GrainConfig {
     pub auto_start: bool,
     pub runtime: RuntimeSpec,
     pub routes: Vec<HttpRoute>,
-    pub provides: Vec<ProvidesEntry>,
+    /// THE interface an offer of this grain delivers — the grain's one
+    /// peer-facing API (`api:` in the manifest). Scalar by design: one
+    /// offerable interface per grain is doctrine (a grain wanting two
+    /// splits into two grains — independent grant, sever, and audit
+    /// per surface). None = not offerable (plumbing- or UI-only).
+    pub api: Option<String>,
+    /// Platform mechanisms this grain exports (see `Hooks`).
+    pub hooks: Hooks,
     pub requires: BTreeMap<String, Requirement>,
     /// The grain's authority vocabulary — the ONE list of rights the
     /// share dialog offers, that flows to `ctx.rights` at the handshake
@@ -300,9 +308,32 @@ pub struct HttpRoute {
     pub require: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ProvidesEntry {
-    pub interface: String,
+/// Wire interface behind `hooks.accept_caps` — the powerbox delivery
+/// inlet. The platform owns this mapping; manifests never name it.
+pub const ACCEPT_CAP_IFACE: &str = "accept_cap.v1";
+/// Wire interface behind `hooks.restore` — the durable-cap
+/// wake-rebuild hook (docs/durable-held-caps.md).
+pub const RESTORABLE_IFACE: &str = "restorable.v1";
+
+/// Platform mechanisms a grain exports for the PLATFORM to call —
+/// never offered to peers, never in the powerbox. Declared as
+/// semantic opt-ins ("what the app does"); the platform owns the
+/// mapping to wire interfaces, so a future v2 of an inlet is a
+/// platform change, not a 25-manifest sweep. Unknown keys are a hard
+/// parse error (deny_unknown_fields): a typo'd hook must fail at
+/// install, not silently not-export.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
+    /// Exports `accept_cap.v1`: caps offered to this grain (powerbox,
+    /// spawn-time stash grants, replay-on-ready) land in its stash.
+    /// Makes the grain a valid offer target.
+    #[serde(default)]
+    pub accept_caps: bool,
+    /// Exports `restorable.v1`: the platform can rebuild this grain's
+    /// durable sub-objects on wake.
+    #[serde(default)]
+    pub restore: bool,
 }
 
 /// `offer_to:` destination. The bare-string form (`offer_to: chat`)
@@ -382,7 +413,13 @@ struct RawManifest {
     #[serde(default)]
     routes: Vec<HttpRoute>,
     #[serde(default)]
-    provides: Vec<ProvidesEntry>,
+    api: Option<String>,
+    #[serde(default)]
+    hooks: Option<Hooks>,
+    /// Legacy shape, kept only to reject it with a pointer at the new
+    /// fields instead of a silent ignore.
+    #[serde(default)]
+    provides: Option<serde_yaml::Value>,
     #[serde(default)]
     rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
@@ -410,7 +447,11 @@ struct RawGrain {
     #[serde(default)]
     routes: Vec<HttpRoute>,
     #[serde(default)]
-    provides: Vec<ProvidesEntry>,
+    api: Option<String>,
+    #[serde(default)]
+    hooks: Option<Hooks>,
+    #[serde(default)]
+    provides: Option<serde_yaml::Value>,
     #[serde(default)]
     rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
@@ -422,6 +463,38 @@ struct RawGrain {
     caps: Vec<String>,
     #[serde(default)]
     ready_secs: Option<u64>,
+}
+
+/// Validate a grain's `api:` declaration (and reject the retired
+/// `provides:` shape with a pointer at the replacement). The api is
+/// the grain's ONE peer-facing interface; platform mechanisms are
+/// `hooks:`, and naming their wire interfaces here is an error — the
+/// platform owns that mapping.
+fn validate_api(
+    grain_id: &str,
+    legacy_provides: Option<&serde_yaml::Value>,
+    api: Option<String>,
+) -> Result<Option<String>> {
+    if legacy_provides.is_some() {
+        return Err(anyhow!(
+            "manifest: grain `{grain_id}` uses `provides:` — that shape is gone. \
+             Declare the grain's single offerable interface as `api: <interface>` \
+             and platform mechanisms under `hooks:` (accept_caps: true / \
+             restore: true)"
+        ));
+    }
+    if let Some(a) = &api {
+        if a.trim().is_empty() {
+            return Err(anyhow!("manifest: grain `{grain_id}` has an empty `api:`"));
+        }
+        if a == ACCEPT_CAP_IFACE || a == RESTORABLE_IFACE {
+            return Err(anyhow!(
+                "manifest: grain `{grain_id}` declares `api: {a}` — that's a \
+                 platform mechanism; opt in under `hooks:` instead"
+            ));
+        }
+    }
+    Ok(api)
 }
 
 pub fn parse(raw: &str) -> Result<Manifest> {
@@ -443,13 +516,15 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     .get(i)
                     .ok_or_else(|| anyhow!("manifest: grain index {i} missing"))?;
                 let requires = decode_requires(grain_yaml.get("requires"))?;
+                let api = validate_api(&rg.id, rg.provides.as_ref(), rg.api.clone())?;
                 out.push(GrainConfig {
                     id: rg.id.clone(),
                     name: rg.name.clone(),
                     auto_start: rg.auto_start,
                     runtime: rg.runtime.clone(),
                     routes: rg.routes.clone(),
-                    provides: rg.provides.clone(),
+                    api,
+                    hooks: rg.hooks.clone().unwrap_or_default(),
                     requires,
                     rights: rg.rights.clone(),
                     hibernate: rg.hibernate.clone(),
@@ -478,13 +553,15 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 .clone()
                 .ok_or_else(|| anyhow!("manifest: flat manifest needs a `runtime`"))?;
             let requires = decode_requires(yaml.get("requires"))?;
+            let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
             vec![GrainConfig {
                 id: DEFAULT_GRAIN_ID.to_string(),
                 name: None,
                 auto_start: true,
                 runtime,
                 routes: raw_m.routes.clone(),
-                provides: raw_m.provides.clone(),
+                api,
+                hooks: raw_m.hooks.clone().unwrap_or_default(),
                 requires,
                 rights: raw_m.rights.clone(),
                 hibernate: raw_m.hibernate.clone(),
@@ -679,10 +756,11 @@ pub fn grain_egress_allow(g: &GrainConfig) -> Vec<String> {
     }
 }
 
-/// True iff the grain needs a capnp handshake (provides or requires
-/// an interface). Pure-HTTP grains get readiness from http.sock.
+/// True iff the grain needs a capnp handshake (exports an api or a
+/// hook, or requires an interface). Pure-HTTP grains get readiness
+/// from http.sock.
 pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
-    if !g.provides.is_empty() {
+    if g.api.is_some() || g.hooks.accept_caps || g.hooks.restore {
         return true;
     }
     g.requires
@@ -718,7 +796,26 @@ pub fn grain_command(g: &GrainConfig) -> Vec<String> {
 }
 
 pub fn grain_first_provided_interface(g: &GrainConfig) -> Option<String> {
-    g.provides.first().map(|p| p.interface.clone())
+    g.api.clone()
+}
+
+impl GrainConfig {
+    /// The wire interfaces this grain exports on its session: the api
+    /// plus the hook interfaces. What the handshake is expected to
+    /// return; the platform owns the hook-name mapping.
+    pub fn exports(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(a) = &self.api {
+            out.push(a.clone());
+        }
+        if self.hooks.accept_caps {
+            out.push(ACCEPT_CAP_IFACE.to_string());
+        }
+        if self.hooks.restore {
+            out.push(RESTORABLE_IFACE.to_string());
+        }
+        out
+    }
 }
 
 /// The grain's declared, shareable rights — the ONE vocabulary the share
@@ -792,9 +889,7 @@ runtime:
 routes:
   - path: /
     type: http
-provides:
-  - interface: llm.chat.v1
-    rights: []
+api: llm.chat.v1
 requires:
   llm:
     interface: llm.chat.v1
@@ -834,7 +929,7 @@ requires:
             "id: forgejo\nname: Forgejo\nversion: '0'\n\
              runtime: { type: command, command: [/bin/true] }\n\
              rights: [read, write]\n\
-             provides:\n  - interface: forgejo.v1\n",
+             api: forgejo.v1\n",
         )
         .unwrap();
         let g = m.primary_grain();
@@ -866,7 +961,7 @@ requires:
         let m = parse(
             "id: x\nname: X\nversion: '0'\n\
              runtime: { type: command, command: [/bin/true] }\n\
-             provides:\n  - interface: llm.chat.v1\n",
+             api: llm.chat.v1\n",
         )
         .unwrap();
         let g = m.primary_grain();
@@ -937,13 +1032,11 @@ grains:
   - id: provider
     auto_start: true
     runtime: { type: command, command: ["./provider"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
   - id: enforcer
     auto_start: true
     runtime: { type: command, command: ["./enforcer"] }
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       llm:
         interface: llm.chat.v1
@@ -984,11 +1077,11 @@ grains:
   - id: a
     auto_start: true
     runtime: { type: command, command: ["./a"] }
-    provides: [{ interface: llm.chat.v1 }]
+    api: llm.chat.v1
   - id: b
     auto_start: true
     runtime: { type: command, command: ["./b"] }
-    provides: [{ interface: llm.chat.v1 }]
+    api: llm.chat.v1
   - id: router
     auto_start: true
     runtime: { type: command, command: ["./router"] }
@@ -1081,12 +1174,12 @@ grains:
     auto_start: true
     offer_to: chat
     runtime: { type: command, command: ["./search"] }
-    provides: [{ interface: web.search.v1 }]
+    api: web.search.v1
   - id: model
     auto_start: true
     offer_to: { grain: chat, slot: providers }
     runtime: { type: command, command: ["./model"] }
-    provides: [{ interface: llm.chat.v1 }]
+    api: llm.chat.v1
 "#;
         let m = parse(yaml).unwrap();
         let search = m.grain("search").unwrap().offer_to.as_ref().unwrap();
@@ -1149,8 +1242,7 @@ grains:
       spawner: { interface: spawn.v1 }
   - id: wave-grain
     runtime: { type: command, command: ["./wave-grain"] }
-    provides:
-      - interface: wave.v1
+    api: wave.v1
 "#;
         let m = parse(yaml).unwrap();
         assert_eq!(m.auto_start_grains().count(), 1);
@@ -1357,6 +1449,42 @@ grains:
     /// Every checked-in app manifest parses. Catches a manifest typo
     /// at test time instead of as a `seed: install failed` warning on
     /// the next platformd start.
+    #[test]
+    fn legacy_provides_is_rejected_with_pointer() {
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\nprovides:\n  - interface: wave.v1\n";
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("`provides:` is gone") || err.contains("uses `provides:`"), "{err}");
+        assert!(err.contains("api:"), "error must point at the replacement: {err}");
+    }
+
+    #[test]
+    fn api_naming_a_hook_interface_is_rejected() {
+        for hook in [ACCEPT_CAP_IFACE, RESTORABLE_IFACE] {
+            let yaml = format!(
+                "id: x\nname: X\nversion: \"0\"\nruntime: {{ type: command, command: [\"./x\"] }}\napi: {hook}\n"
+            );
+            let err = parse(&yaml).unwrap_err().to_string();
+            assert!(err.contains("platform mechanism"), "{err}");
+        }
+    }
+
+    #[test]
+    fn unknown_hook_key_is_a_parse_error() {
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\nhooks: { accept_capz: true }\n";
+        assert!(parse(yaml).is_err(), "typo'd hook must fail at parse");
+    }
+
+    #[test]
+    fn hooks_map_to_exports() {
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\napi: wave.v1\nhooks: { accept_caps: true, restore: true }\n";
+        let m = parse(yaml).unwrap();
+        let g = m.primary_grain();
+        assert_eq!(g.api.as_deref(), Some("wave.v1"));
+        assert!(g.hooks.accept_caps && g.hooks.restore);
+        assert_eq!(g.exports(), vec!["wave.v1", ACCEPT_CAP_IFACE, RESTORABLE_IFACE]);
+        assert!(grain_needs_rpc(g));
+    }
+
     #[test]
     fn checked_in_manifests_parse() {
         let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
