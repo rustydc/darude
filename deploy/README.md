@@ -93,12 +93,22 @@ formats a dedicated **btrfs volume** and builds the bridged app
 catalog on it:
 
 ```sh
+# public repo:
 curl -fsSLO https://raw.githubusercontent.com/rustydc/darude/main/deploy/ec2-setup.sh
+# private repo — bootstrap through gh instead (device-flow login):
+sudo apt-get update && sudo apt-get install -y gh
+gh auth login --hostname github.com --git-protocol https --web
+gh api -H "Accept: application/vnd.github.raw" \
+    repos/rustydc/darude/contents/deploy/ec2-setup.sh > ec2-setup.sh
+
 bash ec2-setup.sh --host darude.example.com --email you@example.com \
                   --device /dev/nvme1n1 --with-apps --up
 ```
 
-Run `--help` for all flags. The btrfs volume (`--device`, a second gp3
+Run `--help` for all flags. On a private repo the script reuses the
+gh login for the clone (`gh auth setup-git` installs gh as git's
+credential helper, so later `git pull`s work too); if gh isn't logged
+in yet it starts the device-flow login itself. The btrfs volume (`--device`, a second gp3
 EBS volume) is what makes **grain-template clones copy-on-write**:
 `clone_dir` reflinks (`FICLONE`) only when the shipped
 `apps/<x>/template/` dir and `data/instances/` share a filesystem, and

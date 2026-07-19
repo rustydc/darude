@@ -21,9 +21,23 @@
 #   ./ec2-setup.sh --host darude.example.com --email you@example.com \
 #                  --device /dev/nvme1n1 --with-apps --up
 #
-# Also runnable before the repo exists (it clones the repo itself):
+# Also runnable before the repo exists (it clones the repo itself).
+# Public repo:
 #   curl -fsSLO https://raw.githubusercontent.com/rustydc/darude/main/deploy/ec2-setup.sh
 #   bash ec2-setup.sh --host ... --email ... --device /dev/nvme1n1
+#
+# Private repo — bootstrap through gh (device-flow login, no PAT to
+# mint or paste; `gh` is in the Ubuntu 24.04 archive):
+#   sudo apt-get update && sudo apt-get install -y gh
+#   gh auth login --hostname github.com --git-protocol https --web
+#   gh api -H "Accept: application/vnd.github.raw" \
+#       repos/rustydc/darude/contents/deploy/ec2-setup.sh > ec2-setup.sh
+#   bash ec2-setup.sh --host ... --email ... --device /dev/nvme1n1
+# The script reuses that gh login for the clone (it runs
+# `gh auth setup-git`, installing gh as git's credential helper — which
+# also covers later `git pull`s in the checkout). If the repo isn't
+# anonymously readable and gh isn't logged in yet, the script starts
+# the device-flow login itself (or dies with instructions under -y).
 #
 # Idempotent: every phase checks before it acts, so re-running after a
 # partial failure (or to add --with-apps later) is safe. The only
@@ -92,7 +106,7 @@ DATA_DIR="$MOUNT/data"
 step "base packages (git, docker, btrfs tools)"
 sudo apt-get update -q
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-  git docker.io docker-compose-v2 btrfs-progs curl
+  git gh docker.io docker-compose-v2 btrfs-progs curl
 if ! id -nG "$USER" | grep -qw docker; then
   sudo usermod -aG docker "$USER"
   note "added $USER to the docker group (takes effect next login; this run uses sudo)"
@@ -133,6 +147,25 @@ step "repo at $REPO_DIR"
 if [ -d "$REPO_DIR/.git" ]; then
   note "already cloned — leaving the working tree alone"
 else
+  # Private repo? Anonymous read fails; authenticate git through gh
+  # (device flow — a one-time code you confirm in any browser) and
+  # install gh as git's credential helper, which also covers every
+  # later `git pull` in this checkout.
+  if ! git ls-remote --exit-code "$REPO_URL" HEAD >/dev/null 2>&1; then
+    case "$REPO_URL" in
+      https://github.com/*)
+        note "$REPO_URL isn't anonymously readable — authenticating via gh"
+        if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+          [ "$ASSUME_YES" = 1 ] && die "private repo and gh is not logged in; run 'gh auth login --hostname github.com --git-protocol https --web' first, then re-run"
+          gh auth login --hostname github.com --git-protocol https --web
+        fi
+        gh auth setup-git --hostname github.com
+        git ls-remote --exit-code "$REPO_URL" HEAD >/dev/null 2>&1 \
+          || die "still can't read $REPO_URL — does this GitHub account have access?"
+        ;;
+      *) die "can't read $REPO_URL (private? typo?) and it isn't github.com, so gh can't help — set up credentials for it and re-run" ;;
+    esac
+  fi
   git clone --branch "$BRANCH" "$REPO_URL" "$REPO_DIR"
 fi
 
