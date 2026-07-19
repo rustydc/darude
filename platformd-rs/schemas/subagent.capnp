@@ -14,6 +14,7 @@
 # and watch (or audit) the subagent's work after the fact.
 
 using Blob = import "blob.capnp".Blob;
+using Trigger = import "trigger-v1.capnp".Trigger;
 
 interface SubagentV1 {
   # Run one task to completion through the child's agent loop and
@@ -35,6 +36,29 @@ interface SubagentV1 {
   # own Blob-taking tools.
   run @0 (task :Text, model :Text, conversationId :Text, blobs :List(Blob))
       -> (result :Text, error :Text, steps :UInt32, conversationId :Text);
+
+  # The DETACHED sibling of run() — the "detachable operation" shape
+  # (docs/tool-calling-conventions.md): start the task and return
+  # immediately with a `runId` + the conversation it runs in; on
+  # completion the child fires `done` with a
+  # `{runId, conversationId, ok, result|error}` payload.
+  #
+  # `done` must be a durable (persistable) Trigger — the child save()s
+  # it before accepting the task, so the completion survives both
+  # grains' hibernation: the fire routes through the platform's saved-
+  # cap delivery, waking the parent if it's asleep. A parent agent
+  # mints one with its self_notify tool and passes it here as a
+  # cap-ref argument. A trigger whose save() fails fails the call —
+  # a detached run with a completion ping that can't outlive a nap
+  # is a silent-loss bug, not a degraded mode.
+  #
+  # task/model/conversationId/blobs mean exactly what they do on
+  # run(). The task turn (and its conversation, when fresh) is
+  # committed before this returns, so the returned conversationId is
+  # immediately valid for watching the child's UI or a follow-up run.
+  start @1 (task :Text, model :Text, conversationId :Text, blobs :List(Blob),
+            done :Trigger)
+        -> (runId :Text, conversationId :Text);
 }
 
 # subagent_mgr.v1 — the PARENT-side tool surface.

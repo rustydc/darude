@@ -257,6 +257,12 @@ const PLATFORM_SEEDED: &[&str] = &[
     // The attention channel (ping the grain owner's devices);
     // platform-served, lowered into agent tool lists.
     "user-notify.v1",
+    // The mint-a-durable-callback tool an agent grain vends to its own
+    // model. It rides every agent turn as an OpaqueCap, so the dispatch
+    // comes back through the membrane typed against this interface —
+    // the platform must introspect it to mediate the call (and the
+    // Trigger it returns is what detached runs take as `done`).
+    "self_notify.v1",
 ];
 
 struct Registry {

@@ -206,3 +206,36 @@ This is the lowest darude-specific lowering — below it is only capnp.
 - **Caps are references, never values.** A cap in params or results is a
   cap-ref string on JSON surfaces and a live capability on typed ones; it is
   never serialized inline.
+
+## Detachable operations
+
+**The wire stays synchronous; long-runningness is a property of the work,
+declared by the callee.** Within a turn everything is already concurrent
+(the agent loop dispatches a turn's tool calls in parallel), so "async"
+only means the interesting thing: *a call that outlives the turn*. Parking
+a capnp promise across turns is the wrong mechanism here — promises are
+session-scoped, keeping one alive pins both processes awake (defeating
+hibernation), and the completion is invisible to the membrane. Instead, an
+operation that can genuinely outlive a turn exposes the **detachable
+shape** alongside the blocking one, and the model chooses per call:
+
+```capnp
+doThing      @N (args…) -> (result…);                      # blocking
+startDoThing @M (args…, done :Trigger) -> (runId :Text, …); # detached
+```
+
+The contract, modeled by `subagent.v1.start()` (docs/subagents.md):
+
+- `start` returns identifiers immediately (a `runId`, plus whatever names
+  the work's home — a conversation id, a job row). Any state those ids
+  point at is committed *before* the return.
+- The callee `save()`s `done` before accepting — a callback that can't
+  survive hibernation fails the call loudly. On completion it fires
+  `done` once with `{runId, …, ok, result|error}`; payloads are bounded
+  metadata (the callee's own state is the full record), because durable
+  delivery persists them and caps can't ride a deferred fire.
+- The caller needs no new machinery: an agent mints `done` with its
+  `self_notify` tool and re-enters on the fire like any other watch.
+- Don't make fast calls detachable. Every detached result costs the model
+  an id now plus a full re-entry turn later; sync-in-turn plus the loop's
+  existing concurrency is the better contract for anything sub-turn.

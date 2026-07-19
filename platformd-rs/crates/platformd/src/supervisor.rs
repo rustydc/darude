@@ -1989,9 +1989,20 @@ impl Supervisor {
     pub async fn hibernation_sweep_once(&self, now: std::time::Instant) {
         // Ride the same clock: drop idle user sessions (identity-only
         // views since the handshake split; platform channels exempt).
+        // A grain that's actively working — in-flight calls, or any
+        // activity inside the idle window — keeps its sessions: caps
+        // vended INTO a session (e.g. a detached subagent's `done`
+        // Trigger param) die with it, so we don't cut them out from
+        // under a grain mid-task.
         let dropped = self
             .sessions
-            .evict_idle_user_sessions(Self::USER_SESSION_MAX_IDLE);
+            .evict_idle_user_sessions_unless(Self::USER_SESSION_MAX_IDLE, |gid| {
+                self.state.borrow().get(gid).is_some_and(|s| {
+                    *s.active_calls.borrow() > 0
+                        || now.duration_since(*s.last_seen_at.borrow())
+                            < Self::USER_SESSION_MAX_IDLE
+                })
+            });
         if dropped > 0 {
             tracing::debug!(dropped, "session pool: evicted idle user sessions");
         }

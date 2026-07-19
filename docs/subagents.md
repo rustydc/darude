@@ -168,6 +168,48 @@ offer *and* replay) now skips `restorable.v1` in addition to
 `accept_cap.v1`, so offering a chat grain yields `subagent.v1` — the
 drive surface — instead of the platform's wake-rebuild hook.
 
+## Async runs (start + done trigger)
+
+**Status:** implemented (`scripts/e2e-subagent-async-rs.sh`).
+`subagent.v1` gained `start()` — the detached sibling of `run()` and
+the reference implementation of the **detachable operation** shape
+(docs/tool-calling-conventions.md):
+
+```capnp
+start @1 (task, model, conversationId, blobs, done :Trigger)
+      -> (runId :Text, conversationId :Text);
+```
+
+- The parent's model mints a durable callback with its existing
+  `self_notify` tool (`notifyMe(memo, wake) -> Trigger`) and passes it
+  as `done` — a cap-ref tool argument, the same inbox pattern every
+  watch source uses. No new parent-side machinery at all.
+- The child `save()`s the trigger **before accepting the task**. A
+  trigger whose save fails fails the whole call: a detached run whose
+  completion ping can't outlive a nap is silent loss, not a degraded
+  mode. The task turn (and its conversation, when fresh) is committed
+  before `start()` returns, so the returned `conversationId` is
+  immediately valid for watching the child's UI or a follow-up run.
+- On completion the child fires `done` with
+  `{runId, conversationId, ok, result|error}` (result bounded — the
+  child's transcript is the full record). The fire routes through the
+  platform's saved-cap delivery: restore dials the *parent's*
+  `restorable.v1`, rebuilds its SelfTrigger, and re-enters the chat.
+  Because a trigger-fired turn is unattended by definition, the
+  owner's phone hears about it via the existing notify path.
+- Both grains can hibernate mid-run and the completion still lands:
+  `save()` flips the platform-side wrapper to durable routing (the
+  captured-save flip, docs/durable-held-caps.md), and three platform
+  fixes rode along to make the long-run case real — vat bookkeeping on
+  captured saves (the membrane now tracks which vat a captured cap
+  actually points into across nested crossings, so the sturdy ref
+  restores against the grain that HOSTS the trigger — the parent — not
+  whatever grain the wrapping caretaker fronted), a subject-side busy
+  mark so a grain
+  awaiting its own outbound calls isn't hibernated mid-task, and a
+  busy-skip in user-session eviction so live caps vended into a
+  working grain's session aren't cut from under it.
+
 ## Surfacing children to their humans (derived access)
 
 **Status:** implemented (`scripts/e2e-subagent-surface-rs.sh`).
@@ -207,11 +249,10 @@ untouched — grains still reach nothing they weren't handed.
 
 - **Per-method attenuation.** Rights stay grain-level; each tool being
   its own grain makes that adequate today.
-- **Child-initiated completion pings.** run() is still a blocking round
-  trip; a kept child that should work unattended and ping its parent
-  (or the user, via user-notify.v1) when done wants a fire-and-forget
-  run mode plus the durable-trigger machinery. The pieces exist
-  (docs/durable-held-caps.md); the wiring doesn't.
+- **Progress pings mid-run.** start() fires `done` once, at the end.
+  A long child that should stream progress wants either periodic fires
+  on the same trigger (the payload shape allows it) or a second
+  `progress` trigger; neither is wired.
 - **Private children.** The derivation rule makes "a grain with
   children its accessors can't see" impossible by construction. If a
   hide-from-collaborators story is ever wanted, it needs a different

@@ -122,6 +122,21 @@ enum Side {
     Results,
 }
 
+/// Which side of a forwarded call a cap crossed on. Used to propagate
+/// the wrapping caretaker's VAT bookkeeping to the child (see the
+/// `upstream_vat`/`caller_vat` fields): a results cap comes from the
+/// parent's upstream vat and lands with the parent's caller; a params
+/// cap comes from the parent's caller and lands with the parent's
+/// upstream. Getting this wrong points a captured save's restore at a
+/// grain that can't rebuild the object (the watch/notify shape — a Sink
+/// handing its Trigger to a Source — is a params crossing, and a
+/// self_notify callback is a results crossing nested under one).
+#[derive(Clone, Copy, PartialEq)]
+pub enum CapOrigin {
+    Provider,
+    Caller,
+}
+
 /// Resolve the param-or-result struct schema for a forwarded
 /// `(interface_id, method_id)`. `caretaker_interface` is the name the
 /// caretaker was minted for; its CGR closure contains the called
@@ -212,6 +227,14 @@ fn policy_to_db(
     })
 }
 
+/// trigger.v1 Trigger type id, for the durable flip: a fire on a
+/// captured-then-saved Trigger routes through the saved-cap policy
+/// instead of the ephemeral captured hook.
+fn trigger_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <darude_wire::trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID
+}
+
 /// Taggable type id. The generic caretaker intercepts
 /// Taggable.withTag (method 0) for any wrapped interface — the
 /// platform delegation-tagging primitive, handled exactly like
@@ -238,6 +261,29 @@ pub struct GenericCaretaker {
     /// broker row instead of minting a fresh one each crossing. Shared
     /// across hook clones via the enclosing `Rc<GenericCaretaker>`.
     wrap_cache: RefCell<HashMap<usize, Box<dyn ClientHook>>>,
+    /// The durable flip (docs/durable-held-caps.md): once a CAPTURED cap
+    /// has been save()d, this holds a `DurableTriggerHook` for the minted
+    /// token, and `call` routes trigger.v1 fires + Persistent calls
+    /// through it instead of the ephemeral captured hook. Fires then go
+    /// through the saved-cap wakeup policy and restore-based delivery —
+    /// which survives the provider's hibernation/eviction — exactly like
+    /// the wrapper the holder would get re-vended at its next handshake.
+    /// None until save(); always None for direct (non-captured) caretakers.
+    durable: RefCell<Option<Box<dyn ClientHook>>>,
+    /// The grain vat this caretaker's raw upstream actually lives in —
+    /// the cap's HOST. For a direct caretaker that's the provider; for a
+    /// captured cap it's wherever the raw hook points, tracked across
+    /// nested crossings (a params cap points back into the caller's vat;
+    /// a results cap points wherever the parent's upstream pointed). A
+    /// captured save mints its sturdy ref against this vat — it's the
+    /// grain restore must dial to rebuild the sub-object.
+    upstream_vat: String,
+    /// The vat that calls THROUGH this caretaker — the cap's HOLDER for
+    /// saved-cap bookkeeping (the re-vend key at that grain's handshake).
+    /// Best-effort: a caretaker handed onward across vats without a
+    /// re-wrap (already-membraned caps aren't double-wrapped) keeps the
+    /// label of its first holder.
+    caller_vat: String,
 }
 
 impl GenericCaretaker {
@@ -401,17 +447,23 @@ impl GenericCaretakerHook {
             let policy = r.get_policy()?;
             let (kind, interval) = policy_to_db(policy)?;
             let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
+            // Who HOSTS the captured cap (the grain restore dials, and the
+            // token's owner) is the vat the raw hook actually points into,
+            // tracked across nested crossings; who HOLDS it (the saved_caps
+            // re-vend key) is the vat calling through this caretaker.
+            let host = me.inner.upstream_vat.clone();
+            let holder = me.inner.caller_vat.clone();
             let token = me
                 .inner
                 .broker
                 .mint_sturdy_ref(
-                    &me.inner.provider.provider_id,
+                    &host,
                     &me.inner.provider.interface,
                     Some(&object_id_b64),
-                    // The sub-object's owner is the provider (1a); the durable
+                    // The sub-object's owner is its host (1a); the durable
                     // wrapper's forget()/restore use the privileged paths, so
                     // owner_subject only gates a non-privileged forget.
-                    &me.inner.provider.provider_id,
+                    &host,
                     // Parent = the membrane cap row of the shared cap (the
                     // offer), so a sever of the offer kills the token.
                     Some(&me.inner.capability_id),
@@ -419,8 +471,24 @@ impl GenericCaretakerHook {
                 .map_err(|e| Error::failed(format!("captured save: mint: {e}")))?;
             me.inner
                 .broker
-                .record_saved_cap(&me.inner.subject_id, &token, kind, interval)
+                .record_saved_cap(&holder, &token, kind, interval)
                 .map_err(|e| Error::failed(format!("captured save: record_saved_cap: {e}")))?;
+            // THE DURABLE FLIP: from here on, trigger.v1 fires (and
+            // Persistent calls) on this caretaker route through the durable
+            // wrapper — policy-routed, restore-based delivery keyed by the
+            // token — instead of the captured live hook, which dies with the
+            // provider session that produced it. Without this, a fire after
+            // the recipient hibernates (or its user session is idle-evicted)
+            // fails even though the holder did everything right by saving.
+            *me.inner.durable.borrow_mut() = Some(super::triggers::DurableTriggerHook::new(
+                holder,
+                token.clone(),
+                Some(me.inner.capability_id.clone()),
+                me.inner.broker.db(),
+                me.inner.broker.clone(),
+                me.inner.provider.session.pool.clone(),
+                me.inner.provider.starter.clone(),
+            ));
             // Copy (token, policy) through to the holder.
             use darude_wire::persistent_capnp::persistent::save_results;
             let mut results = results;
@@ -485,6 +553,11 @@ impl GenericCaretakerHook {
             interface: self.inner.interface.clone(),
             provider: self.inner.provider.clone(),
             wrap_cache: RefCell::new(HashMap::new()),
+            durable: RefCell::new(None),
+            // A tagged child wraps the same underlying cap, so it keeps
+            // the parent's vat bookkeeping.
+            upstream_vat: self.inner.upstream_vat.clone(),
+            caller_vat: self.inner.caller_vat.clone(),
         };
         let child_hook = child.into_client_hook();
         let mut results = results;
@@ -510,23 +583,28 @@ impl GenericCaretakerHook {
         &self,
         builder: capnp::any_pointer::Builder,
         schema: StructSchema,
+        origin: CapOrigin,
     ) -> Result<usize, Error> {
         WRAP_COUNT.with(|c| c.set(0));
         let mut dyn_builder = builder.get_dynamic(schema)?;
-        self.rewrap_struct(&mut dyn_builder)?;
+        self.rewrap_struct(&mut dyn_builder, origin)?;
         Ok(WRAP_COUNT.with(|c| c.get()))
     }
 
     /// Recursively re-wrap caps in a dynamic struct: cap fields get a
     /// child caretaker; struct/list fields are descended into.
-    fn rewrap_struct(&self, builder: &mut dynamic_struct::Builder) -> Result<(), Error> {
+    fn rewrap_struct(
+        &self,
+        builder: &mut dynamic_struct::Builder,
+        origin: CapOrigin,
+    ) -> Result<(), Error> {
         let schema = builder.get_schema();
         let non_union = schema.get_non_union_fields()?;
         for i in 0..non_union.len() {
-            self.rewrap_field(builder, non_union.get(i))?;
+            self.rewrap_field(builder, non_union.get(i), origin)?;
         }
         if let Some(active) = builder.which()? {
-            self.rewrap_field(builder, active)?;
+            self.rewrap_field(builder, active, origin)?;
         }
         Ok(())
     }
@@ -535,6 +613,7 @@ impl GenericCaretakerHook {
         &self,
         builder: &mut dynamic_struct::Builder,
         field: Field,
+        origin: CapOrigin,
     ) -> Result<(), Error> {
         // Unset / inactive-union fields hold nothing to wrap.
         if !builder.reborrow_as_reader().has(field)? {
@@ -556,7 +635,8 @@ impl GenericCaretakerHook {
                 if has_ct {
                     return Ok(());
                 }
-                let wrapped = self.wrap_cap(hook, field_interface_id(field).unwrap_or(0))?;
+                let wrapped =
+                    self.wrap_cap(hook, field_interface_id(field).unwrap_or(0), origin)?;
                 builder.set_capability(field, wrapped)?;
             }
             // capnp's introspect layer reports an untyped `:Capability`
@@ -574,7 +654,7 @@ impl GenericCaretakerHook {
                     if has_ct {
                         return Ok(());
                     }
-                    let wrapped = self.wrap_cap(hook, 0)?;
+                    let wrapped = self.wrap_cap(hook, 0, origin)?;
                     if let dynamic_value::Builder::AnyPointer(mut ap) = builder.reborrow().init(field)? {
                         ap.set_as_capability(wrapped);
                     }
@@ -582,12 +662,12 @@ impl GenericCaretakerHook {
             }
             TypeVariant::Struct(_) => {
                 if let dynamic_value::Builder::Struct(mut sub) = builder.reborrow().get(field)? {
-                    self.rewrap_struct(&mut sub)?;
+                    self.rewrap_struct(&mut sub, origin)?;
                 }
             }
             TypeVariant::List(_) => {
                 if let dynamic_value::Builder::List(list) = builder.reborrow().get(field)? {
-                    self.rewrap_list(list)?;
+                    self.rewrap_list(list, origin)?;
                 }
             }
             _ => {}
@@ -595,19 +675,23 @@ impl GenericCaretakerHook {
         Ok(())
     }
 
-    fn rewrap_list(&self, mut list: capnp::dynamic_list::Builder) -> Result<(), Error> {
+    fn rewrap_list(
+        &self,
+        mut list: capnp::dynamic_list::Builder,
+        origin: CapOrigin,
+    ) -> Result<(), Error> {
         match list.element_type().which() {
             TypeVariant::Struct(_) => {
                 for i in 0..list.len() {
                     if let dynamic_value::Builder::Struct(mut sub) = list.reborrow().get(i)? {
-                        self.rewrap_struct(&mut sub)?;
+                        self.rewrap_struct(&mut sub, origin)?;
                     }
                 }
             }
             TypeVariant::List(_) => {
                 for i in 0..list.len() {
                     if let dynamic_value::Builder::List(sub) = list.reborrow().get(i)? {
-                        self.rewrap_list(sub)?;
+                        self.rewrap_list(sub, origin)?;
                     }
                 }
             }
@@ -632,7 +716,7 @@ impl GenericCaretakerHook {
                     if has_ct {
                         continue;
                     }
-                    let wrapped = self.wrap_cap(hook, 0)?;
+                    let wrapped = self.wrap_cap(hook, 0, origin)?;
                     list.set_capability(i, wrapped)?;
                 }
             }
@@ -661,6 +745,7 @@ impl GenericCaretakerHook {
         &self,
         raw: Box<dyn ClientHook>,
         cap_interface_id: u64,
+        origin: CapOrigin,
     ) -> Result<Box<dyn ClientHook>, Error> {
         // Dedup by identity: a cap that crosses this caretaker more than
         // once (e.g. a provider returning the same handle every call) gets
@@ -695,6 +780,17 @@ impl GenericCaretakerHook {
             })
             .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
         let provider = self.inner.provider.with_captured(interface.clone(), raw);
+        // Vat propagation (see the field docs): a results cap comes from
+        // this caretaker's upstream vat and is held by its caller; a
+        // params cap is the mirror image.
+        let (upstream_vat, caller_vat) = match origin {
+            CapOrigin::Provider => {
+                (self.inner.upstream_vat.clone(), self.inner.caller_vat.clone())
+            }
+            CapOrigin::Caller => {
+                (self.inner.caller_vat.clone(), self.inner.upstream_vat.clone())
+            }
+        };
         let child = GenericCaretaker {
             broker: self.inner.broker.clone(),
             capability_id: child_id,
@@ -703,6 +799,9 @@ impl GenericCaretakerHook {
             interface,
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
+            durable: RefCell::new(None),
+            upstream_vat,
+            caller_vat,
         };
         let child_hook = child.into_client_hook();
         // Store a ref under the raw cap's identity. This both serves the
@@ -757,6 +856,20 @@ impl ClientHook for GenericCaretakerHook {
                 self.inner.capability_id
             )));
         }
+        // Durable flip active (captured cap that has been save()d): route
+        // trigger.v1 fires and Persistent calls through the durable wrapper,
+        // whose delivery re-derives the target from the token (surviving the
+        // provider's hibernation/eviction) and honours the wakeup policy.
+        // Calls on the cap's own interface still forward live — durability
+        // is a trigger.v1 delivery concern, and this matches the wrapper the
+        // holder gets re-vended at its next handshake (DurableTriggerHook
+        // speaks exactly trigger.v1 + Persistent).
+        if interface_id == trigger_type_id() || interface_id == persistent_type_id() {
+            let durable = self.inner.durable.borrow().as_ref().map(|h| h.add_ref());
+            if let Some(hook) = durable {
+                return hook.call(interface_id, method_id, params, results);
+            }
+        }
         // Persistent.save (the only Persistent method): the broker
         // mints a SturdyRef from (provider, interface, object_id). For
         // a CAPTURED cap (one we wrapped on return) there's no stable
@@ -808,6 +921,18 @@ impl ClientHook for GenericCaretakerHook {
                 .resolve()
                 .await
                 .map_err(|e| Error::failed(format!("provider resolution failed: {e}")))?;
+            // A grain that's mid-call THROUGH the membrane is not idle:
+            // mark the SUBJECT busy too, for as long as the forward is in
+            // flight. Without this, a grain awaiting a long outbound call
+            // (an agent loop driving its llm, a parent blocking on a
+            // subagent run) looks idle to the hibernation sweep and gets
+            // killed mid-await. A non-instance subject (a user session)
+            // yields a no-op guard.
+            let _subject_busy = me
+                .inner
+                .provider
+                .starter
+                .note_call_start(&me.inner.subject_id);
             // The membrane only mediates interfaces it can introspect:
             // without the schema we can't tell whether a message carries
             // caps, so we refuse rather than risk forwarding one raw.
@@ -829,7 +954,10 @@ impl ClientHook for GenericCaretakerHook {
             // and re-wrap its caps too.
             let mut req = upstream.new_call(interface_id, method_id, None);
             req.get().set_as(params.get()?)?;
-            let wrapped = me.rewrap_pointer(req.get(), param_schema)?;
+            // Params direction: caps here were passed in BY THE CALLER, so
+            // their captured children are Caller-origin (the caller hosts
+            // them; the provider will hold them).
+            let wrapped = me.rewrap_pointer(req.get(), param_schema, CapOrigin::Caller)?;
             // Diagnostic: name the forward and how many caps the rewrap
             // actually wrapped, right before the export. If a leak fires in
             // write_descriptors for this send, this line (immediately prior,
@@ -857,7 +985,8 @@ impl ClientHook for GenericCaretakerHook {
             };
             let mut results = results;
             results.get()?.set_as(response.get()?)?;
-            me.rewrap_pointer(results.get()?, result_schema)?;
+            // Results direction: caps here came FROM THE PROVIDER.
+            me.rewrap_pointer(results.get()?, result_schema, CapOrigin::Provider)?;
             Ok(())
         })
     }
@@ -908,8 +1037,11 @@ pub fn mint_caretaker(
         subject_id: subject.into(),
         session_id: Some(session.into()),
         interface: interface.into(),
+        upstream_vat: provider.provider_id.clone(),
+        caller_vat: subject.into(),
         provider,
         wrap_cache: RefCell::new(HashMap::new()),
+        durable: RefCell::new(None),
     };
     Some(g.into_client_hook())
 }
@@ -1715,6 +1847,9 @@ mod tests {
             interface: interface.into(),
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
+            durable: RefCell::new(None),
+            upstream_vat: "grain".into(),
+            caller_vat: "alice".into(),
         }
         .into_client_hook()
     }
@@ -1987,6 +2122,9 @@ mod tests {
                 interface: "llm.chat.v1".into(),
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
+                durable: RefCell::new(None),
+                upstream_vat: "llm-grain".into(),
+                caller_vat: "alice".into(),
             }
             .into_client_hook();
             let cap: persistent::Client = FromClientHook::new(hook);
@@ -2031,6 +2169,9 @@ mod tests {
                 interface: "llm.chat.v1".into(),
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
+                durable: RefCell::new(None),
+                upstream_vat: "llm-grain".into(),
+                caller_vat: "alice".into(),
             }
             .into_client_hook();
             let cap: persistent::Client = FromClientHook::new(hook);
@@ -2136,6 +2277,301 @@ mod tests {
             assert_eq!(row.object_id.as_deref(), Some(obj_b64.as_str()));
             // Parented to the membrane cap row of the offer -> sever kills it.
             assert_eq!(row.parent_cap_id.as_deref(), Some(cap_id.as_str()));
+        });
+    }
+
+    // Params-direction captured save: a caller passes ITS OWN persistable
+    // cap into a forwarded call (the watch/notify shape — a Sink handing
+    // its Trigger to a Source); when the PROVIDER saves it, the platform
+    // must record the CALLER as the cap's host (the sturdy ref's provider,
+    // dialed on restore) and the PROVIDER as its holder (the saved_caps
+    // key, re-vended at the provider's handshake). Getting either backwards
+    // points restore at a grain that can't rebuild the object and re-vends
+    // to a grain that never fires it.
+    #[test]
+    fn params_direction_captured_save_swaps_host_and_holder() {
+        register_cap_echo();
+        use darude_wire::persistent_capnp::wakeup_policy;
+
+        // The caller-hosted persistable cap (llm.chat.v1 extends Persistent).
+        struct CallerHosted;
+        impl llm_chat_v1::Server for CallerHosted {}
+        impl persistent::Server for CallerHosted {
+            fn save(
+                &mut self,
+                _params: persistent::SaveParams,
+                mut results: persistent::SaveResults,
+            ) -> Promise<(), Error> {
+                let mut r = results.get();
+                r.set_token(b"memo-1");
+                r.init_policy().set_kind(wakeup_policy::Kind::Immediate);
+                Promise::ok(())
+            }
+        }
+
+        // A provider that saves the cap it RECEIVES (a Source's register())
+        // and returns the token as its text result.
+        struct SavingEcho;
+        impl persistent::Server for SavingEcho {}
+        impl cap_echo::Server for SavingEcho {
+            fn echo(
+                &mut self,
+                params: cap_echo::EchoParams,
+                mut results: cap_echo::EchoResults,
+            ) -> Promise<(), Error> {
+                let llm: llm_chat_v1::Client =
+                    capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_llm());
+                Promise::from_future(async move {
+                    let p: persistent::Client = FromClientHook::new(llm.client.hook);
+                    let resp = p.save_request().send().promise.await?;
+                    let token = std::str::from_utf8(resp.get()?.get_token()?)
+                        .map_err(|e| Error::failed(format!("token not utf8: {e}")))?
+                        .to_string();
+                    results.get().set_text(&token);
+                    Ok(())
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker); // subject "alice", provider "grain"
+            let echo_client: cap_echo::Client = capnp_rpc::new_client(SavingEcho);
+            let echo: cap_echo::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "cap_echo.v1",
+                echo_client.into_client_hook(),
+            ));
+
+            let llm: llm_chat_v1::Client = capnp_rpc::new_client(CallerHosted);
+            let mut req = echo.echo_request();
+            {
+                let mut p = req.get();
+                p.set_prompt("register");
+                p.set_llm(llm);
+            }
+            let resp = req.send().promise.await.unwrap();
+            let token = resp.get().unwrap().get_text().unwrap().to_str().unwrap().to_string();
+
+            // Host = the CALLER ("alice"): restore dials the caller's grain.
+            let row = broker.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
+            assert_eq!(row.provider_id, "alice", "sturdy ref must point at the cap's host");
+            // Holder = the PROVIDER ("grain"): its handshake re-vends the cap.
+            let saved = broker.list_saved_caps("grain").unwrap();
+            assert_eq!(saved.len(), 1, "saved_cap must be keyed by the receiving grain");
+            assert_eq!(saved[0].token, token);
+            assert!(
+                broker.list_saved_caps("alice").unwrap().is_empty(),
+                "the caller does not hold its own cap"
+            );
+        });
+    }
+
+    // The NESTED crossing (the self_notify shape, which shipped broken
+    // first): the caller passes a minting cap in params (crossing 1,
+    // params direction), the provider calls it and gets back a cap the
+    // CALLER hosts (crossing 2, results direction on the params-captured
+    // child), then saves that. The sturdy ref must point at the original
+    // caller's vat — the parent's provider_id would send restore to a
+    // grain that never hosted the object.
+    #[test]
+    fn nested_result_of_params_cap_saves_against_the_original_caller() {
+        use darude_wire::persistent_capnp::wakeup_policy;
+        use darude_wire::self_notify_v1_capnp::self_notify;
+        use darude_wire::trigger_v1_capnp::trigger;
+
+        // Caller-hosted callback: persistable Trigger (save -> memo key).
+        struct CallerTrigger;
+        impl trigger::Server for CallerTrigger {}
+        impl persistent::Server for CallerTrigger {
+            fn save(
+                &mut self,
+                _params: persistent::SaveParams,
+                mut results: persistent::SaveResults,
+            ) -> Promise<(), Error> {
+                let mut r = results.get();
+                r.set_token(b"memo-1");
+                r.init_policy().set_kind(wakeup_policy::Kind::Immediate);
+                Promise::ok(())
+            }
+        }
+        // Caller-hosted minting tool: notifyMe returns the callback.
+        struct TestNotify;
+        impl self_notify::Server for TestNotify {
+            fn notify_me(
+                &mut self,
+                _params: self_notify::NotifyMeParams,
+                mut results: self_notify::NotifyMeResults,
+            ) -> Promise<(), Error> {
+                let t: trigger::Client = capnp_rpc::new_client(CallerTrigger);
+                results.get().set_callback(t);
+                Promise::ok(())
+            }
+        }
+        // Provider: pulls tools[0] (the minting tool), calls notifyMe,
+        // saves the returned callback, returns the token as resp.text —
+        // the agent loop's exact shape.
+        struct NotifySaver;
+        impl persistent::Server for NotifySaver {}
+        impl llm_chat_v1::Server for NotifySaver {
+            fn agent(
+                &mut self,
+                params: llm_chat_v1::AgentParams,
+                mut results: llm_chat_v1::AgentResults,
+            ) -> Promise<(), Error> {
+                let sn: self_notify::Client = capnp_rpc::pry!((|| {
+                    params.get()?.get_req()?.get_tools()?.get(0).get_cap()
+                        .get_as_capability::<self_notify::Client>()
+                })());
+                Promise::from_future(async move {
+                    let resp = sn.notify_me_request().send().promise.await?;
+                    let cb: trigger::Client = resp.get()?.get_callback()?;
+                    let p: persistent::Client = FromClientHook::new(cb.client.hook);
+                    let saved = p.save_request().send().promise.await?;
+                    let token = std::str::from_utf8(saved.get()?.get_token()?)
+                        .map_err(|e| Error::failed(format!("token not utf8: {e}")))?
+                        .to_string();
+                    results.get().init_resp().set_text(&token);
+                    Ok(())
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker); // subject "alice", provider "grain"
+            let provider_client: llm_chat_v1::Client = capnp_rpc::new_client(NotifySaver);
+            let agent: llm_chat_v1::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "llm.chat.v1",
+                provider_client.into_client_hook(),
+            ));
+
+            let raw_tool: self_notify::Client = capnp_rpc::new_client(TestNotify);
+            let (sn_id, sn_schema) =
+                darude_wire::compiled_schema_for_interface("self_notify.v1").unwrap();
+            let mut req = agent.agent_request();
+            {
+                let mut tools = req.get().init_req().init_tools(1);
+                let mut oc = tools.reborrow().get(0);
+                oc.set_interface_id(sn_id);
+                oc.set_schema(sn_schema);
+                oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
+            }
+            let resp = req.send().promise.await.expect("nested agent() must succeed");
+            let token = resp
+                .get().unwrap().get_resp().unwrap().get_text().unwrap()
+                .to_str().unwrap().to_string();
+
+            // Host = the ORIGINAL CALLER ("alice"), two crossings deep.
+            let row = broker.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
+            assert_eq!(row.provider_id, "alice",
+                "restore must dial the vat that hosts the callback");
+            // Holder = the provider's vat (it received + saved the cap).
+            let saved = broker.list_saved_caps("grain").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].token, token);
+        });
+    }
+
+    // The durable flip: after a captured save(), a trigger() fire on the
+    // SAME caretaker routes through the saved-cap wakeup policy (here
+    // debounce -> a deferred drain) instead of the captured live hook — so
+    // a fire that lands after the recipient hibernates or its user session
+    // is idle-evicted still delivers via restore. Before save() the fire is
+    // live; after save() the live hook must NOT see it.
+    #[test]
+    fn captured_save_flips_trigger_fires_to_durable_routing() {
+        use darude_wire::persistent_capnp::wakeup_policy;
+        use darude_wire::trigger_v1_capnp::trigger;
+
+        struct SavableTrigger {
+            fired: Rc<RefCell<usize>>,
+        }
+        impl persistent::Server for SavableTrigger {
+            fn save(
+                &mut self,
+                _params: persistent::SaveParams,
+                mut results: persistent::SaveResults,
+            ) -> Promise<(), Error> {
+                let mut r = results.get();
+                r.set_token(b"done-1"); // recreate key, NOT a SturdyRef
+                let mut pol = r.init_policy();
+                pol.set_kind(wakeup_policy::Kind::Debounce);
+                pol.set_interval_ms(60_000);
+                Promise::ok(())
+            }
+        }
+        impl trigger::Server for SavableTrigger {
+            fn trigger(
+                &mut self,
+                _params: trigger::TriggerParams,
+                _results: trigger::TriggerResults,
+            ) -> Promise<(), Error> {
+                *self.fired.borrow_mut() += 1;
+                Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let cap_id = root_cap(&broker);
+            let fired = Rc::new(RefCell::new(0usize));
+            let trig: trigger::Client =
+                capnp_rpc::new_client(SavableTrigger { fired: fired.clone() });
+            let hook = caretaker_over(&broker, &cap_id, "trigger.v1", trig.into_client_hook());
+
+            // Fire BEFORE save: routes live through the captured hook.
+            let tcap: trigger::Client = FromClientHook::new(hook.add_ref());
+            let mut req = tcap.trigger_request();
+            req.get().init_payloads(1).get(0).set_text("live");
+            req.send().promise.await.unwrap();
+            assert_eq!(*fired.borrow(), 1, "pre-save fire is live");
+
+            // save(): captured path — platform mints the token AND flips.
+            let pcap: persistent::Client = FromClientHook::new(hook.add_ref());
+            let resp = pcap.save_request().send().promise.await.unwrap();
+            let token = std::str::from_utf8(resp.get().unwrap().get_token().unwrap())
+                .unwrap()
+                .to_string();
+
+            // Fire AFTER save: must route durably. Debounce -> a deferred
+            // drain is scheduled; the live hook must not see the fire.
+            let mut req2 = tcap.trigger_request();
+            req2.get().init_payloads(1).get(0).set_text("post-save");
+            req2.send().promise.await.unwrap();
+            assert_eq!(
+                *fired.borrow(),
+                1,
+                "post-save fire must not go through the captured live hook"
+            );
+            let sched = broker.list_scheduled_triggers_for_owner("alice").unwrap();
+            assert_eq!(sched.len(), 1, "debounce fire should schedule one durable drain");
+            assert_eq!(sched[0].token, token);
+
+            // save() again on the flipped wrapper: idempotent, same token.
+            let resp2 = pcap.save_request().send().promise.await.unwrap();
+            let token2 = std::str::from_utf8(resp2.get().unwrap().get_token().unwrap())
+                .unwrap()
+                .to_string();
+            assert_eq!(token2, token, "re-save on a flipped wrapper returns the same token");
         });
     }
 

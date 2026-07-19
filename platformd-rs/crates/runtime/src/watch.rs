@@ -147,8 +147,10 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         let token = std::str::from_utf8(saved.get()?.get_token()?)
             .map_err(|e| capnp::Error::failed(format!("watch: token not utf8: {e}")))?
             .to_string();
-        // Live captured wrapper fires while the Sink is awake; the next
-        // handshake upgrades `fire` to the durable re-vended wrapper.
+        // save() flipped the platform-side wrapper to durable routing, so
+        // fires through this handle already survive the Sink's hibernation
+        // (policy + restore-based delivery). The next handshake swaps in
+        // the re-vended durable wrapper — equivalent, just restated.
         let fire: trigger::Client = FromClientHook::new(notify_me);
         self.entries.borrow_mut().insert(
             token.clone(),

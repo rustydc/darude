@@ -197,6 +197,12 @@ jobs:
       # the hold surviving a platformd restart, and a clean sever.
       - name: e2e — long-lived subagents (keep + re-drive)
         run: bash scripts/e2e-subagent-keep-rs.sh
+      # Async subagents: subagent.v1 start() + a durable done Trigger —
+      # detached completion delivered through the platform's saved-cap
+      # restore path, params-direction host/holder bookkeeping, and a
+      # loud refusal of a non-durable callback.
+      - name: e2e — async subagents (start + done trigger)
+        run: bash scripts/e2e-subagent-async-rs.sh
       # Spawned-children surfacing: derived ancestor-walk access — a
       # non-admin owner sees and opens spawned children, a view-only
       # share of the parent yields a view-only child, severs blank the

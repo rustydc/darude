@@ -422,10 +422,27 @@ impl SessionPool {
     /// sessions became disposable when the handshake split made them
     /// identity-only. Returns how many entries were dropped.
     pub fn evict_idle_user_sessions(&self, max_idle: Duration) -> usize {
+        self.evict_idle_user_sessions_unless(max_idle, |_| false)
+    }
+
+    /// `evict_idle_user_sessions` with a per-grain KEEP predicate: a
+    /// session whose grain `keep()` says is busy survives even past
+    /// `max_idle`. The "re-opens on next use" safety above has one hole:
+    /// caps vended INTO a session (params a caller passed in, e.g. a
+    /// detached subagent's `done` Trigger) die with it and don't come
+    /// back on re-open. Skipping actively-working grains keeps those
+    /// live handles alive exactly while their holder is doing the work.
+    pub fn evict_idle_user_sessions_unless(
+        &self,
+        max_idle: Duration,
+        keep: impl Fn(&str) -> bool,
+    ) -> usize {
         let now = std::time::Instant::now();
         let mut entries = self.entries.borrow_mut();
         let before = entries.len();
-        entries.retain(|_, e| now.duration_since(e.last_used.get()) < max_idle);
+        entries.retain(|k, e| {
+            now.duration_since(e.last_used.get()) < max_idle || keep(&k.grain_id)
+        });
         before - entries.len()
     }
 }
@@ -754,6 +771,19 @@ mod tests {
             // is a cache hit (no third platform handshake).
             pool.get_or_open("g1", &alice, &[], &starter).await.unwrap();
             assert_eq!(handshakes.borrow().as_slice(), [true, false, false]);
+
+            // A busy grain's sessions survive the idle sweep (the keep
+            // predicate), then fall to a sweep that no longer keeps them.
+            assert_eq!(
+                pool.evict_idle_user_sessions_unless(Duration::ZERO, |g| g == "g1"),
+                0,
+                "kept grain's session must survive"
+            );
+            assert_eq!(
+                pool.evict_idle_user_sessions_unless(Duration::ZERO, |_| false),
+                1,
+                "un-kept idle session is evicted"
+            );
         });
     }
 
