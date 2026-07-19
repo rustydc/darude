@@ -40,12 +40,6 @@ FIX=scripts/fixtures/agent-budget
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
 # The fixture reuses the agent package's imaged enforcer + chat grains;
 # stage those archives (built by scripts/pack-first-party.sh) into it.
 for a in enforcer chat; do
@@ -54,31 +48,11 @@ for a in enforcer chat; do
   cp "$src" "$FIX/$a.tar"
 done
 
-rm -rf "$DATA_DIR" "$COOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-pkill -9 -f "release/llm-fake" 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true; pkill -9 -f 'release/llm-fake' 2>/dev/null || true" EXIT
-
-for i in $(seq 1 30); do
-  sleep 1
-  curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+# The fixture runs llm-fake from the host build; reap strays too.
+E2E_KILL_EXTRA="release/llm-fake"
+e2e_reset "$COOKIES"
+start_platformd
+e2e_setup_admin "$COOKIES"
 
 # --- launch the fixture cluster (provision:false, then launch once) ---
 api -X POST -H 'content-type: application/json' \
@@ -91,14 +65,7 @@ CHAT=$(api -X POST -H 'content-type: application/json' --data '{}' \
 ECHO=$(launch_app "$COOKIES" "$PORT" cap-echo echotool)
 [ -n "$CHAT" ] && [ -n "$ECHO" ] || { echo "FAIL: launch"; tail -40 "$LOG"; exit 1; }
 
-READY=0
-for i in $(seq 1 60); do
-  sleep 1
-  READY=$(api "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" -ge 4 ] && break
-done
-[ "$READY" -ge 4 ] || { echo "FAIL: only $READY/4 ready"; tail -60 "$LOG"; exit 1; }
+e2e_wait_ready 4
 
 # Offer the echo tool into the chat — this puts the chat on the agentic
 # path (has_tools), where its model can call subagent_spawn.

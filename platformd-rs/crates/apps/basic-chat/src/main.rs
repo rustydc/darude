@@ -1207,27 +1207,19 @@ async fn fire_done(
     if text.chars().count() > MAX_CHARS {
         text = text.chars().take(MAX_CHARS).collect::<String>() + " …[truncated]";
     }
+    let payload = Value::Struct(vec![
+        ("runId".into(), Value::Text(run_id.into())),
+        ("conversationId".into(), Value::Text(conv_id.into())),
+        ("ok".into(), Value::Bool(ok)),
+        (key.into(), Value::Text(text)),
+    ]);
     let mut req = done.trigger_request();
-    let mut obj = req.get().init_payloads(1).get(0).init_object(4);
-    {
-        let mut f = obj.reborrow().get(0);
-        f.set_name("runId");
-        f.init_value().set_text(run_id);
-    }
-    {
-        let mut f = obj.reborrow().get(1);
-        f.set_name("conversationId");
-        f.init_value().set_text(conv_id);
-    }
-    {
-        let mut f = obj.reborrow().get(2);
-        f.set_name("ok");
-        f.init_value().set_bool(ok);
-    }
-    {
-        let mut f = obj.reborrow().get(3);
-        f.set_name(key);
-        f.init_value().set_text(&text);
+    if let Err(e) = darude_runtime::trigger::build_trigger_value(
+        req.get().init_payloads(1).get(0),
+        &payload,
+    ) {
+        tracing::warn!("subagent start: building the done payload failed: {e}");
+        return;
     }
     if let Err(e) = req.send().promise.await {
         tracing::warn!("subagent start: firing the done trigger failed: {e}");

@@ -9,10 +9,9 @@
 #   - the parent mints a durable callback with self_notify_notifyMe,
 #     then `worker_start(task, done: cap://N)` returns
 #     (runId, conversationId) immediately — the child runs detached
-#   - the child save()s the done trigger before accepting: the
-#     saved_caps row's HOLDER is the child (it holds + fires) and the
-#     sturdy_ref's PROVIDER is the parent (it hosts + restores the
-#     trigger) — the params-direction host/holder bookkeeping
+#   - the child save()s the done trigger before accepting; the vat
+#     bookkeeping records the PARENT as the sturdy_ref provider (it
+#     hosts + restores the trigger) across the nested crossings
 #   - on completion the fire routes through the platform's saved-cap
 #     delivery: restore dials the PARENT's restorable.v1, rebuilds its
 #     SelfTrigger, and re-enters the chat — the "[notification]" turn
@@ -34,41 +33,9 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$COOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-sleep 1
-
-start_platformd() {
-  DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-  DARUDE_WORKSPACE="$(pwd)" \
-    "$BIN" >> "$LOG" 2>&1 &
-  PLATFORMD_PID=$!
-  trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
-  for i in $(seq 1 30); do
-    sleep 1
-    curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
-  done
-}
-
-: > "$LOG"
+e2e_reset "$COOKIES"
 start_platformd
-
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token in log"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created via /setup"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+e2e_setup_admin "$COOKIES"
 
 # --- launch: fake llm → parent chat ---------------------------------
 FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT")
@@ -77,30 +44,8 @@ CHAT_ID=$(launch_basic_chat "$COOKIES" "$PORT" "$FAKE_ID")
 [ -n "$CHAT_ID" ] || { echo "FAIL: couldn't launch chat"; tail -50 "$LOG"; exit 1; }
 echo "PASS: launched llm-fake + chat"
 
-READY=0
-for i in $(seq 1 45); do
-  sleep 1
-  READY=$(api "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" = "2" ] && break
-done
-[ "$READY" = "2" ] || { echo "FAIL: only $READY/2 ready"; tail -60 "$LOG"; exit 1; }
+e2e_wait_ready 2
 echo "PASS: both instances ready"
-
-send_turn() { # <content>
-  python3 - "$1" <<'EOF' > /tmp/darude-subagent-async-body.json
-import json, sys
-print(json.dumps({"content": sys.argv[1], "attachments": []}))
-EOF
-  api -X POST -H 'content-type: application/json' \
-    --data @/tmp/darude-subagent-async-body.json \
-    "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send"
-}
-
-tool_handles() {
-  api "http://localhost:$PORT/app/$CHAT_ID/api/tools" \
-    | python3 -c "import sys,json;print(' '.join(c['handle'] for c in json.load(sys.stdin)['caps']))"
-}
 
 # --- keep-spawn a worker (the child we then drive asynchronously) ---
 REPLY=$(send_turn 'spawn a kept worker

@@ -8,6 +8,7 @@
 // rides the ordinary offer machinery (rpc::offer), and the row just
 // records the decision.
 
+use darude_runtime::now_millis;
 use anyhow::{anyhow, Result};
 use darude_broker::Db;
 use rusqlite::params;
@@ -171,11 +172,6 @@ pub fn resolve_request(
         return Err(anyhow!("request {id} is not pending"));
     }
     Ok(())
-}
-
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

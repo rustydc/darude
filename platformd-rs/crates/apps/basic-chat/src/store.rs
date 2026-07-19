@@ -28,9 +28,9 @@
 // works, nothing persists across restart — i.e. exactly the old
 // behavior.
 
+use darude_runtime::now_millis;
 use std::cell::RefCell;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -576,10 +576,6 @@ fn latest_summary(
 /// 0, which only affects list ordering, never correctness.
 fn seq_of(id: &str) -> i64 {
     id.trim_start_matches('c').parse().unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

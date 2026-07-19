@@ -35,34 +35,9 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$ACOOKIES" "$BCOOKIES" "$CCOOKIES"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
-
-for i in $(seq 1 30); do
-  sleep 1
-  curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token in log"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$ACOOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin alice created via /setup"
+e2e_reset "$ACOOKIES" "$BCOOKIES" "$CCOOKIES"
+start_platformd
+e2e_setup_admin "$ACOOKIES"
 
 aapi() { curl -sf -b "$ACOOKIES" "$@"; }
 bapi() { curl -sf -b "$BCOOKIES" "$@"; }
@@ -92,14 +67,7 @@ ECHO_ID=$(launch_app "$BCOOKIES" "$PORT" cap-echo echo-tool)
 [ -n "$FAKE_ID" ] && [ -n "$CHAT_ID" ] && [ -n "$ECHO_ID" ] \
   || { echo "FAIL: bob couldn't launch the cluster"; tail -50 "$LOG"; exit 1; }
 
-READY=0
-for i in $(seq 1 45); do
-  sleep 1
-  READY=$(bapi "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" = "3" ] && break
-done
-[ "$READY" = "3" ] || { echo "FAIL: only $READY/3 of bob's instances ready"; tail -60 "$LOG"; exit 1; }
+e2e_wait_ready 3 "$BCOOKIES"
 bapi -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$CHAT_ID\",\"source\":\"$ECHO_ID\",\"label\":\"echo\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \

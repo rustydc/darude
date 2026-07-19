@@ -20,18 +20,10 @@ use capnp::capability::Promise;
 use capnp_rpc::pry;
 use darude_broker::Broker;
 use darude_runtime::introspect::Value;
+use darude_runtime::now_millis;
 use darude_wire::saver_capnp::saver;
 use darude_wire::schedule_v1_capnp::schedule;
 use darude_wire::trigger_v1_capnp::trigger_value;
-
-/// Wall-clock millis. Matches the platformd convention (no chrono dep).
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 // -- Saver ------------------------------------------------------------
 

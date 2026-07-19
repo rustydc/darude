@@ -1,3 +1,4 @@
+use darude_runtime::now_millis;
 use std::sync::Arc;
 // Supervisor — owns the lifecycle of app subprocesses. Direct port of
 // packages/platformd/src/supervisor.ts (less the inline BootstrapApi
@@ -2424,16 +2425,6 @@ fn inner_child_pid(pid: u32) -> Option<u32> {
         p = first_child(p)?;
     }
     None
-}
-
-/// Wall-clock millis since the epoch. Matches the convention used
-/// elsewhere in platformd (auth, install, main) — no chrono dep.
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Derive the OCI grain spec for the gVisor launcher — the bwrap-parity

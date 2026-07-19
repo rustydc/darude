@@ -23,6 +23,7 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp::Error;
 use capnp_rpc::pry;
 use darude_runtime::introspect::Value;
+use darude_runtime::now_millis;
 use darude_wire::persistent_capnp::{persistent, wakeup_policy};
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::self_notify_v1_capnp::self_notify;
@@ -38,13 +39,6 @@ pub trait SelfFire {
     /// Re-enter the chat once for a whole batch of pokes that fired on this
     /// inbox (one `trigger(List)` call coalesces them per the cap's policy).
     fn fire(&self, memo_id: String, payloads: Vec<Value>) -> LocalBoxFuture<'static, ()>;
-}
-
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Lower a `wake` string to a `(WakeupPolicy.Kind, intervalMs)` pair:

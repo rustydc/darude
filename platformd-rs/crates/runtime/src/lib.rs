@@ -46,6 +46,11 @@ pub mod sessions;
 /// scope type and a change probe.
 pub mod watch;
 
+// Wall-clock millis since the epoch — THE shared clock helper (defined
+// in `watch`, where bridges already import it; re-exported here so
+// everything else stops hand-rolling copies).
+pub use watch::now_millis;
+
 pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::blob_capnp::blob;
 pub use darude_wire::code_exec_v1_capnp::code_exec_v1;

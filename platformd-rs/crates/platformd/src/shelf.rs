@@ -22,6 +22,7 @@
 // handlers directly; the capnp servers in rpc/shelf.rs call the same
 // functions and add cap minting on top.
 
+use darude_runtime::now_millis;
 use anyhow::{anyhow, Result};
 use darude_broker::{Broker, Db};
 use rusqlite::params;
@@ -508,11 +509,6 @@ pub async fn spawn_from_package(
     }
 
     Ok(launched)
-}
-
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

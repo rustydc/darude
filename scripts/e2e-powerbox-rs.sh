@@ -33,36 +33,9 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 
 source "$(dirname "$0")/lib-e2e.sh"
 
-if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd..."
-  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-    echo "FAIL: cargo build"; exit 1; }
-fi
-
-rm -rf "$DATA_DIR" "$COOKIES" "$BCOOK"
-pkill -9 -f "$BIN" 2>/dev/null || true
-pkill -9 -f /darude/bin/ 2>/dev/null || true
-sleep 1
-
-DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
-DARUDE_WORKSPACE="$(pwd)" \
-  "$BIN" > "$LOG" 2>&1 &
-PLATFORMD_PID=$!
-trap "kill $PLATFORMD_PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
-
-for i in $(seq 1 30); do
-  sleep 1
-  curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
-done
-SETUP_TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/^setup?token=//')
-[ -n "$SETUP_TOKEN" ] || { echo "FAIL: no setup token"; cat "$LOG"; exit 1; }
-
-curl -sf -c "$COOKIES" -H 'content-type: application/json' \
-  --data "{\"token\":\"$SETUP_TOKEN\",\"handle\":\"alice\",\"displayName\":\"Alice\",\"password\":\"hunter2hunter2\"}" \
-  "http://localhost:$PORT/setup" > /dev/null
-echo "PASS: admin created"
-
-api() { curl -sf -b "$COOKIES" "$@"; }
+e2e_reset "$COOKIES" "$BCOOK"
+start_platformd
+e2e_setup_admin "$COOKIES"
 invoke() { # <grain> <method> <params-json>
   api -X POST -H 'content-type: application/json' \
     --data "{\"interface\":\"cap_echo.v1\",\"method\":\"$2\",\"params\":$3}" \
@@ -73,14 +46,7 @@ invoke() { # <grain> <method> <params-json>
 FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT")
 ECHO_ID=$(launch_app "$COOKIES" "$PORT" cap-echo asker)
 [ -n "$FAKE_ID" ] && [ -n "$ECHO_ID" ] || { echo "FAIL: launches"; tail -40 "$LOG"; exit 1; }
-READY=0
-for i in $(seq 1 45); do
-  sleep 1
-  READY=$(api "http://localhost:$PORT/api/instances" \
-    | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))")
-  [ "$READY" = "2" ] && break
-done
-[ "$READY" = "2" ] || { echo "FAIL: only $READY/2 ready"; tail -60 "$LOG"; exit 1; }
+e2e_wait_ready 2
 echo "PASS: llm-fake + cap-echo ready"
 
 # Baseline: nothing received yet.
