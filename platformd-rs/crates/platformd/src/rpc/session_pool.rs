@@ -152,6 +152,11 @@ struct SessionKey {
 /// connection alive (and the hooks valid).
 pub struct SessionEntry {
     provides: HashMap<String, Box<dyn ClientHook>>,
+    /// Last time this entry was pulled from the pool (opened or cache
+    /// hit). Drives idle eviction of USER sessions — cheap identity
+    /// views since the handshake split, safe to drop and re-open
+    /// (caretakers resolve through the pool per call).
+    last_used: std::cell::Cell<std::time::Instant>,
     _driver: tokio::task::JoinHandle<Result<(), capnp::Error>>,
 }
 
@@ -259,6 +264,7 @@ impl SessionPool {
             rights: rights.to_vec(),
         };
         if let Some(e) = self.entries.borrow().get(&key).cloned() {
+            e.last_used.set(std::time::Instant::now());
             return Ok(e);
         }
         // The platform channel precedes any user session: it delivers
@@ -316,6 +322,7 @@ impl SessionPool {
         wake: bool,
     ) -> Result<Rc<SessionEntry>> {
         if let Some(e) = self.platform_channels.borrow().get(grain_id).cloned() {
+            e.last_used.set(std::time::Instant::now());
             return Ok(e);
         }
         // Wake the grain if hibernated/not-yet-started (skipped on the
@@ -405,6 +412,22 @@ impl SessionPool {
         self.entries.borrow_mut().retain(|k, _| k.grain_id != grain_id);
         self.platform_channels.borrow_mut().remove(grain_id);
     }
+
+    /// Drop USER sessions idle for longer than `max_idle`. Platform
+    /// channels are exempt: they are the boot-lifetime channel, torn
+    /// down with the grain (evict_grain), never by idleness. Safe by
+    /// construction — caretakers resolve through the pool on every
+    /// call, so a dropped entry just re-opens on next use. This is
+    /// the answer to the pool's old "grows unboundedly" note: user
+    /// sessions became disposable when the handshake split made them
+    /// identity-only. Returns how many entries were dropped.
+    pub fn evict_idle_user_sessions(&self, max_idle: Duration) -> usize {
+        let now = std::time::Instant::now();
+        let mut entries = self.entries.borrow_mut();
+        let before = entries.len();
+        entries.retain(|_, e| now.duration_since(e.last_used.get()) < max_idle);
+        before - entries.len()
+    }
 }
 
 /// Dial session.sock and return (bootstrap, driver task).
@@ -492,7 +515,11 @@ async fn open_session(
         provides = ?provides.keys().collect::<Vec<_>>(),
         "session opened"
     );
-    Ok(SessionEntry { provides, _driver: driver })
+    Ok(SessionEntry {
+        provides,
+        last_used: std::cell::Cell::new(std::time::Instant::now()),
+        _driver: driver,
+    })
 }
 
 /// The PLATFORM CHANNEL handshake: requires + restored in, the
@@ -540,7 +567,11 @@ async fn open_platform_channel(
         exports = ?provides.keys().collect::<Vec<_>>(),
         "platform channel opened"
     );
-    Ok(SessionEntry { provides, _driver: driver })
+    Ok(SessionEntry {
+        provides,
+        last_used: std::cell::Cell::new(std::time::Instant::now()),
+        _driver: driver,
+    })
 }
 
 #[cfg(test)]
@@ -669,6 +700,60 @@ mod tests {
             }
             assert_eq!(seen[1].1, "alice");
             assert_eq!(seen[2].1, "bob");
+        });
+    }
+
+    // Idle eviction drops USER sessions only; the platform channel is
+    // boot-lifetime. A dropped user session transparently re-opens on
+    // next use (caretakers resolve through the pool per call).
+    #[test]
+    fn idle_eviction_spares_the_platform_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let data_dir = std::env::temp_dir()
+                .join(format!("darude-evict-{}", uuid::Uuid::new_v4()));
+            let run = data_dir.join("instances").join("g1").join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let sock = run.join("session.sock");
+            let handshakes: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+            let seen = handshakes.clone();
+            let factory: SessionFactory = Rc::new(move |ctx: SessionContext| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    seen.borrow_mut().push(ctx.is_platform);
+                    Ok(SessionProvides::new())
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            let pool = SessionPool::new(data_dir);
+            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
+            let alice = PrincipalKey { username: "alice".into(), display_name: String::new() };
+            pool.get_or_open("g1", &alice, &[], &starter).await.unwrap();
+            assert_eq!(handshakes.borrow().as_slice(), [true, false]);
+
+            // Everything is idle at ZERO: the user session drops, the
+            // platform channel stays.
+            assert_eq!(pool.evict_idle_user_sessions(Duration::ZERO), 1);
+            assert_eq!(pool.evict_idle_user_sessions(Duration::ZERO), 0, "idempotent");
+
+            // Next use re-opens the user session; the platform channel
+            // is a cache hit (no third platform handshake).
+            pool.get_or_open("g1", &alice, &[], &starter).await.unwrap();
+            assert_eq!(handshakes.borrow().as_slice(), [true, false, false]);
         });
     }
 

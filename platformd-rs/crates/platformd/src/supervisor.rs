@@ -1970,6 +1970,12 @@ impl Supervisor {
     ///
     /// Designed to be spawned once from main on the LocalSet. Loops
     /// forever; returns Future is never completed except by panic.
+    /// User sessions idle this long are dropped from the pool (they
+    /// re-open on next use). Generous: eviction is bookkeeping, not
+    /// hibernation — the grain itself stays governed by its own
+    /// hibernate policy.
+    const USER_SESSION_MAX_IDLE: Duration = Duration::from_secs(15 * 60);
+
     pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
         loop {
             tokio::time::sleep(check_interval).await;
@@ -1981,6 +1987,14 @@ impl Supervisor {
     /// running the timer loop. `pub` so out-of-crate integration tests
     /// (the durable-held-caps gVisor smoke) can force a hibernation.
     pub async fn hibernation_sweep_once(&self, now: std::time::Instant) {
+        // Ride the same clock: drop idle user sessions (identity-only
+        // views since the handshake split; platform channels exempt).
+        let dropped = self
+            .sessions
+            .evict_idle_user_sessions(Self::USER_SESSION_MAX_IDLE);
+        if dropped > 0 {
+            tracing::debug!(dropped, "session pool: evicted idle user sessions");
+        }
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
@@ -4171,7 +4185,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                         spawner_instance_id: grain_id.to_string(),
                         authority_cap_id: cap.id.clone(),
                         allow_packages,
-                        session_id: format!("owner-session:{}", principal.username),
+                        session_id: "platform-channel".to_string(),
                     };
                     let client: spawn::Client = capnp_rpc::new_client(spawn_impl);
                     out.push(crate::rpc::session_pool::RequiredCap {
@@ -4300,7 +4314,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             },
                             user_id: cap.object_id.clone(),
                             authority_cap_id: cap.id.clone(),
-                            session_id: format!("owner-session:{}", principal.username),
+                            session_id: "platform-channel".to_string(),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,
@@ -4347,7 +4361,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     &cap,
                     &interface,
                     grain_id,
-                    "owner-session",
+                    "platform-channel",
                     provider,
                 ) {
                     out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });

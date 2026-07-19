@@ -390,7 +390,8 @@ pub async fn offer_cap(
         &cap_row,
         &primary_iface,
         &target,
-        "powerbox", // session_id placeholder for audit attribution
+        // Audit actor: the platform's powerbox flow, not a user session.
+        "platform:powerbox",
         lp,
     )
     .ok_or_else(|| anyhow!("mint_caretaker returned None for {primary_iface}"))?;

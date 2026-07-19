@@ -395,6 +395,20 @@ CREATE TABLE secrets (
 `session_id` (who actually invoked it) — so the log can show "capability minted for A,
 invoked over B's session," which is the useful shape once delegation exists.
 
+**The attribution model, in full.** Three mechanisms cover the three kinds of actor,
+with no per-user requires delivery anywhere:
+
+- **User sessions** — a consumer acting AS a user dials the provider through a
+  per-(principal, rights) session; the provider sees the identity, the audit row's
+  `session_id` carries it.
+- **Tagged caretaker children** (`Taggable.withTag`) — a multi-user grain doing work
+  *on behalf of* a user through its own instance-level binding tags the cap per user
+  (basic-chat tags its llm cap "alice" per turn); the tagged child is its own severable
+  grant row, so per-user attribution AND per-user revocation ride the lattice itself.
+- **The platform channel** — platform work (powerbox delivery, replay, restores, spawn
+  provisioning) acts as the platform and now says so (`session_id = "platform-channel"`
+  / `"platform:powerbox"`), never wearing a borrowed owner principal.
+
 ---
 
 ## App manifest
