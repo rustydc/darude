@@ -71,6 +71,16 @@ fi
 echo "build-apps: building platformd (needed by state-template builds)…"
 ( cd platformd-rs && cargo build --release --bin platformd )
 
+# The supervisor mounts the static musl darude-egress-bridge into every
+# bridged grain (all tiers — it's the in-sandbox entrypoint), so template
+# builds die on spawn without it. Build it up front too; incremental, so
+# effectively free when already built. (musl target + musl-tools come from
+# scripts/setup-ubuntu.sh.)
+if [ -z "${DARUDE_EGRESS_BRIDGE_STATIC:-}" ]; then
+  echo "build-apps: building static grain bridge (needed at grain spawn)…"
+  scripts/build-egress-bridge-static.sh
+fi
+
 # Image grains boot their state-template under gVisor; default to the gVisor
 # tier and tolerate this host's hybrid cgroups (crun can't run here). fetch.sh
 # already defaults these, but exporting keeps every app consistent.
