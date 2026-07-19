@@ -142,15 +142,10 @@ fn meta_map(db: &Db, user_id: &str) -> Result<std::collections::HashMap<(EntryKi
     })
 }
 
-/// The primary callable interface of an instance: the offer-cap rule
-/// (first provide that isn't the accept_cap channel). None when the
-/// grain provides nothing callable (HTTP-only apps).
+/// The primary callable interface of an instance: its declared `api`.
+/// None when the grain declares none (HTTP-only apps).
 fn primary_interface(grain: &crate::manifest::GrainConfig) -> Option<String> {
-    grain
-        .provides
-        .iter()
-        .map(|p| p.interface.clone())
-        .find(|i| i != "accept_cap.v1")
+    grain.api.clone()
 }
 
 /// Project the user's shelf out of the lattice. Returns ALL entries,
@@ -549,9 +544,8 @@ grains:
     auto_start: true
     runtime: { type: command, command: ["/bin/true"] }
     routes: [{ path: /, type: http }]
-    provides:
-      - interface: accept_cap.v1
-      - interface: subagent.v1
+    api: subagent.v1
+    hooks: { accept_caps: true }
 "#,
         )
         .unwrap();
@@ -622,6 +616,7 @@ grains:
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let grains = |u: &crate::users::UserRow| {

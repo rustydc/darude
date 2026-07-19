@@ -24,8 +24,7 @@ runtime:
   type: command
   command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
 
-provides:
-  - interface: code.exec.v1
+api: code.exec.v1
 
 requires:
   web:

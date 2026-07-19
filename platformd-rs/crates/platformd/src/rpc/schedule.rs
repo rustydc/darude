@@ -275,6 +275,7 @@ mod tests {
             display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })
         .unwrap()
     }

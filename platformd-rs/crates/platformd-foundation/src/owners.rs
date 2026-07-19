@@ -56,6 +56,7 @@ pub fn set_owner(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })?;
     Ok(())
 }
@@ -330,6 +331,7 @@ mod tests {
                 display_tag: tag.map(|t| t.into()),
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap()
     }

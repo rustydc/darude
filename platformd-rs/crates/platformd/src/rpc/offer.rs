@@ -1,8 +1,8 @@
 // Powerbox-offer driver — the platform side of `AcceptCap.accept`.
 //
 // The receiver-side capnp interface (`AcceptCap`) lives in
-// schemas/accept-cap.capnp. Any grain advertising
-// `provides: accept_cap.v1` opts in to receiving caps offered by
+// schemas/accept-cap.capnp. Any grain opting in with
+// `hooks: { accept_caps: true }` receives caps offered by
 // the user. The driver below is the *platform side* of that flow:
 //
 //   1. An HTTP handler authenticates the user, validates they own
@@ -33,11 +33,11 @@ use crate::manifest::{parse as parse_manifest, Manifest};
 pub struct OfferParams {
     pub target: String,
     pub source: String,
-    /// Which of the source's provided interfaces to introduce. None
-    /// = pick the first non-acceptCap interface (the typical case
-    /// for single-interface grains like wave). Used when the source
-    /// advertises more than one offerable interface and the user
-    /// wants to pick which.
+    /// Which of the source's exported interfaces to introduce. None
+    /// = the grain's declared `api:` (total by doctrine: one
+    /// offerable interface per grain). Some = an explicit pin, e.g.
+    /// `accept_cap.v1` to chain receivers; persisted on the grant as
+    /// offer_interface so replay re-delivers the same pick.
     pub interface: Option<String>,
     /// Human-readable name the user picked at offer time. Lands in
     /// OpaqueCap.label so the receiver can disambiguate caps of the
@@ -81,23 +81,6 @@ pub struct OfferParams {
     ///     when both routes are possible (the caller — powerbox UI —
     ///     re-asks the user with an explicit choice).
     pub slot: Option<String>,
-}
-
-/// The source grain's default offerable interface: the first provide
-/// that isn't platform plumbing. `accept_cap.v1` (the receive inlet)
-/// and `restorable.v1` (the wake-rebuild hook) are advertised by any
-/// grain that receives caps or holds durable ones — neither is ever
-/// the thing a user means to share, so the default skips them. Used
-/// by both the initial offer (when the caller doesn't pin an
-/// interface) and the replay-on-ready (which re-derives the
-/// interface from the manifest every time).
-fn primary_offerable_interface(grain: &crate::manifest::GrainConfig) -> Option<String> {
-    grain
-        .provides
-        .iter()
-        .map(|p| p.interface.as_str())
-        .find(|i| *i != "accept_cap.v1" && *i != "restorable.v1")
-        .map(str::to_string)
 }
 
 /// A `many:` requires slot on the offer target that the offered
@@ -221,36 +204,30 @@ pub async fn offer_cap(
         .or_else(|| instance_display_name(db, &source).ok().flatten())
         .unwrap_or_else(|| source.clone());
 
-    // 1. Determine which of the source's provided interfaces to
-    // introduce. If the caller pinned one, validate it's actually
-    // advertised. Otherwise pick the first non-acceptCap entry —
-    // the typical "I want to share this wave" case; the user can
-    // explicitly pick `accept_cap.v1` to chain receivers (e.g. an
-    // automation grain that introduces caps to a chat on the
-    // user's behalf), but defaulting to it would surprise.
+    // 1. Determine which of the source's exported interfaces to
+    // introduce. The default is the grain's one declared `api:` —
+    // total and unambiguous by doctrine. A caller can still pin any
+    // export (e.g. `accept_cap.v1` to chain receivers — an automation
+    // grain that introduces caps to a chat on the user's behalf), but
+    // defaulting to a hook would surprise.
     let (manifest, source_grain_id) = read_manifest_and_grain_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
     let source_grain = manifest
         .grain(&source_grain_id)
         .unwrap_or_else(|| manifest.primary_grain());
-    let advertised: Vec<&str> = source_grain
-        .provides
-        .iter()
-        .map(|p| p.interface.as_str())
-        .collect();
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
-            if !advertised.iter().any(|a| *a == iface) {
+            if !source_grain.exports().iter().any(|a| a == iface) {
                 return Err(anyhow!(
-                    "source grain {source} does not advertise interface {iface}"
+                    "source grain {source} does not export interface {iface}"
                 ));
             }
             iface.to_string()
         }
-        None => primary_offerable_interface(source_grain).ok_or_else(|| {
+        None => source_grain.api.clone().ok_or_else(|| {
             anyhow!(
-                "source grain {source} has no offerable interface; pin one \
-                 explicitly to offer accept_cap.v1 or restorable.v1"
+                "source grain {source} declares no `api:`; pin an exported \
+                 interface explicitly to offer a hook"
             )
         })?,
     };
@@ -283,10 +260,7 @@ pub async fn offer_cap(
     let target_grain = target_manifest
         .grain(&target_grain_id)
         .unwrap_or_else(|| target_manifest.primary_grain());
-    let target_has_accept = target_grain
-        .provides
-        .iter()
-        .any(|p| p.interface == "accept_cap.v1");
+    let target_has_accept = target_grain.hooks.accept_caps;
     let candidates = matching_slots(target_grain, &primary_iface);
     let chosen_slot = route_offer(
         params.slot.as_deref(),
@@ -311,6 +285,7 @@ pub async fn offer_cap(
             display_tag: Some(format!("powerbox-slot:{source}")),
             offerer_username: params.offerer_username.clone(),
             offer_label: Some(label.clone()),
+            offer_interface: Some(primary_iface.clone()),
         })?;
         // Liveness: open sessions snapshotted the old binding set at
         // handshake time. Evict and immediately re-handshake the owner
@@ -372,6 +347,9 @@ pub async fn offer_cap(
         offerer_username: params.offerer_username.clone(),
         // Persist the label so replay re-delivers under the same name.
         offer_label: Some(label.clone()),
+        // Persist the vended interface so replay re-delivers WHAT WAS
+        // GRANTED (an explicitly-pinned hook offer survives wakes).
+        offer_interface: Some(primary_iface.clone()),
     })?;
 
     // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
@@ -390,6 +368,7 @@ pub async fn offer_cap(
         display_tag: Some(format!("powerbox:{source}")),
         offerer_username: params.offerer_username.clone(),
         offer_label: None,
+        offer_interface: Some(primary_iface.clone()),
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -514,25 +493,29 @@ pub async fn replay_auto_offers_for_target(
 
     for row in powerbox_rows {
         let source = row.object_id.clone();
-        // The capabilities row no longer carries an interface, so
-        // pull the primary non-acceptCap interface out of the
-        // source grain's manifest — the same default the original
-        // offer flow used.
-        let iface = match read_manifest_and_grain_for_instance(db, &source) {
-            Ok((m, gid)) => {
-                let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                match primary_offerable_interface(g) {
-                    Some(i) => i,
-                    None => {
-                        tracing::warn!(source = %source, "replay: source has no offerable interface");
-                        continue;
+        // Re-deliver WHAT WAS GRANTED: the offer path persists the
+        // vended interface on the row (offer_interface — delivery
+        // metadata, not authorization). Rows minted before that
+        // column fall back to the source grain's declared api — the
+        // same default the original offer used.
+        let iface = match row.offer_interface.clone().filter(|s| !s.is_empty()) {
+            Some(i) => i,
+            None => match read_manifest_and_grain_for_instance(db, &source) {
+                Ok((m, gid)) => {
+                    let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                    match g.api.clone() {
+                        Some(i) => i,
+                        None => {
+                            tracing::warn!(source = %source, "replay: source declares no api");
+                            continue;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!(source = %source, "replay: manifest: {e}");
-                continue;
-            }
+                Err(e) => {
+                    tracing::warn!(source = %source, "replay: manifest: {e}");
+                    continue;
+                }
+            },
         };
         let source_principal = match row.offerer_username.as_deref() {
             Some(u) if !u.is_empty() => PrincipalKey {

@@ -2889,7 +2889,7 @@ fn decode_trigger_payload(bytes: Option<&[u8]>) -> darude_runtime::introspect::V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, ProvidesEntry, RuntimeSpec};
+    use crate::manifest::{GrainConfig, HibernatePolicy, Manifest, RuntimeSpec};
     use crate::snapshot::SupervisorSnapshot;
     use darude_broker::{Broker, Db};
     use std::collections::BTreeMap;
@@ -3346,7 +3346,8 @@ mod tests {
                 binds: vec![],
             },
             routes: vec![],
-            provides: Vec::<ProvidesEntry>::new(),
+            api: None,
+            hooks: Default::default(),
             requires: BTreeMap::new(),
             rights: vec![],
             hibernate,

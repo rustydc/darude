@@ -691,6 +691,7 @@ impl GenericCaretakerHook {
                 // A cap re-wrapped as it crosses the membrane carries no
                 // powerbox offer label (it isn't a user-driven offer).
                 offer_label: None,
+                offer_interface: None,
             })
             .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
         let provider = self.inner.provider.with_captured(interface.clone(), raw);
@@ -1760,6 +1761,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap()
     }
@@ -2210,6 +2212,7 @@ mod tests {
                     display_tag: None,
                     offerer_username: None,
                     offer_label: None,
+                    offer_interface: None,
                 })
                 .unwrap();
             let raw_llm: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);

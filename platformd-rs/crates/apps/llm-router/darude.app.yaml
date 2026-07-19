@@ -29,8 +29,7 @@ runtime:
 
 routes: []
 
-provides:
-  - interface: llm.chat.v1
+api: llm.chat.v1
 
 # The multi-binding provider slot. Standalone it's legitimately empty
 # at launch; a package wires siblings via `from:` (a list), and the

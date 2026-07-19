@@ -217,6 +217,7 @@ fn durable_gvisor_smoke() {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let obj_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"doc-1");

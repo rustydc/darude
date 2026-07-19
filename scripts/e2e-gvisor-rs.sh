@@ -423,9 +423,8 @@ grains:
       image: "darude.local/llm-fake@$LF_DIGEST"
       archive: "img.tar"
       command: ["/llm-fake"]
-    provides:
-      - interface: llm.chat.v1
-        rights: [complete]
+    api: llm.chat.v1
+    rights: [complete]
 YAML
   [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
   LF_TGZ=$(mktemp --suffix=.tgz); tar -czf "$LF_TGZ" -C "$LF_APP" .

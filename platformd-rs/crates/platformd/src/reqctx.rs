@@ -112,12 +112,12 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // by its root grain's (renameable) name — there's no separate
             // package "app name" in the running-grain UI.
             let grain_id = mani.as_ref().map(|(_, g)| g.clone());
+            // "provides" in the payload = the grain's exports (api +
+            // hook interfaces) — same contents the old provides list
+            // carried, so the shell's filters keep working.
             let provides: Vec<String> = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| {
-                    m.grain(grain_id)
-                        .map(|g| g.provides.iter().map(|p| p.interface.clone()).collect())
-                })
+                .and_then(|(m, grain_id)| m.grain(grain_id).map(|g| g.exports()))
                 .unwrap_or_default();
             // interface -> the grain's declared rights, so the powerbox UI
             // can render a checkbox per right for the chosen source. Rights
@@ -129,9 +129,9 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 .and_then(|(m, grain_id)| {
                     m.grain(grain_id).map(|g| {
                         let roles = crate::manifest::grain_declared_roles(g);
-                        g.provides
-                            .iter()
-                            .map(|p| (p.interface.clone(), serde_json::json!(roles)))
+                        g.exports()
+                            .into_iter()
+                            .map(|i| (i, serde_json::json!(roles)))
                             .collect()
                     })
                 })

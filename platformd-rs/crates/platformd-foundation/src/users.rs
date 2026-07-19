@@ -231,6 +231,7 @@ pub fn create_service_account(
         display_tag: Some("agent".into()),
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })?;
     Ok(UserRow {
         id,
@@ -336,6 +337,7 @@ pub fn bind_agent_grain(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
     })
 }
 
@@ -776,6 +778,7 @@ mod tests {
                 display_tag: Some("powerbox:tool-grain".into()),
                 offerer_username: Some("agent".into()),
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         // A cap the grain holds in its own right (a binding) survives.
@@ -789,6 +792,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
 
@@ -818,6 +822,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let onward = broker
@@ -830,6 +835,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
 

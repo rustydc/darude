@@ -360,8 +360,8 @@ handle is what lets two caps of the same interface coexist.
   per-method marshalling. The `ToolRegistry` is built from caps **offered
   into the grain** over `accept_cap.v1` (see Wiring), not from the session
   `requires` set.
-- **Wiring**: the grist manifest (`apps/grist/darude.app.yaml`) declares
-  `provides: accept_cap.v1` — the tool inlet — alongside `grist.v1`, and
+- **Wiring**: the grist manifest (`apps/grist/darude.app.yaml`) opts into
+  `hooks: { accept_caps: true }` — the tool inlet — alongside `api: grist.v1`, and
   `start.sh` exports `DARUDE_GRIST_TOOL_SOCK` for both the Node worker and
   the bridge. The owner powerbox-offers a cap (e.g. web.fetch) into the
   grain; it arrives at the bridge's `accept_cap` as an `OpaqueCap` and

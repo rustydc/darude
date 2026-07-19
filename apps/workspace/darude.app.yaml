@@ -69,10 +69,7 @@ grains:
     # share dialog offers these, and they flow to ctx.rights /
     # X-Darude-Permissions unchanged.
     rights: [observe, control]
-    provides:
-      - interface: workspace.v1
-    # Auto-offer this workspace.v1 into the monitor's `many:` slot at launch
-    # — same machinery as the agent package's tool grains.
+    api: workspace.v1
     offer_to: { grain: monitor, slot: workspaces }
     requires:
       # The git connection(s). A `many` require: bind any number of forgejo

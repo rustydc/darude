@@ -36,8 +36,7 @@ grains:
       - path: /
         type: http
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       net:
         # Provider talks only to the OpenAI API; pinned at the proxy.
@@ -52,8 +51,7 @@ grains:
       archive: "anthropic.tar"
       command: ["/llm-anthropic-provider"]
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       net:
         # Provider talks only to the Anthropic API; pinned at the proxy.
@@ -68,8 +66,7 @@ grains:
       archive: "router.tar"
       command: ["/llm-router"]
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       providers:
         interface: llm.chat.v1
@@ -86,8 +83,7 @@ grains:
       archive: "enforcer.tar"
       command: ["/llm-enforcer"]
     rights: [complete]
-    provides:
-      - interface: llm.chat.v1
+    api: llm.chat.v1
     requires:
       llm:
         interface: llm.chat.v1
@@ -106,11 +102,8 @@ grains:
       - path: /
         type: http
     rights: [edit, view]
-    provides:
-      - interface: accept_cap.v1
-      # capnp drive surface: what a spawned subagent copy of this
-      # grain is addressed through (see the `spawner` require).
-      - interface: subagent.v1
+    api: subagent.v1
+    hooks: { accept_caps: true }
     requires:
       llm:
         interface: llm.chat.v1
@@ -132,8 +125,7 @@ grains:
       archive: "search.tar"
       command: ["/web-search"]
     rights: [search]
-    provides:
-      - interface: web.search.v1
+    api: web.search.v1
     requires:
       net:
         # Brave search API only; pinned at the proxy.
@@ -149,8 +141,7 @@ grains:
       archive: "fetch.tar"
       command: ["/web-fetch"]
     rights: [fetch]
-    provides:
-      - interface: web.fetch.v1
+    api: web.fetch.v1
     requires:
       net:
         # web-fetch fetches arbitrary user/agent-supplied URLs by
@@ -167,8 +158,7 @@ grains:
       type: command
       command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
     rights: [run]
-    provides:
-      - interface: code.exec.v1
+    api: code.exec.v1
     requires:
       web:
         interface: web.fetch.v1

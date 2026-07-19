@@ -73,8 +73,8 @@ chat app  (Basic Chat)
   pure consumer
 ```
 
-Two facts make this work. **An app can `provide` an interface, not just `require` one** —
-the enforcer is an ordinary no-secret/no-egress app whose manifest declares `provides:
+Two facts make this work. **An app can serve an interface, not just `require` one** —
+the enforcer is an ordinary no-secret/no-egress app whose manifest declares `api:
 llm.chat.v1`. And **one secret = one provider app**: a provider is the minimal
 secret-holding unit, never shared; two OpenAI keys means two provider apps with two
 disjoint compromise scopes.
@@ -401,7 +401,12 @@ invoked over B's session," which is the useful shape once delegation exists.
 
 `darude.app.yaml`. `requires:` is heterogeneous — interface capabilities and platform
 capabilities (`net`) — and the manifest schema and grant UI treat all of them uniformly
-as capabilities. An app may also `provide:` an interface.
+as capabilities. A grain declares at most ONE peer-facing interface as `api:` (scalar
+by design — one offerable interface per grain is doctrine; a grain wanting two splits
+into two grains), and opts into platform mechanisms under `hooks:` (semantic flags —
+`accept_caps` for the powerbox delivery inlet, `restore` for durable-cap wake rebuild;
+the platform owns the mapping to wire interfaces, so manifests never name
+`accept_cap.v1`/`restorable.v1`).
 
 ```yaml
 id: llm-enforcer
@@ -420,9 +425,8 @@ storage:
   sqlite:
     migrations: migrations/
 
-provides:
-  - interface: llm.chat.v1
-    rights: [complete]
+api: llm.chat.v1
+rights: [complete]
 
 requires:
   llm:
@@ -450,14 +454,14 @@ capability.
 
 ### Publish a service — not an RPC
 
-`provides:` is static, declared in the manifest, known at install. An app never calls
-"publish." The only runtime interaction is the **bootstrap handshake** at session start,
+The served surface (`api:` + `hooks:`) is static, declared in the manifest, known at
+install. An app never calls "publish." The only runtime interaction is the **bootstrap handshake** at session start,
 which is bidirectional:
 
 ```text
 session start (Cap'n Web bootstrap interface):
   platform -> app : { logical_name -> caretaker }   for each `requires:`
-  app -> platform : { interface -> impl_object }     for each `provides:`
+  app -> platform : { interface -> impl_object }     for the api + each hook
 ```
 
 The asymmetry preserves the floor. On the *requires* side the app receives a caretaker
@@ -514,7 +518,7 @@ control DB).
 
 A provided service is not callable the instant the platform mints a caretaker to it — it
 is callable once the providing process is up *and has completed its handshake* (exported
-its `provides:` object). Caretakers to a provided service must therefore be **readiness-
+its api object). Caretakers to a provided service must therefore be **readiness-
 gated**: queue or error cleanly until the provider has exported. For the MVP chain this
 means dependency-ordered startup (provider, then enforcer, then chat) or lazy/retrying
 caretakers. This is part of the app-supervisor open item.

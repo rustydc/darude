@@ -16,8 +16,7 @@ runtime:
   type: command
   command: ["{{workspace}}/platformd-rs/target/release/web-fetch"]
 
-provides:
-  - interface: web.fetch.v1
+api: web.fetch.v1
 
 requires:
   net:

@@ -42,8 +42,7 @@ routes:
 # JVM and socat) registers wave.v1 on /darude/run/cap.sock. Other apps
 # that `requires: wave: { interface: wave.v1 }` get a broker-minted
 # caretaker pointing at this bridge.
-provides:
-  - interface: wave.v1
+api: wave.v1
 
 # Read-only shares: unpatched Wave ignores X-Darude-Permissions — every
 # document operation flows through the GWT/Atmosphere realtime channel

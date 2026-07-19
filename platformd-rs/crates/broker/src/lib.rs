@@ -44,6 +44,12 @@ pub struct GrantParams {
     /// the initial delivery and each replay into one cap. None for grants
     /// with no offer label.
     pub offer_label: Option<String>,
+    /// Which of the source's exported interfaces this grant vends (the
+    /// delivered OpaqueCap's type). Written by the powerbox offer path;
+    /// read by replay-on-ready so re-delivery carries what was granted
+    /// instead of re-deriving a default. Delivery metadata like
+    /// offer_label — never authorization. None for non-offer grants.
+    pub offer_interface: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,8 +230,8 @@ impl Broker {
                 "INSERT INTO capabilities (
                     id, subject_id, object_id, rights_json,
                     parent_id, logical, display_tag, offerer_username,
-                    offer_label, created_at, expires_at, revoked_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)",
+                    offer_label, offer_interface, created_at, expires_at, revoked_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)",
                 params![
                     id,
                     params.subject_id,
@@ -236,6 +242,7 @@ impl Broker {
                     params.display_tag,
                     params.offerer_username,
                     params.offer_label,
+                    params.offer_interface,
                     created_at,
                 ],
             )?;
@@ -284,6 +291,7 @@ impl Broker {
             display_tag: Some(tag.into()),
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })
     }
 
@@ -621,6 +629,7 @@ impl Broker {
             display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })
     }
 
@@ -1517,6 +1526,7 @@ mod tests {
             display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
         })
         .unwrap()
     }
@@ -1545,6 +1555,7 @@ mod tests {
                 display_tag: Some("powerbox:obj".into()),
                 offerer_username: None,
                 offer_label: Some("My Notes".into()),
+                offer_interface: None,
             })
             .unwrap();
         let row = b.get_capability(&id).unwrap().unwrap();
@@ -1574,6 +1585,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let listed = b.list_capabilities_for_subject("grain").unwrap();
@@ -1627,6 +1639,7 @@ mod tests {
                 display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
             })
             .unwrap();
         let child = b1
@@ -1639,6 +1652,7 @@ mod tests {
                 display_tag: None,
             offerer_username: None,
             offer_label: None,
+            offer_interface: None,
             })
             .unwrap();
         b1.sever(&parent, "test").unwrap();

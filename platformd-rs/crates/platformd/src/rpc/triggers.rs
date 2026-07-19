@@ -90,6 +90,7 @@ pub async fn restore_for_fire(
         display_tag: None,
         offerer_username: None,
         offer_label: None,
+        offer_interface: None,
         created_at: 0,
         expires_at: None,
         revoked_at: None,
@@ -776,6 +777,7 @@ mod tests {
                 display_tag: None,
                 offerer_username: None,
                 offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let t1 = broker
@@ -998,6 +1000,7 @@ mod tests {
                     display_tag: None,
                     offerer_username: None,
                     offer_label: None,
+                    offer_interface: None,
                 })
                 .unwrap();
             let obj_b64 =
