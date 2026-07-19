@@ -44,6 +44,13 @@ use std::pin::Pin;
 /// genuinely wedged) get force-killed and the platform moves on.
 const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
 
+/// Idle threshold applied to grains that declare no `hibernate:`
+/// policy of their own (override with DARUDE_HIBERNATE_IDLE_SECS).
+/// One hour: long enough that an interactively-used grain never
+/// notices, short enough that a catalog of per-user grains doesn't
+/// hold a small host's RAM overnight.
+const DEFAULT_HIBERNATE_IDLE_SECS: u64 = 3600;
+
 /// How long begin_maintenance waits for a quiesced grain to reach
 /// Stopped. Covers the SIGTERM grace plus the hibernation sweep's
 /// SIGKILL escalation (sweep interval 10s + HIBERNATE_GRACE) with
@@ -130,6 +137,14 @@ pub struct Supervisor {
     /// (FactoryImpl) push StartInstance/OfferCap through it — the same
     /// door the HTTP handlers use.
     cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>>,
+    /// Idle threshold (seconds) applied to grains whose manifest
+    /// declares no `hibernate:` policy. Hibernation is the platform
+    /// default, not an opt-in: wake-on-HTTP and wake-on-call make it
+    /// invisible apart from wake latency, so a grain must say
+    /// `idle_secs: 0` to stay resident, not the reverse. Seeded from
+    /// DARUDE_HIBERNATE_IDLE_SECS (default 1 hour); Cell so tests can
+    /// shrink it.
+    default_hibernate_idle_secs: std::cell::Cell<u64>,
 }
 
 /// What begin_maintenance observed while quiescing — the HTTP layer
@@ -261,7 +276,25 @@ impl Supervisor {
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
             cmd_tx: RefCell::new(None),
+            default_hibernate_idle_secs: std::cell::Cell::new(
+                std::env::var("DARUDE_HIBERNATE_IDLE_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(DEFAULT_HIBERNATE_IDLE_SECS),
+            ),
         }
+    }
+
+    /// The effective hibernate idle threshold for a grain, in seconds:
+    /// the manifest's `hibernate.idle_secs` when declared, else the
+    /// platform default. 0 — from either source — means "never
+    /// hibernate", the explicit manifest-level opt-out.
+    pub fn hibernate_idle_secs(&self, grain: &GrainConfig) -> u64 {
+        grain
+            .hibernate
+            .as_ref()
+            .map(|p| p.idle_secs)
+            .unwrap_or_else(|| self.default_hibernate_idle_secs.get())
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -1962,8 +1995,9 @@ impl Supervisor {
     }
 
     /// Background sweep: every `check_interval`, walk every Ready
-    /// instance with a hibernate policy, and SIGTERM the ones idle
-    /// longer than their `idle_secs`. Also walks Stopping instances
+    /// instance and SIGTERM the ones idle longer than their effective
+    /// hibernate threshold (manifest `idle_secs`, else the platform
+    /// default — see hibernate_idle_secs). Also walks Stopping instances
     /// to escalate to SIGKILL if SIGTERM was ignored past the grace
     /// period. The reap task in start_instance catches the exit and
     /// transitions the state machine to Stopped; the next
@@ -2058,17 +2092,17 @@ impl Supervisor {
                 continue;
             }
 
-            let Some(policy) = s.grain.hibernate.as_ref() else {
-                continue;
-            };
-            if policy.idle_secs == 0 {
+            // No policy → the platform default applies; only an
+            // explicit `idle_secs: 0` keeps a grain resident forever.
+            let idle_limit = self.hibernate_idle_secs(&s.grain);
+            if idle_limit == 0 {
                 continue;
             }
             if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
                 continue;
             }
             let idle = now.duration_since(*s.last_seen_at.borrow());
-            if idle < Duration::from_secs(policy.idle_secs) {
+            if idle < Duration::from_secs(idle_limit) {
                 continue;
             }
             // Active calls hold the instance: don't kill a provider
@@ -3458,7 +3492,8 @@ mod tests {
     /// - Ready + idle + hibernate-policy + alive pid → SIGTERM (and
     ///   transition to Stopping).
     /// - Anything Stopped/Starting → leave alone.
-    /// - No hibernate policy → leave alone, even if idle for ages.
+    /// - No hibernate policy → the platform default threshold applies
+    ///   (an instance inside it is left alone).
     /// - Within idle threshold → leave alone.
     /// We test by running a single sweep iteration and inspecting
     /// status transitions; the SIGTERM target is fork()ed in-test
@@ -3504,7 +3539,8 @@ mod tests {
                 ),
             );
 
-            // 3. Ineligible: idle but no policy.
+            // 3. Ineligible: no policy → the platform default (1h)
+            //    applies, and 120s idle is well inside it.
             sup.state.borrow_mut().insert(
                 "no-policy".into(),
                 dummy_state(
@@ -3535,17 +3571,15 @@ mod tests {
             let snapshot: Vec<Rc<InstanceState>> =
                 sup.state.borrow().values().cloned().collect();
             for s in snapshot {
-                let Some(policy) = s.grain.hibernate.as_ref() else {
-                    continue;
-                };
-                if policy.idle_secs == 0 {
+                let idle_limit = sup.hibernate_idle_secs(&s.grain);
+                if idle_limit == 0 {
                     continue;
                 }
                 if !matches!(*s.status.borrow(), InstanceStatus::Ready) {
                     continue;
                 }
                 let idle = now.duration_since(*s.last_seen_at.borrow());
-                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                if idle < std::time::Duration::from_secs(idle_limit) {
                     continue;
                 }
                 let Some(pid) = *s.pid.borrow() else {
@@ -3621,16 +3655,14 @@ mod tests {
             let snapshot: Vec<Rc<InstanceState>> =
                 sup.state.borrow().values().cloned().collect();
             for s in snapshot {
-                let Some(policy) = s.grain.hibernate.as_ref() else {
-                    continue;
-                };
-                if policy.idle_secs == 0
+                let idle_limit = sup.hibernate_idle_secs(&s.grain);
+                if idle_limit == 0
                     || !matches!(*s.status.borrow(), InstanceStatus::Ready)
                 {
                     continue;
                 }
                 let idle = now.duration_since(*s.last_seen_at.borrow());
-                if idle < std::time::Duration::from_secs(policy.idle_secs) {
+                if idle < std::time::Duration::from_secs(idle_limit) {
                     continue;
                 }
                 if *s.active_calls.borrow() > 0 {
@@ -3650,6 +3682,75 @@ mod tests {
             assert!(matches!(
                 *sup.state.borrow()["free"].status.borrow(),
                 InstanceStatus::Stopping
+            ));
+        });
+    }
+
+    /// Hibernation is the platform default: a grain with NO
+    /// `hibernate:` policy falls under the platform-wide idle
+    /// threshold, and only an explicit `idle_secs: 0` opts a grain
+    /// out. (Shrinks the default so the test doesn't idle for an
+    /// hour.)
+    #[test]
+    fn hibernation_default_applies_without_policy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sup = fresh_supervisor();
+            sup.default_hibernate_idle_secs.set(60);
+
+            // Both idle 120s > the 60s default. "defaulted" has no
+            // policy; "opted-out" says idle_secs: 0 explicitly.
+            sup.state.borrow_mut().insert(
+                "defaulted".into(),
+                dummy_state("defaulted", InstanceStatus::Ready, 120, Some(99999), None),
+            );
+            sup.state.borrow_mut().insert(
+                "opted-out".into(),
+                dummy_state(
+                    "opted-out",
+                    InstanceStatus::Ready,
+                    120,
+                    Some(99999),
+                    Some(HibernatePolicy { idle_secs: 0 }),
+                ),
+            );
+
+            // Inline one sweep iteration (same body as the loop),
+            // stopping short of the actual SIGTERM (pid is bogus).
+            let now = std::time::Instant::now();
+            let snapshot: Vec<Rc<InstanceState>> =
+                sup.state.borrow().values().cloned().collect();
+            for s in snapshot {
+                let idle_limit = sup.hibernate_idle_secs(&s.grain);
+                if idle_limit == 0
+                    || !matches!(*s.status.borrow(), InstanceStatus::Ready)
+                {
+                    continue;
+                }
+                let idle = now.duration_since(*s.last_seen_at.borrow());
+                if idle < std::time::Duration::from_secs(idle_limit) {
+                    continue;
+                }
+                if *s.active_calls.borrow() > 0 {
+                    continue;
+                }
+                if s.pid.borrow().is_none() {
+                    continue;
+                }
+                *s.status.borrow_mut() = InstanceStatus::Stopping;
+            }
+
+            assert!(matches!(
+                *sup.state.borrow()["defaulted"].status.borrow(),
+                InstanceStatus::Stopping
+            ));
+            assert!(matches!(
+                *sup.state.borrow()["opted-out"].status.borrow(),
+                InstanceStatus::Ready
             ));
         });
     }

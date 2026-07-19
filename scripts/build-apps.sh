@@ -37,7 +37,7 @@ for a in "$@"; do
   case "$a" in
     --clean) CLEAN=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
-    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,"");print} NR>1 && !/^#/{exit}' "$0"; exit 0 ;;
+    -h|--help) awk 'NR>1 { if (!/^#/) exit; sub(/^# ?/,""); print }' "$0"; exit 0 ;;
     -*) echo "build-apps: unknown flag $a" >&2; exit 2 ;;
     *) APPS+=("$a") ;;
   esac

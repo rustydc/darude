@@ -66,7 +66,10 @@ For isolation, issue `*.darude.example.com` via DNS-01:
 ## Step 3 — EC2
 
 - Ubuntu 24.04 LTS AMI, **t3.medium** (4 GB) or bigger. Wave's JVM
-  uses ~1.5 GB; chat + provider + enforcer add ~300 MB.
+  uses ~1.5 GB; chat + providers + router add ~300 MB. Grains
+  hibernate after an hour idle by default
+  (`DARUDE_HIBERNATE_IDLE_SECS`), so RAM scales with *concurrently
+  active* grains, not the total catalog.
 - 20 GB gp3 EBS.
 - Elastic IP attached.
 - Security group: 80/443 inbound; 22 from your IP.
@@ -80,6 +83,40 @@ sudo apt-get install -y docker.io docker-compose-v2 git
 sudo usermod -aG docker $USER
 exit && ssh back in   # so the docker group sticks
 ```
+
+### Or: script the host half (`deploy/ec2-setup.sh`)
+
+Everything from here through Step 5 — minus the AWS-console clicks —
+is automated by one idempotent script. It installs Docker, clones the
+repo, scaffolds `.env`, writes a compose override, and (optionally)
+formats a dedicated **btrfs volume** and builds the bridged app
+catalog on it:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/rustydc/darude/main/deploy/ec2-setup.sh
+bash ec2-setup.sh --host darude.example.com --email you@example.com \
+                  --device /dev/nvme1n1 --with-apps --up
+```
+
+Run `--help` for all flags. The btrfs volume (`--device`, a second gp3
+EBS volume) is what makes **grain-template clones copy-on-write**:
+`clone_dir` reflinks (`FICLONE`) only when the shipped
+`apps/<x>/template/` dir and `data/instances/` share a filesystem, and
+in the stock compose topology (image-baked apps dir + named volume)
+they never do — clones silently fall back to byte copy. The generated
+`docker-compose.override.yml` bind-mounts both from the btrfs mount,
+which also means apps built on the host show up in the container
+without an image rebuild, and adds container log rotation. Without
+`--device` everything still works; clones are just byte copies
+(tens of MB — the multi-second win of templates is skipped init work,
+which you get on any filesystem; see `docs/grain-templates.md`).
+
+`--with-apps` runs `scripts/setup-ubuntu.sh` + `scripts/build-apps.sh`
+on the host to build the bridged catalog (miniflux, forgejo, grist,
+hedgedoc, …) and seal their state templates — the Docker image itself
+only ships Wave, collab-notes, and the first-party grains, and the
+template builds boot each grain once under gVisor, which can't happen
+inside `docker build`.
 
 ## Step 4A — all-in-one (Caddy + DNS-01)
 
@@ -210,8 +247,13 @@ share-links are how you invite people. **Do not enable
 `allowSignup` on a public link** if you have a real OpenAI key —
 anyone who clicks gets a chat grain that calls your key. Either:
 
-- Keep `DARUDE_FAKE_OPENAI=1`, or
+- Use the key-free **llm-fake** app for anything public (launch a
+  chat wired to llm-fake from the shell), or
 - Invite people via direct shares only (`/api/instances/<id>/share`
-  with their handle, no signup-via-link), or
-- Wire the enforcer's `budgetTokens` to a real persistent budget
-  (currently lives in-memory per restart; ~50 lines to persist).
+  with their handle, no signup-via-link), and
+- Set hard spend limits on the OpenAI/Anthropic dashboards. The
+  bundled llm-enforcer is no longer part of the agent's default
+  wiring (its ledger is in-memory and resets on every
+  restart/hibernation — unfinished design); it remains in the
+  catalog as a standalone package you can powerbox between a chat
+  and the router for a best-effort soft cap.

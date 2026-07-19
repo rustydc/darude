@@ -178,6 +178,13 @@ impl Manifest {
 pub struct HibernatePolicy {
     /// Idle threshold in seconds. The supervisor checks every
     /// ~10s; actual hibernation lags by at most that interval.
+    ///
+    /// Hibernation is the platform default: a grain that declares no
+    /// `hibernate:` block gets the platform-wide threshold
+    /// (DARUDE_HIBERNATE_IDLE_SECS, 1 hour). Declare this only to
+    /// override the default — shorter for something heavy, or an
+    /// explicit `idle_secs: 0` for the rare grain that must stay
+    /// resident.
     pub idle_secs: u64,
 }
 

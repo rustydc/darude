@@ -111,9 +111,6 @@ requires:
     egress: true
 
 # Single-household grain: one bundled SQLite DB holds the lists +
-# recipes. State lives under /darude/state; hibernation evicts the whole
-# app cleanly and HTTP wake-on-call brings it back.
-# Mealie is a Python web app behind Caddy (heavier than a single Go
-# binary). Sleep it after 10 min idle; the next request wakes it.
-hibernate:
-  idle_secs: 600
+# recipes. State lives under /darude/state; the platform-default
+# hibernation evicts the whole app cleanly after an hour idle and
+# HTTP wake-on-call brings it back.

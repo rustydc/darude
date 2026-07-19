@@ -49,7 +49,7 @@ mutually trusts every other and they share one control plane.
 
 ## The lever that shrinks the hard part: gang-schedule wired clusters
 
-The agent package launches chat → enforcer → provider → code → fetch → search
+The agent package launches chat → router → providers → code → fetch → search
 as **one cluster wired at install**, and those caps are the *hot path* — they
 call each other constantly. Co-locate the whole launch on one node
 (`cluster_id` placement key). Then intra-cluster caps never leave the box, and

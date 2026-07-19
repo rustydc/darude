@@ -47,10 +47,9 @@ routes:
 api: photoprism.v1
 
 # Indexing and ML are memory-heavy while active but the grain idles
-# cheap to wake: SQLite + one process. Sleep after 10 min idle;
-# HTTP wake-on-call restarts it with the library intact.
-hibernate:
-  idle_secs: 600
+# cheap to wake: SQLite + one process. The platform-default
+# hibernation sleeps it after an hour idle; HTTP wake-on-call
+# restarts it with the library intact.
 
 # Read-only shares: unpatched public-mode photoprism ignores
 # X-Darude-Permissions, so the web UI can't be held to a read-only
