@@ -44,14 +44,17 @@ literal*:
 
 ## Operating it
 
-Shell → **egress** tab (admin-only): pick an egress-capable grain,
-enter the private IP, give a reason, grant. Revoke from the same table.
-Or over HTTP:
+Shell → **egress** tab, "private egress" section. The tab itself is
+owner-scoped (every user sees their own grains' egress — modes, the
+domain ledger; see `docs/egress-ledger.md`), but the LAN grant
+controls in it are admin-only: pick an egress-capable grain, enter the
+private IP, give a reason, grant. Revoke from the same table. Owners
+see grants touching their grains read-only. Or over HTTP:
 
 ```
-GET  /api/admin/egress                 → { grants, instances }
-POST /api/admin/egress/grant          { instanceId, host, reason }
-POST /api/admin/egress/revoke         { instanceId, host? }   # host omitted = all
+GET  /api/egress                       → { grants, instances, domains }  # owner-scoped; admins see all
+POST /api/admin/egress/grant          { instanceId, host, reason }       # admin-only
+POST /api/admin/egress/revoke         { instanceId, host? }   # host omitted = all; admin-only
 ```
 
 The grain still needs `egress: true` (or an allowlist) in its manifest

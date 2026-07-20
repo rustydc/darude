@@ -2247,28 +2247,28 @@ async fn route_api_admin_isolation_revoke(
     }
 }
 
-// --- admin: private egress (the LAN whitelist) --------------------------
+// --- egress: the per-grain view + the admin LAN whitelist ---------------
 //
-// The egress proxy refuses private-range targets no matter what a
-// manifest allowlists — a manifest is author/installer-controlled, so
-// "any user installs an app" must never become "any user reaches the
-// LAN". A `private_egress` grant is the only override: an admin
-// authorizes ONE instance to reach ONE private IP literal. Consulted
-// live per connection, so revoking cuts the next connection. See
-// docs/private-egress.md.
+// Per-grain egress (the mode, the domain ledger, approve/block) is the
+// grain OWNER's authority — the same rule as every other per-instance
+// owner action — so the egress view is available to every user, scoped
+// to the instances they manage; admins see all. The one admin-only
+// power in here is the private-egress (LAN) grant: the proxy refuses
+// private-range targets no matter what a manifest allowlists — a
+// manifest is author/installer-controlled, so "any user installs an
+// app" must never become "any user reaches the LAN" — and by the same
+// logic "owns a grain" must not either. Owners still SEE grants on
+// their instances (transparency about what an admin opened), but
+// grant/revoke stays admin. See docs/private-egress.md and
+// docs/egress-ledger.md.
 
-/// GET /api/admin/egress — live grants, plus the egress-capable
-/// instances an admin might grant to (for the dashboard's picker).
-async fn route_api_admin_egress_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+/// GET /api/egress — the caller's egress view: their egress-capable
+/// instances (with modes), those instances' domain ledgers, and any
+/// private-egress grants on them. Admins see every instance.
+async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
-    }
     let rows: Vec<(String, String, String)> = match state.db.with(|c| {
         let mut stmt = c.prepare(
             "SELECT id, package_id, name FROM app_instances
@@ -2280,12 +2280,26 @@ async fn route_api_admin_egress_get(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    // Ownership scope: everything below — pickers, ledger, grants — is
+    // filtered through this set, so a non-admin never sees another
+    // user's instances, names, or contacted domains.
+    let manages = |instance_id: &str| {
+        user.is_admin
+            || darude_platformd_lib::owners::get_owner(&state.db, instance_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(&user.id)
+    };
     let mut instance_names: HashMap<String, String> = HashMap::new();
     let mut instances = Vec::new();
     for (id, package_id, name) in rows {
+        if !manages(&id) {
+            continue;
+        }
         instance_names.insert(id.clone(), name.clone());
-        // Only egress-capable grains can use a grant; keep the picker
-        // to those.
+        // Only egress-capable grains have an egress surface; keep the
+        // pickers to those.
         let Ok(manifest) =
             darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &package_id)
         else {
@@ -2307,6 +2321,8 @@ async fn route_api_admin_egress_get(
     };
     let grants: Vec<_> = grants
         .into_iter()
+        // Admins keep sight of dangling grants on deleted instances.
+        .filter(|(_, instance_id, ..)| user.is_admin || instance_names.contains_key(instance_id))
         .map(|(id, instance_id, host, reason, granted_by, created_at)| {
             serde_json::json!({
                 "id": id,
@@ -2327,6 +2343,8 @@ async fn route_api_admin_egress_get(
     };
     let domains: Vec<_> = domains
         .into_iter()
+        // Ownership scope again; admins keep rows on deleted instances.
+        .filter(|d| user.is_admin || instance_names.contains_key(&d.instance_id))
         .map(|d| {
             // "pending" only in prompt mode — a stale pending stamp on
             // an auto-mode grain is inert and shouldn't read as a
@@ -2465,21 +2483,20 @@ struct EgressDomainPayload {
     host: String,
 }
 
-/// POST /api/admin/egress/block — block one host (exact, IP literal, or
-/// `*.wildcard`) for one instance. Applies to the instance's next
-/// proxied connection. Works pre-emptively: the host need not have been
-/// contacted yet.
-async fn route_api_admin_egress_block(
+/// POST /api/egress/block — owner/admin blocks one host (exact, IP
+/// literal, or `*.wildcard`) for one instance: the "no" answer to a
+/// prompt, and the kill switch for an already-approved host. Applies
+/// to the instance's next proxied connection. Works pre-emptively: the
+/// host need not have been contacted yet.
+async fn route_api_egress_block(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<EgressDomainPayload>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
     }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
     let host = body.host.trim();
     if host.is_empty() {
         return err(StatusCode::BAD_REQUEST, "host is required");
@@ -2506,19 +2523,17 @@ async fn route_api_admin_egress_block(
     }
 }
 
-/// POST /api/admin/egress/unblock — lift a block; the contact history
-/// stays in the ledger.
-async fn route_api_admin_egress_unblock(
+/// POST /api/egress/unblock — owner/admin lifts a block; the contact
+/// history stays in the ledger.
+async fn route_api_egress_unblock(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<EgressDomainPayload>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
     }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
     match state.broker.unblock_egress_domain(&body.instance_id, body.host.trim(), &user.id) {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "unblocked": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2596,28 +2611,6 @@ async fn route_api_egress_approve(
     }
     match state.broker.approve_egress_domain(&body.instance_id, host, &user.id) {
         Ok(()) => json(StatusCode::OK, serde_json::json!({ "approved": true })),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-/// POST /api/egress/deny — owner/admin answers a prompt with "no":
-/// blocks the host for this instance (the same block the admin ledger
-/// uses, so it also cuts an already-approved host).
-async fn route_api_egress_deny(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<EgressDomainPayload>,
-) -> Response {
-    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
-        return resp;
-    }
-    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
-    let host = body.host.trim();
-    if host.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "host is required");
-    }
-    match state.broker.block_egress_domain(&body.instance_id, host, &user.id) {
-        Ok(()) => json(StatusCode::OK, serde_json::json!({ "blocked": true })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -4584,14 +4577,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
-        .route("/api/admin/egress", get(route_api_admin_egress_get))
+        .route("/api/egress", get(route_api_egress_get))
         .route("/api/admin/egress/grant", post(route_api_admin_egress_grant))
         .route("/api/admin/egress/revoke", post(route_api_admin_egress_revoke))
-        .route("/api/admin/egress/block", post(route_api_admin_egress_block))
-        .route("/api/admin/egress/unblock", post(route_api_admin_egress_unblock))
         .route("/api/egress/pending", get(route_api_egress_pending))
         .route("/api/egress/approve", post(route_api_egress_approve))
-        .route("/api/egress/deny", post(route_api_egress_deny))
+        .route("/api/egress/block", post(route_api_egress_block))
+        .route("/api/egress/unblock", post(route_api_egress_unblock))
         .route("/api/egress/mode", post(route_api_egress_mode))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))

@@ -145,7 +145,7 @@ function EgressApprovals() {
     const key = p.instanceId + "|" + p.host;
     setBusy(key);
     try {
-      const r = await post(`/api/egress/${approve ? "approve" : "deny"}`, {
+      const r = await post(`/api/egress/${approve ? "approve" : "block"}`, {
         instanceId: p.instanceId,
         host: p.host,
       });
@@ -1183,11 +1183,14 @@ export function IsolationTab() {
   </section>`;
 }
 
-// --- private egress (admin: the LAN whitelist) -------------------------
+// --- egress (owner-scoped: modes, the domain ledger; admin: LAN grants) --
 
 export function EgressTab() {
   const app = useApp();
-  const { data, reload } = useLoader(() => getJson("/api/admin/egress"), [app.tick]);
+  const isAdmin = !!app.me?.is_admin;
+  // Owner-scoped: the API returns only the caller's grains (all of
+  // them for an admin), so the same tab serves both.
+  const { data, reload } = useLoader(() => getJson("/api/egress"), [app.tick]);
   const grants = data?.grants || [];
   const instances = data?.instances || [];
   const domains = data?.domains || [];
@@ -1221,7 +1224,7 @@ export function EgressTab() {
     reload();
   }
   async function setBlocked(d, blocked) {
-    const r = await post(`/api/admin/egress/${blocked ? "block" : "unblock"}`, {
+    const r = await post(`/api/egress/${blocked ? "block" : "unblock"}`, {
       instanceId: d.instanceId,
       host: d.host,
     });
@@ -1233,7 +1236,7 @@ export function EgressTab() {
       alert("pick a grain and enter a host (exact, IP, or *.wildcard)");
       return;
     }
-    const r = await post("/api/admin/egress/block", {
+    const r = await post("/api/egress/block", {
       instanceId: blockInstanceId,
       host: blockHost.trim(),
     });
@@ -1255,65 +1258,75 @@ export function EgressTab() {
     reload();
   }
 
+  // The LAN whitelist is the one admin-only power on this tab: owning
+  // a grain must not become a path onto the LAN, so owners see grants
+  // touching their grains (transparency) but only admins grant/revoke.
+  const privateEgress =
+    !isAdmin && grants.length === 0
+      ? null
+      : html`<h2>private egress</h2>
+          <p class="status">
+            The egress proxy refuses LAN/private targets no matter what an
+            app's manifest allowlists — installing an app must never open the
+            LAN. A grant here authorizes ONE grain to reach ONE private IP
+            literal (a Home Assistant box, a NAS); only an admin can grant or
+            revoke. Checked per connection: revoking cuts the next
+            connection, no restart. See docs/private-egress.md.
+          </p>
+          ${isAdmin
+            ? html`<div class="row">
+                <select value=${instanceId} onChange=${(e) => setInstanceId(e.target.value)}>
+                  <option value="">— egress-capable grain —</option>
+                  ${instances.map(
+                    (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
+                      ${i.name} (${i.appId})
+                    </option>`,
+                  )}
+                </select>
+                <input
+                  placeholder="192.168.1.10"
+                  value=${host}
+                  onInput=${(e) => setHost(e.target.value)}
+                />
+                <button onClick=${grant}>grant</button>
+              </div>`
+            : null}
+          <table>
+            <thead><tr>
+              <th>grain</th><th>host</th><th>reason</th><th>granted by</th><th></th>
+            </tr></thead>
+            <tbody>
+              ${grants.length === 0
+                ? html`<tr><td colspan="5" class="status">no private-egress grants — the LAN is shut</td></tr>`
+                : grants.map(
+                    (g) => html`<tr key=${g.id}>
+                      <td>${g.instanceName || html`<code class="id">${g.instanceId.slice(0, 8)}</code>`}</td>
+                      <td><code>${g.host}</code></td>
+                      <td>${g.reason || "—"}</td>
+                      <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
+                      <td>${isAdmin ? html`<button onClick=${() => revoke(g)}>revoke</button>` : null}</td>
+                    </tr>`,
+                  )}
+            </tbody>
+          </table>`;
+
   return html`<section>
-    <h2>private egress</h2>
-    <p class="status">
-      The egress proxy refuses LAN/private targets no matter what an
-      app's manifest allowlists — installing an app must never open the
-      LAN. A grant here authorizes ONE grain to reach ONE private IP
-      literal (a Home Assistant box, a NAS). Checked per connection:
-      revoking cuts the next connection, no restart. See
-      docs/private-egress.md.
-    </p>
-    <div class="row">
-      <select value=${instanceId} onChange=${(e) => setInstanceId(e.target.value)}>
-        <option value="">— egress-capable grain —</option>
-        ${instances.map(
-          (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
-            ${i.name} (${i.appId})
-          </option>`,
-        )}
-      </select>
-      <input
-        placeholder="192.168.1.10"
-        value=${host}
-        onInput=${(e) => setHost(e.target.value)}
-      />
-      <button onClick=${grant}>grant</button>
-    </div>
-    <table>
-      <thead><tr>
-        <th>grain</th><th>host</th><th>reason</th><th>granted by</th><th></th>
-      </tr></thead>
-      <tbody>
-        ${grants.length === 0
-          ? html`<tr><td colspan="5" class="status">no private-egress grants — the LAN is shut</td></tr>`
-          : grants.map(
-              (g) => html`<tr key=${g.id}>
-                <td>${g.instanceName || html`<code class="id">${g.instanceId.slice(0, 8)}</code>`}</td>
-                <td><code>${g.host}</code></td>
-                <td>${g.reason || "—"}</td>
-                <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
-                <td><button onClick=${() => revoke(g)}>revoke</button></td>
-              </tr>`,
-            )}
-      </tbody>
-    </table>
+    ${privateEgress}
 
     <h2>egress mode</h2>
     <p class="status">
-      auto: a grain's first contact with a host approves itself — the
-      ledger below is the audit of those auto-approvals. prompt: a new
-      host (one the app's manifest doesn't already allowlist) is refused
-      until the grain's owner approves it — the owner gets a pending
-      card on the instances tab (and a push, if subscribed). Applies to
-      the grain's next connection.
+      Your grains' egress, your call. auto: a grain's first contact with
+      a host approves itself — the ledger below is the audit of those
+      auto-approvals. prompt: a new host (one the app's manifest doesn't
+      already allowlist) is refused until you approve it — a pending
+      card appears on the instances tab (and a push, if subscribed).
+      Applies to the grain's next connection.
     </p>
     <table>
       <thead><tr><th>grain</th><th>mode</th><th></th></tr></thead>
       <tbody>
         ${instances.length === 0
-          ? html`<tr><td colspan="3" class="status">no egress-capable grains</td></tr>`
+          ? html`<tr><td colspan="3" class="status">no egress-capable grains you manage</td></tr>`
           : instances.map(
               (i) => html`<tr key=${i.instanceId}>
                 <td>${i.name} (${i.appId})</td>
@@ -1330,8 +1343,8 @@ export function EgressTab() {
 
     <h2>domains contacted</h2>
     <p class="status">
-      Every host each grain has asked the egress proxy for, per grain —
-      the approval column shows who let it through (auto, the app's
+      Every host your grains have asked the egress proxy for — the
+      approval column shows who let it through (auto, the app's
       manifest, an admin grant, or a user). Block an entry to cut that
       grain off that host on its next connection; blocks and approvals
       can also be added pre-emptively (exact host, IP literal, or

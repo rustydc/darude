@@ -39,14 +39,15 @@ you want surfaced), and blocks:
   grants: two users' instances of one app have separate ledgers and
   separate modes.
 - **Blockable.** Any entry can be flipped to *blocked* from the shell's
-  egress tab (`POST /api/admin/egress/block`) or by the owner denying
-  a prompt (`POST /api/egress/deny`). Blocks are consulted live per
-  connection, so a block cuts the grain's *next* connection to that
-  host — the capability-sever discipline, no restart. A block
-  overrides everything, including an approval or a private-egress
-  grant. Blocks and approvals can also be created **pre-emptively**
-  for a host the grain has never contacted, using the allowlist's
-  syntax: an exact name, an IP literal, or a `*.example.com` wildcard.
+  egress tab or an approval card (`POST /api/egress/block`,
+  owner-or-admin) — blocking is also the "no" answer to a prompt.
+  Blocks are consulted live per connection, so a block cuts the
+  grain's *next* connection to that host — the capability-sever
+  discipline, no restart. A block overrides everything, including an
+  approval or a private-egress grant. Blocks and approvals can also be
+  created **pre-emptively** for a host the grain has never contacted,
+  using the allowlist's syntax: an exact name, an IP literal, or a
+  `*.example.com` wildcard.
 - **Audited.** `egress_domain.approve` / `.block` / `.unblock` and
   `egress.mode` land in the broker's audit stream next to the proxy's
   own `net.egress` rows. (Recording a contact does not emit an audit
@@ -59,18 +60,27 @@ block/approve entries land on the same row.
 
 ## Where it shows up
 
-- **Owners:** pending prompts appear as an approval card on the shell's
+Per-grain egress is the grain **owner's** authority, and the surfaces
+are scoped accordingly (admins see every instance):
+
+- Pending prompts appear as an approval card on the shell's
   **instances** tab (allow / block per host), live over SSE, plus a Web
   Push ping when a new prompt lands and a dismiss when the queue
-  empties. API: `GET /api/egress/pending`, `POST /api/egress/approve`,
-  `POST /api/egress/deny`, `POST /api/egress/mode` — all owner-or-admin
-  per instance.
-- **Admins:** the **egress** tab lists per-grain modes (with a
-  toggle) and the full ledger under "domains contacted": grain, host,
-  allowed/denied counts, approval provenance, last contact, and
-  approve/block/unblock actions, with a form for pre-emptive blocks.
-  API: `GET /api/admin/egress` (the `domains` array, plus `mode` on
-  each instance) and `/api/admin/egress/block` / `unblock`.
+  empties.
+- The **egress** tab — visible to every user, scoped to the grains
+  they manage — carries the per-grain mode toggle and the full ledger
+  under "domains contacted": grain, host, allowed/denied counts,
+  approval provenance, last contact, and approve/block/unblock
+  actions, with a form for pre-emptive blocks. The tab's private-egress
+  (LAN) section is the one admin-only control in it: owners see grants
+  touching their grains, but granting/revoking the LAN stays admin
+  (`docs/private-egress.md`).
+
+API: `GET /api/egress` (the caller's instances with modes, `domains`,
+and visible `grants`), `GET /api/egress/pending`, and `POST
+/api/egress/approve` / `block` / `unblock` / `mode` — all
+owner-or-admin per instance. Admin-only: `POST /api/admin/egress/grant`
+/ `revoke` for private-egress grants.
 
 ## Scope notes
 
