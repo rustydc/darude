@@ -4,7 +4,9 @@
 #
 # What this installs:
 #   - System packages: build toolchain, libs, sandboxing tools,
-#     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist),
+#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (javac
+#     for collab-notes; the `jar` tool wave's fetch.sh patches the
+#     server jar with), Node.js (grist), Python 3 (grist),
 #     PostgreSQL (miniflux's bundled datastore), curl / git / unzip /
 #     xxd / socat / bubblewrap / capnp / skopeo.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
@@ -59,7 +61,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -117,6 +119,7 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   busybox-static \
   postgresql \
   openjdk-8-jre-headless \
+  openjdk-21-jdk-headless \
   libvips42 \
   python3 \
   python3-pip \
