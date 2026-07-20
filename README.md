@@ -31,8 +31,11 @@ chain), and each caretaker logs its own invocations. Apps run under
 namespace** (`ENETUNREACH` — strong, free, impossible to misconfigure).
 An app with egress runs in *the same* empty namespace; its only way out
 is a bind-mounted socket served by a platform **forward proxy** that
-enforces a host allowlist, blocks SSRF/metadata targets, and audits
-every connection — so egress is, literally, a held capability. The
+enforces a host allowlist, blocks SSRF/metadata targets, audits
+every connection, and keeps a per-grain ledger of every domain
+contacted — auto-approved but remembered, and blockable per host from
+the shell (`docs/egress-ledger.md`) — so egress is, literally, a held
+capability. The
 OpenAI key lives only in the provider grain's private state.
 
 > **Implementation note.** This is a Rust codebase (`platformd-rs/`)

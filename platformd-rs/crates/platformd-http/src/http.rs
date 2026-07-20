@@ -2318,7 +2318,32 @@ async fn route_api_admin_egress_get(
             })
         })
         .collect();
-    json(StatusCode::OK, serde_json::json!({ "grants": grants, "instances": instances }))
+    // The domain ledger: every host each grain has contacted (allowed
+    // or denied), plus any admin blocks — the proxy's TOFU record.
+    let domains = match state.broker.list_egress_domains() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let domains: Vec<_> = domains
+        .into_iter()
+        .map(|d| {
+            serde_json::json!({
+                "instanceId": d.instance_id,
+                "instanceName": instance_names.get(&d.instance_id),
+                "host": d.host,
+                "firstSeen": d.first_seen,
+                "lastSeen": d.last_seen,
+                "okCount": d.ok_count,
+                "deniedCount": d.denied_count,
+                "blocked": d.blocked_at.is_some(),
+                "blockedBy": d.blocked_by,
+            })
+        })
+        .collect();
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "grants": grants, "instances": instances, "domains": domains }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -2414,6 +2439,73 @@ async fn route_api_admin_egress_revoke(
         .revoke_private_egress(&body.instance_id, body.host.as_deref(), &user.id)
     {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EgressDomainPayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    host: String,
+}
+
+/// POST /api/admin/egress/block — block one host (exact, IP literal, or
+/// `*.wildcard`) for one instance. Applies to the instance's next
+/// proxied connection. Works pre-emptively: the host need not have been
+/// contacted yet.
+async fn route_api_admin_egress_block(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressDomainPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let host = body.host.trim();
+    if host.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "host is required");
+    }
+    // A pre-emptive block must reference a real, live instance; a block
+    // on an already-contacted host trivially satisfies this too.
+    let exists: bool = match state.db.with(|c| -> Result<bool> {
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![body.instance_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return err(StatusCode::NOT_FOUND, "no such instance");
+    }
+    match state.broker.block_egress_domain(&body.instance_id, host, &user.id) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "blocked": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// POST /api/admin/egress/unblock — lift a block; the contact history
+/// stays in the ledger.
+async fn route_api_admin_egress_unblock(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressDomainPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match state.broker.unblock_egress_domain(&body.instance_id, body.host.trim(), &user.id) {
+        Ok(n) => json(StatusCode::OK, serde_json::json!({ "unblocked": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -4358,6 +4450,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/egress", get(route_api_admin_egress_get))
         .route("/api/admin/egress/grant", post(route_api_admin_egress_grant))
         .route("/api/admin/egress/revoke", post(route_api_admin_egress_revoke))
+        .route("/api/admin/egress/block", post(route_api_admin_egress_block))
+        .route("/api/admin/egress/unblock", post(route_api_admin_egress_unblock))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))

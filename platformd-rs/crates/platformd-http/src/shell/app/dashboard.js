@@ -1122,8 +1122,11 @@ export function EgressTab() {
   const { data, reload } = useLoader(() => getJson("/api/admin/egress"), [app.tick]);
   const grants = data?.grants || [];
   const instances = data?.instances || [];
+  const domains = data?.domains || [];
   const [instanceId, setInstanceId] = useState("");
   const [host, setHost] = useState("");
+  const [blockInstanceId, setBlockInstanceId] = useState("");
+  const [blockHost, setBlockHost] = useState("");
 
   async function grant() {
     if (!instanceId || !host.trim()) {
@@ -1147,6 +1150,27 @@ export function EgressTab() {
       host: g.host,
     });
     if (!r.ok) alert(r.data.error || "revoke failed");
+    reload();
+  }
+  async function setBlocked(d, blocked) {
+    const r = await post(`/api/admin/egress/${blocked ? "block" : "unblock"}`, {
+      instanceId: d.instanceId,
+      host: d.host,
+    });
+    if (!r.ok) alert(r.data.error || `${blocked ? "block" : "unblock"} failed`);
+    reload();
+  }
+  async function blockNew() {
+    if (!blockInstanceId || !blockHost.trim()) {
+      alert("pick a grain and enter a host (exact, IP, or *.wildcard)");
+      return;
+    }
+    const r = await post("/api/admin/egress/block", {
+      instanceId: blockInstanceId,
+      host: blockHost.trim(),
+    });
+    if (!r.ok) alert(r.data.error || "block failed");
+    else setBlockHost("");
     reload();
   }
 
@@ -1190,6 +1214,57 @@ export function EgressTab() {
                 <td>${g.reason || "—"}</td>
                 <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
                 <td><button onClick=${() => revoke(g)}>revoke</button></td>
+              </tr>`,
+            )}
+      </tbody>
+    </table>
+
+    <h2>domains contacted</h2>
+    <p class="status">
+      Every host each grain has asked the egress proxy for — allowed
+      connections are auto-approved (whatever the app's allowlist already
+      permits) but remembered here, per grain. Block an entry to cut that
+      grain off that host on its next connection; blocks can also be
+      added pre-emptively (exact host, IP literal, or *.wildcard).
+    </p>
+    <div class="row">
+      <select value=${blockInstanceId} onChange=${(e) => setBlockInstanceId(e.target.value)}>
+        <option value="">— egress-capable grain —</option>
+        ${instances.map(
+          (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
+            ${i.name} (${i.appId})
+          </option>`,
+        )}
+      </select>
+      <input
+        placeholder="tracker.example or *.ads.example"
+        value=${blockHost}
+        onInput=${(e) => setBlockHost(e.target.value)}
+      />
+      <button onClick=${blockNew}>block</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th>grain</th><th>host</th><th>ok</th><th>denied</th><th>last seen</th><th></th>
+      </tr></thead>
+      <tbody>
+        ${domains.length === 0
+          ? html`<tr><td colspan="6" class="status">no egress contacts recorded yet</td></tr>`
+          : domains.map(
+              (d) => html`<tr key=${d.instanceId + "|" + d.host}>
+                <td>${d.instanceName || html`<code class="id">${d.instanceId.slice(0, 8)}</code>`}</td>
+                <td>
+                  <code>${d.host}</code>
+                  ${d.blocked ? html` <${Pill} kind="revoked">blocked<//>` : null}
+                </td>
+                <td>${d.okCount}</td>
+                <td>${d.deniedCount}</td>
+                <td>${fmtTs(d.lastSeen)}</td>
+                <td>
+                  <button onClick=${() => setBlocked(d, !d.blocked)}>
+                    ${d.blocked ? "unblock" : "block"}
+                  </button>
+                </td>
               </tr>`,
             )}
       </tbody>

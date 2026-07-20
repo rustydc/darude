@@ -30,7 +30,15 @@
 //     connect to a different IP" is not a move it can make,
 //   * audits every connection (allowed or denied) into the broker's
 //     audit stream, keyed to the grain, so egress shows up next to
-//     capability calls in the shell.
+//     capability calls in the shell,
+//   * keeps the per-grain **domain ledger** (`egress_domains`): every
+//     distinct host the grain asks for is recorded — auto-approved
+//     (nothing the policy permits stops working) but remembered, a
+//     deduplicated summary of the audit stream. An admin can then
+//     block any entry (or pre-emptively block a host/wildcard the
+//     grain has never contacted); blocked rows are consulted live per
+//     connection, same as private-egress grants, so a block cuts the
+//     next connection with no restart.
 //
 // It does NOT terminate TLS. A CONNECT is a blind byte tunnel: the
 // platform never sees plaintext prompts or keys, only the host it's
@@ -75,6 +83,7 @@ enum Deny {
     IpLiteralNotAllowlisted,
     BlockedAddress,
     Unresolvable,
+    DomainBlocked,
 }
 
 impl Deny {
@@ -87,6 +96,7 @@ impl Deny {
                  (private ranges need an admin private-egress grant)"
             }
             Deny::Unresolvable => "host did not resolve",
+            Deny::DomainBlocked => "host blocked for this grain (egress domain ledger)",
         }
     }
 }
@@ -164,11 +174,21 @@ async fn handle_conn(
     // connection (one indexed query) so a revoke applies to the NEXT
     // connection — no restart. A read failure fails closed: no grants.
     let private_allow = broker.private_egress_for_instance(&subject).unwrap_or_default();
+    // The instance's live admin-blocked hosts (egress domain ledger),
+    // same freshness discipline: a block cuts the NEXT connection.
+    // A read failure fails open here — blocks are a tightening on top
+    // of the allowlist, and losing them must not take working egress
+    // down with it.
+    let blocked = broker.egress_blocked_for_instance(&subject).unwrap_or_default();
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        match resolve_checked(&host, port, &policy, &private_allow).await {
+        let result = resolve_checked(&host, port, &policy, &private_allow, &blocked).await;
+        // TOFU ledger: remember every host this grain asked for,
+        // allowed or not — the deduplicated per-grain contact list.
+        let _ = broker.record_egress_contact(&subject, &host, result.is_ok());
+        match result {
             Ok(upstream) => {
                 audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
                 client
@@ -204,7 +224,9 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        match resolve_checked(&host, port, &policy, &private_allow).await {
+        let result = resolve_checked(&host, port, &policy, &private_allow, &blocked).await;
+        let _ = broker.record_egress_contact(&subject, &host, result.is_ok());
+        match result {
             Ok(mut upstream) => {
                 audit(
                     &broker,
@@ -249,13 +271,19 @@ async fn handle_conn(
 /// Apply policy to a host, resolve it, SSRF-filter the addresses, and
 /// connect — returning the open upstream stream or a `Deny`.
 /// `private_allow` is the instance's live admin-granted private hosts
-/// (broker `private_egress` rows).
+/// (broker `private_egress` rows); `blocked` the instance's live
+/// admin-blocked hosts (`egress_domains` rows), which override
+/// everything — even a private-egress grant.
 async fn resolve_checked(
     host: &str,
     port: u16,
     policy: &EgressPolicy,
     private_allow: &[String],
+    blocked: &[String],
 ) -> Result<TcpStream, Deny> {
+    if host_is_blocked(host, blocked) {
+        return Err(Deny::DomainBlocked);
+    }
     let target = check_host(host, policy, private_allow)?;
     // Only an admin-granted IP literal may sit in a private range —
     // the grant names the exact address, so nothing is resolved on the
@@ -356,6 +384,18 @@ pub fn private_egress_grantable(host: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Does the requested host match any admin-blocked ledger entry?
+/// Entries are stored normalized (lowercase, no brackets/trailing dot)
+/// and use the same syntax as the allowlist: exact names, IP literals,
+/// or `*.example.com` wildcards.
+fn host_is_blocked(host: &str, blocked: &[String]) -> bool {
+    let bare = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    blocked.iter().any(|entry| host_matches(bare, entry))
 }
 
 /// Does `host` match allowlist `entry`? Exact (case-insensitive), or a
@@ -613,6 +653,19 @@ mod tests {
     }
 
     #[test]
+    fn blocked_ledger_entries_match_like_the_allowlist() {
+        let blocked = vec!["tracker.example".to_string(), "*.ads.example".to_string(), "1.2.3.4".to_string()];
+        assert!(host_is_blocked("tracker.example", &blocked));
+        assert!(host_is_blocked("Tracker.Example.", &blocked)); // case + FQDN dot
+        assert!(host_is_blocked("ads.example", &blocked)); // wildcard apex
+        assert!(host_is_blocked("cdn.ads.example", &blocked)); // wildcard sub
+        assert!(host_is_blocked("1.2.3.4", &blocked));
+        assert!(!host_is_blocked("nottracker.example", &blocked));
+        assert!(!host_is_blocked("api.openai.com", &blocked));
+        assert!(!host_is_blocked("anything", &[]));
+    }
+
+    #[test]
     fn host_port_parsing() {
         assert_eq!(split_host_port("api.openai.com:443", 80), ("api.openai.com".into(), 443));
         assert_eq!(split_host_port("api.openai.com", 80), ("api.openai.com".into(), 80));
@@ -693,6 +746,39 @@ mod tests {
                 b"CONNECT 192.168.1.10:8123 HTTP/1.1\r\n\r\n",
             ))
             .await;
+    }
+
+    #[tokio::test]
+    async fn admin_blocked_domain_is_denied_and_ledger_records_it() {
+        // The domain ledger in action: an "any host" grain gets one of
+        // its domains blocked by an admin — the proxy refuses it on the
+        // next connection, and the attempt lands in the ledger as a
+        // denied contact.
+        let sock = temp_sock("blocked");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.block_egress_domain("inst-test", "evil.example", "admin1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let resp = connect_and_get_status(
+                    &sock,
+                    b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+                )
+                .await;
+                assert!(resp.contains("403"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.instance_id == "inst-test" && r.host == "evil.example")
+            .unwrap();
+        assert_eq!(row.denied_count, 1);
+        assert!(row.blocked_at.is_some());
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[tokio::test]

@@ -104,6 +104,30 @@ pub struct AuditInput {
     pub error: Option<String>,
 }
 
+/// One (instance, host) entry in the egress domain ledger.
+#[derive(Debug, Clone)]
+pub struct EgressDomainRow {
+    pub instance_id: String,
+    pub host: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub ok_count: i64,
+    pub denied_count: i64,
+    pub blocked_at: Option<i64>,
+    pub blocked_by: Option<String>,
+}
+
+/// Canonical ledger form of a host: lowercased, FQDN trailing dot and
+/// IPv6 brackets stripped — so the proxy's recorded contacts and the
+/// admin's block entries land on the same row.
+fn normalize_egress_host(host: &str) -> String {
+    host.trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
     Mint { capability_id: String, subject_id: String },
@@ -561,6 +585,141 @@ impl Broker {
             )?;
             let it = stmt.query_map([], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    // --- Egress domain ledger (per-grain contacted-hosts whitelist) ---
+    //
+    // The forward proxy records every distinct host a grain asks to
+    // reach — auto-approved (nothing the manifest allowlist permits
+    // stops working) but remembered, so each grain's real egress
+    // surface is inspectable per instance instead of buried in the
+    // per-connection audit stream. Any row can then be blocked: the
+    // proxy consults blocked rows live per connection, so a block cuts
+    // the next connection — the sever discipline again. Blocks can
+    // also be created pre-emptively, before first contact.
+
+    /// Record one egress contact attempt (allowed or denied) for an
+    /// instance. Upserts the (instance, host) row: bumps the matching
+    /// counter and `last_seen`. No audit row — the proxy already audits
+    /// every connection individually; this is the deduplicated summary.
+    pub fn record_egress_contact(&self, instance_id: &str, host: &str, allowed: bool) -> Result<()> {
+        let now = (self.now)();
+        let host = normalize_egress_host(host);
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO egress_domains
+                   (instance_id, host, first_seen, last_seen, ok_count, denied_count)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5)
+                 ON CONFLICT(instance_id, host) DO UPDATE SET
+                   last_seen = ?3,
+                   ok_count = ok_count + ?4,
+                   denied_count = denied_count + ?5",
+                params![instance_id, host, now, allowed as i64, !allowed as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The hosts currently blocked for this instance — what the forward
+    /// proxy consults on every connection. Empty for the common case.
+    pub fn egress_blocked_for_instance(&self, instance_id: &str) -> Result<Vec<String>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT host FROM egress_domains
+                 WHERE instance_id = ?1 AND blocked_at IS NOT NULL",
+            )?;
+            let it = stmt.query_map(params![instance_id], |r| r.get::<_, String>(0))?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    /// Admin blocks one host for one instance. Upserts, so a host can be
+    /// blocked before the grain ever contacts it (the row starts with
+    /// zero counts). The proxy refuses it on the next connection. Emits
+    /// an audit row. `host` may be an exact name, an IP literal, or a
+    /// `*.example.com` wildcard (matched like the manifest allowlist).
+    pub fn block_egress_domain(&self, instance_id: &str, host: &str, blocked_by: &str) -> Result<()> {
+        let now = (self.now)();
+        let host = normalize_egress_host(host);
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO egress_domains
+                   (instance_id, host, first_seen, last_seen, ok_count, denied_count, blocked_at, blocked_by)
+                 VALUES (?1, ?2, ?3, ?3, 0, 0, ?3, ?4)
+                 ON CONFLICT(instance_id, host) DO UPDATE SET
+                   blocked_at = ?3, blocked_by = ?4",
+                params![instance_id, host, now, blocked_by],
+            )?;
+            Ok(())
+        })?;
+        // Cutting a grain off a host is security-relevant; log it next
+        // to the proxy's own egress events.
+        let _ = self.audit(&AuditInput {
+            caretaker_id: format!("egress:{instance_id}"),
+            subject_id: instance_id.to_string(),
+            session_id: Some(blocked_by.to_string()),
+            interface: Some("net.egress".to_string()),
+            operation: format!("egress_domain.block {host}"),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Lift a block. The contact history (counts, first/last seen) is
+    /// kept. Emits an audit row when something actually changed.
+    /// Returns the number of rows unblocked (0 or 1).
+    pub fn unblock_egress_domain(
+        &self,
+        instance_id: &str,
+        host: &str,
+        unblocked_by: &str,
+    ) -> Result<usize> {
+        let host = normalize_egress_host(host);
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute(
+                "UPDATE egress_domains SET blocked_at = NULL, blocked_by = NULL
+                 WHERE instance_id = ?1 AND host = ?2 AND blocked_at IS NOT NULL",
+                params![instance_id, host],
+            )?)
+        })?;
+        if n > 0 {
+            let _ = self.audit(&AuditInput {
+                caretaker_id: format!("egress:{instance_id}"),
+                subject_id: instance_id.to_string(),
+                session_id: Some(unblocked_by.to_string()),
+                interface: Some("net.egress".to_string()),
+                operation: format!("egress_domain.unblock {host}"),
+                status: AuditStatus::Ok,
+                error: None,
+            });
+        }
+        Ok(n)
+    }
+
+    /// The full ledger, for the admin dashboard — most recently
+    /// contacted first.
+    pub fn list_egress_domains(&self) -> Result<Vec<EgressDomainRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT instance_id, host, first_seen, last_seen, ok_count, denied_count,
+                        blocked_at, blocked_by
+                 FROM egress_domains ORDER BY last_seen DESC",
+            )?;
+            let it = stmt.query_map([], |r| {
+                Ok(EgressDomainRow {
+                    instance_id: r.get(0)?,
+                    host: r.get(1)?,
+                    first_seen: r.get(2)?,
+                    last_seen: r.get(3)?,
+                    ok_count: r.get(4)?,
+                    denied_count: r.get(5)?,
+                    blocked_at: r.get(6)?,
+                    blocked_by: r.get(7)?,
+                })
             })?;
             it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
@@ -2234,6 +2393,70 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].1, "inst-2");
         assert_eq!(live[0].2, "10.0.0.5");
+    }
+
+    #[test]
+    fn egress_domain_ledger_records_and_counts() {
+        let b = fresh();
+        b.record_egress_contact("inst-1", "api.openai.com", true).unwrap();
+        b.record_egress_contact("inst-1", "API.OpenAI.com.", true).unwrap(); // same row after normalization
+        b.record_egress_contact("inst-1", "evil.example", false).unwrap();
+        b.record_egress_contact("inst-2", "api.openai.com", true).unwrap();
+
+        let rows = b.list_egress_domains().unwrap();
+        assert_eq!(rows.len(), 3);
+        let openai = rows
+            .iter()
+            .find(|r| r.instance_id == "inst-1" && r.host == "api.openai.com")
+            .unwrap();
+        assert_eq!(openai.ok_count, 2);
+        assert_eq!(openai.denied_count, 0);
+        assert!(openai.blocked_at.is_none());
+        let evil = rows
+            .iter()
+            .find(|r| r.instance_id == "inst-1" && r.host == "evil.example")
+            .unwrap();
+        assert_eq!(evil.ok_count, 0);
+        assert_eq!(evil.denied_count, 1);
+    }
+
+    #[test]
+    fn egress_domain_block_unblock() {
+        let b = fresh();
+        b.record_egress_contact("inst-1", "tracker.example", true).unwrap();
+        assert!(b.egress_blocked_for_instance("inst-1").unwrap().is_empty());
+
+        // Block a contacted host; history survives, the proxy sees it.
+        b.block_egress_domain("inst-1", "tracker.example", "admin1").unwrap();
+        assert_eq!(
+            b.egress_blocked_for_instance("inst-1").unwrap(),
+            vec!["tracker.example".to_string()]
+        );
+        // Blocks are per instance.
+        assert!(b.egress_blocked_for_instance("inst-2").unwrap().is_empty());
+
+        // Pre-emptive block: never contacted, row created with zero counts.
+        b.block_egress_domain("inst-1", "*.ads.example", "admin1").unwrap();
+        let rows = b.list_egress_domains().unwrap();
+        let pre = rows.iter().find(|r| r.host == "*.ads.example").unwrap();
+        assert_eq!((pre.ok_count, pre.denied_count), (0, 0));
+        assert!(pre.blocked_at.is_some());
+
+        // Unblock keeps the contact history; unblocking again is a no-op.
+        assert_eq!(b.unblock_egress_domain("inst-1", "tracker.example", "admin1").unwrap(), 1);
+        assert_eq!(b.unblock_egress_domain("inst-1", "tracker.example", "admin1").unwrap(), 0);
+        assert_eq!(
+            b.egress_blocked_for_instance("inst-1").unwrap(),
+            vec!["*.ads.example".to_string()]
+        );
+        let kept = b
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.host == "tracker.example")
+            .unwrap();
+        assert_eq!(kept.ok_count, 1);
+        assert!(kept.blocked_at.is_none());
     }
 
     // --- state templates ------------------------------------------------
