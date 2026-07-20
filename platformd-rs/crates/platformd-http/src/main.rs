@@ -122,6 +122,9 @@ async fn run() -> Result<()> {
             BrokerEvent::Mint { .. } | BrokerEvent::Sever { .. } | BrokerEvent::Audit { .. } => {
                 bus.send(events::BusEvent::Membrane)
             }
+            // Ledger movement (new/pending domain, approve/block, mode
+            // flip) → the egress views and the owner's approval card.
+            BrokerEvent::EgressChanged { .. } => bus.send(events::BusEvent::Egress),
             _ => {}
         });
     }

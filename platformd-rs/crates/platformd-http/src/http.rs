@@ -2298,6 +2298,7 @@ async fn route_api_admin_egress_get(
             "instanceId": id,
             "name": name,
             "appId": manifest.id,
+            "mode": state.broker.egress_mode(&id).unwrap_or_else(|_| "auto".into()),
         }));
     }
     let grants = match state.broker.list_private_egress() {
@@ -2327,6 +2328,14 @@ async fn route_api_admin_egress_get(
     let domains: Vec<_> = domains
         .into_iter()
         .map(|d| {
+            // "pending" only in prompt mode — a stale pending stamp on
+            // an auto-mode grain is inert and shouldn't read as a
+            // question waiting on anyone.
+            let prompt = state
+                .broker
+                .egress_mode(&d.instance_id)
+                .map(|m| m == "prompt")
+                .unwrap_or(false);
             serde_json::json!({
                 "instanceId": d.instance_id,
                 "instanceName": instance_names.get(&d.instance_id),
@@ -2337,6 +2346,12 @@ async fn route_api_admin_egress_get(
                 "deniedCount": d.denied_count,
                 "blocked": d.blocked_at.is_some(),
                 "blockedBy": d.blocked_by,
+                "approved": d.approved_at.is_some(),
+                "approvedBy": d.approved_by,
+                "pending": prompt
+                    && d.pending_at.is_some()
+                    && d.approved_at.is_none()
+                    && d.blocked_at.is_none(),
             })
         })
         .collect();
@@ -2507,6 +2522,128 @@ async fn route_api_admin_egress_unblock(
     match state.broker.unblock_egress_domain(&body.instance_id, body.host.trim(), &user.id) {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "unblocked": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- egress approvals (owner-facing: the prompt-mode consent queue) ----
+//
+// An instance in prompt mode parks each new any-host domain as pending
+// until its OWNER decides. These endpoints are the deciding surface:
+// owner-or-admin (require_instance_manager), the same authority rule as
+// every other per-instance owner action. Auto mode is the identical
+// flow with the approval stamped mechanically — so this queue is empty
+// for auto-mode grains by construction.
+
+/// GET /api/egress/pending — domains awaiting approval on instances the
+/// caller manages (admins see all). The shell's approval card.
+async fn route_api_egress_pending(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let pending = match state.broker.list_pending_egress() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut rows = Vec::new();
+    for (instance_id, host, pending_at) in pending {
+        if !user.is_admin
+            && darude_platformd_lib::owners::get_owner(&state.db, &instance_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(&user.id)
+        {
+            continue;
+        }
+        let name: Option<String> = state
+            .db
+            .with(|c| -> Result<Option<String>> {
+                use rusqlite::OptionalExtension;
+                Ok(c.query_row(
+                    "SELECT name FROM app_instances WHERE id = ?1",
+                    rusqlite::params![instance_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .ok()
+            .flatten();
+        rows.push(serde_json::json!({
+            "instanceId": instance_id,
+            "instanceName": name,
+            "host": host,
+            "pendingAt": pending_at,
+        }));
+    }
+    json(StatusCode::OK, serde_json::json!({ "pending": rows }))
+}
+
+/// POST /api/egress/approve — owner/admin lets the grain reach the
+/// host; the proxy honors it on the next connection. Also usable
+/// pre-emptively for a host the grain hasn't asked for yet.
+async fn route_api_egress_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressDomainPayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    let host = body.host.trim();
+    if host.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "host is required");
+    }
+    match state.broker.approve_egress_domain(&body.instance_id, host, &user.id) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "approved": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// POST /api/egress/deny — owner/admin answers a prompt with "no":
+/// blocks the host for this instance (the same block the admin ledger
+/// uses, so it also cuts an already-approved host).
+async fn route_api_egress_deny(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressDomainPayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    let host = body.host.trim();
+    if host.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "host is required");
+    }
+    match state.broker.block_egress_domain(&body.instance_id, host, &user.id) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "blocked": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EgressModePayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    mode: String,
+}
+
+/// POST /api/egress/mode — owner/admin flips an instance between
+/// 'auto' (first contact self-approves) and 'prompt' (new domains wait
+/// on the owner). Applies to the next connection.
+async fn route_api_egress_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressModePayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    match state.broker.set_egress_mode(&body.instance_id, body.mode.trim(), &user.id) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "mode": body.mode.trim() })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -4452,6 +4589,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/egress/revoke", post(route_api_admin_egress_revoke))
         .route("/api/admin/egress/block", post(route_api_admin_egress_block))
         .route("/api/admin/egress/unblock", post(route_api_admin_egress_unblock))
+        .route("/api/egress/pending", get(route_api_egress_pending))
+        .route("/api/egress/approve", post(route_api_egress_approve))
+        .route("/api/egress/deny", post(route_api_egress_deny))
+        .route("/api/egress/mode", post(route_api_egress_mode))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
@@ -4557,11 +4698,13 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
         );
     }
     // Web Push: one shared context (VAPID key + HTTP client) for the
-    // routes, and a watcher that pings owners about pending powerbox
-    // requests. Missing VAPID key ⇒ ctx.vapid = None ⇒ push routes 503
-    // and the watcher no-ops, but the shell still serves.
+    // routes, and watchers that ping owners about pending powerbox
+    // requests and pending egress approvals. Missing VAPID key ⇒
+    // ctx.vapid = None ⇒ push routes 503 and the watchers no-op, but
+    // the shell still serves.
     let push_ctx = std::sync::Arc::new(darude_platformd_lib::push::PushCtx::init(&state));
     tokio::task::spawn_local(darude_platformd_lib::push::watch_powerbox(state.clone(), push_ctx.clone()));
+    tokio::task::spawn_local(darude_platformd_lib::push::watch_egress(state.clone(), push_ctx.clone()));
     let app = build_router(state).layer(axum::Extension(push_ctx));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("platformd: http listener {addr}");

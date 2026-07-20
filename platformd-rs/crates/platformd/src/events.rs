@@ -54,6 +54,9 @@ pub enum BusEvent {
     /// The powerbox consent queue moved (a grain filed a request, or a
     /// decision landed) — the /api/powerbox/requests view is stale.
     Powerbox,
+    /// The egress domain ledger moved (new domain, pending prompt,
+    /// approve/block, mode flip) — the egress views are stale.
+    Egress,
 }
 
 #[derive(Clone)]
@@ -164,6 +167,7 @@ struct Dirty {
     membrane: bool,
     shelf: bool,
     powerbox: bool,
+    egress: bool,
     log: bool,
 }
 
@@ -175,6 +179,7 @@ impl Dirty {
             BusEvent::Membrane => self.membrane = true,
             BusEvent::Shelf => self.shelf = true,
             BusEvent::Powerbox => self.powerbox = true,
+            BusEvent::Egress => self.egress = true,
             BusEvent::Log(id) => {
                 if log_target == Some(id.as_str()) {
                     self.log = true;
@@ -188,6 +193,7 @@ impl Dirty {
         self.membrane = true;
         self.shelf = true;
         self.powerbox = true;
+        self.egress = true;
         self.log = true;
     }
 }
@@ -262,6 +268,9 @@ async fn drive(mut c: SseConn) -> Option<(Result<Event, Infallible>, SseConn)> {
         }
         if dirty.powerbox {
             c.queue.push_back(Event::default().event("powerbox").data("{}"));
+        }
+        if dirty.egress {
+            c.queue.push_back(Event::default().event("egress").data("{}"));
         }
         if dirty.log {
             c.push_log().await;

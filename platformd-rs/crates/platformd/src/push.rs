@@ -388,14 +388,16 @@ async fn send_one(
 // Powerbox watcher
 // ---------------------------------------------------------------------
 
-/// What one powerbox poke should do, computed purely so it's
-/// testable: which requests are NEW (ping their owner) and which
-/// owners just went from having pending requests to having none
-/// (dismiss their "powerbox" card everywhere). All powerbox pings
-/// share one tag, so the card is dismissed only when the QUEUE is
-/// empty for that owner — a single resolution with more pending just
-/// leaves the (replaced) card standing.
-fn powerbox_delta(
+/// What one consent-queue poke should do, computed purely so it's
+/// testable: which entries are NEW (ping their owner) and which
+/// owners just went from having pending entries to having none
+/// (dismiss their card everywhere). Entries are (id, owner, label)
+/// triples; all of a queue's pings share one tag, so the card is
+/// dismissed only when the QUEUE is empty for that owner — a single
+/// resolution with more pending just leaves the (replaced) card
+/// standing. Shared by the powerbox watcher and the egress-approval
+/// watcher, which are the same shape.
+fn queue_delta(
     seen: &std::collections::HashSet<String>,
     prev_owners: &std::collections::HashSet<String>,
     pending: &[(String, String, String)],
@@ -440,7 +442,7 @@ pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
                 continue;
             }
         };
-        let (new, cleared) = powerbox_delta(&seen, &prev_owners, &pending);
+        let (new, cleared) = queue_delta(&seen, &prev_owners, &pending);
         seen = pending.iter().map(|(id, _, _)| id.clone()).collect();
         prev_owners = pending.iter().map(|(_, o, _)| o.clone()).collect();
         for (_, owner, interface) in new {
@@ -472,6 +474,90 @@ fn pending_requests(db: &Db) -> Result<Vec<(String, String, String)>> {
         )?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+// ---------------------------------------------------------------------
+// Egress-approval watcher
+// ---------------------------------------------------------------------
+
+/// Follow the shell EventBus and push on every NEW pending egress
+/// domain — "your grain wants to reach a new host" — and retract the
+/// card once an owner's approval queue empties. Same level-triggered
+/// diff discipline as the powerbox watcher (shared `queue_delta`),
+/// seeded so a platformd restart doesn't re-ping prompts already
+/// standing.
+pub async fn watch_egress(state: AppState, ctx: Arc<PushCtx>) {
+    use crate::events::BusEvent;
+    let initial = pending_egress(&state.db).unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> =
+        initial.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut prev_owners: std::collections::HashSet<String> =
+        initial.iter().map(|(_, o, _)| o.clone()).collect();
+    let mut rx = state.events.subscribe();
+    loop {
+        match rx.recv().await {
+            Ok(BusEvent::Egress) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            Ok(_) => continue,
+        }
+        let pending = match pending_egress(&state.db) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("push: listing pending egress domains: {e:#}");
+                continue;
+            }
+        };
+        let (new, cleared) = queue_delta(&seen, &prev_owners, &pending);
+        seen = pending.iter().map(|(id, _, _)| id.clone()).collect();
+        prev_owners = pending.iter().map(|(_, o, _)| o.clone()).collect();
+        for (_, owner, label) in new {
+            let title = "Egress approval";
+            let body = format!("{label} — open the shell to allow or block it.");
+            let note = Notification { title, body: &body, url: "/shell/instances", tag: "egress" };
+            if let Err(e) = send_to_user(&ctx, &state.db, &owner, &note).await {
+                tracing::warn!("push: egress ping: {e:#}");
+            }
+        }
+        for owner in cleared {
+            if let Err(e) = send_dismiss_to_user(&ctx, &state.db, &owner, "egress").await {
+                tracing::warn!("push: egress dismiss: {e:#}");
+            }
+        }
+    }
+}
+
+/// Pending egress domains as (instance|host key, owner_user_id,
+/// human label). Only instances currently in prompt mode — flipping a
+/// grain back to auto retires its prompts (broker::list_pending_egress
+/// applies the same filter for the API view).
+fn pending_egress(db: &Db) -> Result<Vec<(String, String, String)>> {
+    db.with(|c| -> Result<Vec<(String, String, String)>> {
+        let mut stmt = c.prepare(
+            "SELECT d.instance_id, d.host, io.user_id, ai.name
+               FROM egress_domains d
+               JOIN egress_modes m ON m.instance_id = d.instance_id AND m.mode = 'prompt'
+               JOIN instance_owners io ON io.instance_id = d.instance_id
+               LEFT JOIN app_instances ai ON ai.id = d.instance_id
+              WHERE d.pending_at IS NOT NULL
+                AND d.approved_at IS NULL
+                AND d.blocked_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let instance_id: String = r.get(0)?;
+                let host: String = r.get(1)?;
+                let owner: String = r.get(2)?;
+                let name: Option<String> = r.get(3)?;
+                Ok((
+                    format!("{instance_id}|{host}"),
+                    owner,
+                    format!("{} wants to reach {host}", name.unwrap_or(instance_id)),
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
@@ -602,7 +688,7 @@ mod tests {
     // The powerbox poke diff: new requests ping, an owner's queue
     // emptying dismisses, a partial resolution does neither.
     #[test]
-    fn powerbox_delta_pings_new_and_dismisses_emptied_owners() {
+    fn queue_delta_pings_new_and_dismisses_emptied_owners() {
         use std::collections::HashSet;
         let req = |id: &str, owner: &str| (id.to_string(), owner.to_string(), "web.fetch.v1".to_string());
         let seen: HashSet<String> = ["r1".into(), "r2".into()].into();
@@ -611,12 +697,12 @@ mod tests {
         // Bob's r1 was resolved (his queue empties), Alice still has
         // r2 pending, and Carol files a brand-new r3.
         let pending = vec![req("r2", "alice"), req("r3", "carol")];
-        let (new, cleared) = powerbox_delta(&seen, &prev, &pending);
+        let (new, cleared) = queue_delta(&seen, &prev, &pending);
         assert_eq!(new, vec![req("r3", "carol")], "only the unseen request pings");
         assert_eq!(cleared, vec!["bob".to_string()], "only the emptied owner dismisses");
 
         // Nothing pending at all: no pings, both prior owners clear.
-        let (new, mut cleared) = powerbox_delta(&seen, &prev, &[]);
+        let (new, mut cleared) = queue_delta(&seen, &prev, &[]);
         assert!(new.is_empty());
         cleared.sort();
         assert_eq!(cleared, vec!["alice".to_string(), "bob".to_string()]);

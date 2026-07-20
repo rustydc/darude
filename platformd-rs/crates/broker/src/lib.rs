@@ -115,6 +115,33 @@ pub struct EgressDomainRow {
     pub denied_count: i64,
     pub blocked_at: Option<i64>,
     pub blocked_by: Option<String>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<String>,
+    pub pending_at: Option<i64>,
+}
+
+/// The approval/block state of one ledger host, as the forward proxy
+/// consults it per connection.
+#[derive(Debug, Clone)]
+pub struct EgressDomainState {
+    pub host: String,
+    pub approved: bool,
+    pub blocked: bool,
+}
+
+/// What the proxy decided about one contact attempt — drives how the
+/// ledger row is updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressContact {
+    /// Connection permitted. `via` stamps the approval on a row that
+    /// doesn't have one yet ("auto", "manifest", "admin-grant"); an
+    /// existing approval is never overwritten.
+    Allowed { via: &'static str },
+    /// Refused by policy (allowlist / SSRF / block) — never prompts.
+    Denied,
+    /// Refused pending owner approval (prompt mode) — parks the row as
+    /// pending so the owner gets asked.
+    Pending,
 }
 
 /// Canonical ledger form of a host: lowercased, FQDN trailing dot and
@@ -139,6 +166,11 @@ pub enum BrokerEvent {
     /// poll tick. Carries the new row's `fire_at` so a listener could
     /// prioritize, though the sweep just re-reads the table.
     ScheduledTriggerAdded { id: String, fire_at: i64 },
+    /// The egress domain ledger moved in a way UIs care about: a new
+    /// domain appeared, went pending, was approved/blocked/unblocked,
+    /// or an instance's egress mode changed. (Per-connection count
+    /// bumps on existing rows deliberately do NOT fire this.)
+    EgressChanged { instance_id: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -593,45 +625,197 @@ impl Broker {
     // --- Egress domain ledger (per-grain contacted-hosts whitelist) ---
     //
     // The forward proxy records every distinct host a grain asks to
-    // reach — auto-approved (nothing the manifest allowlist permits
-    // stops working) but remembered, so each grain's real egress
-    // surface is inspectable per instance instead of buried in the
-    // per-connection audit stream. Any row can then be blocked: the
-    // proxy consults blocked rows live per connection, so a block cuts
-    // the next connection — the sever discipline again. Blocks can
-    // also be created pre-emptively, before first contact.
+    // reach, so each grain's real egress surface is inspectable per
+    // instance instead of buried in the per-connection audit stream.
+    // Each row carries an approval: in 'auto' mode (default) the first
+    // allowed contact stamps its own approval — the ledger is the
+    // audit of those auto-approvals; in 'prompt' mode a host permitted
+    // only by an "any host" policy is parked pending until the
+    // instance's owner approves it. Approvals, blocks, and the mode
+    // are consulted live per connection, so every decision cuts (or
+    // opens) the next connection — the sever discipline. Blocks and
+    // approvals can also be created pre-emptively, before first
+    // contact.
 
-    /// Record one egress contact attempt (allowed or denied) for an
-    /// instance. Upserts the (instance, host) row: bumps the matching
-    /// counter and `last_seen`. No audit row — the proxy already audits
-    /// every connection individually; this is the deduplicated summary.
-    pub fn record_egress_contact(&self, instance_id: &str, host: &str, allowed: bool) -> Result<()> {
+    /// Record one egress contact attempt for an instance. Upserts the
+    /// (instance, host) row: bumps the matching counter, `last_seen`,
+    /// and — per the outcome — the approval/pending stamps. Returns
+    /// true if the row is newly created or newly pending (the "poke
+    /// the owner" signal). No audit row for the contact itself — the
+    /// proxy already audits every connection; this is the deduplicated
+    /// summary.
+    pub fn record_egress_contact(
+        &self,
+        instance_id: &str,
+        host: &str,
+        contact: EgressContact,
+    ) -> Result<bool> {
+        let now = (self.now)();
+        let host = normalize_egress_host(host);
+        let (ok_inc, denied_inc) = match contact {
+            EgressContact::Allowed { .. } => (1i64, 0i64),
+            EgressContact::Denied | EgressContact::Pending => (0, 1),
+        };
+        let via: Option<&str> = match contact {
+            EgressContact::Allowed { via } => Some(via),
+            _ => None,
+        };
+        let pending = contact == EgressContact::Pending;
+        let noteworthy = self.db.with(|c| -> Result<bool> {
+            let existed: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM egress_domains WHERE instance_id = ?1 AND host = ?2)",
+                params![instance_id, host],
+                |r| r.get(0),
+            )?;
+            let was_pending: bool = existed
+                && c.query_row(
+                    "SELECT pending_at IS NOT NULL FROM egress_domains
+                     WHERE instance_id = ?1 AND host = ?2",
+                    params![instance_id, host],
+                    |r| r.get(0),
+                )?;
+            c.execute(
+                "INSERT INTO egress_domains
+                   (instance_id, host, first_seen, last_seen, ok_count, denied_count,
+                    approved_at, approved_by, pending_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(instance_id, host) DO UPDATE SET
+                   last_seen = ?3,
+                   ok_count = ok_count + ?4,
+                   denied_count = denied_count + ?5,
+                   approved_at = COALESCE(approved_at, ?6),
+                   approved_by = COALESCE(approved_by, ?7),
+                   pending_at = COALESCE(?8, pending_at)",
+                params![
+                    instance_id,
+                    host,
+                    now,
+                    ok_inc,
+                    denied_inc,
+                    via.map(|_| now),
+                    via,
+                    pending.then_some(now),
+                ],
+            )?;
+            Ok(!existed || (pending && !was_pending))
+        })?;
+        if noteworthy {
+            self.emit(BrokerEvent::EgressChanged { instance_id: instance_id.to_string() });
+        }
+        Ok(noteworthy)
+    }
+
+    /// The per-host approval/block states the forward proxy consults on
+    /// every connection. Empty for a never-contacted instance.
+    pub fn egress_states_for_instance(&self, instance_id: &str) -> Result<Vec<EgressDomainState>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT host, approved_at IS NOT NULL, blocked_at IS NOT NULL
+                 FROM egress_domains WHERE instance_id = ?1",
+            )?;
+            let it = stmt.query_map(params![instance_id], |r| {
+                Ok(EgressDomainState { host: r.get(0)?, approved: r.get(1)?, blocked: r.get(2)? })
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    /// An instance's egress mode: 'prompt' = new domains need owner
+    /// approval; 'auto' (the default, absent a row) = first contact
+    /// self-approves.
+    pub fn egress_mode(&self, instance_id: &str) -> Result<String> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT mode FROM egress_modes WHERE instance_id = ?1",
+                params![instance_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map(|m| m.unwrap_or_else(|| "auto".to_string()))
+            .map_err(Into::into)
+        })
+    }
+
+    /// Owner/admin sets an instance's egress mode. Consulted live per
+    /// connection, so the switch applies to the next connection.
+    pub fn set_egress_mode(&self, instance_id: &str, mode: &str, set_by: &str) -> Result<()> {
+        if mode != "auto" && mode != "prompt" {
+            return Err(anyhow::anyhow!("egress mode must be 'auto' or 'prompt', got {mode:?}"));
+        }
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO egress_modes (instance_id, mode, set_by, set_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(instance_id) DO UPDATE SET mode = ?2, set_by = ?3, set_at = ?4",
+                params![instance_id, mode, set_by, now],
+            )?;
+            Ok(())
+        })?;
+        let _ = self.audit(&AuditInput {
+            caretaker_id: format!("egress:{instance_id}"),
+            subject_id: instance_id.to_string(),
+            session_id: Some(set_by.to_string()),
+            interface: Some("net.egress".to_string()),
+            operation: format!("egress.mode {mode}"),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        self.emit(BrokerEvent::EgressChanged { instance_id: instance_id.to_string() });
+        Ok(())
+    }
+
+    /// Owner/admin approves one host for one instance — the human half
+    /// of the prompt-mode flow (auto mode stamps the same approval by
+    /// itself on first contact). Upserts, so a host can be approved
+    /// before the grain ever asks; clears any block and the pending
+    /// flag. The proxy honors it on the next connection. Audited.
+    pub fn approve_egress_domain(&self, instance_id: &str, host: &str, approved_by: &str) -> Result<()> {
         let now = (self.now)();
         let host = normalize_egress_host(host);
         self.db.with(|c| -> Result<()> {
             c.execute(
                 "INSERT INTO egress_domains
-                   (instance_id, host, first_seen, last_seen, ok_count, denied_count)
-                 VALUES (?1, ?2, ?3, ?3, ?4, ?5)
+                   (instance_id, host, first_seen, last_seen, ok_count, denied_count,
+                    approved_at, approved_by)
+                 VALUES (?1, ?2, ?3, ?3, 0, 0, ?3, ?4)
                  ON CONFLICT(instance_id, host) DO UPDATE SET
-                   last_seen = ?3,
-                   ok_count = ok_count + ?4,
-                   denied_count = denied_count + ?5",
-                params![instance_id, host, now, allowed as i64, !allowed as i64],
+                   approved_at = ?3, approved_by = ?4,
+                   blocked_at = NULL, blocked_by = NULL,
+                   pending_at = NULL",
+                params![instance_id, host, now, approved_by],
             )?;
             Ok(())
-        })
+        })?;
+        let _ = self.audit(&AuditInput {
+            caretaker_id: format!("egress:{instance_id}"),
+            subject_id: instance_id.to_string(),
+            session_id: Some(approved_by.to_string()),
+            interface: Some("net.egress".to_string()),
+            operation: format!("egress_domain.approve {host}"),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        self.emit(BrokerEvent::EgressChanged { instance_id: instance_id.to_string() });
+        Ok(())
     }
 
-    /// The hosts currently blocked for this instance — what the forward
-    /// proxy consults on every connection. Empty for the common case.
-    pub fn egress_blocked_for_instance(&self, instance_id: &str) -> Result<Vec<String>> {
+    /// Domains parked awaiting owner approval, as (instance_id, host,
+    /// pending_at) — only for instances currently in prompt mode, so
+    /// flipping a grain back to auto retires its stale prompts instead
+    /// of leaving them nagging.
+    pub fn list_pending_egress(&self) -> Result<Vec<(String, String, i64)>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT host FROM egress_domains
-                 WHERE instance_id = ?1 AND blocked_at IS NOT NULL",
+                "SELECT d.instance_id, d.host, d.pending_at
+                 FROM egress_domains d
+                 JOIN egress_modes m ON m.instance_id = d.instance_id AND m.mode = 'prompt'
+                 WHERE d.pending_at IS NOT NULL
+                   AND d.approved_at IS NULL
+                   AND d.blocked_at IS NULL
+                 ORDER BY d.pending_at ASC",
             )?;
-            let it = stmt.query_map(params![instance_id], |r| r.get::<_, String>(0))?;
+            let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
@@ -650,7 +834,8 @@ impl Broker {
                    (instance_id, host, first_seen, last_seen, ok_count, denied_count, blocked_at, blocked_by)
                  VALUES (?1, ?2, ?3, ?3, 0, 0, ?3, ?4)
                  ON CONFLICT(instance_id, host) DO UPDATE SET
-                   blocked_at = ?3, blocked_by = ?4",
+                   blocked_at = ?3, blocked_by = ?4,
+                   pending_at = NULL",
                 params![instance_id, host, now, blocked_by],
             )?;
             Ok(())
@@ -666,6 +851,7 @@ impl Broker {
             status: AuditStatus::Ok,
             error: None,
         });
+        self.emit(BrokerEvent::EgressChanged { instance_id: instance_id.to_string() });
         Ok(())
     }
 
@@ -696,6 +882,7 @@ impl Broker {
                 status: AuditStatus::Ok,
                 error: None,
             });
+            self.emit(BrokerEvent::EgressChanged { instance_id: instance_id.to_string() });
         }
         Ok(n)
     }
@@ -706,7 +893,7 @@ impl Broker {
         self.db.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT instance_id, host, first_seen, last_seen, ok_count, denied_count,
-                        blocked_at, blocked_by
+                        blocked_at, blocked_by, approved_at, approved_by, pending_at
                  FROM egress_domains ORDER BY last_seen DESC",
             )?;
             let it = stmt.query_map([], |r| {
@@ -719,6 +906,9 @@ impl Broker {
                     denied_count: r.get(5)?,
                     blocked_at: r.get(6)?,
                     blocked_by: r.get(7)?,
+                    approved_at: r.get(8)?,
+                    approved_by: r.get(9)?,
+                    pending_at: r.get(10)?,
                 })
             })?;
             it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -2395,13 +2585,26 @@ mod tests {
         assert_eq!(live[0].2, "10.0.0.5");
     }
 
+    /// Blocked hosts for an instance, as the old single-purpose query
+    /// returned them — states filtered down to the blocked set.
+    fn blocked_hosts(b: &Broker, instance_id: &str) -> Vec<String> {
+        b.egress_states_for_instance(instance_id)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.blocked)
+            .map(|s| s.host)
+            .collect()
+    }
+
     #[test]
     fn egress_domain_ledger_records_and_counts() {
         let b = fresh();
-        b.record_egress_contact("inst-1", "api.openai.com", true).unwrap();
-        b.record_egress_contact("inst-1", "API.OpenAI.com.", true).unwrap(); // same row after normalization
-        b.record_egress_contact("inst-1", "evil.example", false).unwrap();
-        b.record_egress_contact("inst-2", "api.openai.com", true).unwrap();
+        let auto = EgressContact::Allowed { via: "auto" };
+        // First contact creates the row (noteworthy), repeat doesn't.
+        assert!(b.record_egress_contact("inst-1", "api.openai.com", auto).unwrap());
+        assert!(!b.record_egress_contact("inst-1", "API.OpenAI.com.", auto).unwrap()); // same row after normalization
+        b.record_egress_contact("inst-1", "evil.example", EgressContact::Denied).unwrap();
+        b.record_egress_contact("inst-2", "api.openai.com", auto).unwrap();
 
         let rows = b.list_egress_domains().unwrap();
         assert_eq!(rows.len(), 3);
@@ -2412,28 +2615,33 @@ mod tests {
         assert_eq!(openai.ok_count, 2);
         assert_eq!(openai.denied_count, 0);
         assert!(openai.blocked_at.is_none());
+        // Auto mode's allowed contact stamped its own approval…
+        assert_eq!(openai.approved_by.as_deref(), Some("auto"));
+        assert!(openai.approved_at.is_some());
         let evil = rows
             .iter()
             .find(|r| r.instance_id == "inst-1" && r.host == "evil.example")
             .unwrap();
         assert_eq!(evil.ok_count, 0);
         assert_eq!(evil.denied_count, 1);
+        // …while a policy-denied host is neither approved nor pending
+        // (it must never prompt anyone).
+        assert!(evil.approved_at.is_none());
+        assert!(evil.pending_at.is_none());
     }
 
     #[test]
     fn egress_domain_block_unblock() {
         let b = fresh();
-        b.record_egress_contact("inst-1", "tracker.example", true).unwrap();
-        assert!(b.egress_blocked_for_instance("inst-1").unwrap().is_empty());
+        b.record_egress_contact("inst-1", "tracker.example", EgressContact::Allowed { via: "auto" })
+            .unwrap();
+        assert!(blocked_hosts(&b, "inst-1").is_empty());
 
         // Block a contacted host; history survives, the proxy sees it.
         b.block_egress_domain("inst-1", "tracker.example", "admin1").unwrap();
-        assert_eq!(
-            b.egress_blocked_for_instance("inst-1").unwrap(),
-            vec!["tracker.example".to_string()]
-        );
+        assert_eq!(blocked_hosts(&b, "inst-1"), vec!["tracker.example".to_string()]);
         // Blocks are per instance.
-        assert!(b.egress_blocked_for_instance("inst-2").unwrap().is_empty());
+        assert!(blocked_hosts(&b, "inst-2").is_empty());
 
         // Pre-emptive block: never contacted, row created with zero counts.
         b.block_egress_domain("inst-1", "*.ads.example", "admin1").unwrap();
@@ -2445,10 +2653,7 @@ mod tests {
         // Unblock keeps the contact history; unblocking again is a no-op.
         assert_eq!(b.unblock_egress_domain("inst-1", "tracker.example", "admin1").unwrap(), 1);
         assert_eq!(b.unblock_egress_domain("inst-1", "tracker.example", "admin1").unwrap(), 0);
-        assert_eq!(
-            b.egress_blocked_for_instance("inst-1").unwrap(),
-            vec!["*.ads.example".to_string()]
-        );
+        assert_eq!(blocked_hosts(&b, "inst-1"), vec!["*.ads.example".to_string()]);
         let kept = b
             .list_egress_domains()
             .unwrap()
@@ -2457,6 +2662,69 @@ mod tests {
             .unwrap();
         assert_eq!(kept.ok_count, 1);
         assert!(kept.blocked_at.is_none());
+    }
+
+    #[test]
+    fn egress_mode_defaults_auto_and_flips() {
+        let b = fresh();
+        assert_eq!(b.egress_mode("inst-1").unwrap(), "auto");
+        b.set_egress_mode("inst-1", "prompt", "owner1").unwrap();
+        assert_eq!(b.egress_mode("inst-1").unwrap(), "prompt");
+        b.set_egress_mode("inst-1", "auto", "owner1").unwrap();
+        assert_eq!(b.egress_mode("inst-1").unwrap(), "auto");
+        assert!(b.set_egress_mode("inst-1", "yolo", "owner1").is_err());
+    }
+
+    #[test]
+    fn egress_prompt_pending_approve_lifecycle() {
+        let b = fresh();
+        b.set_egress_mode("inst-1", "prompt", "owner1").unwrap();
+
+        // First pending contact parks the row and is noteworthy (poke
+        // the owner); retries are quiet.
+        assert!(b.record_egress_contact("inst-1", "api.example", EgressContact::Pending).unwrap());
+        assert!(!b.record_egress_contact("inst-1", "api.example", EgressContact::Pending).unwrap());
+        let pending = b.list_pending_egress().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].0.as_str(), pending[0].1.as_str()), ("inst-1", "api.example"));
+
+        // Owner approves: pending clears, the proxy will let it through,
+        // and the approval records who said yes.
+        b.approve_egress_domain("inst-1", "api.example", "owner1").unwrap();
+        assert!(b.list_pending_egress().unwrap().is_empty());
+        let states = b.egress_states_for_instance("inst-1").unwrap();
+        assert!(states.iter().any(|s| s.host == "api.example" && s.approved && !s.blocked));
+        let row = b
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.host == "api.example")
+            .unwrap();
+        assert_eq!(row.approved_by.as_deref(), Some("owner1"));
+        assert!(row.pending_at.is_none());
+
+        // A later Allowed contact must not overwrite the human approval.
+        b.record_egress_contact("inst-1", "api.example", EgressContact::Allowed { via: "auto" })
+            .unwrap();
+        let row = b
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.host == "api.example")
+            .unwrap();
+        assert_eq!(row.approved_by.as_deref(), Some("owner1"));
+
+        // Deny path: blocking a pending host answers the prompt.
+        b.record_egress_contact("inst-1", "evil.example", EgressContact::Pending).unwrap();
+        assert_eq!(b.list_pending_egress().unwrap().len(), 1);
+        b.block_egress_domain("inst-1", "evil.example", "owner1").unwrap();
+        assert!(b.list_pending_egress().unwrap().is_empty());
+
+        // Flipping the instance back to auto retires stale prompts.
+        b.record_egress_contact("inst-1", "later.example", EgressContact::Pending).unwrap();
+        assert_eq!(b.list_pending_egress().unwrap().len(), 1);
+        b.set_egress_mode("inst-1", "auto", "owner1").unwrap();
+        assert!(b.list_pending_egress().unwrap().is_empty());
     }
 
     // --- state templates ------------------------------------------------

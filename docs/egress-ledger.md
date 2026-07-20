@@ -1,4 +1,4 @@
-# The egress domain ledger: auto-approved, remembered, blockable
+# The egress domain ledger: approved, remembered, blockable
 
 Every proxied-egress grain already runs behind the per-grain forward
 proxy: an empty network namespace whose only way out is a bind-mounted
@@ -9,50 +9,79 @@ permits *any* public host. Neither answers the operator's actual
 question: **what does this grain really talk to?**
 
 The `egress_domains` ledger does. For every connection the proxy
-handles it upserts one row per *(instance, host)*:
+handles it upserts one row per *(instance, host)*, and every row
+carries an **approval** — who let this host through. How that approval
+gets stamped is the instance's **egress mode**:
 
-- **Auto-approved (TOFU).** Recording changes nothing about what's
-  permitted — whatever the allowlist and SSRF filter already allow
-  keeps working. The ledger is trust-on-first-use *observation*: the
-  first contact creates the row, later contacts bump `ok_count` /
-  `denied_count` and `last_seen`. Denied attempts are recorded too —
-  a grain repeatedly probing hosts it can't reach is exactly the
-  signal you want surfaced.
+- **auto** (the default): trust-on-first-use. The first allowed
+  contact stamps its own approval (`approved_by = 'auto'`); nothing
+  the allowlist and SSRF filter already permit stops working. The
+  ledger is, precisely, the audit trail of those auto-approvals.
+- **prompt**: the same flow with a human in the loop. A host that
+  would be allowed *only because the manifest says "any host"* is
+  refused (`403 Egress Approval Pending`) and parked as pending; the
+  instance's **owner** gets a consent card on the shell's instances
+  tab and a Web Push ping (same machinery as powerbox consent
+  requests). Approving adds the host to the grain's effective
+  allowlist — honored on the next connection; blocking answers no.
+  Hosts the manifest allowlists (author-declared, installer-accepted:
+  `approved_by = 'manifest'`) and admin-granted private literals
+  (`'admin-grant'`) never prompt — that consent already happened at
+  install/grant time. Flipping a grain back to auto retires its stale
+  prompts.
+
+Either mode, the row also records: `first_seen` / `last_seen`,
+`ok_count` / `denied_count` (denied attempts are recorded too — a
+grain repeatedly probing hosts it can't reach is exactly the signal
+you want surfaced), and blocks:
+
 - **Per instance, not per package** — same shape as `private_egress`
-  grants: two users' instances of one app have separate ledgers.
+  grants: two users' instances of one app have separate ledgers and
+  separate modes.
 - **Blockable.** Any entry can be flipped to *blocked* from the shell's
-  egress tab (`POST /api/admin/egress/block`). Blocks are consulted
-  live per connection, so a block cuts the grain's *next* connection to
-  that host — the capability-sever discipline, no restart. A block
-  overrides everything, including a private-egress grant. Blocks can
-  also be created **pre-emptively** for a host the grain has never
-  contacted, using the allowlist's syntax: an exact name, an IP
-  literal, or a `*.example.com` wildcard.
-- **Audited.** `egress_domain.block` / `egress_domain.unblock` land in
-  the broker's audit stream next to the proxy's own `net.egress` rows.
-  (Recording a contact does not emit an audit row — the proxy already
-  audits every connection individually; the ledger is the deduplicated
-  summary.)
+  egress tab (`POST /api/admin/egress/block`) or by the owner denying
+  a prompt (`POST /api/egress/deny`). Blocks are consulted live per
+  connection, so a block cuts the grain's *next* connection to that
+  host — the capability-sever discipline, no restart. A block
+  overrides everything, including an approval or a private-egress
+  grant. Blocks and approvals can also be created **pre-emptively**
+  for a host the grain has never contacted, using the allowlist's
+  syntax: an exact name, an IP literal, or a `*.example.com` wildcard.
+- **Audited.** `egress_domain.approve` / `.block` / `.unblock` and
+  `egress.mode` land in the broker's audit stream next to the proxy's
+  own `net.egress` rows. (Recording a contact does not emit an audit
+  row — the proxy already audits every connection individually; the
+  ledger is the deduplicated summary.)
 
 Hosts are stored normalized (lowercase, FQDN trailing dot and IPv6
 brackets stripped) so the proxy's recorded contacts and an admin's
-block entries land on the same row.
+block/approve entries land on the same row.
 
 ## Where it shows up
 
-The shell dashboard's **egress** tab lists the ledger under "domains
-contacted": grain, host, allowed/denied counts, last contact, and a
-block/unblock toggle, with a form for pre-emptive blocks. The API is
-`GET /api/admin/egress` (the `domains` array) plus
-`/api/admin/egress/block` and `/api/admin/egress/unblock`.
+- **Owners:** pending prompts appear as an approval card on the shell's
+  **instances** tab (allow / block per host), live over SSE, plus a Web
+  Push ping when a new prompt lands and a dismiss when the queue
+  empties. API: `GET /api/egress/pending`, `POST /api/egress/approve`,
+  `POST /api/egress/deny`, `POST /api/egress/mode` — all owner-or-admin
+  per instance.
+- **Admins:** the **egress** tab lists per-grain modes (with a
+  toggle) and the full ledger under "domains contacted": grain, host,
+  allowed/denied counts, approval provenance, last contact, and
+  approve/block/unblock actions, with a form for pre-emptive blocks.
+  API: `GET /api/admin/egress` (the `domains` array, plus `mode` on
+  each instance) and `/api/admin/egress/block` / `unblock`.
 
-## What it is not
+## Scope notes
 
-It is not enforcement-by-default. An empty-allowlist grain still
-reaches any public host until someone blocks one; the manifest
-allowlist remains the way to *pin* a grain to known hosts up front. The
-ledger is the visibility layer that makes tightening informed: run the
-grain, read its real egress surface off the ledger, then narrow the
-manifest (or block the strays). A natural future step is a "pin" mode
-that freezes the observed set into an enforced allowlist; the data
-model already carries everything that needs.
+Prompt mode gates exactly the any-host hole: for a grain whose
+manifest pins an explicit allowlist, prompt mode changes nothing (the
+allowlist already refuses everything else, and allowlisted hosts were
+consented to at install). The manifest allowlist thus remains the way
+to pin known hosts up front; prompt mode is for the grains that can't
+be pinned — agents, fetchers — where the owner would rather approve
+domains one at a time than grant the whole public internet. And the
+ledger stays the visibility layer that makes later tightening
+informed: run the grain in auto, read its real egress surface, then
+flip to prompt (already-approved rows keep working) or narrow the
+manifest.
