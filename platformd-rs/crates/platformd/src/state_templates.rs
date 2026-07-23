@@ -97,6 +97,48 @@ pub fn clone_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Flatten a sealed tree's ownership back to the invoking user.
+///
+/// A rootless multi-uid grain (range-mapped userns) writes files as
+/// in-namespace uids that land on the host as subuid-range owners —
+/// miniflux's Postgres leaves a 0700 `pgdata` owned by e.g. uid
+/// 100000+N, which the invoking user can't even read_dir, so the
+/// export clone (and any later instance-create clone) dies with
+/// EACCES. Ownership is NOT part of the template contract: the
+/// shipped template is committed to git, and a checkout hands every
+/// file to whoever checked it out — grains already re-chown their
+/// state at boot (that's what their CAP_CHOWN/CAP_SETUID grants are
+/// for). So flatten at seal time the way rootless podman does
+/// (`podman unshare`): re-enter a userns that maps the invoker to
+/// root and the same subuid block (`--map-auto`), where ns-root's
+/// CAP_DAC_OVERRIDE reaches every mapped file, and chown the tree to
+/// ns-root — host-side, everything lands back on the invoker.
+///
+/// No-op as root: root reads and clones anything (the Docker deploy
+/// and root dev builds never hit the problem).
+fn flatten_ownership(dir: &Path) -> Result<()> {
+    // SAFETY: geteuid has no failure modes and touches no memory.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let status = std::process::Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "chown", "-Rh", "--", "0:0"])
+        .arg(dir)
+        .status()
+        .context("seal: spawn `unshare` (util-linux) to flatten template ownership")?;
+    if !status.success() {
+        return Err(anyhow!(
+            "seal: flatten ownership of {} failed ({status}). The build ran \
+             rootless, so grain-written files are owned by subuid-range uids; \
+             flattening needs util-linux `unshare --map-auto` plus an \
+             /etc/subuid range for this user (the same prerequisite as the \
+             range-mapped grain launch). Alternatively run the build as root.",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// FICLONE (reflink) one file, falling back to a byte copy on any
 /// failure — EOPNOTSUPP/EXDEV (fs without reflink), EINVAL, anything.
 /// Identical observable result either way.
@@ -180,6 +222,7 @@ async fn run_build(
             let _ = fs::remove_dir_all(&dest);
             fs::rename(&state_dir, &dest)
                 .with_context(|| format!("seal: move state into {}", dest.display()))?;
+            flatten_ownership(&dest)?;
             let _ = fs::remove_dir_all(&inst_dir);
             Ok(dest)
         }
