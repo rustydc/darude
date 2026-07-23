@@ -235,6 +235,16 @@ curl -X POST -H 'content-type: application/json' \
   line to `/etc/sysctl.d/99-darude.conf`. Ubuntu 24.04 has it on
   by default; some Debian images don't.
 
+- **Host-side grain/template build dies instantly at runsc launch**
+  (`child exited … status=ExitStatus(unix_wait_status(32768))`,
+  "never became ready") — Ubuntu ≥ 23.10 gates unprivileged userns
+  behind AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`
+  on 24.04), and the hand-installed runsc has no profile granting
+  `userns`. `scripts/setup-ubuntu.sh` now installs
+  `/etc/apparmor.d/runsc`; re-run it (or copy that profile stanza)
+  and retry. Doesn't affect the Docker deploy (`privileged: true`)
+  or GitHub CI runners (restriction disabled there).
+
 - **(Option A) Caddy can't get a cert** — check
   `docker compose logs caddy` for `route53` errors. The IAM key
   needs `route53:ChangeResourceRecordSets` on the specific zone,
