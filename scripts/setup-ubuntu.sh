@@ -4,7 +4,9 @@
 #
 # What this installs:
 #   - System packages: build toolchain, libs, sandboxing tools,
-#     OpenJDK 8 (wave), Node.js (grist), Python 3 (grist),
+#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (javac
+#     for collab-notes; the `jar` tool wave's fetch.sh patches the
+#     server jar with), Node.js (grist), Python 3 (grist),
 #     PostgreSQL (miniflux's bundled datastore), curl / git / unzip /
 #     xxd / socat / bubblewrap / capnp / skopeo.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
@@ -59,7 +61,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -117,6 +119,7 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   busybox-static \
   postgresql \
   openjdk-8-jre-headless \
+  openjdk-21-jdk-headless \
   libvips42 \
   python3 \
   python3-pip \
@@ -170,6 +173,40 @@ fi
 # setuid helpers. The one host prerequisite is unprivileged user namespaces
 # (user.max_user_namespaces > 0), the same thing the bwrap tier already needs.
 note "rootless runsc: requires unprivileged userns (user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo '?')); no subuid/newuidmap needed."
+
+# Ubuntu >= 23.10 additionally gates unprivileged userns behind AppArmor
+# (kernel.apparmor_restrict_unprivileged_userns=1 by default on 24.04):
+# a binary with no profile granting `userns` gets EPERM at clone time and
+# a rootless grain dies instantly at launch. Ubuntu ships grants for its
+# own packages (bwrap among them); our hand-installed runsc needs one of
+# its own. Install a minimal unconfined-with-userns profile whenever the
+# restriction knob exists. (GitHub's ubuntu-24.04 runners disable the
+# restriction, which is why CI never trips this.)
+step "AppArmor userns grant for runsc"
+if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] \
+   && [ -d /etc/apparmor.d ]; then
+  if [ -f /etc/apparmor.d/runsc ]; then
+    note "/etc/apparmor.d/runsc already present; leaving it alone."
+  else
+    need_sudo tee /etc/apparmor.d/runsc >/dev/null <<'APPARMOR'
+abi <abi/4.0>,
+include <tunables/global>
+
+# gVisor's runsc creates unprivileged user namespaces for its rootless
+# sandboxes; Ubuntu >= 23.10 requires this explicit userns grant
+# (kernel.apparmor_restrict_unprivileged_userns). Installed by
+# scripts/setup-ubuntu.sh.
+profile runsc /usr/local/bin/runsc flags=(unconfined) {
+  userns,
+  include if exists <local/runsc>
+}
+APPARMOR
+    need_sudo apparmor_parser -r /etc/apparmor.d/runsc
+    note "installed /etc/apparmor.d/runsc (userns grant; restriction=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns))"
+  fi
+else
+  note "no apparmor userns restriction on this host; nothing to do."
+fi
 # Enforcing the per-grain memory/pid/cpu limits needs a writable cgroup-v2
 # subtree. The supervisor auto-detects one and otherwise runs --ignore-cgroups
 # (limits advisory, no hard fail). To actually enforce under rootless, run
