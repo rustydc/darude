@@ -3449,6 +3449,7 @@ mod tests {
             name: "Test".into(),
             version: "0.0.0".into(),
             hidden: false,
+            icon: None,
             grains: vec![dummy_grain(hibernate)],
             default_grain: crate::manifest::DEFAULT_GRAIN_ID.into(),
             config: vec![],

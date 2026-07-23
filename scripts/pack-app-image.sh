@@ -38,6 +38,18 @@ while [ $# -gt 0 ]; do
     *) echo "pack-app-image: unexpected arg $1" >&2; exit 2 ;;
   esac
 done
+
+# Fail fast on a missing --bin source. Callers pass `--bin "$(command -v
+# X):/dest"`; when X isn't installed that expands to ":/dest" and the
+# eventual `install ''` dies with an unhelpful "cannot stat ''".
+for b in "${BINS[@]:-}"; do
+  [ -n "$b" ] || continue
+  src="${b%%:*}"
+  if [ -z "$src" ] || [ ! -x "$src" ]; then
+    echo "pack-app-image: --bin source missing or not executable: '${src}' (entry '${b}') — is the tool installed on this host? (scripts/setup-ubuntu.sh)" >&2
+    exit 2
+  fi
+done
 [ -n "$OUT" ] || { echo "usage: pack-app-image.sh --out <archive> [--bin h:d]... [--add s:d]... [--busybox] [--name ref]" >&2; exit 2; }
 command -v umoci  >/dev/null || { echo "pack-app-image: umoci not installed" >&2; exit 1; }
 command -v skopeo >/dev/null || { echo "pack-app-image: skopeo not installed" >&2; exit 1; }
