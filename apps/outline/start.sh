@@ -159,8 +159,20 @@ mkdir -p "$STATE/uploads"
 # --- 5. migrate (full chain on first boot; no-op after) ----------------------
 # Real Postgres, so Sequelize's pooled/transactional migrate works (the
 # pglite-socket blocker is gone). sequelize-cli picks the no-SSL config block.
+#
+# DATABASE_URL is stripped for THIS invocation only: sequelize-cli has its
+# own URL parser (unlike the Sequelize constructor the server uses) that
+# drops the `?host=<socket dir>` query param and falls back to TCP
+# localhost:5432 — which is EAI_AGAIN in this rootfs (no /etc/hosts) and
+# ECONNREFUSED anywhere else (listen_addresses=''). Without the URL,
+# server/config/database.js takes the discrete DATABASE_* vars, and a
+# leading-slash DATABASE_HOST is a libpq socket DIRECTORY — verified: the
+# CLI then dials $PGSOCK/.s.PGSQL.5432 directly, no name resolution.
 echo "outline: running migrations..." >&2
-NODE_ENV=production-ssl-disabled "$UPSTREAM/node_modules/.bin/sequelize" db:migrate
+NODE_ENV=production-ssl-disabled \
+  env -u DATABASE_URL \
+  DATABASE_HOST="$PGSOCK" DATABASE_NAME=outline DATABASE_USER=postgres \
+  "$UPSTREAM/node_modules/.bin/sequelize" db:migrate
 
 # --- 6. launch Outline -------------------------------------------------------
 "$NODE_BIN" "$UPSTREAM/build/server/index.js" &
