@@ -206,6 +206,38 @@ APPARMOR
     need_sudo apparmor_parser -r /etc/apparmor.d/runsc
     note "installed /etc/apparmor.d/runsc (userns grant; restriction=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns))"
   fi
+
+  # The template-seal ownership flatten (state_templates.rs) re-enters a
+  # userns via unshare; under the same restriction an unprofiled unshare
+  # is transitioned to the `unprivileged_userns` profile, which strips
+  # in-ns capabilities — the flatten's chown then can't read 0700
+  # subuid-owned dirs. Profiling the system unshare would reopen
+  # unprivileged userns for EVERY user, so install a copy at a granted
+  # path instead, exec-restricted to the deploying user's group.
+  step "AppArmor userns grant for darude-unshare (template-seal flatten)"
+  need_sudo install -m 0750 -o root -g "$(id -gn)" "$(command -v unshare)" /usr/local/bin/darude-unshare
+  if [ ! -f /etc/apparmor.d/darude-unshare ]; then
+    need_sudo tee /etc/apparmor.d/darude-unshare >/dev/null <<'APPARMOR'
+abi <abi/4.0>,
+include <tunables/global>
+
+# Copy of util-linux unshare used by `platformd build-state-template`
+# to flatten sealed-template ownership (subuid-owned files) back to
+# the invoking user. Its own userns grant keeps in-ns capabilities
+# (Ubuntu >= 23.10 otherwise confines it to the cap-stripped
+# unprivileged_userns profile). The binary is 0750 root:<deploy-group>,
+# so the grant is not reachable by other local users. Installed by
+# scripts/setup-ubuntu.sh.
+profile darude-unshare /usr/local/bin/darude-unshare flags=(unconfined) {
+  userns,
+  include if exists <local/darude-unshare>
+}
+APPARMOR
+    need_sudo apparmor_parser -r /etc/apparmor.d/darude-unshare
+    note "installed /etc/apparmor.d/darude-unshare"
+  else
+    note "/etc/apparmor.d/darude-unshare already present; refreshed the binary copy only."
+  fi
 else
   note "no apparmor userns restriction on this host; nothing to do."
 fi
