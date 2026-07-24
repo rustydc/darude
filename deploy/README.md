@@ -154,8 +154,10 @@ Create an IAM user `darude-caddy-dns` with this policy (replace
 Then:
 
 ```sh
-git clone https://github.com/rustydc/darude.git darude
-cd darude/deploy
+# Skip the clone if you already have a checkout (ec2-setup.sh puts one
+# at /srv/darude/darude) — cloning from INSIDE it nests a second copy.
+[ -d ~/darude/.git ] || git clone https://github.com/rustydc/darude.git ~/darude
+cd ~/darude/deploy
 cp .env.example .env
 $EDITOR .env   # fill in DARUDE_SHELL_HOST, AWS creds, ACME email
                # (LLM keys are entered per-grain via the web UI after launch)
@@ -172,8 +174,10 @@ Best if you already run LE on this box and have (or can issue) a
 wildcard for `*.darude.example.com`.
 
 ```sh
-git clone https://github.com/rustydc/darude.git darude
-cd darude/deploy
+# Skip the clone if you already have a checkout (ec2-setup.sh puts one
+# at /srv/darude/darude) — cloning from INSIDE it nests a second copy.
+[ -d ~/darude/.git ] || git clone https://github.com/rustydc/darude.git ~/darude
+cd ~/darude/deploy
 cp .env.example .env
 $EDITOR .env   # DARUDE_SHELL_HOST only (LLM keys are entered per-grain
                # via the web UI after launch). AWS creds and ACME_EMAIL
