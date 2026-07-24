@@ -79,7 +79,11 @@ stage_bin() { # <host> <dest>
   local host="$1" dest="$2"
   install -D -m 0755 "$host" "$ROOT$dest"
   # ldd lines: "libfoo.so => /abs/path (0x..)" and the bare "/lib64/ld-* (0x..)".
-  ldd "$host" 2>/dev/null | while read -r line; do
+  # `|| true`: ldd exits 1 on a STATIC binary ("not a dynamic executable"),
+  # which under pipefail killed the whole pack silently (silverbullet 2.9.0's
+  # release binary is static). Static = nothing to stage = success, and the
+  # non-matching message lines fall through the case arms below anyway.
+  { ldd "$host" 2>/dev/null || true; } | while read -r line; do
     case "$line" in
       *"=>"*) p="${line#*=> }"; p="${p%% (*}" ;;
       /*)     p="${line%% (*}" ;;
@@ -140,7 +144,10 @@ chmod 1777 "$ROOT/tmp"
 
 umoci repack --image "$TMP/L:img" "$TMP/bundle" >/dev/null
 mkdir -p "$(dirname "$OUT")"; rm -f "$OUT"
-skopeo copy "oci:$TMP/L:img" "oci-archive:$OUT" >/dev/null 2>&1
+# Keep stderr: this was the one silenced failure point in the script —
+# a failing skopeo (ENOSPC is the classic) died with no output at all
+# under set -e.
+skopeo copy "oci:$TMP/L:img" "oci-archive:$OUT" >/dev/null
 DIGEST="$(python3 -c "import json;print(json.load(open('$TMP/L/index.json'))['manifests'][0]['digest'])")"
 echo "pack-app-image: $OUT  ($NAME@$DIGEST, $(du -h "$OUT" | cut -f1))" >&2
 echo "$DIGEST"

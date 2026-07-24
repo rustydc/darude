@@ -1,8 +1,24 @@
 # Keep the deploy-image build context at clean-checkout parity (CI
 # builds from a fresh clone; a local tree carries a multi-GB cargo
 # target dir that COPY . . would otherwise drag into the image).
+#
+# Note Docker's matching: a bare `node_modules` only matches at the
+# context root, so host-built app trees (apps/*/upstream with their own
+# node_modules, dist/, sealed template/, packed img.tar) need explicit
+# patterns — on a built-out tree they add multiple GB of context the
+# image build never reads (the Dockerfile's wave build re-fetches its
+# own inputs in-image).
 .git
 platformd-rs/target
 node_modules
+**/node_modules
+apps/*/dist
+apps/*/upstream
+apps/*/template
+apps/*/war
+**/img.tar
 data
 *.log
+# A nested checkout (the classic `git clone ... darude` run from inside
+# the repo) must never ride into the context.
+darude
