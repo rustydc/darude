@@ -142,6 +142,30 @@ fi
 sudo chown "$USER:$USER" "$MOUNT"
 mkdir -p "$DATA_DIR"
 
+# ---- docker data-root on the big volume ------------------------------
+# The image build is the box's largest disk consumer: cargo layers, the
+# wave bundle + JRE tree, and the OCI blobs skopeo stages under the
+# build container's /var/tmp ALL land in Docker's data-root. On a stock
+# install that's /var/lib/docker on the small root EBS — the classic
+# mid-build `skopeo: no space left on device` — while the data volume
+# sits mostly empty. Point Docker at the mount when one is configured.
+step "docker data-root"
+if ! mountpoint -q "$MOUNT"; then
+  note "$MOUNT is not a separate mount; leaving Docker's default data-root."
+elif [ -f /etc/docker/daemon.json ] && grep -q '"data-root"' /etc/docker/daemon.json; then
+  note "already configured: $(grep '"data-root"' /etc/docker/daemon.json | xargs)"
+elif [ -f /etc/docker/daemon.json ]; then
+  note "/etc/docker/daemon.json exists without data-root — not touching it."
+  note "To move image storage yourself, add: \"data-root\": \"$MOUNT/docker\""
+else
+  sudo systemctl stop docker 2>/dev/null || true
+  sudo mkdir -p "$MOUNT/docker" /etc/docker
+  printf '{\n  "data-root": "%s/docker"\n}\n' "$MOUNT" | sudo tee /etc/docker/daemon.json >/dev/null
+  sudo systemctl start docker 2>/dev/null || true
+  note "docker data-root -> $MOUNT/docker. Existing images/build cache start"
+  note "fresh there; reclaim the root volume with: sudo rm -rf /var/lib/docker"
+fi
+
 # ---- step 4 (chat): the repo, on the CoW filesystem ------------------
 step "repo at $REPO_DIR"
 if [ -d "$REPO_DIR/.git" ]; then
