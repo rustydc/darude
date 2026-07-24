@@ -124,18 +124,34 @@ fn flatten_ownership(dir: &Path) -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         return Ok(());
     }
-    let status = std::process::Command::new("unshare")
+    // Ubuntu >= 23.10 lets an unprofiled binary CREATE a userns but
+    // transitions it into the `unprivileged_userns` AppArmor profile,
+    // which strips capabilities inside the ns — the chown below then
+    // can't read 0700 subuid-owned dirs (pgdata). setup-ubuntu.sh
+    // installs `darude-unshare` (a copy of unshare with its own userns
+    // grant, exec-restricted to the deploying user) for exactly this;
+    // prefer it, fall back to plain `unshare` for hosts without the
+    // restriction. DARUDE_UNSHARE overrides both.
+    let unshare = std::env::var("DARUDE_UNSHARE").unwrap_or_else(|_| {
+        if std::path::Path::new("/usr/local/bin/darude-unshare").exists() {
+            "/usr/local/bin/darude-unshare".into()
+        } else {
+            "unshare".into()
+        }
+    });
+    let status = std::process::Command::new(&unshare)
         .args(["--map-root-user", "--map-auto", "chown", "-Rh", "--", "0:0"])
         .arg(dir)
         .status()
-        .context("seal: spawn `unshare` (util-linux) to flatten template ownership")?;
+        .with_context(|| format!("seal: spawn `{unshare}` to flatten template ownership"))?;
     if !status.success() {
         return Err(anyhow!(
-            "seal: flatten ownership of {} failed ({status}). The build ran \
-             rootless, so grain-written files are owned by subuid-range uids; \
-             flattening needs util-linux `unshare --map-auto` plus an \
-             /etc/subuid range for this user (the same prerequisite as the \
-             range-mapped grain launch). Alternatively run the build as root.",
+            "seal: flatten ownership of {} failed ({status}, via {unshare}). The \
+             build ran rootless, so grain-written files are owned by subuid-range \
+             uids; flattening needs `unshare --map-auto` with an /etc/subuid range \
+             for this user AND, on Ubuntu >= 23.10, an AppArmor userns grant — \
+             re-run scripts/setup-ubuntu.sh (installs /usr/local/bin/darude-unshare \
+             with its own profile). Alternatively run the build as root.",
             dir.display()
         ));
     }
@@ -230,9 +246,37 @@ async fn run_build(
             Ok(dest)
         }
         Err(e) => {
+            // The grain's own output is the only evidence of WHY a build
+            // died (its start.sh stderr, initdb complaints, …), and this
+            // cleanup is about to delete it — dump the tail first so a
+            // failed build is diagnosable from the CLI output alone.
+            dump_grain_log_tail(&inst_dir.join("log"), 60);
             let _ = fs::remove_dir_all(&inst_dir);
             Err(e)
         }
+    }
+}
+
+/// Print the last `n` lines of a failed build grain's log to stderr.
+/// Best-effort: a missing/unreadable log just prints a note.
+fn dump_grain_log_tail(log_path: &Path, n: usize) {
+    match fs::read_to_string(log_path) {
+        Ok(s) => {
+            let lines: Vec<&str> = s.lines().collect();
+            let tail = &lines[lines.len().saturating_sub(n)..];
+            eprintln!(
+                "build-state-template: grain log tail ({} of {} lines):",
+                tail.len(),
+                lines.len()
+            );
+            for l in tail {
+                eprintln!("  {l}");
+            }
+        }
+        Err(_) => eprintln!(
+            "build-state-template: no grain log at {} (grain died before writing?)",
+            log_path.display()
+        ),
     }
 }
 
