@@ -144,7 +144,10 @@ chmod 1777 "$ROOT/tmp"
 
 umoci repack --image "$TMP/L:img" "$TMP/bundle" >/dev/null
 mkdir -p "$(dirname "$OUT")"; rm -f "$OUT"
-skopeo copy "oci:$TMP/L:img" "oci-archive:$OUT" >/dev/null 2>&1
+# Keep stderr: this was the one silenced failure point in the script —
+# a failing skopeo (ENOSPC is the classic) died with no output at all
+# under set -e.
+skopeo copy "oci:$TMP/L:img" "oci-archive:$OUT" >/dev/null
 DIGEST="$(python3 -c "import json;print(json.load(open('$TMP/L/index.json'))['manifests'][0]['digest'])")"
 echo "pack-app-image: $OUT  ($NAME@$DIGEST, $(du -h "$OUT" | cut -f1))" >&2
 echo "$DIGEST"
