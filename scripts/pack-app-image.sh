@@ -79,7 +79,11 @@ stage_bin() { # <host> <dest>
   local host="$1" dest="$2"
   install -D -m 0755 "$host" "$ROOT$dest"
   # ldd lines: "libfoo.so => /abs/path (0x..)" and the bare "/lib64/ld-* (0x..)".
-  ldd "$host" 2>/dev/null | while read -r line; do
+  # `|| true`: ldd exits 1 on a STATIC binary ("not a dynamic executable"),
+  # which under pipefail killed the whole pack silently (silverbullet 2.9.0's
+  # release binary is static). Static = nothing to stage = success, and the
+  # non-matching message lines fall through the case arms below anyway.
+  { ldd "$host" 2>/dev/null || true; } | while read -r line; do
     case "$line" in
       *"=>"*) p="${line#*=> }"; p="${p%% (*}" ;;
       /*)     p="${line%% (*}" ;;
