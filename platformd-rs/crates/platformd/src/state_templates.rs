@@ -104,11 +104,14 @@ pub fn clone_dir(src: &Path, dst: &Path) -> Result<()> {
 /// miniflux's Postgres leaves a 0700 `pgdata` owned by e.g. uid
 /// 100000+N, which the invoking user can't even read_dir, so the
 /// export clone (and any later instance-create clone) dies with
-/// EACCES. Ownership is NOT part of the template contract: the
-/// shipped template is committed to git, and a checkout hands every
-/// file to whoever checked it out — grains already re-chown their
-/// state at boot (that's what their CAP_CHOWN/CAP_SETUID grants are
-/// for). So flatten at seal time the way rootless podman does
+/// EACCES. Ownership is NOT part of the template contract: clone_dir
+/// is the only consumer of a template (this export and
+/// install::create_instance), and it creates every destination file
+/// itself — a clone is always owned by whoever runs platformd, so
+/// template ownership was never observable downstream, and grains
+/// already boot against platform-user-owned state and re-chown it
+/// (that's what their CAP_CHOWN/CAP_SETUID grants are for). So
+/// flatten at seal time the way rootless podman does
 /// (`podman unshare`): re-enter a userns that maps the invoker to
 /// root and the same subuid block (`--map-auto`), where ns-root's
 /// CAP_DAC_OVERRIDE reaches every mapped file, and chown the tree to
