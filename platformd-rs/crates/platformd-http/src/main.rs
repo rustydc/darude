@@ -504,24 +504,36 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
     ));
     supervisor.install_requires_resolver();
 
-    let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
-    let mut built = 0usize;
-    for grain in pkg.manifest.grains.clone() {
-        let Some(tmpl_rel) = grain.template.clone() else {
-            continue;
-        };
-        tracing::info!(grain = %grain.id, "build-state-template: building…");
-        let sealed = state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
-            .await
-            .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
-        let dest = app_dir_abs.join(&tmpl_rel);
-        let _ = std::fs::remove_dir_all(&dest);
-        state_templates::clone_dir(&sealed, &dest)
-            .map_err(|e| anyhow::anyhow!("export template to {}: {e:#}", dest.display()))?;
-        println!("build-state-template: grain `{}` -> {}", grain.id, dest.display());
-        built += 1;
+    // The whole build runs inside this closure so the temp data dir is
+    // removed on EVERY exit path. A `?` that skipped the cleanup leaked
+    // the entire tmplbuild dir — including a fully unpacked image rootfs,
+    // gigabytes per FAILED build — into /tmp, which is exactly where a
+    // host that has been debugging build failures quietly loses its
+    // root volume.
+    let result = async {
+        let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
+        let mut built = 0usize;
+        for grain in pkg.manifest.grains.clone() {
+            let Some(tmpl_rel) = grain.template.clone() else {
+                continue;
+            };
+            tracing::info!(grain = %grain.id, "build-state-template: building…");
+            let sealed =
+                state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
+            let dest = app_dir_abs.join(&tmpl_rel);
+            let _ = std::fs::remove_dir_all(&dest);
+            state_templates::clone_dir(&sealed, &dest)
+                .map_err(|e| anyhow::anyhow!("export template to {}: {e:#}", dest.display()))?;
+            println!("build-state-template: grain `{}` -> {}", grain.id, dest.display());
+            built += 1;
+        }
+        Ok::<usize, anyhow::Error>(built)
     }
+    .await;
     let _ = std::fs::remove_dir_all(&data_dir);
+    let built = result?;
     if built == 0 {
         eprintln!(
             "build-state-template: no grains declare `template:` in {}",
