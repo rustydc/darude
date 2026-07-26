@@ -2909,6 +2909,21 @@ fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -
     if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
         return None;
     }
+    // Listed + writable is necessary but NOT sufficient: the controllers must
+    // be enableable for children via cgroup.subtree_control, and the kernel's
+    // no-internal-process rule forbids exactly that in the environment that
+    // passes every check above — a privileged Docker container's root cgroup
+    // (the stock deploy), which already hosts processes. There runsc dies at
+    // launch writing subtree_control ("operation not supported") and crun's
+    // child cgroup never grows a memory.max. Probe what the runtime will do:
+    // enabled already, or enableable now, else honestly not enforceable (the
+    // caller then launches limit-less, matching the bwrap tier).
+    let sub = dir.join("cgroup.subtree_control");
+    let enabled = std::fs::read_to_string(&sub).unwrap_or_default();
+    let on = |c: &str| enabled.split_whitespace().any(|x| x == c);
+    if !(on("memory") && on("pids")) && std::fs::write(&sub, "+memory +pids").is_err() {
+        return None;
+    }
     Some(if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") })
 }
 
