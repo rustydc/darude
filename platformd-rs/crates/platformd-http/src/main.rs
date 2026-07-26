@@ -248,7 +248,10 @@ async fn run() -> Result<()> {
                         match row {
                             Some(row) => {
                                 if let Err(e) = sup.start_instance(row).await {
-                                    tracing::error!(%instance_id, "start_instance: {e}");
+                                    // {e:#} — the full context chain; the outermost
+                                    // context alone ("stage image rootfs") hides the
+                                    // actual cause (missing archive, ENOSPC, …).
+                                    tracing::error!(%instance_id, "start_instance: {e:#}");
                                 }
                             }
                             None => {
