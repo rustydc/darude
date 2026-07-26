@@ -631,6 +631,14 @@ fn maybe_seed_defaults(
         // Node-RED — flow-based automation. apps/nodered/fetch.sh
         // stages the upstream runtime on the host.
         "apps/nodered",
+        // Outline — team wiki/knowledge base (bundled Postgres + redis
+        // inside the grain). apps/outline/fetch.sh builds the upstream
+        // tree on the host.
+        "apps/outline",
+        // SilverBullet — markdown personal knowledge base, one space
+        // per grain. apps/silverbullet/fetch.sh pulls the upstream
+        // release binary.
+        "apps/silverbullet",
         // Forgejo — self-hosted Git forge (Gitea fork).
         // apps/forgejo/fetch.sh builds the upstream binary on the host.
         "apps/forgejo",
