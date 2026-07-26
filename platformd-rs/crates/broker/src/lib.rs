@@ -143,11 +143,11 @@ pub struct Broker {
     now: fn() -> i64,
 }
 
-/// A fully-resolved audit row waiting to be flushed to SQLite. id + ts
-/// are stamped at `audit()` time (not flush time) so the durable row
-/// records when the call happened, not when the batch landed.
+/// A fully-resolved audit row waiting to be flushed to SQLite. ts is
+/// stamped at `audit()` time (not flush time) so the durable row
+/// records when the call happened, not when the batch landed. (Row ids
+/// are minted at flush time, since coalescing may merge rows.)
 struct PendingAudit {
-    id: String,
     ts: i64,
     input: AuditInput,
 }
@@ -666,7 +666,6 @@ impl Broker {
     /// error only if a soft-cap inline flush fails.
     pub fn audit(&self, input: &AuditInput) -> Result<()> {
         let row = PendingAudit {
-            id: Uuid::new_v4().to_string(),
             ts: (self.now)(),
             input: input.clone(),
         };

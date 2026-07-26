@@ -2565,7 +2565,7 @@ fn gvisor_oci_spec(
     // Manifest `binds` (extra host paths the grain declares it needs) — bound
     // read-only at their real path, skipping any that don't exist (bwrap uses
     // --ro-bind-try; an OCI bind of a missing source fails the launch).
-    let mut ro_bind_try = |binds: &mut Vec<OciBind>, p: &std::path::Path| {
+    let ro_bind_try = |binds: &mut Vec<OciBind>, p: &std::path::Path| {
         if p.is_absolute() && p.exists() {
             binds.push(OciBind {
                 source: p.to_path_buf(),
@@ -2711,7 +2711,7 @@ fn gvisor_oci_spec_image(
     // overlay), and default a conventional PATH only if the manifest set none
     // (OCI needs one to resolve a bare argv[0] like `opencode`).
     let mut env = env.to_vec();
-    let mut ensure = |env: &mut Vec<(String, String)>, k: &str, v: &str| {
+    let ensure = |env: &mut Vec<(String, String)>, k: &str, v: &str| {
         if !env.iter().any(|(ek, _)| ek == k) {
             env.push((k.to_string(), v.to_string()));
         }

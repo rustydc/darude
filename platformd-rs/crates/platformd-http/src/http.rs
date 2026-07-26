@@ -4858,7 +4858,7 @@ mod tests {
         assert_eq!(r.headers().get("location").unwrap(), "/setup");
     }
 
-    fn login_token(state: &AppState, handle: &str, password: &str) -> String {
+    fn login_token(state: &AppState, handle: &str, _password: &str) -> String {
         let s = darude_platformd_lib::auth::create_session(
             &state.db,
             &darude_platformd_lib::users::get_user_by_handle(&state.db, handle).unwrap().unwrap().id,

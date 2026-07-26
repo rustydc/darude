@@ -15,11 +15,9 @@
 // real WS client through the proxy and assert that text + binary
 // frames + close codes round-trip byte-for-byte.
 
-use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
-use bytes::Bytes;
 use darude_broker::{Broker, Db};
-use darude_platformd_lib::auth::{create_session, SESSION_COOKIE_NAME};
+use darude_platformd_lib::auth::create_session;
 use darude_platformd_lib::handoff;
 use darude_platformd_http::http::build_router;
 use darude_platformd_lib::owners;
@@ -56,7 +54,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     let broker = Arc::new(Broker::new(db.clone()).unwrap());
     let salt = "test-salt".to_string();
     let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", true).unwrap();
-    let session = create_session(&db, &alice.id, None).unwrap();
+    let _session = create_session(&db, &alice.id, None).unwrap();
     let snapshot = SupervisorSnapshot::new();
     let instance_id = "fake-grain".to_string();
     let route_host = "wave-test".to_string();

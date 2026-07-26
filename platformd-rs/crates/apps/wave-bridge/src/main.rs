@@ -26,6 +26,9 @@ use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{Hit, WatchSet};
+// capnpc-generated code triggers style lints; we don't own it, so
+// silence them rather than patch generated output.
+#[allow(unused_parens, dead_code, clippy::all)]
 pub mod wave_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/wave_v1_capnp.rs"));
 }

@@ -261,7 +261,6 @@ mod tests {
     /// result list — no real Brave API or key needed.
     #[test]
     fn search_round_trips_against_mock_brave() {
-        use capnp::capability::FromClientHook;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -334,7 +333,6 @@ mod tests {
     /// No API key → in-band error, not a capnp failure.
     #[test]
     fn missing_key_returns_in_band_error() {
-        use capnp::capability::FromClientHook;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

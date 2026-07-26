@@ -490,6 +490,8 @@ impl Store {
     }
 
     /// All reminders, newest first (for a /reminders listing / debugging).
+    /// Not wired to any caller yet — kept as the debugging entry point.
+    #[allow(dead_code)]
     pub fn all_reminders(&self) -> rusqlite::Result<Vec<ReminderRow>> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(

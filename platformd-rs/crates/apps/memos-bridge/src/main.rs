@@ -17,6 +17,9 @@
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
+// capnpc-generated code triggers style lints; we don't own it, so
+// silence them rather than patch generated output.
+#[allow(unused_parens, dead_code, clippy::all)]
 pub mod memos_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/memos_v1_capnp.rs"));
 }

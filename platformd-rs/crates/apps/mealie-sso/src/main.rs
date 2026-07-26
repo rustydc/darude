@@ -61,12 +61,6 @@ struct AppState {
     bearer: HeaderValue,
     /// Precomputed `mealie.access_token=<token>; ...` for the SPA.
     set_cookie: HeaderValue,
-    /// Mealie's OWN Set-Cookie headers from the login response —
-    /// crucially `mealie.refresh_token` (HttpOnly). The v2 SPA decides
-    /// "am I logged in?" by POSTing /api/auth/refresh with that cookie
-    /// at boot; without it the access-token stamp alone still lands on
-    /// the /login page. Replayed on every response like the token.
-    login_cookies: Vec<HeaderValue>,
 }
 
 #[derive(Deserialize)]
@@ -145,16 +139,13 @@ async fn main() -> Result<()> {
     // — the grain is same-origin behind the platform proxy.
     let set_cookie = HeaderValue::from_str(&format!("{AUTH_COOKIE}={token}; Path=/; SameSite=Lax"))
         .map_err(|e| anyhow!("mealie-sso: bad cookie value: {e}"))?;
-    let login_cookies: Vec<HeaderValue> = login_cookie_strs
-        .iter()
-        .filter_map(|c| HeaderValue::from_str(c).ok())
-        .collect();
-    tracing::info!(n = login_cookies.len(), "mealie-sso: captured login cookies");
+    // Mealie's own login Set-Cookie headers are captured for logging only —
+    // deliberately not replayed; see the NOTE in `proxy`.
+    tracing::info!(n = login_cookie_strs.len(), "mealie-sso: captured login cookies");
     let state = Arc::new(AppState {
         upstream,
         bearer,
         set_cookie,
-        login_cookies,
     });
 
     let app = Router::new().fallback(proxy).with_state(state);
