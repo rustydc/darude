@@ -10,10 +10,15 @@
 #      ephemeral, so we point Mealie's data dir at /darude/state, which
 #      persists across hibernation.
 #   2. mealie-sso binds $DARUDE_HTTP_SOCKET and reverse-proxies the human
-#      web UI to Caddy, injecting the household Bearer on /api and stamping
-#      the Nuxt SPA's auth cookie — so the UI auto-authenticates from the
-#      shell, no Mealie login page. (We don't declare `port:` in the
-#      manifest precisely so we can bind http.sock ourselves here.)
+#      web UI to Caddy. It maps each accessor's proxy-injected identity
+#      (X-Darude-Username / -Display-Name / -Permissions) onto an
+#      auto-provisioned Mealie user in the one household, injects that
+#      user's Bearer on /api, stamps the Nuxt SPA's auth cookie, enforces
+#      read-only grants, and retires the default-admin email so Mealie's
+#      first-time-setup wizard never appears — the UI auto-authenticates
+#      from the shell as the right person, no Mealie login page. (We don't
+#      declare `port:` in the manifest precisely so we can bind http.sock
+#      ourselves here.)
 #   3. mealie-bridge serves session.sock for capnp mealie.v1, as the same
 #      ONE household account (MEALIE_USERNAME / MEALIE_PASSWORD, seeded
 #      below). Launched LAST; session.sock appearing IS the platform's
@@ -117,16 +122,22 @@ export TOKEN_TIME="${TOKEN_TIME:-720}"
 export PUID="${PUID:-911}"
 export PGID="${PGID:-911}"
 
-# --- Bridge auth (the household account it logs in as) ---
+# --- Bridge + shim auth (the household admin account they log in as) ---
 # Mealie creates this default admin on first boot. Change the password in
 # the UI and set MEALIE_PASSWORD here to match (or wire a long-lived API
 # token — see README).
 export MEALIE_BASE="http://127.0.0.1:9000"
-# Log in by USERNAME, not email: the first-login banner tells owners to
-# change the default email, and an email-keyed login would break on the
-# next boot when they do. `admin` is stable.
+# Log in by USERNAME, not email: mealie-sso retires the default
+# changeme@example.com email at boot (that sentinel is what arms Mealie's
+# first-login setup wizard), so an email-keyed login would break on the
+# very first boot. `admin` is stable.
 export MEALIE_USERNAME="${MEALIE_USERNAME:-admin}"
 export MEALIE_PASSWORD="${MEALIE_PASSWORD:-MyPassword}"
+# The per-instance secret mealie-sso derives accessor-account passwords
+# from. run/, not state/: never sealed into a template (no clone shares
+# it), durable across this instance's restarts (accounts keep working
+# after hibernation). uid-0-owned like the sockets — mealie-priv is 911's.
+export MEALIE_SSO_SECRET="$RUN_DIR/sso-secret"
 
 # --- 1. launch Mealie (its own entrypoint: Caddy + gunicorn) ---
 /app/run.sh &

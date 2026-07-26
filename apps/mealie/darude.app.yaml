@@ -24,12 +24,20 @@ rights: [read, write]
 # egress-as-a-held-capability story as miniflux. `requires.net.egress:
 # true` below is the whole wiring.
 #
-# Auth model (single-account, held token): Mealie has no proxy-trust hook
-# like the patched memos/miniflux, and its Python image isn't rebuilt
-# from source here, so the bridge authenticates as ONE household account
-# via a Bearer token it mints at boot (start.sh seeds MEALIE_USERNAME /
+# Auth model (per-accessor users, provisioned from outside): Mealie has
+# no proxy-trust hook like the patched memos/miniflux, and its Python
+# image isn't rebuilt from source here, so the mealie-sso shim does over
+# REST what those patches do in-process: it maps each accessor's
+# proxy-injected identity (X-Darude-Username / -Display-Name /
+# -Permissions) onto an auto-provisioned Mealie user in the ONE
+# household — display name synced, admin iff the grant carries
+# owner/admin, mutating /api refused on a write-less grant — and injects
+# that user's Bearer per request. It also retires the default-admin
+# email at boot, which is what arms Mealie's first-time-setup wizard.
+# The bridge (capnp side) still authenticates as the household admin via
+# a Bearer token it mints at boot (start.sh seeds MEALIE_USERNAME /
 # MEALIE_PASSWORD; the bridge logs in, caches the token, re-mints on
-# 401). The read/write split is the cap's, enforced in the bridge from
+# 401); its read/write split is the cap's, enforced in the bridge from
 # the grant's rights. Per-call attribution still lives in the darude
 # audit log (every call crosses a caretaker).
 #
@@ -54,9 +62,10 @@ rights: [read, write]
 # 127.0.0.1:9000. We do NOT declare `port:` (which would make the platform
 # bind $DARUDE_HTTP_SOCKET with a dumb passthrough); instead the grain
 # binds it itself via the `mealie-sso` shim, a tiny reverse proxy that
-# injects the household Bearer token on /api and stamps the Nuxt SPA's
-# auth cookie — so the human web UI auto-authenticates from the shell with
-# no Mealie login page. start.sh launches it after Mealie is up.
+# injects the accessor's own Bearer token on /api and stamps the Nuxt
+# SPA's auth cookie — so the human web UI auto-authenticates from the
+# shell as the right user, with no Mealie login page and no first-time
+# setup wizard. start.sh launches it after Mealie is up.
 runtime:
   type: image
   image: "darude.local/mealie"

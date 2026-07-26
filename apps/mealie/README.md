@@ -13,13 +13,16 @@ all act on the same shopping list. Sharing is a darude capability, not a
 Mealie ACL — two ways:
 
 - **share the grain** (route + access): the recipient opens the Mealie web
-  UI and co-edits the same lists;
+  UI as their own auto-provisioned user in the household (their darude
+  display name, admin iff their grant says so, read-only grants enforced —
+  see Auth model) and co-edits the same lists;
 - **offer the `mealie.v1` cap**: an agent adds items, checks things off, or
   expands *"everything for Thursday's chicken parm"* onto the list with read
   vs write taken from the grant's rights.
 
 Per-call attribution still lives in the darude audit log (every call crosses
-a caretaker), even though Mealie itself sees one account.
+a caretaker), even though Mealie sees one household-admin account on the cap
+surface.
 
 ## What the bridge exposes (`mealie-v1.capnp`)
 
@@ -41,33 +44,56 @@ makes it more than a checklist:
 | `watch` | read | durable change notification (`docs/durable-held-caps.md`): the bridge `save()`s your persistable Trigger and fires it (with a cursor) on each coalesced item change — "wake my agent when someone adds to the list". `Watch.stop()` ends it |
 | `subscribe` | read | live tier — not implemented (slot kept for interface stability); use `watch` + `changesSince` |
 
-## Auth model — single account, no login page
+## Auth model — one household, per-accessor users, no login page
 
 Mealie has no proxy-trust hook like the patched memos/miniflux (which honor
 `X-Darude-Username`), and its Python image isn't rebuilt from source here.
-So instead of patching Mealie, **one household account** is used for
-everything, reached two ways — both authenticating with a Bearer token
-minted from `MEALIE_USERNAME` / `MEALIE_PASSWORD` (seeded by `start.sh`):
+So instead of patching Mealie, the `mealie-sso` shim does **over Mealie's
+own REST API what the trust patches do in-process**: every accessor is
+mapped onto their own Mealie user inside the **one household**, so lists
+and recipes stay shared while attribution, roles, and read-only grants
+become real. Two surfaces:
 
 - **`mealie-bridge`** (the capnp/agent surface) logs in against
-  `/api/auth/token`, caches the token, re-mints on 401, and calls Mealie's
-  REST API as the household account. Read/write is the cap's, enforced here.
+  `/api/auth/token` as the household admin (`MEALIE_USERNAME` /
+  `MEALIE_PASSWORD`, seeded by `start.sh`), caches the token, re-mints on
+  401, and calls Mealie's REST API. Read/write is the cap's, enforced here.
 - **`mealie-sso`** (the human web UI) is a tiny reverse proxy that binds the
-  grain's `http.sock` in front of Mealie's Caddy. It:
-  1. injects `Authorization: Bearer <token>` on every `/api/*` request
-     (overriding the browser) — so the API is authenticated regardless of
-     what the SPA holds; **this half is independent of Mealie's frontend**;
-  2. stamps the cookie the Nuxt SPA reads its token from —
+  grain's `http.sock` in front of Mealie's Caddy. Per request it reads the
+  identity the platform proxy injects (`X-Darude-Username`,
+  `X-Darude-Display-Name`, `X-Darude-Permissions` — scrubbed from anything
+  client-supplied) and:
+  1. **auto-provisions a Mealie user** for the handle on first sight (admin
+     API), in the default household, with the darude display name as its
+     Mealie full name; **admin** iff the grant carries `owner`/`admin` (the
+     same mapping as the memos trust patch), re-synced when either drifts —
+     so a revoked owner share demotes on the next request. Passwords are
+     derived from a per-instance secret in `run/` (never shown to anyone,
+     never template-sealed); a user who changes their own password in the
+     UI is healed via Mealie's admin reset-token flow.
+  2. injects `Authorization: Bearer <that user's token>` on every `/api/*`
+     request (overriding the browser) — so the API is authenticated as the
+     accessor regardless of what the SPA holds; **this half is independent
+     of Mealie's frontend**. A grant without `write` gets mutating `/api`
+     methods refused with 403 — read-only shares hold.
+  3. stamps the cookie the Nuxt SPA reads its token from —
      `mealie.access_token` (the `AUTH_TOKEN` constant in Mealie's
-     `nuxt.config.ts`) — so the browser boots straight into the app with
-     **no login page**. It passes WebSocket upgrades through transparently.
+     `nuxt.config.ts`) — so the browser boots straight into the app as the
+     right user, with **no login page**. WebSocket upgrades pass through
+     transparently.
+  4. at boot, **retires the default-admin email** (`changeme@example.com`):
+     Mealie reports `isFirstLogin: true` for as long as any user carries
+     that sentinel, and its SPA bounces every admin into the `/admin/setup`
+     first-time wizard on the strength of it. One admin PUT at boot (plus a
+     belt-and-suspenders `startup-info` response rewrite) removes the
+     wizard and the login-page banner for good.
 
-Every cap-holder and every web visitor lands on the one household and
-co-edits the same shopping lists — the single-account shape `miniflux`
-already uses, and exactly the shared-grocery-list goal. WHO may reach the
-grain is still the shell's job (the platform proxy gates access and injects
-identity upstream of `mealie-sso`); the shim only fixes identity *inside*
-the grain, the role `DARUDE_PROXY_USER` plays for miniflux.
+Every cap-holder still lands on the household via the bridge, and every web
+visitor lands on their own user in it — the shared-grocery-list goal with
+names on the edits. WHO may reach the grain is still the shell's job (the
+platform proxy gates access and injects identity upstream of `mealie-sso`);
+the shim only maps that identity *inside* the grain. A request with no
+identity headers at all falls back to the household admin account.
 
 Both the bridge and the shim talk **only loopback** (`no_proxy`) to Mealie
 on `127.0.0.1:9000`; they carry no TLS backend because they never leave the
@@ -125,8 +151,13 @@ first-boot questions this section used to track are answered **yes**:
 
 2. **SSO cookie name — confirmed.** Stamping `mealie.access_token` boots
    the Nuxt SPA logged-in (no login page), and the `/api` Bearer injection
-   authenticates independently (`/api/users/self` returns the household
-   account through the shim).
+   authenticates independently (`/api/users/self` answers through the
+   shim — at the time of this verification, as the household account).
+
+> The per-accessor layer (auto-provisioned users, display names, admin
+> mapping, read-only enforcement, first-time-wizard retirement) is newer
+> than the verification above: it is build-verified and API-shape-checked
+> against Mealie v2.8.0 sources, but has not yet had its own live pass.
 
 Two more live findings, baked in:
 
@@ -156,8 +187,11 @@ to 911: the bridge and `mealie-sso` run as uid 0 *without*
 `CAP_DAC_OVERRIDE`, so a 911-owned `run/` would break their socket
 binds — found live when the first seal attempt died exactly there.)
 
-> **Note on the default account.** Mealie creates `changeme@example.com` /
-> `MyPassword` on first boot. Change the password in the UI and set
+> **Note on the default account.** Mealie creates the `admin` /
+> `MyPassword` household admin on first boot (upstream seeds it with the
+> `changeme@example.com` sentinel email; `mealie-sso` retires that to
+> `admin@darude.local` at boot — the sentinel is what arms Mealie's
+> first-time-setup wizard). Change the password in the UI and set
 > `MEALIE_PASSWORD` to match (or mint a long-lived API token via
 > `/api/users/api-tokens` and have the bridge use that instead of password
 > login — a small future hardening).
