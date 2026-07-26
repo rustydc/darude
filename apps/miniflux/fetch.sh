@@ -116,6 +116,11 @@ for b in initdb postgres pg_ctl createdb pg_isready; do
   PG_BINS+=( --bin "$PGBIN/$b:$PGBIN/$b" )
 done
 
+# CA roots: the egress proxy is a blind CONNECT tunnel (it never
+# terminates TLS), so miniflux verifies origin certs itself — and Go
+# reads system roots from /etc/ssl/certs, absent in a from-scratch
+# rootfs. Without the bundle every feed fetch dies with "certificate
+# signed by unknown authority".
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   "${PG_BINS[@]}" \
   --add "$PGLIB:$PGLIB" \
@@ -123,6 +128,7 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --add "/usr/share/zoneinfo:/usr/share/zoneinfo" \
   --add "$PWTMP/passwd:/etc/passwd" \
   --add "$PWTMP/group:/etc/group" \
+  --add "/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt" \
   --bin "dist/miniflux:/app/bin/miniflux" \
   --bin "$REPO_ROOT/platformd-rs/target/release/miniflux-bridge:/app/bin/miniflux-bridge" \
   --bin "$(command -v setpriv):/usr/bin/setpriv" \
