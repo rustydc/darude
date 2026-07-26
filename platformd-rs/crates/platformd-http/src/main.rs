@@ -242,22 +242,32 @@ async fn run() -> Result<()> {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     state::SupervisorCmd::StartInstance(instance_id) => {
-                        // Pull the row out of the DB and hand it to
-                        // start_instance.
-                        let row = sup.row_by_id(&instance_id).await;
-                        match row {
-                            Some(row) => {
-                                if let Err(e) = sup.start_instance(row).await {
-                                    // {e:#} — the full context chain; the outermost
-                                    // context alone ("stage image rootfs") hides the
-                                    // actual cause (missing archive, ENOSPC, …).
-                                    tracing::error!(%instance_id, "start_instance: {e:#}");
+                        // Starts must not be processed inline: a single slow
+                        // start (a first-launch image stage runs skopeo+umoci,
+                        // minutes for a big archive — or wedged entirely) would
+                        // serialize EVERY later wake behind it, and the whole
+                        // platform's wake-on-HTTP rides this channel — grains
+                        // then "don't wake" with nothing in the log. Spawn each
+                        // start; per-instance single-flight is start_instance's
+                        // own status machine, so concurrent duplicate starts of
+                        // one instance stay safe.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            match sup.row_by_id(&instance_id).await {
+                                Some(row) => {
+                                    if let Err(e) = sup.start_instance(row).await {
+                                        // {e:#} — the full context chain; the
+                                        // outermost context alone ("stage image
+                                        // rootfs") hides the actual cause
+                                        // (missing archive, ENOSPC, …).
+                                        tracing::error!(%instance_id, "start_instance: {e:#}");
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(%instance_id, "supervisor: no such instance");
                                 }
                             }
-                            None => {
-                                tracing::warn!(%instance_id, "supervisor: no such instance");
-                            }
-                        }
+                        });
                     }
                     state::SupervisorCmd::StopInstance(instance_id) => {
                         sup.stop_instance(&instance_id).await;
