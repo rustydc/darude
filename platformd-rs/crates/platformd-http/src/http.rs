@@ -304,12 +304,25 @@ fn clear_cookie() -> HeaderValue {
 // to preserve direct (non-framed) grain access.
 fn grain_cookie_attrs(state: &AppState) -> &'static str {
     let host = state.public_host.split(':').next().unwrap_or("");
-    let secure_ctx = state.public_scheme.eq_ignore_ascii_case("https")
-        || host == "localhost"
+    // The CHIPS treatment (None+Secure+Partitioned) is for LOCALHOST dev
+    // only: `x.localhost` and `localhost` are host-only sites (no
+    // registrable domain), so Chrome treats the shell iframing a grain as
+    // CROSS-site there and a Lax cookie never arrives — the /_handoff loop
+    // the comment above describes.
+    //
+    // On a real domain the topology makes that impossible: grain hosts are
+    // always `<slug>.<shell-host>`, same-site with the shell, so Lax
+    // reaches the iframe fine. And Partitioned is actively harmful there:
+    // service-worker script fetches run outside any cookie partition, so
+    // Chrome WITHHOLDS CHIPS cookies from them — the grain-host dispatch
+    // then 302s the cookieless fetch to /_handoff and SW registration dies
+    // with "script resource is behind a redirect" (silverbullet's PWA,
+    // live on an https deploy). Lax cookies ride SW fetches normally.
+    let localhost_ctx = host == "localhost"
         || host == "127.0.0.1"
         || host == "[::1]"
         || host.ends_with(".localhost");
-    if secure_ctx {
+    if localhost_ctx {
         "SameSite=None; Secure; Partitioned"
     } else {
         "SameSite=Lax"
@@ -4888,8 +4901,9 @@ mod tests {
 
     #[test]
     fn grain_cookie_attrs_cross_site_when_framable() {
-        // localhost/loopback dev over http is a browser secure context →
-        // emit the cross-site iframe attributes so embedded grains work.
+        // localhost dev: `x.localhost` vs `localhost` are host-only sites,
+        // so the shell iframing a grain is genuinely CROSS-site — emit the
+        // CHIPS attributes so embedded grains work there.
         assert_eq!(
             grain_cookie_attrs(&state_for("http", "localhost:7777")),
             "SameSite=None; Secure; Partitioned"
@@ -4898,13 +4912,15 @@ mod tests {
             grain_cookie_attrs(&state_for("http", "127.0.0.1:7777")),
             "SameSite=None; Secure; Partitioned"
         );
-        // https production → cross-site iframe attributes.
+        // Real domain (any scheme): grain hosts are `<slug>.<shell-host>`,
+        // same-site with the shell — Lax reaches the iframe, and unlike
+        // Partitioned it also rides service-worker script fetches (Chrome
+        // withholds CHIPS cookies from those, which 302-bounced PWA grains'
+        // SW registration into /_handoff).
         assert_eq!(
             grain_cookie_attrs(&state_for("https", "darude.example.com")),
-            "SameSite=None; Secure; Partitioned"
+            "SameSite=Lax"
         );
-        // plain-http non-loopback can't carry a cross-site cookie at all,
-        // so keep Lax to preserve direct (non-framed) grain access.
         assert_eq!(
             grain_cookie_attrs(&state_for("http", "darude.example.com")),
             "SameSite=Lax"
@@ -4916,8 +4932,10 @@ mod tests {
         // An upstream grain's own session cookie (HedgeDoc's connect.sid,
         // here SameSite=Lax with no Secure) must be re-stamped so it
         // survives being framed cross-site, while its other attributes
-        // (Path, HttpOnly, Max-Age) are preserved.
-        let state = state_for("https", "darude.example.com");
+        // (Path, HttpOnly, Max-Age) are preserved. Cross-site framing only
+        // happens on localhost (host-only sites), so that's where the CHIPS
+        // re-stamp applies.
+        let state = state_for("http", "localhost:7777");
         let resp = Response::builder()
             .header(
                 "set-cookie",
