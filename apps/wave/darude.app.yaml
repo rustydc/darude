@@ -12,8 +12,9 @@ rights: [read, mutate]
 # JRE (at /usr/lib/jvm/java-8-openjdk-amd64/jre, plus its /etc/java-8-openjdk
 # config and the Java cacerts), the shaded Wave server JAR + our auto-login
 # bridge JAR, the Rust wave-bridge, the GWT war/ tree, the configs, bash and
-# busybox — with the JVM's glibc closure (libc/libz/ld). No host /usr or /etc
-# is bound.
+# busybox — with the JVM's glibc closure (libc/libz/ld) and the fontconfig +
+# DejaVu font stack (AWT text rendering for /iniavatars). No host /usr or
+# /etc is bound.
 #
 # Networking: Wave's Jetty serves TCP 127.0.0.1:9898 (Jetty 9.1's
 # ServerConnector is TCP-only, no UDS connector in that version). We declare

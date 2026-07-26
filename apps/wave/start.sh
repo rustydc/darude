@@ -24,6 +24,12 @@ set -e
 # In-image PATH: the JRE's bin plus busybox coreutils at /bin.
 export PATH="/usr/lib/jvm/java-8-openjdk-amd64/jre/bin:/usr/bin:/bin:${PATH:-}"
 
+# fontconfig (AWT font lookup for the /iniavatars initials renderer) wants a
+# cache dir; the image's /var/cache isn't writable and $HOME may not exist,
+# so point the xdg cachedir at grain state. Missing cache is non-fatal —
+# fontconfig rescans — but the rescan-every-lookup path is slow and noisy.
+export XDG_CACHE_HOME=/darude/state/.cache
+
 APP=/app
 JAVA=/usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
 WAVE_JAR="$APP/dist/wave-in-a-box-server-0.4.0-incubating.jar"
