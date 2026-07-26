@@ -154,10 +154,18 @@ first-boot questions this section used to track are answered **yes**:
    authenticates independently (`/api/users/self` answers through the
    shim — at the time of this verification, as the household account).
 
-> The per-accessor layer (auto-provisioned users, display names, admin
-> mapping, read-only enforcement, first-time-wizard retirement) is newer
-> than the verification above: it is build-verified and API-shape-checked
-> against Mealie v2.8.0 sources, but has not yet had its own live pass.
+> The per-accessor layer has since had its own live pass (gVisor image
+> tier, template built at package time, three shell users): owner
+> auto-provisioned as a Mealie admin with their display name, a
+> write-share as a plain member, a read-share refused mutating `/api`
+> with 403 while browsing fine, all three in the one household seeing
+> the same lists; `startup-info` answers `isFirstLogin: false` and the
+> sealed template already carries the retired admin email (the SPA lands
+> on `/g/home`, never `/admin/setup`); grant upgrade (read → read,write)
+> takes effect on the next request; and the password self-heal was
+> exercised live — a user changed their own password in Mealie, the
+> grain was stopped and HTTP-woken, and the shim's next login walked
+> 401 → create-conflict → admin reset-token → serving again.
 
 Two more live findings, baked in:
 
