@@ -25,6 +25,9 @@ use std::rc::Rc;
 // root because the generated code refers to itself as
 // `crate::agent_test_capnp`.
 #[cfg(test)]
+// capnpc-generated code triggers style lints; we don't own it, so
+// silence them rather than patch generated output.
+#[allow(unused_parens, dead_code, clippy::all)]
 mod agent_test_capnp {
     include!(concat!(env!("OUT_DIR"), "/agent_test_capnp.rs"));
 }

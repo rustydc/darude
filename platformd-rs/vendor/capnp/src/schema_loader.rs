@@ -127,7 +127,6 @@ fn read_node(encoded: &'static [Word]) -> node::Reader<'static> {
 
 #[derive(Clone, Copy)]
 struct StructEntry {
-    generic: &'static RawStructSchema,
     branded: RawBrandedStructSchema,
 }
 
@@ -295,7 +294,7 @@ impl SchemaLoader {
                     .structs
                     .write()
                     .unwrap()
-                    .insert(id, StructEntry { generic: raw, branded });
+                    .insert(id, StructEntry { branded });
 
                 // Register the runtime field-type resolver. Capturing the
                 // Arc<Inner> + the &'static encoded node (both Send+Sync)

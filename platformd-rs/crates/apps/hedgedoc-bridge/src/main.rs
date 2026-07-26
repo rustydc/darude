@@ -39,6 +39,9 @@ use darude_runtime::{change_listener, subscription, text_writer};
 // hedgedoc.v1 is THIS bridge's own interface (not in darude_wire). build.rs
 // generates its types here from hedgedoc-v1.capnp, with the shared
 // text-writer/change-listener types resolved to darude_wire via crate_provides.
+// capnpc-generated code triggers style lints; we don't own it, so
+// silence them rather than patch generated output.
+#[allow(unused_parens, dead_code, clippy::all)]
 pub mod hedgedoc_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/hedgedoc_v1_capnp.rs"));
 }

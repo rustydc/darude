@@ -205,7 +205,6 @@ mod tests {
     /// fills status/contentType/body — not just the helper logic.
     #[test]
     fn fetch_round_trips_against_local_server() {
-        use capnp::capability::FromClientHook;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -255,7 +254,6 @@ mod tests {
     /// local resources.
     #[test]
     fn rejects_non_http_scheme() {
-        use capnp::capability::FromClientHook;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -567,7 +567,7 @@ impl GenericCaretakerHook {
         };
         // taggable::withTag returns `cap :Capability` — set the child
         // hook into the result's capability slot.
-        let mut typed = any.init_as::<taggable::with_tag_results::Builder>();
+        let typed = any.init_as::<taggable::with_tag_results::Builder>();
         typed.get_cap().set_as_capability(child_hook);
         Promise::ok(())
     }

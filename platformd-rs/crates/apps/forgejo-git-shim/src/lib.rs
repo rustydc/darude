@@ -27,6 +27,9 @@ use std::rc::Rc;
 // for the interface — the provider bridge + workspace-init link it, the
 // platform doesn't. The self-contained CGR is exposed so the bridge can ship it
 // at handshake.
+// capnpc-generated code triggers style lints; we don't own it, so
+// silence them rather than patch generated output.
+#[allow(unused_parens, dead_code, clippy::all)]
 pub mod forgejo_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/forgejo_v1_capnp.rs"));
 }
