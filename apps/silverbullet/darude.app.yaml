@@ -44,6 +44,15 @@ routes:
   - path: /
     type: http
 
+# SilverBullet is an offline-first PWA: the client registers
+# /service_worker.js at root scope. Browsers fetch SW scripts with NO
+# cookies, so without this declaration the grain-host proxy's cookie
+# gate 302s the fetch and registration fails ("script resource is
+# behind a redirect"). Declaring the path serves that one exact GET
+# anonymously — static app code, identical for every instance; all
+# data fetches still ride the grain cookie.
+service_worker: /service_worker.js
+
 # silverbullet.v1 is the capnp surface for the space, vended by the
 # silverbullet-bridge sidecar launched alongside the server in
 # start.sh. Pages are markdown files; the bridge translates to the

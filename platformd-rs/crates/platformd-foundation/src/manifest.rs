@@ -119,6 +119,15 @@ pub struct GrainConfig {
     /// the manifest key `rights:`.
     pub rights: Vec<String>,
     pub hibernate: Option<HibernatePolicy>,
+    /// Absolute path of this grain's PWA service-worker script
+    /// (manifest `service_worker:`), or None. Browsers issue SW script
+    /// fetches with NO cookies, so the grain-host proxy's cookie gate
+    /// would 302 them and registration dies ("script resource is behind
+    /// a redirect"). Declaring the path opts that ONE exact GET into
+    /// anonymous proxying: the script is static app code, byte-identical
+    /// across instances, so nothing instance-private is exposed — every
+    /// data fetch the page or SW makes still rides the grain cookie.
+    pub service_worker: Option<String>,
     /// Launch-time auto-offer: the sibling grain into whose
     /// `accept_cap.v1` (or, with `slot:`, typed `many:` requires slot)
     /// this grain's primary interface is offered when the package
@@ -441,6 +450,8 @@ struct RawManifest {
     rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
+    service_worker: Option<String>,
+    #[serde(default)]
     template: Option<String>,
     #[serde(default)]
     caps: Vec<String>,
@@ -473,6 +484,8 @@ struct RawGrain {
     rights: Vec<String>,
     hibernate: Option<HibernatePolicy>,
     #[serde(default)]
+    service_worker: Option<String>,
+    #[serde(default)]
     offer_to: Option<OfferTo>,
     #[serde(default)]
     template: Option<String>,
@@ -487,6 +500,20 @@ struct RawGrain {
 /// the grain's ONE peer-facing interface; platform mechanisms are
 /// `hooks:`, and naming their wire interfaces here is an error — the
 /// platform owns that mapping.
+/// `service_worker:` must be an absolute path — the proxy compares it
+/// against the request path verbatim, so anything else could never
+/// match (or, worse, a scheme-full URL would read as intent we don't
+/// support).
+fn validate_service_worker(grain_id: &str, sw: Option<String>) -> Result<Option<String>> {
+    match sw {
+        None => Ok(None),
+        Some(p) if p.starts_with('/') && !p.contains("..") => Ok(Some(p)),
+        Some(p) => Err(anyhow!(
+            "manifest: grain `{grain_id}`: service_worker must be an absolute path (got `{p}`)"
+        )),
+    }
+}
+
 fn validate_api(
     grain_id: &str,
     legacy_provides: Option<&serde_yaml::Value>,
@@ -545,6 +572,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                     requires,
                     rights: rg.rights.clone(),
                     hibernate: rg.hibernate.clone(),
+                    service_worker: validate_service_worker(&rg.id, rg.service_worker.clone())?,
                     offer_to: rg.offer_to.clone(),
                     template: rg.template.clone(),
                     caps: rg.caps.clone(),
@@ -582,6 +610,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 requires,
                 rights: raw_m.rights.clone(),
                 hibernate: raw_m.hibernate.clone(),
+                service_worker: validate_service_worker(DEFAULT_GRAIN_ID, raw_m.service_worker.clone())?,
                 offer_to: None,
                 template: raw_m.template.clone(),
                 caps: raw_m.caps.clone(),

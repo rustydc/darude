@@ -3715,6 +3715,46 @@ async fn route_grain_subdomain(
     if let Some(seg) = avatar_seg {
         return serve_grain_avatar(&state, &entry.instance_id, &seg);
     }
+    // Declared service-worker script: served as an anonymous GET, BEFORE
+    // the cookie gate. Browsers issue SW script fetches with no cookies at
+    // all (observed live: neither Lax nor partitioned cookies ride them),
+    // so the gate's 302 always kills registration ("script resource is
+    // behind a redirect"). The script is static app code, byte-identical
+    // for every instance of the package, so anonymous serving of this ONE
+    // exact path exposes nothing instance-private — and every data fetch
+    // the page or the installed SW makes still carries the grain cookie.
+    // No identity headers are injected; the grain sees an anonymous fetch.
+    if req.method() == axum::http::Method::GET
+        && entry.service_worker.as_deref() == Some(req.uri().path())
+    {
+        let Some(sock) = entry.http_socket else {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
+        };
+        if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
+            if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+                return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+            }
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
+        }
+        let mut out_headers = axum::http::HeaderMap::new();
+        for (k, v) in req.headers() {
+            if k.as_str().to_ascii_lowercase().starts_with("x-darude-") {
+                continue;
+            }
+            out_headers.insert(k, v.clone());
+        }
+        let path_and_query = format!(
+            "{}{}",
+            req.uri().path(),
+            req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+        );
+        return match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+            Ok(r) => r,
+            Err(e) => err(StatusCode::BAD_GATEWAY, &format!("grain proxy: {e}")),
+        };
+    }
     // Read grain cookie.
     let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
     let payload = cookies

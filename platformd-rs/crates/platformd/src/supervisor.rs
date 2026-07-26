@@ -577,6 +577,7 @@ impl Supervisor {
                 http_socket: s.http_socket_path.clone(),
                 owner_id: None, // filled in elsewhere from instance_owners
                 http_require,
+                service_worker: s.grain.service_worker.clone(),
             });
         }
     }
@@ -3483,6 +3484,7 @@ mod tests {
             requires: BTreeMap::new(),
             rights: vec![],
             hibernate,
+            service_worker: None,
             offer_to: None,
             template: None,
             caps: vec![],

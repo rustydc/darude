@@ -27,6 +27,11 @@ pub struct SnapshotEntry {
     /// Empty = no gate. The proxy refuses to forward for a grant carrying
     /// none of these (and no `owner` marker) — see HttpRoute::require.
     pub http_require: Vec<String>,
+    /// The grain's declared PWA service-worker script path (manifest
+    /// `service_worker:`), served as an anonymous GET by the grain-host
+    /// dispatch — browsers send no cookies on SW script fetches, so the
+    /// cookie gate would 302 them and registration dies.
+    pub service_worker: Option<String>,
 }
 
 #[derive(Clone, Default)]
