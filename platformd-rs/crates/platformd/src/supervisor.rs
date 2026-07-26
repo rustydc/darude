@@ -1662,6 +1662,38 @@ impl Supervisor {
             instance = %row.id, rootless, enforce_cgroups = enforce.is_some(),
             cgroups_path = ?spec.cgroups_path, "crun: launch"
         );
+        // Reap any stale container of the same id — the crun twin of the
+        // runsc reap above. crun keeps container state under --root; a
+        // previous run torn down without `crun delete` (crash, SIGKILL
+        // escalation, host restart) makes `crun run grain-<id>` abort with
+        // "container `grain-<id>` already exists" and the grain can never
+        // wake again. Force-delete is a no-op when nothing exists.
+        {
+            let mut reap = tokio::process::Command::new(&crun);
+            reap.arg(format!("--root={state_root}"))
+                .arg("delete")
+                .arg("--force")
+                .arg(format!("grain-{}", row.id))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &state_root)
+                .env("XDG_RUNTIME_DIR", &state_root);
+            match reap.output().await {
+                Ok(out) if out.status.success() => {
+                    tracing::info!(instance = %row.id, "crun: reaped stale container before relaunch");
+                }
+                Ok(out) => {
+                    tracing::debug!(
+                        instance = %row.id, code = ?out.status.code(),
+                        stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                        "crun: stale-container reap (no-op if none existed)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %row.id, "crun: stale-container reap: {e}");
+                }
+            }
+        }
         let mut c = tokio::process::Command::new(&crun);
         c.arg(format!("--root={state_root}"));
         if enforce.is_none() {
