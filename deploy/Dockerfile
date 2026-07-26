@@ -48,7 +48,13 @@ COPY . .
 # 1. Compile the Rust workspace (platformd + apps + supporting crates).
 RUN cd platformd-rs && cargo build --release --workspace
 
-# 2. Build the Java apps (collab-notes + Apache Wave fetch).
+# 2. The static musl grain bridge — the in-sandbox entrypoint the
+# supervisor mounts into every bridged grain (all tiers). The supervisor
+# resolves it under the workspace target dir; without it every grain
+# start fails with "grain bridge not found".
+RUN bash scripts/build-egress-bridge-static.sh
+
+# 3. Build the Java apps (collab-notes + Apache Wave fetch).
 RUN cd apps/collab-notes && mkdir -p dist && javac -d dist src/Main.java
 RUN cd apps/wave && bash ./fetch.sh
 
@@ -91,6 +97,10 @@ COPY --from=build /src/platformd-rs/target/release/platformd \
                   /src/platformd-rs/target/release/basic-chat \
                   /opt/darude/platformd-rs/target/release/
 COPY --from=build /src/platformd-rs/crates/apps /opt/darude/platformd-rs/crates/apps
+# The static grain bridge, at the exact target-dir path the supervisor
+# probes (override with DARUDE_EGRESS_BRIDGE_STATIC).
+COPY --from=build /src/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge \
+                  /opt/darude/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
 COPY --from=build /src/apps /opt/darude/apps
 
 # Data lives here; mount a volume in compose so it survives container
