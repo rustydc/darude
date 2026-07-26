@@ -140,7 +140,11 @@ REPO_ROOT="$(cd ../.. && pwd)"
 ( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-grist-bridge )
 
 GA=( --add "start.sh:/app/start.sh" )
-for d in _build node_modules static sandbox package.json .venv; do
+# bower_components: grist's jquery-era vendor assets (jquery, jqueryui,
+# bootstrap-datepicker), checked into grist-core and served by FlexServer
+# as its own static root — omitting it 404s those assets (visible as a
+# broken datepicker and jquery-dependent UI).
+for d in _build node_modules static bower_components sandbox package.json .venv; do
   [ -e "$TARGET/$d" ] && GA+=( --add "$TARGET/$d:/app/dist/grist-core/$d" )
 done
 
