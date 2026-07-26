@@ -3603,7 +3603,53 @@ async fn route_handoff_issue(
         .and_then(|s| sanitize_next_path(Some(s)))
         .unwrap_or_else(|| "/".to_string());
     match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
-        Ok(url) => redirect(&url),
+        Ok(url) => {
+            // Browsers get an interstitial instead of a 302 chain. A PWA
+            // grain's service worker intercepts every same-origin
+            // NAVIGATION — including the /_handoff_redeem hop — so once a
+            // SW is installed, the redeem never reaches the server: the
+            // cookie is never (re)set and the app renders a literal
+            // "_handoff_redeem" page (seen live with silverbullet). A
+            // FETCH issued from this shell-origin page, however, is not
+            // controlled by the grain's SW (wrong client), so it goes
+            // straight to the server, whose Set-Cookie applies (no-cors +
+            // credentials; same-site, so the Lax cookie lands). Then
+            // navigate; the SW may serve the app shell from cache, and
+            // every data fetch now carries the fresh cookie.
+            //
+            // Non-browser clients (Accept without text/html — curl, the
+            // e2e warm_grain pattern) keep the redirect chain, which is
+            // what `curl -L` + a cookie jar already speaks.
+            let wants_html = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .map(|a| a.contains("text/html"))
+                .unwrap_or(false);
+            if !wants_html {
+                return redirect(&url);
+            }
+            let dest = format!(
+                "{}://{}.{}{}",
+                state.public_scheme, slug, state.public_host, next
+            );
+            let page = format!(
+                concat!(
+                    "<!doctype html><meta charset=\"utf-8\">",
+                    "<title>opening grain\u{2026}</title>",
+                    "<script>fetch({u},{{mode:\"no-cors\",credentials:\"include\"}})",
+                    ".catch(function(){{}})",
+                    ".then(function(){{location.replace({d});}});</script>"
+                ),
+                u = serde_json::to_string(&url).unwrap(),
+                d = serde_json::to_string(&dest).unwrap(),
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("cache-control", "no-store")
+                .body(Body::from(page))
+                .unwrap()
+        }
         Err((code, msg)) => err(code, msg),
     }
 }
