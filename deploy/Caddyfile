@@ -16,6 +16,14 @@
 		dns route53 {
 			max_retries 10
 		}
+		# Route 53 changes take ~10-60s to serve from its authoritative
+		# edge. Without a delay Caddy presents the TXT and triggers LE
+		# validation within ~5s, LE misses it, Caddy cleans the record
+		# up, and the identical race repeats every retry — the log shows
+		# "No TXT record found" forever while the zone never visibly
+		# holds a TXT (it exists only for those few seconds).
+		propagation_delay 1m
+		propagation_timeout 5m
 	}
 
 	reverse_proxy darude:7777 {
