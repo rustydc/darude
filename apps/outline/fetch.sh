@@ -98,8 +98,21 @@ for b in initdb postgres pg_ctl createdb pg_isready; do PG_BINS+=( --bin "$PGBIN
 # (build/ + node_modules + server sources + .sequelizerc that the boot-time
 # sequelize migrate needs), start.sh, setpriv (uid-0 -> 999 drop), bash, busybox.
 echo "outline: packing image..."
+# glibc >= 2.34 merged librt/libdl/libpthread/libutil into libc, so no
+# staged binary's ldd closure ever lists them — but Outline's node_modules
+# carry PREBUILT native addons compiled against older glibc that still
+# dlopen them by name (aws-crt wants librt.so.1; a migration script loads
+# it and the whole template build dies with ERR_DLOPEN_FAILED). Ubuntu
+# ships the compat stubs; stage whichever exist.
+GLIBC_SAT_ADDS=()
+for so in librt.so.1 libdl.so.2 libpthread.so.0 libutil.so.1; do
+  p="/usr/lib/x86_64-linux-gnu/$so"
+  [ -e "$p" ] && GLIBC_SAT_ADDS+=( --add "$(readlink -f "$p"):$p" )
+done
+
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   "${PG_BINS[@]}" \
+  "${GLIBC_SAT_ADDS[@]}" \
   --add "$PGLIB:$PGLIB" \
   --add "$PGSHARE:$PGSHARE" \
   --add "/usr/share/zoneinfo:/usr/share/zoneinfo" \
