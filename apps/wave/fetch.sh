@@ -147,34 +147,21 @@ echo "wave: building wave-bridge (capnp sidecar)..."
 # in-image once their targets are present.
 JVM=/usr/lib/jvm/java-8-openjdk-amd64
 
-# AWT's font stack dlopen()s libfontconfig.so.1 at runtime (fontpath.c), so
-# it never appears in any ldd closure — and without it (plus fontconfig's
-# config and at least one real font, staged below) the first AWT text call
-# (the /iniavatars initials servlet) dies with the classic
-# sun.awt.FontConfiguration.getVersion NullPointerException.
-FC_LIB="$(ldconfig -p | awk '/libfontconfig\.so\.1 \(/{print $NF; exit}')"
-if [ -z "$FC_LIB" ]; then
-  echo "wave: libfontconfig.so.1 not found on host — install fontconfig (scripts/setup-ubuntu.sh)" >&2
-  exit 1
-fi
-
 # The JVM's native libraries (libjvm.so, libawt, libfontmanager, …) pull a
 # system-lib closure that lives OUTSIDE the JVM tree — libstdc++, libgcc_s,
 # libm, libz, and the AWT/font/X11 chain. busybox is static and bash only
 # pulls libc+ld, so none of these come for free. Walk ldd over the launcher
-# and every JRE .so (plus the dlopen'd libfontconfig), collect the absolute
-# lib paths outside the JVM tree, and stage each at its ldd-reported path
-# with the real (dereferenced) bytes — a from-scratch rootfs has no
-# /lib->usr merge symlink, so the loader needs the bytes at the exact path
-# it searches.
-LIB_ADDS=( --add "$(readlink -f "$FC_LIB"):$FC_LIB" )
+# and every JRE .so, collect the absolute lib paths outside the JVM tree, and
+# stage each at its ldd-reported path with the real (dereferenced) bytes — a
+# from-scratch rootfs has no /lib->usr merge symlink, so the loader needs the
+# bytes at the exact path it searches.
+LIB_ADDS=()
 while read -r p; do
   [ -e "$p" ] || continue
   case "$p" in "$JVM"/*) continue ;; esac   # already inside the bundled JRE
   LIB_ADDS+=( --add "$(readlink -f "$p"):$p" )
 done < <(
   { ldd "$JVM/jre/bin/java"
-    ldd "$FC_LIB"
     find "$JVM/jre/lib" -name '*.so*' -type f -print0 | xargs -0 -r -n1 ldd
   } 2>/dev/null | grep -oE '/[A-Za-z0-9_./+-]+\.so[0-9.]*' | sort -u
 )
@@ -184,9 +171,6 @@ bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   --add "$JVM/jre:$JVM/jre" \
   --add "/etc/java-8-openjdk:/etc/java-8-openjdk" \
   --add "/etc/ssl/certs/java/cacerts:/etc/ssl/certs/java/cacerts" \
-  --add "/etc/fonts:/etc/fonts" \
-  --add "/usr/share/fontconfig:/usr/share/fontconfig" \
-  --add "/usr/share/fonts/truetype/dejavu:/usr/share/fonts/truetype/dejavu" \
   "${LIB_ADDS[@]}" \
   --bin "$REPO_ROOT/platformd-rs/target/release/wave-bridge:/app/bin/wave-bridge" \
   --add "dist/wave-in-a-box-server-0.4.0-incubating.jar:/app/dist/wave-in-a-box-server-0.4.0-incubating.jar" \
