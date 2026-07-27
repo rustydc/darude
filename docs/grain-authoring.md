@@ -141,7 +141,7 @@ inbound request). What varies is how much the app can consume:
 | --- | --- | --- |
 | **Native forward-auth** | app has a trusted-header mode | grist (`GRIST_FORWARD_AUTH_HEADER`) |
 | **Trust patch** | app is built from source anyway; you want real per-user attribution | memos, miniflux (one middleware trusting `X-Darude-Username`) |
-| **Single account + sso shim** | upstream binary unpatched, cookie/token auth | mealie (`mealie-sso` injects the Bearer + stamps the SPA cookie) |
+| **Provisioning sso shim** | upstream binary unpatched, cookie/token auth, but the app has a user-admin API | mealie (`mealie-sso` auto-creates a per-accessor user over REST, injects its Bearer + stamps the SPA cookie) |
 | **Public mode** | the grain boundary *is* the auth; one grain = one library | photoprism, hedgedoc |
 
 Two hard-won notes on the public/single-account models:
