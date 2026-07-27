@@ -57,7 +57,11 @@ const TAB_COMPONENTS = {
 };
 
 // Admin-only dashboard tabs (hidden from the nav for non-admins).
-const ADMIN_TABS = ["users", "isolation", "egress"];
+// Egress is deliberately NOT here: per-grain egress (mode, domains
+// contacted, approve/block) is the grain OWNER's authority — the tab
+// scopes itself to the caller's grains, and only the private-egress
+// (LAN) grant controls inside it are admin-gated.
+const ADMIN_TABS = ["users", "isolation"];
 // Platform-served interfaces the platform grants at launch; never a
 // slot the launcher fills (mirrors rpc::is_platform_synth server-side).
 const PLATFORM_SYNTH = [

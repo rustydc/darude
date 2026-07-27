@@ -30,7 +30,24 @@
 //     connect to a different IP" is not a move it can make,
 //   * audits every connection (allowed or denied) into the broker's
 //     audit stream, keyed to the grain, so egress shows up next to
-//     capability calls in the shell.
+//     capability calls in the shell,
+//   * keeps the per-grain **domain ledger** (`egress_domains`): every
+//     distinct host the grain asks for is recorded, a deduplicated
+//     summary of the audit stream. Each row carries an approval. In
+//     the default **auto** mode the first allowed contact stamps its
+//     own approval (nothing the policy permits stops working — the
+//     ledger is the audit of those auto-approvals). In **prompt** mode
+//     a host that would be allowed only because the policy is "any
+//     host" is instead refused pending the instance OWNER's approval:
+//     the row parks as pending, the owner gets pinged, and approval
+//     opens the host on the next connection. Hosts the manifest
+//     allowlist names (author-declared, installer-accepted) and
+//     admin-granted private literals never prompt. An admin/owner can
+//     also block any entry (or pre-emptively block or approve a
+//     host/wildcard never contacted); approvals, blocks, and the mode
+//     are consulted live per connection, same as private-egress
+//     grants, so every decision applies to the next connection with
+//     no restart.
 //
 // It does NOT terminate TLS. A CONNECT is a blind byte tunnel: the
 // platform never sees plaintext prompts or keys, only the host it's
@@ -45,7 +62,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use darude_broker::{AuditInput, AuditStatus, Broker};
+use darude_broker::{AuditInput, AuditStatus, Broker, EgressContact, EgressDomainState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 
@@ -75,6 +92,8 @@ enum Deny {
     IpLiteralNotAllowlisted,
     BlockedAddress,
     Unresolvable,
+    DomainBlocked,
+    ApprovalPending,
 }
 
 impl Deny {
@@ -87,6 +106,21 @@ impl Deny {
                  (private ranges need an admin private-egress grant)"
             }
             Deny::Unresolvable => "host did not resolve",
+            Deny::DomainBlocked => "host blocked for this grain (egress domain ledger)",
+            Deny::ApprovalPending => "host awaiting owner egress approval (prompt mode)",
+        }
+    }
+
+    /// The refusal the grain's client sees. Approval-pending gets its
+    /// own reason phrase so an HTTP client's "CONNECT tunnel: 403 …"
+    /// error tells a human (or an agent) that asking the owner — not
+    /// changing the request — is the fix.
+    fn response(&self) -> &'static [u8] {
+        match self {
+            Deny::ApprovalPending => {
+                b"HTTP/1.1 403 Egress Approval Pending\r\nContent-Length: 0\r\n\r\n"
+            }
+            _ => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         }
     }
 }
@@ -164,12 +198,25 @@ async fn handle_conn(
     // connection (one indexed query) so a revoke applies to the NEXT
     // connection — no restart. A read failure fails closed: no grants.
     let private_allow = broker.private_egress_for_instance(&subject).unwrap_or_default();
+    // The ledger's per-host approval/block states and the instance's
+    // egress mode, same freshness discipline: an approval, block, or
+    // mode flip applies to the NEXT connection. On a read failure,
+    // states fail open (blocks/approvals are a layer on top of the
+    // allowlist; losing them must not take working egress down) and
+    // the mode falls back to auto.
+    let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
+    let prompt = broker.egress_mode(&subject).map(|m| m == "prompt").unwrap_or(false);
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        match resolve_checked(&host, port, &policy, &private_allow).await {
-            Ok(upstream) => {
+        let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
+        // TOFU ledger: remember every host this grain asked for —
+        // allowed (stamping the auto/manifest approval), denied, or
+        // parked pending the owner.
+        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        match result {
+            Ok((upstream, _)) => {
                 audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
                 client
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -191,9 +238,7 @@ async fn handle_conn(
                     AuditStatus::Error,
                     Some(d.reason().to_string()),
                 );
-                client
-                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
+                client.write_all(d.response()).await?;
                 Ok(())
             }
         }
@@ -204,8 +249,10 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        match resolve_checked(&host, port, &policy, &private_allow).await {
-            Ok(mut upstream) => {
+        let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
+        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        match result {
+            Ok((mut upstream, _)) => {
                 audit(
                     &broker,
                     &subject,
@@ -232,9 +279,7 @@ async fn handle_conn(
                     AuditStatus::Error,
                     Some(d.reason().to_string()),
                 );
-                client
-                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
+                client.write_all(d.response()).await?;
                 Ok(())
             }
         }
@@ -246,17 +291,50 @@ async fn handle_conn(
     }
 }
 
+/// Map a proxy decision to its ledger record.
+fn contact_of<T>(result: &Result<(T, &'static str), Deny>) -> EgressContact {
+    match result {
+        Ok((_, via)) => EgressContact::Allowed { via },
+        Err(Deny::ApprovalPending) => EgressContact::Pending,
+        Err(_) => EgressContact::Denied,
+    }
+}
+
 /// Apply policy to a host, resolve it, SSRF-filter the addresses, and
-/// connect — returning the open upstream stream or a `Deny`.
-/// `private_allow` is the instance's live admin-granted private hosts
-/// (broker `private_egress` rows).
+/// connect — returning the open upstream stream (plus the approval
+/// stamp for the ledger) or a `Deny`. `private_allow` is the
+/// instance's live admin-granted private hosts (`private_egress`
+/// rows); `states` the instance's live ledger states (`egress_domains`
+/// rows) — a blocked entry overrides everything, even a private-egress
+/// grant. With `prompt` set, a name permitted only by an "any host"
+/// policy additionally needs a ledger approval; hosts the manifest
+/// names and admin-granted literals never prompt (they were consented
+/// to at install/grant time).
 async fn resolve_checked(
     host: &str,
     port: u16,
     policy: &EgressPolicy,
     private_allow: &[String],
-) -> Result<TcpStream, Deny> {
+    states: &[EgressDomainState],
+    prompt: bool,
+) -> Result<(TcpStream, &'static str), Deny> {
+    if state_matches(host, states, |s| s.blocked) {
+        return Err(Deny::DomainBlocked);
+    }
     let target = check_host(host, policy, private_allow)?;
+    let via = match target {
+        Target::AnyHostName => {
+            if prompt && !state_matches(host, states, |s| s.approved) {
+                return Err(Deny::ApprovalPending);
+            }
+            // In prompt mode an approved row already carries the
+            // owner's stamp (COALESCE keeps it); "auto" only lands on
+            // auto-mode first contacts.
+            "auto"
+        }
+        Target::AllowlistedName | Target::AllowlistedIpLiteral => "manifest",
+        Target::PrivateGranted => "admin-grant",
+    };
     // Only an admin-granted IP literal may sit in a private range —
     // the grant names the exact address, so nothing is resolved on the
     // grain's behalf. Manifest allowlist entries never get this (a
@@ -278,7 +356,7 @@ async fn resolve_checked(
             continue;
         }
         if let Ok(s) = TcpStream::connect(addr).await {
-            return Ok(s);
+            return Ok((s, via));
         }
     }
     if saw_blocked {
@@ -289,10 +367,16 @@ async fn resolve_checked(
 }
 
 /// What kind of target passed the name-side check — only an
-/// admin-granted IP literal unlocks the private ranges at resolve time.
+/// admin-granted IP literal unlocks the private ranges at resolve
+/// time, and only an any-host name is subject to prompt-mode approval.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    Name,
+    /// Name permitted only because the policy is "any host" — the one
+    /// class prompt mode gates behind owner approval.
+    AnyHostName,
+    /// Name permitted by an explicit manifest allowlist entry
+    /// (author-declared, installer-accepted — never prompts).
+    AllowlistedName,
     /// IP literal permitted by the manifest allowlist (public use only —
     /// a private one still resolves blocked).
     AllowlistedIpLiteral,
@@ -326,10 +410,10 @@ fn check_host(
     }
 
     if policy.allow.is_empty() {
-        return Ok(Target::Name); // any host (still SSRF-filtered after resolve)
+        return Ok(Target::AnyHostName); // any host (still SSRF-filtered after resolve)
     }
     if policy.allow.iter().any(|entry| host_matches(host, entry)) {
-        Ok(Target::Name)
+        Ok(Target::AllowlistedName)
     } else {
         Err(Deny::NotAllowlisted)
     }
@@ -356,6 +440,22 @@ pub fn private_egress_grantable(host: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Does the requested host match any ledger entry passing `pred`
+/// (blocked, approved, …)? Entries are stored normalized (lowercase,
+/// no brackets/trailing dot) and use the same syntax as the allowlist:
+/// exact names, IP literals, or `*.example.com` wildcards.
+fn state_matches(
+    host: &str,
+    states: &[EgressDomainState],
+    pred: impl Fn(&EgressDomainState) -> bool,
+) -> bool {
+    let bare = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    states.iter().filter(|s| pred(s)).any(|s| host_matches(bare, &s.host))
 }
 
 /// Does `host` match allowlist `entry`? Exact (case-insensitive), or a
@@ -587,13 +687,15 @@ mod tests {
         assert_eq!(check_host("192.168.1.20", &p, &grants), Ok(Target::PrivateGranted));
         assert_eq!(check_host("192.168.1.10", &p, &grants), Ok(Target::AllowlistedIpLiteral));
         assert_eq!(check_host("1.2.3.4", &p, &grants), Ok(Target::AllowlistedIpLiteral));
-        assert_eq!(check_host("ha.example.com", &p, &grants), Ok(Target::Name));
+        assert_eq!(check_host("ha.example.com", &p, &grants), Ok(Target::AllowlistedName));
         assert_eq!(check_host("192.168.1.11", &p, &grants), Err(Deny::IpLiteralNotAllowlisted));
         // A grant also serves as the literal's name-side permit under an
-        // empty ("any host") policy — no manifest entry needed.
+        // empty ("any host") policy — no manifest entry needed. An
+        // any-host name classifies distinctly (AnyHostName) — that's
+        // the one class prompt mode gates.
         let any = policy(&[]);
         assert_eq!(check_host("192.168.1.20", &any, &grants), Ok(Target::PrivateGranted));
-        assert_eq!(check_host("anything.example", &any, &grants), Ok(Target::Name));
+        assert_eq!(check_host("anything.example", &any, &grants), Ok(Target::AnyHostName));
         assert_eq!(check_host("192.168.1.10", &any, &grants), Err(Deny::IpLiteralNotAllowlisted));
     }
 
@@ -610,6 +712,29 @@ mod tests {
         // Hard-blocked addresses are never grantable.
         assert!(private_egress_grantable("127.0.0.1").is_err());
         assert!(private_egress_grantable("169.254.169.254").is_err());
+    }
+
+    #[test]
+    fn ledger_entries_match_like_the_allowlist() {
+        let states = vec![
+            EgressDomainState { host: "tracker.example".into(), approved: false, blocked: true },
+            EgressDomainState { host: "*.ads.example".into(), approved: false, blocked: true },
+            EgressDomainState { host: "1.2.3.4".into(), approved: false, blocked: true },
+            EgressDomainState { host: "api.example".into(), approved: true, blocked: false },
+        ];
+        let blocked = |h: &str| state_matches(h, &states, |s| s.blocked);
+        let approved = |h: &str| state_matches(h, &states, |s| s.approved);
+        assert!(blocked("tracker.example"));
+        assert!(blocked("Tracker.Example.")); // case + FQDN dot
+        assert!(blocked("ads.example")); // wildcard apex
+        assert!(blocked("cdn.ads.example")); // wildcard sub
+        assert!(blocked("1.2.3.4"));
+        assert!(!blocked("nottracker.example"));
+        assert!(!blocked("api.example")); // approved ≠ blocked
+        assert!(approved("api.example"));
+        assert!(approved("API.example."));
+        assert!(!approved("tracker.example"));
+        assert!(!state_matches("anything", &[], |_| true));
     }
 
     #[test]
@@ -693,6 +818,121 @@ mod tests {
                 b"CONNECT 192.168.1.10:8123 HTTP/1.1\r\n\r\n",
             ))
             .await;
+    }
+
+    #[tokio::test]
+    async fn admin_blocked_domain_is_denied_and_ledger_records_it() {
+        // The domain ledger in action: an "any host" grain gets one of
+        // its domains blocked by an admin — the proxy refuses it on the
+        // next connection, and the attempt lands in the ledger as a
+        // denied contact.
+        let sock = temp_sock("blocked");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.block_egress_domain("inst-test", "evil.example", "admin1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let resp = connect_and_get_status(
+                    &sock,
+                    b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+                )
+                .await;
+                assert!(resp.contains("403"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.instance_id == "inst-test" && r.host == "evil.example")
+            .unwrap();
+        assert_eq!(row.denied_count, 1);
+        assert!(row.blocked_at.is_some());
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn prompt_mode_parks_new_domain_until_approved() {
+        // The owner-prompt flow end to end: an "any host" grain in
+        // prompt mode asks for a new domain — refused with the
+        // approval-pending reason and parked as pending. The owner
+        // approves; the next connection passes the gate (here it then
+        // dies at DNS on the .invalid name, which proves the gate — an
+        // unresolvable host is only reachable *after* approval) and the
+        // row keeps the owner's stamp instead of re-pending.
+        let sock = temp_sock("prompt");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.set_egress_mode("inst-test", "prompt", "owner1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let req = b"CONNECT api.new-tool.invalid:443 HTTP/1.1\r\n\r\n";
+                let resp = connect_and_get_status(&sock, req).await;
+                assert!(
+                    resp.contains("403 Egress Approval Pending"),
+                    "expected approval-pending 403, got: {resp:?}"
+                );
+                let pending = broker.list_pending_egress().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].1, "api.new-tool.invalid");
+
+                broker.approve_egress_domain("inst-test", "api.new-tool.invalid", "owner1").unwrap();
+                let resp = connect_and_get_status(&sock, req).await;
+                // Past the gate now: the failure is plain 403 (DNS on
+                // .invalid), not approval-pending.
+                assert!(resp.contains("403 Forbidden"), "expected plain 403, got: {resp:?}");
+            })
+            .await;
+        assert!(broker.list_pending_egress().unwrap().is_empty());
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.host == "api.new-tool.invalid")
+            .unwrap();
+        assert_eq!(row.approved_by.as_deref(), Some("owner1"));
+        assert!(row.pending_at.is_none());
+        assert_eq!(row.denied_count, 2);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_denial_never_prompts() {
+        // In auto mode (no egress_modes row) a policy denial records a
+        // denied contact but must not park anything pending — the
+        // prompt queue stays empty.
+        let sock = temp_sock("auto");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(
+                    listener,
+                    Arc::new(EgressPolicy::new(vec!["api.openai.com".into()])),
+                    broker.clone(),
+                    "inst-test".into(),
+                );
+                let resp =
+                    connect_and_get_status(&sock, b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n")
+                        .await;
+                assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        assert!(broker.list_pending_egress().unwrap().is_empty());
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.host == "evil.example")
+            .unwrap();
+        assert!(row.pending_at.is_none());
+        assert_eq!(row.denied_count, 1);
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[tokio::test]

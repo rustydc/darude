@@ -113,6 +113,73 @@ function restoreGrain(inst) {
   });
 }
 
+// The prompt-mode egress consent queue: a grain of yours (in prompt
+// mode) asked to reach a host it has never been approved for; the
+// proxy parked the connection as pending. Approve to add the host to
+// the grain's effective allowlist, or block to answer no — either way
+// the decision applies to the grain's next connection. Renders
+// nothing while the queue is empty. Same live-update pattern as the
+// powerbox ConsentRequests card (SSE "egress" pokes).
+function EgressApprovals() {
+  const [pending, setPending] = useState([]);
+  const [busy, setBusy] = useState("");
+
+  async function reload() {
+    try {
+      const r = await getJson("/api/egress/pending");
+      setPending(r.pending || []);
+    } catch {
+      /* keep last */
+    }
+  }
+  useEffect(() => {
+    reload();
+    const es = new EventSource("/api/events");
+    es.addEventListener("egress", reload);
+    return () => es.close();
+  }, []);
+
+  if (!pending.length) return null;
+
+  async function decide(p, approve) {
+    const key = p.instanceId + "|" + p.host;
+    setBusy(key);
+    try {
+      const r = await post(`/api/egress/${approve ? "approve" : "block"}`, {
+        instanceId: p.instanceId,
+        host: p.host,
+      });
+      if (!r.ok) alert(r.data.error || "decision failed");
+      await reload();
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return html`<div class="consent-requests">
+    <h2>egress approvals (${pending.length})</h2>
+    <p class="status">
+      A grain of yours is in prompt mode and wants to reach a new host.
+      Approving adds the host to that grain's allowed domains; blocking
+      refuses it. Either applies to the grain's next connection.
+    </p>
+    ${pending.map((p) => {
+      const key = p.instanceId + "|" + p.host;
+      return html`<div class="consent-card" key=${key}>
+        <div class="consent-head">
+          <${AppIcon} instanceId=${p.instanceId} />
+          <strong> ${p.instanceName || short(p.instanceId)}</strong>
+          wants to reach <code>${p.host}</code>
+        </div>
+        <div class="consent-actions">
+          <button disabled=${busy === key} onClick=${() => decide(p, true)}>allow</button>
+          <button disabled=${busy === key} onClick=${() => decide(p, false)}>block</button>
+        </div>
+      </div>`;
+    })}
+  </div>`;
+}
+
 export function InstancesTab() {
   const app = useApp();
   const me = app.me;
@@ -121,6 +188,7 @@ export function InstancesTab() {
   // Which grain's log panel is expanded under its row (one at a time).
   const [logsFor, setLogsFor] = useState(null);
   return html`<section>
+    <${EgressApprovals} />
     <h2>my apps</h2>
     <table>
       <thead><tr>
@@ -1115,15 +1183,21 @@ export function IsolationTab() {
   </section>`;
 }
 
-// --- private egress (admin: the LAN whitelist) -------------------------
+// --- egress (owner-scoped: modes, the domain ledger; admin: LAN grants) --
 
 export function EgressTab() {
   const app = useApp();
-  const { data, reload } = useLoader(() => getJson("/api/admin/egress"), [app.tick]);
+  const isAdmin = !!app.me?.is_admin;
+  // Owner-scoped: the API returns only the caller's grains (all of
+  // them for an admin), so the same tab serves both.
+  const { data, reload } = useLoader(() => getJson("/api/egress"), [app.tick]);
   const grants = data?.grants || [];
   const instances = data?.instances || [];
+  const domains = data?.domains || [];
   const [instanceId, setInstanceId] = useState("");
   const [host, setHost] = useState("");
+  const [blockInstanceId, setBlockInstanceId] = useState("");
+  const [blockHost, setBlockHost] = useState("");
 
   async function grant() {
     if (!instanceId || !host.trim()) {
@@ -1149,19 +1223,135 @@ export function EgressTab() {
     if (!r.ok) alert(r.data.error || "revoke failed");
     reload();
   }
+  async function setBlocked(d, blocked) {
+    const r = await post(`/api/egress/${blocked ? "block" : "unblock"}`, {
+      instanceId: d.instanceId,
+      host: d.host,
+    });
+    if (!r.ok) alert(r.data.error || `${blocked ? "block" : "unblock"} failed`);
+    reload();
+  }
+  async function blockNew() {
+    if (!blockInstanceId || !blockHost.trim()) {
+      alert("pick a grain and enter a host (exact, IP, or *.wildcard)");
+      return;
+    }
+    const r = await post("/api/egress/block", {
+      instanceId: blockInstanceId,
+      host: blockHost.trim(),
+    });
+    if (!r.ok) alert(r.data.error || "block failed");
+    else setBlockHost("");
+    reload();
+  }
+  async function approve(d) {
+    const r = await post("/api/egress/approve", {
+      instanceId: d.instanceId,
+      host: d.host,
+    });
+    if (!r.ok) alert(r.data.error || "approve failed");
+    reload();
+  }
+  async function setMode(i, mode) {
+    const r = await post("/api/egress/mode", { instanceId: i.instanceId, mode });
+    if (!r.ok) alert(r.data.error || "mode change failed");
+    reload();
+  }
+
+  // The LAN whitelist is the one admin-only power on this tab: owning
+  // a grain must not become a path onto the LAN, so owners see grants
+  // touching their grains (transparency) but only admins grant/revoke.
+  const privateEgress =
+    !isAdmin && grants.length === 0
+      ? null
+      : html`<h2>private egress</h2>
+          <p class="status">
+            The egress proxy refuses LAN/private targets no matter what an
+            app's manifest allowlists — installing an app must never open the
+            LAN. A grant here authorizes ONE grain to reach ONE private IP
+            literal (a Home Assistant box, a NAS); only an admin can grant or
+            revoke. Checked per connection: revoking cuts the next
+            connection, no restart. See docs/private-egress.md.
+          </p>
+          ${isAdmin
+            ? html`<div class="row">
+                <select value=${instanceId} onChange=${(e) => setInstanceId(e.target.value)}>
+                  <option value="">— egress-capable grain —</option>
+                  ${instances.map(
+                    (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
+                      ${i.name} (${i.appId})
+                    </option>`,
+                  )}
+                </select>
+                <input
+                  placeholder="192.168.1.10"
+                  value=${host}
+                  onInput=${(e) => setHost(e.target.value)}
+                />
+                <button onClick=${grant}>grant</button>
+              </div>`
+            : null}
+          <table>
+            <thead><tr>
+              <th>grain</th><th>host</th><th>reason</th><th>granted by</th><th></th>
+            </tr></thead>
+            <tbody>
+              ${grants.length === 0
+                ? html`<tr><td colspan="5" class="status">no private-egress grants — the LAN is shut</td></tr>`
+                : grants.map(
+                    (g) => html`<tr key=${g.id}>
+                      <td>${g.instanceName || html`<code class="id">${g.instanceId.slice(0, 8)}</code>`}</td>
+                      <td><code>${g.host}</code></td>
+                      <td>${g.reason || "—"}</td>
+                      <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
+                      <td>${isAdmin ? html`<button onClick=${() => revoke(g)}>revoke</button>` : null}</td>
+                    </tr>`,
+                  )}
+            </tbody>
+          </table>`;
 
   return html`<section>
-    <h2>private egress</h2>
+    ${privateEgress}
+
+    <h2>egress mode</h2>
     <p class="status">
-      The egress proxy refuses LAN/private targets no matter what an
-      app's manifest allowlists — installing an app must never open the
-      LAN. A grant here authorizes ONE grain to reach ONE private IP
-      literal (a Home Assistant box, a NAS). Checked per connection:
-      revoking cuts the next connection, no restart. See
-      docs/private-egress.md.
+      Your grains' egress, your call. auto: a grain's first contact with
+      a host approves itself — the ledger below is the audit of those
+      auto-approvals. prompt: a new host (one the app's manifest doesn't
+      already allowlist) is refused until you approve it — a pending
+      card appears on the instances tab (and a push, if subscribed).
+      Applies to the grain's next connection.
+    </p>
+    <table>
+      <thead><tr><th>grain</th><th>mode</th><th></th></tr></thead>
+      <tbody>
+        ${instances.length === 0
+          ? html`<tr><td colspan="3" class="status">no egress-capable grains you manage</td></tr>`
+          : instances.map(
+              (i) => html`<tr key=${i.instanceId}>
+                <td>${i.name} (${i.appId})</td>
+                <td><${Pill} kind=${i.mode === "prompt" ? "admin" : "alive"}>${i.mode}<//></td>
+                <td>
+                  <button onClick=${() => setMode(i, i.mode === "prompt" ? "auto" : "prompt")}>
+                    switch to ${i.mode === "prompt" ? "auto" : "prompt"}
+                  </button>
+                </td>
+              </tr>`,
+            )}
+      </tbody>
+    </table>
+
+    <h2>domains contacted</h2>
+    <p class="status">
+      Every host your grains have asked the egress proxy for — the
+      approval column shows who let it through (auto, the app's
+      manifest, an admin grant, or a user). Block an entry to cut that
+      grain off that host on its next connection; blocks and approvals
+      can also be added pre-emptively (exact host, IP literal, or
+      *.wildcard).
     </p>
     <div class="row">
-      <select value=${instanceId} onChange=${(e) => setInstanceId(e.target.value)}>
+      <select value=${blockInstanceId} onChange=${(e) => setBlockInstanceId(e.target.value)}>
         <option value="">— egress-capable grain —</option>
         ${instances.map(
           (i) => html`<option key=${i.instanceId} value=${i.instanceId}>
@@ -1170,26 +1360,47 @@ export function EgressTab() {
         )}
       </select>
       <input
-        placeholder="192.168.1.10"
-        value=${host}
-        onInput=${(e) => setHost(e.target.value)}
+        placeholder="tracker.example or *.ads.example"
+        value=${blockHost}
+        onInput=${(e) => setBlockHost(e.target.value)}
       />
-      <button onClick=${grant}>grant</button>
+      <button onClick=${blockNew}>block</button>
     </div>
     <table>
       <thead><tr>
-        <th>grain</th><th>host</th><th>reason</th><th>granted by</th><th></th>
+        <th>grain</th><th>host</th><th>ok</th><th>denied</th><th>approval</th><th>last seen</th><th></th>
       </tr></thead>
       <tbody>
-        ${grants.length === 0
-          ? html`<tr><td colspan="5" class="status">no private-egress grants — the LAN is shut</td></tr>`
-          : grants.map(
-              (g) => html`<tr key=${g.id}>
-                <td>${g.instanceName || html`<code class="id">${g.instanceId.slice(0, 8)}</code>`}</td>
-                <td><code>${g.host}</code></td>
-                <td>${g.reason || "—"}</td>
-                <td><code class="id">${(g.grantedBy || "").slice(0, 8)}</code></td>
-                <td><button onClick=${() => revoke(g)}>revoke</button></td>
+        ${domains.length === 0
+          ? html`<tr><td colspan="7" class="status">no egress contacts recorded yet</td></tr>`
+          : domains.map(
+              (d) => html`<tr key=${d.instanceId + "|" + d.host}>
+                <td>${d.instanceName || html`<code class="id">${d.instanceId.slice(0, 8)}</code>`}</td>
+                <td><code>${d.host}</code></td>
+                <td>${d.okCount}</td>
+                <td>${d.deniedCount}</td>
+                <td>
+                  ${d.blocked
+                    ? html`<${Pill} kind="revoked">blocked<//>`
+                    : d.pending
+                      ? html`<${Pill} kind="admin">pending<//>`
+                      : d.approved
+                        ? ["auto", "manifest", "admin-grant"].includes(d.approvedBy)
+                          ? d.approvedBy
+                          : nameFor(d.approvedBy)
+                        : "—"}
+                </td>
+                <td>${fmtTs(d.lastSeen)}</td>
+                <td>
+                  <div class="row-actions">
+                    ${!d.blocked && !d.approved
+                      ? html`<button onClick=${() => approve(d)}>approve</button>`
+                      : null}
+                    <button onClick=${() => setBlocked(d, !d.blocked)}>
+                      ${d.blocked ? "unblock" : "block"}
+                    </button>
+                  </div>
+                </td>
               </tr>`,
             )}
       </tbody>
