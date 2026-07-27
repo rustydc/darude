@@ -133,7 +133,10 @@ fn setup_etc() {
         return; // no egress granted; nothing to configure
     }
     let conf = format!(
-        "// Written by workspace-init: a grain has no DNS and reaches the\n         // network only through the platform's audited forward proxy.\n         Acquire::http::Proxy \"{proxy}\";\n         Acquire::https::Proxy \"{proxy}\";\n"
+        "// Written by workspace-init: a grain has no DNS and reaches the\n\
+         // network only through the platform's audited forward proxy.\n\
+         Acquire::http::Proxy \"{proxy}\";\n\
+         Acquire::https::Proxy \"{proxy}\";\n"
     );
     let dir = std::path::Path::new("/etc/apt/apt.conf.d");
     if dir.is_dir() {
@@ -158,7 +161,44 @@ fn setup_home() {
                 .status();
         }
     }
-    std::env::set_var("HOME", &persist);
+    // Present the persistent home at the image's NATIVE home path
+    // (/root, /home/vscode, …) by replacing that path with a symlink to
+    // the state dir. Everything then reads and writes normal-looking
+    // paths — `~` resolves to /root, tools that hardcode $HOME's
+    // conventional location work, and the ugly /darude/state/home never
+    // surfaces in a prompt or a config file — while the bytes still live
+    // on the durable bind. A real bind mount would be nicer, but mount(2)
+    // needs CAP_SYS_ADMIN, which is not self-service (manifest.rs).
+    //
+    // Symlink swap only when `orig` isn't already the link we want: the
+    // seed above copied its contents to `persist`, so removing it loses
+    // nothing, and a second boot finds the symlink already in place.
+    let mut home = persist.clone();
+    if orig != persist {
+        let orig_path = Path::new(&orig);
+        let already = std::fs::read_link(orig_path)
+            .map(|t| t == Path::new(&persist))
+            .unwrap_or(false);
+        if already {
+            home = orig.clone();
+        } else {
+            let replaceable = orig_path.is_dir() && !orig_path.is_symlink();
+            let removed = if replaceable {
+                std::fs::remove_dir_all(orig_path).is_ok()
+            } else {
+                !orig_path.exists()
+            };
+            if removed {
+                match std::os::unix::fs::symlink(&persist, orig_path) {
+                    Ok(()) => home = orig.clone(),
+                    // Fall back to the state path: an un-symlinkable home
+                    // is cosmetic, not fatal.
+                    Err(e) => tracing::warn!("workspace-init: symlink {orig} -> {persist}: {e}"),
+                }
+            }
+        }
+    }
+    std::env::set_var("HOME", &home);
     // Pin the discovery hints into our own env (still single-threaded here)
     // so every child inherits them — both ttyd and the shells the
     // ProcessManager launches for workspace.v1 / the ttyd bridge.
