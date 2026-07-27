@@ -634,8 +634,9 @@ impl Supervisor {
             if let Err(e) = self.start_instance(row.clone()).await {
                 tracing::error!(
                     instance = %row.name,
-                    "supervisor: failed to start: {e}"
+                    "supervisor: failed to start: {e:#}"
                 );
+                self.log_start_failure(&row.id, &format!("{e:#}"));
             }
         }
         Ok(())
@@ -1868,6 +1869,17 @@ impl Supervisor {
     /// covers a child that ignores SIGTERM. Idempotent — a grain with
     /// no live pid is just marked Stopped. Unlike delete, the instance
     /// stays installed and can be restarted.
+    /// Append a start-failure marker to the instance's grain log, so the
+    /// shell's wake page shows WHY instead of "(no log output yet)"
+    /// forever. Pre-spawn failures (image staging, missing archive,
+    /// missing bridge) previously surfaced only in the platform log —
+    /// invisible from the shell UI.
+    pub fn log_start_failure(&self, instance_id: &str, msg: &str) {
+        if let Some(s) = self.state.borrow().get(instance_id) {
+            s.log.marker(&format!("start failed: {msg}"));
+        }
+    }
+
     pub async fn stop_instance(&self, instance_id: &str) {
         let Some(s) = self.state.borrow().get(instance_id).cloned() else {
             return;

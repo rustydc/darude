@@ -261,6 +261,10 @@ async fn run() -> Result<()> {
                                         // rootfs") hides the actual cause
                                         // (missing archive, ENOSPC, …).
                                         tracing::error!(%instance_id, "start_instance: {e:#}");
+                                        // Mirror it into the grain log so the
+                                        // shell's wake page shows the failure
+                                        // instead of "(no log output yet)".
+                                        sup.log_start_failure(&instance_id, &format!("{e:#}"));
                                     }
                                 }
                                 None => {
