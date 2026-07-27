@@ -155,6 +155,52 @@ export function applyInstances(arr) {
   return arr;
 }
 
+// The live grains nested under `id` in the app tree (parent_id links):
+// a multi-grain package's cluster grains and anything they spawned.
+// DELETE /api/instances/:id takes this subtree with it, so callers name
+// it in the confirm rather than deleting more than the user expected.
+export function descendantInstances(id, instances) {
+  const kids = new Map();
+  for (const i of instances) {
+    if (i.deleted || !i.parent_id) continue;
+    if (!kids.has(i.parent_id)) kids.set(i.parent_id, []);
+    kids.get(i.parent_id).push(i);
+  }
+  const out = [];
+  const seen = new Set([id]);
+  const queue = [id];
+  while (queue.length) {
+    for (const k of kids.get(queue.shift()) || []) {
+      if (seen.has(k.id)) continue;
+      seen.add(k.id);
+      out.push(k);
+      queue.push(k.id);
+    }
+  }
+  return out;
+}
+
+// Confirm, then delete a grain and the subtree under it. `instances` is
+// the current live list (for the nested-grain warning). Returns true iff
+// the grain was deleted, so callers know whether to navigate/refresh.
+export async function confirmDeleteInstance(inst, instances) {
+  const kids = descendantInstances(inst.id, instances || []);
+  const names = kids.map((k) => k.name).join(", ");
+  const also = kids.length
+    ? ` It also deletes the ${kids.length === 1 ? "grain" : `${kids.length} grains`} nested under it (${names}).`
+    : "";
+  const ok = confirm(
+    `Permanently delete "${inst.name}"? This stops it and removes the grain, its capabilities, and its data.${also} This cannot be undone.`,
+  );
+  if (!ok) return false;
+  const r = await del(`/api/instances/${inst.id}`);
+  if (!r.ok) {
+    alert((r.data && r.data.error) || "delete failed");
+    return false;
+  }
+  return true;
+}
+
 export async function loadCaps() {
   const arr = await getJson("/api/capabilities");
   caches.capsById = new Map(arr.map((c) => [c.id, c]));

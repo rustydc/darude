@@ -1975,7 +1975,69 @@ impl Supervisor {
         self.push_snapshot(instance_id);
     }
 
-    /// Delete a grain: tombstone its identity, purge its data. Kills
+    /// Delete a grain **and the subtree it roots**: the sibling grains
+    /// a multi-grain package launched with it (`install.rs` parents each
+    /// cluster grain under the sibling that consumes it) plus anything
+    /// it spawned.
+    ///
+    /// Deleting only the named grain left the plumbing behind, and for a
+    /// package whose helpers have no HTTP route that plumbing was
+    /// unreachable: the agent package's router/providers/tools are
+    /// routeless, so once "Agent (chat)" was gone the shell could
+    /// neither open them nor offer a delete for them — they just
+    /// accumulated as orphan roots. Cascading is also what `parent_id`
+    /// already means everywhere else: whoever can reach a grain can
+    /// reach everything below it (`owners::check_app_access_full`), so
+    /// the caller's manager check on the root already covers every
+    /// descendant.
+    ///
+    /// Deepest-first, so a failure part-way through never leaves a live
+    /// grain pointing at a tombstoned parent.
+    pub fn delete_instance(&self, instance_id: &str) -> Result<()> {
+        for id in self.subtree_deepest_first(instance_id)? {
+            self.delete_one(&id)?;
+        }
+        Ok(())
+    }
+
+    /// `instance_id` plus every live descendant, deepest-first. The root
+    /// is always included even if it is already tombstoned (delete is
+    /// idempotent). Cycle-guarded: `parent_id` is platform-written and
+    /// should be acyclic, but a bad row must not hang a delete.
+    fn subtree_deepest_first(&self, instance_id: &str) -> Result<Vec<String>> {
+        let links = self.db.with(|c| -> Result<Vec<(String, Option<String>)>> {
+            let mut stmt =
+                c.prepare("SELECT id, parent_id FROM app_instances WHERE deleted_at IS NULL")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, parent) in links {
+            if let Some(p) = parent {
+                children.entry(p).or_default().push(id);
+            }
+        }
+        // Breadth-first from the root, then reversed: parents always
+        // precede their children in `order`, so the reverse is a valid
+        // deepest-first ordering.
+        let mut order = vec![instance_id.to_string()];
+        let mut seen: HashSet<String> = HashSet::from([instance_id.to_string()]);
+        let mut i = 0;
+        while i < order.len() {
+            for child in children.get(&order[i]).cloned().unwrap_or_default() {
+                if seen.insert(child.clone()) {
+                    order.push(child);
+                }
+            }
+            i += 1;
+        }
+        order.reverse();
+        Ok(order)
+    }
+
+    /// One grain: tombstone its identity, purge its data. Kills
     /// the process, drops it from the supervisor + snapshot, severs
     /// every capability into or out of it (transitive — grantees and
     /// share-link redemptions lose access), physically purges its
@@ -1986,7 +2048,7 @@ impl Supervisor {
     /// + capability history resolving the grain's name. The data is
     /// gone, so this is not reversible — a tombstone for history, not
     /// a restore point.
-    pub fn delete_instance(&self, instance_id: &str) -> Result<()> {
+    fn delete_one(&self, instance_id: &str) -> Result<()> {
         // 1. Kill now — the data is about to be purged, no graceful
         //    drain. The reap task spawned in start_instance still owns
         //    the child handle and reaps the OS process; it finds no
@@ -4339,6 +4401,87 @@ mod tests {
             assert!(sup.maintenance_held("live"), "hold persists until end_maintenance");
             sup.end_maintenance("live");
         });
+    }
+
+    /// An instance row with an optional parent link — a stand-in for a
+    /// package's cluster grain or a spawned subagent. Creates the
+    /// package row `app_instances.package_id` references on first use.
+    fn seed_instance(db: &Db, id: &str, parent: Option<&str>) {
+        db.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO app_packages (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                 VALUES ('pkg','','','','{}',0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'app_instance', ?1, 1)",
+                params![id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at, parent_id)
+                 VALUES (?1, 'pkg', ?1, '', '', 'running', 1, ?2)",
+                params![id, parent],
+            )
+            .unwrap();
+        });
+    }
+
+    fn is_deleted(db: &Db, id: &str) -> bool {
+        db.with(|c| {
+            c.query_row(
+                "SELECT deleted_at FROM app_instances WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+            .is_some()
+        })
+    }
+
+    /// Deleting a grain takes the whole subtree it roots — the shape a
+    /// multi-grain package launches as (chat → router → providers) and
+    /// the shape spawned subagents nest in. Deleting only the named
+    /// grain used to strand the routeless helpers: nothing could open
+    /// them, so nothing could delete them.
+    #[test]
+    fn delete_instance_cascades_to_the_subtree() {
+        let sup = fresh_supervisor();
+        let db = sup.db();
+        seed_instance(&db, "chat", None);
+        seed_instance(&db, "router", Some("chat"));
+        seed_instance(&db, "openai", Some("router"));
+        seed_instance(&db, "anthropic", Some("router"));
+        // A separate launch of the same app: untouched by the delete.
+        seed_instance(&db, "other-chat", None);
+
+        // Deepest-first, so no live grain ever points at a tombstone.
+        let order = sup.subtree_deepest_first("chat").unwrap();
+        assert_eq!(order.last().unwrap(), "chat");
+        assert!(order.iter().position(|i| i == "router") < order.iter().position(|i| i == "chat"));
+
+        sup.delete_instance("chat").unwrap();
+        for id in ["chat", "router", "openai", "anthropic"] {
+            assert!(is_deleted(&db, id), "{id} should be deleted with its tree");
+        }
+        assert!(!is_deleted(&db, "other-chat"), "an unrelated root must survive");
+    }
+
+    /// A cycle in parent_id (shouldn't happen — the column is
+    /// platform-written) must terminate rather than hang the delete.
+    #[test]
+    fn delete_instance_survives_a_parent_cycle() {
+        let sup = fresh_supervisor();
+        let db = sup.db();
+        seed_instance(&db, "a", None);
+        seed_instance(&db, "b", Some("a"));
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET parent_id = 'b' WHERE id = 'a'", []).unwrap();
+        });
+        sup.delete_instance("a").unwrap();
+        assert!(is_deleted(&db, "a"));
+        assert!(is_deleted(&db, "b"));
     }
 }
 

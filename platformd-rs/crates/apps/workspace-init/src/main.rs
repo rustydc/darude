@@ -543,8 +543,27 @@ fn main() -> Result<()> {
         let self_exe = std::env::current_exe()
             .map_err(|e| anyhow!("resolve own exe for ttyd bridge: {e}"))?;
         let self_exe = self_exe.to_string_lossy().into_owned();
+        // `-t disableLeaveAlert=true`: ttyd's frontend registers a
+        // `beforeunload` handler while its socket is open, so tearing the
+        // frame down pops the browser's "Changes you made may not be
+        // saved" dialog. Inside the shell that fires on every tab switch
+        // (the grain iframe is unmounted), and it is a false alarm: the
+        // bridge's shell is a workspace.v1 process that outlives the
+        // WebSocket, and the next connection reattaches to it with the
+        // scrollback replayed (see bridge.rs). Nothing is lost, so don't
+        // ask.
         let mut child = tokio::process::Command::new("ttyd")
-            .args(["-W", "-p", &port, "-i", "0.0.0.0", &self_exe, PTY_BRIDGE_ARG])
+            .args([
+                "-W",
+                "-p",
+                &port,
+                "-i",
+                "0.0.0.0",
+                "-t",
+                "disableLeaveAlert=true",
+                &self_exe,
+                PTY_BRIDGE_ARG,
+            ])
             // Open in HOME, not ~/repos: repos may be empty (no forgejo
             // caps bound), and HOME is the durable dir a user expects a
             // shell to start in. `cd ~/repos` is one command away.
