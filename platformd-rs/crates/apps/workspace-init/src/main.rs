@@ -136,7 +136,14 @@ fn setup_etc() {
         "// Written by workspace-init: a grain has no DNS and reaches the\n\
          // network only through the platform's audited forward proxy.\n\
          Acquire::http::Proxy \"{proxy}\";\n\
-         Acquire::https::Proxy \"{proxy}\";\n"
+         Acquire::https::Proxy \"{proxy}\";\n\
+         // apt sandboxes its methods by dropping to the _apt user, which\n\
+         // in a grain leaves it unable to exec gpgv (\"Could not execute\n\
+         // 'gpgv'\" -> \"repository is not signed\") and unable to chmod its\n\
+         // own lists dir. The grain IS the boundary here — a uid inside the\n\
+         // sandbox buys nothing — so run apt's methods as root and keep\n\
+         // signature verification working.\n\
+         APT::Sandbox::User \"root\";\n"
     );
     let dir = std::path::Path::new("/etc/apt/apt.conf.d");
     if dir.is_dir() {
