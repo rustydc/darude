@@ -104,9 +104,11 @@ fn main() {
     }
 
     // 1. Bring up loopback in the (empty) netns. Best-effort: needed for the
-    //    egress listener and the ingress→app dial on 127.0.0.1. Under gVisor
-    //    (--network=none) lo is already up; if it's already up (or `ip` is
-    //    missing) a later bind/connect surfaces the real problem.
+    //    egress listener and the ingress→app dial on 127.0.0.1. Under
+    //    crun/runc and gVisor the runtime already brought lo up (checked, so
+    //    no spurious warning); otherwise a direct ioctl, then an `ip` binary
+    //    if one exists. If all of it fails, a later bind/connect surfaces
+    //    the real problem.
     if egress || ingress {
         bring_up_lo();
     }
@@ -215,8 +217,20 @@ fn install_signal_forwarding() {
 }
 
 fn bring_up_lo() {
-    // /sbin/ip is the path the existing start.sh scripts use; fall back
-    // to a bare `ip` on PATH.
+    // Most runtimes (crun/runc, gVisor) bring lo up themselves when
+    // they create the netns — nothing to do, and importantly nothing
+    // to warn about (OCI images routinely lack an `ip` binary, which
+    // used to make this path warn spuriously on every crun boot).
+    if lo_is_up() {
+        return;
+    }
+    // Direct SIOCSIFFLAGS, no external binary needed (the sandbox
+    // grants CAP_NET_ADMIN where the bridge is expected to do this).
+    if bring_up_lo_ioctl() && lo_is_up() {
+        return;
+    }
+    // Fall back to an `ip` binary; /sbin/ip is the path the bwrap
+    // start.sh scripts use (bind-mounted from the host rootfs).
     for ip in ["/sbin/ip", "/usr/sbin/ip", "ip"] {
         let r = Command::new(ip)
             .args(["link", "set", "lo", "up"])
@@ -231,6 +245,42 @@ fn bring_up_lo() {
         }
     }
     eprintln!("egress-bridge: warning: could not bring up lo; 127.0.0.1 may be unreachable");
+}
+
+/// Is loopback already IFF_UP? Reads sysfs; anything unreadable or
+/// unparsable counts as "down" so we still try to bring it up.
+fn lo_is_up() -> bool {
+    std::fs::read_to_string("/sys/class/net/lo/flags")
+        .ok()
+        .map(|s| iff_up(&s))
+        .unwrap_or(false)
+}
+
+/// Parse a sysfs interface-flags string ("0x9\n") and test IFF_UP.
+fn iff_up(flags: &str) -> bool {
+    let s = flags.trim();
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    u32::from_str_radix(s, 16).map(|f| f & 0x1 != 0).unwrap_or(false)
+}
+
+/// Set IFF_UP on lo via SIOCGIFFLAGS/SIOCSIFFLAGS on a throwaway
+/// socket — the syscall `ip link set lo up` makes, minus the binary.
+fn bring_up_lo_ioctl() -> bool {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+        let ok = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 && {
+            ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr) == 0
+        };
+        libc::close(fd);
+        ok
+    }
 }
 
 /// Egress: pump bytes both ways between an accepted TCP connection (the
@@ -369,6 +419,17 @@ fn pump<R: Read, W: Write>(mut from: R, to: &mut W) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iff_up_parses_sysfs_flag_strings() {
+        assert!(iff_up("0x9\n")); // lo's usual UP|LOOPBACK
+        assert!(iff_up("0x1"));
+        assert!(iff_up("3"));
+        assert!(!iff_up("0x8")); // LOOPBACK but not UP
+        assert!(!iff_up("0x0"));
+        assert!(!iff_up("")); // unreadable counts as down
+        assert!(!iff_up("garbage"));
+    }
 
     // The bidirectional splice underpins both egress (TCP↔UDS) and ingress
     // (UDS↔TCP). Exercise it over two UnixStream pairs: bytes written to one
