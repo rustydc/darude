@@ -90,6 +90,59 @@ fn repos_dir() -> PathBuf {
 /// exactly like a named volume over a populated dir. Runs before the async
 /// runtime so the env mutation is single-threaded; all child processes
 /// (git, ttyd) then inherit the persistent HOME.
+/// Make the image's /etc match the sandbox the grain actually runs in.
+///
+/// Two things bite every interactive user and agent otherwise:
+///
+///  * **hostname resolution.** The OCI hostname isn't in /etc/hosts, so
+///    anything that resolves its own host (sudo, most notably) stalls and
+///    warns "unable to resolve host".
+///  * **apt vs. the egress proxy.** A grain has NO DNS — it lives in an
+///    empty netns and reaches the network only through the platform's
+///    forward proxy on $HTTP_PROXY. apt doesn't honor the env var
+///    reliably (it wants Acquire::*::Proxy), and `sudo` strips the env
+///    entirely, so `sudo apt update` fails with "Temporary failure
+///    resolving archive.ubuntu.com" — which reads like no network at all
+///    rather than "use the proxy". Write the apt config so apt works out
+///    of the box, for humans and agents alike.
+fn setup_etc() {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "grain".to_string());
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    if !hosts.split_whitespace().any(|w| w == host) {
+        let line = format!("127.0.1.1\t{host}\n");
+        let updated = if hosts.is_empty() {
+            format!("127.0.0.1\tlocalhost\n{line}")
+        } else {
+            format!("{hosts}{line}")
+        };
+        if let Err(e) = std::fs::write("/etc/hosts", updated) {
+            tracing::warn!("workspace-init: /etc/hosts: {e}");
+        }
+    }
+
+    let proxy = std::env::var("HTTP_PROXY")
+        .or_else(|_| std::env::var("http_proxy"))
+        .or_else(|_| std::env::var("HTTPS_PROXY"))
+        .or_else(|_| std::env::var("https_proxy"))
+        .unwrap_or_default();
+    if proxy.is_empty() {
+        return; // no egress granted; nothing to configure
+    }
+    let conf = format!(
+        "// Written by workspace-init: a grain has no DNS and reaches the\n         // network only through the platform's audited forward proxy.\n         Acquire::http::Proxy \"{proxy}\";\n         Acquire::https::Proxy \"{proxy}\";\n"
+    );
+    let dir = std::path::Path::new("/etc/apt/apt.conf.d");
+    if dir.is_dir() {
+        if let Err(e) = std::fs::write(dir.join("99-darude-proxy"), conf) {
+            tracing::warn!("workspace-init: apt proxy conf: {e}");
+        }
+    }
+}
+
 fn setup_home() {
     let state = std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| "/darude/state".into());
     let persist = format!("{state}/home");
@@ -297,6 +350,7 @@ fn main() -> Result<()> {
         .init();
     // Persist HOME on the bound state dir before any async/threads.
     setup_home();
+    setup_etc();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
