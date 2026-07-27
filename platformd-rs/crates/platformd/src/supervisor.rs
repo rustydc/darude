@@ -636,7 +636,7 @@ impl Supervisor {
                     instance = %row.name,
                     "supervisor: failed to start: {e:#}"
                 );
-                self.log_start_failure(&row.id, &format!("{e:#}"));
+                self.fail_start(&row.id, &format!("{e:#}"));
             }
         }
         Ok(())
@@ -1869,15 +1869,24 @@ impl Supervisor {
     /// covers a child that ignores SIGTERM. Idempotent — a grain with
     /// no live pid is just marked Stopped. Unlike delete, the instance
     /// stays installed and can be restarted.
-    /// Append a start-failure marker to the instance's grain log, so the
+    /// Record a failed start: append the failure to the grain log (so the
     /// shell's wake page shows WHY instead of "(no log output yet)"
-    /// forever. Pre-spawn failures (image staging, missing archive,
-    /// missing bridge) previously surfaced only in the platform log —
-    /// invisible from the shell UI.
-    pub fn log_start_failure(&self, instance_id: &str, msg: &str) {
+    /// forever) and, if the instance never spawned, transition it back to
+    /// Stopped — a pre-spawn failure otherwise leaves it parked at
+    /// Starting, where ensure_running waiters hang on it, the sweep
+    /// ignores it, and the single-flight guard blocks every retry until a
+    /// manual stop. With a live pid the reap task owns the state machine,
+    /// so only the pid-less case is transitioned here.
+    pub fn fail_start(&self, instance_id: &str, msg: &str) {
         if let Some(s) = self.state.borrow().get(instance_id) {
             s.log.marker(&format!("start failed: {msg}"));
+            let pidless = s.pid.borrow().is_none();
+            if pidless && matches!(*s.status.borrow(), InstanceStatus::Starting) {
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                s.status_change.notify_waiters();
+            }
         }
+        self.push_snapshot(instance_id);
     }
 
     pub async fn stop_instance(&self, instance_id: &str) {

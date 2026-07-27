@@ -264,7 +264,7 @@ async fn run() -> Result<()> {
                                         // Mirror it into the grain log so the
                                         // shell's wake page shows the failure
                                         // instead of "(no log output yet)".
-                                        sup.log_start_failure(&instance_id, &format!("{e:#}"));
+                                        sup.fail_start(&instance_id, &format!("{e:#}"));
                                     }
                                 }
                                 None => {
