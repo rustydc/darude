@@ -35,6 +35,15 @@ interface WorkspaceV1 {
   # doesn't have to hold a Process cap per child.
   list   @1 () -> (processes :List(ProcessInfo));
 
+  # Re-obtain the handle for a process this grain already tracks. list()
+  # returns plain structs, so without this a fresh consumer (the ttyd
+  # bridge after a page reload) could SEE a running shell but never
+  # re-attach to it, and had to launch a new one — the terminal looked
+  # ephemeral even though the process outlived the connection. Errors if
+  # the id is unknown. 'observe' rights, like list/attach; the returned
+  # handle's mutating methods still enforce 'control' per call.
+  open   @7 (id :Text) -> (process :Process);
+
   # File exchange as the platform-shared Blob (blob.capnp): the seam an
   # LLM agent's blob-refs flow through, so a chat attachment can land in
   # the working tree ("put this CSV in the repo") and a build artifact

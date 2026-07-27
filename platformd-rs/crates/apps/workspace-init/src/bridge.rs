@@ -68,23 +68,60 @@ async fn session(socket: String, argv: Vec<String>) -> Result<i32> {
         let _ = rpc.await;
     });
 
-    // Launch a PTY shell sized to our terminal.
     let (cols, rows) = pty::get_winsize(STDIN_FD);
-    let mut req = ws.launch_request();
-    {
-        let mut r = req.get().init_req();
-        if !argv.is_empty() {
-            let mut a = r.reborrow().init_argv(argv.len() as u32);
-            for (i, s) in argv.iter().enumerate() {
-                a.set(i as u32, s.as_str());
+
+    // Reattach if this grain already has a live bridge shell. ttyd runs a
+    // FRESH copy of us per WebSocket connection, so without this every page
+    // reload launched another shell and the terminal looked ephemeral —
+    // even though the process outlives the connection. Find the newest
+    // running PTY shell this bridge started (principal "local"), re-obtain
+    // its handle via open(), and attach: attachRaw replays the buffered
+    // scrollback, so the reload repaints the session as it stands.
+    let existing: Option<String> = {
+        let reply = ws.list_request().send().promise.await.context("list")?;
+        let infos = reply.get()?.get_processes()?;
+        let mut found = None;
+        for info in infos.iter() {
+            if !info.get_running() {
+                continue;
             }
+            let principal = info.get_principal().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if principal != "local" {
+                continue;
+            }
+            // list() is newest-first, so the first match is the one to keep.
+            found = info.get_id().ok().and_then(|t| t.to_str().ok()).map(|s| s.to_string());
+            break;
         }
-        r.set_pty(true);
-        r.set_cols(cols);
-        r.set_rows(rows);
-    }
-    let reply = req.send().promise.await.context("launch")?;
-    let proc = reply.get()?.get_process()?;
+        found
+    };
+
+    let proc = if let Some(id) = existing {
+        let mut oreq = ws.open_request();
+        oreq.get().set_id(&id);
+        match oreq.send().promise.await {
+            Ok(reply) => match reply.get().and_then(|r| r.get_process()) {
+                Ok(p) => {
+                    // Match the live PTY to THIS terminal's size.
+                    let mut rreq = p.resize_request();
+                    rreq.get().set_cols(cols);
+                    rreq.get().set_rows(rows);
+                    let _ = rreq.send().promise.await;
+                    Some(p)
+                }
+                Err(_) => None,
+            },
+            // Raced with the shell exiting → fall through and launch.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let proc = match proc {
+        Some(p) => p,
+        None => launch_shell(&ws, &argv, cols, rows).await?,
+    };
 
     // Output: attach a byte-exact sink that writes to our stdout (the ttyd
     // PTY). attachRaw resolves immediately and streams in the background.
@@ -150,4 +187,28 @@ impl byte_writer::Server for StdoutSink {
         let _ = out.flush();
         Promise::ok(())
     }
+}
+
+/// Launch a fresh PTY shell (the no-existing-session path).
+async fn launch_shell(
+    ws: &workspace_v1::Client,
+    argv: &[String],
+    cols: u16,
+    rows: u16,
+) -> Result<workspace_v1::process::Client> {
+    let mut req = ws.launch_request();
+    {
+        let mut r = req.get().init_req();
+        if !argv.is_empty() {
+            let mut a = r.reborrow().init_argv(argv.len() as u32);
+            for (i, s) in argv.iter().enumerate() {
+                a.set(i as u32, s.as_str());
+            }
+        }
+        r.set_pty(true);
+        r.set_cols(cols);
+        r.set_rows(rows);
+    }
+    let reply = req.send().promise.await.context("launch")?;
+    Ok(reply.get()?.get_process()?)
 }
