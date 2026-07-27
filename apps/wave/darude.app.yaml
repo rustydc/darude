@@ -1,6 +1,11 @@
 id: wave
 name: Wave
 version: 0.4.0-incubating
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). The same vendored Google Wave favicon
+# fetch.sh installs at war/static/favicon.ico, so catalog and grain
+# tab match.
+icon: branding/favicon.ico
 rights: [read, mutate]
 
 # Real Apache Wave 0.4.0 (the last release; project retired 2018). Runs

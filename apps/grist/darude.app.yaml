@@ -2,8 +2,10 @@ id: grist
 name: Grist
 version: 1.7.14
 # Catalog icon (shell app list / launch & powerbox UI, and the
-# grain-tab favicon fallback). Path is relative to this app dir.
-icon: dist/grist-core/static/img/grist.png
+# grain-tab favicon fallback). The same square grain-leaf mark the
+# grain itself serves as its favicon — NOT static/img/grist.png,
+# which is the black wordmark (and a 600x349 GIF despite the name).
+icon: dist/grist-core/static/icons/favicon.png
 rights: [read, write, schema]
 
 # Grist (gristlabs/grist-core) packaged as a grain-per-doc.
