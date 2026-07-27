@@ -242,19 +242,36 @@ async fn run() -> Result<()> {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     state::SupervisorCmd::StartInstance(instance_id) => {
-                        // Pull the row out of the DB and hand it to
-                        // start_instance.
-                        let row = sup.row_by_id(&instance_id).await;
-                        match row {
-                            Some(row) => {
-                                if let Err(e) = sup.start_instance(row).await {
-                                    tracing::error!(%instance_id, "start_instance: {e}");
+                        // Starts must not be processed inline: a single slow
+                        // start (a first-launch image stage runs skopeo+umoci,
+                        // minutes for a big archive — or wedged entirely) would
+                        // serialize EVERY later wake behind it, and the whole
+                        // platform's wake-on-HTTP rides this channel — grains
+                        // then "don't wake" with nothing in the log. Spawn each
+                        // start; per-instance single-flight is start_instance's
+                        // own status machine, so concurrent duplicate starts of
+                        // one instance stay safe.
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            match sup.row_by_id(&instance_id).await {
+                                Some(row) => {
+                                    if let Err(e) = sup.start_instance(row).await {
+                                        // {e:#} — the full context chain; the
+                                        // outermost context alone ("stage image
+                                        // rootfs") hides the actual cause
+                                        // (missing archive, ENOSPC, …).
+                                        tracing::error!(%instance_id, "start_instance: {e:#}");
+                                        // Mirror it into the grain log so the
+                                        // shell's wake page shows the failure
+                                        // instead of "(no log output yet)".
+                                        sup.fail_start(&instance_id, &format!("{e:#}"));
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(%instance_id, "supervisor: no such instance");
                                 }
                             }
-                            None => {
-                                tracing::warn!(%instance_id, "supervisor: no such instance");
-                            }
-                        }
+                        });
                     }
                     state::SupervisorCmd::StopInstance(instance_id) => {
                         sup.stop_instance(&instance_id).await;
@@ -504,24 +521,36 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
     ));
     supervisor.install_requires_resolver();
 
-    let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
-    let mut built = 0usize;
-    for grain in pkg.manifest.grains.clone() {
-        let Some(tmpl_rel) = grain.template.clone() else {
-            continue;
-        };
-        tracing::info!(grain = %grain.id, "build-state-template: building…");
-        let sealed = state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
-            .await
-            .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
-        let dest = app_dir_abs.join(&tmpl_rel);
-        let _ = std::fs::remove_dir_all(&dest);
-        state_templates::clone_dir(&sealed, &dest)
-            .map_err(|e| anyhow::anyhow!("export template to {}: {e:#}", dest.display()))?;
-        println!("build-state-template: grain `{}` -> {}", grain.id, dest.display());
-        built += 1;
+    // The whole build runs inside this closure so the temp data dir is
+    // removed on EVERY exit path. A `?` that skipped the cleanup leaked
+    // the entire tmplbuild dir — including a fully unpacked image rootfs,
+    // gigabytes per FAILED build — into /tmp, which is exactly where a
+    // host that has been debugging build failures quietly loses its
+    // root volume.
+    let result = async {
+        let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
+        let mut built = 0usize;
+        for grain in pkg.manifest.grains.clone() {
+            let Some(tmpl_rel) = grain.template.clone() else {
+                continue;
+            };
+            tracing::info!(grain = %grain.id, "build-state-template: building…");
+            let sealed =
+                state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
+            let dest = app_dir_abs.join(&tmpl_rel);
+            let _ = std::fs::remove_dir_all(&dest);
+            state_templates::clone_dir(&sealed, &dest)
+                .map_err(|e| anyhow::anyhow!("export template to {}: {e:#}", dest.display()))?;
+            println!("build-state-template: grain `{}` -> {}", grain.id, dest.display());
+            built += 1;
+        }
+        Ok::<usize, anyhow::Error>(built)
     }
+    .await;
     let _ = std::fs::remove_dir_all(&data_dir);
+    let built = result?;
     if built == 0 {
         eprintln!(
             "build-state-template: no grains declare `template:` in {}",
@@ -606,6 +635,14 @@ fn maybe_seed_defaults(
         // Node-RED — flow-based automation. apps/nodered/fetch.sh
         // stages the upstream runtime on the host.
         "apps/nodered",
+        // Outline — team wiki/knowledge base (bundled Postgres + redis
+        // inside the grain). apps/outline/fetch.sh builds the upstream
+        // tree on the host.
+        "apps/outline",
+        // SilverBullet — markdown personal knowledge base, one space
+        // per grain. apps/silverbullet/fetch.sh pulls the upstream
+        // release binary.
+        "apps/silverbullet",
         // Forgejo — self-hosted Git forge (Gitea fork).
         // apps/forgejo/fetch.sh builds the upstream binary on the host.
         "apps/forgejo",

@@ -9,7 +9,7 @@
 #
 #   scripts/build-apps.sh [--clean] [-y] [app ...]
 #
-#   (no app args)  build every app under apps/ that has a fetch.sh
+#   (no app args)  build every app under apps/ that has a fetch.sh or build.sh
 #   app ...        build only the named apps (e.g. `miniflux wave`)
 #   --clean        hard-reset each target app dir FIRST, then rebuild from
 #                  scratch: `git restore` reverts tracked edits and
@@ -43,16 +43,26 @@ for a in "$@"; do
   esac
 done
 
-# Default target set: every app dir with a fetch.sh.
+# An app's build entrypoint: fetch.sh (fetch+patch+build upstream) or
+# build.sh (stage a prebuilt image daemonlessly — mealie, workspace).
+# Same contract either way: idempotent, leaves img.tar (+ template/)
+# current.
+build_script() { # <app>
+  if [ -f "apps/$1/fetch.sh" ]; then echo "apps/$1/fetch.sh";
+  elif [ -f "apps/$1/build.sh" ]; then echo "apps/$1/build.sh";
+  else return 1; fi
+}
+
+# Default target set: every app dir with a build entrypoint.
 if [ ${#APPS[@]} -eq 0 ]; then
   for d in apps/*/; do
-    [ -f "${d}fetch.sh" ] && APPS+=("$(basename "$d")")
+    build_script "$(basename "$d")" >/dev/null && APPS+=("$(basename "$d")")
   done
 fi
 
 # Validate the named apps up front so a typo fails fast, not mid-build.
 for app in "${APPS[@]}"; do
-  [ -f "apps/$app/fetch.sh" ] || { echo "build-apps: no apps/$app/fetch.sh" >&2; exit 2; }
+  build_script "$app" >/dev/null || { echo "build-apps: no apps/$app/fetch.sh or build.sh" >&2; exit 2; }
 done
 
 echo "build-apps: targets: ${APPS[*]}"
@@ -112,10 +122,11 @@ for app in "${APPS[@]}"; do
     reset_app "$dir" || { echo "build-apps: reset of $app failed" >&2; FAILED+=("$app"); continue; }
   fi
   # Don't let one app's failure abort the rest; collect and report at the end.
-  if bash "$dir/fetch.sh"; then
+  script="$(build_script "$app")"
+  if bash "$script"; then
     OK+=("$app")
   else
-    echo "build-apps: $app fetch.sh FAILED (exit $?)" >&2
+    echo "build-apps: $app $(basename "$script") FAILED (exit $?)" >&2
     FAILED+=("$app")
   fi
 done

@@ -98,8 +98,35 @@ for b in initdb postgres pg_ctl createdb pg_isready; do PG_BINS+=( --bin "$PGBIN
 # (build/ + node_modules + server sources + .sequelizerc that the boot-time
 # sequelize migrate needs), start.sh, setpriv (uid-0 -> 999 drop), bash, busybox.
 echo "outline: packing image..."
+# glibc >= 2.34 merged librt/libdl/libpthread/libutil into libc, so no
+# staged binary's ldd closure ever lists them — but Outline's node_modules
+# carry PREBUILT native addons compiled against older glibc that still
+# dlopen them by name (aws-crt wants librt.so.1; a migration script loads
+# it and the whole template build dies with ERR_DLOPEN_FAILED). Ubuntu
+# ships the compat stubs; stage whichever exist.
+GLIBC_SAT_ADDS=()
+for so in librt.so.1 libdl.so.2 libpthread.so.0 libutil.so.1; do
+  p="/usr/lib/x86_64-linux-gnu/$so"
+  [ -e "$p" ] && GLIBC_SAT_ADDS+=( --add "$(readlink -f "$p"):$p" )
+done
+
+# Same class, other direction: Postgres EXTENSIONS are dlopened .so's
+# whose own deps appear in no staged binary's ldd closure — uuid-ossp
+# wants libuuid.so.1, and the migration chain dies at the first
+# CREATE EXTENSION. Walk ldd over every extension .so and stage the
+# out-of-tree libs at their reported paths (the wave-JRE approach).
+while read -r p; do
+  [ -e "$p" ] || continue
+  case "$p" in /usr/lib/postgresql/*) continue ;; esac
+  GLIBC_SAT_ADDS+=( --add "$(readlink -f "$p"):$p" )
+done < <(
+  find "$PGLIB" -name '*.so*' -print0 | xargs -0 -r -n1 ldd 2>/dev/null \
+    | grep -oE '/[A-Za-z0-9_./+-]+\.so[0-9.]*' | sort -u
+)
+
 bash "$REPO_ROOT/scripts/pack-app-image.sh" \
   "${PG_BINS[@]}" \
+  "${GLIBC_SAT_ADDS[@]}" \
   --add "$PGLIB:$PGLIB" \
   --add "$PGSHARE:$PGSHARE" \
   --add "/usr/share/zoneinfo:/usr/share/zoneinfo" \

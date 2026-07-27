@@ -30,7 +30,7 @@ FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils git python3 build-essential pkg-config \
-      capnproto libcapnp-dev unzip skopeo busybox-static \
+      capnproto libcapnp-dev unzip skopeo busybox-static musl-tools \
       openjdk-21-jdk-headless openjdk-8-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
@@ -48,7 +48,21 @@ COPY . .
 # 1. Compile the Rust workspace (platformd + apps + supporting crates).
 RUN cd platformd-rs && cargo build --release --workspace
 
-# 2. Build the Java apps (collab-notes + Apache Wave fetch).
+# 2. The static musl grain bridge — the in-sandbox entrypoint the
+# supervisor mounts into every bridged grain (all tiers). The supervisor
+# resolves it under the workspace target dir; without it every grain
+# start fails with "grain bridge not found".
+RUN bash scripts/build-egress-bridge-static.sh
+
+# 3. First-party grain images: the agent package's per-grain archives
+# (openai.tar/chat.tar/...) and the standalone building blocks' img.tars.
+# CI runs this; the image must too, or the seeded agent/basic-chat
+# packages launch-fail at "stage image rootfs" (manifests shipped, no
+# archives). Needs musl-tools (static-musl grain binaries; sqlite/ring
+# C deps want musl-gcc).
+RUN bash scripts/pack-first-party.sh
+
+# 4. Build the Java apps (collab-notes + Apache Wave fetch).
 RUN cd apps/collab-notes && mkdir -p dist && javac -d dist src/Main.java
 RUN cd apps/wave && bash ./fetch.sh
 
@@ -85,12 +99,24 @@ WORKDIR /opt/darude
 # Bring the release binary + the workspace layout (apps/* and the
 # Rust app crates' manifests, both of which the supervisor reads at
 # install time).
+# platformd + every binary a `runtime: command` grain resolves from the
+# workspace target dir (agent's code grain, llm-fake, the standalone
+# web-fetch, workspace-monitor) — image-runtime grains ride their packed
+# archives instead and don't need host binaries.
 COPY --from=build /src/platformd-rs/target/release/platformd \
                   /src/platformd-rs/target/release/llm-openai-provider \
                   /src/platformd-rs/target/release/llm-enforcer \
                   /src/platformd-rs/target/release/basic-chat \
+                  /src/platformd-rs/target/release/code-exec \
+                  /src/platformd-rs/target/release/llm-fake \
+                  /src/platformd-rs/target/release/web-fetch \
+                  /src/platformd-rs/target/release/workspace-monitor \
                   /opt/darude/platformd-rs/target/release/
 COPY --from=build /src/platformd-rs/crates/apps /opt/darude/platformd-rs/crates/apps
+# The static grain bridge, at the exact target-dir path the supervisor
+# probes (override with DARUDE_EGRESS_BRIDGE_STATIC).
+COPY --from=build /src/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge \
+                  /opt/darude/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
 COPY --from=build /src/apps /opt/darude/apps
 
 # Data lives here; mount a volume in compose so it survives container

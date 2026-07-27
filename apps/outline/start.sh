@@ -168,11 +168,15 @@ mkdir -p "$STATE/uploads"
 # server/config/database.js takes the discrete DATABASE_* vars, and a
 # leading-slash DATABASE_HOST is a libpq socket DIRECTORY — verified: the
 # CLI then dials $PGSOCK/.s.PGSQL.5432 directly, no name resolution.
+# NODE_ENV stays `production` (some migrations shell out to scripts that
+# boot Outline's env validator, which allows only the four standard
+# values); the no-SSL config block is selected with sequelize-cli's
+# --env flag instead — upstream's own pattern for exactly this.
 echo "outline: running migrations..." >&2
-NODE_ENV=production-ssl-disabled \
+NODE_ENV=production \
   env -u DATABASE_URL \
   DATABASE_HOST="$PGSOCK" DATABASE_NAME=outline DATABASE_USER=postgres \
-  "$UPSTREAM/node_modules/.bin/sequelize" db:migrate
+  "$UPSTREAM/node_modules/.bin/sequelize" db:migrate --env production-ssl-disabled
 
 # --- 6. launch Outline -------------------------------------------------------
 "$NODE_BIN" "$UPSTREAM/build/server/index.js" &

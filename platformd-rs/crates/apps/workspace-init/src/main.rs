@@ -90,6 +90,69 @@ fn repos_dir() -> PathBuf {
 /// exactly like a named volume over a populated dir. Runs before the async
 /// runtime so the env mutation is single-threaded; all child processes
 /// (git, ttyd) then inherit the persistent HOME.
+/// Make the image's /etc match the sandbox the grain actually runs in.
+///
+/// Two things bite every interactive user and agent otherwise:
+///
+///  * **hostname resolution.** The OCI hostname isn't in /etc/hosts, so
+///    anything that resolves its own host (sudo, most notably) stalls and
+///    warns "unable to resolve host".
+///  * **apt vs. the egress proxy.** A grain has NO DNS — it lives in an
+///    empty netns and reaches the network only through the platform's
+///    forward proxy on $HTTP_PROXY. apt doesn't honor the env var
+///    reliably (it wants Acquire::*::Proxy), and `sudo` strips the env
+///    entirely, so `sudo apt update` fails with "Temporary failure
+///    resolving archive.ubuntu.com" — which reads like no network at all
+///    rather than "use the proxy". Write the apt config so apt works out
+///    of the box, for humans and agents alike.
+fn setup_etc() {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "grain".to_string());
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    if !hosts.split_whitespace().any(|w| w == host) {
+        let line = format!("127.0.1.1\t{host}\n");
+        let updated = if hosts.is_empty() {
+            format!("127.0.0.1\tlocalhost\n{line}")
+        } else {
+            format!("{hosts}{line}")
+        };
+        if let Err(e) = std::fs::write("/etc/hosts", updated) {
+            tracing::warn!("workspace-init: /etc/hosts: {e}");
+        }
+    }
+
+    let proxy = std::env::var("HTTP_PROXY")
+        .or_else(|_| std::env::var("http_proxy"))
+        .or_else(|_| std::env::var("HTTPS_PROXY"))
+        .or_else(|_| std::env::var("https_proxy"))
+        .unwrap_or_default();
+    if proxy.is_empty() {
+        return; // no egress granted; nothing to configure
+    }
+    let conf = format!(
+        "// Written by workspace-init: a grain has no DNS and reaches the\n\
+         // network only through the platform's audited forward proxy.\n\
+         Acquire::http::Proxy \"{proxy}\";\n\
+         Acquire::https::Proxy \"{proxy}\";\n\
+         // apt sandboxes its methods by dropping to the _apt user, which\n\
+         // in a grain leaves it unable to exec gpgv (\"Could not execute\n\
+         // 'gpgv'\" -> \"repository is not signed\") and unable to chmod its\n\
+         // own lists dir. The grain IS the boundary here — a uid inside the\n\
+         // sandbox buys nothing — so run apt's methods as root and keep\n\
+         // signature verification working.\n\
+         APT::Sandbox::User \"root\";\n"
+    );
+    let dir = std::path::Path::new("/etc/apt/apt.conf.d");
+    if dir.is_dir() {
+        if let Err(e) = std::fs::write(dir.join("99-darude-proxy"), conf) {
+            tracing::warn!("workspace-init: apt proxy conf: {e}");
+        }
+    }
+}
+
 fn setup_home() {
     let state = std::env::var("DARUDE_STATE_DIR").unwrap_or_else(|_| "/darude/state".into());
     let persist = format!("{state}/home");
@@ -105,7 +168,44 @@ fn setup_home() {
                 .status();
         }
     }
-    std::env::set_var("HOME", &persist);
+    // Present the persistent home at the image's NATIVE home path
+    // (/root, /home/vscode, …) by replacing that path with a symlink to
+    // the state dir. Everything then reads and writes normal-looking
+    // paths — `~` resolves to /root, tools that hardcode $HOME's
+    // conventional location work, and the ugly /darude/state/home never
+    // surfaces in a prompt or a config file — while the bytes still live
+    // on the durable bind. A real bind mount would be nicer, but mount(2)
+    // needs CAP_SYS_ADMIN, which is not self-service (manifest.rs).
+    //
+    // Symlink swap only when `orig` isn't already the link we want: the
+    // seed above copied its contents to `persist`, so removing it loses
+    // nothing, and a second boot finds the symlink already in place.
+    let mut home = persist.clone();
+    if orig != persist {
+        let orig_path = Path::new(&orig);
+        let already = std::fs::read_link(orig_path)
+            .map(|t| t == Path::new(&persist))
+            .unwrap_or(false);
+        if already {
+            home = orig.clone();
+        } else {
+            let replaceable = orig_path.is_dir() && !orig_path.is_symlink();
+            let removed = if replaceable {
+                std::fs::remove_dir_all(orig_path).is_ok()
+            } else {
+                !orig_path.exists()
+            };
+            if removed {
+                match std::os::unix::fs::symlink(&persist, orig_path) {
+                    Ok(()) => home = orig.clone(),
+                    // Fall back to the state path: an un-symlinkable home
+                    // is cosmetic, not fatal.
+                    Err(e) => tracing::warn!("workspace-init: symlink {orig} -> {persist}: {e}"),
+                }
+            }
+        }
+    }
+    std::env::set_var("HOME", &home);
     // Pin the discovery hints into our own env (still single-threaded here)
     // so every child inherits them — both ttyd and the shells the
     // ProcessManager launches for workspace.v1 / the ttyd bridge.
@@ -297,6 +397,7 @@ fn main() -> Result<()> {
         .init();
     // Persist HOME on the bound state dir before any async/threads.
     setup_home();
+    setup_etc();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
@@ -308,8 +409,10 @@ fn main() -> Result<()> {
         let _ = std::fs::write(&repos_file, repos.discovery_json());
 
         // Shared process manager backing the provided workspace.v1 cap:
-        // one registry per grain, defaulting launches to the repos dir.
-        let mgr = ProcessManager::new(repos_dir.clone());
+        // one registry per grain. Launches default to HOME (the shell a
+        // human opens starts there too); ~/repos is a cd away and may be
+        // empty when no forgejo caps are bound.
+        let mgr = ProcessManager::new(home_dir());
 
         // Durable exit watches: persisted rows reload cap-less; each is
         // re-armed from ctx.restored at the next handshake. The probe is a
@@ -442,7 +545,10 @@ fn main() -> Result<()> {
         let self_exe = self_exe.to_string_lossy().into_owned();
         let mut child = tokio::process::Command::new("ttyd")
             .args(["-W", "-p", &port, "-i", "0.0.0.0", &self_exe, PTY_BRIDGE_ARG])
-            .current_dir(&repos_dir)
+            // Open in HOME, not ~/repos: repos may be empty (no forgejo
+            // caps bound), and HOME is the durable dir a user expects a
+            // shell to start in. `cd ~/repos` is one command away.
+            .current_dir(home_dir())
             .spawn()
             .map_err(|e| anyhow!("spawn ttyd (is it baked into the image?): {e}"))?;
         tracing::info!(

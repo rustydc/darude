@@ -64,6 +64,21 @@ STATE=/darude/state
 WORK_DIR="$STATE/forgejo"
 APPINI="$WORK_DIR/app.ini"
 
+# The grain's public base URL. Forgejo bakes ROOT_URL into every
+# API-returned html_url, clone URL and webhook payload, so it must be the
+# address a browser actually uses. DARUDE_GRAIN_URL carries scheme+host
+# from the platform (DARUDE_GRAIN_HOST is the older host-only form; the
+# loopback default is only for a bare dev run).
+desired_root_url() {
+  if [ -n "${DARUDE_GRAIN_URL:-}" ]; then
+    echo "${DARUDE_GRAIN_URL%/}/"
+  elif [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
+    echo "https://$DARUDE_GRAIN_HOST/"
+  else
+    echo "http://localhost:$PORT/"
+  fi
+}
+
 # Per-instance secrets live in the RUN dir, NOT state — so they are never
 # sealed into the state template and never shared across clones. app.ini
 # (which IS in state, and IS templated) references them via *_URI; each
@@ -142,10 +157,7 @@ if [ ! -f "$APPINI" ]; then
   # and capture stderr from each forgejo invocation so a silent first-boot
   # exit names the failing command instead of vanishing.
   echo "forgejo: uid=$(id -u) gid=$(id -g) name=$(id -un 2>&1) etc_writable=$([ -w /etc ] && echo yes || echo no)" >&2
-  ROOT_URL="http://localhost:$PORT/"
-  if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
-    ROOT_URL="https://$DARUDE_GRAIN_HOST/"
-  fi
+  ROOT_URL="$(desired_root_url)"
   # Write to a temp file and rename, so an interrupted/failed first boot
   # never leaves a half-written app.ini that the `[ -f ]` guard would then
   # treat as "already configured" on the next launch.
@@ -244,6 +256,21 @@ chmod 600 "$SECRET_KEY_FILE" "$INTERNAL_TOKEN_FILE" 2>/dev/null || true
 echo "forgejo: running migrate ..." >&2
 if ! FORGEJO migrate >/tmp/fj-err 2>&1; then
   echo "forgejo: 'migrate' failed:" >&2; cat /tmp/fj-err >&2; exit 1
+fi
+
+# --- 3b. keep ROOT_URL current on EVERY boot -------------------------------
+# app.ini is written once (the [ -f ] guard above), and for a templated
+# grain that "first boot" happened at PACKAGE-BUILD time, where no
+# DARUDE_GRAIN_* env exists — so every clone inherited
+# ROOT_URL=http://localhost:3000/ and Forgejo stamped it into every
+# API-returned html_url, clone URL, and webhook payload. The grain's
+# public URL is also per-instance (the slug differs per grain) and can
+# change across deploys, so this can't be a build-time constant: re-stamp
+# it here whenever it differs from what the platform says today.
+WANT_ROOT_URL="$(desired_root_url)"
+if [ -f "$APPINI" ] && ! grep -qxF "ROOT_URL = $WANT_ROOT_URL" "$APPINI"; then
+  echo "forgejo: updating ROOT_URL -> $WANT_ROOT_URL" >&2
+  sed -i "s|^ROOT_URL *=.*|ROOT_URL = $WANT_ROOT_URL|" "$APPINI"
 fi
 
 # --- 4. pre-create the namespace admin (idempotent) ---

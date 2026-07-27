@@ -439,6 +439,9 @@ fn spawn_pipes(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false);
+    if let Some(p) = path_default(spec) {
+        cmd.env("PATH", p);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -455,6 +458,24 @@ fn spawn_pipes(
 
 /// PTY-backed launch: one terminal, drained by a single master reader;
 /// stdin + resize go to the master fd.
+/// A grain's environment is minimal — the supervisor injects DARUDE_* and
+/// little else — so PATH is often absent entirely. std's spawn resolves a
+/// bare program name ("bash", "git", "node") through PATH, which then
+/// fails with a bare-looking ENOENT even though the binary is right there
+/// in the image. Give every launched process a sane default when neither
+/// our own env nor the LaunchSpec supplies one.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn path_default(spec: &LaunchSpec) -> Option<String> {
+    if spec.env.iter().any(|(k, _)| k == "PATH") {
+        return None;
+    }
+    match std::env::var("PATH") {
+        Ok(p) if !p.trim().is_empty() => None,
+        _ => Some(DEFAULT_PATH.to_string()),
+    }
+}
+
 fn spawn_pty(
     argv: &[String],
     cwd: &PathBuf,
@@ -467,6 +488,17 @@ fn spawn_pty(
 
     let mut std_cmd = std::process::Command::new(&argv[0]);
     std_cmd.args(&argv[1..]).current_dir(cwd);
+    // A PTY process needs TERM or curses tools break ("reset: unknown
+    // terminal type unknown"): we inherit workspace-init's environment,
+    // and a grain's init has no TERM. ttyd advertises xterm-256color and
+    // the devcontainer image ships that terminfo entry. An explicit
+    // spec.env entry still wins (the loop below runs after).
+    if !spec.env.iter().any(|(k, _)| k == "TERM") {
+        std_cmd.env("TERM", "xterm-256color");
+    }
+    if let Some(p) = path_default(spec) {
+        std_cmd.env("PATH", p);
+    }
     for (k, v) in &spec.env {
         std_cmd.env(k, v);
     }

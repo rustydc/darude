@@ -160,9 +160,16 @@ export GRIST_SANDBOX_FLAVOR=unsandboxed
 # matched by the platform's reverse proxy so generated links
 # don't leak the internal :8484.
 export GRIST_TELEMETRY_LEVEL=off
-if [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
-  PROTO="${DARUDE_PUBLIC_SCHEME:-http}"
-  export APP_HOME_URL="${PROTO}://${DARUDE_GRAIN_HOST}"
+# DARUDE_GRAIN_URL carries the correct public scheme+host. (An earlier
+# version rebuilt the URL from DARUDE_GRAIN_HOST plus
+# DARUDE_PUBLIC_SCHEME — which the supervisor never injects, so the
+# http fallback always won and every API call the page issued was
+# mixed content on an https deploy: "blocked:mixed-content" across the
+# board, invisible on plain-http localhost dev.)
+if [ -n "${DARUDE_GRAIN_URL:-}" ]; then
+  export APP_HOME_URL="$DARUDE_GRAIN_URL"
+elif [ -n "${DARUDE_GRAIN_HOST:-}" ]; then
+  export APP_HOME_URL="http://${DARUDE_GRAIN_HOST}"
 fi
 
 export PORT

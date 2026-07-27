@@ -51,6 +51,16 @@ const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
 /// hold a small host's RAM overnight.
 const DEFAULT_HIBERNATE_IDLE_SECS: u64 = 3600;
 
+/// A boot that dies sooner than this counts as a crash, not a normal
+/// stop — the grain never got far enough to be useful.
+const CRASH_LOOP_MIN_UPTIME: Duration = Duration::from_secs(15);
+/// Consecutive short-lived boots before the backoff engages.
+const CRASH_LOOP_THRESHOLD: u32 = 3;
+/// How long a crash-looping grain is refused a restart. Long enough to
+/// stop the hammering (each cycle can re-stage a multi-GB image), short
+/// enough that a fixed grain recovers on the next click.
+const CRASH_LOOP_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// How long begin_maintenance waits for a quiesced grain to reach
 /// Stopped. Covers the SIGTERM grace plus the hibernation sweep's
 /// SIGKILL escalation (sweep interval 10s + HIBERNATE_GRACE) with
@@ -232,6 +242,12 @@ pub struct InstanceState {
     /// a successful exit (the entrypoint handled SIGTERM and flushed) —
     /// death by signal means the state was not cleanly shut down.
     pub last_exit: RefCell<Option<std::process::ExitStatus>>,
+    /// Consecutive boots that died within CRASH_LOOP_MIN_UPTIME. Drives
+    /// the restart backoff in start_instance; any longer-lived boot
+    /// resets it to 0.
+    pub crash_strikes: std::cell::Cell<u32>,
+    /// When the most recent short-lived boot exited (cooldown clock).
+    pub last_crash_at: std::cell::Cell<Option<std::time::Instant>>,
     /// Per-grain log sink (data/instances/<id>/log): the child's
     /// stdout/stderr tails plus supervisor lifecycle markers, served
     /// to the shell by /api/instances/:id/log. Opened append at each
@@ -577,6 +593,7 @@ impl Supervisor {
                 http_socket: s.http_socket_path.clone(),
                 owner_id: None, // filled in elsewhere from instance_owners
                 http_require,
+                service_worker: s.grain.service_worker.clone(),
             });
         }
     }
@@ -633,8 +650,9 @@ impl Supervisor {
             if let Err(e) = self.start_instance(row.clone()).await {
                 tracing::error!(
                     instance = %row.name,
-                    "supervisor: failed to start: {e}"
+                    "supervisor: failed to start: {e:#}"
                 );
+                self.fail_start(&row.id, &format!("{e:#}"));
             }
         }
         Ok(())
@@ -656,6 +674,31 @@ impl Supervisor {
             match *existing.status.borrow() {
                 InstanceStatus::Ready | InstanceStatus::Starting => return Ok(()),
                 _ => {}
+            }
+            // Crash-loop backoff. A grain that dies seconds into every boot
+            // (workspace: ttyd exits, and ttyd IS the foreground process)
+            // would otherwise be restarted instantly and forever — the
+            // shell's wake page re-requests it the moment the reap marks it
+            // Stopped, so each cycle re-runs skopeo/umoci on a ~1GB image.
+            // After CRASH_LOOP_THRESHOLD consecutive short-lived boots,
+            // refuse to start until the cooldown elapses; a boot that
+            // survives longer than CRASH_LOOP_MIN_UPTIME clears the count
+            // (see mark_short_boot in the reap task).
+            let strikes = existing.crash_strikes.get();
+            if strikes >= CRASH_LOOP_THRESHOLD {
+                if let Some(since) = existing.last_crash_at.get().map(|t| t.elapsed()) {
+                    if since < CRASH_LOOP_COOLDOWN {
+                        let wait = CRASH_LOOP_COOLDOWN - since;
+                        return Err(anyhow!(
+                            "instance {} is crash-looping ({strikes} short-lived boots); \
+                             cooling down for another {}s — see the grain log for the cause",
+                            row.id,
+                            wait.as_secs() + 1
+                        ));
+                    }
+                    // Cooldown served: allow one probe boot.
+                    existing.crash_strikes.set(0);
+                }
             }
         }
 
@@ -723,6 +766,8 @@ impl Supervisor {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            crash_strikes: std::cell::Cell::new(0),
+            last_crash_at: std::cell::Cell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &self.data_dir.join("instances").join(&row.id),
                 self.snapshot.bus().cloned().map(|b| (b, row.id.clone())),
@@ -1264,6 +1309,24 @@ impl Supervisor {
             // the next caretaker resolve must open a fresh session.
             sup.sessions.evict_grain(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                // Crash-loop accounting: a boot that died young is a
+                // strike; anything longer-lived clears the count (a normal
+                // hibernation or a healthy grain's eventual stop).
+                if s.started_at.elapsed() < CRASH_LOOP_MIN_UPTIME
+                    && exit.map(|st| !st.success()).unwrap_or(true)
+                {
+                    s.crash_strikes.set(s.crash_strikes.get() + 1);
+                    s.last_crash_at.set(Some(std::time::Instant::now()));
+                    if s.crash_strikes.get() == CRASH_LOOP_THRESHOLD {
+                        s.log.marker(&format!(
+                            "crash loop detected ({} short-lived boots); pausing restarts for {}s",
+                            CRASH_LOOP_THRESHOLD,
+                            CRASH_LOOP_COOLDOWN.as_secs()
+                        ));
+                    }
+                } else {
+                    s.crash_strikes.set(0);
+                }
                 *s.last_exit.borrow_mut() = exit;
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
@@ -1418,6 +1481,8 @@ impl Supervisor {
             Some("0") | Some("false") => (false, detected),
             _ => (detected.is_none(), detected),
         };
+        // See the crun path: app id, not the sandbox implementation.
+        spec.hostname = Some(sanitize_hostname(&row.name));
         spec.cgroups_path = cgroup_base
             .filter(|_| !ignore_cgroups)
             .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
@@ -1631,6 +1696,10 @@ impl Supervisor {
             Some("0") | Some("false") => detected.clone(),
             _ => detected.clone(),
         };
+        // Hostname = the app id, so a shell prompt inside the grain reads
+        // `root@workspace` instead of leaking the sandbox implementation
+        // (`root@runsc`).
+        spec.hostname = Some(sanitize_hostname(&row.name));
         spec.cgroups_path = enforce
             .as_ref()
             .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
@@ -1662,6 +1731,38 @@ impl Supervisor {
             instance = %row.id, rootless, enforce_cgroups = enforce.is_some(),
             cgroups_path = ?spec.cgroups_path, "crun: launch"
         );
+        // Reap any stale container of the same id — the crun twin of the
+        // runsc reap above. crun keeps container state under --root; a
+        // previous run torn down without `crun delete` (crash, SIGKILL
+        // escalation, host restart) makes `crun run grain-<id>` abort with
+        // "container `grain-<id>` already exists" and the grain can never
+        // wake again. Force-delete is a no-op when nothing exists.
+        {
+            let mut reap = tokio::process::Command::new(&crun);
+            reap.arg(format!("--root={state_root}"))
+                .arg("delete")
+                .arg("--force")
+                .arg(format!("grain-{}", row.id))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &state_root)
+                .env("XDG_RUNTIME_DIR", &state_root);
+            match reap.output().await {
+                Ok(out) if out.status.success() => {
+                    tracing::info!(instance = %row.id, "crun: reaped stale container before relaunch");
+                }
+                Ok(out) => {
+                    tracing::debug!(
+                        instance = %row.id, code = ?out.status.code(),
+                        stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                        "crun: stale-container reap (no-op if none existed)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %row.id, "crun: stale-container reap: {e}");
+                }
+            }
+        }
         let mut c = tokio::process::Command::new(&crun);
         c.arg(format!("--root={state_root}"));
         if enforce.is_none() {
@@ -1835,6 +1936,26 @@ impl Supervisor {
     /// covers a child that ignores SIGTERM. Idempotent — a grain with
     /// no live pid is just marked Stopped. Unlike delete, the instance
     /// stays installed and can be restarted.
+    /// Record a failed start: append the failure to the grain log (so the
+    /// shell's wake page shows WHY instead of "(no log output yet)"
+    /// forever) and, if the instance never spawned, transition it back to
+    /// Stopped — a pre-spawn failure otherwise leaves it parked at
+    /// Starting, where ensure_running waiters hang on it, the sweep
+    /// ignores it, and the single-flight guard blocks every retry until a
+    /// manual stop. With a live pid the reap task owns the state machine,
+    /// so only the pid-less case is transitioned here.
+    pub fn fail_start(&self, instance_id: &str, msg: &str) {
+        if let Some(s) = self.state.borrow().get(instance_id) {
+            s.log.marker(&format!("start failed: {msg}"));
+            let pidless = s.pid.borrow().is_none();
+            if pidless && matches!(*s.status.borrow(), InstanceStatus::Starting) {
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                s.status_change.notify_waiters();
+            }
+        }
+        self.push_snapshot(instance_id);
+    }
+
     pub async fn stop_instance(&self, instance_id: &str) {
         let Some(s) = self.state.borrow().get(instance_id).cloned() else {
             return;
@@ -2613,6 +2734,7 @@ fn gvisor_oci_spec(
     }
 
     Ok(OciGrainSpec {
+        hostname: None,
         rootfs,
         // Binary grains write only to the bound state/run dirs; the staged
         // rootfs stays readonly (no overlay).
@@ -2727,6 +2849,7 @@ fn gvisor_oci_spec_image(
     );
 
     Ok(OciGrainSpec {
+        hostname: None,
         rootfs,
         // The shared image rootfs stays pristine; a runsc overlay backs in-image
         // writes (see `runsc_global_flags`' `overlay`).
@@ -2885,6 +3008,22 @@ fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
 /// so a limit-less launch degrades gracefully instead of hard-failing (legacy
 /// v1 hosts, or rootless without delegation). Reads `proc_self_cgroup` (the
 /// contents of `/proc/self/cgroup`) and the files under `sysfs_cgroup`.
+/// A manifest id reduced to a legal hostname label (RFC 1123): lowercase
+/// alnum + dashes, no leading/trailing dash, <= 63 chars. Empty input
+/// (or an id with nothing usable) falls back to "grain".
+fn sanitize_hostname(app_id: &str) -> String {
+    let mut out: String = app_id
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() { c } else { '-' }
+        })
+        .collect();
+    out.truncate(63);
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "grain".into() } else { trimmed }
+}
+
 fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     // A cgroup-v2 unified root carries cgroup.controllers; a v1/hybrid mount
@@ -2907,6 +3046,21 @@ fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -
     // uid; as root it's always writable, which is the correct answer there.
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+        return None;
+    }
+    // Listed + writable is necessary but NOT sufficient: the controllers must
+    // be enableable for children via cgroup.subtree_control, and the kernel's
+    // no-internal-process rule forbids exactly that in the environment that
+    // passes every check above — a privileged Docker container's root cgroup
+    // (the stock deploy), which already hosts processes. There runsc dies at
+    // launch writing subtree_control ("operation not supported") and crun's
+    // child cgroup never grows a memory.max. Probe what the runtime will do:
+    // enabled already, or enableable now, else honestly not enforceable (the
+    // caller then launches limit-less, matching the bwrap tier).
+    let sub = dir.join("cgroup.subtree_control");
+    let enabled = std::fs::read_to_string(&sub).unwrap_or_default();
+    let on = |c: &str| enabled.split_whitespace().any(|x| x == c);
+    if !(on("memory") && on("pids")) && std::fs::write(&sub, "+memory +pids").is_err() {
         return None;
     }
     Some(if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") })
@@ -3436,6 +3590,7 @@ mod tests {
             requires: BTreeMap::new(),
             rights: vec![],
             hibernate,
+            service_worker: None,
             offer_to: None,
             template: None,
             caps: vec![],
@@ -3495,6 +3650,8 @@ mod tests {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            crash_strikes: std::cell::Cell::new(0),
+            last_crash_at: std::cell::Cell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &std::env::temp_dir().join(format!("darude-suptest-{}", uuid::Uuid::new_v4())),
                 None,

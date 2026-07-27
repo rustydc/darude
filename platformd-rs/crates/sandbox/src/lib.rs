@@ -344,6 +344,10 @@ pub struct OciGrainSpec {
     /// dials (the `--host-uds` channel; see `runsc_global_flags`).
     pub binds: Vec<OciBind>,
     pub cwd: String,
+    /// The container's hostname — what a shell prompt inside the grain
+    /// shows. None keeps the historical "runsc" (which leaked the
+    /// sandbox implementation into every terminal prompt).
+    pub hostname: Option<String>,
     pub limits: OciResourceLimits,
     /// OCI `cgroupsPath` — where runsc places the sandbox's cgroup. `None`
     /// leaves it to runsc's default (only usable when not `--ignore-cgroups`
@@ -376,6 +380,22 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
         json!({ "destination": "/dev", "type": "tmpfs", "source": "tmpfs" }),
+        // PTYs. gVisor's sentry synthesizes /dev/ptmx + /dev/pts itself,
+        // but crun (host-kernel tier) gives the grain exactly what the
+        // spec asks for — and a bare /dev tmpfs has no ptmx, so every
+        // openpty() fails ENOENT. Observed live: ttyd in the workspace
+        // grain died with "pty_spawn: 2 (No such file or directory)"
+        // (then SIGSEGV'd on its own error path), taking the grain with
+        // it. This is the standard OCI devpts stanza; harmless under
+        // runsc, load-bearing under crun. Any grain that allocates a
+        // terminal (ttyd, a shell, a PTY-backed process) needs it.
+        json!({
+            "destination": "/dev/pts", "type": "devpts", "source": "devpts",
+            "options": [
+                "nosuid", "noexec", "newinstance",
+                "ptmxmode=0666", "mode=0620", "gid=5"
+            ]
+        }),
         json!({
             "destination": "/sys", "type": "sysfs", "source": "sysfs",
             "options": ["nosuid", "noexec", "nodev", "ro"]
@@ -452,7 +472,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
             ]
         },
         "root": { "path": spec.rootfs.to_string_lossy(), "readonly": spec.root_readonly },
-        "hostname": "runsc",
+        "hostname": spec.hostname.as_deref().unwrap_or("grain"),
         "mounts": mounts,
         "linux": linux,
     });
@@ -741,6 +761,7 @@ mod tests {
 
     fn base_oci() -> OciGrainSpec {
         OciGrainSpec {
+            hostname: None,
             rootfs: PathBuf::from("/bundle/rootfs"),
             root_readonly: true,
             command: vec!["/darude/bin/llm-fake".into()],

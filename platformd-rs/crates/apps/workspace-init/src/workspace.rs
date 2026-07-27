@@ -296,6 +296,30 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         })
     }
 
+    /// Re-obtain a handle for a process this grain already tracks — how
+    /// the ttyd bridge re-attaches to the live shell after a page reload
+    /// instead of launching a new one. 'observe'-scoped like list(); the
+    /// returned handle still enforces 'control' per mutating call.
+    fn open(
+        &mut self,
+        params: workspace_v1::OpenParams,
+        mut results: workspace_v1::OpenResults,
+    ) -> Promise<(), Error> {
+        let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
+        if self.mgr.info(&id).is_none() {
+            return Promise::err(Error::failed(format!("no such process: {id}")));
+        }
+        let proc = ProcessImpl {
+            mgr: self.mgr.clone(),
+            id,
+            allow_control: self.allow_control,
+            watches: self.watches.clone(),
+        };
+        let client: workspace_v1::process::Client = capnp_rpc::new_client(proc);
+        results.get().set_process(client);
+        Promise::ok(())
+    }
+
     fn list(
         &mut self,
         _params: workspace_v1::ListParams,

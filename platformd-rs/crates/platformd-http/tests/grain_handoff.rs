@@ -44,6 +44,7 @@ fn seed_state() -> (AppState, String, String) {
         http_socket: None,
         owner_id: Some(alice.id.clone()),
         http_require: vec![],
+        service_worker: None,
     });
     db.with(|c| {
         c.execute(

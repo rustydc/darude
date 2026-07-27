@@ -304,12 +304,25 @@ fn clear_cookie() -> HeaderValue {
 // to preserve direct (non-framed) grain access.
 fn grain_cookie_attrs(state: &AppState) -> &'static str {
     let host = state.public_host.split(':').next().unwrap_or("");
-    let secure_ctx = state.public_scheme.eq_ignore_ascii_case("https")
-        || host == "localhost"
+    // The CHIPS treatment (None+Secure+Partitioned) is for LOCALHOST dev
+    // only: `x.localhost` and `localhost` are host-only sites (no
+    // registrable domain), so Chrome treats the shell iframing a grain as
+    // CROSS-site there and a Lax cookie never arrives — the /_handoff loop
+    // the comment above describes.
+    //
+    // On a real domain the topology makes that impossible: grain hosts are
+    // always `<slug>.<shell-host>`, same-site with the shell, so Lax
+    // reaches the iframe fine. And Partitioned is actively harmful there:
+    // service-worker script fetches run outside any cookie partition, so
+    // Chrome WITHHOLDS CHIPS cookies from them — the grain-host dispatch
+    // then 302s the cookieless fetch to /_handoff and SW registration dies
+    // with "script resource is behind a redirect" (silverbullet's PWA,
+    // live on an https deploy). Lax cookies ride SW fetches normally.
+    let localhost_ctx = host == "localhost"
         || host == "127.0.0.1"
         || host == "[::1]"
         || host.ends_with(".localhost");
-    if secure_ctx {
+    if localhost_ctx {
         "SameSite=None; Secure; Partitioned"
     } else {
         "SameSite=Lax"
@@ -3590,7 +3603,53 @@ async fn route_handoff_issue(
         .and_then(|s| sanitize_next_path(Some(s)))
         .unwrap_or_else(|| "/".to_string());
     match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
-        Ok(url) => redirect(&url),
+        Ok(url) => {
+            // Browsers get an interstitial instead of a 302 chain. A PWA
+            // grain's service worker intercepts every same-origin
+            // NAVIGATION — including the /_handoff_redeem hop — so once a
+            // SW is installed, the redeem never reaches the server: the
+            // cookie is never (re)set and the app renders a literal
+            // "_handoff_redeem" page (seen live with silverbullet). A
+            // FETCH issued from this shell-origin page, however, is not
+            // controlled by the grain's SW (wrong client), so it goes
+            // straight to the server, whose Set-Cookie applies (no-cors +
+            // credentials; same-site, so the Lax cookie lands). Then
+            // navigate; the SW may serve the app shell from cache, and
+            // every data fetch now carries the fresh cookie.
+            //
+            // Non-browser clients (Accept without text/html — curl, the
+            // e2e warm_grain pattern) keep the redirect chain, which is
+            // what `curl -L` + a cookie jar already speaks.
+            let wants_html = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .map(|a| a.contains("text/html"))
+                .unwrap_or(false);
+            if !wants_html {
+                return redirect(&url);
+            }
+            let dest = format!(
+                "{}://{}.{}{}",
+                state.public_scheme, slug, state.public_host, next
+            );
+            let page = format!(
+                concat!(
+                    "<!doctype html><meta charset=\"utf-8\">",
+                    "<title>opening grain\u{2026}</title>",
+                    "<script>fetch({u},{{mode:\"no-cors\",credentials:\"include\"}})",
+                    ".catch(function(){{}})",
+                    ".then(function(){{location.replace({d});}});</script>"
+                ),
+                u = serde_json::to_string(&url).unwrap(),
+                d = serde_json::to_string(&dest).unwrap(),
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("cache-control", "no-store")
+                .body(Body::from(page))
+                .unwrap()
+        }
         Err((code, msg)) => err(code, msg),
     }
 }
@@ -3701,6 +3760,46 @@ async fn route_grain_subdomain(
     // receives the request.
     if let Some(seg) = avatar_seg {
         return serve_grain_avatar(&state, &entry.instance_id, &seg);
+    }
+    // Declared service-worker script: served as an anonymous GET, BEFORE
+    // the cookie gate. Browsers issue SW script fetches with no cookies at
+    // all (observed live: neither Lax nor partitioned cookies ride them),
+    // so the gate's 302 always kills registration ("script resource is
+    // behind a redirect"). The script is static app code, byte-identical
+    // for every instance of the package, so anonymous serving of this ONE
+    // exact path exposes nothing instance-private — and every data fetch
+    // the page or the installed SW makes still carries the grain cookie.
+    // No identity headers are injected; the grain sees an anonymous fetch.
+    if req.method() == axum::http::Method::GET
+        && entry.service_worker.as_deref() == Some(req.uri().path())
+    {
+        let Some(sock) = entry.http_socket else {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
+        };
+        if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
+            if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
+                return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+            }
+        }
+        if !sock.exists() {
+            return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
+        }
+        let mut out_headers = axum::http::HeaderMap::new();
+        for (k, v) in req.headers() {
+            if k.as_str().to_ascii_lowercase().starts_with("x-darude-") {
+                continue;
+            }
+            out_headers.insert(k, v.clone());
+        }
+        let path_and_query = format!(
+            "{}{}",
+            req.uri().path(),
+            req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+        );
+        return match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+            Ok(r) => r,
+            Err(e) => err(StatusCode::BAD_GATEWAY, &format!("grain proxy: {e}")),
+        };
     }
     // Read grain cookie.
     let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
@@ -4888,8 +4987,9 @@ mod tests {
 
     #[test]
     fn grain_cookie_attrs_cross_site_when_framable() {
-        // localhost/loopback dev over http is a browser secure context →
-        // emit the cross-site iframe attributes so embedded grains work.
+        // localhost dev: `x.localhost` vs `localhost` are host-only sites,
+        // so the shell iframing a grain is genuinely CROSS-site — emit the
+        // CHIPS attributes so embedded grains work there.
         assert_eq!(
             grain_cookie_attrs(&state_for("http", "localhost:7777")),
             "SameSite=None; Secure; Partitioned"
@@ -4898,13 +4998,15 @@ mod tests {
             grain_cookie_attrs(&state_for("http", "127.0.0.1:7777")),
             "SameSite=None; Secure; Partitioned"
         );
-        // https production → cross-site iframe attributes.
+        // Real domain (any scheme): grain hosts are `<slug>.<shell-host>`,
+        // same-site with the shell — Lax reaches the iframe, and unlike
+        // Partitioned it also rides service-worker script fetches (Chrome
+        // withholds CHIPS cookies from those, which 302-bounced PWA grains'
+        // SW registration into /_handoff).
         assert_eq!(
             grain_cookie_attrs(&state_for("https", "darude.example.com")),
-            "SameSite=None; Secure; Partitioned"
+            "SameSite=Lax"
         );
-        // plain-http non-loopback can't carry a cross-site cookie at all,
-        // so keep Lax to preserve direct (non-framed) grain access.
         assert_eq!(
             grain_cookie_attrs(&state_for("http", "darude.example.com")),
             "SameSite=Lax"
@@ -4916,8 +5018,10 @@ mod tests {
         // An upstream grain's own session cookie (HedgeDoc's connect.sid,
         // here SameSite=Lax with no Secure) must be re-stamped so it
         // survives being framed cross-site, while its other attributes
-        // (Path, HttpOnly, Max-Age) are preserved.
-        let state = state_for("https", "darude.example.com");
+        // (Path, HttpOnly, Max-Age) are preserved. Cross-site framing only
+        // happens on localhost (host-only sites), so that's where the CHIPS
+        // re-stamp applies.
+        let state = state_for("http", "localhost:7777");
         let resp = Response::builder()
             .header(
                 "set-cookie",
