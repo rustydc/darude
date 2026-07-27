@@ -12,7 +12,7 @@ import {
   loadUsers,
   getJson,
   post,
-  del,
+  confirmDeleteInstance,
   short,
   uploadAvatar,
   removeAvatar,
@@ -304,12 +304,7 @@ function App() {
 
   async function deleteGrain() {
     if (!currentGrain) return;
-    if (!confirm(`Permanently delete "${currentGrain.name}"? This stops it and removes the grain, its capabilities, and its data. This cannot be undone.`)) return;
-    const r = await del(`/api/instances/${currentGrain.id}`);
-    if (!r.ok) {
-      alert(r.data.error || "delete failed");
-      return;
-    }
+    if (!(await confirmDeleteInstance(currentGrain, grainsRef.current))) return;
     goHome();
     await refreshLists();
   }
@@ -405,7 +400,10 @@ function App() {
 
   if (!me) return null;
 
-  const ctx = { me, tick, openGrain: (i) => openGrain(i), goTab, openShare, launch, setPaused };
+  // `refresh` lets a tab that mutates the grain set (the instances
+  // tab's delete) update the sidebar at once instead of waiting for the
+  // next poll.
+  const ctx = { me, tick, openGrain: (i) => openGrain(i), goTab, openShare, launch, setPaused, refresh: refreshLists };
 
   // Any sidebar navigation closes the mobile drawer.
   const closeNav = () => setNavOpen(false);

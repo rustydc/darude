@@ -11,6 +11,7 @@ import {
   post,
   del,
   loadInstances,
+  confirmDeleteInstance,
   loadCaps,
   loadUsers,
   loadAgents,
@@ -180,6 +181,11 @@ function EgressApprovals() {
   </div>`;
 }
 
+// Every grain the user can reach, with its lifecycle actions. This is
+// the only place a grain with no HTTP route can be deleted: the top
+// bar's delete acts on the *framed* grain, and a routeless helper (a
+// package's router/provider/tool siblings) can never be framed — before
+// this button they could only pile up.
 export function InstancesTab() {
   const app = useApp();
   const me = app.me;
@@ -257,6 +263,17 @@ export function InstancesTab() {
                       title="Tail this grain's log (stdout/stderr + supervisor lifecycle markers)"
                       onClick=${() => setLogsFor(logsFor === i.id ? null : i.id)}
                     >logs</button>`
+                  : null}
+                ${canManage
+                  ? html`<button
+                      class="danger"
+                      title="Permanently delete this grain, its capabilities and its data — along with any grains nested under it"
+                      onClick=${async () => {
+                        if (!(await confirmDeleteInstance(i, rows))) return;
+                        if (app.refresh) await app.refresh();
+                        reload();
+                      }}
+                    >delete</button>`
                   : null}
               </div>
             </td>

@@ -2075,7 +2075,11 @@ async fn route_api_instance_stop(
 }
 
 /// DELETE /api/instances/:id — permanently delete the grain (process,
-/// capabilities, control rows, on-disk state). Irreversible.
+/// capabilities, control rows, on-disk state) and the subtree nested
+/// under it: a package's cluster grains and anything they spawned.
+/// Irreversible. The manager check on the named grain covers the
+/// descendants too — access already derives down the same `parent_id`
+/// tree (`owners::check_app_access_full`).
 async fn route_api_instance_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
