@@ -141,7 +141,18 @@ UTILS_SECRET="$(secret outline-utils-secret)"
 # --- 4. Outline env ----------------------------------------------------------
 cd "$UPSTREAM"
 # libpq/pg connection string over the unix socket (host= as a query param).
-PG_URL="postgres://postgres@/outline?host=$PGSOCK"
+#
+# The `localhost` authority is a PLACEHOLDER and is never dialed — Sequelize v6
+# overrides it with the `?host=` query param specifically so domain sockets are
+# expressible (lib/sequelize.js: "Allow host query argument to override the url
+# host"), which is what points pg at $PGSOCK/.s.PGSQL.5432.
+#
+# It cannot be omitted, though the socket-only form `postgres://postgres@/outline`
+# parses fine: Outline validates DATABASE_URL through its own IsDatabaseUrl
+# (server/utils/validators.ts), which slices the authority out by hand and
+# rejects an empty one — an authority-less URL dies at boot with
+# "DATABASE_URL must be a URL address" before the server ever binds :3000.
+PG_URL="postgres://postgres@localhost/outline?host=$PGSOCK"
 export URL="${DARUDE_GRAIN_URL:-http://localhost:$PORT}"
 export PORT NODE_ENV=production
 export SECRET_KEY UTILS_SECRET
