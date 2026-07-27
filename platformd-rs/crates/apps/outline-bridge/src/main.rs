@@ -108,6 +108,17 @@ fn extract_cookie(resp: &reqwest::Response, name: &str) -> Option<String> {
 /// Mint an Outline session token for `principal` via the grain's /auth/proxy
 /// route (the proxy auth plugin find-or-creates the user and signs them in).
 async fn mint_token(inner: &Inner, principal: &str, display: &str) -> Result<String, capnp::Error> {
+    // No principal => the platform channel's copy of the cap (see the session
+    // factory). Fail here with the reason rather than letting the plugin's
+    // missing-identity 302 come back as a bare "no accessToken".
+    if principal.is_empty() {
+        return Err(capnp::Error::failed(
+            "outline.v1: no principal to authenticate as — this is the platform \
+             channel's capability, which is not user-attributed; Outline calls \
+             must come from a user session"
+                .to_string(),
+        ));
+    }
     let resp = inner
         .http
         .get(format!("{OUTLINE_BASE}/auth/proxy"))
@@ -792,16 +803,38 @@ fn main() -> Result<()> {
                     watches.rearm(&mut ctx.restored);
 
                     // Mint the session token at handshake so the first call is
-                    // already authenticated.
-                    let token = mint_token(&inner, &principal, &display)
-                        .await
-                        .map_err(|e| anyhow!("mint token for {principal}: {e}"))?;
+                    // already authenticated — for USER sessions only.
+                    //
+                    // The PLATFORM CHANNEL carries no principal (it is dialed
+                    // once per boot with PrincipalInfo::default(); bindings on
+                    // it are instance facts, and "background work attributes as
+                    // the grain"), so there is nobody to mint for: /auth/proxy
+                    // with an empty X-Darude-Username takes the plugin's
+                    // missing-identity branch, which 302s to an auth-error
+                    // notice WITHOUT a Set-Cookie. Minting there failed the
+                    // handshake, and since the platform handshake is what
+                    // readiness validates the manifest's `api:` against, the
+                    // grain never became ready at all.
+                    //
+                    // So: export the surface (readiness needs outline.v1 in the
+                    // exports) with an empty token cell — the same state a watch
+                    // reload leaves behind, which the 401 re-mint path in
+                    // api_post already handles. An actual call on the
+                    // platform-channel cap is rejected by mint_token's
+                    // empty-principal guard rather than looping on 302s.
+                    let token = Rc::new(RefCell::new(if ctx.is_platform {
+                        String::new()
+                    } else {
+                        mint_token(&inner, &principal, &display)
+                            .await
+                            .map_err(|e| anyhow!("mint token for {principal}: {e}"))?
+                    }));
                     let bridge = OutlineBridge {
                         inner: inner.clone(),
                         principal,
                         display,
                         can_write,
-                        token: Rc::new(RefCell::new(token)),
+                        token,
                         watches: watches.clone(),
                     };
                     let cap: outline_v1::Client = capnp_rpc::new_client(bridge);
