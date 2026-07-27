@@ -223,9 +223,28 @@ interface WorkspaceV1 {
   }
 
   struct LaunchRequest {
-    # Program + args. Empty → the grain's default shell (bash).
+    # Program + args. Empty → the grain's default shell (bash). argv[0]
+    # is resolved through PATH, so bare names ("bash", "git", "node")
+    # work.
+    #
+    # The grain is a stock Ubuntu devcontainer running as root INSIDE a
+    # sandbox, so ordinary user-space work is fine — but the sandbox is
+    # the security boundary, not the uid: anything that switches users
+    # (apt, which drops to _apt; su; sudo -u) fails unless the package
+    # grants the privilege-drop caps, and tar's ownership preservation
+    # fails for the same reason (use --no-same-owner). To add a
+    # toolchain the portable route is a prebuilt tarball unpacked under
+    # $HOME with ~/.local/bin on PATH — that also survives hibernation,
+    # whereas anything written outside $HOME does not.
     argv @0 :List(Text);
-    # Working directory. Empty → the grain's repos dir.
+    # Working directory. Empty → the grain's HOME, which is the durable
+    # dir (it survives hibernation; the rest of the image rootfs does
+    # not). Bound repos are pre-cloned into ~/repos/<name>, and the
+    # authoritative list — names + clone URLs — is the JSON at
+    # $DARUDE_REPOS (also served at
+    # http://127.0.0.1:9419/_darude/repos). Read it instead of guessing
+    # a path: the names come from how the caps were bound, and a
+    # nonexistent cwd fails the launch.
     cwd  @1 :Text;
     # Extra environment, layered on top of the grain's inherited env.
     env  @2 :List(EnvVar);

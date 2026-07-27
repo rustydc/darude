@@ -68,6 +68,21 @@ grains:
     # (below); a human/automation needing control is granted both. The
     # share dialog offers these, and they flow to ctx.rights /
     # X-Darude-Permissions unchanged.
+    # Privilege-drop caps: the devcontainer image's own tooling expects
+    # to switch uids inside the sandbox — apt drops to _apt, tar
+    # preserves numeric ownership, and installers chown their trees.
+    # Without these an agent's first instinct (`apt-get install nodejs`)
+    # fails confusingly and it burns turns working around it. Under
+    # gVisor/crun the sandbox is the boundary, so these only let the
+    # grain switch uids WITHIN its own container — the same reasoning as
+    # apps/mealie. Only the self-service set (SELF_SERVICE_CAPS) is
+    # available: CAP_DAC_OVERRIDE/CAP_FOWNER are NOT, so a few installer
+    # flavours will still need --no-same-owner or an unprivileged
+    # prefix.
+    caps:
+      - CAP_SETUID
+      - CAP_SETGID
+      - CAP_CHOWN
     rights: [observe, control]
     api: workspace.v1
     offer_to: { grain: monitor, slot: workspaces }
