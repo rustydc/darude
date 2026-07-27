@@ -344,6 +344,10 @@ pub struct OciGrainSpec {
     /// dials (the `--host-uds` channel; see `runsc_global_flags`).
     pub binds: Vec<OciBind>,
     pub cwd: String,
+    /// The container's hostname — what a shell prompt inside the grain
+    /// shows. None keeps the historical "runsc" (which leaked the
+    /// sandbox implementation into every terminal prompt).
+    pub hostname: Option<String>,
     pub limits: OciResourceLimits,
     /// OCI `cgroupsPath` — where runsc places the sandbox's cgroup. `None`
     /// leaves it to runsc's default (only usable when not `--ignore-cgroups`
@@ -468,7 +472,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
             ]
         },
         "root": { "path": spec.rootfs.to_string_lossy(), "readonly": spec.root_readonly },
-        "hostname": "runsc",
+        "hostname": spec.hostname.as_deref().unwrap_or("grain"),
         "mounts": mounts,
         "linux": linux,
     });
@@ -757,6 +761,7 @@ mod tests {
 
     fn base_oci() -> OciGrainSpec {
         OciGrainSpec {
+            hostname: None,
             rootfs: PathBuf::from("/bundle/rootfs"),
             root_readonly: true,
             command: vec!["/darude/bin/llm-fake".into()],

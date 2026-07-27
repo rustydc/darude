@@ -1481,6 +1481,8 @@ impl Supervisor {
             Some("0") | Some("false") => (false, detected),
             _ => (detected.is_none(), detected),
         };
+        // See the crun path: app id, not the sandbox implementation.
+        spec.hostname = Some(sanitize_hostname(&row.name));
         spec.cgroups_path = cgroup_base
             .filter(|_| !ignore_cgroups)
             .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
@@ -1694,6 +1696,10 @@ impl Supervisor {
             Some("0") | Some("false") => detected.clone(),
             _ => detected.clone(),
         };
+        // Hostname = the app id, so a shell prompt inside the grain reads
+        // `root@workspace` instead of leaking the sandbox implementation
+        // (`root@runsc`).
+        spec.hostname = Some(sanitize_hostname(&row.name));
         spec.cgroups_path = enforce
             .as_ref()
             .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
@@ -2728,6 +2734,7 @@ fn gvisor_oci_spec(
     }
 
     Ok(OciGrainSpec {
+        hostname: None,
         rootfs,
         // Binary grains write only to the bound state/run dirs; the staged
         // rootfs stays readonly (no overlay).
@@ -2842,6 +2849,7 @@ fn gvisor_oci_spec_image(
     );
 
     Ok(OciGrainSpec {
+        hostname: None,
         rootfs,
         // The shared image rootfs stays pristine; a runsc overlay backs in-image
         // writes (see `runsc_global_flags`' `overlay`).
@@ -3000,6 +3008,22 @@ fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
 /// so a limit-less launch degrades gracefully instead of hard-failing (legacy
 /// v1 hosts, or rootless without delegation). Reads `proc_self_cgroup` (the
 /// contents of `/proc/self/cgroup`) and the files under `sysfs_cgroup`.
+/// A manifest id reduced to a legal hostname label (RFC 1123): lowercase
+/// alnum + dashes, no leading/trailing dash, <= 63 chars. Empty input
+/// (or an id with nothing usable) falls back to "grain".
+fn sanitize_hostname(app_id: &str) -> String {
+    let mut out: String = app_id
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() { c } else { '-' }
+        })
+        .collect();
+    out.truncate(63);
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "grain".into() } else { trimmed }
+}
+
 fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     // A cgroup-v2 unified root carries cgroup.controllers; a v1/hybrid mount

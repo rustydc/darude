@@ -308,8 +308,10 @@ fn main() -> Result<()> {
         let _ = std::fs::write(&repos_file, repos.discovery_json());
 
         // Shared process manager backing the provided workspace.v1 cap:
-        // one registry per grain, defaulting launches to the repos dir.
-        let mgr = ProcessManager::new(repos_dir.clone());
+        // one registry per grain. Launches default to HOME (the shell a
+        // human opens starts there too); ~/repos is a cd away and may be
+        // empty when no forgejo caps are bound.
+        let mgr = ProcessManager::new(home_dir());
 
         // Durable exit watches: persisted rows reload cap-less; each is
         // re-armed from ctx.restored at the next handshake. The probe is a
@@ -442,7 +444,10 @@ fn main() -> Result<()> {
         let self_exe = self_exe.to_string_lossy().into_owned();
         let mut child = tokio::process::Command::new("ttyd")
             .args(["-W", "-p", &port, "-i", "0.0.0.0", &self_exe, PTY_BRIDGE_ARG])
-            .current_dir(&repos_dir)
+            // Open in HOME, not ~/repos: repos may be empty (no forgejo
+            // caps bound), and HOME is the durable dir a user expects a
+            // shell to start in. `cd ~/repos` is one command away.
+            .current_dir(home_dir())
             .spawn()
             .map_err(|e| anyhow!("spawn ttyd (is it baked into the image?): {e}"))?;
         tracing::info!(

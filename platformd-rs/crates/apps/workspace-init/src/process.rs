@@ -467,6 +467,14 @@ fn spawn_pty(
 
     let mut std_cmd = std::process::Command::new(&argv[0]);
     std_cmd.args(&argv[1..]).current_dir(cwd);
+    // A PTY process needs TERM or curses tools break ("reset: unknown
+    // terminal type unknown"): we inherit workspace-init's environment,
+    // and a grain's init has no TERM. ttyd advertises xterm-256color and
+    // the devcontainer image ships that terminfo entry. An explicit
+    // spec.env entry still wins (the loop below runs after).
+    if !spec.env.iter().any(|(k, _)| k == "TERM") {
+        std_cmd.env("TERM", "xterm-256color");
+    }
     for (k, v) in &spec.env {
         std_cmd.env(k, v);
     }
