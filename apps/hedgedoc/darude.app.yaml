@@ -1,6 +1,9 @@
 id: hedgedoc
 name: HedgeDoc
 version: 1.10.8
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). Path is relative to this app dir.
+icon: upstream/public/icons/android-chrome-512x512.png
 rights: [read, write]
 
 # HedgeDoc — real-time collaborative markdown editor (the actively

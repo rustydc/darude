@@ -1,6 +1,10 @@
 id: nodered
 name: Node-RED
 version: 4.1.11
+# Catalog icon (shell app list / launch & powerbox UI, and the
+# grain-tab favicon fallback). Path is relative to this app dir; npm
+# hoists @node-red/editor-client to the top of dist/node_modules.
+icon: dist/node_modules/@node-red/editor-client/public/red/images/node-red-256.png
 rights: [read, write]
 
 # Node-RED (https://nodered.org) — flow-based, low-code automation, the

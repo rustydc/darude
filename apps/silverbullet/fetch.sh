@@ -43,6 +43,14 @@ else
   echo "silverbullet: dist/silverbullet ready ($(file -b dist/silverbullet | cut -d, -f1))"
 fi
 
+# The catalog icon (manifest `icon: dist/logo.png`). The release zip is
+# server-binary-only, so pull the logo from the same pinned source tag.
+if [ ! -f dist/logo.png ]; then
+  curl -fsSL -o dist/logo.png \
+    "https://raw.githubusercontent.com/silverbulletmd/silverbullet/${VERSION}/client/images/logo.png"
+  echo "silverbullet: dist/logo.png (catalog icon) ready"
+fi
+
 # The capnp sidecar (silverbullet.v1). A darude workspace crate, so it
 # builds here too — one script produces everything the grain needs.
 REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
