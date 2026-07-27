@@ -146,8 +146,9 @@ function App() {
   async function refreshLists() {
     try {
       const arr = await loadInstances();
-      // The sidebar groups all live grains into an app forest; openGrain
-      // only frames the framable ones (it checks route_url).
+      // The sidebar groups all live grains into an app forest; every one
+      // of them opens (GrainView frames the routed ones and shows the
+      // log for the rest).
       const live = arr.filter((i) => !i.deleted);
       grainsRef.current = live;
       setGrains(live);
@@ -181,8 +182,11 @@ function App() {
     setUrl(r, mode);
   }
 
+  // Any live grain opens, routed or not — a grain with no HTTP route
+  // gets its log as the view (GrainView), which is also how it reaches
+  // the top bar's rename/restart/stop/delete.
   function openGrain(inst, mode = "push") {
-    if (!inst || !inst.route_url) return;
+    if (!inst) return;
     setCurrentGrain(inst);
     navigate({ type: "grain", id: inst.id }, mode);
     // Viewing the grain acknowledges its notifications on THIS device
@@ -208,7 +212,7 @@ function App() {
       if (!inst) {
         try {
           const arr = await loadInstances();
-          inst = arr.find((x) => x.id === r.id && x.route_url);
+          inst = arr.find((x) => x.id === r.id && !x.deleted);
         } catch {
           /* fall through */
         }
@@ -677,7 +681,6 @@ function AppNode(props) {
     n.id === currentId || (childrenOf.get(n.id) || []).some(containsActive);
   const [open, setOpen] = useState(() => containsActive(node));
   const canManage = node.owner_id === me.id || me.is_admin;
-  const framable = !!node.route_url;
   const pad = `padding-left:${16 + depth * 14}px`;
 
   // An app is labelled by its root (primary) grain's name — the same
@@ -732,7 +735,7 @@ function AppNode(props) {
       class=${"app-head" + (node.id === currentId ? " active" : "")}
       style=${pad}
       title=${canManage ? "double-click to rename" : label}
-      onClick=${() => (framable ? onOpen(node) : setOpen(!open))}
+      onClick=${() => onOpen(node)}
       onDblClick=${(e) => { e.preventDefault(); begin(); }}
     >
       <span class="caret" onClick=${(e) => { e.stopPropagation(); setOpen(!open); }}>${open ? "▾" : "▸"}</span>
@@ -814,11 +817,11 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPause
       class=${(active ? "active" : "") + (framable ? "" : " infra")}
       style=${pad}
       title=${canManage
-        ? framable ? "double-click to rename" : inst.name + " — no UI (double-click to rename)"
+        ? framable ? "double-click to rename" : inst.name + " — no web UI, opens its log (double-click to rename)"
         : inst.name}
       onClick=${(e) => {
         e.preventDefault();
-        if (framable) onOpen(inst);
+        onOpen(inst);
       }}
       onDblClick=${(e) => {
         e.preventDefault();
@@ -859,6 +862,11 @@ function AppRow({ app, onLaunch }) {
 
 function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
+  // A grain with no HTTP route (a package's router/providers/tools) now
+  // opens too, showing its log. It has no tab to pop out to and nothing
+  // to hand a share link to — the same reason the instances table gates
+  // its share button on route_path. The rest of the menu applies.
+  const routed = !!(grain && grain.route_url);
   const [renaming, setRenaming] = useState(false);
   const [value, setValue] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1002,7 +1010,7 @@ function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, 
           onClick=${() => grain && beginRename()}
         >${grain ? grain.name : "Dashboard"}</span>`}
     <div class="right">
-      ${grain
+      ${routed
         ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener">open in new tab ↗</a>`
         : null}
       ${canManage
@@ -1010,7 +1018,7 @@ function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, 
             <button class="grain-menu-btn" title="grain actions" aria-haspopup="true" onClick=${toggleMenu}>☰</button>
             ${menuOpen
               ? html`<div class="grain-menu">
-                  <button onClick=${() => runMenu(onShare)}>share</button>
+                  ${routed ? html`<button onClick=${() => runMenu(onShare)}>share</button>` : null}
                   <button onClick=${() => runMenu(onRestart)}>restart</button>
                   <button onClick=${() => runMenu(onStop)}>stop</button>
                   <button class="danger" onClick=${() => runMenu(onDelete)}>delete</button>
@@ -1075,10 +1083,12 @@ function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, 
 // start a hibernated grain (restart is a no-op on a running one).
 function GrainView({ inst, me }) {
   const canManage = me.is_admin || inst.owner_id === me.id;
-  const booting = inst.status !== "ready" && canManage;
+  const framable = !!inst.route_url;
+  const booting = framable && inst.status !== "ready" && canManage;
   useEffect(() => {
     if (booting) post(`/api/instances/${inst.id}/restart`);
   }, [inst.id, booting]);
+  if (!framable) return html`<${GrainNoUiView} inst=${inst} canManage=${canManage} />`;
   if (booting) {
     return html`<div id="boot-log">
       <p class="status">
@@ -1088,6 +1098,26 @@ function GrainView({ inst, me }) {
     </div>`;
   }
   return html`<${GrainFrame} inst=${inst} />`;
+}
+
+// The view for a grain with no HTTP route — a package's router,
+// providers and tool grains. There's no UI to frame, so the log is the
+// view: what it's exporting and what it's doing. Deliberately no wake
+// kick (unlike the booting branch above, where the frame's own request
+// would have woken the grain anyway): reading a helper's log shouldn't
+// restart it. The top bar's restart is right there if you want one.
+function GrainNoUiView({ inst, canManage }) {
+  const exports = (inst.provides || []).filter((p) => p !== "accept_cap.v1");
+  return html`<div id="boot-log">
+    <p class="status">
+      <b>${inst.name}</b> has no web UI${exports.length
+        ? html` — it is ${inst.status} and serves <code>${exports.join(", ")}</code> to the grains bound to it`
+        : html` — it is ${inst.status}`}.
+    </p>
+    ${canManage
+      ? html`<${LogPanel} id=${inst.id} height=${480} />`
+      : html`<p class="status">Its log is visible to the grain's owner.</p>`}
+  </div>`;
 }
 
 function GrainFrame({ inst }) {

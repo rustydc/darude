@@ -56,9 +56,11 @@
   #grain-list { list-style: none; margin: 4px 0 0; padding: 0; }
   #grain-list a { display: flex; align-items: center; gap: 6px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
   #grain-list a:hover { background: var(--bg); }
+  /* Routeless helper grains (a package's router/providers/tools): muted,
+     because they're plumbing — but they open like anything else, to
+     their log. Before .active, so the open one still reads as selected. */
+  #grain-list a.infra { color: var(--muted); }
   #grain-list a.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); font-weight: 600; box-shadow: inset 2px 0 0 var(--accent); }
-  #grain-list a.infra { color: var(--muted); cursor: default; }
-  #grain-list a.infra:hover { background: transparent; }
   #grain-list .grain-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #grain-list .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
   #grain-list .dot.ready, #grain-list .dot.alive { background: var(--ok); }

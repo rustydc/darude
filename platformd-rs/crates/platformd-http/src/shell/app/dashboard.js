@@ -219,7 +219,15 @@ export function InstancesTab() {
                       app.openGrain(i);
                     }}
                   >open</a>`
-                : html`<span class="status">no HTTP</span>`}
+                : html`<a
+                    href=${`/shell/grain/${i.id}`}
+                    title="This grain has no web UI — opening it shows its live log"
+                    onClick=${(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+                      e.preventDefault();
+                      app.openGrain(i);
+                    }}
+                  >open</a>`}
             </td>
             <td>
               <div class="row-actions">
