@@ -51,6 +51,16 @@ const HIBERNATE_GRACE: Duration = Duration::from_secs(10);
 /// hold a small host's RAM overnight.
 const DEFAULT_HIBERNATE_IDLE_SECS: u64 = 3600;
 
+/// A boot that dies sooner than this counts as a crash, not a normal
+/// stop — the grain never got far enough to be useful.
+const CRASH_LOOP_MIN_UPTIME: Duration = Duration::from_secs(15);
+/// Consecutive short-lived boots before the backoff engages.
+const CRASH_LOOP_THRESHOLD: u32 = 3;
+/// How long a crash-looping grain is refused a restart. Long enough to
+/// stop the hammering (each cycle can re-stage a multi-GB image), short
+/// enough that a fixed grain recovers on the next click.
+const CRASH_LOOP_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// How long begin_maintenance waits for a quiesced grain to reach
 /// Stopped. Covers the SIGTERM grace plus the hibernation sweep's
 /// SIGKILL escalation (sweep interval 10s + HIBERNATE_GRACE) with
@@ -232,6 +242,12 @@ pub struct InstanceState {
     /// a successful exit (the entrypoint handled SIGTERM and flushed) —
     /// death by signal means the state was not cleanly shut down.
     pub last_exit: RefCell<Option<std::process::ExitStatus>>,
+    /// Consecutive boots that died within CRASH_LOOP_MIN_UPTIME. Drives
+    /// the restart backoff in start_instance; any longer-lived boot
+    /// resets it to 0.
+    pub crash_strikes: std::cell::Cell<u32>,
+    /// When the most recent short-lived boot exited (cooldown clock).
+    pub last_crash_at: std::cell::Cell<Option<std::time::Instant>>,
     /// Per-grain log sink (data/instances/<id>/log): the child's
     /// stdout/stderr tails plus supervisor lifecycle markers, served
     /// to the shell by /api/instances/:id/log. Opened append at each
@@ -659,6 +675,31 @@ impl Supervisor {
                 InstanceStatus::Ready | InstanceStatus::Starting => return Ok(()),
                 _ => {}
             }
+            // Crash-loop backoff. A grain that dies seconds into every boot
+            // (workspace: ttyd exits, and ttyd IS the foreground process)
+            // would otherwise be restarted instantly and forever — the
+            // shell's wake page re-requests it the moment the reap marks it
+            // Stopped, so each cycle re-runs skopeo/umoci on a ~1GB image.
+            // After CRASH_LOOP_THRESHOLD consecutive short-lived boots,
+            // refuse to start until the cooldown elapses; a boot that
+            // survives longer than CRASH_LOOP_MIN_UPTIME clears the count
+            // (see mark_short_boot in the reap task).
+            let strikes = existing.crash_strikes.get();
+            if strikes >= CRASH_LOOP_THRESHOLD {
+                if let Some(since) = existing.last_crash_at.get().map(|t| t.elapsed()) {
+                    if since < CRASH_LOOP_COOLDOWN {
+                        let wait = CRASH_LOOP_COOLDOWN - since;
+                        return Err(anyhow!(
+                            "instance {} is crash-looping ({strikes} short-lived boots); \
+                             cooling down for another {}s — see the grain log for the cause",
+                            row.id,
+                            wait.as_secs() + 1
+                        ));
+                    }
+                    // Cooldown served: allow one probe boot.
+                    existing.crash_strikes.set(0);
+                }
+            }
         }
 
         let manifest = self.load_manifest(&row)?;
@@ -725,6 +766,8 @@ impl Supervisor {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            crash_strikes: std::cell::Cell::new(0),
+            last_crash_at: std::cell::Cell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &self.data_dir.join("instances").join(&row.id),
                 self.snapshot.bus().cloned().map(|b| (b, row.id.clone())),
@@ -1266,6 +1309,24 @@ impl Supervisor {
             // the next caretaker resolve must open a fresh session.
             sup.sessions.evict_grain(&id);
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                // Crash-loop accounting: a boot that died young is a
+                // strike; anything longer-lived clears the count (a normal
+                // hibernation or a healthy grain's eventual stop).
+                if s.started_at.elapsed() < CRASH_LOOP_MIN_UPTIME
+                    && exit.map(|st| !st.success()).unwrap_or(true)
+                {
+                    s.crash_strikes.set(s.crash_strikes.get() + 1);
+                    s.last_crash_at.set(Some(std::time::Instant::now()));
+                    if s.crash_strikes.get() == CRASH_LOOP_THRESHOLD {
+                        s.log.marker(&format!(
+                            "crash loop detected ({} short-lived boots); pausing restarts for {}s",
+                            CRASH_LOOP_THRESHOLD,
+                            CRASH_LOOP_COOLDOWN.as_secs()
+                        ));
+                    }
+                } else {
+                    s.crash_strikes.set(0);
+                }
                 *s.last_exit.borrow_mut() = exit;
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
@@ -3565,6 +3626,8 @@ mod tests {
             signal_inner: std::cell::Cell::new(false),
             runsc_stop: RefCell::new(None),
             last_exit: RefCell::new(None),
+            crash_strikes: std::cell::Cell::new(0),
+            last_crash_at: std::cell::Cell::new(None),
             log: Rc::new(crate::grain_log::GrainLog::open(
                 &std::env::temp_dir().join(format!("darude-suptest-{}", uuid::Uuid::new_v4())),
                 None,
