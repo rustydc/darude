@@ -74,6 +74,7 @@ public final class DarudeServerMain {
         // serve(url).with(clazz) AND bind(clazz).in(Singleton.class)
         // itself, inside the child injector where the deps resolve.
         bind(DarudeAuthFilter.class).in(Singleton.class);
+        bind(DarudeAvatarFilter.class).in(Singleton.class);
 
         // Guice 3 has TypeListener, not Guice 4's ProvisionListener.
         // The TypeListener fires once per matching type; the inner
@@ -94,13 +95,19 @@ public final class DarudeServerMain {
               public void afterInjection(I instance) {
                 ServerRpcProvider server = (ServerRpcProvider) instance;
                 server.addFilter("/*", DarudeAuthFilter.class);
+                // Platform-served avatars: shadow Wave's AWT initials
+                // servlet with a redirect to /_darude/avatar/by-handle/
+                // (see DarudeAvatarFilter). The filter never calls
+                // chain.doFilter, so InitialsAvatarsServlet — and the
+                // JVM font stack it needs — is never exercised.
+                server.addFilter("/iniavatars/*", DarudeAvatarFilter.class);
                 // Internal mutation endpoint for wave.v1 — see
                 // DarudeWaveServlet. Proxy-side blocking of /_darude/*
                 // (in platformd-rs/crates/platformd/src/http.rs) keeps
                 // external requests out; the servlet additionally
                 // refuses non-loopback remote addrs as a second seal.
                 server.addServlet("/_darude/wave/*", DarudeWaveServlet.class);
-                System.out.println("darude: registered DarudeAuthFilter on /* and DarudeWaveServlet on /_darude/wave/*");
+                System.out.println("darude: registered DarudeAuthFilter on /*, DarudeAvatarFilter on /iniavatars/* and DarudeWaveServlet on /_darude/wave/*");
               }
             });
           }
