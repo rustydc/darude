@@ -128,6 +128,11 @@ struct Message {
     /// for providers that don't report one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     model: String,
+    /// Millisecond timestamp stamped at creation, 0 for rows stored
+    /// before this field existed. Display-only (the message header's
+    /// time in the UI); never sent to the model.
+    #[serde(rename = "createdAt", default)]
+    created_at: u64,
 }
 
 impl Message {
@@ -139,7 +144,7 @@ impl Message {
         m
     }
 
-    /// A plain text message with no attachments.
+    /// A plain text message with no attachments, stamped with now.
     fn text(role: &str, content: impl Into<String>, author: &str, author_id: &str) -> Self {
         Message {
             role: role.into(),
@@ -148,6 +153,7 @@ impl Message {
             author: author.into(),
             author_id: author_id.into(),
             model: String::new(),
+            created_at: now_millis() as u64,
         }
     }
 }
@@ -394,7 +400,7 @@ impl AppCtx {
     fn broadcast_message(&self, conv_id: &str, origin_client: &str, m: &Message, idx: usize) {
         let data = serde_json::json!({
             "role": m.role, "author": m.author, "authorId": m.author_id, "content": m.content,
-            "model": m.model, "idx": idx,
+            "model": m.model, "idx": idx, "createdAt": m.created_at,
         });
         self.broadcast(conv_id, origin_client, "message", &data.to_string());
     }
@@ -956,6 +962,7 @@ impl AppCtx {
             author: m.author.clone(),
             author_id: m.author_id.clone(),
             model: m.model.clone(),
+            created_at: m.created_at,
         }));
         out
     }
@@ -2684,6 +2691,7 @@ async fn handle(
                     author: u.display_name.clone(),
                     author_id: u.user_id.clone(),
                     model: String::new(),
+                    created_at: now_millis() as u64,
                 };
                 let umi = ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg, umi);

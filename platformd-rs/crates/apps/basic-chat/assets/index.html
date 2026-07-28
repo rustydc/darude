@@ -41,19 +41,37 @@
     padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
+  /* The thread reads as ONE continuous white panel (Slack-style):
+     flat message rows, no per-message bubbles, shared side borders,
+     rounded only at the panel's top and bottom. */
+  #log { gap: 0; }
   .msg {
     max-width: 720px; margin: 0 auto; width: 100%;
-    padding: 10px 14px; border-radius: 8px;
-    background: var(--card); border: 1px solid var(--border);
-    white-space: pre-wrap; word-wrap: break-word;
+    padding: 6px 14px;
+    background: var(--card);
+    border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+    display: flex; gap: 10px; align-items: flex-start;
     position: relative; /* anchors the hover copy button */
   }
-  .msg .role { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
-  /* Reply provenance: the model the provider reported actually using
-     (the request often leaves the pick to the router). */
-  .msg .role .model { font-weight: 400; text-transform: none; letter-spacing: 0; opacity: 0.75; }
-  .msg .role .avatar { width: 18px; height: 18px; border-radius: 50%; object-fit: cover; background: var(--border); flex: none; }
-  .msg.user { background: rgba(37, 99, 235, 0.07); border-color: rgba(37, 99, 235, 0.2); }
+  .msg:first-child { border-top: 1px solid var(--border); border-radius: 8px 8px 0 0; padding-top: 12px; }
+  .msg:last-child { border-bottom: 1px solid var(--border); border-radius: 0 0 8px 8px; padding-bottom: 12px; }
+  .msg:hover { background: color-mix(in srgb, var(--card) 96%, var(--fg)); }
+  /* Left column: the author's avatar (Slack-style rounded square),
+     or a placeholder block when there's no image to show. */
+  .msg .avatar {
+    width: 36px; height: 36px; border-radius: 6px; object-fit: cover;
+    background: var(--border); flex: none; margin-top: 2px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; overflow: hidden;
+  }
+  .msg .mbody { flex: 1; min-width: 0; white-space: pre-wrap; word-wrap: break-word; }
+  /* Header line: bold name, then time, then reply provenance (the
+     model the provider reported actually using — the request often
+     leaves the pick to the router). */
+  .msg .mhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 1px; white-space: normal; }
+  .msg .mhead .name { font-weight: 700; }
+  .msg .mhead .time { color: var(--muted); font-size: 11px; }
+  .msg .mhead .model { color: var(--muted); font-size: 11px; opacity: 0.85; }
   /* Markdown-rendered message bodies (assistant turns). The parser
      owns paragraph/line breaks, so undo the .msg pre-wrap. */
   .msg .md { white-space: normal; }
@@ -121,6 +139,7 @@
     header { padding: 8px 10px; padding-top: calc(8px + env(safe-area-inset-top)); gap: 8px; }
     header #who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
     main { padding: 12px 10px; }
+    .msg .avatar { width: 28px; height: 28px; font-size: 14px; }
     footer { padding: 8px 10px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
     /* 16px stops mobile browsers auto-zooming the focused composer. */
     textarea, #settings textarea { font-size: 16px; }
@@ -437,14 +456,15 @@
     }
   }
 
-  // The label shown above a message: a user message is attributed to
-  // its author's display name (this is a shared, multi-user chat);
-  // system keeps its role; assistant wears the agent's name when the
-  // grain is embodied ("acts as").
+  // The name shown on a message's header line: a user message is
+  // attributed to its author's display name (this is a shared,
+  // multi-user chat); system keeps its role; assistant wears the
+  // agent's name when the grain is embodied ("acts as"). Bare role
+  // fallbacks are capitalized for the Slack-style header.
   function roleLabel(role, author) {
-    if (role === "user") return author || "user";
+    if (role === "user") return author || "User";
     if (role === "assistant" && actsAsName) return actsAsName;
-    return role;
+    return role.charAt(0).toUpperCase() + role.slice(1);
   }
 
   async function refreshLog() {
@@ -461,7 +481,7 @@
     log.innerHTML = "";
     c.messages.forEach((m, i) => {
       const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model);
+      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt);
       div.dataset.idx = i;
       let sawText = false;
       for (const s of steps) {
@@ -580,7 +600,7 @@
     if (msgEl._lastSeg !== "tools") {
       const row = document.createElement("div");
       row.className = "tools";
-      msgEl.appendChild(row);
+      msgEl._body.appendChild(row);
       msgEl._curTools = row;
       msgEl._lastSeg = "tools";
     }
@@ -596,7 +616,7 @@
     if (msgEl._lastSeg === "tools") {
       const seg = document.createElement("div");
       seg._raw = "";
-      msgEl.appendChild(seg);
+      msgEl._body.appendChild(seg);
       msgEl._textEl = seg;
       msgEl._lastSeg = "text";
     }
@@ -677,7 +697,7 @@
   // it itself, or got an earlier delivery — skips the duplicate.
   function appendLiveMessage(m) {
     if (m.idx != null && log.querySelector(`.msg[data-idx="${m.idx}"]`)) return;
-    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model);
+    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt);
     if (m.idx != null) el.dataset.idx = m.idx;
     log.appendChild(el);
     log.scrollTop = log.scrollHeight;
@@ -721,13 +741,14 @@
     el.appendChild(btn);
   }
 
-  // A message's raw (markdown-source) text: its text segments in
-  // order, skipping the role line, tool badge rows, and attachments.
+  // A message's raw (markdown-source) text: its body's text segments
+  // in order, skipping the name/time header, tool badge rows, and
+  // attachments.
   function msgRawText(div) {
     let out = "";
-    for (const ch of div.children) {
-      if (ch.classList.contains("role") || ch.classList.contains("tools") ||
-          ch.classList.contains("atts") || ch.classList.contains("copybtn")) continue;
+    for (const ch of div._body.children) {
+      if (ch.classList.contains("mhead") || ch.classList.contains("tools") ||
+          ch.classList.contains("atts")) continue;
       out += ch._raw != null ? ch._raw : ch.textContent;
     }
     return out;
@@ -737,9 +758,9 @@
   // plain-text segments are escaped with hard breaks preserved.
   function msgHtml(div) {
     let out = "";
-    for (const ch of div.children) {
-      if (ch.classList.contains("role") || ch.classList.contains("tools") ||
-          ch.classList.contains("atts") || ch.classList.contains("copybtn")) continue;
+    for (const ch of div._body.children) {
+      if (ch.classList.contains("mhead") || ch.classList.contains("tools") ||
+          ch.classList.contains("atts")) continue;
       out += ch.classList.contains("md")
         ? ch.innerHTML
         : `<p>${escapeHtml(ch.textContent).replace(/\n/g, "<br>")}</p>`;
@@ -931,52 +952,77 @@
     return wrap;
   }
 
-  function makeMsgEl(role, text, author, authorId, attachments, model) {
+  // A message's time, Slack-style ("3:42 PM"); empty for messages
+  // stored before timestamps existed (createdAt 0/absent).
+  function fmtTime(ms) {
+    if (!ms) return "";
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  // One Slack-style message row: avatar column on the left, then a
+  // body column with a name/time header and the message content.
+  function makeMsgEl(role, text, author, authorId, attachments, model, createdAt) {
     const div = document.createElement("div");
     div.className = "msg " + role;
-    const roleEl = document.createElement("div");
-    roleEl.className = "role";
-    // User messages in this shared thread show the author's avatar served
-    // by the platform at /_darude/avatar/{opaque-id}.webp — the grain never
-    // sees the bytes. The id is the per-instance X-Darude-User-Id we stored
-    // with the message. Falls back to an <img> error → initials handled by
-    // the platform's generated SVG, so there's nothing to do client-side.
+    // Left column. User messages show the author's avatar served by
+    // the platform at /_darude/avatar/{opaque-id}.webp — the grain
+    // never sees the bytes; the id is the per-instance
+    // X-Darude-User-Id stored with the message. Embodied chats put the
+    // agent's face on assistant rows (the by-handle flavor of the same
+    // path; the persona is grain-level, so the CURRENT embodiment is
+    // the right lens even for history). No image → a placeholder block.
+    let avatarUrl = null;
     if (role === "user" && authorId) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.src = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
-      roleEl.appendChild(img);
+      avatarUrl = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
+    } else if (role === "assistant" && actsAs) {
+      avatarUrl = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
     }
-    // Embodied chats put the agent's face on assistant bubbles — the
-    // by-handle flavor of the same platform-served path (the persona is
-    // grain-level, so the CURRENT embodiment is the right lens even for
-    // history). Not embodied → the bare role label, as before.
-    if (role === "assistant" && actsAs) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.src = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
-      roleEl.appendChild(img);
+    let av;
+    if (avatarUrl) {
+      av = document.createElement("img");
+      av.alt = "";
+      av.src = avatarUrl;
+    } else {
+      av = document.createElement("div");
+      const label = roleLabel(role, author);
+      av.textContent = role === "assistant" ? "🤖" : (label[0] || "?").toUpperCase();
     }
+    av.className = "avatar";
+    div.appendChild(av);
+
+    // Body column: header line, then the content segments.
+    const body = document.createElement("div");
+    body.className = "mbody";
+    const head = document.createElement("div");
+    head.className = "mhead";
     const nameEl = document.createElement("span");
+    nameEl.className = "name";
     nameEl.textContent = roleLabel(role, author);
-    roleEl.appendChild(nameEl);
+    head.appendChild(nameEl);
+    const timeEl = document.createElement("span");
+    timeEl.className = "time";
+    if (createdAt) {
+      timeEl.textContent = fmtTime(createdAt);
+      timeEl.title = new Date(createdAt).toLocaleString();
+    }
+    head.appendChild(timeEl);
     // Assistant provenance: which model actually produced this reply
     // (provider-reported; the streaming path fills it in at `done`).
     const modelEl = document.createElement("span");
     modelEl.className = "model";
-    if (role === "assistant" && model) modelEl.textContent = "· " + model;
-    roleEl.appendChild(modelEl);
+    if (role === "assistant" && model) modelEl.textContent = model;
+    head.appendChild(modelEl);
     div._modelEl = modelEl;
-    div.appendChild(roleEl);
+    body.appendChild(head);
     const textEl = document.createElement("div");
     textEl._raw = text;
     renderBody(textEl, role, text);
-    div.appendChild(textEl);
+    body.appendChild(textEl);
     if (attachments && attachments.length) {
-      div.appendChild(attachmentsEl(attachments));
+      body.appendChild(attachmentsEl(attachments));
     }
+    div.appendChild(body);
+    div._body = body;
     div._textEl = textEl;
     div._role = role;
     div._lastSeg = "text";
@@ -1018,7 +1064,7 @@
           try {
             const meta = JSON.parse(data);
             if (meta.model && assistantEl._modelEl) {
-              assistantEl._modelEl.textContent = "· " + meta.model;
+              assistantEl._modelEl.textContent = meta.model;
             }
             // Stamp the streamed message with its persisted index so
             // the completion broadcast (sent to every tab, ours
@@ -1164,8 +1210,8 @@
       // Append the user message + a placeholder assistant message
       // up-front; we'll mutate the assistant message's text in
       // place as SSE chunks arrive.
-      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments));
-      const assistantEl = makeMsgEl("assistant", "");
+      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments, "", Date.now()));
+      const assistantEl = makeMsgEl("assistant", "", "", "", null, "", Date.now());
       log.appendChild(assistantEl);
       log.scrollTop = log.scrollHeight;
       const r = await fetch(`/api/conversations/${conversationId}/send`, {
