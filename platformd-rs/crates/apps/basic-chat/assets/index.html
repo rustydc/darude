@@ -65,6 +65,28 @@
      leaves the pick to the router). */
   .msg .mhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 1px; white-space: normal; }
   .msg .mhead .name { font-weight: 700; }
+  /* Name colors: the assistant wears a fixed violet; each user gets a
+     stable color hashed from their user id (see nameColorClass), so
+     collaborators are tellable apart at a glance. Hues are re-tuned
+     for dark mode below. */
+  .mhead .name.nc-ai { color: #7c3aed; }
+  .mhead .name.nc0 { color: #b91c1c; }
+  .mhead .name.nc1 { color: #c2410c; }
+  .mhead .name.nc2 { color: #4d7c0f; }
+  .mhead .name.nc3 { color: #047857; }
+  .mhead .name.nc4 { color: #0e7490; }
+  .mhead .name.nc5 { color: #1d4ed8; }
+  .mhead .name.nc6 { color: #be185d; }
+  @media (prefers-color-scheme: dark) {
+    .mhead .name.nc-ai { color: #a78bfa; }
+    .mhead .name.nc0 { color: #f87171; }
+    .mhead .name.nc1 { color: #fb923c; }
+    .mhead .name.nc2 { color: #a3e635; }
+    .mhead .name.nc3 { color: #34d399; }
+    .mhead .name.nc4 { color: #22d3ee; }
+    .mhead .name.nc5 { color: #60a5fa; }
+    .mhead .name.nc6 { color: #f472b6; }
+  }
   .msg .mhead .time { color: var(--muted); font-size: 11px; }
   .msg .mhead .model { color: var(--muted); font-size: 11px; opacity: 0.85; }
   /* Markdown-rendered message bodies (assistant turns). The parser
@@ -959,6 +981,19 @@
     return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   }
 
+  // The color class for a message's name header: fixed violet for the
+  // assistant, else one of 7 hues hashed from the author's stable user
+  // id (falling back to the display name), so each collaborator keeps
+  // one color everywhere — including across reloads and tabs.
+  function nameColorClass(role, authorId, author) {
+    if (role === "assistant") return "nc-ai";
+    if (role !== "user") return "";
+    const key = authorId || author || "user";
+    let h = 0;
+    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return "nc" + (h % 7);
+  }
+
   // An agent turn's duration, compact: "0.8s", "23s", "1m 23s".
   function fmtDur(ms) {
     const s = ms / 1000;
@@ -1008,6 +1043,8 @@
     head.className = "mhead";
     const nameEl = document.createElement("span");
     nameEl.className = "name";
+    const nc = nameColorClass(role, authorId, author);
+    if (nc) nameEl.classList.add(nc);
     nameEl.textContent = roleLabel(role, author);
     head.appendChild(nameEl);
     const timeEl = document.createElement("span");
