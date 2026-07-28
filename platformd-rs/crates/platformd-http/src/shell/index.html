@@ -40,6 +40,10 @@
   .grain-menu button { border: none; background: none; text-align: left; padding: 6px 10px; border-radius: 4px; width: 100%; font-size: 13px; }
   .grain-menu button:hover { background: var(--bg); }
   .grain-menu button.danger { color: var(--danger); }
+  /* Right-click variant of .grain-menu: anchored to the pointer, not a
+     wrapper — used by the sidebar grain rows. */
+  .grain-menu.ctx-menu { position: fixed; right: auto; min-width: 160px; max-width: 240px; z-index: 100; }
+  .grain-menu.ctx-menu button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #layout { display: flex; flex: 1; min-height: 0; }
   #sidebar { flex: none; width: 230px; border-right: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; min-height: 0; }
   .sidebar-logo { flex: none; display: block; font-size: 15px; font-weight: 700; padding: 13px 16px; color: var(--fg); text-decoration: none; cursor: pointer; border-bottom: 1px solid var(--border); }
@@ -72,6 +76,34 @@
   /* App (cluster) header over a nested list of grains. The shared caret
      slot — a real caret on headers, an empty span on leaves — keeps
      dots/labels aligned across both at the same depth. */
+  /* Named shelves: a collapsible section per shelf, styled like the
+     grain list, plus a quiet "+ new shelf" affordance. */
+  .shelf-head { display: flex; align-items: center; gap: 6px; }
+  .shelf-head .caret { flex: none; width: 10px; font-size: 9px; text-align: center; cursor: pointer; }
+  .shelf-head .shelf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shelf-head .shelf-owner { flex: none; text-transform: none; letter-spacing: 0; color: var(--subtle); }
+  .shelf-head .shelf-gear { flex: none; border: none; background: none; padding: 0 2px; font-size: 12px; color: var(--muted); cursor: pointer; visibility: hidden; }
+  .shelf-head:hover .shelf-gear { visibility: visible; }
+  .shelf-head .shelf-gear:hover { color: var(--accent); }
+  .shelf-items { list-style: none; margin: 4px 0 0; padding: 0; }
+  .shelf-items a { display: flex; align-items: center; gap: 6px; padding: 6px 16px; color: var(--fg); text-decoration: none; cursor: pointer; font-size: 13px; }
+  .shelf-items a:hover { background: var(--bg); }
+  .shelf-items a.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); font-weight: 600; box-shadow: inset 2px 0 0 var(--accent); }
+  .shelf-items .caret { flex: none; width: 10px; }
+  .shelf-items .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
+  .shelf-items .dot.ready, .shelf-items .dot.alive { background: var(--ok); }
+  .shelf-items .grain-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .shelf-items .empty { padding: 4px 16px 6px 26px; color: var(--subtle); font-size: 12px; }
+  .shelf-new { padding: 4px 16px; }
+  .shelf-new a { color: var(--subtle); font-size: 12px; cursor: pointer; }
+  .shelf-new a:hover { color: var(--accent); }
+  /* Shelf manage dialog */
+  .shelf-dlg-items { list-style: none; margin: 4px 0 8px; padding: 0; }
+  .shelf-dlg-items li { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; }
+  .shelf-dlg-items .shelf-dlg-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shelf-inline { border: none; background: none; color: var(--accent); font-size: 12px; padding: 0 4px; cursor: pointer; }
+  .shelf-inline.danger { color: var(--danger); }
+  .shelf-editcb { display: flex; align-items: center; gap: 4px; font-size: 13px; flex: none; }
   .app-head { display: flex; align-items: center; gap: 6px; padding: 6px 16px; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg); }
   .app-head:hover { background: var(--bg); }
   .app-head.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }

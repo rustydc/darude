@@ -104,6 +104,16 @@ pub fn list_instances_for_user(
             out.push(instance_id);
         }
     }
+    // Shelf-mediated: grains reachable through shelves the user holds
+    // (live shelf cap ∧ live item ∧ live authority — the same
+    // conjunction check_app_access_full walks). Folded in BEFORE the
+    // descendant pass so grains a shelf-shared grain spawned surface
+    // too, exactly as they would under a direct share.
+    for id in crate::shelves::shelf_instances_for_user(broker, db, user_id)? {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
     // Descendants of what the user holds: spawned grains are
     // grain-held (no user row), so surface them by the same rule
     // check_app_access_full derives access from — an instance is
@@ -216,6 +226,25 @@ pub fn check_app_access_full(
                 rights_json,
                 display_tag,
                 cap_id: Some(cap_id),
+            }));
+        }
+        // Shelf leg — the third grant source (docs/shelves.md): a live
+        // shelf cap the user holds ∧ a live item for this instance ∧
+        // the item's authority cap alive. Evaluated per request like
+        // everything else here, so unsharing the shelf, removing the
+        // item, or the adder losing their own grant all converge on
+        // the next request. Checked per ancestor level so a shelf
+        // containing a grain also reaches what that grain spawned —
+        // the same one rule as direct grants. cap_id is the USER'S
+        // shelf cap: onward delegation chains under their shelf
+        // access and severs with it.
+        if let Some((rights, shelf_cap_id)) =
+            crate::shelves::shelf_mediated_grant(broker, db, user_id, &cur)?
+        {
+            return Ok(Some(AccessGrant {
+                rights_json: serde_json::to_string(&rights).unwrap_or_else(|_| "[]".into()),
+                display_tag: None,
+                cap_id: Some(shelf_cap_id),
             }));
         }
         match instance_parent(db, &cur)? {
@@ -514,6 +543,186 @@ mod tests {
         // stops at it in both directions of use.
         assert!(check_app_access_full(&broker, &db, "alice", "grandchild").unwrap().is_none());
         assert_eq!(list_instances_for_user(&broker, &db, "alice").unwrap(), vec!["inst"]);
+    }
+
+    // --- shelf-mediated access --------------------------------------
+    // The third grant source: live shelf cap ∧ live item ∧ live
+    // authority, evaluated per request. These pin every revocation
+    // path and the attenuation intersection.
+
+    fn seed_user(db: &Db, id: &str) {
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'user', ?1, 0)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO users (id, handle, display_name, is_admin, created_at)
+                 VALUES (?1, ?1, ?1, 0, 0)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        });
+    }
+
+    fn user_row(db: &Db, id: &str) -> crate::users::UserRow {
+        crate::users::get_user_by_id(db, id).unwrap().unwrap()
+    }
+
+    /// Owner alice, a shelf with `inst` on it, shared view-only to
+    /// carol. Returns (shelf, carol's share cap id, item id).
+    fn shelf_fixture(broker: &Broker, db: &Db) -> (crate::shelves::ShelfRow, String, String) {
+        seed_user(db, "carol");
+        set_owner(broker, "inst", "alice", &["read".into(), "write".into(), "owner".into()])
+            .unwrap();
+        let alice = user_row(db, "alice");
+        let carol = user_row(db, "carol");
+        let shelf = crate::shelves::create_shelf(broker, db, &alice, "team").unwrap();
+        let item =
+            crate::shelves::add_item(broker, db, &alice, &shelf.id, "inst", None, None).unwrap();
+        let share_cap = crate::shelves::share_shelf(
+            broker,
+            db,
+            &alice,
+            &shelf.id,
+            &carol,
+            &["view".into()],
+        )
+        .unwrap();
+        (shelf, share_cap, item.id)
+    }
+
+    #[test]
+    fn shelf_grants_access_without_a_direct_cap() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (shelf, share_cap, _) = shelf_fixture(&broker, &db);
+        let g = check_app_access_full(&broker, &db, "carol", "inst").unwrap().unwrap();
+        // Owner never conducts through a shelf; read/write do.
+        assert_eq!(g.rights_json, "[\"read\",\"write\"]");
+        // Onward delegation chains under carol's SHELF cap.
+        assert_eq!(g.cap_id.as_deref(), Some(share_cap.as_str()));
+        // And the grain shows up in her instance list + home projection.
+        assert_eq!(list_instances_for_user(&broker, &db, "carol").unwrap(), vec!["inst"]);
+        let _ = shelf;
+    }
+
+    #[test]
+    fn unsharing_the_shelf_revokes_on_next_check() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (_, share_cap, _) = shelf_fixture(&broker, &db);
+        broker.sever(&share_cap, "unshared").unwrap();
+        assert!(check_app_access_full(&broker, &db, "carol", "inst").unwrap().is_none());
+        assert!(list_instances_for_user(&broker, &db, "carol").unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_the_item_revokes_for_all_holders() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (shelf, _, item_id) = shelf_fixture(&broker, &db);
+        assert!(crate::shelves::remove_item(&db, &shelf.id, &item_id).unwrap());
+        assert!(check_app_access_full(&broker, &db, "carol", "inst").unwrap().is_none());
+    }
+
+    #[test]
+    fn severing_the_adders_authority_kills_the_item() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (_, _, _) = shelf_fixture(&broker, &db);
+        // Reassigning ownership severs alice's owner cap — the item's
+        // authority — so the shelf stops conducting even though the
+        // shelf share itself is untouched.
+        set_owner(&broker, "inst", "bob", &["owner".into()]).unwrap();
+        assert!(check_app_access_full(&broker, &db, "carol", "inst").unwrap().is_none());
+    }
+
+    #[test]
+    fn suspending_the_curator_kills_the_shelf() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (_, _, _) = shelf_fixture(&broker, &db);
+        let alice_root = crate::users::ensure_user_root_cap(&db, "alice").unwrap();
+        broker.sever(&alice_root, "account suspended").unwrap();
+        // Both legs die at once (owner cap AND authority cap chain
+        // under alice's root); either alone would deny.
+        assert!(check_app_access_full(&broker, &db, "carol", "inst").unwrap().is_none());
+    }
+
+    #[test]
+    fn shelf_reaches_spawned_descendants() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "child", "inst");
+        let (_, _, _) = shelf_fixture(&broker, &db);
+        let g = check_app_access_full(&broker, &db, "carol", "child").unwrap().unwrap();
+        assert_eq!(g.rights_json, "[\"read\",\"write\"]");
+        assert_eq!(
+            list_instances_for_user(&broker, &db, "carol").unwrap(),
+            vec!["inst", "child"],
+            "descendant pass runs after the shelf fold"
+        );
+    }
+
+    #[test]
+    fn direct_grant_beats_shelf_grant() {
+        let (broker, db) = fresh();
+        seed(&db);
+        let (_, _, _) = shelf_fixture(&broker, &db);
+        // Carol also gets a direct (narrower) share; the direct cap
+        // wins — its rights and its cap_id.
+        let direct = share(&broker, "carol", "inst", None);
+        let g = check_app_access_full(&broker, &db, "carol", "inst").unwrap().unwrap();
+        assert_eq!(g.cap_id.as_deref(), Some(direct.as_str()));
+        assert_eq!(g.rights_json, "[\"edit\"]");
+    }
+
+    #[test]
+    fn item_rights_intersect_authority_live() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_user(&db, "carol");
+        set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
+        // dave holds read+write via a share and curates his own shelf.
+        seed_user(&db, "dave");
+        let dave_cap = broker
+            .grant_capability(&GrantParams {
+                subject_id: "dave".into(),
+                object_id: "inst".into(),
+                rights: vec!["read".into(), "write".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let dave = user_row(&db, "dave");
+        let carol = user_row(&db, "carol");
+        let shelf = crate::shelves::create_shelf(&broker, &db, &dave, "mine").unwrap();
+        crate::shelves::add_item(&broker, &db, &dave, &shelf.id, "inst", None, None).unwrap();
+        crate::shelves::share_shelf(&broker, &db, &dave, &shelf.id, &carol, &["view".into()])
+            .unwrap();
+        assert_eq!(
+            check_app_access_full(&broker, &db, "carol", "inst").unwrap().unwrap().rights_json,
+            "[\"read\",\"write\"]"
+        );
+        // Attenuate dave's own grant in place: the shelf narrows with
+        // it on the very next check — no propagation step.
+        db.with(|c| {
+            c.execute(
+                "UPDATE capabilities SET rights_json = '[\"read\"]' WHERE id = ?1",
+                rusqlite::params![dave_cap],
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            check_app_access_full(&broker, &db, "carol", "inst").unwrap().unwrap().rights_json,
+            "[\"read\"]"
+        );
     }
 
     #[test]

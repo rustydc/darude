@@ -10,7 +10,7 @@
 // `crate::auth::…`, `darude_platformd_lib::users::…`, etc. keep resolving
 // unchanged in this crate, the binary, and the integration tests.
 pub use darude_platformd_foundation::{
-    auth, egress, handoff, manifest, owners, share_links, users,
+    auth, egress, handoff, manifest, owners, share_links, shelves, users,
 };
 
 pub mod backup;
