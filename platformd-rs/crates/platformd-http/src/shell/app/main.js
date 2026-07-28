@@ -12,6 +12,8 @@ import {
   loadUsers,
   getJson,
   post,
+  send,
+  del,
   confirmDeleteInstance,
   short,
   uploadAvatar,
@@ -121,6 +123,8 @@ function App() {
   const [grains, setGrains] = useState([]); // all live grains for the sidebar forest
   const [apps, setApps] = useState([]); // installed packages (dashboard tabs)
   const [shelf, setShelf] = useState([]); // /api/shelf entries: home order, labels, hidden, factories
+  const [namedShelves, setNamedShelves] = useState([]); // /api/shelves: curated, shareable collections
+  const [shelfManage, setShelfManage] = useState(null); // shelf id whose manage dialog is open
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
   const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
@@ -174,6 +178,13 @@ function App() {
       setShelf(sh.entries || []);
     } catch {
       /* keep last good shelf */
+    }
+    try {
+      // Named shelves: curated collections, owned or shared to me.
+      const ns = await getJson("/api/shelves");
+      setNamedShelves(ns.shelves || []);
+    } catch {
+      /* keep last good list */
     }
   }
 
@@ -300,6 +311,33 @@ function App() {
     return true;
   }
 
+  async function createShelf() {
+    const name = prompt("New shelf name:");
+    if (!name || !name.trim()) return;
+    const r = await post("/api/shelves", { name: name.trim() });
+    if (!r.ok) {
+      alert(r.data.error || "create failed");
+      return;
+    }
+    await refreshLists();
+  }
+
+  // Adding a grain to a shelf shares it with every holder — say so
+  // before the row lands, not after.
+  async function addToShelf(s, inst) {
+    const others = (s.shares || []).length;
+    const warn = others
+      ? ` The ${others === 1 ? "person" : `${others} people`} this shelf is shared with will gain access to it.`
+      : " Anyone this shelf is shared with will gain access to it.";
+    if (!confirm(`Add "${inst.name}" to shelf "${s.name}"?${warn}`)) return;
+    const r = await post(`/api/shelves/${s.id}/items`, { instanceId: inst.id });
+    if (!r.ok) {
+      alert(r.data.error || "add failed");
+      return;
+    }
+    await refreshLists();
+  }
+
   async function grainAction(path, method = "POST") {
     if (!currentGrain) return;
     await fetch(`/api/instances/${currentGrain.id}${path}`, { method });
@@ -421,6 +459,7 @@ function App() {
         launching=${launching}
         apps=${apps}
         shelf=${shelf}
+        namedShelves=${namedShelves}
         currentId=${route.type === "grain" ? route.id : null}
         onOpen=${(i) => {
           closeNav();
@@ -435,6 +474,11 @@ function App() {
           closeNav();
           goHome();
         }}
+        onCreateShelf=${createShelf}
+        onManageShelf=${(s) => {
+          setPaused(true);
+          setShelfManage(s.id);
+        }}
         setPaused=${setPaused}
       />
       ${navOpen ? html`<div id="nav-backdrop" onClick=${closeNav} />` : null}
@@ -444,9 +488,11 @@ function App() {
           onMe=${setMe}
           onNav=${() => setNavOpen((o) => !o)}
           grain=${route.type === "grain" ? currentGrain : null}
+          shelves=${namedShelves}
           onHome=${goHome}
           onRename=${rename}
           onShare=${() => currentGrain && openShare(currentGrain.id, currentGrain.name)}
+          onAddToShelf=${addToShelf}
           onRestart=${() => grainAction("/restart")}
           onStop=${() => grainAction("/stop")}
           onDelete=${deleteGrain}
@@ -480,6 +526,14 @@ function App() {
         setLaunchDialog(null);
         doLaunch(pkg, bindings, config);
       }}
+    />
+    <${ShelfDialog}
+      shelf=${namedShelves.find((s) => s.id === shelfManage) || null}
+      onClose=${() => {
+        setPaused(false);
+        setShelfManage(null);
+      }}
+      onChanged=${refreshLists}
     />
   <//>`;
 }
@@ -591,7 +645,7 @@ function buildForest(grains, shelfIdx) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, open, grains, launching, apps, shelf, currentId, onOpen, onRename, onLaunch, onHome, setPaused }) {
+function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, setPaused }) {
   // The shelf is the home surface: it orders the grain forest, hides
   // what the user hid, relabels what they relabeled, and lists the
   // factories the launch policy grants them. `grains` (the live
@@ -646,6 +700,17 @@ function Sidebar({ me, open, grains, launching, apps, shelf, currentId, onOpen, 
               ),
             ]}
       </ul>
+      ${(namedShelves || []).map(
+        (s) => html`<${ShelfSection}
+          key=${s.id}
+          shelf=${s}
+          grains=${grains}
+          currentId=${currentId}
+          onOpen=${onOpen}
+          onManage=${onManageShelf}
+        />`,
+      )}
+      <div class="shelf-new"><a onClick=${onCreateShelf}>+ new shelf</a></div>
       <div class="sidebar-head">apps</div>
       <ul id="app-list">
         ${factories.length === 0
@@ -656,6 +721,221 @@ function Sidebar({ me, open, grains, launching, apps, shelf, currentId, onOpen, 
       </ul>
     </div>
   </aside>`;
+}
+
+// One named shelf in the sidebar: a collapsible section of labeled
+// items. Items open like any grain — a shelf-shared grain is in the
+// holder's instances list (the shelf leg of the access walk), so the
+// row from `grains` supplies live status; the item supplies the label
+// (edge names: the shelf's label, not "the" grain name).
+function ShelfSection({ shelf, grains, currentId, onOpen, onManage }) {
+  const [open, setOpen] = useState(true);
+  const items = shelf.items || [];
+  return html`<div class="shelf-section">
+    <div class="sidebar-head shelf-head">
+      <span class="caret" onClick=${() => setOpen(!open)}>${open ? "▾" : "▸"}</span>
+      <span class="shelf-name" title=${shelf.name}>${shelf.name}</span>
+      ${shelf.role !== "owner" && shelf.ownerHandle
+        ? html`<span class="shelf-owner" title=${`shared by @${shelf.ownerHandle}`}>@${shelf.ownerHandle}</span>`
+        : null}
+      <button class="shelf-gear" title="manage shelf" onClick=${() => onManage(shelf)}>⚙</button>
+    </div>
+    ${open
+      ? html`<ul class="shelf-items">
+          ${items.length === 0
+            ? html`<li class="empty">empty — use a grain's menu to add it</li>`
+            : items.map((it) => {
+                const inst = grains.find((g) => g.id === it.instanceId);
+                const status = (inst && inst.status) || it.status || "stopped";
+                return html`<li key=${it.id}>
+                  <a
+                    class=${it.instanceId === currentId ? "active" : ""}
+                    title=${it.label}
+                    onClick=${(e) => {
+                      e.preventDefault();
+                      onOpen(
+                        inst || {
+                          id: it.instanceId,
+                          name: it.label,
+                          route_url: it.routeUrl,
+                          route_path: it.routePath,
+                          status,
+                        },
+                      );
+                    }}
+                  >
+                    <span class="caret"></span>
+                    <span class=${"dot " + status}></span>
+                    <${AppIcon} instanceId=${it.instanceId} size=${14} />
+                    <span class="grain-name">${it.label}</span>
+                  </a>
+                </li>`;
+              })}
+        </ul>`
+      : null}
+  </div>`;
+}
+
+// Manage dialog for one named shelf: rename (owner), relabel/remove
+// items (edit), share by handle (view/edit), revoke shares (owner),
+// delete (owner). The share form is loud about what edit means —
+// adding a grain to a shared shelf grants it to every holder.
+function ShelfDialog({ shelf, onClose, onChanged }) {
+  const ref = useRef(null);
+  const [shareHandle, setShareHandle] = useState("");
+  const [shareEdit, setShareEdit] = useState(false);
+  const [msg, setMsg] = useState("");
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (shelf && !d.open) {
+      setShareHandle("");
+      setShareEdit(false);
+      setMsg("");
+      d.showModal();
+    } else if (!shelf && d.open) {
+      d.close();
+    }
+  }, [shelf && shelf.id]);
+  const isOwner = shelf && shelf.role === "owner";
+  const canEdit = shelf && (shelf.role === "owner" || shelf.role === "edit");
+
+  async function run(p, failMsg) {
+    const r = await p;
+    if (!r.ok) {
+      alert((r.data && r.data.error) || failMsg);
+      return false;
+    }
+    onChanged && onChanged();
+    return true;
+  }
+
+  async function renameShelf() {
+    const name = prompt("Shelf name:", shelf.name);
+    if (!name || !name.trim() || name.trim() === shelf.name) return;
+    await run(send("PATCH", `/api/shelves/${shelf.id}`, { name: name.trim() }), "rename failed");
+  }
+  async function deleteShelf() {
+    const n = (shelf.shares || []).length;
+    if (
+      !confirm(
+        `Delete shelf "${shelf.name}"?` +
+          (n ? ` The ${n === 1 ? "person" : `${n} people`} it is shared with lose access to its grains.` : ""),
+      )
+    )
+      return;
+    if (await run(del(`/api/shelves/${shelf.id}`), "delete failed")) onClose();
+  }
+  async function relabel(it) {
+    const label = prompt("Label on this shelf:", it.label);
+    if (!label || !label.trim() || label.trim() === it.label) return;
+    await run(
+      send("PATCH", `/api/shelves/${shelf.id}/items/${it.id}`, { label: label.trim() }),
+      "relabel failed",
+    );
+  }
+  async function removeItem(it) {
+    if (!confirm(`Remove "${it.label}" from this shelf? Everyone holding the shelf loses access to it.`))
+      return;
+    await run(del(`/api/shelves/${shelf.id}/items/${it.id}`), "remove failed");
+  }
+  async function share() {
+    if (!shareHandle.trim()) return;
+    const rights = shareEdit ? ["view", "edit"] : ["view"];
+    if (
+      shareEdit &&
+      !confirm(
+        `Give @${shareHandle.trim()} edit on "${shelf.name}"? Editors can add grains, which shares those grains with everyone on the shelf.`,
+      )
+    )
+      return;
+    if (
+      await run(
+        post(`/api/shelves/${shelf.id}/share`, { handle: shareHandle.trim(), rights }),
+        "share failed",
+      )
+    ) {
+      setMsg(`shared with @${shareHandle.trim()}`);
+      setShareHandle("");
+      setShareEdit(false);
+    }
+  }
+  async function revoke(s) {
+    if (!confirm(`Revoke @${s.handle || s.userId}'s access to this shelf?`)) return;
+    await run(del(`/api/shelves/${shelf.id}/shares/${s.capId}`), "revoke failed");
+  }
+
+  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
+    ${shelf
+      ? html`
+          <h3>
+            ${shelf.name}
+            ${isOwner ? html` <button class="shelf-inline" onClick=${renameShelf}>rename</button>` : null}
+          </h3>
+          <p class="status">
+            ${shelf.role === "owner"
+              ? "Your shelf. Grains on it are shared with everyone you share the shelf with."
+              : `Shared by @${shelf.ownerHandle || "?"} — you can ${
+                  canEdit ? "open, add and remove grains" : "open its grains"
+                }.`}
+          </p>
+          <h4>grains</h4>
+          ${(shelf.items || []).length === 0
+            ? html`<p class="status">Empty. Open a grain and use its ☰ menu → “add to shelf”.</p>`
+            : html`<ul class="shelf-dlg-items">
+                ${shelf.items.map(
+                  (it) => html`<li key=${it.id}>
+                    <span class="shelf-dlg-label" title=${it.instanceName || it.instanceId}>${it.label}</span>
+                    <span class="status">${(it.rights || []).join(", ") || "no rights"}</span>
+                    ${canEdit
+                      ? html`
+                          <button class="shelf-inline" onClick=${() => relabel(it)}>relabel</button>
+                          <button class="shelf-inline danger" onClick=${() => removeItem(it)}>remove</button>
+                        `
+                      : null}
+                  </li>`,
+                )}
+              </ul>`}
+          ${isOwner
+            ? html`
+                <h4>sharing</h4>
+                ${(shelf.shares || []).length
+                  ? html`<ul class="shelf-dlg-items">
+                      ${shelf.shares.map(
+                        (s) => html`<li key=${s.capId}>
+                          <span class="shelf-dlg-label">@${s.handle || s.userId}</span>
+                          <span class="status">${(s.rights || []).join(", ")}</span>
+                          <button class="shelf-inline danger" onClick=${() => revoke(s)}>revoke</button>
+                        </li>`,
+                      )}
+                    </ul>`
+                  : html`<p class="status">Not shared with anyone yet.</p>`}
+                <div class="row">
+                  <input
+                    placeholder="handle"
+                    value=${shareHandle}
+                    onInput=${(e) => setShareHandle(e.target.value)}
+                  />
+                  <label class="shelf-editcb">
+                    <input
+                      type="checkbox"
+                      checked=${shareEdit}
+                      onChange=${(e) => setShareEdit(e.target.checked)}
+                    />
+                    can edit
+                  </label>
+                  <button class="primary" onClick=${share}>share</button>
+                </div>
+                ${msg ? html`<p class="status">${msg}</p>` : null}
+              `
+            : null}
+          <div class="row">
+            ${isOwner ? html`<button class="danger" onClick=${deleteShelf}>delete shelf</button>` : null}
+            <button onClick=${onClose}>close</button>
+          </div>
+        `
+      : null}
+  </div></dialog>`;
 }
 
 // One node in the app forest. A node with children renders as an
@@ -860,7 +1140,7 @@ function AppRow({ app, onLaunch }) {
 
 // --- top bar ----------------------------------------------------------
 
-function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, onStop, onDelete, setPaused }) {
+function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, onAddToShelf, onRestart, onStop, onDelete, setPaused }) {
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
   // A grain with no HTTP route (a package's router/providers/tools) now
   // opens too, showing its log. It has no tab to pop out to and nothing
@@ -1019,6 +1299,14 @@ function Topbar({ me, onMe, onNav, grain, onHome, onRename, onShare, onRestart, 
             ${menuOpen
               ? html`<div class="grain-menu">
                   ${routed ? html`<button onClick=${() => runMenu(onShare)}>share</button>` : null}
+                  ${(shelves || [])
+                    .filter((s) => (s.role === "owner" || s.role === "edit")
+                      && !(s.items || []).some((it) => it.instanceId === grain.id))
+                    .map(
+                      (s) => html`<button key=${s.id} onClick=${() => runMenu(() => onAddToShelf(s, grain))}>
+                        add to “${s.name}”
+                      </button>`,
+                    )}
                   <button onClick=${() => runMenu(onRestart)}>restart</button>
                   <button onClick=${() => runMenu(onStop)}>stop</button>
                   <button class="danger" onClick=${() => runMenu(onDelete)}>delete</button>

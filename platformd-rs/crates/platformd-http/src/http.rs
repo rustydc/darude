@@ -1480,6 +1480,426 @@ async fn route_api_shelf_reorder(
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
+// --- named shelves ------------------------------------------------------
+//
+// Distinct from /api/shelf (the derived home): named shelves are
+// explicit platform objects (shelves.rs, migration 0038) — curated,
+// labeled collections that are shareable like grains. Access THROUGH a
+// shelf is evaluated live by the shelf leg of check_app_access_full;
+// these routes only mutate the rows and caps that walk reads.
+
+use darude_platformd_lib::shelves;
+
+/// The caller's live grant on the shelf, or an error response. Admins
+/// pass with no grant for management routes (`admin_ok`) — mirroring
+/// require_instance_manager — but never for item mutation, which needs
+/// a real cap for the items to chain their semantics on.
+fn require_shelf(
+    state: &AppState,
+    user: &UserRow,
+    shelf_id: &str,
+    right: &str,
+    admin_ok: bool,
+) -> Result<(shelves::ShelfRow, Option<shelves::ShelfGrant>), Response> {
+    let Some(shelf) = shelves::get_shelf(&state.db, shelf_id).ok().flatten() else {
+        return Err(err(StatusCode::NOT_FOUND, "no such shelf"));
+    };
+    let grant = shelves::shelf_grant(&state.broker, &state.db, &user.id, shelf_id)
+        .ok()
+        .flatten();
+    match &grant {
+        Some(g) if g.can(right) => Ok((shelf, grant)),
+        _ if admin_ok && user.is_admin => Ok((shelf, grant)),
+        Some(_) => Err(err(StatusCode::FORBIDDEN, format!("shelf grant lacks '{right}'"))),
+        None => Err(err(StatusCode::FORBIDDEN, "no access to shelf")),
+    }
+}
+
+/// One shelf, rendered for its holder: role, live items (with route
+/// info so the sidebar can open them), and — for the owner/admin —
+/// the share list.
+fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant: Option<&shelves::ShelfGrant>) -> serde_json::Value {
+    let role = match grant {
+        Some(g) if g.is_owner => "owner",
+        Some(g) if g.can(shelves::RIGHT_EDIT) => "edit",
+        Some(_) => "view",
+        None => "admin",
+    };
+    let items: Vec<serde_json::Value> = shelves::list_items(&state.db, &shelf.id)
+        .unwrap_or_default()
+        .iter()
+        .filter(|i| shelves::item_is_live(&state.broker, &state.db, i))
+        .map(|i| {
+            let (name, route_host, status): (Option<String>, Option<String>, Option<String>) = state
+                .db
+                .with(|c| {
+                    c.query_row(
+                        "SELECT name, route_host, status FROM app_instances
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        rusqlite::params![i.instance_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok()
+                })
+                .map(|(n, h, s): (String, Option<String>, String)| (Some(n), h, Some(s)))
+                .unwrap_or((None, None, None));
+            serde_json::json!({
+                "id": i.id,
+                "instanceId": i.instance_id,
+                "label": i.label,
+                "rights": shelves::item_effective_rights(&state.broker, i),
+                "instanceName": name,
+                "routePath": format!("/app/{}/", i.instance_id),
+                "routeUrl": route_host.as_ref().map(|h| format!(
+                    "{}://{}.{}/", state.public_scheme, h, state.public_host
+                )),
+                "status": status,
+            })
+        })
+        .collect();
+    let owner_handle = darude_platformd_lib::users::get_user_by_id(&state.db, &shelf.owner_id)
+        .ok()
+        .flatten()
+        .map(|u| u.handle);
+    let shares: Option<Vec<serde_json::Value>> = (role == "owner" || user.is_admin).then(|| {
+        shelves::list_shares(&state.broker, &state.db, &shelf.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(cap_id, subject, rights, _)| {
+                let handle = darude_platformd_lib::users::get_user_by_id(&state.db, &subject)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.handle);
+                serde_json::json!({
+                    "capId": cap_id, "userId": subject, "handle": handle, "rights": rights,
+                })
+            })
+            .collect()
+    });
+    serde_json::json!({
+        "id": shelf.id,
+        "name": shelf.name,
+        "role": role,
+        "ownerId": shelf.owner_id,
+        "ownerHandle": owner_handle,
+        "items": items,
+        "shares": shares,
+    })
+}
+
+/// GET /api/shelves — every named shelf the caller holds a live cap on
+/// (owned and shared alike; the owner cap is a cap like any other).
+async fn route_api_shelves_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let shelf_ids: Vec<String> = state
+        .db
+        .with(|c| -> anyhow::Result<Vec<String>> {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT s.id FROM shelves s
+                   JOIN capabilities cap ON cap.object_id = s.id
+                  WHERE cap.subject_id = ?1 AND cap.revoked_at IS NULL
+                  ORDER BY s.created_at ASC",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for id in shelf_ids {
+        let Some(shelf) = shelves::get_shelf(&state.db, &id).ok().flatten() else { continue };
+        let Some(grant) = shelves::shelf_grant(&state.broker, &state.db, &user.id, &id).ok().flatten()
+        else {
+            continue; // rows exist but every cap is severed
+        };
+        out.push(shelf_view(&state, &user, &shelf, Some(&grant)));
+    }
+    json(StatusCode::OK, serde_json::json!({ "shelves": out }))
+}
+
+#[derive(serde::Deserialize)]
+struct ShelfCreatePayload {
+    name: String,
+}
+
+/// POST /api/shelves — create a named shelf owned by the caller.
+async fn route_api_shelves_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ShelfCreatePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if user.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "anonymous sessions cannot create shelves");
+    }
+    match shelves::create_shelf(&state.broker, &state.db, &user, &body.name) {
+        Ok(shelf) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+            let grant = shelves::shelf_grant(&state.broker, &state.db, &user.id, &shelf.id)
+                .ok()
+                .flatten();
+            json(StatusCode::OK, shelf_view(&state, &user, &shelf, grant.as_ref()))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ShelfRenamePayload {
+    name: String,
+}
+
+/// PATCH /api/shelves/:id — rename (owner or admin).
+async fn route_api_shelves_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(shelf_id): axum::extract::Path<String>,
+    Json(body): Json<ShelfRenamePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (shelf, grant) = match require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // Rename is the owner's (or admin's), not every editor's: an
+    // editor curates items; the shelf's own name is its identity.
+    if !grant.map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may rename a shelf");
+    }
+    if let Err(e) = shelves::rename_shelf(&state.db, &shelf.id, &body.name) {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+/// DELETE /api/shelves/:id — owner or admin. Severs the owner cap, so
+/// every share (and everything holders delegated onward through their
+/// shelf access) cascades.
+async fn route_api_shelves_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(shelf_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (shelf, grant) = match require_shelf(&state, &user, &shelf_id, shelves::RIGHT_VIEW, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may delete a shelf");
+    }
+    if let Err(e) = shelves::delete_shelf(&state.broker, &state.db, &shelf) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfItemAddPayload {
+    instance_id: String,
+    #[serde(default)]
+    label: Option<String>,
+    /// Grain rights the item conveys. Absent → everything the adder
+    /// holds (minus 'owner').
+    #[serde(default)]
+    rights: Option<Vec<String>>,
+}
+
+/// POST /api/shelves/:id/items — add a grain. Requires 'edit' on the
+/// shelf and the caller's own live grant on the grain (which becomes
+/// the item's authority). NOTE the amplification: adding shares the
+/// grain with every holder of the shelf — the UI says so.
+async fn route_api_shelf_items_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(shelf_id): axum::extract::Path<String>,
+    Json(body): Json<ShelfItemAddPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    match shelves::add_item(
+        &state.broker,
+        &state.db,
+        &user,
+        &shelf_id,
+        &body.instance_id,
+        body.label.as_deref(),
+        body.rights.as_deref(),
+    ) {
+        Ok(item) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+            json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "id": item.id,
+                    "label": item.label,
+                    "rights": item.rights,
+                }),
+            )
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ShelfItemPatchPayload {
+    label: String,
+}
+
+/// PATCH /api/shelves/:id/items/:item_id — relabel (edit right).
+async fn route_api_shelf_item_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((shelf_id, item_id)): axum::extract::Path<(String, String)>,
+    Json(body): Json<ShelfItemPatchPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(r) = require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, false) {
+        return r;
+    }
+    if let Err(e) = shelves::relabel_item(&state.db, &shelf_id, &item_id, &body.label) {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+/// DELETE /api/shelves/:id/items/:item_id — remove (edit right).
+/// Revokes for every holder on their next request — the walk simply
+/// stops finding the row.
+async fn route_api_shelf_item_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((shelf_id, item_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(r) = require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, false) {
+        return r;
+    }
+    match shelves::remove_item(&state.db, &shelf_id, &item_id) {
+        Ok(true) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+            json(StatusCode::OK, serde_json::json!({ "ok": true }))
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, "no such item"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfItemsReorderPayload {
+    item_ids: Vec<String>,
+}
+
+/// POST /api/shelves/:id/reorder — persist item order (edit right).
+async fn route_api_shelf_items_reorder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(shelf_id): axum::extract::Path<String>,
+    Json(body): Json<ShelfItemsReorderPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(r) = require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, false) {
+        return r;
+    }
+    if let Err(e) = shelves::reorder_items(&state.db, &shelf_id, &body.item_ids) {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+#[derive(serde::Deserialize)]
+struct ShelfSharePayload {
+    handle: String,
+    /// Subset of ["view", "edit"]; capped to the granter's own rights.
+    rights: Vec<String>,
+}
+
+/// POST /api/shelves/:id/share — share by handle. Anyone with a live
+/// grant can pass it on (the grain-share rule); the new grant chains
+/// under the granter's cap.
+async fn route_api_shelf_share_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(shelf_id): axum::extract::Path<String>,
+    Json(body): Json<ShelfSharePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if shelves::get_shelf(&state.db, &shelf_id).ok().flatten().is_none() {
+        return err(StatusCode::NOT_FOUND, "no such shelf");
+    }
+    let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
+        Ok(Some(u)) => u,
+        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+    };
+    match shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights) {
+        Ok(cap_id) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+            json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
+        }
+        Err(e) => err(StatusCode::FORBIDDEN, e.to_string()),
+    }
+}
+
+/// DELETE /api/shelves/:id/shares/:cap_id — sever one share (owner or
+/// admin). Everything the holder delegated onward through their shelf
+/// access severs with it.
+async fn route_api_shelf_share_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((shelf_id, cap_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (shelf, grant) = match require_shelf(&state, &user, &shelf_id, shelves::RIGHT_VIEW, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may revoke shares");
+    }
+    // The cap must actually be a grant on THIS shelf — no severing
+    // arbitrary caps through this door.
+    let is_ours = state
+        .broker
+        .get_capability(&cap_id)
+        .ok()
+        .flatten()
+        .map(|c| c.object_id == shelf.id)
+        .unwrap_or(false);
+    if !is_ours {
+        return err(StatusCode::NOT_FOUND, "no such share on this shelf");
+    }
+    if let Err(e) = state.broker.sever(&cap_id, "shelf unshared") {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
 /// The /api/instances view for one user: live snapshot rows enriched
 /// with ownership + manifest data, plus tombstones for name
 /// resolution. Shared by the REST handler above and the SSE stream
@@ -4649,6 +5069,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/shelf", get(route_api_shelf))
         .route("/api/shelf/reorder", post(route_api_shelf_reorder))
         .route("/api/shelf/:entry_id", axum::routing::patch(route_api_shelf_patch))
+        .route("/api/shelves", get(route_api_shelves_get).post(route_api_shelves_post))
+        .route(
+            "/api/shelves/:shelf_id",
+            axum::routing::patch(route_api_shelves_patch).delete(route_api_shelves_delete),
+        )
+        .route("/api/shelves/:shelf_id/items", post(route_api_shelf_items_post))
+        .route(
+            "/api/shelves/:shelf_id/items/:item_id",
+            axum::routing::patch(route_api_shelf_item_patch).delete(route_api_shelf_item_delete),
+        )
+        .route("/api/shelves/:shelf_id/reorder", post(route_api_shelf_items_reorder))
+        .route("/api/shelves/:shelf_id/share", post(route_api_shelf_share_post))
+        .route(
+            "/api/shelves/:shelf_id/shares/:cap_id",
+            axum::routing::delete(route_api_shelf_share_delete),
+        )
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",
