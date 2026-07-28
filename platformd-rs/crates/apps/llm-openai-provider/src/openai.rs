@@ -139,11 +139,7 @@ pub async fn post_stream(
                     }
                 }
                 Some("error") => {
-                    let msg = event
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown stream error");
-                    return Err(anyhow!("openai stream error: {msg}"));
+                    return Err(anyhow!("openai stream error: {}", stream_error_detail(&event)));
                 }
                 _ => {}
             }
@@ -153,6 +149,27 @@ pub async fn post_stream(
     match final_response {
         Some(r) => finished_response(r),
         None => Err(anyhow!("openai stream ended without a terminal response event")),
+    }
+}
+
+/// The human-readable detail of a stream `error` event. The message
+/// sits at the top level on Responses-API events but nested under
+/// `error.message` on others; the code rides along when present. If
+/// neither shape matches, surface the raw event (truncated) — an
+/// unexplained "unknown stream error" helps nobody.
+fn stream_error_detail(event: &Value) -> String {
+    let msg = event
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| event.pointer("/error/message").and_then(Value::as_str));
+    let code = event
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| event.pointer("/error/code").and_then(Value::as_str));
+    match (msg, code) {
+        (Some(m), Some(c)) => format!("{m} (code {c})"),
+        (Some(m), None) => m.to_string(),
+        (None, _) => event.to_string().chars().take(300).collect(),
     }
 }
 
@@ -178,5 +195,36 @@ fn finished_response(j: Value) -> Result<Value> {
             Ok(j)
         }
         _ => Ok(j),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stream_error_detail_reads_both_shapes() {
+        // Responses-API shape: message/code at the top level.
+        assert_eq!(
+            stream_error_detail(&json!({
+                "type": "error", "message": "rate limited", "code": "rate_limit_exceeded"
+            })),
+            "rate limited (code rate_limit_exceeded)"
+        );
+        // Nested shape: under an `error` object.
+        assert_eq!(
+            stream_error_detail(&json!({
+                "type": "error", "error": {"message": "bad key", "code": "invalid_api_key"}
+            })),
+            "bad key (code invalid_api_key)"
+        );
+        assert_eq!(
+            stream_error_detail(&json!({"type": "error", "message": "just text"})),
+            "just text"
+        );
+        // Unrecognized shape: surface the raw event, never "unknown".
+        let raw = stream_error_detail(&json!({"type": "error", "weird": true}));
+        assert!(raw.contains("weird"));
     }
 }
