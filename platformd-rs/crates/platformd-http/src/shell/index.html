@@ -40,6 +40,10 @@
   .grain-menu button { border: none; background: none; text-align: left; padding: 6px 10px; border-radius: 4px; width: 100%; font-size: 13px; }
   .grain-menu button:hover { background: var(--bg); }
   .grain-menu button.danger { color: var(--danger); }
+  /* Right-click variant of .grain-menu: anchored to the pointer, not a
+     wrapper — used by the sidebar grain rows. */
+  .grain-menu.ctx-menu { position: fixed; right: auto; min-width: 160px; max-width: 240px; z-index: 100; }
+  .grain-menu.ctx-menu button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #layout { display: flex; flex: 1; min-height: 0; }
   #sidebar { flex: none; width: 230px; border-right: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; min-height: 0; }
   .sidebar-logo { flex: none; display: block; font-size: 15px; font-weight: 700; padding: 13px 16px; color: var(--fg); text-decoration: none; cursor: pointer; border-bottom: 1px solid var(--border); }

@@ -338,17 +338,29 @@ function App() {
     await refreshLists();
   }
 
-  async function grainAction(path, method = "POST") {
-    if (!currentGrain) return;
-    await fetch(`/api/instances/${currentGrain.id}${path}`, { method });
+  // Grain actions take the instance explicitly so both the topbar menu
+  // (the framed grain) and the sidebar context menu (any row) share
+  // one implementation.
+  async function grainActionFor(inst, path, method = "POST") {
+    if (!inst) return;
+    await fetch(`/api/instances/${inst.id}${path}`, { method });
     await refreshLists();
   }
+  const grainAction = (path, method) => grainActionFor(currentGrain, path, method);
 
-  async function deleteGrain() {
-    if (!currentGrain) return;
-    if (!(await confirmDeleteInstance(currentGrain, grainsRef.current))) return;
-    goHome();
+  async function deleteGrainFor(inst) {
+    if (!inst) return;
+    if (!(await confirmDeleteInstance(inst, grainsRef.current))) return;
+    if (currentGrain && currentGrain.id === inst.id) goHome();
     await refreshLists();
+  }
+  const deleteGrain = () => deleteGrainFor(currentGrain);
+
+  // Menu-driven rename: a prompt, not the inline editor — the inline
+  // editor stays on double-click; this one works from anywhere.
+  function promptRename(inst) {
+    const name = prompt("Rename grain:", inst.name);
+    if (name && name.trim() && name.trim() !== inst.name) rename(inst, name.trim());
   }
 
   // Bootstrap: identity, admin user map, sidebar, then the initial route.
@@ -479,6 +491,11 @@ function App() {
           setPaused(true);
           setShelfManage(s.id);
         }}
+        onShareGrain=${(i) => openShare(i.id, i.name)}
+        onAddToShelf=${addToShelf}
+        onPromptRename=${promptRename}
+        onGrainAction=${grainActionFor}
+        onDeleteGrain=${deleteGrainFor}
         setPaused=${setPaused}
       />
       ${navOpen ? html`<div id="nav-backdrop" onClick=${closeNav} />` : null}
@@ -645,7 +662,7 @@ function buildForest(grains, shelfIdx) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, setPaused }) {
+function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, onShareGrain, onAddToShelf, onPromptRename, onGrainAction, onDeleteGrain, setPaused }) {
   // The shelf is the home surface: it orders the grain forest, hides
   // what the user hid, relabels what they relabeled, and lists the
   // factories the launch policy grants them. `grains` (the live
@@ -665,6 +682,19 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
   const factories = entries.filter((e) => e.kind === "factory" && !e.hidden);
   const { childrenOf, roots, nameCounts } = buildForest(visible, shelfIdx);
   const pending = launching || [];
+  // Right-click context menu on any grain row: {inst, x, y} | null.
+  // Paused while open so the refresh tick doesn't yank it away.
+  const [ctxMenu, setCtxMenu] = useState(null);
+  function openCtx(e, inst) {
+    e.preventDefault();
+    e.stopPropagation();
+    setPaused(true);
+    setCtxMenu({ inst, x: e.clientX, y: e.clientY });
+  }
+  function closeCtx() {
+    setPaused(false);
+    setCtxMenu(null);
+  }
   return html`<aside id="sidebar" class=${open ? "open" : ""}>
     <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
     <div class="sidebar-scroll">
@@ -685,6 +715,7 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
                   currentId=${currentId}
                   onOpen=${onOpen}
                   onRename=${onRename}
+                  onCtx=${openCtx}
                   setPaused=${setPaused}
                 />`,
               ),
@@ -707,6 +738,7 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
           grains=${grains}
           currentId=${currentId}
           onOpen=${onOpen}
+          onCtx=${openCtx}
           onManage=${onManageShelf}
         />`,
       )}
@@ -720,7 +752,86 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
             )}
       </ul>
     </div>
+    <${GrainMenu}
+      menu=${ctxMenu}
+      me=${me}
+      shelves=${namedShelves}
+      onClose=${closeCtx}
+      onOpen=${onOpen}
+      onShare=${onShareGrain}
+      onAddToShelf=${onAddToShelf}
+      onRename=${onPromptRename}
+      onAction=${onGrainAction}
+      onDelete=${onDeleteGrain}
+    />
   </aside>`;
+}
+
+// Right-click menu for a sidebar grain row — the topbar hamburger's
+// actions, reachable without framing the grain first. Fixed-position
+// at the pointer, clamped to the viewport; dismissed by outside
+// click, Escape, or picking an action.
+function GrainMenu({ menu, me, shelves, onClose, onOpen, onShare, onAddToShelf, onRename, onAction, onDelete }) {
+  useEffect(() => {
+    if (!menu) return;
+    const ondoc = () => onClose();
+    const onkey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("click", ondoc);
+    document.addEventListener("contextmenu", ondoc);
+    document.addEventListener("keydown", onkey);
+    return () => {
+      document.removeEventListener("click", ondoc);
+      document.removeEventListener("contextmenu", ondoc);
+      document.removeEventListener("keydown", onkey);
+    };
+  }, [menu]);
+  if (!menu) return null;
+  const { inst } = menu;
+  const canManage = inst.owner_id === me.id || me.is_admin;
+  const routed = !!inst.route_url;
+  const addable = (shelves || []).filter(
+    (s) =>
+      (s.role === "owner" || s.role === "edit") &&
+      !(s.items || []).some((it) => it.instanceId === inst.id),
+  );
+  // Clamp so the menu never overflows the viewport (~180px wide; height
+  // grows with the shelf list, so leave generous slack at the bottom).
+  const x = Math.min(menu.x, window.innerWidth - 190);
+  const y = Math.min(menu.y, window.innerHeight - (140 + addable.length * 30));
+  const run = (fn) => {
+    onClose();
+    fn();
+  };
+  return html`<div
+    class="grain-menu ctx-menu"
+    style=${`left:${x}px;top:${Math.max(y, 8)}px`}
+    onClick=${(e) => e.stopPropagation()}
+  >
+    <button onClick=${() => run(() => onOpen(inst))}>open</button>
+    ${routed
+      ? html`<button onClick=${() => run(() => window.open(inst.route_url, "_blank", "noopener"))}>
+          open in new tab ↗
+        </button>`
+      : null}
+    ${canManage && routed
+      ? html`<button onClick=${() => run(() => onShare(inst))}>share</button>`
+      : null}
+    ${addable.map(
+      (s) => html`<button key=${s.id} onClick=${() => run(() => onAddToShelf(s, inst))}>
+        add to “${s.name}”
+      </button>`,
+    )}
+    ${canManage
+      ? html`
+          <button onClick=${() => run(() => onRename(inst))}>rename</button>
+          <button onClick=${() => run(() => onAction(inst, "/restart"))}>restart</button>
+          <button onClick=${() => run(() => onAction(inst, "/stop"))}>stop</button>
+          <button class="danger" onClick=${() => run(() => onDelete(inst))}>delete</button>
+        `
+      : null}
+  </div>`;
 }
 
 // One named shelf in the sidebar: a collapsible section of labeled
@@ -728,7 +839,7 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
 // holder's instances list (the shelf leg of the access walk), so the
 // row from `grains` supplies live status; the item supplies the label
 // (edge names: the shelf's label, not "the" grain name).
-function ShelfSection({ shelf, grains, currentId, onOpen, onManage }) {
+function ShelfSection({ shelf, grains, currentId, onOpen, onCtx, onManage }) {
   const [open, setOpen] = useState(true);
   const items = shelf.items || [];
   return html`<div class="shelf-section">
@@ -747,22 +858,22 @@ function ShelfSection({ shelf, grains, currentId, onOpen, onManage }) {
             : items.map((it) => {
                 const inst = grains.find((g) => g.id === it.instanceId);
                 const status = (inst && inst.status) || it.status || "stopped";
+                const rowInst = inst || {
+                  id: it.instanceId,
+                  name: it.label,
+                  route_url: it.routeUrl,
+                  route_path: it.routePath,
+                  status,
+                };
                 return html`<li key=${it.id}>
                   <a
                     class=${it.instanceId === currentId ? "active" : ""}
                     title=${it.label}
                     onClick=${(e) => {
                       e.preventDefault();
-                      onOpen(
-                        inst || {
-                          id: it.instanceId,
-                          name: it.label,
-                          route_url: it.routeUrl,
-                          route_path: it.routePath,
-                          status,
-                        },
-                      );
+                      onOpen(rowInst);
                     }}
+                    onContextMenu=${(e) => onCtx && onCtx(e, rowInst)}
                   >
                     <span class="caret"></span>
                     <span class=${"dot " + status}></span>
@@ -942,7 +1053,7 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
 // expandable app header (clicking it opens the node's framable grain);
 // a leaf renders as a grain row.
 function AppNode(props) {
-  const { node, depth, appName, childrenOf, nameCounts, me, currentId, onOpen, onRename, setPaused } = props;
+  const { node, depth, appName, childrenOf, nameCounts, me, currentId, onOpen, onRename, onCtx, setPaused } = props;
   const kids = childrenOf.get(node.id) || [];
   if (kids.length === 0) {
     return html`<${GrainRow}
@@ -953,6 +1064,7 @@ function AppNode(props) {
       active=${node.id === currentId}
       onOpen=${onOpen}
       onRename=${onRename}
+      onCtx=${onCtx}
       setPaused=${setPaused}
     />`;
   }
@@ -1017,6 +1129,7 @@ function AppNode(props) {
       title=${canManage ? "double-click to rename" : label}
       onClick=${() => onOpen(node)}
       onDblClick=${(e) => { e.preventDefault(); begin(); }}
+      onContextMenu=${(e) => onCtx && onCtx(e, node)}
     >
       <span class="caret" onClick=${(e) => { e.stopPropagation(); setOpen(!open); }}>${open ? "▾" : "▸"}</span>
       <span class=${"dot " + node.status}></span>
@@ -1037,6 +1150,7 @@ function AppNode(props) {
               currentId=${currentId}
               onOpen=${onOpen}
               onRename=${onRename}
+              onCtx=${onCtx}
               setPaused=${setPaused}
             />`,
           )}
@@ -1045,7 +1159,7 @@ function AppNode(props) {
   </li>`;
 }
 
-function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPaused }) {
+function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, setPaused }) {
   const canManage = inst.owner_id === me.id || me.is_admin;
   const framable = !!inst.route_url;
   const [editing, setEditing] = useState(false);
@@ -1107,6 +1221,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, setPause
         e.preventDefault();
         begin();
       }}
+      onContextMenu=${(e) => onCtx && onCtx(e, inst)}
     >
       <span class="caret"></span>
       <span class=${"dot " + inst.status}></span>
