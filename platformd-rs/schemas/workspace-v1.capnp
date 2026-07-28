@@ -52,7 +52,8 @@ interface WorkspaceV1 {
   # and "~/" (the persistent home) work too — the grain is the boundary,
   # and launch() can already touch anything inside it.
   #
-  # Rights split: reading the tree (readFile / search / glob) is
+  # Rights split: reading the tree (readFile / readLines / search /
+  # glob) is
   # 'observe'-scoped, like reading process output — so a read-only
   # holder (the monitor, or an explorer subagent delegated an
   # attenuated cap) can browse code without command-execution
@@ -70,6 +71,23 @@ interface WorkspaceV1 {
   # Errors if missing or a directory.
   readFile  @2 (path :Text, offset :UInt64, limit :UInt32)
       -> (blob :Blob, totalBytes :UInt64, truncated :Bool);
+
+  # Read a file by LINES — the line-native sibling of readFile, so a
+  # search() hit at line N becomes context with no byte math:
+  # readLines(path, startLine = N - 5, maxLines = 10). Paths resolve
+  # like readFile's. `startLine` is 1-based (0 reads from the top);
+  # `maxLines` = 0 means the 500-line default, capped at 10000 per
+  # call. `text` is those lines' exact content (terminators included),
+  # decoded lossy-UTF-8; `byteOffset` is the first returned line's
+  # offset in the file — the seam back to readFile's byte paging —
+  # `lineCount` how many lines came back, and `moreLines` whether the
+  # file continues past them. Responses are also byte-bounded (1 MiB,
+  # like Process.output pages): a run of enormous lines returns fewer
+  # than maxLines — possibly one clipped line — with moreLines = true.
+  # A startLine past EOF returns empty, not an error. 'observe'-scoped,
+  # same tier as readFile.
+  readLines @8 (path :Text, startLine :UInt64, maxLines :UInt32)
+      -> (text :Text, byteOffset :UInt64, lineCount :UInt32, moreLines :Bool);
 
   # Write blob.data to `path`, creating parent directories. Overwrites.
   # The blob's mimeType/fileName are advisory here — the path names the
@@ -137,6 +155,14 @@ interface WorkspaceV1 {
       line @1 :UInt64;
       # The matching line's text (long lines clipped server-side).
       text @2 :Text;
+      # Absolute byte offset of the matching LINE's first byte in the
+      # file — the seam to readFile's offset/limit: `readFile(path,
+      # offset = byteOffset, limit = N)` reads from the match onward,
+      # and offset = max(0, byteOffset - N) pages context before it.
+      # Lines are how a human reads a match; bytes are how the ranged
+      # readers address one — a match carries both so no caller has to
+      # count newlines to convert.
+      byteOffset @3 :UInt64;
     }
   }
 
@@ -187,6 +213,38 @@ interface WorkspaceV1 {
     # Reads are 'observe'-scoped, same as attach.
     output @8 (offset :UInt64, limit :UInt32)
         -> (data :Data, totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
+
+    # Regex search over this process's spooled output — find the
+    # failure in a big log without paging the whole spool through
+    # output(). Same pattern semantics as WorkspaceV1.search
+    # (maxResults 0 = the 200 default, capped at 1000; matches are
+    # spool-ordered, truncated = the cap cut the scan short), but over
+    # output bytes rather than a file tree: the spool legitimately
+    # carries NULs and terminal escapes, so the scan is lossy-UTF-8
+    # line matching with NO binary bail-out — unlike tree search,
+    # binary-ish output still matches. Each match carries the 1-based
+    # line number, the clipped line text, and `byteOffset` — the
+    # matching line's first byte in the spool, the seam to
+    # output(offset, limit) for byte-exact context around a hit.
+    # totalBytes/running/spoolTruncated mirror output(): only the
+    # retained head is searchable after overflow (the live tail exists
+    # only in the attach ring), and while `running` a later call may
+    # see more. 'observe'-scoped, same as output.
+    searchOutput @9 (pattern :Text, maxResults :UInt32,
+                     caseInsensitive :Bool, fixedString :Bool)
+        -> (matches :List(OutputMatch), truncated :Bool,
+            totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
+
+    struct OutputMatch {
+      # 1-based line number within the spool.
+      line @0 :UInt64;
+      # Absolute byte offset of the matching line's first byte —
+      # feed it to output(offset, …), as Match.byteOffset feeds
+      # readFile.
+      byteOffset @1 :UInt64;
+      # The matching line's text (lossy UTF-8, clipped server-side).
+      text @2 :Text;
+    }
 
     # === Durable exit notification (docs/durable-held-caps.md) ===
 

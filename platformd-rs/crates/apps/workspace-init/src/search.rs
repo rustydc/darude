@@ -42,25 +42,71 @@ pub struct SearchMatch {
     pub path: String,
     /// 1-based line number.
     pub line: u64,
+    /// Byte offset of the matching line's first byte in the file —
+    /// what readFile(offset)/output(offset) seek to.
+    pub byte_offset: u64,
     /// The matching line, trailing whitespace stripped, clipped.
     pub text: String,
 }
 
-/// Search `root`, returning (matches, truncated). `truncated` is exact:
-/// it flips only when a match beyond `max_results` actually existed.
-pub fn run_search(root: &Path, spec: &SearchSpec) -> Result<(Vec<SearchMatch>, bool), String> {
-    use grep_regex::RegexMatcherBuilder;
-    use grep_searcher::{sinks::UTF8, BinaryDetection, SearcherBuilder};
+/// A match in a process's output spool (no path — the spool is one
+/// file; the byte offset addresses Process.output the way
+/// SearchMatch.byte_offset addresses readFile).
+pub struct OutputMatch {
+    /// 1-based line number within the spool.
+    pub line: u64,
+    /// Byte offset of the matching line's first byte in the spool.
+    pub byte_offset: u64,
+    /// The matching line, lossy-UTF-8, trailing whitespace stripped, clipped.
+    pub text: String,
+}
 
+/// Sink collecting (line, byteOffset, text) triples — shared by the
+/// tree search and the spool search so every match carries the byte
+/// offset a ranged reader can seek to. Lossy decode: matching is on
+/// bytes, so a stray invalid sequence mangles the display text without
+/// hiding the match.
+struct Collect<'a> {
+    out: &'a mut Vec<(u64, u64, String)>,
+    cap: usize,
+}
+
+impl grep_searcher::Sink for Collect<'_> {
+    type Error = std::io::Error;
+    fn matched(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        mat: &grep_searcher::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        let text = String::from_utf8_lossy(mat.bytes());
+        self.out.push((
+            mat.line_number().unwrap_or(0),
+            mat.absolute_byte_offset(),
+            clip_line(&text),
+        ));
+        Ok(self.out.len() < self.cap)
+    }
+}
+
+fn build_matcher(spec: &SearchSpec) -> Result<grep_regex::RegexMatcher, String> {
+    use grep_regex::RegexMatcherBuilder;
     let pattern = if spec.fixed_string {
         escape_literal(&spec.pattern)
     } else {
         spec.pattern.clone()
     };
-    let matcher = RegexMatcherBuilder::new()
+    RegexMatcherBuilder::new()
         .case_insensitive(spec.case_insensitive)
         .build(&pattern)
-        .map_err(|e| format!("bad pattern `{}`: {e}", spec.pattern))?;
+        .map_err(|e| format!("bad pattern `{}`: {e}", spec.pattern))
+}
+
+/// Search `root`, returning (matches, truncated). `truncated` is exact:
+/// it flips only when a match beyond `max_results` actually existed.
+pub fn run_search(root: &Path, spec: &SearchSpec) -> Result<(Vec<SearchMatch>, bool), String> {
+    use grep_searcher::{BinaryDetection, SearcherBuilder};
+
+    let matcher = build_matcher(spec)?;
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
         .binary_detection(BinaryDetection::quit(0))
@@ -78,20 +124,61 @@ pub fn run_search(root: &Path, spec: &SearchSpec) -> Result<(Vec<SearchMatch>, b
         }
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+        let mut trips = Vec::new();
         let _ = searcher.search_path(
             &matcher,
             path,
-            UTF8(|line, text| {
-                matches.push(SearchMatch { path: rel.clone(), line, text: clip_line(text) });
-                Ok(matches.len() < cap)
-            }),
+            Collect { out: &mut trips, cap: cap - matches.len() },
         );
+        for (line, byte_offset, text) in trips {
+            matches.push(SearchMatch { path: rel.clone(), line, byte_offset, text });
+        }
         if matches.len() >= cap {
             break;
         }
     }
     let truncated = matches.len() >= cap;
     matches.truncate(spec.max_results);
+    Ok((matches, truncated))
+}
+
+/// Search the first `len` bytes of a process's output spool file —
+/// the engine behind Process.searchOutput. Two deliberate differences
+/// from the tree walk: NO binary bail-out (output legitimately
+/// carries NULs and terminal escapes, and a log must stay searchable
+/// past them), and the scan is bounded at `len` — the manager's
+/// acknowledged byte count — so a concurrent append can't surface a
+/// half-written last line. `spec.glob` is unused (one file, no walk).
+pub fn run_search_output(
+    path: &Path,
+    len: u64,
+    spec: &SearchSpec,
+) -> Result<(Vec<OutputMatch>, bool), String> {
+    use grep_searcher::{BinaryDetection, SearcherBuilder};
+    use std::io::Read;
+
+    // Nothing spooled (including "spool file never got created"):
+    // nothing to search, not an error.
+    if len == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let matcher = build_matcher(spec)?;
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(BinaryDetection::none())
+        .build();
+    let cap = spec.max_results + 1;
+    let mut trips = Vec::new();
+    let f = std::fs::File::open(path).map_err(|e| format!("open spool: {e}"))?;
+    searcher
+        .search_reader(&matcher, f.take(len), Collect { out: &mut trips, cap })
+        .map_err(|e| format!("search spool: {e}"))?;
+    let truncated = trips.len() >= cap;
+    trips.truncate(spec.max_results);
+    let matches = trips
+        .into_iter()
+        .map(|(line, byte_offset, text)| OutputMatch { line, byte_offset, text })
+        .collect();
     Ok((matches, truncated))
 }
 
@@ -280,6 +367,77 @@ mod tests {
 
         assert!(run_glob(&root, "src/{", 10).is_err(), "bad glob errors in-band");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Every match's byte_offset addresses the matching line's first
+    // byte — seekable directly by readFile(offset)/output(offset).
+    #[test]
+    fn search_matches_carry_line_start_byte_offsets() {
+        let root = fixture("offsets");
+        let body = "fn needle() {}\nfn other() {}\nlet x = needle;\n";
+        fs::write(root.join("src/lib.rs"), body).unwrap();
+        let spec = SearchSpec {
+            pattern: "needle".into(),
+            glob: "src/lib.rs".into(),
+            max_results: SEARCH_DEFAULT_MAX,
+            case_insensitive: false,
+            fixed_string: false,
+        };
+        let (matches, _) = run_search(&root, &spec).unwrap();
+        let hits: Vec<(u64, u64)> = matches.iter().map(|m| (m.line, m.byte_offset)).collect();
+        // Line 3 starts after "fn needle() {}\n" (15) + "fn other() {}\n" (14).
+        assert_eq!(hits, vec![(1, 0), (3, 29)]);
+        // The offset really addresses the line: slicing the file there
+        // yields the match text.
+        let m = &matches[1];
+        assert!(body[m.byte_offset as usize..].starts_with(&m.text));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn output_search_matches_past_nuls_and_bounds_at_len() {
+        let dir = std::env::temp_dir()
+            .join(format!("ws-outsearch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("p1.out");
+        // NUL-carrying "binary" chunk first — the tree search would quit
+        // here; the spool search must keep going. Then an unacknowledged
+        // tail past `len` that must stay invisible.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"\x00\x01 boot noise\n");
+        body.extend_from_slice(b"error: it broke\n");
+        let len = body.len() as u64;
+        body.extend_from_slice(b"error: not yet acknowledged\n");
+        fs::write(&spool, &body).unwrap();
+
+        let spec = SearchSpec {
+            pattern: "error:".into(),
+            glob: String::new(),
+            max_results: SEARCH_DEFAULT_MAX,
+            case_insensitive: false,
+            fixed_string: false,
+        };
+        let (matches, truncated) = run_search_output(&spool, len, &spec).unwrap();
+        assert!(!truncated);
+        assert_eq!(matches.len(), 1, "the tail past len is invisible");
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].byte_offset, 14, "line 2 starts after the 14-byte NUL line");
+        assert_eq!(matches[0].text, "error: it broke");
+
+        // len = 0 (nothing spooled / spool never created) is empty, not
+        // an error — even for a missing file.
+        let (matches, truncated) =
+            run_search_output(&dir.join("nope.out"), 0, &spec).unwrap();
+        assert!(matches.is_empty() && !truncated);
+
+        // The result cap reports overflow the same way the tree search
+        // does.
+        let capped = SearchSpec { pattern: "boot|error".into(), max_results: 1, ..spec };
+        let (matches, truncated) = run_search_output(&spool, len, &capped).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(truncated);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

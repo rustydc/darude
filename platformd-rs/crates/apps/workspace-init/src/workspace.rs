@@ -383,6 +383,45 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         Promise::ok(())
     }
 
+    fn read_lines(
+        &mut self,
+        params: workspace_v1::ReadLinesParams,
+        mut results: workspace_v1::ReadLinesResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, same tier as readFile.
+        let p = pry!(params.get());
+        let rel = pry!(pry!(p.get_path()).to_str()).to_string();
+        let start_line = p.get_start_line();
+        let max_lines = match p.get_max_lines() {
+            0 => READ_LINES_DEFAULT_MAX,
+            m => (m as usize).min(READ_LINES_MAX_MAX),
+        };
+        let path = match resolve_rel(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        Promise::from_future(async move {
+            // spawn_blocking: reaching a deep startLine scans the file
+            // sequentially, which must not stall the shared executor.
+            let read = tokio::task::spawn_blocking(move || {
+                let meta = std::fs::metadata(&path)?;
+                if meta.is_dir() {
+                    return Err(std::io::Error::other("is a directory"));
+                }
+                read_lines_range(&path, start_line, max_lines, READ_LINES_BYTE_CAP)
+            })
+            .await
+            .map_err(|e| Error::failed(format!("readLines {rel}: {e}")))?
+            .map_err(|e| Error::failed(format!("readLines {rel}: {e}")))?;
+            let mut r = results.get();
+            r.set_text(read.text.as_str());
+            r.set_byte_offset(read.byte_offset);
+            r.set_line_count(read.line_count);
+            r.set_more_lines(read.more_lines);
+            Ok(())
+        })
+    }
+
     fn write_file(
         &mut self,
         params: workspace_v1::WriteFileParams,
@@ -451,6 +490,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                 let mut b = list.reborrow().get(i as u32);
                 b.set_path(m.path.as_str());
                 b.set_line(m.line);
+                b.set_byte_offset(m.byte_offset);
                 b.set_text(m.text.as_str());
             }
             Ok(())
@@ -497,6 +537,88 @@ impl workspace_v1::Server for WorkspaceV1Impl {
 /// Per-file ceiling for readFile — generous for source/data files while
 /// keeping a single capnp message (and the agent's blob registry) sane.
 const MAX_FILE_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// readLines page size when the caller passes maxLines = 0, and the
+/// per-call ceiling.
+const READ_LINES_DEFAULT_MAX: usize = 500;
+const READ_LINES_MAX_MAX: usize = 10_000;
+
+/// Byte bound on one readLines response (mirrors output()'s per-page
+/// cap): a run of enormous lines returns fewer lines, not more bytes.
+const READ_LINES_BYTE_CAP: usize = 1024 * 1024;
+
+/// One readLines result: the lines' exact content (lossy-decoded), the
+/// first returned line's byte offset, how many lines came back, and
+/// whether the file continues past them.
+struct LinesRead {
+    text: String,
+    byte_offset: u64,
+    line_count: u32,
+    more_lines: bool,
+}
+
+/// Sequentially scan `path` to `start_line` (1-based; 0 = 1) and
+/// collect up to `max_lines` lines, bounded by `byte_cap` response
+/// bytes. Line = through the next `\n` (terminators kept, so the text
+/// is the exact file slice). If the very first line alone busts the
+/// cap it is clipped (a mid-UTF-8 clip surfaces as a replacement char
+/// in the lossy decode) so the call still makes progress; either way
+/// `more_lines` reports content past what was returned. A start past
+/// EOF returns empty with the offset at EOF.
+fn read_lines_range(
+    path: &Path,
+    start_line: u64,
+    max_lines: usize,
+    byte_cap: usize,
+) -> std::io::Result<LinesRead> {
+    use std::io::{BufRead, BufReader};
+    let mut r = BufReader::new(std::fs::File::open(path)?);
+    let start = start_line.max(1);
+    let mut byte_offset: u64 = 0;
+    let mut buf = Vec::new();
+    for _ in 1..start {
+        buf.clear();
+        let n = r.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Ok(LinesRead {
+                text: String::new(),
+                byte_offset,
+                line_count: 0,
+                more_lines: false,
+            });
+        }
+        byte_offset += n as u64;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut line_count: u32 = 0;
+    let mut more_lines = false;
+    while (line_count as usize) < max_lines {
+        buf.clear();
+        let n = r.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > byte_cap {
+            if out.is_empty() {
+                out.extend_from_slice(&buf[..byte_cap]);
+                line_count = 1;
+            }
+            more_lines = true;
+            break;
+        }
+        out.extend_from_slice(&buf);
+        line_count += 1;
+    }
+    if !more_lines {
+        more_lines = !r.fill_buf()?.is_empty();
+    }
+    Ok(LinesRead {
+        text: String::from_utf8_lossy(&out).into_owned(),
+        byte_offset,
+        line_count,
+        more_lines,
+    })
+}
 
 /// Resolve the optional search/glob root: empty means the repos dir,
 /// anything else resolves like a readFile path.
@@ -571,7 +693,7 @@ pub struct ProcessImpl {
     mgr: Arc<ProcessManager>,
     id: String,
     /// Gates write/resize/signal; an observe-only holder gets read methods
-    /// (info/attach/attachRaw/wait/watch) only.
+    /// (info/attach/attachRaw/output/searchOutput/wait/watch) only.
     allow_control: bool,
     /// Shared durable-subscription registry, for watch().
     watches: Watches,
@@ -707,6 +829,57 @@ impl workspace_v1::process::Server for ProcessImpl {
             let mut b = results.get().init_exit();
             b.set_code(exit.code);
             b.set_signal(exit.signal);
+            Ok(())
+        })
+    }
+
+    fn search_output(
+        &mut self,
+        params: workspace_v1::process::SearchOutputParams,
+        mut results: workspace_v1::process::SearchOutputResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like output(): searching what a holder
+        // could already page is a read.
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        if pattern.is_empty() {
+            return Promise::err(Error::failed("searchOutput: pattern is required".into()));
+        }
+        let spec = search::SearchSpec {
+            pattern,
+            glob: String::new(),
+            max_results: match p.get_max_results() {
+                0 => search::SEARCH_DEFAULT_MAX,
+                m => (m as usize).min(search::SEARCH_MAX_MAX),
+            },
+            case_insensitive: p.get_case_insensitive(),
+            fixed_string: p.get_fixed_string(),
+        };
+        let spool = match self.mgr.spool(&self.id) {
+            Ok(s) => s,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        Promise::from_future(async move {
+            // spawn_blocking for the same reason as tree search: a
+            // 64 MiB spool must not stall the grain's shared executor.
+            let (path, len) = (spool.path.clone(), spool.len);
+            let (matches, truncated) =
+                tokio::task::spawn_blocking(move || search::run_search_output(&path, len, &spec))
+                    .await
+                    .map_err(|e| Error::failed(format!("searchOutput: {e}")))?
+                    .map_err(|e| Error::failed(format!("searchOutput: {e}")))?;
+            let mut r = results.get();
+            r.set_truncated(truncated);
+            r.set_total_bytes(spool.len);
+            r.set_running(spool.running);
+            r.set_spool_truncated(spool.truncated);
+            let mut list = r.init_matches(matches.len() as u32);
+            for (i, m) in matches.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_line(m.line);
+                b.set_byte_offset(m.byte_offset);
+                b.set_text(m.text.as_str());
+            }
             Ok(())
         })
     }
@@ -1081,6 +1254,113 @@ mod tests {
             .await;
     }
 
+    // read_lines_range: the line-addressed scan behind readLines,
+    // table-tested pure — paging, byte offsets, EOF, and the byte cap.
+    #[test]
+    fn read_lines_range_pages_by_line() {
+        let dir = std::env::temp_dir().join(format!("ws-lines-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("log.txt");
+        std::fs::write(&path, "l1\nl2\nl3\nl4\n").unwrap();
+
+        // A middle page: exact content, offset of its first line, more.
+        let r = read_lines_range(&path, 2, 2, READ_LINES_BYTE_CAP).unwrap();
+        assert_eq!(r.text, "l2\nl3\n");
+        assert_eq!(r.byte_offset, 3);
+        assert_eq!(r.line_count, 2);
+        assert!(r.more_lines);
+
+        // The last page reports no more; startLine 0 reads from the top.
+        let r = read_lines_range(&path, 4, 10, READ_LINES_BYTE_CAP).unwrap();
+        assert_eq!((r.text.as_str(), r.more_lines), ("l4\n", false));
+        let r = read_lines_range(&path, 0, 1, READ_LINES_BYTE_CAP).unwrap();
+        assert_eq!((r.text.as_str(), r.byte_offset), ("l1\n", 0));
+        assert!(r.more_lines);
+
+        // Past EOF: empty, offset at EOF, not an error.
+        let r = read_lines_range(&path, 9, 5, READ_LINES_BYTE_CAP).unwrap();
+        assert_eq!((r.text.as_str(), r.byte_offset, r.line_count, r.more_lines), ("", 12, 0, false));
+
+        // The byte cap bounds a page: 5 bytes fits l2\n but not l3\n.
+        let r = read_lines_range(&path, 2, 10, 5).unwrap();
+        assert_eq!((r.text.as_str(), r.line_count), ("l2\n", 1));
+        assert!(r.more_lines);
+        // A single line bigger than the cap comes back clipped, so the
+        // call still makes progress.
+        let r = read_lines_range(&path, 1, 10, 2).unwrap();
+        assert_eq!((r.text.as_str(), r.line_count), ("l1", 1));
+        assert!(r.more_lines);
+
+        // A final line without a trailing newline still reads.
+        std::fs::write(&path, "a\nb").unwrap();
+        let r = read_lines_range(&path, 2, 10, READ_LINES_BYTE_CAP).unwrap();
+        assert_eq!((r.text.as_str(), r.more_lines), ("b", false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // readLines over the capnp surface: line-native paging that hands
+    // back the byte seam, observe-scoped, and in-band errors.
+    #[tokio::test]
+    async fn read_lines_serves_observe_holders() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir =
+                    std::env::temp_dir().join(format!("ws-lines-rpc-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                std::fs::write(dir.join("app.log"), "one\ntwo\nthree\n").unwrap();
+                let mgr = ProcessManager::new(dir.clone());
+                // Observe-only on purpose: reading lines is the
+                // read-only tier's authority, like readFile.
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("lines-rpc"),
+                ));
+
+                let mut req = ws.read_lines_request();
+                {
+                    let mut p = req.get();
+                    p.set_path("app.log");
+                    p.set_start_line(2);
+                    p.set_max_lines(1);
+                }
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert_eq!(r.get_text().unwrap(), "two\n");
+                assert_eq!(r.get_byte_offset(), 4);
+                assert_eq!(r.get_line_count(), 1);
+                assert!(r.get_more_lines());
+
+                // The byte seam composes back into readFile.
+                let mut rreq = ws.read_file_request();
+                {
+                    let mut p = rreq.get();
+                    p.set_path("app.log");
+                    p.set_offset(r.get_byte_offset());
+                    p.set_limit(4);
+                }
+                let reply = rreq.send().promise.await.unwrap();
+                assert_eq!(
+                    reply.get().unwrap().get_blob().unwrap().get_data().unwrap(),
+                    b"two\n"
+                );
+
+                // Missing files and directories error in-band, like
+                // readFile.
+                let mut bad = ws.read_lines_request();
+                bad.get().set_path("no/such.log");
+                assert!(bad.send().promise.await.is_err());
+                let mut badd = ws.read_lines_request();
+                badd.get().set_path(dir.to_str().unwrap());
+                assert!(badd.send().promise.await.is_err());
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
     // search/glob over the capnp surface: structured matches with
     // line numbers come back, and an observe-only holder may call both.
     #[tokio::test]
@@ -1121,6 +1401,20 @@ mod tests {
                 let bad = ws.search_request();
                 assert!(bad.send().promise.await.is_err());
 
+                // The byte offset composes with readFile: reading the
+                // file at the match's offset yields the matching line.
+                let m0 = (m.get_byte_offset(), m.get_text().unwrap().to_str().unwrap().to_string());
+                let mut rreq = ws.read_file_request();
+                {
+                    let mut p = rreq.get();
+                    p.set_path("src/lib.rs");
+                    p.set_offset(m0.0);
+                    p.set_limit(m0.1.len() as u32);
+                }
+                let reply = rreq.send().promise.await.unwrap();
+                let data = reply.get().unwrap().get_blob().unwrap().get_data().unwrap().to_vec();
+                assert_eq!(data, m0.1.as_bytes(), "readFile at byteOffset reads the match");
+
                 let mut greq = ws.glob_request();
                 greq.get().set_pattern("**/*.rs");
                 let reply = greq.send().promise.await.unwrap();
@@ -1131,6 +1425,93 @@ mod tests {
                 assert_eq!(paths.get(0).unwrap(), "src/lib.rs");
 
                 let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
+    // searchOutput over the capnp surface: finds a line in the spool
+    // without paging, the byteOffset composes with output(offset), an
+    // observe-only holder may call it (it's a read, like output), and
+    // an empty pattern errors in-band.
+    #[tokio::test]
+    async fn search_output_composes_with_output_paging() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mgr = ProcessManager::new(std::env::temp_dir());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr.clone(),
+                    "tester".into(),
+                    true,
+                    test_watches("search-output"),
+                ));
+                let mut req = ws.exec_request();
+                {
+                    let mut r = req.get().init_req();
+                    let mut a = r.reborrow().init_argv(3);
+                    a.set(0, "sh");
+                    a.set(1, "-c");
+                    a.set(2, "printf 'alpha\\nbeta\\ngamma\\n'");
+                }
+                let reply = req.send().promise.await.unwrap();
+                let proc = reply.get().unwrap().get_process().unwrap();
+
+                let mut sreq = proc.search_output_request();
+                sreq.get().set_pattern("beta");
+                let reply = sreq.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(!r.get_truncated());
+                assert!(!r.get_running());
+                assert!(!r.get_spool_truncated());
+                assert_eq!(r.get_total_bytes(), 17);
+                let matches = r.get_matches().unwrap();
+                assert_eq!(matches.len(), 1);
+                let m = matches.get(0);
+                assert_eq!(m.get_line(), 2);
+                assert_eq!(m.get_byte_offset(), 6, "line 2 starts after \"alpha\\n\"");
+                assert_eq!(m.get_text().unwrap(), "beta");
+
+                // The offset seeks the byte-exact spool via output().
+                let mut oreq = proc.output_request();
+                oreq.get().set_offset(m.get_byte_offset());
+                let out = oreq.send().promise.await.unwrap();
+                let data = out.get().unwrap().get_data().unwrap().to_vec();
+                assert!(data.starts_with(b"beta\n"), "output at byteOffset: {data:?}");
+
+                // Observe-only holders reach the same process via open()
+                // and may search its output — a read, like output().
+                let obs: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("search-output-obs"),
+                ));
+                let id = proc
+                    .info_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap()
+                    .get()
+                    .unwrap()
+                    .get_info()
+                    .unwrap()
+                    .get_id()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let mut open = obs.open_request();
+                open.get().set_id(id.as_str());
+                let oproc =
+                    open.send().promise.await.unwrap().get().unwrap().get_process().unwrap();
+                let mut sreq = oproc.search_output_request();
+                sreq.get().set_pattern("gamma");
+                let reply = sreq.send().promise.await.unwrap();
+                assert_eq!(reply.get().unwrap().get_matches().unwrap().len(), 1);
+
+                // An empty pattern errors in-band.
+                let bad = oproc.search_output_request();
+                assert!(bad.send().promise.await.is_err());
             })
             .await;
     }

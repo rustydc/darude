@@ -174,6 +174,19 @@ pub struct OutputStream {
     pub tail: broadcast::Receiver<Bytes>,
 }
 
+/// Spool coordinates for one process — what a searcher needs to scan
+/// the on-disk spool directly (see `spool`). Bytes below `len` are
+/// stable (append-only file, `spooled` advances after the write
+/// lands), so scanning [0, len) is safe while the process runs.
+pub struct SpoolRef {
+    pub path: PathBuf,
+    /// Acknowledged spooled bytes — the scannable range.
+    pub len: u64,
+    pub running: bool,
+    /// The spool overflowed SPOOL_CAP; `len` is the retained head.
+    pub truncated: bool,
+}
+
 /// One page of a process's spooled output (see `read_output`).
 pub struct OutputSlice {
     pub data: Vec<u8>,
@@ -366,6 +379,19 @@ impl ProcessManager {
                 .map_err(|e| anyhow!("read spool for {id}: {e}"))?;
         }
         Ok(OutputSlice { data, total, running, truncated })
+    }
+
+    /// The spool's path + acknowledged length for one process — the
+    /// read `run_search_output` scans without paging through
+    /// `read_output`. Metadata mirrors `read_output`'s.
+    pub fn spool(&self, id: &str) -> Result<SpoolRef> {
+        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
+        let (len, truncated) = {
+            let g = h.buffered.lock().unwrap();
+            (g.spooled, g.spool_truncated)
+        };
+        let running = h.exit_rx.borrow().is_none();
+        Ok(SpoolRef { path: h.spool_path.clone(), len, running, truncated })
     }
 
     /// Write to the process's stdin (pipe or PTY master). Errors if the id

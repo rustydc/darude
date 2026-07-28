@@ -462,8 +462,8 @@ fn main() -> Result<()> {
             let watches = watches_f.clone();
             let principal = sctx.principal.username.clone();
             // observe = read-only (list/info/attach, plus reading the
-            // tree: readFile/search/glob); control gates the mutating
-            // surface (launch/exec/writeFile/write/signal/resize). A
+            // tree: readFile/readLines/search/glob); control gates the
+            // mutating surface (launch/exec/writeFile/write/signal/resize). A
             // read-only holder — the monitor, or an explorer subagent
             // holding an attenuated cap — never gets launch/kill. `owner` is
             // the whole-grain right owner sessions carry (the shell
