@@ -482,6 +482,12 @@ pub struct AgentInput {
     /// (behind `expand`). `DEFAULT_LAZY_TOOL_THRESHOLD` from the wire;
     /// tests override directly.
     pub lazy_tool_threshold: usize,
+    /// Handles whose tools commit up front even in lazy mode. The loop
+    /// is stateless across calls, so the caller remembers which
+    /// handles recent turns expanded/used and re-lists them here,
+    /// sparing the model an expand round trip per capability per turn.
+    /// Unknown handles are ignored.
+    pub expand_handles: Vec<String>,
 }
 
 /// Run the agent loop against `client` and return its outcome. The
@@ -505,6 +511,7 @@ pub async fn run_agent(
         max_steps,
         seed_blobs,
         lazy_tool_threshold,
+        expand_handles,
     } = input;
     let mut st = AgentState::new();
     st.max_steps = if max_steps > 0 { max_steps } else { DEFAULT_MAX_STEPS };
@@ -534,20 +541,29 @@ pub async fn run_agent(
     }
     let total_tools: usize = staged.iter().map(|(_, _, a)| a.len()).sum();
     let lazy = total_tools > lazy_tool_threshold;
+    // Handles the caller asked to pre-expand: committed eagerly even
+    // in lazy mode, so a capability the conversation is actively using
+    // doesn't cost an expand round trip every turn.
+    let pre_expand: HashSet<&str> = expand_handles.iter().map(|s| s.as_str()).collect();
+    let mut expanded_up_front: HashSet<String> = HashSet::new();
     let mut handles_by_cap: HashMap<String, String> = HashMap::new();
     for (cap_id, handle, additions) in staged {
         handles_by_cap.insert(cap_id.clone(), handle.clone());
-        if lazy {
+        if lazy && !pre_expand.contains(handle.as_str()) {
             let entries = additions
                 .into_iter()
                 .map(|(name, m, def)| (name, cap_id.clone(), m, def))
                 .collect();
             st.pending_tools.insert(handle, entries);
         } else {
+            if lazy {
+                expanded_up_front.insert(handle.clone());
+            }
             commit_tools(&mut st, &cap_id, additions);
         }
     }
-    if lazy {
+    // The expand tool only earns its slot while something is parked.
+    if !st.pending_tools.is_empty() {
         add_builtin(&mut st, Builtin::Expand);
     }
     // The blob tools ride along whenever the model can hold blobs at
@@ -573,8 +589,11 @@ pub async fn run_agent(
         for (id, entry) in entries {
             let iface = interface_label(&st.cache, entry.interface_id);
             let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };
-            if lazy {
-                let handle = handles_by_cap.get(id).cloned().unwrap_or_default();
+            let handle = handles_by_cap.get(id).cloned().unwrap_or_default();
+            // Pre-expanded caps read like eager ones — their tools are
+            // already in hand, so pointing the model at expand for
+            // them would only invite a wasted call.
+            if lazy && !expanded_up_front.contains(&handle) {
                 lines.push(format!("  {id} — {lbl} ({iface}); tools under handle \"{handle}\""));
             } else {
                 lines.push(format!("  {id} — {lbl} ({iface})"));
@@ -583,7 +602,7 @@ pub async fn run_agent(
         lines.push(
             "Use these ids when a tool's parameter description asks for a cap-ref.".to_string(),
         );
-        if lazy {
+        if !st.pending_tools.is_empty() {
             lines.push(
                 "Tool definitions are loaded on demand: call expand(handle) with one of the \
                  handles above to get that capability's tools for the rest of this task."
@@ -1833,6 +1852,10 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
             },
         ));
     }
+    let mut expand_handles = Vec::new();
+    for h in req.get_expand_handles()?.iter() {
+        expand_handles.push(h?.to_str()?.to_string());
+    }
     let temp = req.get_temperature();
     let max_out = req.get_max_output_tokens();
     Ok(AgentInput {
@@ -1844,6 +1867,7 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
         max_steps: req.get_max_steps(),
         seed_blobs,
         lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
+        expand_handles,
     })
 }
 
@@ -1960,6 +1984,7 @@ mod tests {
             max_steps,
             seed_blobs: vec![],
             lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
+            expand_handles: vec![],
         }
     }
 
@@ -2150,6 +2175,102 @@ mod tests {
             None,
         ));
         assert_eq!(out.text, "first");
+    }
+
+    /// A ModelClient that records the tool names offered at each step
+    /// and immediately returns text.
+    struct ToolNameCapture {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>,
+    }
+
+    impl ModelClient for ToolNameCapture {
+        fn step<'a>(
+            &'a self,
+            _conv: &'a [Turn],
+            tools: &'a [ToolDef],
+            _model: &'a str,
+            _temperature: Option<f32>,
+            _max_output_tokens: Option<u32>,
+            _sink: Option<&'a text_writer::Client>,
+        ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+            self.seen.borrow_mut().push(tools.iter().map(|t| t.name.clone()).collect());
+            Box::pin(async move {
+                Ok(ModelTurn {
+                    text: "done".into(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    /// A cap for the tools list: real compiled schema, dummy hook (the
+    /// loop only introspects the schema here — nothing dispatches).
+    fn dummy_cap(iface: &str, label: &str) -> ToolInput {
+        struct Dummy;
+        impl accept_cap::Server for Dummy {}
+        let (interface_id, schema) = darude_wire::compiled_schema_for_interface(iface).unwrap();
+        let c: accept_cap::Client = capnp_rpc::new_client(Dummy);
+        ToolInput {
+            interface_id,
+            schema: schema.to_vec(),
+            label: label.into(),
+            hook: c.into_client_hook(),
+        }
+    }
+
+    #[test]
+    fn pre_expanded_handles_skip_the_expand_round_trip() {
+        // Lazy mode (threshold 0), one handle pre-expanded: its tools
+        // are in the FIRST model call, the other stays parked behind
+        // `expand`.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let client = ToolNameCapture { seen: seen.clone() };
+        let mut inp = input(vec![ChatMessage::text("user", "go")], 4);
+        inp.tools = vec![dummy_cap("web.search.v1", "search"), dummy_cap("web.fetch.v1", "fetch")];
+        inp.lazy_tool_threshold = 0;
+        inp.expand_handles = vec!["search".into()];
+        futures::executor::block_on(run_agent(&client, inp, None, None));
+        let first = seen.borrow()[0].clone();
+        assert!(
+            first.iter().any(|n| n.starts_with("search_")),
+            "pre-expanded tools committed up front: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|n| n.starts_with("fetch_")),
+            "unrequested handle stays parked: {first:?}"
+        );
+        assert!(
+            first.iter().any(|n| n == "expand"),
+            "expand still offered while something is parked: {first:?}"
+        );
+
+        // Every handle pre-expanded → nothing parked → no expand tool.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let client = ToolNameCapture { seen: seen.clone() };
+        let mut inp = input(vec![ChatMessage::text("user", "go")], 4);
+        inp.tools = vec![dummy_cap("web.search.v1", "search"), dummy_cap("web.fetch.v1", "fetch")];
+        inp.lazy_tool_threshold = 0;
+        inp.expand_handles = vec!["search".into(), "fetch".into()];
+        futures::executor::block_on(run_agent(&client, inp, None, None));
+        let first = seen.borrow()[0].clone();
+        assert!(first.iter().any(|n| n.starts_with("search_")), "{first:?}");
+        assert!(first.iter().any(|n| n.starts_with("fetch_")), "{first:?}");
+        assert!(!first.iter().any(|n| n == "expand"), "no expand when nothing is parked: {first:?}");
+
+        // An unknown handle is ignored, not an error.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let client = ToolNameCapture { seen: seen.clone() };
+        let mut inp = input(vec![ChatMessage::text("user", "go")], 4);
+        inp.tools = vec![dummy_cap("web.search.v1", "search")];
+        inp.lazy_tool_threshold = 0;
+        inp.expand_handles = vec!["nonsense".into()];
+        let out = futures::executor::block_on(run_agent(&client, inp, None, None));
+        assert!(out.error.is_empty(), "{}", out.error);
+        let first = seen.borrow()[0].clone();
+        assert!(!first.iter().any(|n| n.starts_with("search_")), "{first:?}");
+        assert!(first.iter().any(|n| n == "expand"), "{first:?}");
     }
 
     /// One recorded ToolEvent: (callId, toolName, phase, isError).

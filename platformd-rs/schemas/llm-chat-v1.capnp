@@ -147,6 +147,13 @@ interface LlmChatV1 extends(Persistent) {
     # Blob-typed tool param. The caller states each id inline in the
     # message text where the attachment originally sat.
     blobs @6 :List(SeedBlob);
+    # Handles whose tools should be committed up front even when the
+    # tool set lowers lazily (behind `expand`). The agent loop is
+    # stateless across calls, so without this the model re-pays an
+    # expand round trip for the same capability on every turn; a caller
+    # that remembers which handles recent turns used lists them here.
+    # Unknown handles are ignored.
+    expandHandles @7 :List(Text);
 
     struct SeedBlob {
       id   @0 :Text;   # e.g. "blob://h2-0" — any unique ref string

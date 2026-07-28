@@ -332,6 +332,11 @@ struct AppCtx {
     /// Compaction: always send at least this many of the most recent
     /// messages verbatim, never folded into a summary.
     keep_recent: usize,
+    /// Pre-expansion: a capability handle the model expanded (or whose
+    /// tools it called) within this window stays expanded on later
+    /// turns — sent as AgentRequest.expandHandles so the model skips
+    /// the per-turn expand round trip while it's actively using a cap.
+    expand_ttl_ms: u64,
     /// Cached model catalog from the upstream's listModels (grain-wide;
     /// the catalog is the same for every user). `None` until a non-empty
     /// catalog is fetched — an empty result isn't cached, so the UI
@@ -566,6 +571,45 @@ impl AppCtx {
         }
     }
 
+    /// Handles to ask the provider to pre-expand this turn: everything
+    /// the model expanded or used within the TTL window.
+    fn recent_expansions(&self, conv_id: &str) -> Vec<String> {
+        self.store
+            .recent_expansions(ROOM_KEY, conv_id, self.expand_ttl_ms)
+            .unwrap_or_default()
+    }
+
+    /// After a turn: refresh the expansion window from its step trace.
+    /// A handle counts as used when the model called `expand` on it or
+    /// called any tool under its prefix (`<handle>_<method>`), so a
+    /// capability in active use stays expanded past the original TTL.
+    fn note_expansions(&self, conv_id: &str, steps: &[Step], known_handles: &[String]) {
+        let mut used: Vec<String> = Vec::new();
+        for s in steps.iter().filter(|s| s.kind == "toolResult") {
+            if s.tool_name == "expand" {
+                if let Some(h) = serde_json::from_str::<serde_json::Value>(&s.tool_args)
+                    .ok()
+                    .and_then(|v| v.get("handle").and_then(|x| x.as_str()).map(String::from))
+                {
+                    used.push(h);
+                }
+            } else if let Some(h) = known_handles
+                .iter()
+                .find(|h| s.tool_name.starts_with(&format!("{h}_")))
+            {
+                used.push(h.clone());
+            }
+        }
+        used.sort();
+        used.dedup();
+        if used.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.touch_expansions(ROOM_KEY, conv_id, &used) {
+            tracing::warn!("chat store: touch_expansions failed: {e}");
+        }
+    }
+
     /// Build the per-turn `self_notify` mint tool, bound to the conversation
     /// + user a fired reminder should replay into. Vended as an OpaqueCap tool
     /// alongside the user's stashed caps (see the send handler).
@@ -716,14 +760,17 @@ impl AppCtx {
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
-        let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
-        match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
+        let expand = self.recent_expansions(conv_id);
+        let known = cap_handles(&self.stash, &extra);
+        let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model, &expand);
+        match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expand).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 self.record_context(idx, mi, &snapshot);
+                self.note_expansions(conv_id, &steps, &known);
                 self.broadcast_message(conv_id, "", &reply, mi);
                 Ok((text, steps.len() as u32))
             }
@@ -779,13 +826,16 @@ impl AppCtx {
         let mut context_msgs = self.build_context(&llm, idx).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
-        let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
-        match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
+        let expand = self.recent_expansions(&conv_id);
+        let known = cap_handles(&self.stash, &[]);
+        let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model, &expand);
+        match send_agent(&llm, &self.stash, &[], &context_msgs, &model, &expand).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 self.record_context(idx, mi, &snapshot);
+                self.note_expansions(&conv_id, &steps, &known);
                 // A trigger-fired turn is unattended by definition —
                 // this is exactly the "agent replied while you were
                 // away" moment the phone should hear about.
@@ -1075,11 +1125,30 @@ fn tools_json_from<'a>(caps_in: impl Iterator<Item = &'a StashedCap>) -> serde_j
 /// (agent-core's base system prompt) plus a cap-ref briefing derived
 /// from the offered tools; we record our copy of that manual and the
 /// lowered tool set so the UI can show the full picture.
+/// The tool handles (in provider allocation order) for the stash plus
+/// a turn's extra tools — what `note_expansions` matches tool-call
+/// names against, and the namespace `expandHandles` speaks.
+fn cap_handles(stash: &Rc<RefCell<Vec<StashedCap>>>, extra: &[StashedCap]) -> Vec<String> {
+    let v = {
+        let s = stash.borrow();
+        tools_json_from(s.iter().chain(extra.iter()))
+    };
+    v["caps"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c["handle"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn context_snapshot(
     stash: &Rc<RefCell<Vec<StashedCap>>>,
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
+    expand_handles: &[String],
 ) -> String {
     let msgs: Vec<serde_json::Value> = messages
         .iter()
@@ -1101,6 +1170,7 @@ fn context_snapshot(
         "basePrompt": agent_core::base_system_prompt(),
         "messages": msgs,
         "tools": tools["caps"],
+        "expanded": expand_handles,
     })
     .to_string()
 }
@@ -1620,6 +1690,7 @@ async fn send_agent(
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
+    expand_handles: &[String],
 ) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
@@ -1643,6 +1714,12 @@ async fn send_agent(
             oc.set_label(&sc.label);
             oc.set_schema(&sc.schema);
             oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
+        }
+        // Handles recent turns expanded/used: pre-expanded provider-side
+        // so the model doesn't re-pay an expand round trip per turn.
+        let mut ex = req_b.reborrow().init_expand_handles(expand_handles.len() as u32);
+        for (i, h) in expand_handles.iter().enumerate() {
+            ex.set(i as u32, h.as_str());
         }
         // Default model + leave temperature/maxSteps unset (provider
         // applies its defaults).
@@ -2158,6 +2235,8 @@ fn start_streaming_send(
     model: String,
     prompt_snapshot: String,
     turn_start: std::time::Instant,
+    expand_handles: Vec<String>,
+    known_handles: Vec<String>,
 ) -> Response<ChatBody> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let tx_chunks = tx.clone();
@@ -2217,6 +2296,11 @@ fn start_streaming_send(
                 oc.set_schema(&sc.schema);
                 oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
             }
+            // Same pre-expansion as send_agent.
+            let mut ex = req_b.reborrow().init_expand_handles(expand_handles.len() as u32);
+            for (i, h) in expand_handles.iter().enumerate() {
+                ex.set(i as u32, h.as_str());
+            }
             req_b.set_temperature(f32::NAN);
         }
         req.get().set_sink(sink);
@@ -2260,6 +2344,9 @@ fn start_streaming_send(
                 // refresh and stays inspectable in diagnostics, then
                 // surface it as an SSE error so the sender's tab also
                 // renders it inline immediately.
+                // Either way the turn ran: refresh the pre-expansion
+                // window from whatever tools it expanded or called.
+                ctx_done.note_expansions(&conv_id_done, &steps, &known_handles);
                 if text.is_empty() {
                     let surfaced = if !err_text.is_empty() {
                         err_text
@@ -2794,8 +2881,11 @@ async fn handle(
                 if wants_stream {
                     let extra_tools: Vec<StashedCap> =
                         ctx.subagent_mgr_tool().into_iter().collect();
-                    let snapshot =
-                        context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                    let expand = ctx.recent_expansions(id);
+                    let known = cap_handles(&ctx.stash, &extra_tools);
+                    let snapshot = context_snapshot(
+                        &ctx.stash, &extra_tools, &context_msgs, &req_model, &expand,
+                    );
                     return Ok(start_streaming_send(
                         ctx.clone(),
                         u.user_id.clone(),
@@ -2809,6 +2899,8 @@ async fn handle(
                         req_model,
                         snapshot,
                         turn_start,
+                        expand,
+                        known,
                     ));
                 }
                 // Branch: if the user has offered any caps into this
@@ -2828,10 +2920,12 @@ async fn handle(
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
                 }
+                let expand = ctx.recent_expansions(id);
+                let known = cap_handles(&ctx.stash, &extra_tools);
                 let snapshot =
-                    context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                    context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model, &expand);
                 let (text, model, inp, out, steps) =
-                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
+                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model, &expand).await {
                         Ok(r) => r,
                         Err(msg) => {
                             // Persist the failed turn through push_message
@@ -2856,6 +2950,7 @@ async fn handle(
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
                 ctx.record_context(idx, mi, &snapshot);
+                ctx.note_expansions(id, &steps, &known);
                 ctx.note_model_used(&u.user_id, &req_model);
                 // The sender may have closed the tab mid-turn; ping
                 // only if nobody is attached anymore.
@@ -2924,6 +3019,9 @@ fn main() -> Result<()> {
         // keeping recent turns verbatim.
         let compact_tokens = env_usize("DARUDE_CHAT_COMPACT_TOKENS", 3000);
         let keep_recent = env_usize("DARUDE_CHAT_KEEP_RECENT", 6);
+        // How long an expanded capability stays pre-expanded after the
+        // model last used it (see AppCtx.expand_ttl_ms).
+        let expand_ttl_ms = env_usize("DARUDE_CHAT_EXPAND_TTL_SECS", 3600) as u64 * 1000;
 
         // Subagent tree depth: a spawned chat reads it from the
         // init.dat its parent wrote at spawn time; a launched chat
@@ -2950,6 +3048,7 @@ fn main() -> Result<()> {
             store,
             compact_tokens,
             keep_recent,
+            expand_ttl_ms,
             models: Rc::new(RefCell::new(None)),
         };
 

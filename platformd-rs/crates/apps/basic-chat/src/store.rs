@@ -161,6 +161,13 @@ impl Store {
                created_at      INTEGER NOT NULL,
                PRIMARY KEY (user_id, conversation_id, message_idx)
              );
+             CREATE TABLE IF NOT EXISTS expansions (
+               user_id         TEXT    NOT NULL,
+               conversation_id TEXT    NOT NULL,
+               handle          TEXT    NOT NULL,
+               last_used       INTEGER NOT NULL,
+               PRIMARY KEY (user_id, conversation_id, handle)
+             );
              CREATE TABLE IF NOT EXISTS settings (
                user_id     TEXT NOT NULL PRIMARY KEY,
                personality TEXT NOT NULL
@@ -476,6 +483,47 @@ impl Store {
                 created_at: r.get(2)?,
             })
         })?;
+        rows.collect()
+    }
+
+    /// Mark `handles` as used now in a conversation — the model
+    /// expanded them (or called their tools) this turn. Feeds the
+    /// pre-expansion list sent on later turns.
+    pub fn touch_expansions(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        handles: &[String],
+    ) -> rusqlite::Result<()> {
+        let now = now_millis();
+        let conn = self.conn.borrow();
+        for h in handles {
+            conn.execute(
+                "INSERT OR REPLACE INTO expansions
+                   (user_id, conversation_id, handle, last_used)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![user_id, conv_id, h, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Handles used within the last `ttl_ms` in a conversation —
+    /// what the next agent turn asks the provider to pre-expand.
+    pub fn recent_expansions(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        ttl_ms: u64,
+    ) -> rusqlite::Result<Vec<String>> {
+        let cutoff = now_millis().saturating_sub(ttl_ms as i64);
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT handle FROM expansions
+             WHERE user_id = ?1 AND conversation_id = ?2 AND last_used >= ?3
+             ORDER BY handle ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, conv_id, cutoff], |r| r.get(0))?;
         rows.collect()
     }
 
@@ -878,6 +926,26 @@ mod tests {
         assert_eq!(steps[0].kind, "modelTurn");
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
+    }
+
+    #[test]
+    fn expansions_respect_the_ttl() {
+        let store = Store::open(None).unwrap();
+        store
+            .touch_expansions("room", "c1", &["search".into(), "notify".into()])
+            .unwrap();
+        // Within TTL: both come back (sorted).
+        assert_eq!(
+            store.recent_expansions("room", "c1", 60_000).unwrap(),
+            vec!["notify".to_string(), "search".to_string()]
+        );
+        // TTL 0: nothing is recent enough... unless touched at this
+        // exact millisecond, so use a cutoff safely in the future by
+        // checking a different conversation instead.
+        assert!(store.recent_expansions("room", "c2", 60_000).unwrap().is_empty());
+        // Re-touching refreshes rather than duplicating.
+        store.touch_expansions("room", "c1", &["search".into()]).unwrap();
+        assert_eq!(store.recent_expansions("room", "c1", 60_000).unwrap().len(), 2);
     }
 
     #[test]

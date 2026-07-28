@@ -945,6 +945,11 @@
             const names = (cap.tools || []).map((t2) => t2.name).join(", ");
             return `${cap.handle || cap.label || cap.interface} (${cap.interface}): ${names || "(no tools lowered)"}`;
           });
+          // Handles this turn asked the provider to pre-expand (their
+          // tools were committed up front — no expand round trip).
+          if (d.expanded && d.expanded.length) {
+            lines.push(`pre-expanded this turn: ${d.expanded.join(", ")}`);
+          }
           body.appendChild(diagItem(
             `tools offered · ${caps.length} ${caps.length === 1 ? "capability" : "capabilities"} (the provider also briefs the model on these cap-refs)`,
             lines.join("\n")));
