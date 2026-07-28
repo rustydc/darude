@@ -599,6 +599,10 @@ fn maybe_seed_defaults(
         // workspace that offers its workspace.v1 cap into the monitor's
         // `workspaces` slot (`many:`).
         "platformd-rs/crates/apps/workspace-monitor",
+        // Home Assistant — bridge to a remote HA instance (base URL +
+        // token entered via the grain's own UI; LAN targets need an
+        // admin private-egress grant, docs/private-egress.md).
+        "platformd-rs/crates/apps/ha-bridge",
         // The agent multi-grain package — the user-facing chat.
         "platformd-rs/crates/apps/agent",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
