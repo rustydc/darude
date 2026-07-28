@@ -501,27 +501,45 @@ impl Store {
     /// Every recorded agent step for a conversation, in turn + step
     /// order — the tool input/output record for the debug UI.
     pub fn all_steps(&self, user_id: &str, conv_id: &str) -> rusqlite::Result<Vec<StepRow>> {
+        self.steps_in_range(user_id, conv_id, 0, i64::MAX as usize)
+    }
+
+    /// The steps attached to assistant messages in `[start, end)` —
+    /// the windowed variant the lazy-loading chat log uses, so a tail
+    /// fetch doesn't drag every old tool result (and its base64
+    /// blobs) over the wire.
+    pub fn steps_in_range(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        start: usize,
+        end: usize,
+    ) -> rusqlite::Result<Vec<StepRow>> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
                     content, input_tokens, output_tokens, blobs
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
+               AND message_idx >= ?3 AND message_idx < ?4
              ORDER BY message_idx ASC, step_idx ASC",
         )?;
-        let rows = stmt.query_map(params![user_id, conv_id], |r| {
-            let blobs: String = r.get(8)?;
-            Ok(StepRow {
-                message_idx: r.get(0)?,
-                step_idx: r.get(1)?,
-                kind: r.get(2)?,
-                tool_name: r.get(3)?,
-                tool_args: r.get(4)?,
-                content: r.get(5)?,
-                input_tokens: r.get(6)?,
-                output_tokens: r.get(7)?,
-                blobs: serde_json::from_str(&blobs).unwrap_or_default(),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![user_id, conv_id, start as i64, end as i64],
+            |r| {
+                let blobs: String = r.get(8)?;
+                Ok(StepRow {
+                    message_idx: r.get(0)?,
+                    step_idx: r.get(1)?,
+                    kind: r.get(2)?,
+                    tool_name: r.get(3)?,
+                    tool_args: r.get(4)?,
+                    content: r.get(5)?,
+                    input_tokens: r.get(6)?,
+                    output_tokens: r.get(7)?,
+                    blobs: serde_json::from_str(&blobs).unwrap_or_default(),
+                })
+            },
+        )?;
         rows.collect()
     }
 

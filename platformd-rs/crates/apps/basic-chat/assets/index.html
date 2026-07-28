@@ -306,6 +306,12 @@
   .msg:hover .copybtn, .debug .item:hover .copybtn { opacity: 1; }
   .copybtn:hover { color: var(--fg); background: var(--bg); }
   .debug .item { position: relative; }
+  /* Lazy-load sentinel at the top of the chat log. */
+  .older {
+    text-align: center; color: var(--muted); font-size: 11px;
+    padding: 8px; cursor: pointer; user-select: none;
+  }
+  .older:hover { color: var(--fg); }
   /* Diagnostics pane: reuses the .debug block styles for each turn. */
   #diag .empty { color: var(--muted); font-size: 13px; max-width: 720px; margin: 0 auto; width: 100%; }
   #diag .debug summary .muted { font-weight: 400; }
@@ -489,45 +495,114 @@
     return role.charAt(0).toUpperCase() + role.slice(1);
   }
 
+  // Messages fetched per window. The chat log lazy-loads: the initial
+  // fetch brings only the newest window (plus just ITS steps — no old
+  // attachments/blobs over the wire), and scrolling to the top pulls
+  // earlier windows in.
+  const WINDOW = 50;
+  // Absolute index of the earliest rendered message; total count on
+  // the server as of the last window fetch.
+  let loadedStart = 0;
+  let loadingOlder = false;
+
+  // Group a windowed steps list by the (absolute) message index the
+  // steps attach to.
+  function groupSteps(steps) {
+    const byMsg = {};
+    for (const s of steps || []) {
+      (byMsg[s.messageIdx] = byMsg[s.messageIdx] || []).push(s);
+    }
+    return byMsg;
+  }
+
+  // One rendered message row. The step trace attaches to the
+  // assistant message it ran under; it's ordered, so the streamed
+  // layout (turn text, that turn's tool badges, next turn's text, ...)
+  // can be rebuilt from it.
+  function renderRow(m, absIdx, stepsByMsg) {
+    const steps = stepsByMsg[absIdx] || [];
+    const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
+    div.dataset.idx = absIdx;
+    let sawText = false;
+    for (const s of steps) {
+      if (s.kind === "toolResult") {
+        const badge = makeToolBadge(s.toolName);
+        setBadgePreview(badge, s.toolArgs);
+        if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
+        badgeSection(badge, "result", s.content || "(empty)");
+        if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
+        setBadgeStatus(badge, !stepLooksLikeError(s.content));
+        appendBadge(div, badge);
+      } else if (s.content) {
+        appendText(div, s.content);
+        sawText = true;
+      }
+    }
+    // Steps whose model turns carried no text (shouldn't happen on
+    // a clean run) — fall back to the stored message content.
+    if (steps.length && !sawText && m.content) appendText(div, m.content);
+    return div;
+  }
+
+  // The clickable/scroll-triggered "there's more above" sentinel.
+  function olderNotice() {
+    const d = document.createElement("div");
+    d.className = "older";
+    d.textContent = "↑ earlier messages";
+    d.addEventListener("click", loadOlder);
+    return d;
+  }
+
   async function refreshLog() {
-    const r = await fetch(`/api/conversations/${conversationId}`);
+    const r = await fetch(`/api/conversations/${conversationId}?limit=${WINDOW}`);
     if (!r.ok) return;
     const c = await r.json();
-    // The step trace attaches to the assistant message it ran under;
-    // it's ordered, so the streamed layout (turn text, that turn's
-    // tool badges, next turn's text, ...) can be rebuilt from it.
-    const stepsByMsg = {};
-    for (const s of c.steps || []) {
-      (stepsByMsg[s.messageIdx] = stepsByMsg[s.messageIdx] || []).push(s);
-    }
+    loadedStart = c.start;
+    const stepsByMsg = groupSteps(c.steps);
     log.innerHTML = "";
-    c.messages.forEach((m, i) => {
-      const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
-      div.dataset.idx = i;
-      let sawText = false;
-      for (const s of steps) {
-        if (s.kind === "toolResult") {
-          const badge = makeToolBadge(s.toolName);
-          setBadgePreview(badge, s.toolArgs);
-          if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
-          badgeSection(badge, "result", s.content || "(empty)");
-          if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
-          setBadgeStatus(badge, !stepLooksLikeError(s.content));
-          appendBadge(div, badge);
-        } else if (s.content) {
-          appendText(div, s.content);
-          sawText = true;
-        }
-      }
-      // Steps whose model turns carried no text (shouldn't happen on
-      // a clean run) — fall back to the stored message content.
-      if (steps.length && !sawText && m.content) appendText(div, m.content);
-      log.appendChild(div);
-    });
+    if (c.start > 0) log.appendChild(olderNotice());
+    c.messages.forEach((m, i) => log.appendChild(renderRow(m, c.start + i, stepsByMsg)));
     log.scrollTop = log.scrollHeight;
-    lastConv = c;
-    renderDiagnostics(c);
+    // Keep the diagnostics pane current when it's the one on screen.
+    if (!diag.hidden) refreshDiag().catch(() => {});
+  }
+
+  // Pull the previous window in above the current rows, keeping the
+  // viewport anchored on what the user was looking at.
+  async function loadOlder() {
+    if (loadingOlder || loadedStart === 0) return;
+    loadingOlder = true;
+    try {
+      const r = await fetch(
+        `/api/conversations/${conversationId}?before=${loadedStart}&limit=${WINDOW}`);
+      if (!r.ok) return;
+      const c = await r.json();
+      const stepsByMsg = groupSteps(c.steps);
+      const frag = document.createDocumentFragment();
+      c.messages.forEach((m, i) => frag.appendChild(renderRow(m, c.start + i, stepsByMsg)));
+      const notice = log.querySelector(".older");
+      const prevHeight = log.scrollHeight;
+      const prevTop = log.scrollTop;
+      log.insertBefore(frag, notice ? notice.nextSibling : log.firstChild);
+      loadedStart = c.start;
+      if (loadedStart === 0 && notice) notice.remove();
+      log.scrollTop = prevTop + (log.scrollHeight - prevHeight);
+    } finally {
+      loadingOlder = false;
+    }
+  }
+  log.addEventListener("scroll", () => {
+    if (log.scrollTop < 80) loadOlder();
+  });
+
+  // The diagnostics pane wants the COMPLETE record (every message,
+  // step, summary version, and prompt snapshot), so it keeps the
+  // original full fetch — paid only when the tab is open.
+  async function refreshDiag() {
+    const r = await fetch(`/api/conversations/${conversationId}`);
+    if (!r.ok) return;
+    lastConv = await r.json();
+    renderDiagnostics(lastConv);
   }
 
   // A persisted tool result is an error iff its JSON payload is an
@@ -940,10 +1015,10 @@
     composer.hidden = !isChat;
     if (isChat) {
       log.scrollTop = log.scrollHeight;
-    } else if (conversationId && !sending) {
-      // Entering diagnostics: re-fetch so the newest turn's prompt is
-      // there (refreshLog re-renders this pane from the response).
-      refreshLog().catch(() => {});
+    } else if (conversationId) {
+      // Entering diagnostics: fetch the complete record (safe during
+      // a live send — this pane is separate from the chat log).
+      refreshDiag().catch(() => {});
     }
   }
   tabChat.addEventListener("click", () => showTab("chat"));

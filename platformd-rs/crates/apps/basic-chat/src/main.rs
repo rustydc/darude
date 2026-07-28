@@ -2614,11 +2614,40 @@ async fn handle(
     }
 
     // /api/conversations/<id> — the conversation plus its full,
-    // non-destructive debug record: every summary version and the
-    // agent step trace (tool inputs/outputs).
+    // non-destructive debug record: every summary version, the agent
+    // step trace (tool inputs/outputs), and the per-turn prompt
+    // snapshots. With `?limit=N` (and optionally `?before=IDX`) the
+    // response is a WINDOW instead: the N messages before `before`
+    // (default: the end), their absolute start index, the total count,
+    // and only that range's steps — what the lazy-loading chat log
+    // fetches so old attachments/blobs stay off the wire.
     if method == Method::GET {
         if let Some(id) = path.strip_prefix("/api/conversations/") {
             if !id.is_empty() && !id.contains('/') {
+                let q = req.uri().query().map(url_decode_query).unwrap_or_default();
+                let qnum = |k: &str| {
+                    q.iter().find(|(qk, _)| qk == k).and_then(|(_, v)| v.parse::<usize>().ok())
+                };
+                let (before, limit) = (qnum("before"), qnum("limit"));
+                if before.is_some() || limit.is_some() {
+                    return Ok(match room.conversations.iter().find(|c| c.id == id) {
+                        Some(c) => {
+                            let total = c.messages.len();
+                            let end = before.unwrap_or(total).min(total);
+                            let limit = limit.unwrap_or(50).clamp(1, 500);
+                            let start = end.saturating_sub(limit);
+                            let steps = ctx
+                                .store
+                                .steps_in_range(ROOM_KEY, id, start, end)
+                                .unwrap_or_default();
+                            json_resp(StatusCode::OK, &serde_json::json!({
+                                "id": c.id, "title": c.title, "total": total, "start": start,
+                                "messages": &c.messages[start..end], "steps": steps,
+                            }))
+                        }
+                        None => err_resp(StatusCode::NOT_FOUND, "not found"),
+                    });
+                }
                 return Ok(match room.conversations.iter().find(|c| c.id == id) {
                     Some(c) => {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
