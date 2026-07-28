@@ -129,18 +129,32 @@ struct Message {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     model: String,
     /// Millisecond timestamp stamped at creation, 0 for rows stored
-    /// before this field existed. Display-only (the message header's
-    /// time in the UI); never sent to the model.
+    /// before this field existed. An assistant reply is constructed
+    /// when its agent turn completes, so for agent turns this IS the
+    /// completed-at. Display-only (the message header's time in the
+    /// UI); never sent to the model.
     #[serde(rename = "createdAt", default)]
     created_at: u64,
+    /// For assistant replies: how long the agent turn took, in
+    /// milliseconds (context build + model loop + tools). 0 for
+    /// user/system messages and legacy rows. Display-only.
+    #[serde(rename = "durationMs", default)]
+    duration_ms: u64,
 }
 
 impl Message {
     /// An assistant reply stamped with the provider-reported model
-    /// (empty when the provider didn't say).
-    fn assistant(content: impl Into<String>, model: impl Into<String>) -> Self {
+    /// (empty when the provider didn't say) and the turn's wall-clock
+    /// duration. Constructed at turn completion, so `created_at` is
+    /// the completed-at.
+    fn assistant(
+        content: impl Into<String>,
+        model: impl Into<String>,
+        turn_start: std::time::Instant,
+    ) -> Self {
         let mut m = Message::text("assistant", content, "", "");
         m.model = model.into();
+        m.duration_ms = turn_start.elapsed().as_millis() as u64;
         m
     }
 
@@ -154,6 +168,7 @@ impl Message {
             author_id: author_id.into(),
             model: String::new(),
             created_at: now_millis() as u64,
+            duration_ms: 0,
         }
     }
 }
@@ -401,6 +416,7 @@ impl AppCtx {
         let data = serde_json::json!({
             "role": m.role, "author": m.author, "authorId": m.author_id, "content": m.content,
             "model": m.model, "idx": idx, "createdAt": m.created_at,
+            "durationMs": m.duration_ms,
         });
         self.broadcast(conv_id, origin_client, "message", &data.to_string());
     }
@@ -679,6 +695,7 @@ impl AppCtx {
         conv_id: &str,
         model: &str,
     ) -> Result<(String, u32), String> {
+        let turn_start = std::time::Instant::now();
         let llm = self
             .llm
             .borrow()
@@ -703,7 +720,7 @@ impl AppCtx {
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
-                let reply = Message::assistant(text.as_str(), reported_model);
+                let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 self.record_context(idx, mi, &snapshot);
@@ -758,13 +775,14 @@ impl AppCtx {
             tracing::warn!("fired trigger: llm not bound; left the notification in the thread");
             return;
         };
+        let turn_start = std::time::Instant::now();
         let mut context_msgs = self.build_context(&llm, idx).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
         let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
         match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
-                let reply = Message::assistant(text.as_str(), reported_model);
+                let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
                 self.record_context(idx, mi, &snapshot);
@@ -963,6 +981,7 @@ impl AppCtx {
             author_id: m.author_id.clone(),
             model: m.model.clone(),
             created_at: m.created_at,
+            duration_ms: m.duration_ms,
         }));
         out
     }
@@ -2138,6 +2157,7 @@ fn start_streaming_send(
     messages: Vec<Message>,
     model: String,
     prompt_snapshot: String,
+    turn_start: std::time::Instant,
 ) -> Response<ChatBody> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let tx_chunks = tx.clone();
@@ -2247,7 +2267,8 @@ fn start_streaming_send(
                     };
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
-                    let reply = Message::assistant(text.as_str(), reported_model.as_str());
+                    let reply =
+                        Message::assistant(text.as_str(), reported_model.as_str(), turn_start);
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
@@ -2692,9 +2713,14 @@ async fn handle(
                     author_id: u.user_id.clone(),
                     model: String::new(),
                     created_at: now_millis() as u64,
+                    duration_ms: 0,
                 };
                 let umi = ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg, umi);
+                // Turn timing starts here: everything from context
+                // build (compaction included) through the model loop
+                // counts toward the reply's durationMs.
+                let turn_start = std::time::Instant::now();
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
                 };
@@ -2735,6 +2761,7 @@ async fn handle(
                         context_msgs,
                         req_model,
                         snapshot,
+                        turn_start,
                     ));
                 }
                 // Branch: if the user has offered any caps into this
@@ -2771,7 +2798,7 @@ async fn handle(
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     };
-                let reply_msg = Message::assistant(text.as_str(), model.as_str());
+                let reply_msg = Message::assistant(text.as_str(), model.as_str(), turn_start);
                 let mi = ctx.push_message(idx, reply_msg.clone());
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);

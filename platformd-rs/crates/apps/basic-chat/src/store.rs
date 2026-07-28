@@ -206,6 +206,7 @@ impl Store {
         for stmt in [
             "ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let msg = e.to_string();
@@ -346,8 +347,8 @@ impl Store {
         self.conn.borrow().execute(
             "INSERT OR REPLACE INTO messages
                (user_id, conversation_id, idx, role, content, author, author_id, attachments,
-                model, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                model, created_at, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 user_id,
                 conv_id,
@@ -358,7 +359,8 @@ impl Store {
                 m.author_id,
                 attachments,
                 m.model,
-                m.created_at as i64
+                m.created_at as i64,
+                m.duration_ms as i64
             ],
         )?;
         Ok(())
@@ -609,7 +611,8 @@ fn load_messages(
     conv_id: &str,
 ) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, author, author_id, attachments, model, created_at FROM messages
+        "SELECT role, content, author, author_id, attachments, model, created_at, duration_ms
+         FROM messages
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY idx ASC",
     )?;
     let rows = stmt.query_map(params![user_id, conv_id], |r| {
@@ -622,6 +625,7 @@ fn load_messages(
             author_id: r.get(3)?,
             model: r.get(5)?,
             created_at: r.get::<_, i64>(6)? as u64,
+            duration_ms: r.get::<_, i64>(7)? as u64,
         })
     })?;
     rows.collect()
@@ -703,6 +707,14 @@ mod tests {
         // Message::text at construction).
         assert!(convs[0].messages[0].created_at > 0);
         assert_eq!(next_id, 2);
+
+        // An agent turn's duration round-trips too.
+        let mut timed = msg("assistant", "took a while");
+        timed.duration_ms = 23000;
+        store.append_message("u1", "c1", 2, &timed).unwrap();
+        let (convs, _) = store.load_user("u1").unwrap();
+        assert_eq!(convs[0].messages[2].duration_ms, 23000);
+        assert_eq!(convs[0].messages[0].duration_ms, 0);
     }
 
     #[test]

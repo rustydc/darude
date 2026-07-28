@@ -41,21 +41,16 @@
     padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
-  /* The thread reads as ONE continuous white panel (Slack-style):
-     flat message rows, no per-message bubbles, shared side borders,
-     rounded only at the panel's top and bottom. */
-  #log { gap: 0; }
+  /* The thread reads as ONE white surface filling the page
+     (Slack-style): full-width flat rows, no bubbles, no gutters. */
+  #log { gap: 0; padding: 8px 0; background: var(--card); }
   .msg {
-    max-width: 720px; margin: 0 auto; width: 100%;
-    padding: 6px 14px;
-    background: var(--card);
-    border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+    width: 100%; box-sizing: border-box;
+    padding: 4px 16px;
     display: flex; gap: 10px; align-items: flex-start;
     position: relative; /* anchors the hover copy button */
   }
-  .msg:first-child { border-top: 1px solid var(--border); border-radius: 8px 8px 0 0; padding-top: 12px; }
-  .msg:last-child { border-bottom: 1px solid var(--border); border-radius: 0 0 8px 8px; padding-bottom: 12px; }
-  .msg:hover { background: color-mix(in srgb, var(--card) 96%, var(--fg)); }
+  .msg:hover { background: color-mix(in srgb, var(--card) 98%, var(--fg)); }
   /* Left column: the author's avatar (Slack-style rounded square),
      or a placeholder block when there's no image to show. */
   .msg .avatar {
@@ -481,7 +476,7 @@
     log.innerHTML = "";
     c.messages.forEach((m, i) => {
       const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt);
+      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
       div.dataset.idx = i;
       let sawText = false;
       for (const s of steps) {
@@ -697,7 +692,7 @@
   // it itself, or got an earlier delivery — skips the duplicate.
   function appendLiveMessage(m) {
     if (m.idx != null && log.querySelector(`.msg[data-idx="${m.idx}"]`)) return;
-    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt);
+    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
     if (m.idx != null) el.dataset.idx = m.idx;
     log.appendChild(el);
     log.scrollTop = log.scrollHeight;
@@ -959,9 +954,20 @@
     return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   }
 
+  // An agent turn's duration, compact: "0.8s", "23s", "1m 23s".
+  function fmtDur(ms) {
+    const s = ms / 1000;
+    if (s < 10) return `${(Math.round(s * 10) / 10)}s`;
+    if (s < 60) return `${Math.round(s)}s`;
+    return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  }
+
   // One Slack-style message row: avatar column on the left, then a
-  // body column with a name/time header and the message content.
-  function makeMsgEl(role, text, author, authorId, attachments, model, createdAt) {
+  // body column with a name/time header and the message content. An
+  // assistant reply's createdAt is its turn's completion time, so its
+  // header reads "7:07 AM (23s)" — completed-at plus how long the
+  // turn took.
+  function makeMsgEl(role, text, author, authorId, attachments, model, createdAt, durationMs) {
     const div = document.createElement("div");
     div.className = "msg " + role;
     // Left column. User messages show the author's avatar served by
@@ -1002,8 +1008,9 @@
     const timeEl = document.createElement("span");
     timeEl.className = "time";
     if (createdAt) {
-      timeEl.textContent = fmtTime(createdAt);
-      timeEl.title = new Date(createdAt).toLocaleString();
+      timeEl.textContent = fmtTime(createdAt) + (durationMs ? ` (${fmtDur(durationMs)})` : "");
+      timeEl.title = new Date(createdAt).toLocaleString()
+        + (durationMs ? ` · turn took ${fmtDur(durationMs)}` : "");
     }
     head.appendChild(timeEl);
     // Assistant provenance: which model actually produced this reply
