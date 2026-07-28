@@ -112,12 +112,16 @@
     padding: 12px 16px; border-top: 1px solid var(--border); background: var(--card);
     padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
-  .row { max-width: 720px; margin: 0 auto; display: flex; gap: 8px; }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  /* Composer: full-width, white, one line tall by default. JS grows
+     it with its content (autoGrowInput) up to max-height, after which
+     it scrolls. */
   textarea {
-    flex: 1; resize: none; min-height: 36px; max-height: 200px;
-    padding: 8px 10px;
+    flex: 1; resize: none; box-sizing: border-box;
+    height: 34px; max-height: 160px; overflow-y: auto;
+    padding: 6px 10px;
     border: 1px solid var(--border); border-radius: 6px;
-    background: var(--bg); color: var(--fg);
+    background: var(--card); color: var(--fg);
     font: inherit;
   }
   button {
@@ -125,9 +129,9 @@
     padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 500;
   }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
+  .err { color: #b91c1c; font-size: 12px; margin: 4px 0 0; }
   /* Composer attachments: pending chips above the input row. */
-  #pending { max-width: 720px; margin: 0 auto 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+  #pending { margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 6px; }
   #pending:empty { display: none; }
   /* --- mobile ------------------------------------------------------- */
   @media (max-width: 600px) {
@@ -235,9 +239,11 @@
   .debug .empty { color: var(--muted); padding: 2px 0; }
   button.ghost {
     background: transparent; color: var(--muted); font-size: 16px;
-    padding: 4px 8px; margin-left: auto;
+    padding: 4px 8px;
   }
   button.ghost:hover { color: var(--fg); }
+  /* Right-side header cluster: model picker + panel toggles. */
+  .hright { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
   #settings {
     border-bottom: 1px solid var(--border); background: var(--card);
     padding: 12px 16px;
@@ -251,11 +257,10 @@
   }
   #settings .srow { display: flex; align-items: center; gap: 10px; }
   #settings .hint { color: var(--muted); font-size: 11px; }
-  .modelrow { max-width: 720px; margin: 0 auto 6px; display: flex; justify-content: flex-end; }
   #modelSelect {
     font: 12px inherit; color: var(--fg); background: var(--bg);
     border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
-    max-width: 60%;
+    max-width: 200px;
   }
   /* Header tabs: chat (the thread + composer) vs diagnostics (the
      per-turn prompt record). */
@@ -292,8 +297,11 @@
     <button id="tabDiag" class="tab">diagnostics</button>
   </nav>
   <span class="muted" id="who">…</span>
-  <button id="toolsBtn" class="ghost" title="available tools">🧰 <span class="count" id="toolsCount">0</span></button>
-  <button id="settingsBtn" class="ghost" title="personality &amp; instructions" style="margin-left:0">⚙</button>
+  <div class="hright">
+    <select id="modelSelect" title="model" hidden></select>
+    <button id="toolsBtn" class="ghost" title="available tools">🧰 <span class="count" id="toolsCount">0</span></button>
+    <button id="settingsBtn" class="ghost" title="personality &amp; instructions">⚙</button>
+  </div>
 </header>
 <div id="tools" hidden>
   <div class="inner" id="toolsList"></div>
@@ -312,9 +320,6 @@
 <main id="log"></main>
 <main id="diag" hidden></main>
 <footer id="composer">
-  <div class="modelrow">
-    <select id="modelSelect" title="model" hidden></select>
-  </div>
   <div id="pending"></div>
   <div class="row">
     <button id="attachBtn" title="attach an image or PDF">📎</button>
@@ -1208,6 +1213,7 @@
     const attachments = pendingAttachments;
     if (!content && attachments.length === 0) return;
     input.value = "";
+    input.style.height = ""; // back to the one-line default
     pendingAttachments = [];
     renderPending();
     err.textContent = "";
@@ -1411,6 +1417,14 @@
       send();
     }
   });
+  // Grow the composer with its content up to the CSS max-height
+  // (160px), after which it scrolls. +2 covers the borders
+  // (box-sizing: border-box; scrollHeight excludes them).
+  function autoGrowInput() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight + 2, 160) + "px";
+  }
+  input.addEventListener("input", autoGrowInput);
   loadWhoami();
   loadSettings();
   loadModels();
