@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Basic Chat</title>
+<title>Agent Chat</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <style>
   :root {
@@ -41,18 +41,54 @@
     padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
+  /* The thread reads as ONE white surface filling the page
+     (Slack-style): full-width flat rows, no bubbles, no gutters. */
+  #log { gap: 0; padding: 8px 0; background: var(--card); }
   .msg {
-    max-width: 720px; margin: 0 auto; width: 100%;
-    padding: 10px 14px; border-radius: 8px;
-    background: var(--card); border: 1px solid var(--border);
-    white-space: pre-wrap; word-wrap: break-word;
+    width: 100%; box-sizing: border-box;
+    padding: 4px 16px;
+    display: flex; gap: 10px; align-items: flex-start;
+    position: relative; /* anchors the hover copy button */
   }
-  .msg .role { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
-  /* Reply provenance: the model the provider reported actually using
-     (the request often leaves the pick to the router). */
-  .msg .role .model { font-weight: 400; text-transform: none; letter-spacing: 0; opacity: 0.75; }
-  .msg .role .avatar { width: 18px; height: 18px; border-radius: 50%; object-fit: cover; background: var(--border); flex: none; }
-  .msg.user { background: rgba(37, 99, 235, 0.07); border-color: rgba(37, 99, 235, 0.2); }
+  .msg:hover { background: color-mix(in srgb, var(--card) 98%, var(--fg)); }
+  /* Left column: the author's avatar (Slack-style rounded square),
+     or a placeholder block when there's no image to show. */
+  .msg .avatar {
+    width: 36px; height: 36px; border-radius: 6px; object-fit: cover;
+    background: var(--border); flex: none; margin-top: 2px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; overflow: hidden;
+  }
+  .msg .mbody { flex: 1; min-width: 0; white-space: pre-wrap; word-wrap: break-word; }
+  /* Header line: bold name, then time, then reply provenance (the
+     model the provider reported actually using — the request often
+     leaves the pick to the router). */
+  .msg .mhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 1px; white-space: normal; }
+  .msg .mhead .name { font-weight: 700; }
+  /* Name colors: the assistant wears a fixed violet; each user gets a
+     stable color hashed from their user id (see nameColorClass), so
+     collaborators are tellable apart at a glance. Hues are re-tuned
+     for dark mode below. */
+  .mhead .name.nc-ai { color: #7c3aed; }
+  .mhead .name.nc0 { color: #b91c1c; }
+  .mhead .name.nc1 { color: #c2410c; }
+  .mhead .name.nc2 { color: #4d7c0f; }
+  .mhead .name.nc3 { color: #047857; }
+  .mhead .name.nc4 { color: #0e7490; }
+  .mhead .name.nc5 { color: #1d4ed8; }
+  .mhead .name.nc6 { color: #be185d; }
+  @media (prefers-color-scheme: dark) {
+    .mhead .name.nc-ai { color: #a78bfa; }
+    .mhead .name.nc0 { color: #f87171; }
+    .mhead .name.nc1 { color: #fb923c; }
+    .mhead .name.nc2 { color: #a3e635; }
+    .mhead .name.nc3 { color: #34d399; }
+    .mhead .name.nc4 { color: #22d3ee; }
+    .mhead .name.nc5 { color: #60a5fa; }
+    .mhead .name.nc6 { color: #f472b6; }
+  }
+  .msg .mhead .time { color: var(--muted); font-size: 11px; }
+  .msg .mhead .model { color: var(--muted); font-size: 11px; opacity: 0.85; }
   /* Markdown-rendered message bodies (assistant turns). The parser
      owns paragraph/line breaks, so undo the .msg pre-wrap. */
   .msg .md { white-space: normal; }
@@ -98,12 +134,16 @@
     padding: 12px 16px; border-top: 1px solid var(--border); background: var(--card);
     padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
-  .row { max-width: 720px; margin: 0 auto; display: flex; gap: 8px; }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  /* Composer: full-width, white, one line tall by default. JS grows
+     it with its content (autoGrowInput) up to max-height, after which
+     it scrolls. */
   textarea {
-    flex: 1; resize: none; min-height: 36px; max-height: 200px;
-    padding: 8px 10px;
+    flex: 1; resize: none; box-sizing: border-box;
+    height: 34px; max-height: 160px; overflow-y: auto;
+    padding: 6px 10px;
     border: 1px solid var(--border); border-radius: 6px;
-    background: var(--bg); color: var(--fg);
+    background: var(--card); color: var(--fg);
     font: inherit;
   }
   button {
@@ -111,15 +151,16 @@
     padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 500;
   }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .err { color: #b91c1c; font-size: 12px; max-width: 720px; margin: 4px auto 0; }
+  .err { color: #b91c1c; font-size: 12px; margin: 4px 0 0; }
   /* Composer attachments: pending chips above the input row. */
-  #pending { max-width: 720px; margin: 0 auto 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+  #pending { margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 6px; }
   #pending:empty { display: none; }
   /* --- mobile ------------------------------------------------------- */
   @media (max-width: 600px) {
     header { padding: 8px 10px; padding-top: calc(8px + env(safe-area-inset-top)); gap: 8px; }
     header #who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
     main { padding: 12px 10px; }
+    .msg .avatar { width: 28px; height: 28px; font-size: 14px; }
     footer { padding: 8px 10px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
     /* 16px stops mobile browsers auto-zooming the focused composer. */
     textarea, #settings textarea { font-size: 16px; }
@@ -187,11 +228,12 @@
     max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
   }
   @keyframes toolpulse { 50% { opacity: 0.3; } }
-  /* Non-destructive debug record: every compaction summary + the
-     agent step trace (tool inputs/outputs), kept and inspectable. */
+  /* Diagnostics blocks (the diagnostics tab): one collapsible section
+     per agent turn — the full recorded prompt + step trace — plus the
+     compaction-summary history. Non-destructive and inspectable. */
   .debug {
-    max-width: 720px; margin: 4px auto 8px; width: 100%;
-    border: 1px dashed var(--border); border-radius: 8px;
+    max-width: 720px; margin: 0 auto; width: 100%;
+    border: 1px solid var(--border); border-radius: 8px;
     background: var(--card);
     font-size: 12px;
   }
@@ -219,9 +261,11 @@
   .debug .empty { color: var(--muted); padding: 2px 0; }
   button.ghost {
     background: transparent; color: var(--muted); font-size: 16px;
-    padding: 4px 8px; margin-left: auto;
+    padding: 4px 8px;
   }
   button.ghost:hover { color: var(--fg); }
+  /* Right-side header cluster: model picker + panel toggles. */
+  .hright { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
   #settings {
     border-bottom: 1px solid var(--border); background: var(--card);
     padding: 12px 16px;
@@ -235,20 +279,57 @@
   }
   #settings .srow { display: flex; align-items: center; gap: 10px; }
   #settings .hint { color: var(--muted); font-size: 11px; }
-  .modelrow { max-width: 720px; margin: 0 auto 6px; display: flex; justify-content: flex-end; }
   #modelSelect {
     font: 12px inherit; color: var(--fg); background: var(--bg);
     border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
-    max-width: 60%;
+    max-width: 200px;
   }
+  /* Header tabs: chat (the thread + composer) vs diagnostics (the
+     per-turn prompt record). */
+  .tabs { display: flex; gap: 2px; }
+  .tabs .tab {
+    background: transparent; color: var(--muted); font: inherit;
+    font-size: 12px; padding: 4px 10px; border-radius: 6px;
+  }
+  .tabs .tab:hover { color: var(--fg); }
+  .tabs .tab.active { background: var(--bg); color: var(--fg); font-weight: 600; }
+  /* `main { display:flex }` (and header flex) would defeat the UA's
+     [hidden] rule, so restate it for the tab-switched panes. */
+  main[hidden], footer[hidden] { display: none; }
+  /* Hover copy button on messages and diagnostic prompt blocks. */
+  .copybtn {
+    position: absolute; top: 4px; right: 4px;
+    background: transparent; border: none; color: var(--muted);
+    font-size: 13px; line-height: 1; padding: 3px 5px; cursor: pointer;
+    border-radius: 4px; opacity: 0; transition: opacity 0.12s;
+  }
+  .msg:hover .copybtn, .debug .item:hover .copybtn { opacity: 1; }
+  .copybtn:hover { color: var(--fg); background: var(--bg); }
+  .debug .item { position: relative; }
+  /* Lazy-load sentinel at the top of the chat log. */
+  .older {
+    text-align: center; color: var(--muted); font-size: 11px;
+    padding: 8px; cursor: pointer; user-select: none;
+  }
+  .older:hover { color: var(--fg); }
+  /* Diagnostics pane: reuses the .debug block styles for each turn. */
+  #diag .empty { color: var(--muted); font-size: 13px; max-width: 720px; margin: 0 auto; width: 100%; }
+  #diag .debug summary .muted { font-weight: 400; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Basic Chat</h1>
+  <h1>Agent Chat</h1>
+  <nav class="tabs">
+    <button id="tabChat" class="tab active">chat</button>
+    <button id="tabDiag" class="tab">diagnostics</button>
+  </nav>
   <span class="muted" id="who">…</span>
-  <button id="toolsBtn" class="ghost" title="available tools">🧰 <span class="count" id="toolsCount">0</span></button>
-  <button id="settingsBtn" class="ghost" title="personality &amp; instructions" style="margin-left:0">⚙</button>
+  <div class="hright">
+    <select id="modelSelect" title="model" hidden></select>
+    <button id="toolsBtn" class="ghost" title="available tools">🧰 <span class="count" id="toolsCount">0</span></button>
+    <button id="settingsBtn" class="ghost" title="personality &amp; instructions">⚙</button>
+  </div>
 </header>
 <div id="tools" hidden>
   <div class="inner" id="toolsList"></div>
@@ -265,10 +346,8 @@
   </div>
 </div>
 <main id="log"></main>
-<footer>
-  <div class="modelrow">
-    <select id="modelSelect" title="model" hidden></select>
-  </div>
+<main id="diag" hidden></main>
+<footer id="composer">
   <div id="pending"></div>
   <div class="row">
     <button id="attachBtn" title="attach an image or PDF">📎</button>
@@ -300,7 +379,18 @@
   const attachBtn = document.getElementById("attachBtn");
   const fileInput = document.getElementById("fileInput");
   const pendingEl = document.getElementById("pending");
+  const tabChat = document.getElementById("tabChat");
+  const tabDiag = document.getElementById("tabDiag");
+  const diag = document.getElementById("diag");
+  const composer = document.getElementById("composer");
   let conversationId = null;
+  // Last conversation payload fetched (messages + steps + summaries +
+  // per-turn prompt contexts) — what the diagnostics tab renders.
+  let lastConv = null;
+  // True while this tab is consuming a live send stream. Gates the
+  // visibility-regain resync: a live stream repaints on its own, and
+  // rebuilding the log under it would orphan the streaming element.
+  let sending = false;
   // This browser tab's identity for the live stream: the server tags
   // each broadcast with the sender's clientId and skips echoing a
   // message back to the tab that sent it (so we don't double-render).
@@ -315,6 +405,13 @@
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ clientId, visible: document.visibilityState === "visible" }),
     }).catch(() => {});
+    // Coming back to a backgrounded tab: the browser may have killed
+    // the send stream (its own error path resyncs) or dropped SSE
+    // events while hidden — resync from the server so a reply that
+    // finished while we were away isn't lost until a manual reload.
+    if (document.visibilityState === "visible" && conversationId && !sending) {
+      refreshLog().catch(() => {});
+    }
   });
   let myDisplayName = "you";
   let myUserId = "";
@@ -387,54 +484,125 @@
     }
   }
 
-  // The label shown above a message: a user message is attributed to
-  // its author's display name (this is a shared, multi-user chat);
-  // system keeps its role; assistant wears the agent's name when the
-  // grain is embodied ("acts as").
+  // The name shown on a message's header line: a user message is
+  // attributed to its author's display name (this is a shared,
+  // multi-user chat); system keeps its role; assistant wears the
+  // agent's name when the grain is embodied ("acts as"). Bare role
+  // fallbacks are capitalized for the Slack-style header.
   function roleLabel(role, author) {
-    if (role === "user") return author || "user";
+    if (role === "user") return author || "User";
     if (role === "assistant" && actsAsName) return actsAsName;
-    return role;
+    return role.charAt(0).toUpperCase() + role.slice(1);
+  }
+
+  // Messages fetched per window. The chat log lazy-loads: the initial
+  // fetch brings only the newest window (plus just ITS steps — no old
+  // attachments/blobs over the wire), and scrolling to the top pulls
+  // earlier windows in.
+  const WINDOW = 50;
+  // Absolute index of the earliest rendered message; total count on
+  // the server as of the last window fetch.
+  let loadedStart = 0;
+  let loadingOlder = false;
+
+  // Group a windowed steps list by the (absolute) message index the
+  // steps attach to.
+  function groupSteps(steps) {
+    const byMsg = {};
+    for (const s of steps || []) {
+      (byMsg[s.messageIdx] = byMsg[s.messageIdx] || []).push(s);
+    }
+    return byMsg;
+  }
+
+  // One rendered message row. The step trace attaches to the
+  // assistant message it ran under; it's ordered, so the streamed
+  // layout (turn text, that turn's tool badges, next turn's text, ...)
+  // can be rebuilt from it.
+  function renderRow(m, absIdx, stepsByMsg) {
+    const steps = stepsByMsg[absIdx] || [];
+    const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
+    div.dataset.idx = absIdx;
+    let sawText = false;
+    for (const s of steps) {
+      if (s.kind === "toolResult") {
+        const badge = makeToolBadge(s.toolName);
+        setBadgePreview(badge, s.toolArgs);
+        if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
+        badgeSection(badge, "result", s.content || "(empty)");
+        if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
+        setBadgeStatus(badge, !stepLooksLikeError(s.content));
+        appendBadge(div, badge);
+      } else if (s.content) {
+        appendText(div, s.content);
+        sawText = true;
+      }
+    }
+    // Steps whose model turns carried no text (shouldn't happen on
+    // a clean run) — fall back to the stored message content.
+    if (steps.length && !sawText && m.content) appendText(div, m.content);
+    return div;
+  }
+
+  // The clickable/scroll-triggered "there's more above" sentinel.
+  function olderNotice() {
+    const d = document.createElement("div");
+    d.className = "older";
+    d.textContent = "↑ earlier messages";
+    d.addEventListener("click", loadOlder);
+    return d;
   }
 
   async function refreshLog() {
-    const r = await fetch(`/api/conversations/${conversationId}`);
+    const r = await fetch(`/api/conversations/${conversationId}?limit=${WINDOW}`);
     if (!r.ok) return;
     const c = await r.json();
-    // The step trace attaches to the assistant message it ran under;
-    // it's ordered, so the streamed layout (turn text, that turn's
-    // tool badges, next turn's text, ...) can be rebuilt from it.
-    const stepsByMsg = {};
-    for (const s of c.steps || []) {
-      (stepsByMsg[s.messageIdx] = stepsByMsg[s.messageIdx] || []).push(s);
-    }
+    loadedStart = c.start;
+    const stepsByMsg = groupSteps(c.steps);
     log.innerHTML = "";
-    c.messages.forEach((m, i) => {
-      const steps = stepsByMsg[i] || [];
-      const div = makeMsgEl(m.role, steps.length ? "" : m.content, m.author, m.authorId, m.attachments, m.model);
-      let sawText = false;
-      for (const s of steps) {
-        if (s.kind === "toolResult") {
-          const badge = makeToolBadge(s.toolName);
-          setBadgePreview(badge, s.toolArgs);
-          if (s.toolArgs) badgeSection(badge, "args", s.toolArgs);
-          badgeSection(badge, "result", s.content || "(empty)");
-          if (s.blobs && s.blobs.length) badgeBlobs(badge, s.blobs);
-          setBadgeStatus(badge, !stepLooksLikeError(s.content));
-          appendBadge(div, badge);
-        } else if (s.content) {
-          appendText(div, s.content);
-          sawText = true;
-        }
-      }
-      // Steps whose model turns carried no text (shouldn't happen on
-      // a clean run) — fall back to the stored message content.
-      if (steps.length && !sawText && m.content) appendText(div, m.content);
-      log.appendChild(div);
-    });
-    const dbg = renderDebug(c.summaries || [], c.steps || []);
-    if (dbg) log.appendChild(dbg);
+    if (c.start > 0) log.appendChild(olderNotice());
+    c.messages.forEach((m, i) => log.appendChild(renderRow(m, c.start + i, stepsByMsg)));
     log.scrollTop = log.scrollHeight;
+    // Keep the diagnostics pane current when it's the one on screen.
+    if (!diag.hidden) refreshDiag().catch(() => {});
+  }
+
+  // Pull the previous window in above the current rows, keeping the
+  // viewport anchored on what the user was looking at.
+  async function loadOlder() {
+    if (loadingOlder || loadedStart === 0) return;
+    loadingOlder = true;
+    try {
+      const r = await fetch(
+        `/api/conversations/${conversationId}?before=${loadedStart}&limit=${WINDOW}`);
+      if (!r.ok) return;
+      const c = await r.json();
+      const stepsByMsg = groupSteps(c.steps);
+      const frag = document.createDocumentFragment();
+      c.messages.forEach((m, i) => frag.appendChild(renderRow(m, c.start + i, stepsByMsg)));
+      const notice = log.querySelector(".older");
+      const prevHeight = log.scrollHeight;
+      const prevTop = log.scrollTop;
+      log.insertBefore(frag, notice ? notice.nextSibling : log.firstChild);
+      loadedStart = c.start;
+      if (loadedStart === 0 && notice) notice.remove();
+      log.scrollTop = prevTop + (log.scrollHeight - prevHeight);
+    } finally {
+      loadingOlder = false;
+    }
+  }
+  log.addEventListener("scroll", () => {
+    if (log.scrollTop < 80) loadOlder();
+  });
+
+  // The diagnostics pane wants the COMPLETE record (every message,
+  // step, summary version, and prompt snapshot), so it keeps the
+  // original full fetch — paid only when the tab is open.
+  async function refreshDiag() {
+    const r = await fetch(`/api/conversations/${conversationId}`);
+    if (!r.ok) return;
+    lastConv = await r.json();
+    renderDiagnostics(lastConv);
   }
 
   // A persisted tool result is an error iff its JSON payload is an
@@ -529,7 +697,7 @@
     if (msgEl._lastSeg !== "tools") {
       const row = document.createElement("div");
       row.className = "tools";
-      msgEl.appendChild(row);
+      msgEl._body.appendChild(row);
       msgEl._curTools = row;
       msgEl._lastSeg = "tools";
     }
@@ -545,7 +713,7 @@
     if (msgEl._lastSeg === "tools") {
       const seg = document.createElement("div");
       seg._raw = "";
-      msgEl.appendChild(seg);
+      msgEl._body.appendChild(seg);
       msgEl._textEl = seg;
       msgEl._lastSeg = "text";
     }
@@ -597,6 +765,14 @@
     evtSource = new EventSource(
       `/api/conversations/${conversationId}/events?clientId=${encodeURIComponent(clientId)}&visible=${vis}`
     );
+    // The server has no event replay, so anything broadcast while the
+    // stream was down is gone — resync on every REconnect (browsers
+    // auto-reconnect EventSource after a drop, e.g. backgrounding).
+    let opened = false;
+    evtSource.addEventListener("open", () => {
+      if (opened && !sending) refreshLog().catch(() => {});
+      opened = true;
+    });
     evtSource.addEventListener("message", (e) => {
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
@@ -611,67 +787,242 @@
     });
   }
 
-  // Append a live message from a collaborator, keeping it above the
-  // debug panel (which always renders last).
+  // Append a live message from the event stream. Broadcasts carry the
+  // message's index in the conversation; assistant replies go to EVERY
+  // tab (including the sender's, whose send stream may have died in
+  // the background), so a tab that already rendered index N — streamed
+  // it itself, or got an earlier delivery — skips the duplicate.
   function appendLiveMessage(m) {
-    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model);
-    const dbg = log.querySelector(".debug");
-    if (dbg) log.insertBefore(el, dbg);
-    else log.appendChild(el);
+    if (m.idx != null && log.querySelector(`.msg[data-idx="${m.idx}"]`)) return;
+    const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
+    if (m.idx != null) el.dataset.idx = m.idx;
+    log.appendChild(el);
     log.scrollTop = log.scrollHeight;
   }
 
-  // Render the non-destructive debug record: every compaction summary
-  // version and the agent step trace (tool calls + results). Collapsed
-  // by default so it stays out of the way.
-  function renderDebug(summaries, steps) {
-    if (summaries.length === 0 && steps.length === 0) return null;
-    const det = document.createElement("details");
-    det.className = "debug";
-    const sum = document.createElement("summary");
-    sum.textContent = `🔧 context & tool log · ${summaries.length} ${summaries.length === 1 ? "summary" : "summaries"} · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
-    det.appendChild(sum);
-    const body = document.createElement("div");
-    body.className = "dbody";
+  // --- clipboard ----------------------------------------------------
+  // Copy writes BOTH flavors when rich content is available: text/html
+  // (the rendered message, pastes rich into docs/editors) and
+  // text/plain (the raw markdown source, pastes clean into terminals
+  // and code). The paste target picks whichever it understands.
+  async function copyToClipboard(text, html) {
+    try {
+      if (html && navigator.clipboard && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({
+          "text/plain": new Blob([text], { type: "text/plain" }),
+          "text/html": new Blob([html], { type: "text/html" }),
+        })]);
+        return true;
+      }
+    } catch { /* fall through to plain text */ }
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { return false; }
+  }
+
+  // A hover copy button appended to `el`. `getText` yields the plain /
+  // markdown flavor; `getHtml` (optional) the rich flavor.
+  function addCopyBtn(el, getText, getHtml) {
+    const btn = document.createElement("button");
+    btn.className = "copybtn";
+    btn.title = getHtml ? "copy (markdown + rich text)" : "copy";
+    btn.textContent = "⧉";
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const ok = await copyToClipboard(getText(), getHtml ? getHtml() : null);
+      btn.textContent = ok ? "✓" : "✗";
+      setTimeout(() => { btn.textContent = "⧉"; }, 1200);
+    });
+    el.appendChild(btn);
+  }
+
+  // A message's raw (markdown-source) text: its body's text segments
+  // in order, skipping the name/time header, tool badge rows, and
+  // attachments.
+  function msgRawText(div) {
+    let out = "";
+    for (const ch of div._body.children) {
+      if (ch.classList.contains("mhead") || ch.classList.contains("tools") ||
+          ch.classList.contains("atts")) continue;
+      out += ch._raw != null ? ch._raw : ch.textContent;
+    }
+    return out;
+  }
+
+  // The rich flavor: rendered markdown segments keep their HTML;
+  // plain-text segments are escaped with hard breaks preserved.
+  function msgHtml(div) {
+    let out = "";
+    for (const ch of div._body.children) {
+      if (ch.classList.contains("mhead") || ch.classList.contains("tools") ||
+          ch.classList.contains("atts")) continue;
+      out += ch.classList.contains("md")
+        ? ch.innerHTML
+        : `<p>${escapeHtml(ch.textContent).replace(/\n/g, "<br>")}</p>`;
+    }
+    return out;
+  }
+
+  // --- diagnostics tab ------------------------------------------------
+  // One prompt/step block: a tag line + <pre> body + copy button.
+  function diagItem(tagText, bodyText) {
+    const it = document.createElement("div");
+    it.className = "item";
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = tagText;
+    it.appendChild(tag);
+    const pre = document.createElement("pre");
+    pre.textContent = bodyText;
+    it.appendChild(pre);
+    addCopyBtn(it, () => bodyText);
+    return it;
+  }
+
+  function diagHeading(body, text) {
+    const h = document.createElement("h4");
+    h.textContent = text;
+    body.appendChild(h);
+  }
+
+  // The diagnostics pane: one collapsible section per agent turn with
+  // the full recorded prompt (the reconstructed provider preamble, the
+  // tool set offered, then every message this grain sent — system
+  // briefings, the live compaction summary, and the verbatim tail) and
+  // that turn's step trace; then the compaction-summary history.
+  function renderDiagnostics(c) {
+    diag.innerHTML = "";
+    if (!c) return;
+    const stepsByMsg = {};
+    for (const s of c.steps || []) {
+      (stepsByMsg[s.messageIdx] = stepsByMsg[s.messageIdx] || []).push(s);
+    }
+    const ctxByMsg = {};
+    for (const t of c.contexts || []) ctxByMsg[t.messageIdx] = t;
+    const turnIdxs = [...new Set([
+      ...Object.keys(stepsByMsg).map(Number),
+      ...Object.keys(ctxByMsg).map(Number),
+    ])].sort((a, b) => a - b);
+    const summaries = c.summaries || [];
+
+    if (turnIdxs.length === 0 && summaries.length === 0) {
+      const p = document.createElement("div");
+      p.className = "empty";
+      p.textContent = "Nothing recorded yet — send a message and each agent turn's full prompt and tool trace will appear here.";
+      diag.appendChild(p);
+      return;
+    }
+
+    turnIdxs.forEach((mi, n) => {
+      const t = ctxByMsg[mi];
+      const d = t && t.data && typeof t.data === "object" ? t.data : null;
+      const steps = stepsByMsg[mi] || [];
+      const det = document.createElement("details");
+      det.className = "debug";
+      if (n === turnIdxs.length - 1) det.open = true;
+      const sum = document.createElement("summary");
+      const bits = [`turn ${n + 1}`, `reply #${mi}`];
+      if (d) bits.push(`${(d.messages || []).length} prompt messages`);
+      bits.push(`${steps.length} ${steps.length === 1 ? "step" : "steps"}`);
+      if (d && d.model) bits.push(d.model);
+      sum.textContent = "📤 " + bits.join(" · ");
+      det.appendChild(sum);
+      const body = document.createElement("div");
+      body.className = "dbody";
+
+      if (d) {
+        diagHeading(body, "Prompt sent to the agent");
+        if (d.basePrompt) {
+          body.appendChild(diagItem(
+            "system · agent operating manual (reconstructed — the provider's loop prepends this)",
+            d.basePrompt));
+        }
+        const caps = d.tools || [];
+        if (caps.length) {
+          const lines = caps.map((cap) => {
+            const names = (cap.tools || []).map((t2) => t2.name).join(", ");
+            return `${cap.handle || cap.label || cap.interface} (${cap.interface}): ${names || "(no tools lowered)"}`;
+          });
+          body.appendChild(diagItem(
+            `tools offered · ${caps.length} ${caps.length === 1 ? "capability" : "capabilities"} (the provider also briefs the model on these cap-refs)`,
+            lines.join("\n")));
+        }
+        for (const m of d.messages || []) {
+          let tag = m.role;
+          const atts = m.attachments || [];
+          if (atts.length) {
+            tag += ` · ${atts.length} attachment${atts.length === 1 ? "" : "s"}: ` +
+              atts.map((a) => a.fileName || a.mimeType).join(", ");
+          }
+          body.appendChild(diagItem(tag, m.content));
+        }
+      } else {
+        const p = document.createElement("div");
+        p.className = "empty";
+        p.textContent = "(full prompt not recorded for this turn — snapshots are kept for turns from now on)";
+        body.appendChild(p);
+      }
+
+      if (steps.length) {
+        diagHeading(body, "Agent steps (model turns + tool inputs / outputs)");
+        for (const s of steps) {
+          let label, detail;
+          if (s.kind === "toolResult") {
+            label = `🛠 ${s.toolName || "tool"}`;
+            const args = s.toolArgs ? `args: ${s.toolArgs}\n` : "";
+            detail = `${args}result: ${s.content}`;
+          } else {
+            label = "💭 model turn";
+            detail = s.content || "(tool call only)";
+          }
+          const it = diagItem(label, detail);
+          if (s.blobs && s.blobs.length) it.appendChild(attachmentsEl(s.blobs));
+          body.appendChild(it);
+        }
+      }
+
+      det.appendChild(body);
+      diag.appendChild(det);
+    });
 
     if (summaries.length) {
-      const h = document.createElement("h4");
-      h.textContent = "Compaction summaries";
-      body.appendChild(h);
+      const det = document.createElement("details");
+      det.className = "debug";
+      const sum = document.createElement("summary");
+      sum.textContent = `🗜 compaction summaries · ${summaries.length} ${summaries.length === 1 ? "version" : "versions"}`;
+      det.appendChild(sum);
+      const body = document.createElement("div");
+      body.className = "dbody";
       for (const s of summaries) {
-        const it = document.createElement("div");
-        it.className = "item";
-        const tag = `summary v${s.seq} · folds first ${s.covered} message${s.covered === 1 ? "" : "s"}`;
-        it.innerHTML = `<span class="tag">${escapeHtml(tag)}</span><pre>${escapeHtml(s.content)}</pre>`;
-        body.appendChild(it);
+        body.appendChild(diagItem(
+          `summary v${s.seq} · folds first ${s.covered} message${s.covered === 1 ? "" : "s"}`,
+          s.content));
       }
+      det.appendChild(body);
+      diag.appendChild(det);
     }
-
-    if (steps.length) {
-      const h = document.createElement("h4");
-      h.textContent = "Agent steps (tool inputs / outputs)";
-      body.appendChild(h);
-      for (const s of steps) {
-        const it = document.createElement("div");
-        it.className = "item";
-        let label, detail;
-        if (s.kind === "toolResult") {
-          label = `🛠 ${s.toolName || "tool"}  ·  msg ${s.messageIdx}`;
-          const args = s.toolArgs ? `args: ${s.toolArgs}\n` : "";
-          detail = `${args}result: ${s.content}`;
-        } else {
-          label = `💭 model turn  ·  msg ${s.messageIdx}`;
-          detail = s.content || "(tool call only)";
-        }
-        it.innerHTML = `<span class="tag">${escapeHtml(label)}</span><pre>${escapeHtml(detail)}</pre>`;
-        if (s.blobs && s.blobs.length) it.appendChild(attachmentsEl(s.blobs));
-        body.appendChild(it);
-      }
-    }
-
-    det.appendChild(body);
-    return det;
   }
+
+  // Tab switching: chat (thread + composer) vs diagnostics.
+  function showTab(which) {
+    const isChat = which === "chat";
+    tabChat.classList.toggle("active", isChat);
+    tabDiag.classList.toggle("active", !isChat);
+    log.hidden = !isChat;
+    diag.hidden = isChat;
+    composer.hidden = !isChat;
+    if (isChat) {
+      log.scrollTop = log.scrollHeight;
+    } else if (conversationId) {
+      // Entering diagnostics: fetch the complete record (safe during
+      // a live send — this pane is separate from the chat log).
+      refreshDiag().catch(() => {});
+    }
+  }
+  tabChat.addEventListener("click", () => showTab("chat"));
+  tabDiag.addEventListener("click", () => showTab("diag"));
 
   // Render a message's attachments: inline previews for images, a
   // labeled chip for PDFs. `a.data` is base64 (as stored/sent).
@@ -698,55 +1049,110 @@
     return wrap;
   }
 
-  function makeMsgEl(role, text, author, authorId, attachments, model) {
+  // A message's time, Slack-style ("3:42 PM"); empty for messages
+  // stored before timestamps existed (createdAt 0/absent).
+  function fmtTime(ms) {
+    if (!ms) return "";
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  // The color class for a message's name header: fixed violet for the
+  // assistant, else one of 7 hues hashed from the author's stable user
+  // id (falling back to the display name), so each collaborator keeps
+  // one color everywhere — including across reloads and tabs.
+  function nameColorClass(role, authorId, author) {
+    if (role === "assistant") return "nc-ai";
+    if (role !== "user") return "";
+    const key = authorId || author || "user";
+    let h = 0;
+    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return "nc" + (h % 7);
+  }
+
+  // An agent turn's duration, compact: "0.8s", "23s", "1m 23s".
+  function fmtDur(ms) {
+    const s = ms / 1000;
+    if (s < 10) return `${(Math.round(s * 10) / 10)}s`;
+    if (s < 60) return `${Math.round(s)}s`;
+    return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  }
+
+  // One Slack-style message row: avatar column on the left, then a
+  // body column with a name/time header and the message content. An
+  // assistant reply's createdAt is its turn's completion time, so its
+  // header reads "7:07 AM (23s)" — completed-at plus how long the
+  // turn took.
+  function makeMsgEl(role, text, author, authorId, attachments, model, createdAt, durationMs) {
     const div = document.createElement("div");
     div.className = "msg " + role;
-    const roleEl = document.createElement("div");
-    roleEl.className = "role";
-    // User messages in this shared thread show the author's avatar served
-    // by the platform at /_darude/avatar/{opaque-id}.webp — the grain never
-    // sees the bytes. The id is the per-instance X-Darude-User-Id we stored
-    // with the message. Falls back to an <img> error → initials handled by
-    // the platform's generated SVG, so there's nothing to do client-side.
+    // Left column. User messages show the author's avatar served by
+    // the platform at /_darude/avatar/{opaque-id}.webp — the grain
+    // never sees the bytes; the id is the per-instance
+    // X-Darude-User-Id stored with the message. Embodied chats put the
+    // agent's face on assistant rows (the by-handle flavor of the same
+    // path; the persona is grain-level, so the CURRENT embodiment is
+    // the right lens even for history). No image → a placeholder block.
+    let avatarUrl = null;
     if (role === "user" && authorId) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.src = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
-      roleEl.appendChild(img);
+      avatarUrl = `/_darude/avatar/${encodeURIComponent(authorId)}.webp`;
+    } else if (role === "assistant" && actsAs) {
+      avatarUrl = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
     }
-    // Embodied chats put the agent's face on assistant bubbles — the
-    // by-handle flavor of the same platform-served path (the persona is
-    // grain-level, so the CURRENT embodiment is the right lens even for
-    // history). Not embodied → the bare role label, as before.
-    if (role === "assistant" && actsAs) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.src = `/_darude/avatar/by-handle/${encodeURIComponent(actsAs)}.webp`;
-      roleEl.appendChild(img);
+    let av;
+    if (avatarUrl) {
+      av = document.createElement("img");
+      av.alt = "";
+      av.src = avatarUrl;
+    } else {
+      av = document.createElement("div");
+      const label = roleLabel(role, author);
+      av.textContent = role === "assistant" ? "🤖" : (label[0] || "?").toUpperCase();
     }
+    av.className = "avatar";
+    div.appendChild(av);
+
+    // Body column: header line, then the content segments.
+    const body = document.createElement("div");
+    body.className = "mbody";
+    const head = document.createElement("div");
+    head.className = "mhead";
     const nameEl = document.createElement("span");
+    nameEl.className = "name";
+    const nc = nameColorClass(role, authorId, author);
+    if (nc) nameEl.classList.add(nc);
     nameEl.textContent = roleLabel(role, author);
-    roleEl.appendChild(nameEl);
+    head.appendChild(nameEl);
+    const timeEl = document.createElement("span");
+    timeEl.className = "time";
+    if (createdAt) {
+      timeEl.textContent = fmtTime(createdAt) + (durationMs ? ` (${fmtDur(durationMs)})` : "");
+      timeEl.title = new Date(createdAt).toLocaleString()
+        + (durationMs ? ` · turn took ${fmtDur(durationMs)}` : "");
+    }
+    head.appendChild(timeEl);
     // Assistant provenance: which model actually produced this reply
     // (provider-reported; the streaming path fills it in at `done`).
     const modelEl = document.createElement("span");
     modelEl.className = "model";
-    if (role === "assistant" && model) modelEl.textContent = "· " + model;
-    roleEl.appendChild(modelEl);
+    if (role === "assistant" && model) modelEl.textContent = model;
+    head.appendChild(modelEl);
     div._modelEl = modelEl;
-    div.appendChild(roleEl);
+    body.appendChild(head);
     const textEl = document.createElement("div");
     textEl._raw = text;
     renderBody(textEl, role, text);
-    div.appendChild(textEl);
+    body.appendChild(textEl);
     if (attachments && attachments.length) {
-      div.appendChild(attachmentsEl(attachments));
+      body.appendChild(attachmentsEl(attachments));
     }
+    div.appendChild(body);
+    div._body = body;
     div._textEl = textEl;
     div._role = role;
     div._lastSeg = "text";
+    // Hover copy: raw markdown as text/plain, the rendered message as
+    // text/html (see copyToClipboard).
+    addCopyBtn(div, () => msgRawText(div), () => msgHtml(div));
     return div;
   }
 
@@ -782,8 +1188,12 @@
           try {
             const meta = JSON.parse(data);
             if (meta.model && assistantEl._modelEl) {
-              assistantEl._modelEl.textContent = "· " + meta.model;
+              assistantEl._modelEl.textContent = meta.model;
             }
+            // Stamp the streamed message with its persisted index so
+            // the completion broadcast (sent to every tab, ours
+            // included) dedups against it.
+            if (meta.messageIdx != null) assistantEl.dataset.idx = meta.messageIdx;
           } catch {}
           // ...then the turn is over. Return rather than waiting for
           // stream EOF: the body only closes when every server-side
@@ -915,16 +1325,18 @@
     const attachments = pendingAttachments;
     if (!content && attachments.length === 0) return;
     input.value = "";
+    input.style.height = ""; // back to the one-line default
     pendingAttachments = [];
     renderPending();
     err.textContent = "";
     sendBtn.disabled = true;
+    sending = true;
     try {
       // Append the user message + a placeholder assistant message
       // up-front; we'll mutate the assistant message's text in
       // place as SSE chunks arrive.
-      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments));
-      const assistantEl = makeMsgEl("assistant", "");
+      log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments, "", Date.now()));
+      const assistantEl = makeMsgEl("assistant", "", "", "", null, "", Date.now());
       log.appendChild(assistantEl);
       log.scrollTop = log.scrollHeight;
       const r = await fetch(`/api/conversations/${conversationId}/send`, {
@@ -944,8 +1356,8 @@
       const ct = r.headers.get("content-type") || "";
       if (ct.includes("text/event-stream")) {
         await consumeSse(r.body, assistantEl);
-        // Re-sync from the server so the debug panel (summaries +
-        // tool steps) and the canonical transcript reflect this turn.
+        // Re-sync from the server so the diagnostics record and the
+        // canonical transcript reflect this turn.
         await refreshLog();
       } else {
         // Server-side SSE may be disabled; fall back to the JSON
@@ -955,7 +1367,16 @@
       }
       // The model just used moves to the front of "Recent".
       await loadModels();
+    } catch (e) {
+      // The stream died mid-turn (backgrounded tab, dropped network).
+      // The turn keeps running server-side and the reply is persisted
+      // and broadcast on completion — resync now for whatever already
+      // landed; the events stream / visibility resync delivers the
+      // rest.
+      sending = false;
+      await refreshLog().catch(() => {});
     } finally {
+      sending = false;
       sendBtn.disabled = false;
       input.focus();
     }
@@ -1108,6 +1529,14 @@
       send();
     }
   });
+  // Grow the composer with its content up to the CSS max-height
+  // (160px), after which it scrolls. +2 covers the borders
+  // (box-sizing: border-box; scrollHeight excludes them).
+  function autoGrowInput() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight + 2, 160) + "px";
+  }
+  input.addEventListener("input", autoGrowInput);
   loadWhoami();
   loadSettings();
   loadModels();

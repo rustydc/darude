@@ -1,5 +1,5 @@
 id: basic-chat
-name: Basic Chat
+name: Agent Chat
 version: 0.1.0
 icon: icon.svg
 rights: [edit, view]
