@@ -474,6 +474,8 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             },
             case_insensitive: req.get_case_insensitive(),
             fixed_string: req.get_fixed_string(),
+            context_before: (req.get_context_before() as usize).min(search::SEARCH_CONTEXT_MAX),
+            context_after: (req.get_context_after() as usize).min(search::SEARCH_CONTEXT_MAX),
         };
         Promise::from_future(async move {
             // spawn_blocking: a big tree must not stall the grain's
@@ -492,6 +494,8 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                 b.set_line(m.line);
                 b.set_byte_offset(m.byte_offset);
                 b.set_text(m.text.as_str());
+                fill_text_list(b.reborrow().init_before(m.before.len() as u32), &m.before);
+                fill_text_list(b.init_after(m.after.len() as u32), &m.after);
             }
             Ok(())
         })
@@ -854,6 +858,8 @@ impl workspace_v1::process::Server for ProcessImpl {
             },
             case_insensitive: p.get_case_insensitive(),
             fixed_string: p.get_fixed_string(),
+            context_before: (p.get_context_before() as usize).min(search::SEARCH_CONTEXT_MAX),
+            context_after: (p.get_context_after() as usize).min(search::SEARCH_CONTEXT_MAX),
         };
         let spool = match self.mgr.spool(&self.id) {
             Ok(s) => s,
@@ -879,6 +885,8 @@ impl workspace_v1::process::Server for ProcessImpl {
                 b.set_line(m.line);
                 b.set_byte_offset(m.byte_offset);
                 b.set_text(m.text.as_str());
+                fill_text_list(b.reborrow().init_before(m.before.len() as u32), &m.before);
+                fill_text_list(b.init_after(m.after.len() as u32), &m.after);
             }
             Ok(())
         })
@@ -1386,6 +1394,7 @@ mod tests {
                     let mut r = req.get().init_req();
                     r.set_pattern("alpha");
                     r.set_glob("*.rs");
+                    r.set_context_after(1);
                 }
                 let reply = req.send().promise.await.unwrap();
                 let resp = reply.get().unwrap().get_resp().unwrap();
@@ -1396,6 +1405,10 @@ mod tests {
                 assert_eq!(m.get_path().unwrap(), "src/lib.rs");
                 assert_eq!(m.get_line(), 1);
                 assert_eq!(m.get_text().unwrap(), "fn alpha() {}");
+                assert_eq!(m.get_before().unwrap().len(), 0);
+                let after = m.get_after().unwrap();
+                assert_eq!(after.len(), 1);
+                assert_eq!(after.get(0).unwrap(), "fn beta() {}");
 
                 // An empty pattern errors in-band.
                 let bad = ws.search_request();
@@ -1456,7 +1469,12 @@ mod tests {
                 let proc = reply.get().unwrap().get_process().unwrap();
 
                 let mut sreq = proc.search_output_request();
-                sreq.get().set_pattern("beta");
+                {
+                    let mut p = sreq.get();
+                    p.set_pattern("beta");
+                    p.set_context_before(1);
+                    p.set_context_after(1);
+                }
                 let reply = sreq.send().promise.await.unwrap();
                 let r = reply.get().unwrap();
                 assert!(!r.get_truncated());
@@ -1469,6 +1487,12 @@ mod tests {
                 assert_eq!(m.get_line(), 2);
                 assert_eq!(m.get_byte_offset(), 6, "line 2 starts after \"alpha\\n\"");
                 assert_eq!(m.get_text().unwrap(), "beta");
+                let before = m.get_before().unwrap();
+                assert_eq!(before.len(), 1);
+                assert_eq!(before.get(0).unwrap(), "alpha");
+                let after = m.get_after().unwrap();
+                assert_eq!(after.len(), 1);
+                assert_eq!(after.get(0).unwrap(), "gamma");
 
                 // The offset seeks the byte-exact spool via output().
                 let mut oreq = proc.output_request();
@@ -1724,6 +1748,12 @@ mod tests {
         assert!(exit_hit(&scope, ProcState::Exited(crate::process::Exit { code: 0, signal: 0 }))
             .is_none());
         assert!(exit_hit(&scope, ProcState::Unknown).is_none());
+    }
+}
+
+fn fill_text_list(mut b: capnp::text_list::Builder, items: &[String]) {
+    for (i, s) in items.iter().enumerate() {
+        b.set(i as u32, s.as_str());
     }
 }
 

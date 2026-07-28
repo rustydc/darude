@@ -139,6 +139,12 @@ interface WorkspaceV1 {
     caseInsensitive @4 :Bool;
     # Treat `pattern` as a literal string, not a regex.
     fixedString @5 :Bool;
+    # Context lines around each match (rg -B / -A): fill each Match's
+    # `before`/`after` with up to this many neighboring lines. 0 =
+    # none; capped server-side at 20 — context is a peek, readLines is
+    # the paging read for more.
+    contextBefore @6 :UInt32;
+    contextAfter @7 :UInt32;
   }
 
   struct SearchResponse {
@@ -163,6 +169,14 @@ interface WorkspaceV1 {
       # readers address one — a match carries both so no caller has to
       # count newlines to convert.
       byteOffset @3 :UInt64;
+      # Neighboring lines (contextBefore/contextAfter in the request;
+      # clipped like `text`, empty when not requested). Per-match, not
+      # merged blocks: matches closer than the span each carry their
+      # own copy, so a line may repeat across neighbors' context — and
+      # a match line can itself appear in another match's context.
+      # Edges are real: fewer lines come back at file boundaries.
+      before @4 :List(Text);
+      after @5 :List(Text);
     }
   }
 
@@ -229,9 +243,13 @@ interface WorkspaceV1 {
     # totalBytes/running/spoolTruncated mirror output(): only the
     # retained head is searchable after overflow (the live tail exists
     # only in the attach ring), and while `running` a later call may
-    # see more. 'observe'-scoped, same as output.
+    # see more. `contextBefore`/`contextAfter` fill each match's
+    # neighboring lines, with SearchRequest's semantics (0 = none,
+    # capped at 20, per-match copies). 'observe'-scoped, same as
+    # output.
     searchOutput @9 (pattern :Text, maxResults :UInt32,
-                     caseInsensitive :Bool, fixedString :Bool)
+                     caseInsensitive :Bool, fixedString :Bool,
+                     contextBefore :UInt32, contextAfter :UInt32)
         -> (matches :List(OutputMatch), truncated :Bool,
             totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
 
@@ -244,6 +262,9 @@ interface WorkspaceV1 {
       byteOffset @1 :UInt64;
       # The matching line's text (lossy UTF-8, clipped server-side).
       text @2 :Text;
+      # Neighboring lines, as Match.before/after.
+      before @3 :List(Text);
+      after @4 :List(Text);
     }
 
     # === Durable exit notification (docs/durable-held-caps.md) ===
