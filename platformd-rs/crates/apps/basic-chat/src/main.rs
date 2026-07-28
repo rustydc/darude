@@ -2254,17 +2254,27 @@ fn start_streaming_send(
                 }
                 // Empty-text + error means the agent loop returned an
                 // error (OpenAI 4xx, exceeded maxSteps, schema lowering
-                // failed). Surface it as an SSE error so the chat UI
-                // renders "[error: ...]" inline instead of leaving the
-                // assistant placeholder empty. Don't persist a blank
-                // assistant message either — a reload would then show
-                // the empty box forever.
+                // failed). Persist the failed turn as an "[error] ..."
+                // assistant message — with its steps and prompt
+                // snapshot — so the record survives the post-turn
+                // refresh and stays inspectable in diagnostics, then
+                // surface it as an SSE error so the sender's tab also
+                // renders it inline immediately.
                 if text.is_empty() {
                     let surfaced = if !err_text.is_empty() {
                         err_text
                     } else {
                         "(empty response from model)".to_string()
                     };
+                    let reply = Message::assistant(
+                        format!("[error] {surfaced}"),
+                        reported_model.as_str(),
+                        turn_start,
+                    );
+                    let mi = ctx_done.push_message(idx, reply.clone());
+                    ctx_done.record_steps(idx, mi, &steps);
+                    ctx_done.record_context(idx, mi, &prompt_snapshot);
+                    ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
                     let reply =
@@ -2294,6 +2304,14 @@ fn start_streaming_send(
                 }
             }
             Err(e) => {
+                // Transport-level failure (the agentStream call itself
+                // died). Same treatment: persist the record, then tell
+                // the streaming tab.
+                let reply =
+                    Message::assistant(format!("[error] {e}"), "", turn_start);
+                let mi = ctx_done.push_message(idx, reply.clone());
+                ctx_done.record_context(idx, mi, &prompt_snapshot);
+                ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                 let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
             }
         }
@@ -2816,14 +2834,20 @@ async fn handle(
                     match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
                         Ok(r) => r,
                         Err(msg) => {
-                            if let Some(conv) = ctx.room.borrow_mut().conversations.get_mut(idx) {
-                                conv.messages.push(Message::text(
-                                    "assistant",
-                                    format!("[error] {msg}"),
-                                    "",
-                                    "",
-                                ));
-                            }
+                            // Persist the failed turn through push_message
+                            // (NOT a bare in-memory push: that desyncs
+                            // message indices from the store, and a later
+                            // append can then overwrite a stored row after
+                            // a restart), keep its prompt snapshot for
+                            // diagnostics, and fan it out to watchers.
+                            let reply = Message::assistant(
+                                format!("[error] {msg}"),
+                                "",
+                                turn_start,
+                            );
+                            let mi = ctx.push_message(idx, reply.clone());
+                            ctx.record_context(idx, mi, &snapshot);
+                            ctx.broadcast_message(id, "", &reply, mi);
                             return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
                         }
                     };
