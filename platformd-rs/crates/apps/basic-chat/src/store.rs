@@ -22,6 +22,12 @@
 //   - `steps`: the agent loop's per-turn trace (model turns + tool
 //     calls with their args and results), attached to the assistant
 //     message that produced them.
+//   - `contexts`: one prompt snapshot per agent turn — the exact
+//     message list this grain sent to the model (personality, the
+//     multi-user briefing, the live summary, the verbatim tail), plus
+//     the reconstructed provider-side system prompt and the tool set
+//     offered that turn. Attached to the assistant message the turn
+//     produced, for the diagnostics UI.
 //
 // With no state dir (standalone / test runs without DARUDE_STATE_DIR)
 // the store falls back to an in-memory SQLite db: every method still
@@ -74,6 +80,20 @@ pub struct StepRow {
     /// the tool badge / debug UI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blobs: Vec<Attachment>,
+}
+
+/// One persisted per-turn prompt snapshot, as served to the
+/// diagnostics UI. `data` is the JSON blob `record_context` stored:
+/// `{model, basePrompt, messages, tools}`.
+#[derive(Serialize)]
+pub struct ContextRow {
+    /// The assistant message (its index in the conversation) this
+    /// turn produced.
+    #[serde(rename = "messageIdx")]
+    pub message_idx: i64,
+    pub data: serde_json::Value,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
 }
 
 pub struct Store {
@@ -132,6 +152,14 @@ impl Store {
                input_tokens    INTEGER NOT NULL,
                output_tokens   INTEGER NOT NULL,
                PRIMARY KEY (user_id, conversation_id, message_idx, step_idx)
+             );
+             CREATE TABLE IF NOT EXISTS contexts (
+               user_id         TEXT    NOT NULL,
+               conversation_id TEXT    NOT NULL,
+               message_idx     INTEGER NOT NULL,
+               data            TEXT    NOT NULL,
+               created_at      INTEGER NOT NULL,
+               PRIMARY KEY (user_id, conversation_id, message_idx)
              );
              CREATE TABLE IF NOT EXISTS settings (
                user_id     TEXT NOT NULL PRIMARY KEY,
@@ -401,6 +429,45 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Record the prompt snapshot for one agent turn, attached to the
+    /// assistant message at `message_idx`. `data` is a JSON blob (see
+    /// `context_snapshot` in main.rs).
+    pub fn insert_context(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        message_idx: usize,
+        data: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT OR REPLACE INTO contexts
+               (user_id, conversation_id, message_idx, data, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![user_id, conv_id, message_idx as i64, data, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Every recorded prompt snapshot for a conversation, in turn
+    /// order — what the diagnostics UI renders per agent turn.
+    pub fn all_contexts(&self, user_id: &str, conv_id: &str) -> rusqlite::Result<Vec<ContextRow>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT message_idx, data, created_at FROM contexts
+             WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY message_idx ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id, conv_id], |r| {
+            let data: String = r.get(1)?;
+            Ok(ContextRow {
+                message_idx: r.get(0)?,
+                data: serde_json::from_str(&data)
+                    .unwrap_or(serde_json::Value::String(data)),
+                created_at: r.get(2)?,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Every summary version for a conversation, oldest first — the
@@ -770,6 +837,27 @@ mod tests {
         assert_eq!(steps[0].kind, "modelTurn");
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
+    }
+
+    #[test]
+    fn contexts_round_trip_per_turn() {
+        let store = Store::open(None).unwrap();
+        store.insert_conversation("u1", &conv("c1", "t")).unwrap();
+        let snap1 = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+        let snap2 = r#"{"model":"","messages":[{"role":"system","content":"be terse"}]}"#;
+        store.insert_context("u1", "c1", 1, snap1).unwrap();
+        store.insert_context("u1", "c1", 3, snap2).unwrap();
+
+        let rows = store.all_contexts("u1", "c1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].message_idx, 1);
+        assert_eq!(rows[0].data["model"], "gpt-4o");
+        assert_eq!(rows[1].message_idx, 3);
+        assert_eq!(rows[1].data["messages"][0]["content"], "be terse");
+
+        // Re-recording a turn replaces its snapshot, not stacks it.
+        store.insert_context("u1", "c1", 1, snap2).unwrap();
+        assert_eq!(store.all_contexts("u1", "c1").unwrap().len(), 2);
     }
 
     #[test]

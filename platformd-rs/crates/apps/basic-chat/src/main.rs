@@ -1,4 +1,4 @@
-// Basic Chat — Rust port of apps/basic-chat/src/main.ts.
+// Agent Chat (package id `basic-chat`) — Rust port of apps/basic-chat/src/main.ts.
 //
 // Authority: { secret: none, egress: false, caps: [llm.chat.v1 → whatever
 // fills the `llm` slot: the agent package's router, a raw provider, or an
@@ -384,10 +384,17 @@ impl AppCtx {
         });
     }
 
-    /// Broadcast one message to a conversation's live watchers.
-    fn broadcast_message(&self, conv_id: &str, origin_client: &str, m: &Message) {
+    /// Broadcast one message to a conversation's live watchers. `idx`
+    /// is the message's index in the conversation — clients use it to
+    /// dedup (a tab that already rendered message N skips a second
+    /// delivery of it), which is what lets assistant replies go to
+    /// EVERY tab including the sender's: if the sender's send-stream
+    /// died (backgrounded tab), this broadcast is how it still learns
+    /// the turn finished.
+    fn broadcast_message(&self, conv_id: &str, origin_client: &str, m: &Message, idx: usize) {
         let data = serde_json::json!({
             "role": m.role, "author": m.author, "authorId": m.author_id, "content": m.content,
+            "model": m.model, "idx": idx,
         });
         self.broadcast(conv_id, origin_client, "message", &data.to_string());
     }
@@ -527,6 +534,16 @@ impl AppCtx {
         }
     }
 
+    /// Persist an agent turn's prompt snapshot (see `context_snapshot`),
+    /// attached to the assistant message at `message_idx`. Best-effort,
+    /// like `record_steps`.
+    fn record_context(&self, idx: usize, message_idx: usize, data: &str) {
+        let conv_id = self.room.borrow().conversations[idx].id.clone();
+        if let Err(e) = self.store.insert_context(ROOM_KEY, &conv_id, message_idx, data) {
+            tracing::warn!("chat store: insert_context failed: {e}");
+        }
+    }
+
     /// Build the per-turn `self_notify` mint tool, bound to the conversation
     /// + user a fired reminder should replay into. Vended as an OpaqueCap tool
     /// alongside the user's stashed caps (see the send handler).
@@ -643,8 +660,8 @@ impl AppCtx {
             .ok_or_else(|| "subagent conversation vanished".to_string())?;
         let mut task_msg = Message::text("user", task, "", "");
         task_msg.attachments = attachments;
-        self.push_message(idx, task_msg.clone());
-        self.broadcast_message(&conv_id, "", &task_msg);
+        let mi = self.push_message(idx, task_msg.clone());
+        self.broadcast_message(&conv_id, "", &task_msg, mi);
         Ok(conv_id)
     }
 
@@ -676,13 +693,15 @@ impl AppCtx {
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
+        let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
-                self.broadcast_message(conv_id, "", &reply);
+                self.record_context(idx, mi, &snapshot);
+                self.broadcast_message(conv_id, "", &reply, mi);
                 Ok((text, steps.len() as u32))
             }
             Err(e) => {
@@ -718,7 +737,7 @@ impl AppCtx {
             .position(|c| c.id == rem.conversation_id)
             .unwrap_or(0);
         let prompt = format!("[notification] {}\n{}", rem.memo, describe_payloads(payloads));
-        self.push_message(
+        let umi = self.push_message(
             idx,
             Message::text("user", prompt.as_str(), &rem.user_name, &rem.user_id),
         );
@@ -727,6 +746,7 @@ impl AppCtx {
             &conv_id,
             "",
             &Message::text("user", prompt, &rem.user_name, &rem.user_id),
+            umi,
         );
         let Some(llm) = self.llm.borrow().clone() else {
             tracing::warn!("fired trigger: llm not bound; left the notification in the thread");
@@ -735,16 +755,18 @@ impl AppCtx {
         let mut context_msgs = self.build_context(&llm, idx).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
+        let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
         match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
+                self.record_context(idx, mi, &snapshot);
                 // A trigger-fired turn is unattended by definition —
                 // this is exactly the "agent replied while you were
                 // away" moment the phone should hear about.
                 self.notify_unattended(true, text.as_str());
-                self.broadcast_message(&conv_id, "", &reply);
+                self.broadcast_message(&conv_id, "", &reply, mi);
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
         }
@@ -972,10 +994,18 @@ impl AppCtx {
 /// JSON-Schema lowering can't express) — so the panel shows precisely
 /// the tool names the model will see on the next turn.
 fn stash_tools_json(stash: &Rc<RefCell<Vec<StashedCap>>>) -> serde_json::Value {
+    tools_json_from(stash.borrow().iter())
+}
+
+/// The same lowering over an arbitrary cap sequence — used by
+/// `stash_tools_json` (the live panel: stash only) and by the per-turn
+/// prompt snapshot (stash + that turn's extra tools, in the same order
+/// `send_agent` offers them, so handle allocation matches).
+fn tools_json_from<'a>(caps_in: impl Iterator<Item = &'a StashedCap>) -> serde_json::Value {
     let cache = SchemaCache::new();
     let mut handles = HandleAllocator::new();
     let mut caps = Vec::new();
-    for sc in stash.borrow().iter() {
+    for sc in caps_in {
         if let Err(e) = cache.load(&sc.schema) {
             tracing::warn!("tools panel: load schema for {} failed: {e}", sc.label);
             continue;
@@ -1008,6 +1038,45 @@ fn stash_tools_json(stash: &Rc<RefCell<Vec<StashedCap>>>) -> serde_json::Value {
         }));
     }
     serde_json::json!({ "caps": caps })
+}
+
+/// Serialize the prompt for one agent turn — what the diagnostics UI
+/// shows as "the entire prompt sent to the agent". `messages` is the
+/// exact context this grain sends over the wire (personality, the
+/// multi-user briefing, the live compaction summary, the verbatim
+/// tail, author prefixes baked in). `base_prompt` is reconstructed:
+/// the provider's agent loop prepends its own operating manual
+/// (agent-core's base system prompt) plus a cap-ref briefing derived
+/// from the offered tools; we record our copy of that manual and the
+/// lowered tool set so the UI can show the full picture.
+fn context_snapshot(
+    stash: &Rc<RefCell<Vec<StashedCap>>>,
+    extra: &[StashedCap],
+    messages: &[Message],
+    model: &str,
+) -> String {
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            let atts: Vec<serde_json::Value> = m
+                .attachments
+                .iter()
+                .map(|a| serde_json::json!({ "fileName": a.file_name, "mimeType": a.mime_type }))
+                .collect();
+            serde_json::json!({ "role": m.role, "content": m.content, "attachments": atts })
+        })
+        .collect();
+    let tools = {
+        let s = stash.borrow();
+        tools_json_from(s.iter().chain(extra.iter()))
+    };
+    serde_json::json!({
+        "model": model,
+        "basePrompt": agent_core::base_system_prompt(),
+        "messages": msgs,
+        "tools": tools["caps"],
+    })
+    .to_string()
 }
 
 /// Fan an SSE event out to every live subscriber, regardless of which
@@ -2055,13 +2124,13 @@ fn start_streaming_send(
     user_id: String,
     idx: usize,
     conv_id: String,
-    client_id: String,
     user_content: String,
     llm: llm_chat_v1::Client,
     stash: Rc<RefCell<Vec<StashedCap>>>,
     extra: Vec<StashedCap>,
     messages: Vec<Message>,
     model: String,
+    prompt_snapshot: String,
 ) -> Response<ChatBody> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let tx_chunks = tx.clone();
@@ -2089,7 +2158,6 @@ fn start_streaming_send(
     let user_id_done = user_id.clone();
     let user_content_done = user_content.clone();
     let conv_id_done = conv_id.clone();
-    let client_id_done = client_id.clone();
     let tool_event_tx = tx.clone();
     tokio::task::spawn_local(async move {
         let sink_impl = StreamSink { tx: chunk_sink_tx };
@@ -2176,15 +2244,21 @@ fn start_streaming_send(
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
+                    ctx_done.record_context(idx, mi, &prompt_snapshot);
                     ctx_done.note_model_used(&user_id_done, &model);
-                    // Fan the completed reply out to other watchers
-                    // (the sender already streamed it to its own tab).
-                    ctx_done.broadcast_message(&conv_id_done, &client_id_done, &reply);
+                    // Fan the completed reply out to EVERY watcher,
+                    // the sender's tab included: its send-stream may
+                    // have died (backgrounded/killed fetch), and this
+                    // broadcast is then its only completion signal.
+                    // Tabs that already streamed the reply dedup on
+                    // the message index.
+                    ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                     // Same unattended rule as the non-streaming path.
                     ctx_done.notify_unattended(false, &text);
                     let meta = serde_json::json!({
                         "reply": text,
                         "model": reported_model,
+                        "messageIdx": mi,
                         "inputTokens": in_tok,
                         "outputTokens": out_tok,
                     });
@@ -2522,6 +2596,7 @@ async fn handle(
                         let mut v = serde_json::to_value(c).unwrap_or_default();
                         let summaries = ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default();
                         let steps = ctx.store.all_steps(ROOM_KEY, id).unwrap_or_default();
+                        let contexts = ctx.store.all_contexts(ROOM_KEY, id).unwrap_or_default();
                         if let serde_json::Value::Object(ref mut m) = v {
                             m.insert(
                                 "summaries".into(),
@@ -2530,6 +2605,10 @@ async fn handle(
                             m.insert(
                                 "steps".into(),
                                 serde_json::to_value(steps).unwrap_or_default(),
+                            );
+                            m.insert(
+                                "contexts".into(),
+                                serde_json::to_value(contexts).unwrap_or_default(),
                             );
                         }
                         json_resp(StatusCode::OK, &v)
@@ -2606,8 +2685,8 @@ async fn handle(
                     author_id: u.user_id.clone(),
                     model: String::new(),
                 };
-                ctx.push_message(idx, user_msg.clone());
-                ctx.broadcast_message(id, &client_id, &user_msg);
+                let umi = ctx.push_message(idx, user_msg.clone());
+                ctx.broadcast_message(id, &client_id, &user_msg, umi);
                 let Some(root_llm) = ctx.llm.borrow().clone() else {
                     return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
                 };
@@ -2632,18 +2711,22 @@ async fn handle(
                 // body was consumed), switch from JSON to SSE. The
                 // chat HTML opts in; e2e doesn't.
                 if wants_stream {
+                    let extra_tools: Vec<StashedCap> =
+                        ctx.subagent_mgr_tool().into_iter().collect();
+                    let snapshot =
+                        context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                     return Ok(start_streaming_send(
                         ctx.clone(),
                         u.user_id.clone(),
                         idx,
                         id.to_string(),
-                        client_id.clone(),
                         content.clone(),
                         llm,
                         ctx.stash.clone(),
-                        ctx.subagent_mgr_tool().into_iter().collect(),
+                        extra_tools,
                         context_msgs,
                         req_model,
+                        snapshot,
                     ));
                 }
                 // Branch: if the user has offered any caps into this
@@ -2663,6 +2746,8 @@ async fn handle(
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
                 }
+                let snapshot =
+                    context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                 let (text, model, inp, out, steps) =
                     match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
                         Ok(r) => r,
@@ -2682,12 +2767,14 @@ async fn handle(
                 let mi = ctx.push_message(idx, reply_msg.clone());
                 ctx.maybe_title(idx, &content);
                 ctx.record_steps(idx, mi, &steps);
+                ctx.record_context(idx, mi, &snapshot);
                 ctx.note_model_used(&u.user_id, &req_model);
                 // The sender may have closed the tab mid-turn; ping
                 // only if nobody is attached anymore.
                 ctx.notify_unattended(false, &text);
-                // Fan the assistant reply out to the other watchers.
-                ctx.broadcast_message(id, &client_id, &reply_msg);
+                // Fan the assistant reply out to every watcher (the
+                // sender's tab dedups on the message index).
+                ctx.broadcast_message(id, "", &reply_msg, mi);
                 return Ok(json_resp(
                     StatusCode::OK,
                     &serde_json::json!({
