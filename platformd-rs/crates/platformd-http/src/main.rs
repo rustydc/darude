@@ -603,6 +603,11 @@ fn maybe_seed_defaults(
         // token entered via the grain's own UI; LAN targets need an
         // admin private-egress grant, docs/private-egress.md).
         "platformd-rs/crates/apps/ha-bridge",
+        // GitHub repo — bridge to ONE github.com repository, serving
+        // the same forgejo.v1 cap as the local forge (owner/repo +
+        // fine-grained PAT entered via the grain's own UI; egress
+        // pinned to api.github.com + github.com).
+        "platformd-rs/crates/apps/github-bridge",
         // The agent multi-grain package — the user-facing chat.
         "platformd-rs/crates/apps/agent",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
