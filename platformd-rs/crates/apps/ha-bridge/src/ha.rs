@@ -73,10 +73,6 @@ impl HaState {
         self.attributes.get("friendly_name").and_then(Value::as_str).unwrap_or("")
     }
 
-    pub fn domain(&self) -> &str {
-        self.entity_id.split('.').next().unwrap_or("")
-    }
-
     pub fn last_updated_millis(&self) -> i64 {
         parse_rfc3339_millis(&self.last_updated)
     }
@@ -468,11 +464,15 @@ pub struct EntityFilter {
 
 impl EntityFilter {
     pub fn matches(&self, s: &HaState) -> bool {
-        (self.domain.is_empty() || s.domain() == self.domain)
-            && (self.entity_ids.is_empty()
-                || self.entity_ids.iter().any(|id| id == &s.entity_id))
+        self.matches_id(&s.entity_id)
     }
 
+    /// The id-level half of the filter (domain + entity ids) — enough
+    /// to test a push event's relevance without a full HaState.
+    pub fn matches_id(&self, entity_id: &str) -> bool {
+        (self.domain.is_empty() || entity_id.split('.').next() == Some(self.domain.as_str()))
+            && (self.entity_ids.is_empty() || self.entity_ids.iter().any(|id| id == entity_id))
+    }
 }
 
 /// A change ready to write into the capnp `ChangeEvent` struct.

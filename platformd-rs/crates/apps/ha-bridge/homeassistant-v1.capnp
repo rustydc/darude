@@ -24,10 +24,13 @@
 # Transport: HA's REST API for states/services/history/stored-config,
 # plus HA's WebSocket API (/api/websocket, same base URL + token) for
 # the surfaces REST simply doesn't have: the entity/device/area/floor/
-# label registries and Lovelace dashboards. Events are cursor-polled
-# from /api/states (each entity carries last_updated), the same
-# lossless drain model as silverbullet.v1 — entity *removal* is not
-# observable (the row just stops appearing).
+# label registries, Lovelace dashboards, and long-term statistics.
+# Events are cursor-polled from /api/states (each entity carries
+# last_updated), the same lossless drain model as silverbullet.v1 —
+# while the grain is awake a WS push subscription pokes the poller so
+# watches fire near-instantly, but the poll contract stays the source
+# of truth (a dropped socket costs latency, never events). Entity
+# *removal* is not observable (the row just stops appearing).
 
 interface HomeassistantV1 {
   # === Reads ===
@@ -198,6 +201,25 @@ interface HomeassistantV1 {
   # auto-generated is Dashboard.save's business, not deletion.
   deleteDashboard @21 (urlPath :Text) -> ();
 
+  # Long-term statistics (WebSocket recorder/statistics_during_period):
+  # HA's downsampled hourly/daily aggregates, kept far beyond raw
+  # history's retention. The right read for "graph last month's
+  # energy" — a handful of points per day instead of dragging raw
+  # history through the model. Read-gated. statisticIds are usually
+  # entity ids ("sensor.energy_meter"); external stats ids ("sensor:
+  # …") work too where HA has them.
+  statistics @22 (req :StatisticsQuery) -> (resp :StatisticsResponse);
+
+  # Subscribe durably to ONE dashboard's stored config changing —
+  # by anyone: the user in the HA UI, another agent, this cap. Same
+  # Trigger contract as `watch`; the fired payload carries the
+  # urlPath as an extra, and the Sink re-reads via dashboard(urlPath).
+  # Change detection is a content-hash probe (poll, accelerated to
+  # near-instant by a lovelace_updated push subscription while the
+  # grain is awake), so edits made during an outage are caught on the
+  # next probe rather than lost. Returns a `Watch` to stop.
+  watchDashboard @23 (urlPath :Text, notifyMe :Capability) -> (watch :Watch);
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -360,6 +382,40 @@ interface HomeassistantV1 {
   struct Resource {
     url @0 :Text;            # e.g. "/hacsfiles/mushroom/mushroom.js"
     kind @1 :Text;           # "module", "js", "css"
+  }
+
+  struct StatisticsQuery {
+    # Which series to fetch. Must be non-empty — an unfiltered pull
+    # would be every statistic HA has ever recorded.
+    statisticIds @0 :List(Text);
+    # Window bounds (unix millis). 0 end = now. Start is required —
+    # statistics exist to span long ranges, so there is no sane
+    # implicit window.
+    startMillis @1 :Int64;
+    endMillis @2 :Int64;
+    # Bucket size: "5minute", "hour", "day", "week", "month".
+    # "" = "hour".
+    period @3 :Text;
+  }
+
+  struct StatisticsResponse {
+    # One series per requested id, in request order; a series HA has
+    # no data for comes back with empty points.
+    series @0 :List(StatisticsSeries);
+  }
+
+  struct StatisticsSeries {
+    statisticId @0 :Text;
+    points @1 :List(StatisticsPoint);
+  }
+
+  struct StatisticsPoint {
+    startMillis @0 :Int64;   # bucket start
+    endMillis @1 :Int64;     # bucket end
+    # The aggregates HA recorded for this bucket, raw JSON — which
+    # keys exist depends on the statistic's kind (a temperature has
+    # mean/min/max, an energy meter has sum/state/change).
+    statsJson @2 :Text;
   }
 
   struct ServiceDomain {

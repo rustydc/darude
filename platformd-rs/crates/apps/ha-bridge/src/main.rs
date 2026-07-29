@@ -23,8 +23,12 @@
 // Events are cursor-polled from /api/states (every entity carries
 // last_updated), the silverbullet drain model: changesSince is an
 // idempotent drain, watch is the durable-Trigger machinery from
-// darude_runtime::watch. Entity removal is not observable (the row
-// just stops appearing) — same caveat as the listing-poll bridges.
+// darude_runtime::watch. While the grain is awake, WS push
+// subscriptions (state_changed / lovelace_updated) poke the pollers
+// for near-instant fires — acceleration only; the poll contract is
+// the source of truth. Entity removal is not observable through
+// changesSince (the row just stops appearing) — same caveat as the
+// listing-poll bridges.
 
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -48,6 +52,7 @@ mod config_ui;
 mod dashboards;
 mod ha;
 mod registry;
+mod stats;
 mod ws;
 
 use dashboards::DashStore;
@@ -55,8 +60,20 @@ use ha::{EntityFilter, HaClient, HaState};
 use ws::WsClient;
 
 /// How often the durable-watch poller probes /api/states while the
-/// grain is awake.
+/// grain is awake. The push subscription (state_changed events) cuts
+/// typical latency to near-zero; this is the lossless fallback.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the dashboard watcher re-hashes watched dashboards. Same
+/// split: lovelace_updated pushes make it instant; the poll catches
+/// what a dropped connection (or the grain being asleep) missed.
+const DASH_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the subscription manager reconciles push subscriptions
+/// against the live watch sets.
+const SUBS_SYNC_INTERVAL: Duration = Duration::from_secs(3);
+/// Min gap between event-driven pokes of the state poller — a chatty
+/// house can't turn the push feed into a REST drain storm; anything
+/// throttled here is caught by the POLL_INTERVAL fallback anyway.
+const POKE_THROTTLE_MILLIS: i64 = 1000;
 /// Max change events returned per changesSince / fired watch poll.
 const CHANGES_LIMIT: u32 = 200;
 /// getStates result cap: default when the request says 0, and hard max.
@@ -67,6 +84,18 @@ const HARD_STATES_LIMIT: u32 = 2000;
 /// watch on `binary_sensor` isn't woken by every thermostat tick.
 type Watches = WatchSet<EntityFilter>;
 
+/// Durable dashboard watches. The scope carries the last seen content
+/// hash — the probe re-fetches and compares, so change detection
+/// survives restarts and missed events (the hash IS the cursor, in
+/// spirit; the i64 cursor is just the fire timestamp).
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct DashWatchScope {
+    url_path: String,
+    hash: String,
+}
+
+type DashWatches = WatchSet<DashWatchScope>;
+
 /// One homeassistant.v1 capability. `can_write`/`is_owner` are frozen
 /// from the grant's rights at session-handshake time.
 struct HaBridge {
@@ -76,6 +105,7 @@ struct HaBridge {
     can_write: bool,
     is_owner: bool,
     watches: Watches,
+    dash_watches: DashWatches,
 }
 
 impl HaBridge {
@@ -551,7 +581,15 @@ impl homeassistant_v1::Server for HaBridge {
             ))
         })());
         let client = self.client.clone();
+        let ws = self.ws.clone();
         Promise::from_future(async move {
+            // Automations get a pre-flight through HA's own validator
+            // (WebSocket validate_config) — a bad trigger fails here
+            // with HA's error message instead of at platform reload.
+            // Best-effort: an unreachable WS never blocks the write.
+            if kind == "automation" {
+                validate_automation(&ws, &config_json).await?;
+            }
             client.write_config(&kind, &object_id, &config_json).await
         })
     }
@@ -697,6 +735,139 @@ impl homeassistant_v1::Server for HaBridge {
             Ok(())
         })
     }
+
+    fn statistics(
+        &mut self,
+        params: homeassistant_v1::StatisticsParams,
+        mut results: homeassistant_v1::StatisticsResults,
+    ) -> Promise<(), capnp::Error> {
+        let (ids, start, end, period) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let raw_ids = req.get_statistic_ids()?;
+            let mut ids = Vec::with_capacity(raw_ids.len() as usize);
+            for id in raw_ids.iter() {
+                ids.push(id?.to_str()?.to_string());
+            }
+            Ok::<_, capnp::Error>((
+                ids,
+                req.get_start_millis(),
+                req.get_end_millis(),
+                req.get_period()?.to_str()?.to_string(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let series = stats::fetch_statistics(&ws, &ids, start, end, &period).await?;
+            let mut out = results.get().init_resp().init_series(series.len() as u32);
+            for (i, s) in series.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_statistic_id(&s.statistic_id);
+                let mut points = b.init_points(s.points.len() as u32);
+                for (j, p) in s.points.iter().enumerate() {
+                    let mut pb = points.reborrow().get(j as u32);
+                    pb.set_start_millis(p.start_millis);
+                    pb.set_end_millis(p.end_millis);
+                    pb.set_stats_json(&p.stats_json);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn watch_dashboard(
+        &mut self,
+        params: homeassistant_v1::WatchDashboardParams,
+        mut results: homeassistant_v1::WatchDashboardResults,
+    ) -> Promise<(), capnp::Error> {
+        let (url_path, notify_hook) = pry!((|| {
+            let p = params.get()?;
+            let url_path = p.get_url_path()?.to_str()?.to_string();
+            dashboards::snapshot_stem(&url_path)
+                .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}")))?;
+            let hook = p
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((url_path, hook))
+        })());
+        let dash = self.dash.clone();
+        let dash_watches = self.dash_watches.clone();
+        Promise::from_future(async move {
+            // Baseline hash NOW: the watch fires on the next change,
+            // not on what the dashboard already is. "" = no stored
+            // config (auto-generated) — taking control fires too.
+            let hash = dash
+                .fetch(&url_path)
+                .await?
+                .as_ref()
+                .map(dashboards::hash_config)
+                .unwrap_or_default();
+            let scope = DashWatchScope { url_path, hash };
+            let tok = dash_watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: homeassistant_v1::watch::Client =
+                capnp_rpc::new_client(DashWatchImpl { token: tok, watches: dash_watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// Pre-flight an automation definition through HA's validate_config.
+/// Accepts both the classic singular keys (trigger/condition/action)
+/// and the 2024.10+ plural spelling. Fails the write only when HA
+/// says a part is invalid; a broken/unavailable WS fails open — the
+/// REST write is the actual operation, validation is a courtesy.
+async fn validate_automation(ws: &Rc<WsClient>, config_json: &str) -> Result<(), capnp::Error> {
+    // Unparseable JSON is write_config's error to report, not ours.
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(config_json) else {
+        return Ok(());
+    };
+    let mut req = serde_json::json!({ "type": "validate_config" });
+    let mut any = false;
+    for (singular, plural) in
+        [("trigger", "triggers"), ("condition", "conditions"), ("action", "actions")]
+    {
+        if let Some(v) = body.get(singular).or_else(|| body.get(plural)) {
+            req[singular] = v.clone();
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let result = match ws.command("validate_config", req).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("ha-bridge: validate_config skipped: {}", e.extra);
+            return Ok(());
+        }
+    };
+    let problems = invalid_parts(&result);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(capnp::Error::failed(format!(
+            "homeassistant.v1: automation failed HA validation — {}",
+            problems.join("; ")
+        )))
+    }
+}
+
+/// Pure core of validate_automation: HA answers per-part
+/// `{trigger: {valid, error}, …}`; collect the invalid ones.
+fn invalid_parts(result: &serde_json::Value) -> Vec<String> {
+    ["trigger", "condition", "action"]
+        .iter()
+        .filter_map(|key| {
+            let part = result.get(key)?;
+            if part.get("valid").and_then(serde_json::Value::as_bool) == Some(false) {
+                let msg = part.get("error").and_then(serde_json::Value::as_str).unwrap_or("invalid");
+                Some(format!("{key}: {msg}"))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Resolve a url_path to its dashboards-collection id (the delete/
@@ -985,6 +1156,127 @@ impl homeassistant_v1::watch::Server for WatchImpl {
     }
 }
 
+/// Same, for `watchDashboard` rows.
+struct DashWatchImpl {
+    token: String,
+    watches: DashWatches,
+}
+
+impl homeassistant_v1::watch::Server for DashWatchImpl {
+    fn stop(
+        &mut self,
+        _params: homeassistant_v1::watch::StopParams,
+        _results: homeassistant_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+// --- The push-event pump ---
+//
+// Push never replaces the polls — it pokes them. The two pure
+// predicates below decide whether an incoming event is relevant to
+// any live watch (so unrelated chatter costs nothing), and the
+// manager task keeps the WS subscriptions in step with whether any
+// watches exist at all (so an idle grain holds no event stream).
+
+/// Does a state_changed event (its `event` object) warrant poking the
+/// state poller? Any watch whose filter matches the entity — honoring
+/// stateChangesOnly against the event's old/new state values.
+fn state_event_pokes(scopes: &[EntityFilter], ev: &serde_json::Value) -> bool {
+    let Some(data) = ev.get("data") else { return false };
+    let Some(entity_id) = data.get("entity_id").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let state_of = |key: &str| {
+        data.get(key)
+            .and_then(|s| s.get("state"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    // An entity appearing or disappearing counts as a value change.
+    let value_changed = match (state_of("old_state"), state_of("new_state")) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    };
+    scopes
+        .iter()
+        .any(|s| s.matches_id(entity_id) && (!s.state_changes_only || value_changed))
+}
+
+/// Does a lovelace_updated event name a watched dashboard? The event's
+/// url_path is null for the default dashboard — our "" spelling.
+fn dash_event_pokes(scopes: &[DashWatchScope], ev: &serde_json::Value) -> bool {
+    let url = ev
+        .get("data")
+        .and_then(|d| d.get("url_path"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    scopes.iter().any(|s| s.url_path == url)
+}
+
+/// Keep the WS event subscriptions in step with the watch sets:
+/// subscribe when the first watch appears, unsubscribe when the last
+/// stops. Relevant events poke the matching poll loop (state pokes
+/// throttled — the poll fallback catches anything suppressed).
+async fn subscription_manager(
+    ws: Rc<WsClient>,
+    watches: Watches,
+    dash_watches: DashWatches,
+    state_poke: Rc<tokio::sync::Notify>,
+    dash_poke: Rc<tokio::sync::Notify>,
+) {
+    let mut state_sub: Option<u64> = None;
+    let mut dash_sub: Option<u64> = None;
+    loop {
+        tokio::time::sleep(SUBS_SYNC_INTERVAL).await;
+
+        if !watches.is_empty() && state_sub.is_none() {
+            let watches = watches.clone();
+            let poke = state_poke.clone();
+            let last = std::cell::Cell::new(0i64);
+            state_sub = Some(ws.subscribe_events(
+                "state_changed",
+                Rc::new(move |ev| {
+                    if state_event_pokes(&watches.scopes(), ev) {
+                        let now = now_millis();
+                        if now - last.get() >= POKE_THROTTLE_MILLIS {
+                            last.set(now);
+                            poke.notify_one();
+                        }
+                    }
+                }),
+            ));
+        } else if watches.is_empty() {
+            if let Some(key) = state_sub.take() {
+                ws.unsubscribe(key);
+            }
+        }
+
+        if !dash_watches.is_empty() && dash_sub.is_none() {
+            let dash_watches = dash_watches.clone();
+            let poke = dash_poke.clone();
+            dash_sub = Some(ws.subscribe_events(
+                "lovelace_updated",
+                Rc::new(move |ev| {
+                    if dash_event_pokes(&dash_watches.scopes(), ev) {
+                        poke.notify_one();
+                    }
+                }),
+            ));
+        } else if dash_watches.is_empty() {
+            if let Some(key) = dash_sub.take() {
+                ws.unsubscribe(key);
+            }
+        }
+    }
+}
+
 /// Whether a grant's rights allow calling services. "owner" (the
 /// supervisor's owner-session grant) implies write.
 fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
@@ -1031,16 +1323,20 @@ fn main() -> Result<()> {
 
         // Durable watches: persisted rows reload cap-less; each is
         // re-armed from ctx.restored at the next handshake. The poller
-        // probes /api/states per watch and fires on a cursor advance.
+        // probes /api/states per watch and fires on a cursor advance;
+        // a state_changed push subscription (managed below) pokes it
+        // for near-instant fires while the grain is awake.
         // Unconfigured/unreachable probes just log and retry — the
         // subscription outlives an HA outage.
         let watches: Watches =
             WatchSet::load("homeassistant.changed", darude_runtime::watch::default_run_dir());
+        let state_poke = Rc::new(tokio::sync::Notify::new());
         {
             let client = client.clone();
             let cfg = cfg.clone();
-            tokio::task::spawn_local(watches.clone().poll_loop(
+            tokio::task::spawn_local(watches.clone().poll_loop_poked(
                 POLL_INTERVAL,
+                state_poke.clone(),
                 move |scope: EntityFilter, cursor| {
                     let client = client.clone();
                     let cfg = cfg.clone();
@@ -1057,16 +1353,66 @@ fn main() -> Result<()> {
             ));
         }
 
+        // Dashboard watches: hash-probe per watched dashboard (its own
+        // watches.json, hence the subdir), poked by lovelace_updated.
+        let dash_watches: DashWatches = WatchSet::load(
+            "homeassistant.dashboard.changed",
+            darude_runtime::watch::default_run_dir().join("dashboards"),
+        );
+        let dash_poke = Rc::new(tokio::sync::Notify::new());
+        {
+            let dash = dash.clone();
+            let cfg = cfg.clone();
+            tokio::task::spawn_local(dash_watches.clone().poll_loop_poked(
+                DASH_POLL_INTERVAL,
+                dash_poke.clone(),
+                move |scope: DashWatchScope, _cursor| {
+                    let dash = dash.clone();
+                    let cfg = cfg.clone();
+                    async move {
+                        if !cfg.borrow().configured() {
+                            return Ok(None);
+                        }
+                        let hash = dash
+                            .fetch(&scope.url_path)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?
+                            .as_ref()
+                            .map(dashboards::hash_config)
+                            .unwrap_or_default();
+                        if hash == scope.hash {
+                            return Ok(None);
+                        }
+                        let url_path = scope.url_path.clone();
+                        let mut hit = Hit::cursor(now_millis()).with_extra("urlPath", &url_path);
+                        hit.scope = Some(DashWatchScope { url_path, hash });
+                        Ok(Some(hit))
+                    }
+                },
+            ));
+        }
+
+        // Keep the push subscriptions in step with the watch sets.
+        tokio::task::spawn_local(subscription_manager(
+            ws_client.clone(),
+            watches.clone(),
+            dash_watches.clone(),
+            state_poke,
+            dash_poke,
+        ));
+
         let factory: darude_runtime::sessions::SessionFactory = {
             let client = client.clone();
             let ws_client = ws_client.clone();
             let dash = dash.clone();
             let watches = watches.clone();
+            let dash_watches = dash_watches.clone();
             Rc::new(move |mut ctx: SessionContext| {
                 let client = client.clone();
                 let ws_client = ws_client.clone();
                 let dash = dash.clone();
                 let watches = watches.clone();
+                let dash_watches = dash_watches.clone();
                 Box::pin(async move {
                     // The per-session facts: whether the grant's rights
                     // allow mutations (callService, dashboard edits),
@@ -1078,8 +1424,10 @@ fn main() -> Result<()> {
                     let is_owner = rights_owner(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token. Bind each back to its watch.
+                    // saved token. Bind each back to its watch (both sets
+                    // share the re-vend pool; tokens are disjoint).
                     watches.rearm(&mut ctx.restored);
+                    dash_watches.rearm(&mut ctx.restored);
 
                     let bridge = HaBridge {
                         client,
@@ -1088,6 +1436,7 @@ fn main() -> Result<()> {
                         can_write,
                         is_owner,
                         watches,
+                        dash_watches,
                     };
                     let cap: homeassistant_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(

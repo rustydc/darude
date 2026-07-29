@@ -1,16 +1,25 @@
 # ha-bridge over WebSocket: agent-editable dashboards
 
-> Status: **Phases 1–3 implemented** (`ws.rs`, `registry.rs`,
-> `dashboards.rs` in `crates/apps/ha-bridge`), with two deltas from
-> the sketch: per-dashboard ops moved *entirely* onto the
-> `dashboard()` sub-cap (no duplicated top-level card verbs — the
-> attenuation seam is the only API), and the registries landed early
-> (listAreas is registry-backed now; the Jinja template hack is gone;
-> listFloors/listDevices/listEntities/listLabels are new). §7's push
-> plumbing (lovelace_updated watches, WS state feed) remains future
-> work. The rest of this document is the original design sketch.
-> Companion to the schema comments in `homeassistant-v1.capnp` and the
-> authoring rules in `grain-authoring.md`.
+> Status: **Phases 1–4 implemented** (`ws.rs`, `registry.rs`,
+> `dashboards.rs`, `stats.rs` in `crates/apps/ha-bridge`), with three
+> deltas from the sketch. (1) Per-dashboard ops moved *entirely* onto
+> the `dashboard()` sub-cap — no duplicated top-level card verbs; the
+> attenuation seam is the only API. (2) The registries landed with the
+> dashboards (listAreas is registry-backed, the Jinja template hack is
+> gone; listFloors/listDevices/listEntities/listLabels are new).
+> (3) §7's push plumbing is *poke-shaped* rather than feed-shaped: the
+> WS driver holds `state_changed` / `lovelace_updated` subscriptions
+> while watches exist, and a relevant event pokes the existing poll
+> loop for an immediate probe round — the lossless cursor/hash
+> contract is untouched, push only collapses latency, and a dropped
+> connection degrades to the old poll cadence instead of losing
+> events. `watchDashboard` (content-hash probe + push) and
+> `statistics` (recorder long-term aggregates) are new; automations
+> now pre-flight through HA's validate_config before writeConfig.
+> Still open from §8: streaming templates (`watchTemplate`). The rest
+> of this document is the original design sketch. Companion to the
+> schema comments in `homeassistant-v1.capnp` and the authoring rules
+> in `grain-authoring.md`.
 
 ## 1. Why WebSocket at all
 

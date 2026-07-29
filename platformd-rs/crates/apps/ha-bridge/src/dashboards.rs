@@ -865,7 +865,7 @@ mod tests {
         // One dashboard's stored config, None = auto-generated.
         let stored: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let stored2 = stored.clone();
-        let base = fake_ha(move |req| {
+        let (base, _conns) = fake_ha(move |req| {
             let mut doc = stored2.lock().unwrap();
             match req.get("type").and_then(Value::as_str) {
                 Some("lovelace/config") => match doc.as_ref() {
