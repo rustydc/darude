@@ -184,8 +184,16 @@
   .atts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; white-space: normal; }
   .atts img {
     max-width: 320px; max-height: 240px; border-radius: 6px;
-    border: 1px solid var(--border); display: block;
+    border: 1px solid var(--border); display: block; cursor: zoom-in;
   }
+  /* Click-to-zoom overlay for image attachments; the full blob is
+     fetched only when the lightbox opens. */
+  #lightbox {
+    position: fixed; inset: 0; z-index: 50; display: flex;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.82); cursor: zoom-out;
+  }
+  #lightbox img { max-width: 94vw; max-height: 94vh; border-radius: 6px; }
   .atts .filechip {
     display: inline-flex; align-items: center; gap: 6px;
     border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
@@ -496,9 +504,11 @@
   }
 
   // Messages fetched per window. The chat log lazy-loads: the initial
-  // fetch brings only the newest window (plus just ITS steps — no old
-  // attachments/blobs over the wire), and scrolling to the top pulls
-  // earlier windows in.
+  // fetch brings only the newest window (plus just ITS steps), and
+  // scrolling to the top pulls earlier windows in. Blob payloads never
+  // ride these fetches at all — attachments arrive as metadata + a
+  // blob URL (thumb inline for images) and the bytes are fetched on
+  // demand; see attachmentsEl.
   const WINDOW = 50;
   // Absolute index of the earliest rendered message; total count on
   // the server as of the last window fetch.
@@ -1024,29 +1034,66 @@
   tabChat.addEventListener("click", () => showTab("chat"));
   tabDiag.addEventListener("click", () => showTab("diag"));
 
-  // Render a message's attachments: inline previews for images, a
-  // labeled chip for PDFs. `a.data` is base64 (as stored/sent).
+  // Render a message's attachments. Two transport shapes share this
+  // renderer: live/optimistic attachments carry their bytes inline
+  // (`data`, base64 — the composer's pending send, streamed tool
+  // events), while persisted history arrives as metadata + a blob URL
+  // (`url`, `bytes`, and for images maybe `thumb` — a small preview)
+  // so page loads and scroll-fetches never drag blob payloads through
+  // the JSON. Images paint the thumb (or lazy-load the blob) and open
+  // the full-size blob in a lightbox on click; other files are a chip
+  // that fetches the blob only when clicked.
   function attachmentsEl(attachments) {
     const wrap = document.createElement("div");
     wrap.className = "atts";
     for (const a of attachments) {
-      const url = `data:${a.mimeType};base64,${a.data}`;
+      const full = a.data ? `data:${a.mimeType};base64,${a.data}` : a.url;
+      if (!full) continue;
       if (a.mimeType.startsWith("image/")) {
         const img = document.createElement("img");
-        img.src = url;
         img.alt = a.fileName || "attached image";
         img.title = a.fileName || "";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.src = a.thumb ? `data:image/jpeg;base64,${a.thumb}` : full;
+        img.addEventListener("click", () => openLightbox(full, a.fileName));
         wrap.appendChild(img);
       } else {
         const chip = document.createElement("a");
         chip.className = "filechip";
-        chip.href = url;
+        chip.href = full;
         chip.download = a.fileName || "attachment";
-        chip.textContent = `📄 ${a.fileName || "attachment"}`;
+        chip.textContent = `📄 ${a.fileName || "attachment"}`
+          + (a.bytes ? ` · ${fmtBytes(a.bytes)}` : "");
         wrap.appendChild(chip);
       }
     }
     return wrap;
+  }
+
+  // Full-size image viewer: the blob URL is fetched only when opened
+  // (a thumbed image never pulls its full bytes until here).
+  function openLightbox(src, name) {
+    const overlay = document.createElement("div");
+    overlay.id = "lightbox";
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = name || "";
+    overlay.appendChild(img);
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener("keydown", onKey);
+    };
+    overlay.addEventListener("click", close);
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(overlay);
+  }
+
+  function fmtBytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
   }
 
   // A message's time, Slack-style ("3:42 PM"); empty for messages
@@ -1272,6 +1319,36 @@
     );
   }
 
+  // Thumbnail sizing: images whose base64 outweighs THUMB_SKIP_B64
+  // get a small JPEG preview generated here in the composer. The
+  // server keeps the thumb with the message and inlines it in history
+  // fetches (the full bytes only ever travel by blob URL, on click) —
+  // smaller originals skip the thumb and just lazy-load whole.
+  const THUMB_MAX_DIM = 320;
+  const THUMB_SKIP_B64 = 64 * 1024;
+
+  // Downscale an image data URL to a JPEG preview (bare base64, no
+  // data: prefix). "" when the image can't be decoded — the log then
+  // lazy-loads the real blob instead.
+  async function makeThumb(dataUrl) {
+    try {
+      const img = new Image();
+      await new Promise((res, rej) => {
+        img.onload = res;
+        img.onerror = rej;
+        img.src = dataUrl;
+      });
+      const scale = Math.min(1, THUMB_MAX_DIM / Math.max(img.width || 1, img.height || 1));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/jpeg", 0.75).split(",", 2)[1] || "";
+    } catch {
+      return "";
+    }
+  }
+
   function addFiles(files) {
     for (const f of files) {
       const type = f.type || "";
@@ -1284,10 +1361,14 @@
         continue;
       }
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload = async () => {
         // result is "data:<mime>;base64,<data>" — keep just the base64.
         const data = String(reader.result).split(",", 2)[1] || "";
-        pendingAttachments.push({ mimeType: type, fileName: f.name || "", data });
+        const att = { mimeType: type, fileName: f.name || "", data };
+        if (type.startsWith("image/") && data.length > THUMB_SKIP_B64) {
+          att.thumb = await makeThumb(String(reader.result));
+        }
+        pendingAttachments.push(att);
         renderPending();
       };
       reader.readAsDataURL(f);

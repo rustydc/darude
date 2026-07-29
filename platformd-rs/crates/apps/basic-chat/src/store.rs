@@ -762,6 +762,7 @@ mod tests {
             mime_type: "image/png".into(),
             file_name: "a.png".into(),
             data: "aGVsbG8=".into(),
+            thumb: String::new(),
         });
         store.append_message("u1", "c1", 0, &m).unwrap();
         store.append_message("u1", "c1", 1, &msg("assistant", "nice")).unwrap();
@@ -910,6 +911,7 @@ mod tests {
             mime_type: "image/jpeg".into(),
             file_name: "cat.jpg".into(),
             data: "aGVsbG8=".into(),
+            thumb: String::new(),
         });
         store.insert_steps("u1", "c1", 0, &[s, step("modelTurn", "", "", "done")]).unwrap();
 
