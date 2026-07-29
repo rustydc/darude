@@ -242,22 +242,27 @@ impl WsClient {
         Err(capnp::Error::failed(format!("home assistant {what}: websocket: {last}")))
     }
 
-    /// Register a durable subscription to an HA event type: the driver
-    /// subscribes it now (opening a connection if needed), re-subscribes
-    /// on every reconnect, and calls `handler` with each frame's
-    /// `event` object. Returns a key for `unsubscribe`. Handlers run
-    /// on the driver task — keep them cheap (push a note, poke a
-    /// Notify); do real work elsewhere.
+    /// Register a durable subscription to an HA event type. Sugar for
+    /// `subscribe_raw` with a subscribe_events payload.
     pub fn subscribe_events(&self, event_type: &str, handler: Rc<dyn Fn(&Value)>) -> u64 {
+        self.subscribe_raw(
+            json!({ "type": "subscribe_events", "event_type": event_type }),
+            handler,
+        )
+    }
+
+    /// Register a durable subscription from any subscribing command
+    /// payload (sans id) — subscribe_events, render_template,
+    /// subscribe_trigger, …: the driver sends it now (opening a
+    /// connection if needed), re-sends it on every reconnect, and
+    /// calls `handler` with each resulting frame's `event` object.
+    /// Returns a key for `unsubscribe`. Handlers run on the driver
+    /// task — keep them cheap (push a note, poke a Notify); do real
+    /// work elsewhere.
+    pub fn subscribe_raw(&self, payload: Value, handler: Rc<dyn Fn(&Value)>) -> u64 {
         let key = self.next_sub_key.get();
         self.next_sub_key.set(key + 1);
-        self.subs.borrow_mut().insert(
-            key,
-            SubEntry {
-                payload: json!({ "type": "subscribe_events", "event_type": event_type }),
-                handler,
-            },
-        );
+        self.subs.borrow_mut().insert(key, SubEntry { payload, handler });
         let _ = self.ctrl_tx.send(Ctrl::Sync);
         key
     }

@@ -14,12 +14,15 @@
 > contract is untouched, push only collapses latency, and a dropped
 > connection degrades to the old poll cadence instead of losing
 > events. `watchDashboard` (content-hash probe + push) and
-> `statistics` (recorder long-term aggregates) are new; automations
-> now pre-flight through HA's validate_config before writeConfig.
-> Still open from §8: streaming templates (`watchTemplate`). The rest
-> of this document is the original design sketch. Companion to the
-> schema comments in `homeassistant-v1.capnp` and the authoring rules
-> in `grain-authoring.md`.
+> `statistics` (recorder long-term aggregates) are new, as is
+> `watchTemplate` (§8's streaming templates, same probe-plus-push
+> shape: re-render-and-compare, poked by HA's streaming
+> render_template subscription); automations now pre-flight through
+> HA's validate_config before writeConfig. Every item in this sketch
+> is implemented. The rest of this document is the original design
+> sketch. Companion to the schema comments in
+> `homeassistant-v1.capnp` and the authoring rules in
+> `grain-authoring.md`.
 
 ## 1. Why WebSocket at all
 

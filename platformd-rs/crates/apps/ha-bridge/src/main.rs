@@ -96,6 +96,16 @@ struct DashWatchScope {
 
 type DashWatches = WatchSet<DashWatchScope>;
 
+/// Durable template watches, same shape: the scope carries the last
+/// rendered result; the probe re-renders (REST) and compares.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct TemplateWatchScope {
+    template: String,
+    last: String,
+}
+
+type TemplateWatches = WatchSet<TemplateWatchScope>;
+
 /// One homeassistant.v1 capability. `can_write`/`is_owner` are frozen
 /// from the grant's rights at session-handshake time.
 struct HaBridge {
@@ -106,6 +116,7 @@ struct HaBridge {
     is_owner: bool,
     watches: Watches,
     dash_watches: DashWatches,
+    template_watches: TemplateWatches,
 }
 
 impl HaBridge {
@@ -810,6 +821,41 @@ impl homeassistant_v1::Server for HaBridge {
             Ok(())
         })
     }
+
+    fn watch_template(
+        &mut self,
+        params: homeassistant_v1::WatchTemplateParams,
+        mut results: homeassistant_v1::WatchTemplateResults,
+    ) -> Promise<(), capnp::Error> {
+        let (template, notify_hook) = pry!((|| {
+            let p = params.get()?;
+            let template = p.get_template()?.to_str()?.to_string();
+            if template.is_empty() {
+                return Err(capnp::Error::failed(
+                    "homeassistant.v1: watchTemplate needs a template".into(),
+                ));
+            }
+            let hook = p
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .into_client_hook();
+            Ok::<_, capnp::Error>((template, hook))
+        })());
+        let client = self.client.clone();
+        let template_watches = self.template_watches.clone();
+        Promise::from_future(async move {
+            // Baseline render NOW — a template that doesn't render
+            // fails registration with HA's error, not a warn-loop
+            // later.
+            let last = client.render_template(&template).await?;
+            let scope = TemplateWatchScope { template, last };
+            let tok = template_watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: homeassistant_v1::watch::Client =
+                capnp_rpc::new_client(TemplateWatchImpl { token: tok, watches: template_watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
 }
 
 /// Pre-flight an automation definition through HA's validate_config.
@@ -1177,6 +1223,27 @@ impl homeassistant_v1::watch::Server for DashWatchImpl {
     }
 }
 
+/// Same, for `watchTemplate` rows.
+struct TemplateWatchImpl {
+    token: String,
+    watches: TemplateWatches,
+}
+
+impl homeassistant_v1::watch::Server for TemplateWatchImpl {
+    fn stop(
+        &mut self,
+        _params: homeassistant_v1::watch::StopParams,
+        _results: homeassistant_v1::watch::StopResults,
+    ) -> Promise<(), capnp::Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
 // --- The push-event pump ---
 //
 // Push never replaces the polls — it pokes them. The two pure
@@ -1222,17 +1289,23 @@ fn dash_event_pokes(scopes: &[DashWatchScope], ev: &serde_json::Value) -> bool {
 
 /// Keep the WS event subscriptions in step with the watch sets:
 /// subscribe when the first watch appears, unsubscribe when the last
-/// stops. Relevant events poke the matching poll loop (state pokes
-/// throttled — the poll fallback catches anything suppressed).
+/// stops; one streaming render_template subscription per distinct
+/// watched template. Relevant events poke the matching poll loop
+/// (state pokes throttled — the poll fallback catches anything
+/// suppressed).
 async fn subscription_manager(
     ws: Rc<WsClient>,
     watches: Watches,
     dash_watches: DashWatches,
+    template_watches: TemplateWatches,
     state_poke: Rc<tokio::sync::Notify>,
     dash_poke: Rc<tokio::sync::Notify>,
+    template_poke: Rc<tokio::sync::Notify>,
 ) {
     let mut state_sub: Option<u64> = None;
     let mut dash_sub: Option<u64> = None;
+    let mut template_subs: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
     loop {
         tokio::time::sleep(SUBS_SYNC_INTERVAL).await;
 
@@ -1274,6 +1347,31 @@ async fn subscription_manager(
                 ws.unsubscribe(key);
             }
         }
+
+        // Templates: HA streams re-renders per render_template
+        // subscription, so these are per-distinct-template. The event
+        // just pokes the probe — the probe's REST re-render is the
+        // compare that decides whether anything fires.
+        let want: std::collections::HashSet<String> =
+            template_watches.scopes().into_iter().map(|s| s.template).collect();
+        for template in want.iter() {
+            if !template_subs.contains_key(template) {
+                let poke = template_poke.clone();
+                let key = ws.subscribe_raw(
+                    serde_json::json!({ "type": "render_template", "template": template }),
+                    Rc::new(move |_ev| poke.notify_one()),
+                );
+                template_subs.insert(template.clone(), key);
+            }
+        }
+        template_subs.retain(|template, key| {
+            if want.contains(template) {
+                true
+            } else {
+                ws.unsubscribe(*key);
+                false
+            }
+        });
     }
 }
 
@@ -1392,13 +1490,51 @@ fn main() -> Result<()> {
             ));
         }
 
+        // Template watches: re-render (REST) and compare per watch,
+        // poked by HA's streaming render_template subscription.
+        let template_watches: TemplateWatches = WatchSet::load(
+            "homeassistant.template.changed",
+            darude_runtime::watch::default_run_dir().join("templates"),
+        );
+        let template_poke = Rc::new(tokio::sync::Notify::new());
+        {
+            let client = client.clone();
+            let cfg = cfg.clone();
+            tokio::task::spawn_local(template_watches.clone().poll_loop_poked(
+                DASH_POLL_INTERVAL,
+                template_poke.clone(),
+                move |scope: TemplateWatchScope, _cursor| {
+                    let client = client.clone();
+                    let cfg = cfg.clone();
+                    async move {
+                        if !cfg.borrow().configured() {
+                            return Ok(None);
+                        }
+                        let now = client
+                            .render_template(&scope.template)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                        if now == scope.last {
+                            return Ok(None);
+                        }
+                        let mut hit = Hit::cursor(now_millis());
+                        hit.scope =
+                            Some(TemplateWatchScope { template: scope.template, last: now });
+                        Ok(Some(hit))
+                    }
+                },
+            ));
+        }
+
         // Keep the push subscriptions in step with the watch sets.
         tokio::task::spawn_local(subscription_manager(
             ws_client.clone(),
             watches.clone(),
             dash_watches.clone(),
+            template_watches.clone(),
             state_poke,
             dash_poke,
+            template_poke,
         ));
 
         let factory: darude_runtime::sessions::SessionFactory = {
@@ -1407,12 +1543,14 @@ fn main() -> Result<()> {
             let dash = dash.clone();
             let watches = watches.clone();
             let dash_watches = dash_watches.clone();
+            let template_watches = template_watches.clone();
             Rc::new(move |mut ctx: SessionContext| {
                 let client = client.clone();
                 let ws_client = ws_client.clone();
                 let dash = dash.clone();
                 let watches = watches.clone();
                 let dash_watches = dash_watches.clone();
+                let template_watches = template_watches.clone();
                 Box::pin(async move {
                     // The per-session facts: whether the grant's rights
                     // allow mutations (callService, dashboard edits),
@@ -1428,6 +1566,7 @@ fn main() -> Result<()> {
                     // share the re-vend pool; tokens are disjoint).
                     watches.rearm(&mut ctx.restored);
                     dash_watches.rearm(&mut ctx.restored);
+                    template_watches.rearm(&mut ctx.restored);
 
                     let bridge = HaBridge {
                         client,
@@ -1437,6 +1576,7 @@ fn main() -> Result<()> {
                         is_owner,
                         watches,
                         dash_watches,
+                        template_watches,
                     };
                     let cap: homeassistant_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
@@ -1480,5 +1620,82 @@ mod tests {
         assert!(!rights_allow_write::<&str>(&[]));
         // No substring/prefix leniency: rights match exactly.
         assert!(!rights_allow_write(&["writer", "read-write"]));
+        // Owner-gating is stricter still.
+        assert!(rights_owner(&["owner"]));
+        assert!(!rights_owner(&["read", "write"]));
+    }
+
+    #[test]
+    fn state_events_poke_only_matching_scopes() {
+        use serde_json::json;
+        let ev = |entity: &str, old: &str, new: &str| {
+            json!({ "data": { "entity_id": entity,
+                              "old_state": { "state": old },
+                              "new_state": { "state": new } } })
+        };
+        let all = EntityFilter::default();
+        let lights = EntityFilter { domain: "light".into(), ..Default::default() };
+        let door_values_only = EntityFilter {
+            entity_ids: vec!["binary_sensor.door".into()],
+            state_changes_only: true,
+            ..Default::default()
+        };
+
+        // Unfiltered watch: anything pokes.
+        assert!(state_event_pokes(&[all], &ev("sensor.x", "1", "2")));
+        // Domain scope: only its domain.
+        assert!(state_event_pokes(&[lights.clone()], &ev("light.kitchen", "off", "on")));
+        assert!(!state_event_pokes(&[lights.clone()], &ev("sensor.x", "1", "2")));
+        // stateChangesOnly sleeps through attribute-only churn (same
+        // state value on both sides)…
+        assert!(!state_event_pokes(
+            &[door_values_only.clone()],
+            &ev("binary_sensor.door", "off", "off")
+        ));
+        // …but a value flip pokes.
+        assert!(state_event_pokes(
+            &[door_values_only.clone()],
+            &ev("binary_sensor.door", "off", "on")
+        ));
+        // Entity appearing (no old_state) counts as a value change.
+        let appeared = serde_json::json!({ "data": {
+            "entity_id": "binary_sensor.door", "old_state": null,
+            "new_state": { "state": "on" } } });
+        assert!(state_event_pokes(&[door_values_only], &appeared));
+        // No scopes, or garbage events: never poke.
+        assert!(!state_event_pokes(&[], &ev("light.kitchen", "off", "on")));
+        assert!(!state_event_pokes(&[lights], &serde_json::json!({"data": {}})));
+    }
+
+    #[test]
+    fn dash_events_poke_matching_url_paths() {
+        use serde_json::json;
+        let scope = |p: &str| DashWatchScope { url_path: p.into(), hash: String::new() };
+        let ev = |url: serde_json::Value| json!({ "data": { "url_path": url, "mode": "storage" } });
+        assert!(dash_event_pokes(&[scope("wall-tablet")], &ev(json!("wall-tablet"))));
+        assert!(!dash_event_pokes(&[scope("wall-tablet")], &ev(json!("other-board"))));
+        // null url_path is the default dashboard — our "" spelling.
+        assert!(dash_event_pokes(&[scope("")], &ev(json!(null))));
+        assert!(!dash_event_pokes(&[scope("wall-tablet")], &ev(json!(null))));
+    }
+
+    #[test]
+    fn invalid_parts_collects_failed_validations() {
+        use serde_json::json;
+        assert!(invalid_parts(&json!({
+            "trigger": {"valid": true},
+            "action": {"valid": true}
+        }))
+        .is_empty());
+        let problems = invalid_parts(&json!({
+            "trigger": {"valid": false, "error": "Invalid trigger 'foo'"},
+            "condition": {"valid": true},
+            "action": {"valid": false}
+        }));
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].contains("Invalid trigger 'foo'"), "{problems:?}");
+        assert!(problems[1].contains("action"), "{problems:?}");
+        // A result with none of the keys (older HA?) is not a failure.
+        assert!(invalid_parts(&json!({})).is_empty());
     }
 }

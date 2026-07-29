@@ -220,6 +220,19 @@ interface HomeassistantV1 {
   # next probe rather than lost. Returns a `Watch` to stop.
   watchDashboard @23 (urlPath :Text, notifyMe :Capability) -> (watch :Watch);
 
+  # Subscribe durably to a rendered template's RESULT changing — the
+  # aggregation-push counterpart to renderTemplate: "wake me when the
+  # count of open windows changes" is one watch instead of watching
+  # every window sensor and re-deriving. The template is rendered at
+  # registration (a bad template fails here, not later) and the fire
+  # comes when a re-render differs; the Sink re-reads via
+  # renderTemplate. Same probe-plus-push shape as watchDashboard
+  # (HA's streaming render_template subscription accelerates the
+  # poll while the grain is awake). Read-gated, like renderTemplate:
+  # templates read state, they can't call services. Returns a `Watch`
+  # to stop.
+  watchTemplate @24 (template :Text, notifyMe :Capability) -> (watch :Watch);
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
