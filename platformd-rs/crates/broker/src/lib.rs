@@ -120,6 +120,20 @@ pub struct EgressDomainRow {
     pub pending_at: Option<i64>,
 }
 
+/// One (instance, package) entry in the spawn ledger — the
+/// egress_domains shape applied to spawning (docs/spawn-policy.md).
+#[derive(Debug, Clone)]
+pub struct SpawnLedgerRow {
+    pub instance_id: String,
+    pub package_id: String,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub ok_count: i64,
+    pub denied_count: i64,
+    pub blocked_at: Option<i64>,
+    pub blocked_by: Option<String>,
+}
+
 /// The approval/block state of one ledger host, as the forward proxy
 /// consults it per connection.
 #[derive(Debug, Clone)]
@@ -909,6 +923,134 @@ impl Broker {
                     approved_at: r.get(8)?,
                     approved_by: r.get(9)?,
                     pending_at: r.get(10)?,
+                })
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    // --- Spawn ledger (per-grain package spawn record + blocks) ---
+    //
+    // The egress-domains discipline applied to spawning: record every
+    // package a grain asks to spawn (allowed or refused), let the
+    // owner block a (grain, package) pair, consult blocks live per
+    // call. SpawnImpl checks the spawner AND its instance-tree
+    // ancestors, so a block placed on an agent covers everything its
+    // subagents try too. docs/spawn-policy.md.
+
+    /// Record one spawn attempt. Upserts the (instance, package) row:
+    /// bumps the matching counter and `last_at`.
+    pub fn record_spawn(&self, instance_id: &str, package_id: &str, ok: bool) -> Result<()> {
+        let now = (self.now)();
+        let (ok_inc, denied_inc) = if ok { (1i64, 0i64) } else { (0, 1) };
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO spawn_ledger
+                   (instance_id, package_id, first_at, last_at, ok_count, denied_count)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5)
+                 ON CONFLICT(instance_id, package_id) DO UPDATE SET
+                   last_at = ?3,
+                   ok_count = ok_count + ?4,
+                   denied_count = denied_count + ?5",
+                params![instance_id, package_id, now, ok_inc, denied_inc],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// True iff this (instance, package) pair is blocked. Callers walk
+    /// the instance tree themselves (a block on an ancestor covers the
+    /// subtree); this checks exactly one level.
+    pub fn spawn_package_blocked(&self, instance_id: &str, package_id: &str) -> Result<bool> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT blocked_at IS NOT NULL FROM spawn_ledger
+                 WHERE instance_id = ?1 AND package_id = ?2",
+                params![instance_id, package_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|o| o.unwrap_or(false))
+            .map_err(Into::into)
+        })
+    }
+
+    /// Owner/admin blocks one package for one instance. Upserts, so a
+    /// package can be blocked before the grain ever tries it (the row
+    /// starts with zero counts). The next spawn refuses. Audited.
+    pub fn block_spawn_package(&self, instance_id: &str, package_id: &str, blocked_by: &str) -> Result<()> {
+        let now = (self.now)();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO spawn_ledger
+                   (instance_id, package_id, first_at, last_at, ok_count, denied_count, blocked_at, blocked_by)
+                 VALUES (?1, ?2, ?3, ?3, 0, 0, ?3, ?4)
+                 ON CONFLICT(instance_id, package_id) DO UPDATE SET
+                   blocked_at = ?3, blocked_by = ?4",
+                params![instance_id, package_id, now, blocked_by],
+            )?;
+            Ok(())
+        })?;
+        let _ = self.audit(&AuditInput {
+            caretaker_id: format!("spawn:{instance_id}"),
+            subject_id: instance_id.to_string(),
+            session_id: Some(blocked_by.to_string()),
+            interface: Some("spawn.v1".to_string()),
+            operation: format!("spawn_package.block {package_id}"),
+            status: AuditStatus::Ok,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Lift a block. The spawn history (counts, first/last) is kept.
+    /// Returns the number of rows unblocked (0 or 1). Audited when
+    /// something actually changed.
+    pub fn unblock_spawn_package(
+        &self,
+        instance_id: &str,
+        package_id: &str,
+        unblocked_by: &str,
+    ) -> Result<usize> {
+        let n = self.db.with(|c| -> Result<usize> {
+            Ok(c.execute(
+                "UPDATE spawn_ledger SET blocked_at = NULL, blocked_by = NULL
+                 WHERE instance_id = ?1 AND package_id = ?2 AND blocked_at IS NOT NULL",
+                params![instance_id, package_id],
+            )?)
+        })?;
+        if n > 0 {
+            let _ = self.audit(&AuditInput {
+                caretaker_id: format!("spawn:{instance_id}"),
+                subject_id: instance_id.to_string(),
+                session_id: Some(unblocked_by.to_string()),
+                interface: Some("spawn.v1".to_string()),
+                operation: format!("spawn_package.unblock {package_id}"),
+                status: AuditStatus::Ok,
+                error: None,
+            });
+        }
+        Ok(n)
+    }
+
+    /// The full spawn ledger, most recently active first.
+    pub fn list_spawn_ledger(&self) -> Result<Vec<SpawnLedgerRow>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT instance_id, package_id, first_at, last_at, ok_count, denied_count,
+                        blocked_at, blocked_by
+                 FROM spawn_ledger ORDER BY last_at DESC",
+            )?;
+            let it = stmt.query_map([], |r| {
+                Ok(SpawnLedgerRow {
+                    instance_id: r.get(0)?,
+                    package_id: r.get(1)?,
+                    first_at: r.get(2)?,
+                    last_at: r.get(3)?,
+                    ok_count: r.get(4)?,
+                    denied_count: r.get(5)?,
+                    blocked_at: r.get(6)?,
+                    blocked_by: r.get(7)?,
                 })
             })?;
             it.collect::<Result<Vec<_>, _>>().map_err(Into::into)

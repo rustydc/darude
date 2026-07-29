@@ -252,6 +252,15 @@ Two deliberate consequences, written down so nobody rediscovers them:
 This is HTTP/shell-surface derivation only; the capnp membrane is
 untouched — grains still reach nothing they weren't handed.
 
+## See also
+
+- **What a grain may spawn** — package scope, the owner-derived
+  `spawn:*` universe, the `spawnMask` narrowing, platform
+  depth/subtree/rate limits, and the owner-facing spawn ledger — is
+  `docs/spawn-policy.md`. Everything in this note (grants, keep,
+  budgets, surfacing) is about what happens *around* a spawn the
+  scope already permits.
+
 ## Deferred
 
 - **Per-method attenuation.** Rights stay grain-level; each tool being

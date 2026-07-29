@@ -23,7 +23,9 @@ use darude_platformd_lib::auth::{
     consume_setup_token, create_session, delete_session, ensure_setup_token, parse_cookies,
     verify_password, SESSION_COOKIE_NAME,
 };
-use darude_platformd_lib::reqctx::{err, instances_payload, json, require_instance_manager, session_user};
+use darude_platformd_lib::reqctx::{
+    err, instances_payload, json, require_instance_manager, require_subtree_manager, session_user,
+};
 use darude_platformd_lib::state::AppState;
 use darude_platformd_lib::users::{
     count_admins, create_user, get_password_hash, get_user_by_handle, list_users, UserRow,
@@ -2977,6 +2979,139 @@ async fn route_api_egress_unblock(
     }
 }
 
+// --- spawn ledger (owner-facing: what each grain spawns, and blocks) ---
+//
+// The egress-ledger surface applied to spawning (docs/spawn-policy.md):
+// every package a grain asked to spawn — performed or refused — plus
+// per-(grain, package) blocks. Managership is SUBTREE-derived
+// (require_subtree_manager), because the spawning grains are usually
+// grain-held subagents no user directly owns; the user above the tree
+// is who governs it. A block placed on any instance covers everything
+// beneath it in the tree — SpawnImpl walks ancestors per call.
+
+/// GET /api/spawn — the caller's spawn-ledger view: every row on
+/// instances in trees they own. Admins see all rows, including those
+/// on deleted instances.
+async fn route_api_spawn_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let rows = match state.broker.list_spawn_ledger() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let manages = |instance_id: &str| {
+        user.is_admin
+            || darude_platformd_lib::rpc::spawner::resolve_subtree_owner(
+                &state.db,
+                &state.broker,
+                instance_id,
+            )
+            .ok()
+            .flatten()
+            .map(|o| o.id)
+            .as_deref()
+                == Some(&user.id)
+    };
+    let name_of = |id: &str| -> Option<String> {
+        state
+            .db
+            .with(|c| {
+                c.query_row(
+                    "SELECT name FROM app_instances WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+    };
+    let entries: Vec<_> = rows
+        .into_iter()
+        .filter(|r| manages(&r.instance_id))
+        .map(|r| {
+            let package_name =
+                darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &r.package_id)
+                    .map(|m| m.name)
+                    .ok();
+            serde_json::json!({
+                "instanceId": r.instance_id,
+                "instanceName": name_of(&r.instance_id),
+                "packageId": r.package_id,
+                "packageName": package_name,
+                "firstAt": r.first_at,
+                "lastAt": r.last_at,
+                "okCount": r.ok_count,
+                "deniedCount": r.denied_count,
+                "blocked": r.blocked_at.is_some(),
+                "blockedBy": r.blocked_by,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "spawns": entries }))
+}
+
+#[derive(Deserialize)]
+struct SpawnLedgerPayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    #[serde(rename = "packageId")]
+    package_id: String,
+}
+
+/// POST /api/spawn/block — owner/admin blocks one package for one
+/// instance (and, via the ancestor walk, its whole subtree). Applies
+/// to the next spawn call. Works pre-emptively: the package need not
+/// have been tried yet.
+async fn route_api_spawn_block(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SpawnLedgerPayload>,
+) -> Response {
+    let user = match require_subtree_manager(&state, &headers, &body.instance_id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if body.package_id.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "packageId is required");
+    }
+    // A pre-emptive block must reference a real, live instance.
+    let exists: bool = match state.db.with(|c| -> Result<bool> {
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![body.instance_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return err(StatusCode::NOT_FOUND, "no such instance");
+    }
+    match state.broker.block_spawn_package(&body.instance_id, body.package_id.trim(), &user.id) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "blocked": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// POST /api/spawn/unblock — owner/admin lifts a block; the spawn
+/// history stays in the ledger.
+async fn route_api_spawn_unblock(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SpawnLedgerPayload>,
+) -> Response {
+    let user = match require_subtree_manager(&state, &headers, &body.instance_id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.broker.unblock_spawn_package(&body.instance_id, body.package_id.trim(), &user.id) {
+        Ok(n) => json(StatusCode::OK, serde_json::json!({ "unblocked": n })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 // --- egress approvals (owner-facing: the prompt-mode consent queue) ----
 //
 // An instance in prompt mode parks each new any-host domain as pending
@@ -5116,6 +5251,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
+        .route("/api/spawn", get(route_api_spawn_get))
+        .route("/api/spawn/block", post(route_api_spawn_block))
+        .route("/api/spawn/unblock", post(route_api_spawn_unblock))
         .route("/api/egress", get(route_api_egress_get))
         .route("/api/admin/egress/grant", post(route_api_admin_egress_grant))
         .route("/api/admin/egress/revoke", post(route_api_admin_egress_revoke))

@@ -464,8 +464,8 @@ pub async fn launch_auto_start_grains(
                 })?;
             }
         }
-        // Spawn caps (sibling-scoped to this package).
-        grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None)?;
+        // Spawn caps (manifest-declared scope; sibling-only default).
+        grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None, None)?;
         // Shelf caps (the owner's home, chained under their root).
         grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
         // Powerbox-request caps (the consent flow's grain-side door).
@@ -557,35 +557,55 @@ pub fn grant_bindings(
 /// grain); the logical name is whatever the manifest used so the
 /// grain's `requires.<name>` lookup works.
 ///
-/// Authorization defaults to SIBLING-ONLY: the granted cap is
-/// scoped to instantiate only `own_package_id` (encoded as a
-/// `spawn:<package>` entry in rights). A grain can't spawn outside
-/// its own package without an explicit wider grant (admin / UI).
-/// SpawnImpl is fail-safe — no spawn entries means spawn nothing.
+/// Scope (docs/spawn-policy.md): the require's declared `rights`
+/// choose it, in the same `spawn:` vocabulary the grant carries —
+/// `spawn:*` opts into the DERIVED universe (whatever the grain's
+/// owning user may currently launch, evaluated live per spawn),
+/// `spawn:<pkg>` names an explicit package. No spawn entries =
+/// SIBLING-ONLY, the historical default: the grain's own package and
+/// nothing else. Declaring scope in the manifest keeps the authority
+/// visible at install/launch time like every other declared require.
+///
+/// `bound` clamps the declared scope (set intersection, star =
+/// everything): a SPAWNED grain's spawn caps are bounded by its
+/// parent's own scope ∩ the parent's spawnMask, so delegation only
+/// narrows at any depth. None (launch path) applies no clamp.
+/// SpawnImpl is fail-safe — an empty resulting scope spawns nothing,
+/// but the cap is still minted so the grain gets a clean refusal
+/// instead of a missing require.
 pub fn grant_spawn_caps(
     broker: &darude_broker::Broker,
     instance_id: &str,
     grain: &GrainConfig,
     own_package_id: &str,
     parent_cap_id: Option<&str>,
+    bound: Option<&crate::rpc::spawner::SpawnScope>,
 ) -> Result<()> {
     use crate::manifest::Requirement;
+    use crate::rpc::spawner::SpawnScope;
     for (logical, req) in &grain.requires {
-        let Requirement::Interface { interface, .. } = req else {
+        let Requirement::Interface { interface, rights, .. } = req else {
             continue;
         };
         if interface != "spawn.v1" {
             continue;
         }
+        let mut declared = SpawnScope::from_rights(rights.iter().map(|s| s.as_str()));
+        if declared.is_empty() {
+            // Sibling-only default.
+            declared.packages.push(own_package_id.to_string());
+        }
+        let effective = match bound {
+            Some(b) => declared.intersect(b),
+            None => declared,
+        };
         broker.grant_capability(&darude_broker::GrantParams {
             subject_id: instance_id.into(),
             // Self-reference: spawn caps don't point at another
             // grain. The handshake recognizes spawn.v1 and routes
             // to a SpawnImpl regardless of object_id.
             object_id: instance_id.into(),
-            // Sibling-only allowlist. Wider scopes (cross-package)
-            // are minted out-of-band, not from the manifest.
-            rights: vec![format!("spawn:{own_package_id}")],
+            rights: effective.to_rights(),
             // Launch-time grants are roots; a SPAWNED grain's spawn
             // cap chains under its ownership row, so severing the
             // spawner's hold on the child also revokes everything
