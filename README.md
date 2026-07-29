@@ -131,6 +131,19 @@ First-party grains (`platformd-rs/crates/apps/`):
   literal, checked live per connection (revoke cuts the next
   connection), with loopback/metadata and private *resolutions* (the
   rebinding vector) still refused.
+- **github-repo** — bridge to *one* repository on github.com, the
+  grain-per-repo attenuation applied to a hosted forge. The
+  home-assistant trust posture (owner/repo + a fine-grained PAT scoped
+  to that repo, entered via the grain's web UI, held in private state;
+  egress pinned to `api.github.com` + `github.com`) serving the *same*
+  `forgejo.v1` cap as the local Forgejo grain — so a private GitHub
+  repo binds anywhere a forgejo grain does, including the workspace's
+  `repos` slot (clone/push through the cap, no token in the
+  container). Single-account posture: unlike forgejo's per-accessor
+  users, everything attributes to the token's account; rights still
+  gate read vs write at the bridge. Change watches ride
+  ETag-revalidated Events API polling (a quiet repo costs no rate
+  limit), with GitHub event names in `opType`.
 - **immich** — self-hosted photos as a single `runtime: compose` grain
   (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
   it exercises the compose runtime but the rootless-under-bwrap

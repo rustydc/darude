@@ -665,6 +665,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-github-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "capnp",
+ "capnp-rpc",
+ "darude-forgejo-git-shim",
+ "darude-runtime",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-grist-bridge"
 version = "0.0.0"
 dependencies = [

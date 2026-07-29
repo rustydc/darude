@@ -25,6 +25,7 @@ members = [
     "crates/apps/mealie-sso",
     "crates/apps/forgejo-bridge",
     "crates/apps/forgejo-git-shim",
+    "crates/apps/github-bridge",
     "crates/apps/workspace-init",
     "crates/apps/workspace-monitor",
     "crates/apps/nodered-bridge",

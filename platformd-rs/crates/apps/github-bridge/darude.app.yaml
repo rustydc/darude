@@ -1,0 +1,46 @@
+id: github-repo
+name: GitHub Repo
+version: 0.1.0
+rights: [read, write]
+
+# Bridge to ONE private (or public) repository on github.com — the
+# grain-per-repo attenuation applied to a hosted forge. GitHub itself
+# obviously doesn't run here; like home-assistant this grain is the
+# trust terminus for a remote service the user already has: the
+# owner/repo + personal access token are entered via the grain's own
+# web UI, live only in this grain's private state (never seeded from
+# the platform environment), and every outbound call rides the
+# per-grain egress proxy as a `net.egress` audit row.
+#
+# It serves the SAME capability as the local Forgejo grain —
+# forgejo.v1 — so a private GitHub repo binds anywhere a forgejo grain
+# does: the workspace's `repos` slot (credential-free localhost git
+# remotes via the shim; read grant → clone, write grant → push), agent
+# tools, durable change watches. Use a fine-grained PAT scoped to just
+# this repository, so the secret held here matches the authority the
+# grain claims.
+#
+# Attribution caveat (single-account posture, unlike forgejo's
+# per-accessor real users): everything done through this cap —
+# commits, issues, comments — appears on GitHub as the token's
+# account, whoever holds the cap. Rights are still enforced at the
+# bridge: a `read` grant can browse, read files, and clone, but never
+# push, write files, comment, or merge.
+
+runtime:
+  type: command
+  command: ["{{workspace}}/platformd-rs/target/release/github-bridge"]
+
+routes:
+  - path: /
+    type: http
+
+api: forgejo.v1
+
+requires:
+  net:
+    # Both hosts are known at package time (contrast ha-bridge's
+    # user-configured base URL), so the allowlist is pinned:
+    # api.github.com for REST, github.com for git smart-HTTP
+    # (clone/fetch/push through the cap). Still proxied and audited.
+    egress: [api.github.com, github.com]

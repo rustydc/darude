@@ -1,0 +1,34 @@
+[package]
+name = "darude-github-bridge"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "github-bridge"
+path = "src/main.rs"
+
+[dependencies]
+# The interface this grain serves IS forgejo.v1 — same schema, same
+# TYPE_ID — so a private GitHub repo binds anywhere a forgejo grain does
+# (workspace `repos` slot, git shim, agent tools) with zero consumer
+# changes. The shared home for the generated types is the shim crate.
+darude-forgejo-git-shim = { path = "../forgejo-git-shim" }
+darude-runtime = { path = "../../runtime" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+# rustls-tls because every call is https to github.com/api.github.com.
+# No .no_proxy(): the injected egress-proxy env vars are the only way
+# out of the netns (unlike the loopback bridges) — same as ha-bridge.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
