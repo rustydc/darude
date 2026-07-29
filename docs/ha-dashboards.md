@@ -1,13 +1,16 @@
 # ha-bridge over WebSocket: agent-editable dashboards
 
-> Status: **Sketch / ideas** — nothing here is implemented. The
-> existing grain (`crates/apps/ha-bridge`) is REST-only; this document
-> is the case for adding Home Assistant's WebSocket API as a second
-> transport, what that unlocks (dashboards are the headline — they have
-> *no* REST surface at all), and what an agent-safe dashboard-editing
-> cap surface should look like. Companion to the schema comments in
-> `homeassistant-v1.capnp` and the authoring rules in
-> `grain-authoring.md`.
+> Status: **Phases 1–3 implemented** (`ws.rs`, `registry.rs`,
+> `dashboards.rs` in `crates/apps/ha-bridge`), with two deltas from
+> the sketch: per-dashboard ops moved *entirely* onto the
+> `dashboard()` sub-cap (no duplicated top-level card verbs — the
+> attenuation seam is the only API), and the registries landed early
+> (listAreas is registry-backed now; the Jinja template hack is gone;
+> listFloors/listDevices/listEntities/listLabels are new). §7's push
+> plumbing (lovelace_updated watches, WS state feed) remains future
+> work. The rest of this document is the original design sketch.
+> Companion to the schema comments in `homeassistant-v1.capnp` and the
+> authoring rules in `grain-authoring.md`.
 
 ## 1. Why WebSocket at all
 

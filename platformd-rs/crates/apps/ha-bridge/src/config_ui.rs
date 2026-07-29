@@ -25,6 +25,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
 use crate::ha::{self, Config, HaClient, SharedConfig};
+use crate::ws::WsClient;
 
 const URL_FILE: &str = "ha_base_url";
 const TOKEN_FILE: &str = "ha_token";
@@ -178,6 +179,7 @@ fn resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 async fn handle(
     cfg: SharedConfig,
     client: Rc<HaClient>,
+    ws: Rc<WsClient>,
     state_dir: PathBuf,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
@@ -247,15 +249,27 @@ async fn handle(
 
     if method == Method::POST && path == "/api/test" {
         // Reveals only reachability + instance metadata, using the
-        // stored credentials — never the token.
+        // stored credentials — never the token. The WebSocket probe
+        // also reports whether the token's user is an HA admin:
+        // dashboard SAVES are admin-only on the HA side, so a
+        // non-admin token means dashboards are read-only.
         return Ok(match client.info().await {
-            Ok(info) => resp(
-                StatusCode::OK,
-                &format!(
-                    "Connected: \"{}\" — Home Assistant {} ({})",
-                    info.location_name, info.version, info.time_zone
-                ),
-            ),
+            Ok(info) => {
+                let dash_note = match ws.current_user().await {
+                    Ok((_, true)) => "dashboards editable (admin token)".to_string(),
+                    Ok((name, false)) => format!(
+                        "dashboards READ-ONLY — token user \"{name}\" is not an HA admin"
+                    ),
+                    Err(e) => format!("websocket probe failed: {e}"),
+                };
+                resp(
+                    StatusCode::OK,
+                    &format!(
+                        "Connected: \"{}\" — Home Assistant {} ({}); {}",
+                        info.location_name, info.version, info.time_zone, dash_note
+                    ),
+                )
+            }
             Err(e) => resp(StatusCode::BAD_GATEWAY, &format!("Connection failed: {e}")),
         });
     }
@@ -269,6 +283,7 @@ pub async fn serve(
     socket_path: String,
     cfg: SharedConfig,
     client: Rc<HaClient>,
+    ws: Rc<WsClient>,
     state_dir: PathBuf,
 ) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
@@ -278,6 +293,7 @@ pub async fn serve(
         let (stream, _) = listener.accept().await?;
         let cfg = cfg.clone();
         let client = client.clone();
+        let ws = ws.clone();
         let state_dir = state_dir.clone();
         let io = TokioIo::new(stream);
         tokio::task::spawn_local(async move {
@@ -285,7 +301,7 @@ pub async fn serve(
                 .serve_connection(
                     io,
                     service_fn(move |req| {
-                        handle(cfg.clone(), client.clone(), state_dir.clone(), req)
+                        handle(cfg.clone(), client.clone(), ws.clone(), state_dir.clone(), req)
                     }),
                 )
                 .await

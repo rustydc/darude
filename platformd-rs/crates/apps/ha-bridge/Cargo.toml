@@ -30,6 +30,14 @@ serde_json.workspace = true
 # egress proxy's absolute-form path instead; both use the injected
 # proxy env vars, so no .no_proxy() here — unlike the loopback bridges.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# The WebSocket transport (registries + dashboards live only there).
+# tungstenite doesn't honor proxy env vars the way reqwest does, so
+# ws.rs does the CONNECT dance by hand and hands the tunnel to
+# client_async_tls_with_config; rustls-tls-webpki-roots covers wss
+# (Nabu Casa) end-to-end through the blind tunnel.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+sha2.workspace = true
+hex.workspace = true
 
 [build-dependencies]
 capnpc.workspace = true

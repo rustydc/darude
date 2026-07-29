@@ -19,7 +19,15 @@ rights: [read, write]
 # homeassistant.v1 cap — read vs write taken from the grant's rights
 # (enforced in the bridge), so a `read` grant can see states but never
 # call a service. Agents holding an attenuated cap is the point:
-# "watch the motion sensors" doesn't include "unlock the door".
+# "watch the motion sensors" doesn't include "unlock the door", and
+# a dashboard() sub-cap scopes an agent to one dashboard's layout.
+#
+# Two transports, one trust path: REST for states/services/history,
+# HA's WebSocket API (same base URL + token, CONNECT-tunneled through
+# the same egress proxy) for the registries and Lovelace dashboards —
+# surfaces REST doesn't have. Dashboard writes additionally need the
+# stored token to belong to an HA *admin* user (an HA-side rule); the
+# config UI's connection test reports whether it does.
 
 runtime:
   type: command

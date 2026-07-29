@@ -12,10 +12,13 @@
 // Two jobs:
 //
 //   serve session.sock for capnp homeassistant.v1, translating calls
-//   to HA's REST API; and gate mutations by the session's rights,
-//   frozen at handshake (`write`/`owner` unlocks callService — the
-//   rustpad rule), so a `read` grant is a genuinely look-don't-touch
-//   view of the house.
+//   to HA's REST API (states/services/history/stored-config) and its
+//   WebSocket API (registries + Lovelace dashboards — surfaces REST
+//   simply doesn't have; see ws.rs); and gate mutations by the
+//   session's rights, frozen at handshake (`write`/`owner` unlocks
+//   callService and dashboard edits, `owner` alone unlocks dashboard
+//   create/delete — the rustpad rule), so a `read` grant is a
+//   genuinely look-don't-touch view of the house.
 //
 // Events are cursor-polled from /api/states (every entity carries
 // last_updated), the silverbullet drain model: changesSince is an
@@ -42,9 +45,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 mod config_ui;
+mod dashboards;
 mod ha;
+mod registry;
+mod ws;
 
+use dashboards::DashStore;
 use ha::{EntityFilter, HaClient, HaState};
+use ws::WsClient;
 
 /// How often the durable-watch poller probes /api/states while the
 /// grain is awake.
@@ -59,23 +67,40 @@ const HARD_STATES_LIMIT: u32 = 2000;
 /// watch on `binary_sensor` isn't woken by every thermostat tick.
 type Watches = WatchSet<EntityFilter>;
 
-/// One homeassistant.v1 capability. `can_write` is frozen from the
-/// grant's rights at session-handshake time.
+/// One homeassistant.v1 capability. `can_write`/`is_owner` are frozen
+/// from the grant's rights at session-handshake time.
 struct HaBridge {
     client: Rc<HaClient>,
+    ws: Rc<WsClient>,
+    dash: Rc<DashStore>,
     can_write: bool,
+    is_owner: bool,
     watches: Watches,
 }
 
 impl HaBridge {
     fn require_write(&self) -> Result<(), capnp::Error> {
-        if self.can_write {
+        require_write(self.can_write)
+    }
+
+    fn require_owner(&self) -> Result<(), capnp::Error> {
+        if self.is_owner {
             Ok(())
         } else {
             Err(capnp::Error::failed(
-                "homeassistant.v1: this cap is read-only (grant lacks `write`)".into(),
+                "homeassistant.v1: creating/deleting dashboards needs an `owner` grant".into(),
             ))
         }
+    }
+}
+
+fn require_write(can_write: bool) -> Result<(), capnp::Error> {
+    if can_write {
+        Ok(())
+    } else {
+        Err(capnp::Error::failed(
+            "homeassistant.v1: this cap is read-only (grant lacks `write`)".into(),
+        ))
     }
 }
 
@@ -126,19 +151,121 @@ impl homeassistant_v1::Server for HaBridge {
         _params: homeassistant_v1::ListAreasParams,
         mut results: homeassistant_v1::ListAreasResults,
     ) -> Promise<(), capnp::Error> {
-        let client = self.client.clone();
+        let ws = self.ws.clone();
         Promise::from_future(async move {
-            let mut areas = client.areas().await?;
-            areas.sort_by(|a, b| a.name.cmp(&b.name));
+            let areas = registry::fetch_areas(&ws).await?;
             let mut out = results.get().init_areas(areas.len() as u32);
             for (i, a) in areas.iter().enumerate() {
                 let mut b = out.reborrow().get(i as u32);
                 b.set_id(&a.id);
                 b.set_name(&a.name);
-                let mut ids = b.init_entity_ids(a.entities.len() as u32);
-                for (j, e) in a.entities.iter().enumerate() {
+                b.set_floor_id(&a.floor_id);
+                let mut ids = b.init_entity_ids(a.entity_ids.len() as u32);
+                for (j, e) in a.entity_ids.iter().enumerate() {
                     ids.set(j as u32, e.as_str());
                 }
+            }
+            Ok(())
+        })
+    }
+
+    fn list_floors(
+        &mut self,
+        _params: homeassistant_v1::ListFloorsParams,
+        mut results: homeassistant_v1::ListFloorsResults,
+    ) -> Promise<(), capnp::Error> {
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let floors = registry::fetch_floors(&ws).await?;
+            let mut out = results.get().init_floors(floors.len() as u32);
+            for (i, f) in floors.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_id(&f.id);
+                b.set_name(&f.name);
+                b.set_level(f.level);
+            }
+            Ok(())
+        })
+    }
+
+    fn list_devices(
+        &mut self,
+        _params: homeassistant_v1::ListDevicesParams,
+        mut results: homeassistant_v1::ListDevicesResults,
+    ) -> Promise<(), capnp::Error> {
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let devices = registry::fetch_devices(&ws).await?;
+            let mut out = results.get().init_devices(devices.len() as u32);
+            for (i, d) in devices.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_id(&d.id);
+                b.set_name(&d.name);
+                b.set_manufacturer(&d.manufacturer);
+                b.set_model(&d.model);
+                b.set_area_id(&d.area_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn list_entities(
+        &mut self,
+        params: homeassistant_v1::ListEntitiesParams,
+        mut results: homeassistant_v1::ListEntitiesResults,
+    ) -> Promise<(), capnp::Error> {
+        let query = pry!((|| {
+            let req = params.get()?.get_req()?;
+            Ok::<_, capnp::Error>(registry::EntityQuery {
+                domain: req.get_domain()?.to_str()?.to_string(),
+                area: req.get_area()?.to_str()?.to_string(),
+                include_disabled: req.get_include_disabled(),
+            })
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let entities = registry::fetch_entities(&ws).await?;
+            // The area-name resolution needs the area registry — only
+            // pay for it when the query filters by area.
+            let areas = if query.area.is_empty() {
+                Vec::new()
+            } else {
+                registry::fetch_areas(&ws).await?
+            };
+            let entries = registry::filter_entities(entities, &query, &areas)
+                .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}")))?;
+            let mut out = results.get().init_entries(entries.len() as u32);
+            for (i, e) in entries.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_entity_id(&e.entity_id);
+                b.set_name(&e.name);
+                b.set_device_id(&e.device_id);
+                b.set_area_id(&e.area_id);
+                b.set_disabled(e.disabled);
+                b.set_hidden(e.hidden);
+                b.set_category(&e.category);
+                let mut labels = b.init_labels(e.labels.len() as u32);
+                for (j, l) in e.labels.iter().enumerate() {
+                    labels.set(j as u32, l.as_str());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn list_labels(
+        &mut self,
+        _params: homeassistant_v1::ListLabelsParams,
+        mut results: homeassistant_v1::ListLabelsResults,
+    ) -> Promise<(), capnp::Error> {
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let labels = registry::fetch_labels(&ws).await?;
+            let mut out = results.get().init_labels(labels.len() as u32);
+            for (i, l) in labels.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_id(&l.id);
+                b.set_name(&l.name);
             }
             Ok(())
         })
@@ -181,20 +308,22 @@ impl homeassistant_v1::Server for HaBridge {
             Ok::<_, capnp::Error>((filter, area, limit, req.get_omit_attributes()))
         })());
         let client = self.client.clone();
+        let ws = self.ws.clone();
         Promise::from_future(async move {
             let mut states = client.states().await?;
             states.retain(|s| filter.matches(s));
-            // The area filter needs the registry (a second, template-API
-            // call) — only pay for it when asked.
+            // The area filter needs the registry (WebSocket calls) —
+            // only pay for it when asked.
             if !area.is_empty() {
-                let areas = client.areas().await?;
+                let areas = registry::fetch_areas(&ws).await?;
                 let hit = areas
                     .iter()
                     .find(|a| a.id == area || a.name.eq_ignore_ascii_case(&area))
                     .ok_or_else(|| {
                         capnp::Error::failed(format!("homeassistant.v1: no area {area:?}"))
                     })?;
-                states.retain(|s| hit.entities.iter().any(|e| e == &s.entity_id));
+                // entity_ids comes back sorted from the registry join.
+                states.retain(|s| hit.entity_ids.binary_search(&s.entity_id).is_ok());
             }
             states.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
             let truncated = states.len() > limit as usize;
@@ -443,6 +572,395 @@ impl homeassistant_v1::Server for HaBridge {
         let client = self.client.clone();
         Promise::from_future(async move { client.delete_config(&kind, &object_id).await })
     }
+
+    fn list_dashboards(
+        &mut self,
+        _params: homeassistant_v1::ListDashboardsParams,
+        mut results: homeassistant_v1::ListDashboardsResults,
+    ) -> Promise<(), capnp::Error> {
+        let dash = self.dash.clone();
+        Promise::from_future(async move {
+            let rows = dash.list().await?;
+            let mut out = results.get().init_dashboards(rows.len() as u32);
+            for (i, d) in rows.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_url_path(&d.url_path);
+                b.set_title(&d.title);
+                b.set_icon(&d.icon);
+                b.set_mode(match d.mode.as_str() {
+                    "yaml" => homeassistant_v1::DashboardMode::Yaml,
+                    "auto" => homeassistant_v1::DashboardMode::AutoGenerated,
+                    _ => homeassistant_v1::DashboardMode::Storage,
+                });
+                b.set_require_admin(d.require_admin);
+                b.set_show_in_sidebar(d.show_in_sidebar);
+            }
+            Ok(())
+        })
+    }
+
+    fn list_resources(
+        &mut self,
+        _params: homeassistant_v1::ListResourcesParams,
+        mut results: homeassistant_v1::ListResourcesResults,
+    ) -> Promise<(), capnp::Error> {
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let raw = ws
+                .command("lovelace/resources", serde_json::json!({"type": "lovelace/resources"}))
+                .await?;
+            let rows = raw.as_array().cloned().unwrap_or_default();
+            let mut out = results.get().init_resources(rows.len() as u32);
+            for (i, r) in rows.iter().enumerate() {
+                let get = |k: &str| r.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+                let mut b = out.reborrow().get(i as u32);
+                b.set_url(get("url"));
+                b.set_kind(get("type"));
+            }
+            Ok(())
+        })
+    }
+
+    fn dashboard(
+        &mut self,
+        params: homeassistant_v1::DashboardParams,
+        mut results: homeassistant_v1::DashboardResults,
+    ) -> Promise<(), capnp::Error> {
+        let url_path = pry!(pry!(pry!(params.get()).get_url_path()).to_str()).to_string();
+        // The stem check doubles as the url-path validity check.
+        pry!(dashboards::snapshot_stem(&url_path)
+            .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}"))));
+        let cap: homeassistant_v1::dashboard::Client = capnp_rpc::new_client(DashboardImpl {
+            dash: self.dash.clone(),
+            ws: self.ws.clone(),
+            url_path,
+            can_write: self.can_write,
+        });
+        results.get().set_dashboard(cap);
+        Promise::ok(())
+    }
+
+    fn create_dashboard(
+        &mut self,
+        params: homeassistant_v1::CreateDashboardParams,
+        _results: homeassistant_v1::CreateDashboardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_owner());
+        let (url_path, title, icon, require_admin, show_in_sidebar) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_url_path()?.to_str()?.to_string(),
+                p.get_title()?.to_str()?.to_string(),
+                p.get_icon()?.to_str()?.to_string(),
+                p.get_require_admin(),
+                p.get_show_in_sidebar(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let mut req = serde_json::json!({
+                "type": "lovelace/dashboards/create",
+                "url_path": url_path,
+                "title": title,
+                "mode": "storage",
+                "require_admin": require_admin,
+                "show_in_sidebar": show_in_sidebar,
+            });
+            if !icon.is_empty() {
+                req["icon"] = serde_json::json!(icon);
+            }
+            ws.command("lovelace/dashboards/create", req).await?;
+            Ok(())
+        })
+    }
+
+    fn delete_dashboard(
+        &mut self,
+        params: homeassistant_v1::DeleteDashboardParams,
+        _results: homeassistant_v1::DeleteDashboardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_owner());
+        let url_path = pry!(pry!(pry!(params.get()).get_url_path()).to_str()).to_string();
+        if url_path.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "homeassistant.v1: the default dashboard cannot be deleted".into(),
+            ));
+        }
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let id = dashboard_id(&ws, &url_path).await?;
+            ws.command(
+                "lovelace/dashboards/delete",
+                serde_json::json!({ "type": "lovelace/dashboards/delete", "dashboard_id": id }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Resolve a url_path to its dashboards-collection id (the delete/
+/// update commands address by id, not path).
+async fn dashboard_id(ws: &Rc<WsClient>, url_path: &str) -> Result<String, capnp::Error> {
+    let raw = ws
+        .command("lovelace/dashboards/list", serde_json::json!({"type": "lovelace/dashboards/list"}))
+        .await?;
+    raw.as_array()
+        .and_then(|rows| {
+            rows.iter().find(|r| {
+                r.get("url_path").and_then(serde_json::Value::as_str) == Some(url_path)
+            })
+        })
+        .and_then(|r| r.get("id").and_then(serde_json::Value::as_str))
+        .map(String::from)
+        .ok_or_else(|| {
+            capnp::Error::failed(format!("homeassistant.v1: no dashboard {url_path:?}"))
+        })
+}
+
+/// One dashboard, held as a capability — the attenuation seam: this
+/// cap can touch its own urlPath and nothing else. Write rights are
+/// inherited from the minting session.
+struct DashboardImpl {
+    dash: Rc<DashStore>,
+    ws: Rc<WsClient>,
+    url_path: String,
+    can_write: bool,
+}
+
+impl homeassistant_v1::dashboard::Server for DashboardImpl {
+    fn get(
+        &mut self,
+        params: homeassistant_v1::dashboard::GetParams,
+        mut results: homeassistant_v1::dashboard::GetResults,
+    ) -> Promise<(), capnp::Error> {
+        let summary = pry!(params.get()).get_summary();
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let config = dash.fetch_required(&url_path).await?;
+            let mut out = results.get();
+            out.set_hash(&dashboards::hash_config(&config));
+            let body =
+                if summary { dashboards::summarize(&config) } else { config };
+            out.set_config_json(&body.to_string());
+            Ok(())
+        })
+    }
+
+    fn save(
+        &mut self,
+        params: homeassistant_v1::dashboard::SaveParams,
+        mut results: homeassistant_v1::dashboard::SaveResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let (config_json, expected_hash, force) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_config_json()?.to_str()?.to_string(),
+                p.get_expected_hash()?.to_str()?.to_string(),
+                p.get_force(),
+            ))
+        })());
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let hash = dash.save(&url_path, &config_json, &expected_hash, force).await?;
+            results.get().set_hash(&hash);
+            Ok(())
+        })
+    }
+
+    fn add_card(
+        &mut self,
+        params: homeassistant_v1::dashboard::AddCardParams,
+        mut results: homeassistant_v1::dashboard::AddCardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let (view, section, card, position, expected_hash) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_view()?.to_str()?.to_string(),
+                p.get_section(),
+                parse_card(p.get_card_json()?.to_str()?)?,
+                p.get_position(),
+                p.get_expected_hash()?.to_str()?.to_string(),
+            ))
+        })());
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let landed = Rc::new(std::cell::Cell::new(0u32));
+            let landed2 = landed.clone();
+            let hash = dash
+                .mutate(&url_path, "addCard", &expected_hash, move |cfg| {
+                    let at = dashboards::add_card(cfg, &view, section, card, position)?;
+                    landed2.set(at as u32);
+                    Ok(())
+                })
+                .await?;
+            let mut out = results.get();
+            out.set_hash(&hash);
+            out.set_index(landed.get());
+            Ok(())
+        })
+    }
+
+    fn update_card(
+        &mut self,
+        params: homeassistant_v1::dashboard::UpdateCardParams,
+        mut results: homeassistant_v1::dashboard::UpdateCardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let (view, section, card_index, card, expected_hash) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_view()?.to_str()?.to_string(),
+                p.get_section(),
+                p.get_card(),
+                parse_card(p.get_card_json()?.to_str()?)?,
+                p.get_expected_hash()?.to_str()?.to_string(),
+            ))
+        })());
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let hash = dash
+                .mutate(&url_path, "updateCard", &expected_hash, move |cfg| {
+                    dashboards::update_card(cfg, &view, section, card_index as usize, card)
+                })
+                .await?;
+            results.get().set_hash(&hash);
+            Ok(())
+        })
+    }
+
+    fn remove_card(
+        &mut self,
+        params: homeassistant_v1::dashboard::RemoveCardParams,
+        mut results: homeassistant_v1::dashboard::RemoveCardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let (view, section, card_index, expected_hash) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_view()?.to_str()?.to_string(),
+                p.get_section(),
+                p.get_card(),
+                p.get_expected_hash()?.to_str()?.to_string(),
+            ))
+        })());
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let hash = dash
+                .mutate(&url_path, "removeCard", &expected_hash, move |cfg| {
+                    dashboards::remove_card(cfg, &view, section, card_index as usize)
+                })
+                .await?;
+            results.get().set_hash(&hash);
+            Ok(())
+        })
+    }
+
+    fn move_card(
+        &mut self,
+        params: homeassistant_v1::dashboard::MoveCardParams,
+        mut results: homeassistant_v1::dashboard::MoveCardResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let (view, section, card_index, to_view, to_section, position, expected_hash) =
+            pry!((|| {
+                let p = params.get()?;
+                Ok::<_, capnp::Error>((
+                    p.get_view()?.to_str()?.to_string(),
+                    p.get_section(),
+                    p.get_card(),
+                    p.get_to_view()?.to_str()?.to_string(),
+                    p.get_to_section(),
+                    p.get_position(),
+                    p.get_expected_hash()?.to_str()?.to_string(),
+                ))
+            })());
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let hash = dash
+                .mutate(&url_path, "moveCard", &expected_hash, move |cfg| {
+                    dashboards::move_card(
+                        cfg,
+                        &view,
+                        section,
+                        card_index as usize,
+                        &to_view,
+                        to_section,
+                        position,
+                    )
+                })
+                .await?;
+            results.get().set_hash(&hash);
+            Ok(())
+        })
+    }
+
+    fn revert(
+        &mut self,
+        _params: homeassistant_v1::dashboard::RevertParams,
+        mut results: homeassistant_v1::dashboard::RevertResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        let dash = self.dash.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let hash = dash.revert(&url_path).await?;
+            results.get().set_hash(&hash);
+            Ok(())
+        })
+    }
+
+    fn set_meta(
+        &mut self,
+        params: homeassistant_v1::dashboard::SetMetaParams,
+        _results: homeassistant_v1::dashboard::SetMetaResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require_write(self.can_write));
+        if self.url_path.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "homeassistant.v1: the default dashboard has no sidebar entry to edit".into(),
+            ));
+        }
+        let (title, icon, require_admin, show_in_sidebar) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_title()?.to_str()?.to_string(),
+                p.get_icon()?.to_str()?.to_string(),
+                p.get_require_admin(),
+                p.get_show_in_sidebar(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        let url_path = self.url_path.clone();
+        Promise::from_future(async move {
+            let id = dashboard_id(&ws, &url_path).await?;
+            let mut req = serde_json::json!({
+                "type": "lovelace/dashboards/update",
+                "dashboard_id": id,
+                "title": title,
+                "require_admin": require_admin,
+                "show_in_sidebar": show_in_sidebar,
+            });
+            if !icon.is_empty() {
+                req["icon"] = serde_json::json!(icon);
+            }
+            ws.command("lovelace/dashboards/update", req).await?;
+            Ok(())
+        })
+    }
+}
+
+fn parse_card(card_json: &str) -> Result<serde_json::Value, capnp::Error> {
+    serde_json::from_str(card_json)
+        .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: cardJson: {e}")))
 }
 
 /// The `Watch` cap returned by `watch()`: `stop()` forgets the saved
@@ -473,6 +991,12 @@ fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
     rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
 }
 
+/// Whether a grant is the owner's — the gate on dashboard lifecycle
+/// (create/delete a dashboard), which is house-topology, not editing.
+fn rights_owner<S: AsRef<str>>(rights: &[S]) -> bool {
+    rights.iter().any(|r| r.as_ref() == "owner")
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -498,6 +1022,12 @@ fn main() -> Result<()> {
         }
         let cfg: ha::SharedConfig = Rc::new(RefCell::new(initial));
         let client = Rc::new(HaClient::new(cfg.clone())?);
+        // The WebSocket transport (registries + dashboards). Same
+        // trust path as REST: the egress proxy from the injected env,
+        // done as an explicit CONNECT since tungstenite won't read
+        // proxy vars itself.
+        let ws_client = WsClient::new(cfg.clone(), ws::proxy_from_env());
+        let dash = DashStore::new(ws_client.clone(), &state_dir);
 
         // Durable watches: persisted rows reload cap-less; each is
         // re-armed from ctx.restored at the next handshake. The poller
@@ -529,21 +1059,36 @@ fn main() -> Result<()> {
 
         let factory: darude_runtime::sessions::SessionFactory = {
             let client = client.clone();
+            let ws_client = ws_client.clone();
+            let dash = dash.clone();
             let watches = watches.clone();
             Rc::new(move |mut ctx: SessionContext| {
                 let client = client.clone();
+                let ws_client = ws_client.clone();
+                let dash = dash.clone();
                 let watches = watches.clone();
                 Box::pin(async move {
-                    // The one per-session fact: whether the grant's
-                    // rights allow callService. A `read`-only powerbox
-                    // grant gets a look-don't-touch view of the house.
+                    // The per-session facts: whether the grant's rights
+                    // allow mutations (callService, dashboard edits),
+                    // and whether they allow dashboard lifecycle
+                    // (create/delete — owner only). A `read`-only
+                    // powerbox grant gets a look-don't-touch view of
+                    // the house.
                     let can_write = rights_allow_write(&ctx.rights);
+                    let is_owner = rights_owner(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token. Bind each back to its watch.
                     watches.rearm(&mut ctx.restored);
 
-                    let bridge = HaBridge { client, can_write, watches };
+                    let bridge = HaBridge {
+                        client,
+                        ws: ws_client,
+                        dash,
+                        can_write,
+                        is_owner,
+                        watches,
+                    };
                     let cap: homeassistant_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
                         "homeassistant.v1",
@@ -564,7 +1109,7 @@ fn main() -> Result<()> {
         // Serve the config UI last, so http.sock readiness implies the
         // capnp side is already up (the openai-provider ordering).
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
-            config_ui::serve(socket, cfg, client, state_dir).await?;
+            config_ui::serve(socket, cfg, client, ws_client, state_dir).await?;
         } else {
             std::future::pending::<()>().await;
         }
