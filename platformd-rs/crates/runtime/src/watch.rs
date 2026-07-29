@@ -131,6 +131,13 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         self.entries.borrow().is_empty()
     }
 
+    /// Snapshot of every entry's scope — for bridges that pre-filter a
+    /// push event stream against what's actually being watched before
+    /// poking the poll loop.
+    pub fn scopes(&self) -> Vec<S> {
+        self.entries.borrow().values().map(|w| w.scope.clone()).collect()
+    }
+
     /// Register a new watch from the caller's persistable Trigger:
     /// `save()` it (the caretaker forwards to the Sink, which answers
     /// with its wakeup policy and a durable token), record the entry
@@ -205,8 +212,33 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         F: Fn(S, i64) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<Hit<S>>>>,
     {
+        // A Notify nobody pokes: poll_loop is the pure-poll special case.
+        self.poll_loop_poked(interval, Rc::new(tokio::sync::Notify::new()), probe).await
+    }
+
+    /// `poll_loop`, but a push signal can cut the wait short: `poke`
+    /// triggers an immediate probe round on top of the steady
+    /// `interval`. For bridges whose upstream can push change events
+    /// (a websocket, an SSE stream): the poll keeps its lossless
+    /// cursor semantics and stays the fallback when the push channel
+    /// is down or the event was missed — the push just collapses
+    /// worst-case latency from `interval` to near-zero. Debounce
+    /// bursts on the poker's side; consecutive pokes during a probe
+    /// round coalesce into one extra round (Notify keeps one permit).
+    pub async fn poll_loop_poked<F, Fut>(
+        self,
+        interval: Duration,
+        poke: Rc<tokio::sync::Notify>,
+        probe: F,
+    ) where
+        F: Fn(S, i64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Option<Hit<S>>>>,
+    {
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = poke.notified() => {}
+            }
             let jobs: Vec<(String, S, i64, trigger::Client)> = self
                 .entries
                 .borrow()

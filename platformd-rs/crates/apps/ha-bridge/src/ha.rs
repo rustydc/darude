@@ -10,10 +10,10 @@
 //   GET  /api/states                       -> every entity's state +
 //                                             attributes + timestamps
 //   POST /api/services/<domain>/<service>  -> the mutating verb
-//   POST /api/template                     -> area registry (REST has
-//                                             no registry endpoints;
-//                                             areas()/area_name()/
-//                                             area_entities() do)
+//   POST /api/template                     -> renderTemplate
+//
+// (Registries and dashboards have no REST surface at all — they live
+// in ws.rs, on HA's WebSocket API.)
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -73,10 +73,6 @@ impl HaState {
         self.attributes.get("friendly_name").and_then(Value::as_str).unwrap_or("")
     }
 
-    pub fn domain(&self) -> &str {
-        self.entity_id.split('.').next().unwrap_or("")
-    }
-
     pub fn last_updated_millis(&self) -> i64 {
         parse_rfc3339_millis(&self.last_updated)
     }
@@ -96,29 +92,10 @@ pub struct HaInfo {
     pub time_zone: String,
 }
 
-/// One area from the template-API registry probe.
-#[derive(Deserialize)]
-pub struct HaArea {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub entities: Vec<String>,
-}
-
 pub struct HaClient {
     http: reqwest::Client,
     cfg: SharedConfig,
 }
-
-/// Emits `[{"id":…,"name":…,"entities":[…]}, …]` — the area registry
-/// as JSON, since REST exposes no registry endpoints but the template
-/// engine's areas()/area_name()/area_entities() see the real thing.
-const AREAS_TEMPLATE: &str = "[{% for aid in areas() %}\
-{\"id\": {{ aid | tojson }}, \"name\": {{ area_name(aid) | tojson }}, \
-\"entities\": {{ area_entities(aid) | list | tojson }}}\
-{% if not loop.last %},{% endif %}{% endfor %}]";
 
 impl HaClient {
     pub fn new(cfg: SharedConfig) -> anyhow::Result<Self> {
@@ -186,24 +163,6 @@ impl HaClient {
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
-    }
-
-    pub async fn areas(&self) -> Result<Vec<HaArea>, capnp::Error> {
-        let (base, token) = self.base_and_token()?;
-        let text = self
-            .http
-            .post(format!("{base}/api/template"))
-            .bearer_auth(&token)
-            .json(&json!({ "template": AREAS_TEMPLATE }))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| capnp::Error::failed(format!("home assistant template: {e}")))?
-            .text()
-            .await
-            .map_err(|e| capnp::Error::failed(format!("home assistant template body: {e}")))?;
-        serde_json::from_str(&text)
-            .map_err(|e| capnp::Error::failed(format!("home assistant area registry parse: {e}")))
     }
 
     /// POST /api/services/<domain>/<service>. `data` is the extra JSON
@@ -505,11 +464,15 @@ pub struct EntityFilter {
 
 impl EntityFilter {
     pub fn matches(&self, s: &HaState) -> bool {
-        (self.domain.is_empty() || s.domain() == self.domain)
-            && (self.entity_ids.is_empty()
-                || self.entity_ids.iter().any(|id| id == &s.entity_id))
+        self.matches_id(&s.entity_id)
     }
 
+    /// The id-level half of the filter (domain + entity ids) — enough
+    /// to test a push event's relevance without a full HaState.
+    pub fn matches_id(&self, entity_id: &str) -> bool {
+        (self.domain.is_empty() || entity_id.split('.').next() == Some(self.domain.as_str()))
+            && (self.entity_ids.is_empty() || self.entity_ids.iter().any(|id| id == entity_id))
+    }
 }
 
 /// A change ready to write into the capnp `ChangeEvent` struct.
