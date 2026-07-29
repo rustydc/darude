@@ -4606,8 +4606,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 if interface == "spawn.v1" {
                     use darude_wire::spawn_capnp::spawn;
                     use capnp::capability::FromClientHook;
-                    let allow_packages =
-                        crate::rpc::spawner::parse_spawn_allowlist(&cap.rights_json);
+                    let scope =
+                        crate::rpc::spawner::SpawnScope::from_rights_json(&cap.rights_json);
                     let spawn_impl = crate::rpc::spawner::SpawnImpl {
                         db: self.sup.broker.db(),
                         broker: self.sup.broker.clone(),
@@ -4616,7 +4616,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                         data_dir: self.sup.data_dir.clone(),
                         spawner_instance_id: grain_id.to_string(),
                         authority_cap_id: cap.id.clone(),
-                        allow_packages,
+                        scope,
                         session_id: "platform-channel".to_string(),
                     };
                     let client: spawn::Client = capnp_rpc::new_client(spawn_impl);

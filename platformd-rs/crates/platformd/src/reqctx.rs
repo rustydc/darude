@@ -56,6 +56,31 @@ pub fn require_instance_manager(
     Ok(())
 }
 
+/// Like require_instance_manager, but for grain-held instances too:
+/// spawned grains have no user owner row, so managership derives from
+/// the nearest user-owned ancestor — the same walk derived shell
+/// access and the spawn gate's owner resolution use. Returns the
+/// user, since callers usually need it next.
+pub fn require_subtree_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+    instance_id: &str,
+) -> Result<UserRow, Response> {
+    let Some(user) = session_user(state, headers) else {
+        return Err(err(StatusCode::UNAUTHORIZED, "not logged in"));
+    };
+    if user.is_admin {
+        return Ok(user);
+    }
+    let owner = crate::rpc::spawner::resolve_subtree_owner(&state.db, &state.broker, instance_id)
+        .ok()
+        .flatten();
+    if owner.map(|o| o.id) != Some(user.id.clone()) {
+        return Err(err(StatusCode::FORBIDDEN, "not your instance"));
+    }
+    Ok(user)
+}
+
 pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Value> {
     let snap = state.snapshot.list();
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {

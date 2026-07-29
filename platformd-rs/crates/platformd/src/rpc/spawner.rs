@@ -63,27 +63,360 @@ pub struct SpawnImpl {
     /// parent_id on every grant minted by spawn() calls, so
     /// revoking this cap severs all descendants transitively.
     pub authority_cap_id: String,
-    /// Package ids this cap is allowed to instantiate. Parsed from
-    /// the grant's rights_json (`spawn:<package_id>` entries). The
-    /// default-grant at install scopes this to the grain's own
-    /// package (sibling-only); an empty list means "spawn nothing"
-    /// — fail-safe, never fail-open.
-    pub allow_packages: Vec<String>,
+    /// What this cap may instantiate. Parsed from the grant's
+    /// rights_json. An empty scope means "spawn nothing" — fail-safe,
+    /// never fail-open.
+    pub scope: SpawnScope,
     pub session_id: String,
 }
 
-/// Parse the spawn allowlist out of a grant's rights_json. Rights
-/// are a JSON array of opaque strings; spawn entries are
-/// `spawn:<package_id>`. Anything else is ignored. A malformed
-/// blob yields an empty allowlist (deny-all), never a panic.
-pub fn parse_spawn_allowlist(rights_json: &str) -> Vec<String> {
-    let Ok(rights) = serde_json::from_str::<Vec<String>>(rights_json) else {
-        return Vec::new();
-    };
-    rights
-        .into_iter()
-        .filter_map(|r| r.strip_prefix("spawn:").map(|s| s.to_string()))
-        .collect()
+/// A Spawn cap's package scope (docs/spawn-policy.md). Two
+/// vocabularies compose:
+///
+/// - `packages` — explicit `spawn:<package_id>` rights entries:
+///   these packages, statically, no further checks. The sibling-only
+///   default grant is one explicit entry (the grain's own package).
+/// - `star` — the `spawn:*` rights entry: the DERIVED universe,
+///   whatever the grain's owning user may currently launch. Nothing
+///   is enumerated or stored; `spawn()` evaluates the launch policy
+///   live per call (see `spawn_authorized`), so the spawnable set
+///   tracks the owner's shelf with no rows to drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnScope {
+    pub star: bool,
+    pub packages: Vec<String>,
+}
+
+impl SpawnScope {
+    /// Parse a scope out of a grant's rights_json. Rights are a JSON
+    /// array of opaque strings; spawn entries are `spawn:*` or
+    /// `spawn:<package_id>`. Anything else is ignored. A malformed
+    /// blob yields an empty scope (deny-all), never a panic.
+    pub fn from_rights_json(rights_json: &str) -> Self {
+        let Ok(rights) = serde_json::from_str::<Vec<String>>(rights_json) else {
+            return Self::default();
+        };
+        Self::from_rights(rights.iter().map(|s| s.as_str()))
+    }
+
+    /// Parse from rights entries directly (manifest-declared rights
+    /// on a spawn.v1 require use the same vocabulary).
+    pub fn from_rights<'a>(rights: impl Iterator<Item = &'a str>) -> Self {
+        let mut out = Self::default();
+        for r in rights {
+            match r.strip_prefix("spawn:") {
+                Some("*") => out.star = true,
+                Some(pkg) if !pkg.is_empty() => {
+                    if !out.packages.iter().any(|p| p == pkg) {
+                        out.packages.push(pkg.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Back to rights entries for a broker grant.
+    pub fn to_rights(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.star {
+            out.push("spawn:*".to_string());
+        }
+        out.extend(self.packages.iter().map(|p| format!("spawn:{p}")));
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.star && self.packages.is_empty()
+    }
+
+    /// Structural check only: is `pkg` within this scope's shape?
+    /// (`star` structurally admits anything — the live owner-policy
+    /// check is separate and per-call.)
+    pub fn admits(&self, pkg: &str) -> bool {
+        self.star || self.packages.iter().any(|p| p == pkg)
+    }
+
+    /// Set intersection, with `star` as "everything": used to clamp a
+    /// child's manifest-declared scope to what its spawner may pass
+    /// on. Delegation only narrows.
+    pub fn intersect(&self, other: &SpawnScope) -> SpawnScope {
+        let star = self.star && other.star;
+        let mut packages: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|p| other.admits(p))
+            .cloned()
+            .collect();
+        if self.star {
+            for p in &other.packages {
+                if !packages.iter().any(|q| q == p) {
+                    packages.push(p.clone());
+                }
+            }
+        }
+        SpawnScope { star, packages }
+    }
+}
+
+/// Apply a spawn()-caller's `spawnMask` to its own scope, producing
+/// the bound the child's spawn caps are clamped to. Empty = inherit
+/// the parent's scope; the literal single entry "none" = no spawn
+/// authority; "*" or package ids narrow. An entry outside the
+/// parent's scope is REFUSED, not clamped — you can't delegate what
+/// you don't hold, and the caller should learn (the same posture as
+/// SpawnGrant rights attenuation).
+pub fn narrow_mask(parent: &SpawnScope, mask: &[String]) -> anyhow::Result<SpawnScope> {
+    if mask.is_empty() {
+        return Ok(parent.clone());
+    }
+    if mask.len() == 1 && mask[0] == "none" {
+        return Ok(SpawnScope::default());
+    }
+    let mut out = SpawnScope::default();
+    for m in mask {
+        if m == "*" {
+            if !parent.star {
+                anyhow::bail!("spawnMask entry \"*\" exceeds the spawner's own scope");
+            }
+            out.star = true;
+        } else if parent.admits(m) {
+            if !out.packages.iter().any(|p| p == m) {
+                out.packages.push(m.clone());
+            }
+        } else {
+            anyhow::bail!("spawnMask entry {m:?} is outside the spawner's own scope");
+        }
+    }
+    Ok(out)
+}
+
+/// The live parent of an instance in the app tree, or None for a
+/// root (or a deleted / unknown instance — a tombstoned link must
+/// not conduct authority, same rule as derived shell access).
+fn instance_parent(db: &Db, instance_id: &str) -> Option<String> {
+    db.with(|c| {
+        c.query_row(
+            "SELECT parent_id FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![instance_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    })
+}
+
+/// The user behind a grain subtree: walk `app_instances.parent_id`
+/// upward from `instance_id` to the nearest instance some USER holds
+/// a live ownership cap on — the same walk (and the same authorization
+/// stance) as derived shell access in owners.rs. Spawned grains are
+/// grain-held, so the spawner itself usually has no user owner; its
+/// launched ancestor does. None = orphan subtree or suspended owner
+/// (ownership caps chain under the user's root, so suspension severs
+/// them) — the derived (`spawn:*`) scope then grants nothing.
+pub fn resolve_subtree_owner(
+    db: &Db,
+    broker: &Broker,
+    instance_id: &str,
+) -> anyhow::Result<Option<crate::users::UserRow>> {
+    let mut cur = instance_id.to_string();
+    let mut hops = std::collections::HashSet::new();
+    while hops.insert(cur.clone()) {
+        let caps: Vec<(String, String)> = db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
+            let mut stmt = c.prepare(
+                "SELECT id, subject_id FROM capabilities
+                 WHERE object_id = ?1 AND logical = 'owner' AND revoked_at IS NULL
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![cur], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (cap_id, subject) in caps {
+            // Transitive severs live only in the broker's in-memory
+            // chain — revoked_at alone is not the truth.
+            if broker.is_severed(&cap_id) {
+                continue;
+            }
+            if let Some(user) = crate::users::get_user_by_id(db, &subject)? {
+                return Ok(Some(user));
+            }
+        }
+        match instance_parent(db, &cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+/// May this Spawn cap instantiate `package_id`, right now? Explicit
+/// entries pass on their own (they are the grant). The derived star
+/// scope resolves the subtree's owning user and asks the launch
+/// policy — `published` ⇒ any real user, `restricted` ⇒ launch-grant
+/// holders, admins always — live, per call. Fail-closed on every
+/// axis: no owner, no policy pass, no scope ⇒ refused.
+pub fn spawn_authorized(
+    db: &Db,
+    broker: &Broker,
+    scope: &SpawnScope,
+    spawner_id: &str,
+    package_id: &str,
+) -> anyhow::Result<()> {
+    if scope.packages.iter().any(|p| p == package_id) {
+        return Ok(());
+    }
+    if scope.star {
+        let Some(owner) = resolve_subtree_owner(db, broker, spawner_id)? else {
+            anyhow::bail!(
+                "cap has derived (spawn:*) scope but no live owning user was found \
+                 above instance {spawner_id}"
+            );
+        };
+        if crate::shelf::may_launch_package(broker, &owner, package_id) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "owner {:?} may not launch package {package_id} (launch policy)",
+            owner.handle
+        );
+    }
+    anyhow::bail!(
+        "cap not authorized to spawn package {package_id} (explicit scope: {:?})",
+        scope.packages
+    )
+}
+
+/// Is `package_id` blocked in the spawn ledger for `spawner_id` or
+/// any of its live ancestors? A block placed on an agent covers
+/// everything its subagents try — the subtree is the unit an owner
+/// reasons about. Returns the instance carrying the block.
+pub fn spawn_block_on_chain(
+    db: &Db,
+    broker: &Broker,
+    spawner_id: &str,
+    package_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut cur = spawner_id.to_string();
+    let mut hops = std::collections::HashSet::new();
+    while hops.insert(cur.clone()) {
+        if broker.spawn_package_blocked(&cur, package_id)? {
+            return Ok(Some(cur));
+        }
+        match instance_parent(db, &cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+fn env_limit(name: &str, default: i64) -> i64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Platform-side resource limits, checked before any instance row is
+/// created. These are what make a permissive scope safe to hold: a
+/// spawn cap must never be a fork-bomb license, whatever its package
+/// scope says. All three are env-tunable knobs, enforced here — in
+/// the platform — rather than advisory app-side counters.
+///
+/// - depth: the new child's ancestor-chain length may not exceed
+///   DARUDE_SPAWN_MAX_DEPTH (default 8).
+/// - subtree: the spawner's whole instance tree (from its top-level
+///   root) may not hold more than DARUDE_SPAWN_MAX_SUBTREE live
+///   instances (default 64).
+/// - rate: one spawner may not create more than
+///   DARUDE_SPAWN_RATE_PER_MIN children per minute (default 10;
+///   counts every created row in the window, including since-deleted
+///   ones, so create/delete spinning doesn't evade it).
+pub fn enforce_spawn_limits(db: &Db, spawner_id: &str) -> anyhow::Result<()> {
+    let tree: Vec<(String, Option<String>)> =
+        db.with(|c| -> anyhow::Result<Vec<(String, Option<String>)>> {
+            let mut stmt = c.prepare(
+                "SELECT id, parent_id FROM app_instances WHERE deleted_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+    let parent_of: std::collections::HashMap<&str, Option<&str>> =
+        tree.iter().map(|(id, p)| (id.as_str(), p.as_deref())).collect();
+
+    // Depth of the spawner (root = 0); the child would sit one deeper.
+    let max_depth = env_limit("DARUDE_SPAWN_MAX_DEPTH", 8);
+    let mut depth: i64 = 0;
+    let mut root = spawner_id;
+    let mut hops = std::collections::HashSet::new();
+    while hops.insert(root) {
+        match parent_of.get(root).copied().flatten() {
+            Some(p) => {
+                depth += 1;
+                root = p;
+            }
+            None => break,
+        }
+    }
+    if depth + 1 > max_depth {
+        anyhow::bail!(
+            "spawn depth limit: child would sit at depth {} (max {max_depth}; \
+             DARUDE_SPAWN_MAX_DEPTH)",
+            depth + 1
+        );
+    }
+
+    // Live size of the whole tree this spawner belongs to.
+    let max_subtree = env_limit("DARUDE_SPAWN_MAX_SUBTREE", 64);
+    let mut children: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (id, p) in &tree {
+        if let Some(p) = p.as_deref() {
+            children.entry(p).or_default().push(id.as_str());
+        }
+    }
+    let mut count: i64 = 0;
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        count += 1;
+        if let Some(kids) = children.get(n) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    if count + 1 > max_subtree {
+        anyhow::bail!(
+            "spawn subtree limit: tree under {root} already holds {count} live instances \
+             (max {max_subtree}; DARUDE_SPAWN_MAX_SUBTREE)"
+        );
+    }
+
+    // Per-spawner rate.
+    let max_rate = env_limit("DARUDE_SPAWN_RATE_PER_MIN", 10);
+    let window_start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+        - 60_000;
+    let recent: i64 = db.with(|c| -> anyhow::Result<i64> {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM app_instances WHERE parent_id = ?1 AND created_at > ?2",
+            rusqlite::params![spawner_id, window_start],
+            |r| r.get(0),
+        )?)
+    })?;
+    if recent >= max_rate {
+        anyhow::bail!(
+            "spawn rate limit: {recent} spawns in the last minute \
+             (max {max_rate}/min; DARUDE_SPAWN_RATE_PER_MIN)"
+        );
+    }
+    Ok(())
 }
 
 /// One spawn-time delegation, extracted from the wire `SpawnGrant`.
@@ -301,34 +634,43 @@ impl spawn::Server for SpawnImpl {
             }
         }
 
-        // Empty packageId = "my own package", valid only when the
-        // allowlist is unambiguous (the sibling-only default). Saves
-        // grains from having to learn their package id out-of-band.
+        // The child's spawn-authority mask (see narrow_mask). Read
+        // here while params are live; validated in do_spawn.
+        let mut spawn_mask: Vec<String> = Vec::new();
+        {
+            let list = pry!(p.get_spawn_mask());
+            for m in list.iter() {
+                spawn_mask.push(pry!(pry!(m).to_str()).to_string());
+            }
+        }
+
+        // Empty packageId = "my own package" — resolved from the
+        // spawner's own instance row, so a grain can self-spawn
+        // without learning its package id out-of-band. Authorization
+        // (scope + live owner policy), ledger blocks, and resource
+        // limits are all checked in do_spawn, package id in hand.
         if package_id.is_empty() {
-            match self.allow_packages.as_slice() {
-                [only] => package_id = only.clone(),
-                _ => {
-                    return Promise::err(capnp::Error::failed(format!(
-                        "spawn: empty packageId needs a single-entry allowlist \
-                         (this cap allows {:?})",
-                        self.allow_packages
-                    )));
+            let own: Option<String> = self.db.with(|c| {
+                c.query_row(
+                    "SELECT package_id FROM app_instances WHERE id = ?1",
+                    rusqlite::params![self.spawner_instance_id],
+                    |r| r.get(0),
+                )
+                .ok()
+            });
+            match own {
+                Some(p) => package_id = p,
+                None => {
+                    return Promise::err(capnp::Error::failed(
+                        "spawn: empty packageId and the spawner's own instance row \
+                         is gone"
+                            .into(),
+                    ));
                 }
             }
         }
 
-        // Authorization: the requested package must be on this cap's
-        // allowlist. Default-deny — an empty allowlist spawns
-        // nothing. This is what keeps a Spawn cap from being a
-        // spawn-anything cap.
-        if !self.allow_packages.iter().any(|p| p == &package_id) {
-            return Promise::err(capnp::Error::failed(format!(
-                "spawn: cap not authorized to spawn package {package_id} \
-                 (allowed: {:?})",
-                self.allow_packages
-            )));
-        }
-
+        let scope = self.scope.clone();
         let db = self.db.clone();
         let broker = self.broker.clone();
         let sessions = self.sessions.clone();
@@ -348,6 +690,7 @@ impl spawn::Server for SpawnImpl {
                 spawner_id,
                 authority_cap_id,
                 session_id,
+                scope,
                 package_id,
                 interface,
                 init_params,
@@ -355,6 +698,7 @@ impl spawn::Server for SpawnImpl {
                 instance_name,
                 grain_hint,
                 keep,
+                spawn_mask,
                 &mut results,
             )
             .await
@@ -363,6 +707,100 @@ impl spawn::Server for SpawnImpl {
             // outermost "spawn grant (slot …)" wrapper.
             .map_err(|e| capnp::Error::failed(format!("spawn: {e:#}")))
         })
+    }
+
+    fn list(
+        &mut self,
+        _params: spawn::ListParams,
+        mut results: spawn::ListResults,
+    ) -> Promise<(), capnp::Error> {
+        if self.broker.is_severed(&self.authority_cap_id) {
+            return Promise::err(capnp::Error::failed(format!(
+                "spawn.list: capability {} has been revoked",
+                self.authority_cap_id
+            )));
+        }
+        // Explicit entries verbatim; the star scope enumerates the
+        // owner's live launchable universe — the same projection the
+        // shelf's factory entries show the user (visible = !hidden ∧
+        // launch policy), so agent and human see one catalog.
+        let mut ids: Vec<String> = self.scope.packages.clone();
+        if self.scope.star {
+            let owner = resolve_subtree_owner(&self.db, &self.broker, &self.spawner_instance_id)
+                .ok()
+                .flatten();
+            if let Some(owner) = owner {
+                let all: Vec<String> = self.db.with(|c| {
+                    let mut stmt = match c
+                        .prepare("SELECT id FROM app_packages ORDER BY created_at ASC")
+                    {
+                        Ok(s) => s,
+                        Err(_) => return Vec::new(),
+                    };
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                        .unwrap_or_default()
+                });
+                for pkg in all {
+                    if ids.iter().any(|p| p == &pkg) {
+                        continue;
+                    }
+                    let Ok(m) = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg)
+                    else {
+                        continue;
+                    };
+                    if m.hidden {
+                        continue;
+                    }
+                    if crate::shelf::may_launch_package(&self.broker, &owner, &pkg) {
+                        ids.push(pkg);
+                    }
+                }
+            }
+        }
+        // The list is honest about what a spawn would allow: drop
+        // packages a ledger block (here or on an ancestor) would
+        // refuse anyway.
+        ids.retain(|pkg| {
+            !matches!(
+                spawn_block_on_chain(&self.db, &self.broker, &self.spawner_instance_id, pkg),
+                Ok(Some(_))
+            )
+        });
+
+        struct Row {
+            id: String,
+            name: String,
+            version: String,
+            grains: Vec<(String, String)>,
+        }
+        let rows: Vec<Row> = ids
+            .into_iter()
+            .filter_map(|pkg| {
+                let m = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg).ok()?;
+                let grains = m
+                    .grains
+                    .iter()
+                    .filter_map(|g| g.api.clone().map(|api| (g.id.clone(), api)))
+                    .collect();
+                Some(Row { id: pkg, name: m.name.clone(), version: m.version.clone(), grains })
+            })
+            .collect();
+
+        let mut out = results.get().init_packages(rows.len() as u32);
+        for (i, row) in rows.iter().enumerate() {
+            let mut p = out.reborrow().get(i as u32);
+            p.set_package_id(&row.id);
+            p.set_name(&row.name);
+            p.set_version(&row.version);
+            let mut gs = p.init_grains(row.grains.len() as u32);
+            for (j, (gid, api)) in row.grains.iter().enumerate() {
+                let mut g = gs.reborrow().get(j as u32);
+                g.set_grain_id(gid);
+                g.set_api(api);
+            }
+        }
+        Promise::ok(())
     }
 }
 
@@ -376,6 +814,7 @@ async fn do_spawn(
     spawner_id: String,
     authority_cap_id: String,
     session_id: String,
+    scope: SpawnScope,
     package_id: String,
     interface: String,
     init_params: Vec<u8>,
@@ -383,8 +822,38 @@ async fn do_spawn(
     instance_name: String,
     grain_hint: String,
     keep: bool,
+    spawn_mask: Vec<String>,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
+    // 0. Authorization + governance, all before any row exists, all
+    //    recorded in the spawn ledger (refusals included — the owner
+    //    sees what a grain TRIED, the egress-ledger discipline):
+    //    scope gate (explicit entry, or star ∩ live owner launch
+    //    policy), owner blocks (spawner or any ancestor), then the
+    //    platform resource limits (depth / subtree / rate).
+    let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id)
+        .and_then(|()| {
+            match spawn_block_on_chain(&db, &broker, &spawner_id, &package_id)? {
+                Some(holder) if holder == spawner_id => {
+                    anyhow::bail!("package {package_id} is blocked for this grain (spawn ledger)")
+                }
+                Some(holder) => anyhow::bail!(
+                    "package {package_id} is blocked for ancestor {holder} (spawn ledger)"
+                ),
+                None => Ok(()),
+            }
+        })
+        .and_then(|()| enforce_spawn_limits(&db, &spawner_id));
+    if let Err(e) = gate {
+        let _ = broker.record_spawn(&spawner_id, &package_id, false);
+        return Err(e);
+    }
+    // The child's spawn-authority bound: the caller's mask applied to
+    // its own scope. Validated here — a mask entry the spawner's own
+    // scope doesn't admit fails the spawn (delegation error, not a
+    // policy event; no ledger row).
+    let child_bound = narrow_mask(&scope, &spawn_mask)?;
+
     // 1. Look up the package + its manifest, then pick the grain
     //    template. When `grain_hint` names a grain, use it (and check
     //    it advertises the interface); otherwise select by interface
@@ -526,6 +995,10 @@ async fn do_spawn(
         grain,
         &package_id,
         Some(&new_cap_id),
+        // Clamp the child's manifest-declared spawn scope to what
+        // this spawner may pass on (its own scope ∩ spawnMask):
+        // delegation only narrows, at any recursion depth.
+        Some(&child_bound),
     )?;
 
     // 6. Kick the supervisor to spawn the sandboxed process. Same
@@ -646,6 +1119,10 @@ async fn do_spawn(
     let mut r = results.get();
     r.reborrow().get_cap().set_as_capability(hook);
     r.set_instance_id(&inst.instance_id);
+    // The ledger records the completed spawn — after every validation
+    // and boot step, so a failed spawn shows as nothing rather than a
+    // phantom ok.
+    let _ = broker.record_spawn(&spawner_id, &package_id, true);
     Ok(())
 }
 
@@ -668,6 +1145,7 @@ mod tests {
         child_inst: String,
         /// The spawner's own llm cap row (chat → enforcer, logical llm).
         chat_llm_cap: String,
+        package_id: String,
     }
 
     fn fixture() -> Fixture {
@@ -748,7 +1226,27 @@ grains:
             chat_inst,
             child_inst: child.instance_id,
             chat_llm_cap,
+            package_id: pkg.package_id.clone(),
         }
+    }
+
+    /// Seed a real users-table row (owners.rs seed pattern) so
+    /// resolve_subtree_owner / launch policy checks can find it.
+    fn seed_user(db: &Db, id: &str, is_admin: bool) {
+        db.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO objects (id, type, name, created_at)
+                 VALUES (?1, 'user', ?1, 0)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT OR IGNORE INTO users (id, handle, display_name, is_admin, created_at)
+                 VALUES (?1, ?1, ?1, ?2, 0)",
+                rusqlite::params![id, is_admin as i64],
+            )
+            .unwrap();
+        });
     }
 
     fn chat_grain(m: &crate::manifest::Manifest) -> &crate::manifest::GrainConfig {
@@ -1049,5 +1547,300 @@ grains:
         )
         .unwrap_err();
         assert!(err.to_string().contains("declares right"), "{err}");
+    }
+
+    // --- SpawnScope: parsing, intersection, mask narrowing -----------
+
+    #[test]
+    fn spawn_scope_parses_and_encodes() {
+        let s = SpawnScope::from_rights_json(r#"["spawn:*","spawn:pkg-a","complete","spawn:pkg-a"]"#);
+        assert!(s.star);
+        assert_eq!(s.packages, vec!["pkg-a"], "deduped, non-spawn entries ignored");
+        assert_eq!(s.to_rights(), vec!["spawn:*", "spawn:pkg-a"]);
+        // Malformed rights blob = deny-all, never a panic.
+        assert!(SpawnScope::from_rights_json("not json").is_empty());
+        assert!(SpawnScope::from_rights_json(r#"["spawn:"]"#).is_empty());
+    }
+
+    #[test]
+    fn spawn_scope_intersection_only_narrows() {
+        let star = SpawnScope { star: true, packages: vec![] };
+        let a = SpawnScope { star: false, packages: vec!["a".into(), "b".into()] };
+        let b = SpawnScope { star: false, packages: vec!["b".into(), "c".into()] };
+        assert_eq!(star.intersect(&a), a, "star ∩ list = list");
+        assert_eq!(a.intersect(&star), a, "list ∩ star = list");
+        assert_eq!(a.intersect(&b).packages, vec!["b"], "list ∩ list = set intersection");
+        assert!(star.intersect(&star).star, "star ∩ star = star");
+        assert!(a.intersect(&SpawnScope::default()).is_empty());
+    }
+
+    #[test]
+    fn narrow_mask_inherits_narrows_and_refuses() {
+        let parent = SpawnScope { star: false, packages: vec!["a".into(), "b".into()] };
+        // Empty mask inherits the parent's scope verbatim.
+        assert_eq!(narrow_mask(&parent, &[]).unwrap(), parent);
+        // The literal "none" grants nothing.
+        assert!(narrow_mask(&parent, &["none".into()]).unwrap().is_empty());
+        // A subset narrows.
+        assert_eq!(narrow_mask(&parent, &["b".into()]).unwrap().packages, vec!["b"]);
+        // Escalation is refused, not clamped.
+        let err = narrow_mask(&parent, &["c".into()]).unwrap_err();
+        assert!(err.to_string().contains("outside the spawner's own scope"), "{err}");
+        // "*" needs a star parent…
+        let err = narrow_mask(&parent, &["*".into()]).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        // …and passes with one; arbitrary ids ride under a star parent.
+        let star = SpawnScope { star: true, packages: vec![] };
+        assert!(narrow_mask(&star, &["*".into()]).unwrap().star);
+        assert_eq!(narrow_mask(&star, &["zzz".into()]).unwrap().packages, vec!["zzz"]);
+    }
+
+    // --- owner resolution + the live launch-policy gate --------------
+
+    #[test]
+    fn subtree_owner_resolves_through_grain_held_children() {
+        let f = fixture();
+        seed_user(&f.db, "owner-user", false);
+        // The child instance is grain-held (parent = chat, no user
+        // rows); its owner derives from the launched ancestor.
+        let owner = resolve_subtree_owner(&f.db, &f.broker, &f.child_inst).unwrap().unwrap();
+        assert_eq!(owner.id, "owner-user");
+        // Severing the ownership caps (suspension via root would do
+        // the same transitively) blanks the resolution.
+        let caps: Vec<String> = f.db.with(|c| {
+            let mut stmt = c
+                .prepare("SELECT id FROM capabilities WHERE logical = 'owner' AND subject_id = 'owner-user'")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        });
+        assert!(!caps.is_empty());
+        for id in caps {
+            f.broker.sever(&id, "test").unwrap();
+        }
+        assert!(resolve_subtree_owner(&f.db, &f.broker, &f.child_inst).unwrap().is_none());
+    }
+
+    #[test]
+    fn star_scope_tracks_launch_policy_live() {
+        let f = fixture();
+        seed_user(&f.db, "owner-user", false);
+        let star = SpawnScope { star: true, packages: vec![] };
+
+        // published (the default) ⇒ any real user ⇒ permitted, even
+        // from the grain-held child.
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+
+        // Flip the package to restricted: the same call refuses at
+        // the very next evaluation — nothing stored, nothing synced.
+        f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
+        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id)
+            .unwrap_err();
+        assert!(err.to_string().contains("launch policy"), "{err}");
+
+        // A launch grant (an admin shared the app) re-admits it.
+        let root =
+            crate::users::ensure_user_root_cap(&f.db, "owner-user").unwrap();
+        f.broker.grant_launch("owner-user", &f.package_id, &root).unwrap();
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+
+        // An explicit entry ignores policy entirely — it IS the grant.
+        let explicit = SpawnScope { star: false, packages: vec![f.package_id.clone()] };
+        f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
+        spawn_authorized(&f.db, &f.broker, &explicit, &f.child_inst, &f.package_id).unwrap();
+
+        // Empty scope spawns nothing, and an unknown package refuses.
+        let err = spawn_authorized(
+            &f.db,
+            &f.broker,
+            &SpawnScope::default(),
+            &f.child_inst,
+            &f.package_id,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not authorized"), "{err}");
+    }
+
+    #[test]
+    fn star_scope_with_no_owner_grants_nothing() {
+        let f = fixture();
+        // No users row seeded: the ownership caps point at a user id
+        // the users table doesn't know — fail closed.
+        let star = SpawnScope { star: true, packages: vec![] };
+        let err =
+            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap_err();
+        assert!(err.to_string().contains("no live owning user"), "{err}");
+    }
+
+    // --- grant_spawn_caps: declared scope + parent bound --------------
+
+    #[test]
+    fn grant_spawn_caps_defaults_sibling_and_honors_declared_star() {
+        let f = fixture();
+        // The fixture chat declares `spawner: { interface: spawn.v1 }`
+        // with no rights ⇒ sibling-only default.
+        let rights: String = f.db.with(|c| {
+            c.query_row(
+                "SELECT rights_json FROM capabilities
+                 WHERE subject_id = ?1 AND logical = 'spawner'",
+                rusqlite::params![f.chat_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            SpawnScope::from_rights_json(&rights).packages,
+            vec![f.package_id.clone()],
+            "manifest with no spawn rights gets the sibling-only default"
+        );
+
+        // A declared star clamps against the bound: a parent whose
+        // own scope is one explicit package passes exactly that on,
+        // whatever the child manifest asks for.
+        let grain = chat_grain(&f.manifest);
+        let bound = SpawnScope { star: false, packages: vec!["only-pkg".into()] };
+        crate::install::grant_spawn_caps(
+            &f.broker,
+            &f.child_inst,
+            grain,
+            &f.package_id,
+            None,
+            Some(&bound),
+        )
+        .unwrap();
+        let rights: String = f.db.with(|c| {
+            c.query_row(
+                "SELECT rights_json FROM capabilities
+                 WHERE subject_id = ?1 AND logical = 'spawner'",
+                rusqlite::params![f.child_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        let scope = SpawnScope::from_rights_json(&rights);
+        assert!(!scope.star);
+        assert!(
+            scope.is_empty(),
+            "sibling default ∩ bound {{only-pkg}} = ∅ (the chat's own package is not in the bound): {scope:?}"
+        );
+    }
+
+    // --- platform limits ----------------------------------------------
+
+    /// Seed a bare instance row (grain-held stand-in), owners.rs style.
+    fn seed_inst(db: &Db, id: &str, parent: Option<&str>, created_at: i64) {
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES (?1, 'app_instance', ?1, ?2)",
+                rusqlite::params![id, created_at],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status, created_at, parent_id)
+                 VALUES (?1, 'limits-pkg', ?1, '', '', 'running', ?2, ?3)",
+                rusqlite::params![id, created_at, parent],
+            )
+            .unwrap();
+        });
+    }
+
+    fn limits_db() -> Db {
+        let db = Db::memory().unwrap();
+        let _broker = darude_broker::Broker::new(db.clone()).unwrap();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO app_packages (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                 VALUES ('limits-pkg','','','','{}',0)",
+                [],
+            )
+            .unwrap();
+        });
+        db
+    }
+
+    #[test]
+    fn depth_limit_stops_deep_chains() {
+        let db = limits_db();
+        // A chain root→c1→…→c8: c7 sits at depth 7 (child would be 8,
+        // at the default cap), c8 at 8 (child would be 9 — refused).
+        seed_inst(&db, "root", None, 0);
+        for i in 1..=8 {
+            let parent = if i == 1 { "root".to_string() } else { format!("c{}", i - 1) };
+            seed_inst(&db, &format!("c{i}"), Some(&parent), 0);
+        }
+        enforce_spawn_limits(&db, "c7").unwrap();
+        let err = enforce_spawn_limits(&db, "c8").unwrap_err();
+        assert!(err.to_string().contains("depth limit"), "{err}");
+    }
+
+    #[test]
+    fn subtree_limit_counts_the_whole_tree() {
+        let db = limits_db();
+        seed_inst(&db, "root", None, 0);
+        // 63 children under root: 64 live instances total — the next
+        // spawn would make 65, over the default cap of 64.
+        for i in 0..63 {
+            seed_inst(&db, &format!("k{i}"), Some("root"), 0);
+        }
+        let err = enforce_spawn_limits(&db, "k0").unwrap_err();
+        assert!(err.to_string().contains("subtree limit"), "{err}");
+        // Deleting some makes room again — the count is live.
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET deleted_at = 1 WHERE id LIKE 'k5%'", [])
+                .unwrap();
+        });
+        enforce_spawn_limits(&db, "k0").unwrap();
+    }
+
+    #[test]
+    fn rate_limit_counts_recent_children_only() {
+        let db = limits_db();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        seed_inst(&db, "root", None, 0);
+        // 10 children born just now: at the default 10/min cap.
+        for i in 0..10 {
+            seed_inst(&db, &format!("r{i}"), Some("root"), now);
+        }
+        let err = enforce_spawn_limits(&db, "root").unwrap_err();
+        assert!(err.to_string().contains("rate limit"), "{err}");
+        // Age them out of the window and the spawner breathes again.
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET created_at = 1000", []).unwrap();
+        });
+        enforce_spawn_limits(&db, "root").unwrap();
+    }
+
+    // --- spawn ledger: record, block, subtree coverage ----------------
+
+    #[test]
+    fn ledger_blocks_cover_the_subtree() {
+        let db = limits_db();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        seed_inst(&db, "agent", None, 0);
+        seed_inst(&db, "sub", Some("agent"), 0);
+        seed_inst(&db, "subsub", Some("sub"), 0);
+
+        broker.record_spawn("sub", "some-pkg", true).unwrap();
+        broker.record_spawn("sub", "some-pkg", false).unwrap();
+        let rows = broker.list_spawn_ledger().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].ok_count, rows[0].denied_count), (1, 1));
+
+        // No block anywhere yet.
+        assert!(spawn_block_on_chain(&db, &broker, "subsub", "some-pkg").unwrap().is_none());
+        // Block at the AGENT: the grandchild's spawns of that package
+        // are covered by the ancestor walk.
+        broker.block_spawn_package("agent", "some-pkg", "alice").unwrap();
+        assert_eq!(
+            spawn_block_on_chain(&db, &broker, "subsub", "some-pkg").unwrap().as_deref(),
+            Some("agent")
+        );
+        // Other packages are untouched; unblock lifts it.
+        assert!(spawn_block_on_chain(&db, &broker, "subsub", "other-pkg").unwrap().is_none());
+        assert_eq!(broker.unblock_spawn_package("agent", "some-pkg", "alice").unwrap(), 1);
+        assert!(spawn_block_on_chain(&db, &broker, "subsub", "some-pkg").unwrap().is_none());
     }
 }

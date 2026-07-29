@@ -100,11 +100,19 @@ grains:
         interface: llm.chat.v1
         rights: [complete]
         from: router
-      # Sibling-only spawn authority: the chat's model can spawn
-      # attenuated subagent chats (each born with a severable
-      # delegation of the llm + whichever tools the model selects).
+      # Owner-derived spawn authority (docs/spawn-policy.md):
+      # `spawn:*` scopes this cap to whatever the OWNING USER may
+      # currently launch — public catalog apps, apps shared with
+      # them, apps they installed — evaluated live per spawn against
+      # the launch policy. Sibling subagent chats ride the same cap
+      # (the agent's own package is in the owner's universe).
+      # Spawned children stay grain-owned, chained, and severable;
+      # every spawn lands in the owner-visible spawn ledger, where
+      # any (grain, package) pair can be blocked; and the platform's
+      # depth/subtree/rate limits bound the fan-out.
       spawner:
         interface: spawn.v1
+        rights: ["spawn:*"]
 
   - id: search
     name: "Agent (search)"

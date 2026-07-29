@@ -95,6 +95,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (36, "0036_egress_domains.sql", include_str!("../migrations/0036_egress_domains.sql")),
     (37, "0037_egress_prompt.sql", include_str!("../migrations/0037_egress_prompt.sql")),
     (38, "0038_shelves.sql", include_str!("../migrations/0038_shelves.sql")),
+    (39, "0039_spawn_ledger.sql", include_str!("../migrations/0039_spawn_ledger.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

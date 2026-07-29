@@ -11,17 +11,44 @@
 #
 # Authorization: which packages a Spawn cap can instantiate is
 # determined per-cap, not by the interface. Each issued Spawn cap
-# carries an allowlist of package ids, encoded in the broker grant's
-# rights_json as `spawn:<package_id>` entries (parsed by
-# parse_spawn_allowlist); spawn() is default-deny — it fails if the
-# requested package isn't on the list, and an empty allowlist spawns
-# nothing (fail-safe, never fail-open).
+# carries a SCOPE, encoded in the broker grant's rights_json (parsed
+# by SpawnScope::from_rights_json). Two vocabularies compose:
+#
+#   spawn:<package_id> — an EXPLICIT entry: this package, statically,
+#                        no further checks. The sibling-only default.
+#   spawn:*            — the DERIVED universe: whatever the grain's
+#                        OWNING USER may currently launch, evaluated
+#                        live per call against the launch policy
+#                        (`published` = any real user, `restricted` =
+#                        launch-grant holders; docs/spawn-policy.md).
+#                        The owner is found by walking the instance
+#                        tree to the nearest user-held ancestor — the
+#                        same walk derived shell access uses. No owner
+#                        (orphan subtree, suspended user) = the star
+#                        grants nothing. Nothing is stored, so sharing
+#                        an app with the user (or restricting one)
+#                        changes every agent's spawnable set at the
+#                        next call.
+#
+# spawn() is default-deny — it fails if the requested package is
+# neither explicitly listed nor star-permitted, and an empty scope
+# spawns nothing (fail-safe, never fail-open).
 #
 # A spawner requested from a manifest (`requires: { spawner:
-# { interface: spawn.v1 } }`) is granted SIBLING-ONLY: the platform
-# scopes it to the grain's own package id (install.rs grant_spawn_caps),
-# so a package can only spawn copies of itself. Wider, cross-package
-# scopes are minted out-of-band (admin / UI), never from the manifest.
+# { interface: spawn.v1 } }`) defaults to SIBLING-ONLY: the platform
+# scopes it to the grain's own package id (install.rs
+# grant_spawn_caps). A manifest opts into the derived universe by
+# declaring it on the require — `rights: ["spawn:*"]` — which is
+# visible at install/launch time like any other declared authority.
+# A SPAWNED grain's scope is additionally clamped by its parent's
+# (see spawnMask below): delegation only narrows.
+#
+# Resource limits: every spawn is platform-checked against a depth
+# cap, a per-subtree live-instance cap, and a per-spawner rate cap
+# (env DARUDE_SPAWN_MAX_DEPTH / DARUDE_SPAWN_MAX_SUBTREE /
+# DARUDE_SPAWN_RATE_PER_MIN), and recorded in the spawn ledger,
+# where the owner can block a (grain, package) pair — a block on an
+# ancestor covers the whole subtree. docs/spawn-policy.md.
 #
 # Ownership of spawned instances: the new instance's broker cap is
 # parented to the calling grain's Spawn-cap grant, so revoking the
@@ -107,6 +134,14 @@ interface Spawn {
   # child after either side hibernates. Requires the spawner's grain
   # to provide accept_cap.v1 — validated before the instance is
   # created, so a keep-spawn that can't be kept fails with no orphan.
+  # `spawnMask` attenuates the CHILD's own spawn authority. The
+  # child's manifest-declared spawner (if any) is minted as: the
+  # child's declared scope ∩ the parent's scope ∩ this mask. Entries
+  # are package ids, or "*" for the parent's whole scope. An empty
+  # list inherits (clamps to the parent's scope alone); the literal
+  # entry "none" grants the child no spawn authority at all. An entry
+  # outside the parent's own scope is REFUSED, not clamped — you
+  # can't delegate what you don't hold, and the caller should learn.
   spawn @0 (
     packageId :Text,
     interface :Text,
@@ -115,5 +150,31 @@ interface Spawn {
     name      :Text,
     grainId   :Text,
     keep      :Bool,
+    spawnMask :List(Text),
   ) -> (cap :Capability, instanceId :Text);
+
+  # What can this cap spawn, right now? Explicit entries verbatim,
+  # plus — for a star-scoped cap — every visible (non-hidden)
+  # package the owning user may currently launch, evaluated live
+  # (the same projection the user's own shelf shows them). This is
+  # the discovery surface: an agent lists, picks a package and an
+  # api, then spawns. Blocked-in-the-ledger packages are filtered
+  # out, so the list is honest about what a spawn would allow.
+  list @1 () -> (packages :List(SpawnablePackage));
+}
+
+# One row of list(): enough to pick a spawn target without any
+# out-of-band knowledge. `grains` maps grain ids to the api each
+# advertises — pass the api as spawn()'s `interface`, and the grain
+# id as `grainId` when several grains advertise the same api.
+struct SpawnablePackage {
+  packageId @0 :Text;
+  name      @1 :Text;
+  version   @2 :Text;
+  grains    @3 :List(GrainApi);
+}
+
+struct GrainApi {
+  grainId @0 :Text;
+  api     @1 :Text;
 }
