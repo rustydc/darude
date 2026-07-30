@@ -12,7 +12,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    # bwrap needs to create user namespaces inside the container.
+    # runsc/crun need to create namespaces inside the container.
     privileged: true
     environment:
       DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
