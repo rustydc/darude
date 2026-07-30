@@ -8,8 +8,8 @@ name: ci
 #          stage_binary_rootfs, the install digest, and everything else.
 #          This is the check to mark "required" for merge.
 #
-#   e2e  — the sandbox end-to-end scenarios that need bubblewrap (the core
-#          grain chain) and runsc (the gVisor isolation tier). Skips the
+#   e2e  — the sandbox end-to-end scenarios that need runsc (the gVisor
+#          isolation tier; the core grain chain runs on it too). Skips the
 #          wave scenario (heavy: OpenJDK 8 + a large fetch). Each gVisor
 #          assertion self-skips if the runner can't execute runsc, so a
 #          restricted runner degrades gracefully rather than failing.
@@ -84,12 +84,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # capnproto + bubblewrap (core); skopeo + crun for the image tiers;
-      # busybox-static is the app inside the image-grain e2e (it must run in a
-      # foreign rootfs, so static). The image scenarios self-skip if any are
-      # missing. (umoci isn't an apt package — fetched below.)
-      - name: Install capnproto + bubblewrap + skopeo + crun + musl-tools + busybox-static
-        run: sudo apt-get update && sudo apt-get install -y capnproto bubblewrap skopeo crun musl-tools busybox-static
+      # capnproto (core); skopeo + crun for the image tiers; busybox-static
+      # is the app inside the image-grain e2e (it must run in a foreign
+      # rootfs, so static) and the shell of the fixture images
+      # pack-first-party.sh builds; socat rides inside the late-ready
+      # fixture image. (umoci isn't an apt package — fetched below.)
+      - name: Install capnproto + skopeo + crun + musl-tools + busybox-static + socat
+        run: sudo apt-get update && sudo apt-get install -y capnproto skopeo crun musl-tools busybox-static socat
 
       # umoci unpacks/builds the OCI image the image-grain e2e installs.
       - name: Install umoci
@@ -118,7 +119,7 @@ jobs:
           runsc --version | sed -n 1p
 
       # Ubuntu 24.04 runners restrict unprivileged user namespaces via
-      # AppArmor, which bubblewrap and runsc both need. Best-effort relax.
+      # AppArmor, which runsc needs. Best-effort relax.
       - name: Allow unprivileged user namespaces
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

@@ -9,7 +9,7 @@
 #     Python 3 (grist),
 #     PostgreSQL (miniflux/outline's bundled datastore), Redis
 #     (outline bundles redis-server), curl / git / unzip /
-#     xxd / socat / bubblewrap / capnp / skopeo.
+#     xxd / socat / capnp / skopeo.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
 #     gVisor release bucket (sha512-verified), into /usr/local/bin.
 #   - umoci — unpacks OCI images for the `runtime: image` packaging
@@ -62,7 +62,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -111,7 +111,6 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   jq \
   bash \
   socat \
-  bubblewrap \
   capnproto \
   skopeo \
   crun \
@@ -173,15 +172,14 @@ fi
 # --rootless whenever platformd is non-root, which uses a single-uid
 # /proc/self/uid_map — so no /etc/subuid ranges and no uidmap/newuidmap
 # setuid helpers. The one host prerequisite is unprivileged user namespaces
-# (user.max_user_namespaces > 0), the same thing the bwrap tier already needs.
+# (user.max_user_namespaces > 0).
 note "rootless runsc: requires unprivileged userns (user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo '?')); no subuid/newuidmap needed."
 
 # Ubuntu >= 23.10 additionally gates unprivileged userns behind AppArmor
 # (kernel.apparmor_restrict_unprivileged_userns=1 by default on 24.04):
 # a binary with no profile granting `userns` gets EPERM at clone time and
 # a rootless grain dies instantly at launch. Ubuntu ships grants for its
-# own packages (bwrap among them); our hand-installed runsc needs one of
-# its own. Install a minimal unconfined-with-userns profile whenever the
+# own packages; our hand-installed runsc needs one of its own. Install a minimal unconfined-with-userns profile whenever the
 # restriction knob exists. (GitHub's ubuntu-24.04 runners disable the
 # restriction, which is why CI never trips this.)
 step "AppArmor userns grant for runsc"

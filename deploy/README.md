@@ -233,8 +233,9 @@ curl -X POST -H 'content-type: application/json' \
   the app is still booting. Wave takes 5–10s; readiness fires only
   after `start.sh` confirms the JVM is listening on `:9898`.
 
-- **`bwrap: setting up uid map: write...`** — the kernel is
-  blocking unprivileged user namespaces. On the host:
+- **Grain launches die creating user namespaces** (permission
+  errors from runsc/crun at clone time) — the kernel is blocking
+  unprivileged user namespaces. On the host:
   `sudo sysctl -w kernel.unprivileged_userns_clone=1` and add that
   line to `/etc/sysctl.d/99-darude.conf`. Ubuntu 24.04 has it on
   by default; some Debian images don't.
