@@ -5,9 +5,9 @@
 # asserts exactly that), launches the real llm-fake grain, and
 # asserts it reaches 'ready' under runtime=Runsc with the real
 # session_bootstrap handshake completing (provides llm.chat.v1). Also
-# asserts the generated OCI bundle carries the bwrap-parity view (host /usr
-# bound, workspace at /darude/workspace, app-dir cwd) the multi-arg/workspace-binary
-# runtimes depend on. Then launches the real web-fetch egress grain to prove
+# asserts the generated OCI bundle carries the image-grain shape — the image
+# is the rootfs, so NOTHING of the host is bound in and the root is
+# overlay-writable. Then launches the real web-fetch egress grain to prove
 # proxied egress works under gVisor (the darude-egress-bridge listens on
 # netstack lo and splices to the host forward-proxy UDS via --host-uds).
 #
@@ -49,19 +49,18 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 source "$(dirname "$0")/lib-e2e.sh"
 
 if [ ! -x "$BIN" ]; then
-  echo "rebuilding platformd + llm-fake..."
+  echo "rebuilding platformd..."
   (cd platformd-rs && cargo build --release --bin platformd --bins) || {
     echo "FAIL: cargo build"; exit 1; }
 fi
-# llm-fake's manifest runs the release binary; make sure it exists.
-[ -x platformd-rs/target/release/llm-fake ] || \
-  (cd platformd-rs && cargo build --release -p darude-llm-fake)
-# The egress scenario launches web-fetch under the grain bridge — a single
-# static (musl) binary used by every tier (it must run inside an image rootfs
-# too). Build it for the musl target if it isn't there yet.
+# Every grain is an image: llm-fake and web-fetch launch from the archives
+# scripts/pack-first-party.sh produces next to their manifests.
+for a in platformd-rs/crates/apps/llm-fake/img.tar platformd-rs/crates/apps/web-fetch/img.tar; do
+  [ -f "$a" ] || { echo "FAIL: missing $a — run scripts/pack-first-party.sh"; exit 1; }
+done
+# The egress scenario launches web-fetch under the grain bridge — one static
+# (musl) binary, bound into whichever image rootfs needs it.
 BRIDGE=platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
-[ -x platformd-rs/target/release/web-fetch ] || \
-  (cd platformd-rs && cargo build --release -p darude-web-fetch)
 if [ ! -x "$BRIDGE" ]; then
   rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
   (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
@@ -157,7 +156,7 @@ curl -sf -c "$COOKIES" -H 'content-type: application/json' \
   "http://localhost:$PORT/setup" > /dev/null
 echo "PASS: admin created"
 
-# Launch the real llm-fake grain — non-compose, no egress → gVisor tier.
+# Launch the real llm-fake grain — no egress, no grant → gVisor tier.
 INSTANCE=$(launch_fake_llm "$COOKIES" "$PORT")
 echo "launched llm-fake instance: $INSTANCE"
 
@@ -214,21 +213,25 @@ else
   echo "PASS: no writable cgroup-v2 here → limits advisory via graceful --ignore-cgroups (no hard fail)"
 fi
 
-# The generated OCI bundle proves the bwrap-parity launcher ran: the host
-# /usr is bound read-only (so interpreters + shared libs resolve), the
-# workspace is bound at /darude/workspace, and the cwd is the grain's app
-# dir — the plumbing a multi-arg / workspace-binary grain depends on. (docs/isolation-tiers.md)
+# The generated OCI bundle proves the image-grain shape: the image IS the
+# rootfs, so nothing of the host filesystem is bound in (no host /usr, no
+# workspace) and the OCI root is overlay-writable rather than a mutated shared
+# dir. Only the platform's run + state dirs are bound, both writable.
+# (docs/isolation-tiers.md)
 BUNDLE=$(find "$DATA_DIR/instances" -name config.json -path '*/oci-bundle/*' 2>/dev/null | head -1)
 [ -n "$BUNDLE" ] || { echo "FAIL: no OCI bundle config.json written"; exit 1; }
-python3 - "$BUNDLE" <<'PY' || { echo "FAIL: OCI bundle missing bwrap-parity binds"; exit 1; }
+python3 - "$BUNDLE" <<'PY' || { echo "FAIL: OCI bundle is not a self-contained image grain"; exit 1; }
 import json, sys
 c = json.load(open(sys.argv[1]))
 dests = {m["destination"] for m in c["mounts"]}
-assert "/usr" in dests, "host /usr not bound (interpreters/libs would be missing)"
-assert "/darude/workspace" in dests, "workspace not bound at /darude/workspace"
-assert c["process"]["cwd"].startswith("/darude/workspace/"), "cwd not in the app dir"
+assert "/usr" not in dests, "host /usr bound — the image should carry its own"
+assert "/darude/workspace" not in dests, "workspace bound into an image grain"
+assert not c["process"]["cwd"].startswith("/darude/workspace"), "cwd points into the workspace"
+assert c["root"]["readonly"] is False, "image root should be overlay-writable"
+rw = {m["destination"] for m in c["mounts"] if "rw" in m.get("options", [])}
+assert {"/darude/run", "/darude/state"} <= rw, f"run+state not bound rw: {rw}"
 PY
-echo "PASS: OCI bundle binds /usr + workspace with app-dir cwd (multi-arg/workspace-binary plumbing)"
+echo "PASS: OCI bundle is a self-contained image grain (no host binds, overlay-writable root)"
 
 # ---- Egress under gVisor ---------------------------------------------------
 # Launch the real web-fetch grain (requires: net.egress). Under gVisor it
@@ -253,10 +256,11 @@ loggrep '(session opened|platform channel opened).*web\.fetch\.v1' \
   || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
 echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
 
-# Its OCI bundle proves the egress wiring: argv[0] is the bridge, the host
-# forward-proxy UDS is reachable (the run dir carrying egress.sock is bound
-# rw at /darude/run), and the host trust store is bound so the grain can
-# verify TLS through the proxy tunnel.
+# Its OCI bundle proves the egress wiring: argv[0] is the bridge and the host
+# forward-proxy UDS is reachable (the run dir carrying egress.sock is bound rw
+# at /darude/run). No host trust store is bound — web-fetch links rustls with
+# compiled-in webpki roots, so TLS through the proxy tunnel verifies with
+# nothing from the host.
 WF_BUNDLE="$DATA_DIR/instances/$WF_INSTANCE/run/oci-bundle/config.json"
 [ -f "$WF_BUNDLE" ] || { echo "FAIL: no OCI bundle for web-fetch"; exit 1; }
 python3 - "$WF_BUNDLE" <<'PY' || { echo "FAIL: web-fetch bundle missing egress wiring"; exit 1; }
@@ -269,9 +273,9 @@ m = {x["destination"]: x for x in c["mounts"]}
 run = m.get("/darude/run"); assert run and "rw" in run["options"], "run dir (egress.sock) not bound rw"
 env = dict(e.split("=", 1) for e in c["process"]["env"] if "=" in e)
 assert env.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), f"HTTPS_PROXY not at the bridge: {env.get('HTTPS_PROXY')}"
-assert "/etc/ssl" in m, "host trust store not bound (TLS verification would fail)"
+assert "/etc/ssl" not in m, "host trust store bound — the image should be self-contained"
 PY
-echo "PASS: web-fetch bundle wires the egress bridge → host UDS + trust store"
+echo "PASS: web-fetch bundle wires the egress bridge → host UDS (no host trust store)"
 
 # ---- Image packaging + ingress under gVisor --------------------------------
 # Build a real local OCI image (no registry) from a static busybox httpd, then
@@ -395,13 +399,13 @@ PY
   echo "PASS: live HTTP ingress — http.sock → bridge → busybox httpd in the image"
 fi
 
-# ---- A packed first-party grain as a scratch image (the OCI packer) ---------
-# A/B against the binary llm-fake launched at the top: the *same* grain, built
-# static-musl and packed into a `FROM scratch` OCI image by scripts/pack-oci.sh
-# (daemonless: umoci + skopeo, no Docker), then installed via runtime.archive.
-# Proves the packer's output is a real, launchable grain — a capnp grain
-# (provides llm.chat.v1), not just an HTTP app — staged + digest-verified and
-# handshaking across the gVisor boundary, exactly like its binary twin.
+# ---- The upload path with a freshly packed scratch image (the OCI packer) ---
+# Pack llm-fake static-musl into a `FROM scratch` OCI image with
+# scripts/pack-oci.sh (daemonless: umoci + skopeo, no Docker) and install it by
+# *upload* rather than from the workspace. Proves the packer's output is a real,
+# launchable grain — a capnp grain (provides llm.chat.v1), not just an HTTP app
+# — digest-pinned, staged + verified, and handshaking across the gVisor
+# boundary from a package the workspace never held.
 LF_MUSL=platformd-rs/target/x86_64-unknown-linux-musl/release/llm-fake
 if [ "$IMG_TOOLS" != 1 ]; then
   echo "SKIP: need skopeo + umoci → packed-image scenario"

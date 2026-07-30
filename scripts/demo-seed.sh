@@ -211,7 +211,7 @@ note "parent's agent chat (TARS): $CHAT_ID"
 
 # --- 0. host-kernel tier for the demo packages ------------------------
 # The demo grains are first-party / upstream-trusted, and the
-# host-kernel tier (crun for image grains, bwrap for command grains)
+# host-kernel tier (crun)
 # is noticeably snappier on camera than gVisor — PhotoPrism's ML
 # indexing especially. This is the platform's own admin flow: opt each
 # package's CONTENT DIGEST into the privileged tier
@@ -267,7 +267,7 @@ EOF
       note "host tier: $app_id already granted ($TIER)"
       GRANTED_DIGESTS="$GRANTED_DIGESTS $DIGEST"
     elif api -X POST -H 'content-type: application/json' \
-        --data "{\"contentDigest\":\"$DIGEST\",\"tier\":\"bwrap\",\"reason\":\"demo-seed: first-party demo grain\"}" \
+        --data "{\"contentDigest\":\"$DIGEST\",\"tier\":\"host-kernel\",\"reason\":\"demo-seed: first-party demo grain\"}" \
         "$BASE/api/admin/isolation/grant" >/dev/null; then
       note "host tier: granted to $app_id (${DIGEST:0:16}…)"
       GRANTED_DIGESTS="$GRANTED_DIGESTS $DIGEST"
@@ -290,7 +290,7 @@ EOF
     note "host tier: bouncing the agent cluster to prove the tier…"
     restart_parent_agent_cluster
     if chat_proven; then
-      note "host tier: verified — demo grains run under crun/bwrap"
+      note "host tier: verified — demo grains run under crun"
     else
       note "host tier: crun can't run on this host (hybrid cgroups?) — reverting to gVisor"
       for d in $GRANTED_DIGESTS; do
@@ -926,7 +926,7 @@ cat <<EOF
 ────────────────────────────────────────────────────────────────────
   "Mine, Ours, Everyone's" — demo world is seeded.
 
-  Tier: $([ -n "$GRANTED_DIGESTS" ] && echo "host-kernel (crun/bwrap) — granted per digest, revocable in the shell" || echo "gVisor (the fail-safe default)")
+  Tier: $([ -n "$GRANTED_DIGESTS" ] && echo "host-kernel (crun) — granted per digest, revocable in the shell" || echo "gVisor (the fail-safe default)")
 
   People
     parent   (admin from dev-setup)          $BASE/shell/

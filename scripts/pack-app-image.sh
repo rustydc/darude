@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Daemonless OCI image packer for a *glibc* app grain — the multi-binary,
 # host-runtime counterpart to scripts/pack-oci.sh (which packs a single static
-# binary `FROM scratch`). Used to convert the third-party `runtime: command`
-# grains (rustpad, memos, …) into self-contained `runtime: image` grains that no
-# longer bind the host /usr.
+# binary `FROM scratch`). This is how a third-party app that needs a glibc
+# runtime (rustpad, memos, photoprism, …) becomes a self-contained
+# `runtime: image` grain that binds no host /usr.
 #
 # It stages a rootfs from host artifacts — no registry, no Docker, no daemon, so
 # it works behind a locked-down network policy — then umoci/skopeo it into the

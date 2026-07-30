@@ -3,7 +3,7 @@
 # archive darude installs via `runtime.archive`. No Docker, no Dockerfile, no
 # daemon — just umoci (build the layout) + skopeo (write the archive). For a
 # *static* binary the result is effectively a `FROM scratch` image (rootfs =
-# the binary), so disk + launch stay ~as cheap as a bwrap binary grain.
+# the binary), so disk + launch stay about as cheap as a bare exec.
 #
 # Usage:
 #   pack-oci.sh --bin <path> --out <archive.tar> [--at <in-image-path>]

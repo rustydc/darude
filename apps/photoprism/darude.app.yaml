@@ -9,10 +9,9 @@ rights: [read, write]
 # PhotoPrism — AI-powered self-hosted photo library
 # (https://www.photoprism.app). Replaces the immich compose
 # experiment as the catalog's photos app: one Go process, SQLite
-# index, bundled CPU libtensorflow — it fits the ordinary bwrap
-# process-grain model with no container engine, no Postgres, no
-# Redis. apps/photoprism/fetch.sh downloads upstream's official
-# prebuilt package (no source build, no patches).
+# index, bundled CPU libtensorflow — no container engine, no
+# Postgres, no Redis. apps/photoprism/fetch.sh downloads upstream's
+# official prebuilt package (no source build, no patches).
 #
 # Identity (the hedgedoc "anonymous single-user grain" model): the
 # shell owns auth; photoprism runs with PHOTOPRISM_AUTH_MODE=public
@@ -20,15 +19,31 @@ rights: [read, write]
 # grain shares the library — isolation is the grain boundary, not
 # photoprism accounts.
 #
-# Networking: photoprism binds TCP 127.0.0.1:2342; start.sh brings
-# loopback up and socat-bridges http.sock <-> TCP (the wave/rustpad
-# trick). egress stays false: the only feature that dials out
-# (reverse geocoding via places.photoprism.app) is disabled in
-# start.sh, and ML inference is local CPU tensorflow.
+# Packaging: a self-contained OCI image (runtime: image), built
+# daemonlessly by fetch.sh -> scripts/pack-app-image.sh from host
+# artifacts (the photoprism binary + its glibc closure, the bundled
+# libtensorflow, the embedded assets, the capnp bridge, ffmpeg when
+# the build host has it, and a static busybox /bin/sh). It binds no
+# host /usr, so it runs under gVisor with nothing host-specific.
+# Optional feature deps the old command grain picked up from the
+# host's /usr are NOT all bundled: exiftool, darktable and
+# rawtherapee are absent, so extended metadata and RAW conversion
+# fall back to photoprism's internal decoders (see README).
+#
+# Networking: photoprism binds TCP 127.0.0.1:2342 and the manifest
+# declares `port: 2342`, so the platform runs the grain behind the
+# static ingress bridge that binds $DARUDE_HTTP_SOCKET and forwards
+# to it — no socat, no /sbin/ip (same path wave + rustpad use).
+# egress stays false: the only feature that dials out (reverse
+# geocoding via places.photoprism.app) is disabled in start.sh, and
+# ML inference is local CPU tensorflow.
 
 runtime:
-  type: command
-  command: [/bin/bash, ./start.sh]
+  type: image
+  image: "darude.local/photoprism"
+  archive: "img.tar"
+  command: ["/bin/sh", "/app/start.sh"]
+  port: 2342
 
 routes:
   - path: /
@@ -41,12 +56,13 @@ routes:
     # be held to.
     require: [write]
 
-# Match the platform's readiness gate to start.sh's own patience: it
-# waits up to 240s for photoprism to bind :2342 (SQLite migrations +
-# loading the bundled TF models), which on a cold-cache host blows well
-# past the 30s default. A missed gate is only an alert now (the
+# An honest first-boot budget: photoprism runs SQLite migrations and
+# loads the bundled TF models before it binds :2342, which on a
+# cold-cache host blows well past the 30s default. The ingress bridge
+# binds http.sock once photoprism answers, so this is the gate the
+# supervisor waits on. A missed gate is only an alert now (the
 # supervisor keeps watching a live child), but the gate should still
-# reflect an honest boot budget.
+# reflect the real boot cost.
 ready_secs: 240
 
 # photoprism.v1 capability surface: a Rust sidecar

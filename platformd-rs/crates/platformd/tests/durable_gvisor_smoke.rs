@@ -14,14 +14,16 @@
 // process that is SIGTERM'd and then re-launched by the restore, talking to
 // the platform over its real session.sock across the sandbox boundary.
 //
-// Isolation is selectable via DARUDE_SMOKE_ISOLATION: `hostkernel` (default,
-// bwrap) and `gvisor` (runsc) both pass — the grain binds the short
-// in-sandbox /darude/run/session.sock and the platform dials the host path it
-// maps to. (Keep `data_dir` short: a unix socket path is capped at ~108 bytes
-// (SUN_LEN), and the 36-char instance uuid in the dialed path eats most of it.)
+// Isolation is selectable via DARUDE_SMOKE_ISOLATION: `hostkernel` (crun) and
+// `gvisor` (runsc, default) both pass — the grain binds the short in-sandbox
+// /darude/run/session.sock and the platform dials the host path it maps to.
+// (Keep `data_dir` short: a unix socket path is capped at ~108 bytes (SUN_LEN),
+// and the 36-char instance uuid in the dialed path eats most of it.)
 //
-// Gated on DARUDE_SMOKE_GRAIN=1 so a normal `cargo test` run skips it (it
-// needs bwrap/runsc + spawns real processes).
+// Gated on DARUDE_SMOKE_GRAIN=1 so a normal `cargo test` run skips it (it needs
+// runsc/crun + skopeo + umoci and spawns real processes). The grain ships the
+// way every grain does: a static-musl binary packed `FROM scratch` by
+// scripts/pack-oci.sh into the archive the manifest references.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -35,9 +37,9 @@ use darude_platformd_lib::snapshot::SupervisorSnapshot;
 use darude_platformd_lib::supervisor::{InstanceStatus, Supervisor};
 
 /// The isolation tier to launch the grain under (DARUDE_SMOKE_ISOLATION,
-/// default `hostkernel` = bwrap).
+/// default `gvisor` = runsc; `hostkernel` selects crun).
 fn smoke_isolation() -> String {
-    std::env::var("DARUDE_SMOKE_ISOLATION").unwrap_or_else(|_| "hostkernel".into())
+    std::env::var("DARUDE_SMOKE_ISOLATION").unwrap_or_else(|_| "gvisor".into())
 }
 
 /// Run only when explicitly asked. For a gVisor run, also require runsc.
@@ -45,6 +47,18 @@ fn should_run() -> bool {
     if std::env::var("DARUDE_SMOKE_GRAIN").as_deref() != Ok("1") {
         eprintln!("durable_gvisor_smoke: set DARUDE_SMOKE_GRAIN=1 to run; skipping");
         return false;
+    }
+    // Packing the grain image needs the daemonless OCI toolchain.
+    for tool in ["skopeo", "umoci"] {
+        let ok = std::process::Command::new(tool)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("durable_gvisor_smoke: {tool} not found; skipping");
+            return false;
+        }
     }
     if smoke_isolation() == "gvisor" {
         let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
@@ -146,38 +160,47 @@ fn durable_gvisor_smoke() {
         ));
         supervisor.install_requires_resolver();
 
-        // The grain binary, as a {{workspace}}-relative command (cargo built
-        // it as a sibling bin; CARGO_BIN_EXE gives the exact debug/release path).
+        // The grain binary (cargo built it as a sibling bin; CARGO_BIN_EXE
+        // gives the exact debug/release path), packed into a `FROM scratch`
+        // OCI archive — the same packaging every grain uses.
         let bin = PathBuf::from(env!("CARGO_BIN_EXE_durable-smoke-grain"));
-        let rel = bin
-            .strip_prefix(&ws)
-            .expect("grain bin under workspace root")
-            .to_string_lossy()
-            .into_owned();
-        let command = format!("{}{}", "{{workspace}}/", rel);
 
-        // Minimal flat manifest: a single command grain, hibernating after 1s
-        // idle, serving restorable.v1 from its factory. install_app requires a
-        // command grain's dir to live inside the workspace (its binary/files
-        // resolve relative to it), so stage it under the workspace target dir.
+        // Minimal flat manifest: a single image grain, hibernating after 1s
+        // idle, serving restorable.v1 from its factory. install_app resolves
+        // `archive:` relative to the app dir, so stage both under the
+        // workspace target dir.
         let app_dir = ws
             .join("platformd-rs")
             .join("target")
             .join(format!("gsmoke-app-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&app_dir).unwrap();
-        let manifest = format!(
-            "id: durable-smoke\n\
+        let pack = std::process::Command::new("bash")
+            .arg(ws.join("scripts/pack-oci.sh"))
+            .arg("--bin").arg(&bin)
+            .arg("--at").arg("/durable-smoke-grain")
+            .arg("--name").arg("darude.local/durable-smoke")
+            .arg("--out").arg(app_dir.join("img.tar"))
+            .output()
+            .expect("run pack-oci.sh");
+        assert!(
+            pack.status.success(),
+            "pack-oci.sh failed: {}",
+            String::from_utf8_lossy(&pack.stderr)
+        );
+        let manifest = "id: durable-smoke\n\
              name: Durable Smoke\n\
              version: 0.1.0\n\
              hidden: true\n\
              runtime:\n  \
-               type: command\n  \
-               command: [\"{command}\"]\n\
+               type: image\n  \
+               image: darude.local/durable-smoke\n  \
+               archive: img.tar\n  \
+               command: [\"/durable-smoke-grain\"]\n\
              hibernate:\n  \
                idle_secs: 1\n\
              permissions:\n  \
                - owner\n"
-        );
+            .to_string();
         std::fs::write(app_dir.join("darude.app.yaml"), manifest).unwrap();
 
         let pkg = install::install_app(&db, &ws, &app_dir).expect("install");

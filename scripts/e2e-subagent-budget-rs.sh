@@ -51,9 +51,7 @@ stage() { # <src> <dst-name>
 }
 stage platformd-rs/crates/apps/llm-enforcer/img.tar enforcer.tar
 stage platformd-rs/crates/apps/agent/chat.tar chat.tar
-
-# The fixture runs llm-fake from the host build; reap strays too.
-E2E_KILL_EXTRA="release/llm-fake"
+stage platformd-rs/crates/apps/llm-fake/img.tar fake.tar
 e2e_reset "$COOKIES"
 start_platformd
 e2e_setup_admin "$COOKIES"

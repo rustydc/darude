@@ -13,8 +13,10 @@ hidden: true
 # reaches the open web only through this mediated, audited cap.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/web-fetch"]
+  type: image
+  image: "darude.local/web-fetch"
+  archive: "img.tar"
+  command: ["/web-fetch"]
 
 api: web.fetch.v1
 

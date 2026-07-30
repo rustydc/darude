@@ -25,7 +25,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # First-party chat/agent grains are image-packaged (runtime: image),
-# which run under crun/runsc, not bwrap. Default this run to the gVisor
+# which run under runsc or crun. Default this run to the gVisor
 # tier (the path proven in CI) so the imaged catalog launches; override
 # DARUDE_DEFAULT_ISOLATION to exercise the host-kernel crun path.
 export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"

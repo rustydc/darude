@@ -1,255 +1,12 @@
-// bubblewrap argv builder — Rust port of packages/platformd/src/sandbox.ts.
+// OCI sandbox spec builder for grain launches.
 //
-// Single function `build_bwrap_argv(spec) -> Vec<String>`. Same flags,
-// same egress→netns mapping, same /usr bind + symlink dance. The TS
-// file is the canonical reference; keep this file in lockstep.
+// Every grain ships as an OCI image (`runtime: image`) and runs as an OCI
+// bundle — `runsc` on the gVisor tier, `crun` on the admin-granted host-kernel
+// tier. This crate builds the `config.json` both launchers consume and the
+// runsc global flags that realize the isolation model. See
+// docs/isolation-tiers.md.
 
 use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone)]
-pub struct SandboxSpec {
-    pub command: Vec<String>,
-    pub workspace_root: PathBuf,
-    pub app_dir: String, // relative to workspace
-    pub state_dir: PathBuf,
-    pub run_dir: PathBuf,
-    /// Does the grain have any outbound network authority? Controls
-    /// whether host TLS roots / resolver config are bind-mounted in.
-    /// Independent of `unshare_net`: a proxied-egress grain has
-    /// `egress: true` AND `unshare_net: true` — it reaches the network
-    /// only through the platform forward proxy on its bind-mounted UDS,
-    /// from inside an otherwise-empty network namespace.
-    pub egress: bool,
-    /// Put the grain in a fresh, empty network namespace (lo only, no
-    /// route out). The supervisor sets this for every grain — compose
-    /// included: rootless podman runs inside the empty netns and
-    /// slirp4netns does container networking in userspace against it,
-    /// so container traffic is confined exactly like the grain's own.
-    /// A no-egress grain and a proxied-egress grain are identical at
-    /// the bwrap layer — both empty — the difference is purely whether
-    /// platformd runs a proxy and injects the bridge. (The field stays
-    /// so tests can pin both shapes; nothing sets it false in
-    /// production anymore.)
-    pub unshare_net: bool,
-    pub env: Vec<(String, String)>,
-    pub extra_readonly_binds: Vec<PathBuf>,
-    /// Compose grains run podman-compose inside the sandbox. When set,
-    /// expose the container config (/etc/containers — policy.json +
-    /// registries.conf) and the cgroup hierarchy podman needs to detect
-    /// cgroup mode. Both read-only: the grain never writes host config
-    /// or host cgroups. Storage/runroot are relocated into the writable
-    /// /darude dirs by the compose-runner (see its storage.conf), so no
-    /// host container store is exposed.
-    pub compose: bool,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum SandboxError {
-    #[error("sandbox: empty command")]
-    EmptyCommand,
-    #[error("sandbox: cannot resolve command binary {0:?} on host PATH")]
-    UnresolvedBinary(String),
-}
-
-pub fn build_bwrap_argv(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError> {
-    if spec.command.is_empty() {
-        return Err(SandboxError::EmptyCommand);
-    }
-    let mut args: Vec<String> = Vec::new();
-    let mut push = |v: &str| args.push(v.to_string());
-
-    push("--die-with-parent");
-    push("--new-session");
-    // Compose grains nest bwrap inside `podman unshare`, which already
-    // owns a range-mapped rootless user namespace (so multi-uid
-    // containers work). bwrap must NOT create its own user namespace —
-    // a nested userns is single-uid and would break podman's rootless
-    // setup — so we skip --unshare-user/--uid/--gid for them and rely
-    // on the outer podman userns. Process grains keep the caller→0 map:
-    // without it, on Ubuntu 24.04's 6.8 kernel the netlink layer refuses
-    // RTM_NEWLINK even with CAP_NET_ADMIN set, because the cap-check
-    // inside the netns's userns only permits the op for the userns
-    // owner-uid (0). Same trick rootless containers all use; on the host
-    // the app still runs as the calling uid, so attack surface is same.
-    if !spec.compose {
-        push("--unshare-user");
-        push("--uid");
-        push("0");
-        push("--gid");
-        push("0");
-    }
-    push("--unshare-pid");
-    push("--unshare-ipc");
-    push("--unshare-uts");
-    push("--unshare-cgroup-try");
-
-    if spec.unshare_net {
-        push("--unshare-net");
-        // CAP_NET_ADMIN inside the new userns so the grain (or the
-        // injected egress bridge, for proxied-egress grains) can bring
-        // up `lo` before anything binds 127.0.0.1. The cap is scoped to
-        // the netns we just unshared (owned by our userns), so it grants
-        // no authority over the host's networking.
-        push("--cap-add");
-        push("CAP_NET_ADMIN");
-    }
-
-    push("--ro-bind");
-    push("/usr");
-    push("/usr");
-    for (link, target) in [
-        ("usr/lib", "/lib"),
-        ("usr/lib64", "/lib64"),
-        ("usr/bin", "/bin"),
-        ("usr/sbin", "/sbin"),
-    ] {
-        push("--symlink");
-        push(link);
-        push(target);
-    }
-
-    let mut command = spec.command.clone();
-    let mut first = command[0].clone();
-    if !first.starts_with('/') {
-        let resolved =
-            resolve_from_host_path(&first).ok_or(SandboxError::UnresolvedBinary(first.clone()))?;
-        first = resolved.clone();
-        command[0] = resolved;
-    }
-    if first.starts_with('/') && !first.starts_with("/usr/") {
-        let basename = Path::new(&first)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| first.clone());
-        let bin_target = format!("/darude/bin/{basename}");
-        push("--ro-bind");
-        push(&first);
-        push(&bin_target);
-        command[0] = bin_target;
-    }
-
-    if spec.egress {
-        for p in [
-            "/etc/resolv.conf",
-            "/etc/ssl",
-            "/etc/ca-certificates",
-            "/etc/pki",
-            "/etc/hosts",
-            "/etc/nsswitch.conf",
-        ] {
-            push("--ro-bind-try");
-            push(p);
-            push(p);
-        }
-    }
-
-    for (flag, target) in [
-        ("--proc", "/proc"),
-        ("--dev", "/dev"),
-        ("--tmpfs", "/tmp"),
-        ("--tmpfs", "/run"),
-        ("--tmpfs", "/var/tmp"),
-    ] {
-        push(flag);
-        push(target);
-    }
-
-    push("--ro-bind");
-    push(&spec.workspace_root.to_string_lossy());
-    push("/darude/workspace");
-    // Compose grains bind state/run at their REAL host paths (not the
-    // /darude/* convention). podman records absolute storage/runtime
-    // paths, and `podman unshare` (outer) vs the inner podman would see
-    // different paths under a remap → "database configuration mismatch".
-    // Same path in and out keeps podman consistent. The grain only ever
-    // sees its own dir, so the leaked path name is benign.
-    let (state_target, run_target) = if spec.compose {
-        (
-            spec.state_dir.to_string_lossy().into_owned(),
-            spec.run_dir.to_string_lossy().into_owned(),
-        )
-    } else {
-        ("/darude/state".to_string(), "/darude/run".to_string())
-    };
-    push("--bind");
-    push(&spec.state_dir.to_string_lossy());
-    push(&state_target);
-    push("--bind");
-    push(&spec.run_dir.to_string_lossy());
-    push(&run_target);
-    push("--chdir");
-    push(&format!("/darude/workspace/{}", spec.app_dir));
-
-    for p in &spec.extra_readonly_binds {
-        if !p.starts_with("/") {
-            continue;
-        }
-        let s = p.to_string_lossy();
-        push("--ro-bind-try");
-        push(&s);
-        push(&s);
-    }
-
-    if spec.compose {
-        // podman (the compose-runner's child) reads its signature policy
-        // + registry config from /etc/containers and queries the cgroup
-        // hierarchy to detect cgroup mode. Read-only — the grain writes
-        // neither. (Container creation later needs a writable, delegated
-        // cgroup subtree; that's a separate step.)
-        for p in ["/etc/containers", "/sys/fs/cgroup"] {
-            push("--ro-bind-try");
-            push(p);
-            push(p);
-        }
-    }
-
-    // Compose grains skip --clearenv: `podman unshare` (the outer
-    // wrapper) exports rootless markers (_CONTAINERS_*) that the inner
-    // podman must inherit to reuse the userns instead of nesting. The
-    // supervisor gives that wrapper a clean env, and the --setenv lines
-    // below still pin the grain's own vars, so nothing host-side leaks.
-    if !spec.compose {
-        push("--clearenv");
-    }
-    let mut have_path = false;
-    let mut have_home = false;
-    let mut have_node_path = false;
-    for (k, v) in &spec.env {
-        push("--setenv");
-        push(k);
-        push(v);
-        match k.as_str() {
-            "PATH" => have_path = true,
-            "HOME" => have_home = true,
-            "NODE_PATH" => have_node_path = true,
-            _ => {}
-        }
-    }
-    if !have_path {
-        push("--setenv");
-        push("PATH");
-        push("/darude/bin:/usr/bin:/bin");
-    }
-    if !have_home {
-        push("--setenv");
-        push("HOME");
-        push("/darude/state");
-    }
-    if !have_node_path {
-        push("--setenv");
-        push("NODE_PATH");
-        push(&format!(
-            "/darude/workspace/node_modules:/darude/workspace/{}/node_modules",
-            spec.app_dir
-        ));
-    }
-
-    push("--");
-    for c in &command {
-        args.push(c.clone());
-    }
-    Ok(args)
-}
 
 /// Resolve a bare command name (e.g. `java`, `node`) to an absolute host
 /// path via `$PATH`, canonicalizing symlinks (so `/usr/bin/java` →
@@ -276,28 +33,25 @@ pub fn resolve_from_host_path(name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// gVisor / runsc launcher (the untrusted-grain isolation tier).
+// The OCI bundle both launchers run.
 //
-// bwrap shares the host kernel; for untrusted, third-party grains we run
-// under gVisor/runsc, an intercepting userspace kernel. runsc is an OCI
-// runtime: it runs a bundle (config.json + a rootfs), not a bare argv. So
-// the analogue of `build_bwrap_argv` here is `build_oci_config`, which emits
-// the config.json. The grain ABI is identical across tiers — same
-// `/darude/run/session.sock` listener, same bootstrap — so the supervisor
-// maps the same grain facts onto either launcher.
+// A grain is one OCI image. `runsc` (gVisor — an intercepting userspace
+// kernel, the fail-safe default) and `crun` (the host kernel, admin-granted)
+// are both OCI runtimes: they run a bundle (config.json + a rootfs), not a
+// bare argv, so one `build_oci_config` serves both. The grain ABI is identical
+// across tiers — same `/darude/run/session.sock` listener, same bootstrap — so
+// the supervisor maps the same grain facts onto either launcher.
 //
-// The shape mirrors a grain's bwrap view: a readonly rootfs (the grain
-// binary + its libs, staged), the state/run dirs bind-mounted writable
-// (the run dir is where `session.sock` lands), no network (the empty-netns
-// analogue — proxied egress rides the bind-mounted proxy UDS in that run dir,
-// reached via `--host-uds`, exactly like a process grain), and OCI resource
-// limits (load-bearing once grains are hostile). Proven end-to-end in
-// spikes/gvisor-bootstrap.
+// The shape: the image's rootfs (writable via a runsc overlay or a crun
+// reflink clone), the state/run dirs bind-mounted writable (the run dir is
+// where `session.sock` lands), no network (proxied egress rides the
+// bind-mounted proxy UDS in that run dir, reached via `--host-uds`), and OCI
+// resource limits (load-bearing once grains are hostile).
 // ---------------------------------------------------------------------------
 
-/// One bind mount in the grain's OCI sandbox (the writable state/run dirs —
-/// the run dir also carries the egress-proxy UDS — and the readonly /usr,
-/// workspace, grain binary, and cert binds).
+/// One bind mount in the grain's OCI sandbox: the writable state/run dirs
+/// (the run dir also carries the egress-proxy UDS) and the readonly
+/// egress-bridge bind.
 #[derive(Debug, Clone)]
 pub struct OciBind {
     pub source: PathBuf,
@@ -318,23 +72,19 @@ pub struct OciResourceLimits {
     pub cpu_period_us: Option<u64>,
 }
 
-/// Inputs to the OCI bundle for one grain — the gVisor-tier counterpart of
-/// `SandboxSpec`. Deliberately launcher-shaped (rootfs/binds/limits) rather
-/// than reusing the bwrap-shaped `SandboxSpec`; the supervisor derives one
-/// or the other from the same grain facts.
+/// Inputs to the OCI bundle for one grain. Launcher-shaped
+/// (rootfs/binds/limits); the supervisor derives one from the grain's
+/// manifest facts and hands it to whichever runtime [`resolve`] picked.
 #[derive(Debug, Clone)]
 pub struct OciGrainSpec {
-    /// Root filesystem. For a `Binary` grain this is a staged, near-empty
-    /// rootfs (merged-usr symlinks; host `/usr` arrives as a bind) and is
-    /// readonly. For an `Image` grain this is the unpacked image's own
-    /// rootfs, shared read-only across instances and made writable by a
-    /// runsc overlay rather than by mutating the shared dir — so
-    /// `root_readonly` is `false` there (the overlay backs the writes).
+    /// Root filesystem: the unpacked image's own rootfs, shared read-only
+    /// across instances and made writable by a runsc overlay (gVisor) or a
+    /// per-instance reflink clone (crun) rather than by mutating the shared
+    /// dir.
     pub rootfs: PathBuf,
-    /// Whether the OCI `root` is marked readonly. `true` for the staged
-    /// binary rootfs (writes go only to the bound state/run dirs); `false`
-    /// for an image rootfs that relies on a runsc overlay for in-image
-    /// writes (see `runsc_global_flags`' `overlay`).
+    /// Whether the OCI `root` is marked readonly. `false` for an image
+    /// rootfs that relies on a runsc overlay for in-image writes (see
+    /// `runsc_global_flags`' `overlay`).
     pub root_readonly: bool,
     /// argv inside the sandbox, e.g. `["/darude/bin/llm-fake"]`.
     pub command: Vec<String>,
@@ -498,9 +248,10 @@ pub enum TrustClass {
 impl TrustClass {
     /// Map a stored privileged-isolation grant to a trust class. Any
     /// host-kernel grant means `HostKernel` — `"host-kernel"`, or the legacy
-    /// `"bwrap"`/`"compose"` values that predate this split (those mixed the
-    /// class with the packaging; both just meant "host kernel"). Absent or
-    /// unknown means the default `Gvisor` (fail safe).
+    /// `"bwrap"`/`"compose"` values that predate the class/packaging split
+    /// (both just meant "host kernel"; they still parse so old grant rows
+    /// keep working). Absent or unknown means the default `Gvisor` (fail
+    /// safe).
     pub fn from_grant(granted: Option<&str>) -> TrustClass {
         match granted {
             Some("host-kernel") | Some("bwrap") | Some("compose") => TrustClass::HostKernel,
@@ -523,54 +274,25 @@ pub fn gvisor_default(env_value: Option<&str>) -> bool {
     )
 }
 
-/// The **packaging shape** — how a grain ships, the *author's* choice.
-/// `Binary` and `Image` are both single-container (one OCI bundle, run
-/// directly); they differ only in where the rootfs comes from (the platform
-/// stages a minimal one from a binary, or it's an image's rootfs) and take
-/// the *same* direct-bundle runtime — never the compose path. `Compose` is
-/// multi-container and genuinely needs an orchestrator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Packaging {
-    Binary,
-    Image,
-    Compose,
-}
-
-/// The concrete launcher, derived from (trust class × packaging) by
-/// [`resolve`]. Single-container packaging resolves to a direct OCI bundle
-/// (`Bwrap`/`Crun`/`Runsc`); multi-container (compose) to an orchestrated
-/// podman run.
+/// The concrete launcher, derived from the trust class by [`resolve`]. Every
+/// grain ships as one OCI image and runs as one OCI bundle, so the only axis
+/// left is which runtime executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
-    /// Direct, host-kernel, single static binary — `bwrap` exec (fast path).
-    Bwrap,
-    /// Direct, host-kernel, single OCI image rootfs — `crun` on a bundle.
+    /// Host-kernel — `crun` on the bundle (admin-granted, ~bwrap speed).
     Crun,
-    /// Direct, gVisor, single container (binary-staged or image) — `runsc`.
+    /// gVisor — `runsc` on the bundle (the fail-safe default).
     Runsc,
-    /// Orchestrated (compose), host-kernel — `podman` with crun/runc.
-    PodmanCrun,
-    /// Orchestrated (compose), gVisor — `podman --runtime=runsc`.
-    PodmanRunsc,
 }
 
-/// Resolve the concrete runtime from the trust class (admin) and packaging
-/// (author). **Total** — every cell maps to a runtime; whether a given
-/// runtime is *wired* in the supervisor is a separate concern (the dispatch
-/// returns a clear error for unimplemented cells). Nothing an app author
-/// controls picks the trust class, and nothing the admin controls picks the
-/// packaging — the platform combines them here. Note a single `Image` routes
-/// to the direct-bundle runtime (`Crun`/`Runsc`), *never* through compose.
-pub fn resolve(class: TrustClass, packaging: Packaging) -> Runtime {
-    use Packaging::*;
-    use TrustClass::*;
-    match (class, packaging) {
-        (HostKernel, Binary) => Runtime::Bwrap,
-        (HostKernel, Image) => Runtime::Crun,
-        (HostKernel, Compose) => Runtime::PodmanCrun,
-        (Gvisor, Binary) => Runtime::Runsc,
-        (Gvisor, Image) => Runtime::Runsc,
-        (Gvisor, Compose) => Runtime::PodmanRunsc,
+/// Resolve the concrete runtime from the trust class (the admin's choice).
+/// **Total** — both classes map to a wired runtime. Nothing an app author
+/// controls picks the trust class; packaging is no longer an axis, since
+/// `runtime: image` is the only packaging the platform has.
+pub fn resolve(class: TrustClass) -> Runtime {
+    match class {
+        TrustClass::HostKernel => Runtime::Crun,
+        TrustClass::Gvisor => Runtime::Runsc,
     }
 }
 
@@ -633,131 +355,6 @@ pub fn runsc_global_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn base_spec() -> SandboxSpec {
-        SandboxSpec {
-            command: vec!["/usr/bin/echo".into(), "hi".into()],
-            workspace_root: PathBuf::from("/ws"),
-            app_dir: "apps/test".into(),
-            state_dir: PathBuf::from("/state"),
-            run_dir: PathBuf::from("/run"),
-            egress: false,
-            unshare_net: true,
-            env: vec![("FOO".into(), "bar".into())],
-            extra_readonly_binds: vec![],
-            compose: false,
-        }
-    }
-
-    #[test]
-    fn compose_skips_userns_and_clearenv() {
-        // Compose grains nest under `podman unshare`, so bwrap must not
-        // create its own userns or wipe podman's rootless markers.
-        let base = build_bwrap_argv(&base_spec()).unwrap().join(" ");
-        assert!(base.contains("--unshare-user"));
-        assert!(base.contains("--clearenv"));
-        let mut s = base_spec();
-        s.compose = true;
-        let joined = build_bwrap_argv(&s).unwrap().join(" ");
-        assert!(!joined.contains("--unshare-user"));
-        assert!(!joined.contains("--clearenv"));
-        // Mount/pid confinement is still in place.
-        assert!(joined.contains("--unshare-pid"));
-        assert!(joined.contains("--setenv HOME /darude/state"));
-    }
-
-    #[test]
-    fn compose_binds_containers_and_cgroup_only_when_set() {
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        assert!(!argv.join(" ").contains("/sys/fs/cgroup"));
-        let mut s = base_spec();
-        s.compose = true;
-        let joined = build_bwrap_argv(&s).unwrap().join(" ");
-        assert!(joined.contains("--ro-bind-try /etc/containers /etc/containers"));
-        assert!(joined.contains("--ro-bind-try /sys/fs/cgroup /sys/fs/cgroup"));
-    }
-
-    #[test]
-    fn unshares_net_when_requested() {
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        assert!(argv.iter().any(|a| a == "--unshare-net"));
-    }
-
-    #[test]
-    fn proxied_egress_still_unshares_net() {
-        // A proxied-egress grain has egress=true but is still in an
-        // empty netns (unshare_net=true); it reaches out only via the
-        // platform proxy on its bind-mounted UDS.
-        let mut s = base_spec();
-        s.egress = true;
-        s.unshare_net = true;
-        let argv = build_bwrap_argv(&s).unwrap();
-        assert!(argv.iter().any(|a| a == "--unshare-net"));
-    }
-
-    #[test]
-    fn compose_egress_is_proxied_not_host() {
-        // A compose grain with egress is confined like any proxied
-        // grain: empty netns (+ CAP_NET_ADMIN so the injected bridge
-        // can bring `lo` up), TLS roots bound for the tools that
-        // verify through the proxy's CONNECT tunnel — and NO userns
-        // of bwrap's own (podman unshare owns it).
-        let mut s = base_spec();
-        s.compose = true;
-        s.egress = true;
-        s.unshare_net = true;
-        let joined = build_bwrap_argv(&s).unwrap().join(" ");
-        assert!(joined.contains("--unshare-net"));
-        assert!(joined.contains("--cap-add CAP_NET_ADMIN"));
-        assert!(joined.contains("--ro-bind-try /etc/ssl /etc/ssl"));
-        assert!(!joined.contains("--unshare-user"));
-    }
-
-    #[test]
-    fn binds_workspace_state_run() {
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        let joined = argv.join(" ");
-        assert!(joined.contains("--ro-bind /ws /darude/workspace"));
-        assert!(joined.contains("--bind /state /darude/state"));
-        assert!(joined.contains("--bind /run /darude/run"));
-    }
-
-    #[test]
-    fn maps_to_root_in_userns() {
-        // bwrap defaults map calling uid → calling uid. We always map
-        // to 0 so the kernel's userns-owner cap check passes for
-        // operations on resources owned by the new userns (notably
-        // `ip link set lo up` after --unshare-net).
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        let joined = argv.join(" ");
-        assert!(joined.contains("--unshare-user"));
-        assert!(joined.contains("--uid 0"));
-        assert!(joined.contains("--gid 0"));
-    }
-
-    #[test]
-    fn grants_net_admin_only_when_unsharing_net() {
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        assert!(argv.iter().any(|a| a == "CAP_NET_ADMIN"));
-
-        let mut s = base_spec();
-        s.egress = true;
-        s.unshare_net = false;
-        let argv = build_bwrap_argv(&s).unwrap();
-        assert!(!argv.iter().any(|a| a == "CAP_NET_ADMIN"));
-    }
-
-    #[test]
-    fn clears_env_and_sets_defaults() {
-        let argv = build_bwrap_argv(&base_spec()).unwrap();
-        assert!(argv.iter().any(|a| a == "--clearenv"));
-        let joined = argv.join(" ");
-        assert!(joined.contains("--setenv FOO bar"));
-        assert!(joined.contains("--setenv PATH /darude/bin:/usr/bin:/bin"));
-        assert!(joined.contains("--setenv HOME /darude/state"));
-    }
-
-    // ---- gVisor / OCI bundle ------------------------------------------
 
     fn base_oci() -> OciGrainSpec {
         OciGrainSpec {
@@ -897,27 +494,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_single_container_takes_direct_bundle() {
-        use Packaging::*;
+    fn resolve_is_total_over_trust_classes() {
         use TrustClass::*;
-        // Host-kernel: binary → bwrap fast path; a single image → crun on a
-        // bundle (NOT compose).
-        assert_eq!(resolve(HostKernel, Binary), Runtime::Bwrap);
-        assert_eq!(resolve(HostKernel, Image), Runtime::Crun);
-        // gVisor: binary and image both → runsc (same direct-bundle runtime,
-        // different rootfs source).
-        assert_eq!(resolve(Gvisor, Binary), Runtime::Runsc);
-        assert_eq!(resolve(Gvisor, Image), Runtime::Runsc);
-    }
-
-    #[test]
-    fn resolve_compose_is_orchestrated() {
-        use Packaging::Compose;
-        use TrustClass::*;
-        assert_eq!(resolve(HostKernel, Compose), Runtime::PodmanCrun);
-        // Ungranted/default compose resolves to podman --runtime=runsc — the
-        // intended gVisor-compose runtime (wiring is the supervisor's concern).
-        assert_eq!(resolve(Gvisor, Compose), Runtime::PodmanRunsc);
+        // The only axis left: the admin's trust class. Both cells are wired.
+        assert_eq!(resolve(HostKernel), Runtime::Crun);
+        assert_eq!(resolve(Gvisor), Runtime::Runsc);
     }
 
     #[test]

@@ -85,12 +85,11 @@ pub fn app_dir_for_package(db: &Db, package_id: &str) -> Result<PathBuf> {
 /// Install an app dir that lives **outside** the workspace — the path an
 /// uploaded package takes (it's extracted into the platform's data dir, which
 /// the control plane owns and can write, unlike the possibly read-only
-/// workspace). Restricted to self-contained **image** packages: a `command` or
-/// `compose` grain resolves binaries/files relative to the workspace, so it
-/// only makes sense in-tree; an image carries its own rootfs and is
-/// location-independent. The image archive (and everything else) still
-/// resolves relative to this app dir, and the digest pin is still verified at
-/// launch — so installing from outside the workspace loses no integrity.
+/// workspace). Every package is location-independent now that `runtime: image`
+/// is the only packaging: the image carries its own rootfs, and its archive
+/// (like everything else) resolves relative to this app dir, with the digest
+/// pin still verified at launch — so installing from outside the workspace
+/// loses no integrity.
 pub fn install_app_external(
     db: &Db,
     workspace_root: &Path,
@@ -120,19 +119,6 @@ fn install_app_inner(
     let raw = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     let manifest = parse_manifest(&raw)?;
-    // An out-of-workspace package must be self-contained: every grain is an
-    // image (no workspace-relative binary/compose file to resolve).
-    if allow_external {
-        for g in &manifest.grains {
-            if !matches!(g.runtime, crate::manifest::RuntimeSpec::Image { .. }) {
-                return Err(anyhow!(
-                    "uploaded package grain `{}` must use `runtime: image` \
-                     (command/compose grains install from the workspace)",
-                    g.id
-                ));
-            }
-        }
-    }
     let package_id = Uuid::new_v4().to_string();
     let manifest_json = serde_json::to_string(&serde_json::json!({
         "id": manifest.id,
@@ -799,17 +785,17 @@ default_grain: chat
 grains:
   - id: provider
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     api: llm.chat.v1
   - id: enforcer
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     api: llm.chat.v1
     requires:
       llm: { interface: llm.chat.v1, from: provider }
   - id: chat
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     routes: [{ path: /, type: http }]
     requires:
       llm: { interface: llm.chat.v1, from: enforcer }
@@ -909,11 +895,11 @@ default_grain: consumer
 grains:
   - id: consumer
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     requires:
       llm: { interface: llm.chat.v1, from: template-provider }
   - id: template-provider
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     api: llm.chat.v1
 "#,
         )
@@ -938,37 +924,17 @@ grains:
     }
 
     #[test]
-    fn external_install_requires_image_grains() {
-        // A package installed from outside the workspace (the upload path) must
-        // be self-contained: a `command` grain is rejected, an `image` grain
-        // is accepted — even though the dir isn't under the workspace.
+    fn external_install_accepts_out_of_workspace_image() {
+        // A package installed from outside the workspace (the upload path) is
+        // location-independent: the image carries its own rootfs and the
+        // archive resolves relative to the app dir, so nothing needs the
+        // workspace. install_app (non-external) still refuses it.
         let ws = std::env::temp_dir().join(format!("darude-ws-{}", Uuid::new_v4()));
         let pkgdir = std::env::temp_dir().join(format!("darude-ext-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&pkgdir).unwrap();
         let db = Db::memory().unwrap();
 
-        // command grain → rejected as external.
-        std::fs::write(
-            pkgdir.join("darude.app.yaml"),
-            r#"
-id: ext-cmd
-name: ext
-version: 0.0.0
-grains:
-  - id: app
-    auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
-"#,
-        )
-        .unwrap();
-        let err = match install_app_external(&db, &ws, &pkgdir) {
-            Ok(_) => panic!("command grain should be rejected as external"),
-            Err(e) => e,
-        };
-        assert!(err.to_string().contains("runtime: image"), "got: {err}");
-
-        // image grain → accepted, even though pkgdir is outside ws.
         std::fs::write(
             pkgdir.join("darude.app.yaml"),
             r#"
@@ -985,10 +951,14 @@ grains:
 "#,
         )
         .unwrap();
-        let pkg = install_app_external(&db, &ws, &pkgdir).unwrap();
+        let pkg = install_app_external(&db, &ws, &pkgdir).expect("external image install");
         assert_eq!(pkg.manifest.id, "ext-img");
-        // And the plain (in-workspace) installer still refuses it.
-        assert!(install_app(&db, &ws, &pkgdir).is_err());
+        // The in-workspace entry point still enforces containment.
+        let err = match install_app(&db, &ws, &pkgdir) {
+            Ok(_) => panic!("install_app should refuse a dir outside the workspace"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not inside workspace"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&pkgdir);

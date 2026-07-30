@@ -21,8 +21,10 @@ hidden: true
 # `control`), so the monitor never holds control authority.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/workspace-monitor"]
+  type: image
+  image: "darude.local/workspace-monitor"
+  archive: "img.tar"
+  command: ["/workspace-monitor"]
 
 routes:
   - path: /

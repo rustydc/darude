@@ -208,41 +208,16 @@ pub struct HibernatePolicy {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum RuntimeSpec {
-    Command {
-        command: Vec<String>,
-        #[serde(default)]
-        binds: Vec<String>,
-    },
-    /// A docker-compose / podman-compose project run as a single
-    /// grain. The platform's `compose-runner` binary is the actual
-    /// process: it brings the project up (rootless), proxies
-    /// http.sock to the `ingress` service, and tears the project
-    /// down on SIGTERM. From darude's side it's one grain — one
-    /// lifecycle, one HTTP face, one egress policy, one state dir
-    /// (the compose volumes bind under it). Intra-project
-    /// networking is compose's job, not the broker's.
-    Compose {
-        /// Compose file path, relative to the app dir.
-        file: String,
-        /// Which compose service + container port to expose as the
-        /// grain's HTTP ingress.
-        ingress: ComposeIngress,
-        #[serde(default)]
-        binds: Vec<String>,
-    },
-    /// A single OCI image run directly as one grain (never compose). The
-    /// image *is* the rootfs — it carries its own `/usr` + toolchain — so
-    /// nothing of the host filesystem is bound in (unlike a `Command`
-    /// grain, which binds host `/usr`). This is the packaging shape for a
-    /// heavy, self-contained app that needs its own environment (e.g. a
-    /// coding agent with git + compilers + language servers baked in).
-    /// Resolves to the direct-bundle runtime (`Runsc` under gVisor, the
-    /// fail-safe default), never the compose path — see
-    /// `docs/isolation-tiers.md`. A foreign app that serves HTTP on a TCP
-    /// port (rather than binding `$DARUDE_HTTP_SOCKET` itself) declares that
-    /// port in `port`; the platform runs the grain under a bridge that binds
-    /// `$DARUDE_HTTP_SOCKET` and forwards to it (the ingress contract every
-    /// grain meets, supplied for the image).
+    /// A single OCI image run directly as one grain — the only packaging the
+    /// platform has. The image *is* the rootfs: it carries its own `/usr` +
+    /// toolchain, so nothing of the host filesystem is bound in and a grain
+    /// has no host coupling to go wrong under gVisor. Resolves to `Runsc`
+    /// under the fail-safe default trust class, `Crun` under an admin
+    /// host-kernel grant — see `docs/isolation-tiers.md`. A foreign app that
+    /// serves HTTP on a TCP port (rather than binding `$DARUDE_HTTP_SOCKET`
+    /// itself) declares that port in `port`; the platform runs the grain under
+    /// a bridge that binds `$DARUDE_HTTP_SOCKET` and forwards to it (the
+    /// ingress contract every grain meets, supplied for the image).
     Image {
         /// OCI image reference, **digest-pinned** (`repo@sha256:…`). The
         /// digest is the cache key, the integrity target (the staged image's
@@ -263,8 +238,6 @@ pub enum RuntimeSpec {
         /// not yet read the image config's CMD/Entrypoint, so the manifest
         /// states it explicitly.
         command: Vec<String>,
-        #[serde(default)]
-        binds: Vec<String>,
         /// TCP port the app serves HTTP on inside the image. When the grain
         /// declares http routes, the platform bridges `$DARUDE_HTTP_SOCKET`
         /// to `127.0.0.1:<port>`. Required iff the grain has http routes.
@@ -273,43 +246,27 @@ pub enum RuntimeSpec {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ComposeIngress {
-    pub service: String,
-    pub port: u16,
-}
-
 impl RuntimeSpec {
-    pub fn binds(&self) -> &[String] {
-        match self {
-            RuntimeSpec::Command { binds, .. } => binds,
-            RuntimeSpec::Compose { binds, .. } => binds,
-            RuntimeSpec::Image { binds, .. } => binds,
-        }
-    }
-
-    /// The app's internal HTTP port for an `Image` grain, else `None`.
+    /// The app's internal HTTP port, when it serves HTTP on TCP rather than
+    /// binding `$DARUDE_HTTP_SOCKET` itself.
     pub fn image_port(&self) -> Option<u16> {
         match self {
             RuntimeSpec::Image { port, .. } => *port,
-            _ => None,
         }
     }
 
-    /// The OCI image reference for an `Image` grain, else `None`.
-    pub fn image(&self) -> Option<&str> {
+    /// The grain's OCI image reference.
+    pub fn image(&self) -> &str {
         match self {
-            RuntimeSpec::Image { image, .. } => Some(image),
-            _ => None,
+            RuntimeSpec::Image { image, .. } => image,
         }
     }
 
-    /// The local image-archive source (path relative to the app dir) for an
-    /// `Image` grain, else `None`.
+    /// The local image-archive source (path relative to the app dir), when the
+    /// app ships its bytes rather than relying on a registry pull.
     pub fn image_archive(&self) -> Option<&str> {
         match self {
             RuntimeSpec::Image { archive, .. } => archive.as_deref(),
-            _ => None,
         }
     }
 }
@@ -821,23 +778,9 @@ pub fn grain_has_http(g: &GrainConfig) -> bool {
 
 pub fn grain_command(g: &GrainConfig) -> Vec<String> {
     match &g.runtime {
-        RuntimeSpec::Command { command, .. } => command.clone(),
-        // Compose grains run the platform's compose-runner, which
-        // orchestrates the project and bridges http.sock. The
-        // {{workspace}} placeholder is substituted by the supervisor
-        // (same as the Rust apps' command paths).
-        RuntimeSpec::Compose { file, ingress, .. } => vec![
-            "{{workspace}}/platformd-rs/target/release/compose-runner".to_string(),
-            "--file".to_string(),
-            file.clone(),
-            "--ingress-service".to_string(),
-            ingress.service.clone(),
-            "--ingress-port".to_string(),
-            ingress.port.to_string(),
-        ],
-        // Image grains run their declared argv *inside the image* — no
-        // host-path resolution, no {{workspace}} (the binary lives in the
-        // image, not the workspace).
+        // Grains run their declared argv *inside the image* — no host-path
+        // resolution, no {{workspace}} (the binary lives in the image, not
+        // the workspace).
         RuntimeSpec::Image { command, .. } => command.clone(),
     }
 }
@@ -931,8 +874,9 @@ id: basic-chat
 name: Basic Chat
 version: 0.1.0
 runtime:
-  type: command
-  command: ["{{workspace}}/apps/basic-chat/dist/server"]
+  type: image
+  image: "darude.local/basic-chat"
+  command: ["/basic-chat"]
 routes:
   - path: /
     type: http
@@ -950,10 +894,10 @@ requires:
         assert_eq!(g.id, DEFAULT_GRAIN_ID);
         assert!(g.auto_start);
         match &g.runtime {
-            RuntimeSpec::Command { command, .. } => {
-                assert_eq!(command, &["{{workspace}}/apps/basic-chat/dist/server"]);
+            RuntimeSpec::Image { command, image, .. } => {
+                assert_eq!(command, &["/basic-chat"]);
+                assert_eq!(image, "darude.local/basic-chat");
             }
-            _ => panic!("expected command"),
         }
         assert!(grain_has_http(g));
         assert!(grain_needs_rpc(g));
@@ -974,7 +918,7 @@ requires:
         // the dialog offers and the handshake/header carry.
         let m = parse(
             "id: forgejo\nname: Forgejo\nversion: '0'\n\
-             runtime: { type: command, command: [/bin/true] }\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              rights: [read, write]\n\
              api: forgejo.v1\n",
         )
@@ -992,7 +936,7 @@ requires:
         // but re-added by grain_owner_roles for the owner session.
         let m = parse(
             "id: x\nname: X\nversion: '0'\n\
-             runtime: { type: command, command: [/bin/true] }\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              rights: [owner, edit, view]\n",
         )
         .unwrap();
@@ -1007,7 +951,7 @@ requires:
         // shareable roles — the dialog shows "no shareable roles".
         let m = parse(
             "id: x\nname: X\nversion: '0'\n\
-             runtime: { type: command, command: [/bin/true] }\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              api: llm.chat.v1\n",
         )
         .unwrap();
@@ -1022,7 +966,7 @@ requires:
 id: foo
 name: Foo
 version: 0.1.0
-runtime: { type: command, command: ["/bin/true"] }
+runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
 requires:
   net:
     egress: true
@@ -1040,7 +984,7 @@ requires:
 id: foo
 name: Foo
 version: 0.1.0
-runtime: { type: command, command: ["/bin/true"] }
+runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
 requires:
   net:
     egress: [api.openai.com, "*.anthropic.com"]
@@ -1058,7 +1002,7 @@ requires:
 id: foo
 name: Foo
 version: 0.1.0
-runtime: { type: command, command: ["/bin/true"] }
+runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
 requires:
   net:
     egress: []
@@ -1078,11 +1022,11 @@ default_grain: chat
 grains:
   - id: provider
     auto_start: true
-    runtime: { type: command, command: ["./provider"] }
+    runtime: { type: image, image: darude.local/t, command: ["./provider"] }
     api: llm.chat.v1
   - id: enforcer
     auto_start: true
-    runtime: { type: command, command: ["./enforcer"] }
+    runtime: { type: image, image: darude.local/t, command: ["./enforcer"] }
     api: llm.chat.v1
     requires:
       llm:
@@ -1090,7 +1034,7 @@ grains:
         from: provider
   - id: chat
     auto_start: true
-    runtime: { type: command, command: ["./chat"] }
+    runtime: { type: image, image: darude.local/t, command: ["./chat"] }
     routes:
       - { path: /, type: http }
     requires:
@@ -1123,15 +1067,15 @@ default_grain: router
 grains:
   - id: a
     auto_start: true
-    runtime: { type: command, command: ["./a"] }
+    runtime: { type: image, image: darude.local/t, command: ["./a"] }
     api: llm.chat.v1
   - id: b
     auto_start: true
-    runtime: { type: command, command: ["./b"] }
+    runtime: { type: image, image: darude.local/t, command: ["./b"] }
     api: llm.chat.v1
   - id: router
     auto_start: true
-    runtime: { type: command, command: ["./router"] }
+    runtime: { type: image, image: darude.local/t, command: ["./router"] }
     requires:
       providers:
         interface: llm.chat.v1
@@ -1158,7 +1102,7 @@ grains:
 id: router
 name: Router
 version: 0.1.0
-runtime: { type: command, command: ["./router"] }
+runtime: { type: image, image: darude.local/t, command: ["./router"] }
 requires:
   providers:
     interface: llm.chat.v1
@@ -1180,7 +1124,7 @@ requires:
 id: router
 name: Router
 version: 0.1.0
-runtime: { type: command, command: ["./router"] }
+runtime: { type: image, image: darude.local/t, command: ["./router"] }
 requires:
   providers:
     interface: llm.chat.v1
@@ -1196,7 +1140,7 @@ requires:
 id: foo
 name: Foo
 version: 0.1.0
-runtime: { type: command, command: ["./foo"] }
+runtime: { type: image, image: darude.local/t, command: ["./foo"] }
 requires:
   spawners:
     interface: spawn.v1
@@ -1216,16 +1160,16 @@ default_grain: chat
 grains:
   - id: chat
     auto_start: true
-    runtime: { type: command, command: ["./chat"] }
+    runtime: { type: image, image: darude.local/t, command: ["./chat"] }
   - id: search
     auto_start: true
     offer_to: chat
-    runtime: { type: command, command: ["./search"] }
+    runtime: { type: image, image: darude.local/t, command: ["./search"] }
     api: web.search.v1
   - id: model
     auto_start: true
     offer_to: { grain: chat, slot: providers }
-    runtime: { type: command, command: ["./model"] }
+    runtime: { type: image, image: darude.local/t, command: ["./model"] }
     api: llm.chat.v1
 "#;
         let m = parse(yaml).unwrap();
@@ -1246,7 +1190,7 @@ id: reader
 name: Reader
 version: 1.0.0
 template: template
-runtime: { type: command, command: ["./start.sh"] }
+runtime: { type: image, image: darude.local/t, command: ["./start.sh"] }
 "#,
         )
         .unwrap();
@@ -1263,10 +1207,10 @@ grains:
   - id: face
     auto_start: true
     template: template
-    runtime: { type: command, command: ["./face"] }
+    runtime: { type: image, image: darude.local/t, command: ["./face"] }
   - id: db
     auto_start: true
-    runtime: { type: command, command: ["./db"] }
+    runtime: { type: image, image: darude.local/t, command: ["./db"] }
 "#,
         )
         .unwrap();
@@ -1284,11 +1228,11 @@ default_grain: launcher
 grains:
   - id: launcher
     auto_start: true
-    runtime: { type: command, command: ["./launcher"] }
+    runtime: { type: image, image: darude.local/t, command: ["./launcher"] }
     requires:
       spawner: { interface: spawn.v1 }
   - id: wave-grain
-    runtime: { type: command, command: ["./wave-grain"] }
+    runtime: { type: image, image: darude.local/t, command: ["./wave-grain"] }
     api: wave.v1
 "#;
         let m = parse(yaml).unwrap();
@@ -1310,10 +1254,10 @@ version: 1.0.0
 grains:
   - id: a
     auto_start: true
-    runtime: { type: command, command: ["./a"] }
+    runtime: { type: image, image: darude.local/t, command: ["./a"] }
   - id: b
     auto_start: true
-    runtime: { type: command, command: ["./b"] }
+    runtime: { type: image, image: darude.local/t, command: ["./b"] }
 "#;
         assert!(parse(multi).is_err());
 
@@ -1330,7 +1274,7 @@ grains:
 id: solo
 name: Solo
 version: 1.0.0
-runtime: { type: command, command: ["./solo"] }
+runtime: { type: image, image: darude.local/t, command: ["./solo"] }
 "#;
         assert_eq!(parse(flat).unwrap().default_grain_id(), DEFAULT_GRAIN_ID);
     }
@@ -1342,7 +1286,7 @@ runtime: { type: command, command: ["./solo"] }
 id: prov
 name: Provider
 version: 1.0.0
-runtime: { type: command, command: ["./prov"] }
+runtime: { type: image, image: darude.local/t, command: ["./prov"] }
 config:
   - key: key
     label: API key
@@ -1360,47 +1304,8 @@ config:
         assert_eq!(m.config[1].label, None);
         assert!(!m.config[1].secret);
         // Absent config → empty.
-        let flat = parse("id: x\nname: X\nversion: '0'\nruntime: { type: command, command: [/bin/true] }\n").unwrap();
+        let flat = parse("id: x\nname: X\nversion: '0'\nruntime: { type: image, image: darude.local/t, command: [/bin/true] }\n").unwrap();
         assert!(flat.config.is_empty());
-    }
-
-    #[test]
-    fn parses_compose_runtime() {
-        let yaml = r#"
-id: immich
-name: Immich
-version: 1.0.0
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: compose
-      file: ./docker-compose.yml
-      ingress: { service: immich-server, port: 2283 }
-    routes:
-      - { path: /, type: http }
-    requires:
-      net: { egress: true }
-"#;
-        let m = parse(yaml).unwrap();
-        let g = m.grain("app").unwrap();
-        match &g.runtime {
-            RuntimeSpec::Compose { file, ingress, .. } => {
-                assert_eq!(file, "./docker-compose.yml");
-                assert_eq!(ingress.service, "immich-server");
-                assert_eq!(ingress.port, 2283);
-            }
-            _ => panic!("expected compose runtime"),
-        }
-        assert!(grain_has_http(g));
-        assert!(grain_egress(g));
-        // Compose grains don't speak capnp.
-        assert!(!grain_needs_rpc(g));
-        // The command runs the platform's compose-runner.
-        let cmd = grain_command(g);
-        assert!(cmd[0].ends_with("compose-runner"));
-        assert!(cmd.contains(&"immich-server".to_string()));
-        assert!(cmd.contains(&"2283".to_string()));
     }
 
     #[test]
@@ -1424,18 +1329,14 @@ grains:
         let m = parse(yaml).unwrap();
         let g = m.grain("app").unwrap();
         match &g.runtime {
-            RuntimeSpec::Image { image, archive, command, port, .. } => {
+            RuntimeSpec::Image { image, archive, command, port } => {
                 assert_eq!(image, "ghcr.io/example/opencode-dev@sha256:abc123");
                 assert_eq!(archive.as_deref(), Some("img.tar"));
                 assert_eq!(command, &["opencode", "serve", "--port", "4096"]);
                 assert_eq!(*port, Some(4096));
             }
-            _ => panic!("expected image runtime"),
         }
-        assert_eq!(
-            g.runtime.image(),
-            Some("ghcr.io/example/opencode-dev@sha256:abc123")
-        );
+        assert_eq!(g.runtime.image(), "ghcr.io/example/opencode-dev@sha256:abc123");
         assert_eq!(g.runtime.image_archive(), Some("img.tar"));
         assert_eq!(g.runtime.image_port(), Some(4096));
         assert!(grain_has_http(g));
@@ -1486,9 +1387,9 @@ name: Dup
 version: 1.0.0
 grains:
   - id: a
-    runtime: { type: command, command: ["./a"] }
+    runtime: { type: image, image: darude.local/t, command: ["./a"] }
   - id: a
-    runtime: { type: command, command: ["./a2"] }
+    runtime: { type: image, image: darude.local/t, command: ["./a2"] }
 "#;
         assert!(parse(yaml).is_err());
     }
@@ -1498,7 +1399,7 @@ grains:
     /// the next platformd start.
     #[test]
     fn legacy_provides_is_rejected_with_pointer() {
-        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\nprovides:\n  - interface: wave.v1\n";
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nprovides:\n  - interface: wave.v1\n";
         let err = parse(yaml).unwrap_err().to_string();
         assert!(err.contains("`provides:` is gone") || err.contains("uses `provides:`"), "{err}");
         assert!(err.contains("api:"), "error must point at the replacement: {err}");
@@ -1508,7 +1409,7 @@ grains:
     fn api_naming_a_hook_interface_is_rejected() {
         for hook in [ACCEPT_CAP_IFACE, RESTORABLE_IFACE] {
             let yaml = format!(
-                "id: x\nname: X\nversion: \"0\"\nruntime: {{ type: command, command: [\"./x\"] }}\napi: {hook}\n"
+                "id: x\nname: X\nversion: \"0\"\nruntime: {{ type: image, image: darude.local/t, command: [\"./x\"] }}\napi: {hook}\n"
             );
             let err = parse(&yaml).unwrap_err().to_string();
             assert!(err.contains("platform mechanism"), "{err}");
@@ -1517,13 +1418,13 @@ grains:
 
     #[test]
     fn unknown_hook_key_is_a_parse_error() {
-        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\nhooks: { accept_capz: true }\n";
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nhooks: { accept_capz: true }\n";
         assert!(parse(yaml).is_err(), "typo'd hook must fail at parse");
     }
 
     #[test]
     fn hooks_map_to_exports() {
-        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: command, command: [\"./x\"] }\napi: wave.v1\nhooks: { accept_caps: true, restore: true }\n";
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\napi: wave.v1\nhooks: { accept_caps: true, restore: true }\n";
         let m = parse(yaml).unwrap();
         let g = m.primary_grain();
         assert_eq!(g.api.as_deref(), Some("wave.v1"));

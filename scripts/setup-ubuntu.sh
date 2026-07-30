@@ -4,9 +4,9 @@
 #
 # What this installs:
 #   - System packages: build toolchain, libs, sandboxing tools,
-#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (javac
-#     for collab-notes; the `jar` tool wave's fetch.sh patches the
-#     server jar with), Node.js (grist), Python 3 (grist),
+#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (the `jar`
+#     tool wave's fetch.sh patches the server jar with), Node.js (grist),
+#     Python 3 (grist),
 #     PostgreSQL (miniflux/outline's bundled datastore), Redis
 #     (outline bundles redis-server), curl / git / unzip /
 #     xxd / socat / bubblewrap / capnp / skopeo.
@@ -20,8 +20,8 @@
 #     NOT Ubuntu's `yarn` package, which is cmdtest's shell-test
 #     tool and collides on the name. If cmdtest yarn is detected
 #     we remove it first.
-#   - pnpm via corepack (used by apps/wave and apps/collab-notes
-#     for their build steps).
+#   - pnpm via corepack (apps/memos builds memos from upstream source,
+#     whose build uses pnpm).
 #
 # Doesn't touch: anything user-scoped beyond ~/.cargo, ~/.rustup,
 # corepack's per-user shims. No deps pulled into the project tree
@@ -257,8 +257,8 @@ if have node && node -e 'process.exit(parseInt(process.versions.node.split(".")[
 else
   step "Node.js 24.x (via NodeSource)"
   # Non-fatal: a restricted network policy may block deb.nodesource.com, and
-  # only the JS apps (wave, collab-notes, memos web build) need node — the
-  # core platformd-rs workspace and dev-setup don't.
+  # only the JS apps (grist, memos web build) need node — the core
+  # platformd-rs workspace and dev-setup don't.
   if curl -fsSL https://deb.nodesource.com/setup_24.x | need_sudo bash - \
      && need_sudo apt-get install -y nodejs; then
     note "node $(node --version)"
@@ -335,13 +335,13 @@ note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 step "Corepack (yarn + pnpm)"
 # Non-fatal: needs node (skipped above if NodeSource was blocked) and reaches
 # repo.yarnpkg.com / the npm registry, which a restricted network policy may
-# block. yarn/pnpm are only for the JS apps (grist, wave, collab-notes).
+# block. yarn/pnpm are only for the JS apps (grist, memos).
 if have node \
    && need_sudo corepack enable \
    && corepack prepare yarn@stable --activate \
    && corepack prepare pnpm@latest --activate; then
   # Pin to current stable versions so grist's grist-core lockfile resolves
-  # cleanly and the wave/collab-notes pnpm packages too.
+  # cleanly, and memos' upstream pnpm lockfile too.
   note "yarn: $(yarn --version)"
   note "pnpm: $(pnpm --version)"
 else
@@ -353,7 +353,7 @@ fi
 step "Done"
 note "All build deps installed. Useful next steps:"
 note "  cd platformd-rs && cargo build --release --workspace"
-note "  pnpm install                              # apps/wave + apps/collab-notes"
+note "  bash apps/wave/fetch.sh                   # build the wave grain image"
 note "  ./apps/grist/fetch.sh                     # build grist-core (slow)"
 note "  ./apps/memos/fetch.sh                     # fetch memos binary"
 note "  ./apps/photoprism/fetch.sh                # fetch photoprism package (~400 MB)"

@@ -17,8 +17,10 @@ grains:
     name: "budget-test (fake llm)"
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
+      type: image
+      image: "darude.local/llm-fake"
+      archive: "fake.tar"
+      command: ["/llm-fake"]
     rights: [complete]
     api: llm.chat.v1
 

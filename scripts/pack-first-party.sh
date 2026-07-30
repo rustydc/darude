@@ -4,24 +4,23 @@
 # a `FROM scratch` image with scripts/pack-oci.sh — daemonless, no Docker. The
 # archives are build artifacts (gitignored), produced next to each manifest.
 #
-# Not imaged (left as `runtime: command`):
-#   - code-exec: its Monty/Python sandbox doesn't build static-musl.
-#   - llm-fake, web-fetch: hidden e2e fixtures that probe the binary (/usr
-#     bind) and binary-egress (/etc/ssl bind) gVisor paths; kept as binaries so
-#     those paths stay covered. (web-fetch is still imaged *inside* the agent
-#     package, which is a separate copy.)
+# Every first-party grain is imaged: `runtime: image` is the only packaging the
+# platform has (docs/isolation-tiers.md), so there is no host-binary tier left to
+# fall back to. The two shell-based e2e fixtures get busybox images at the bottom.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T=x86_64-unknown-linux-musl
 APPS="$ROOT/platformd-rs/crates/apps"
+FIXTURES="$ROOT/scripts/fixtures"
 PACK="$ROOT/scripts/pack-oci.sh"
+PACK_APP="$ROOT/scripts/pack-app-image.sh"
 
-# Standalone single-grain apps converted to images (binary name == app dir).
+# Standalone single-grain apps (binary name == app dir).
 STANDALONE=(basic-chat web-search llm-enforcer llm-router
-            llm-openai-provider llm-anthropic-provider cap-echo)
-# web-fetch is built too — the agent package's `fetch` grain is imaged even
-# though the standalone web-fetch stays a command fixture.
-BUILD=("${STANDALONE[@]}" web-fetch)
+            llm-openai-provider llm-anthropic-provider cap-echo
+            code-exec github-bridge ha-bridge workspace-monitor
+            llm-fake web-fetch)
+BUILD=("${STANDALONE[@]}")
 
 command -v x86_64-linux-musl-gcc >/dev/null \
   || { echo "pack-first-party: need musl-tools (x86_64-linux-musl-gcc) for C deps (sqlite, ring)"; exit 1; }
@@ -42,12 +41,36 @@ pack() { # <binary> <out-archive>
 
 for b in "${STANDALONE[@]}"; do pack "$b" "$APPS/$b/img.tar"; done
 
-# The agent multi-grain package: one archive per imaged grain (code stays command).
+# The agent multi-grain package: one archive per grain.
 pack llm-openai-provider    "$APPS/agent/openai.tar"
 pack llm-anthropic-provider "$APPS/agent/anthropic.tar"
 pack llm-router             "$APPS/agent/router.tar"
 pack basic-chat             "$APPS/agent/chat.tar"
 pack web-search             "$APPS/agent/search.tar"
-pack web-fetch             "$APPS/agent/fetch.tar"
+pack web-fetch              "$APPS/agent/fetch.tar"
+pack code-exec              "$APPS/agent/code.tar"
 
-echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 6 agent grain archives"
+# apps/workspace bundles the monitor as a sibling grain (its own archive next to
+# the workspace image built by apps/workspace/build.sh).
+pack workspace-monitor      "$ROOT/apps/workspace/monitor.tar"
+
+# --- e2e fixtures ---------------------------------------------------------
+# Two fixtures are shell scripts rather than Rust binaries. They used to run
+# /bin/sh out of the host /usr bind; with the binary tier gone they carry a
+# static busybox (and, for late-ready, socat + its glibc closure) in their own
+# images.
+echo "pack-first-party: packing shell fixtures (busybox)..."
+bash "$PACK_APP" --busybox \
+  --name "darude.local/shelf-spawn-target" \
+  --out "$FIXTURES/shelf-spawn-target/img.tar" >/dev/null
+
+SOCAT="$(command -v socat || true)"
+[ -n "$SOCAT" ] || { echo "pack-first-party: late-ready fixture needs socat on the host (scripts/setup-ubuntu.sh)"; exit 1; }
+bash "$PACK_APP" --busybox \
+  --bin "$SOCAT:/usr/bin/socat" \
+  --add "$FIXTURES/late-ready/serve.sh:/app/serve.sh" \
+  --add "$FIXTURES/late-ready/respond.sh:/app/respond.sh" \
+  --name "darude.local/late-ready" \
+  --out "$FIXTURES/late-ready/img.tar" >/dev/null
+
+echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 7 agent + monitor + 2 fixture archives"

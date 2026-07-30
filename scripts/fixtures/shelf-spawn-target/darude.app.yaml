@@ -10,7 +10,9 @@ rights: [use]
 # (never seeded), so real deployments never see it.
 
 runtime:
-  type: command
+  type: image
+  image: "darude.local/shelf-spawn-target"
+  archive: "img.tar"
   command: ["/bin/sh", "-c", "exec sleep 300"]
 
 routes: []

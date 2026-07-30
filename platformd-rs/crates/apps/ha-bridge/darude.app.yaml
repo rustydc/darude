@@ -30,8 +30,10 @@ rights: [read, write]
 # config UI's connection test reports whether it does.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/ha-bridge"]
+  type: image
+  image: "darude.local/ha-bridge"
+  archive: "img.tar"
+  command: ["/ha-bridge"]
 
 routes:
   - path: /

@@ -426,16 +426,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "compose-runner"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
