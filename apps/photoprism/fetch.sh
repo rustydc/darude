@@ -64,9 +64,9 @@ fi
 # closure, the bundled libtensorflow, the embedded assets, the capnp bridge, and
 # a static busybox /bin/sh. Nothing of the host /usr is bound at runtime, which
 # is what lets the grain run under gVisor with no host coupling.
-ROOT="$(cd ../.. && pwd)"
+REPO="$(cd ../.. && pwd)"
 
-BRIDGE="$ROOT/platformd-rs/target/release/photoprism-bridge"
+BRIDGE="$REPO/platformd-rs/target/release/photoprism-bridge"
 PACK_ARGS=(
   --bin "$DIST/bin/photoprism:/app/bin/photoprism"
   --add "$DIST/lib:/app/lib"
@@ -96,7 +96,7 @@ else
   echo "photoprism: ffmpeg not on this host; packing without video transcoding." >&2
 fi
 
-bash "$ROOT/scripts/pack-app-image.sh" \
+bash "$REPO/scripts/pack-app-image.sh" \
   "${PACK_ARGS[@]}" \
   --name "darude.local/photoprism" \
   --out "img.tar" >/dev/null

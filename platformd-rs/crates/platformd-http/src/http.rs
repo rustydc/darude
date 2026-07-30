@@ -2551,7 +2551,7 @@ async fn route_api_users_post(
 // --- admin: isolation tiers (the host-kernel sandbox whitelist) --------
 //
 // Default isolation is gVisor; an admin opts a package's *content digest*
-// into a privileged host-kernel tier ('bwrap'|'compose'). See
+// into the privileged host-kernel tier. See
 // docs/isolation-tiers.md. Admin-only; keyed on digest (never name).
 
 /// GET /api/admin/isolation — packages with their digest + current grant,
@@ -2634,8 +2634,11 @@ async fn route_api_admin_isolation_grant(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    if body.tier != "bwrap" && body.tier != "compose" {
-        return err(StatusCode::BAD_REQUEST, "tier must be 'bwrap' or 'compose'");
+    // 'host-kernel' is the tier; 'bwrap'/'compose' are legacy spellings of the
+    // same thing (TrustClass::from_grant maps all three), still accepted so
+    // old scripts keep working.
+    if body.tier != "host-kernel" && body.tier != "bwrap" && body.tier != "compose" {
+        return err(StatusCode::BAD_REQUEST, "tier must be 'host-kernel'");
     }
     if body.content_digest.is_empty() {
         return err(StatusCode::BAD_REQUEST, "contentDigest required");

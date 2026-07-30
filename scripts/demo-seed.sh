@@ -470,10 +470,11 @@ PP_ID=""
 PP_PKG=$(pkg_for photoprism)
 if [ -z "$PP_PKG" ]; then
   note "SKIP PhotoPrism: not in the catalog"
-elif [ ! -x "$ROOT/apps/photoprism/dist/photoprism/bin/photoprism" ]; then
-  note "SKIP PhotoPrism: package not fetched — run apps/photoprism/fetch.sh first (~400 MB)"
-elif [ ! -x "$ROOT/platformd-rs/target/release/photoprism-bridge" ]; then
-  note "SKIP PhotoPrism: bridge missing — cd platformd-rs && cargo build --release -p darude-photoprism-bridge"
+elif [ ! -f "$ROOT/apps/photoprism/img.tar" ]; then
+  # The grain launches from the packed archive; fetch.sh downloads upstream
+  # (~400 MB) and packs it. Build photoprism-bridge first so the pack bundles
+  # the photoprism.v1 surface the seed drives.
+  note "SKIP PhotoPrism: image not packed — run apps/photoprism/fetch.sh first (~400 MB)"
 else
   PP_ID=$(instance_of_app "$COOKIES" photoprism)
   if [ -n "$PP_ID" ]; then
