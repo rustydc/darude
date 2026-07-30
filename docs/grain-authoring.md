@@ -54,7 +54,7 @@ Two grain shapes in practice:
   `fetch.sh` into an OCI `img.tar` (`scripts/pack-app-image.sh`,
   daemonless skopeo+umoci). Copy the nearest existing port: memos
   (patched Go app), mealie (unpatched, sso shim), grist (native
-  forward-auth), photoprism (`runtime: command`, host `/usr` bind).
+  forward-auth), photoprism (prebuilt upstream package, packed to an image).
 
 ## 2. The five boots (write start.sh for all of them)
 
@@ -238,14 +238,16 @@ empty netns.
   a fresh package row. Budget for this in demo/deploy scripts.
 - A digest change also drops the package off any privileged-tier
   grant (`isolation-tiers.md`) — by design. Re-grant after rebuild.
-- `runtime: command` grains see the host's read-only `/usr`:
-  **declare host deps loudly** and add them to
-  `scripts/setup-ubuntu.sh`. PhotoPrism hard-requires host
-  `libvips42` and won't start without it; that lived in nobody's
-  docs until a fresh box hit it.
-- `runtime: image` grains see *only* the image: bundle every binary
-  (`--busybox` gives you `sh`/`test`/coreutils; add `bash`,
-  `setpriv`, service binaries explicitly).
+- A grain sees *only* its image: bundle every binary it runs
+  (`pack-app-image.sh --busybox` gives you `sh`/`test`/coreutils; add
+  `bash`, `setpriv`, service binaries explicitly). `--bin` also copies
+  the ldd closure, which is how a shared library dep gets in.
+- **Declare host build deps loudly** and add them to
+  `scripts/setup-ubuntu.sh`: they're needed at *pack* time now rather
+  than at run time, but they're still needed. PhotoPrism hard-requires
+  `libvips42` — its ldd closure carries it into the image, so a build
+  host without it produces a grain that won't start. That lived in
+  nobody's docs until a fresh box hit it.
 
 ## 8. The ship checklist
 

@@ -72,7 +72,7 @@ uid mapping).
   real cgroup-v2 host — load-bearing once grains are hostile.
 - **Bundle generation in the supervisor.** The `sandbox` crate gains a
   sibling that emits this `config.json` + invokes `runsc`, selected by a
-  manifest isolation tier (`runtime: command` = bwrap, first-party;
+  manifest isolation tier (at the time: `runtime: command` = bwrap, first-party;
   `isolation: gvisor` = untrusted). Everything above the launcher —
   broker, caretakers, http/egress proxies — is unchanged.
 

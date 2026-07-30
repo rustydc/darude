@@ -9,7 +9,7 @@ Just the darude glue:
 
 | file              | purpose                                                       |
 | ----------------- | ------------------------------------------------------------- |
-| `darude.app.yaml`| manifest — `runtime: command`, `binds: [/etc/java-8-openjdk]` |
+| `darude.app.yaml`| manifest — `runtime: image` (bundled JDK 8 JRE), `port: 9898` |
 | `start.sh`        | sandbox launcher: lo-up, socat bridge, exec java              |
 | `server.config`   | Wave config, `resource_bases` absolute-ified for our sandbox  |
 | `jaas.config`     | unchanged from upstream                                       |

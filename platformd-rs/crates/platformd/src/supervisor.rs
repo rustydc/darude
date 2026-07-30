@@ -11,7 +11,7 @@ use std::sync::Arc;
 //   - spawn the grain's OCI bundle (runsc or crun) with the manifest's
 //     egress policy
 //   - readiness signals: handshake-driven for RPC apps, http.sock
-//     appearance for HTTP-only apps (collab-notes, wave)
+//     appearance for HTTP-only apps (wave, photoprism, grist, …)
 //
 // Lives on the same LocalSet as the rest of the RPC layer.
 

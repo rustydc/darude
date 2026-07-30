@@ -442,7 +442,7 @@ gVisor is *not* VM-grade isolation, and:
   too: rootless podman runs inside the grain's empty netns (slirp4netns
   does container networking in userspace against it, so containers have
   no route of their own), and containers reach the same per-grain proxy
-  through slirp's host-loopback gateway — the compose-runner pins the
+  through slirp's host-loopback gateway — the compose runner pinned the
   network backend and exports the container-visible proxy address for
   compose-file interpolation. Residual: host-level allowlisting only (no
   per-path/content DLP).
@@ -507,7 +507,7 @@ platformd-rs/
     apps/          first-party grains (agent, providers, enforcer, tools,
                    the *-bridge fronts, workspace-init / forgejo-git-shim, …)
     egress-bridge/ static helper bridging the per-grain forward-proxy UDS
-    compose-runner shim that runs podman-compose grains under the sandbox
+    compose runner shim that ran podman-compose grains under the sandbox
   schemas/         *.capnp interface + platform-primitive definitions
   vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
 apps/              bridged third-party apps + the workspace grain (wave,

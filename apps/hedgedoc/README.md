@@ -12,7 +12,7 @@ lists `upstream/`):
 
 | file                              | purpose                                                                 |
 | --------------------------------- | ----------------------------------------------------------------------- |
-| `darude.app.yaml`                 | manifest — `runtime: command`, HTTP route, share permissions            |
+| `darude.app.yaml`                 | manifest — `runtime: image`, HTTP route, share permissions             |
 | `fetch.sh`                        | host-side: clone HedgeDoc @ pinned 1.10.8, patch, `yarn install && build`|
 | `start.sh`                        | sandbox launcher: lo-up, generate config, run, socat bridge             |
 | `patches/00-darude-display-name.patch`   | use the proxy's `X-Darude-Display-Name` as the anonymous editor name |
