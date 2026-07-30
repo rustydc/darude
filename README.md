@@ -43,8 +43,7 @@ OpenAI key lives only in the provider grain's private state.
 > built on **capnp-rpc** over Unix sockets, using a vendored fork of
 > `capnp-rpc-rust` that carries a runtime `SchemaLoader` (the
 > introspection primitive the OpaqueCap protocol needs). An earlier
-> TypeScript/"Cap'n Web" prototype has been fully superseded; only two
-> Java apps (`apps/collab-notes`, `apps/wave`) remain as pnpm packages.
+> TypeScript/"Cap'n Web" prototype has been fully superseded.
 
 ## What's here
 
@@ -57,8 +56,8 @@ third-party apps.
 | Control-plane store (SQLite: objects, packages, instances, capabilities, audit, sturdy refs, triggers) | `platformd-rs/crates/broker` |
 | The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
-| Supervisor (spawns grains under bwrap or gVisor/runsc, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
-| Sandbox (the bwrap argv builder + the OCI/runsc spec builder; the `(trust class × packaging) → runtime` resolver) | `crates/sandbox/src/lib.rs` |
+| Supervisor (spawns grains under gVisor/runsc or crun, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
+| Sandbox (the OCI bundle spec builder both launchers consume; the `trust class → runtime` resolver) | `crates/sandbox/src/lib.rs` |
 | HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
 | Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
@@ -144,12 +143,6 @@ First-party grains (`platformd-rs/crates/apps/`):
   gate read vs write at the bridge. Change watches ride
   ETag-revalidated Events API polling (a quiet repo costs no rate
   limit), with GitHub event names in `opType`.
-- **immich** — self-hosted photos as a single `runtime: compose` grain
-  (Postgres + Redis + ML + server behind one boundary). Unseeded spike:
-  it exercises the compose runtime but the rootless-under-bwrap
-  execution was never finished; the catalog's photos app is the
-  PhotoPrism process grain (`apps/photoprism`) instead.
-
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
 by a small Rust `*-bridge`):
 
@@ -187,9 +180,6 @@ by a small Rust `*-bridge`):
   poll, discovery, and favicon fetch rides the per-grain forward proxy
   (host allowlist, SSRF block, `net.egress` audit) — `egress: true` is
   the whole wiring. Bundles its own Postgres inside the grain.
-- **collab-notes** — a small Java app demonstrating the bare
-  `runtime: command` shape and per-user attribution.
-
 Workspace grains (`apps/`, single `runtime: image` grains that run under
 the gVisor tier and receive their authority as bound caps):
 
@@ -290,19 +280,20 @@ the gVisor tier and receive their authority as bound caps):
 
 ## Quickstart
 
-Requires a recent Rust toolchain and `bubblewrap` (Linux only). On
+Requires a recent Rust toolchain, `runsc` (or `crun`), and
+`skopeo`/`umoci` for image packing (Linux only). On
 Ubuntu, `scripts/setup-ubuntu.sh` installs the prerequisites.
 
 ```sh
-# Build the workspace (cargo, wrapped by pnpm for convenience).
+# Build the workspace (cargo; `npm run build` also packs the grain images).
 cargo build --release --manifest-path platformd-rs/Cargo.toml
-#   or: pnpm build
+#   or: npm run build
 
 # Unit + integration tests, then the end-to-end scenarios (MVP chain,
 # multi-user share, delegation tags, share links, wave, and the gVisor +
 # crun image-isolation tiers; each self-skips if its runtime is absent).
 cargo test --manifest-path platformd-rs/Cargo.toml
-pnpm e2e
+npm run e2e
 
 # Run platformd. Binds 127.0.0.1:7777 by default. First boot has no
 # admin and prints a one-time setup URL on stdout — visit it to create
@@ -407,15 +398,16 @@ silent leak.
 
 This proves the **grant / audit / revoke** control plane and a real
 **network-isolation** boundary. Isolation is **two-tier**: bubblewrap
-(namespaces + seccomp, *shared host kernel*) for cooperative first-party
+(the shared host kernel, via crun) for cooperative first-party
 code, and **gVisor/runsc** (an intercepting userspace kernel) as the
 **fail-safe default** for untrusted grains — the admin grants a package
 the privileged host-kernel tier per content digest, never the reverse,
 and nothing an app author writes can pick its own tier (see
 [`docs/isolation-tiers.md`](docs/isolation-tiers.md)). The gVisor tier is
 the shipped default; setting `DARUDE_DEFAULT_ISOLATION=bwrap` opts the
-platform back into host-kernel bwrap/compose for every grain (the dev
-fast path, and the escape hatch for hosts where runsc can't run). Even
+platform back into the host kernel (crun) for every grain — the value name
+is legacy, the bwrap launcher itself is gone. It's the dev fast path and the
+escape hatch for hosts where runsc can't run. Even
 gVisor is *not* VM-grade isolation, and:
 
 - **The membrane is transitive in both directions, by schema-driven
@@ -485,7 +477,7 @@ See `docs/plan.md` for the full deferred-work list and threat model.
                      ▼
    ┌───────────────────────────────────────────┐   ┌──────────────┐
    │      supervisor + broker (membrane)        │   │  basic-chat  │
-   │  · spawns grains: bwrap / runsc (UDS per   │   │  egress:false│
+   │  · spawns grains: runsc / crun (UDS per    │   │  egress:false│
    │    instance), bootstrap handshake          │   └──────┬───────┘
    │  · caretaker per cap — logs, severable,    │          │ llm.chat.v1
    │    transitive sever down the parent chain  │          ▼
@@ -523,7 +515,7 @@ apps/              bridged third-party apps + the workspace grain (wave,
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
 docs/              plan.md (design), cap-lifecycle.md (life of a capability:
                    mint → delivery → caretaker → replay → sever),
-                   isolation-tiers.md (bwrap/gVisor tiers),
+                   isolation-tiers.md (gVisor/host-kernel tiers),
                    multi-node.md (distributed-membrane proposal),
                    tool-calling / agent-flow notes
 scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh

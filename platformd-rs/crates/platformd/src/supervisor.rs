@@ -8,7 +8,8 @@ use std::sync::Arc;
 //   - prepare the run dir (cap.sock + optional http.sock live here)
 //   - start the cap.sock listener BEFORE spawning, so the child
 //     never sees an empty socket on first connect
-//   - spawn bwrap with the manifest's egress policy
+//   - spawn the grain's OCI bundle (runsc or crun) with the manifest's
+//     egress policy
 //   - readiness signals: handshake-driven for RPC apps, http.sock
 //     appearance for HTTP-only apps (collab-notes, wave)
 //

@@ -30,9 +30,10 @@ name: ci
 #
 #   grain-images — the third-party grains that build their image from
 #          UPSTREAM SOURCE (apps/<x>/fetch.sh): forgejo, grist, hedgedoc,
-#          memos, miniflux, nodered, outline, rustpad, wave. (photoprism is
-#          excluded — it's a `runtime: command` grain that fetches a prebuilt
-#          package, not an image build.) One matrix leg per app; each installs
+#          memos, miniflux, nodered, outline, photoprism, rustpad, wave.
+#          (photoprism fetches upstream's prebuilt package rather than
+#          building from source, but still packs an image like the rest.)
+#          One matrix leg per app; each installs
 #          the full toolchain (scripts/setup-ubuntu.sh) and runs fetch.sh,
 #          which clones + patches + builds upstream and packs img.tar.
 #          This is PACK-ONLY:
@@ -320,6 +321,7 @@ jobs:
           - miniflux
           - nodered
           - outline
+          - photoprism
           - rustpad
           - wave
     steps:

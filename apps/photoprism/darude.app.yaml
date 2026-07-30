@@ -23,8 +23,10 @@ rights: [read, write]
 # daemonlessly by fetch.sh -> scripts/pack-app-image.sh from host
 # artifacts (the photoprism binary + its glibc closure, the bundled
 # libtensorflow, the embedded assets, the capnp bridge, ffmpeg when
-# the build host has it, and a static busybox /bin/sh). It binds no
-# host /usr, so it runs under gVisor with nothing host-specific.
+# the build host has it, and a static busybox /bin/sh). The binary's
+# ldd closure carries libvips (photoprism won't start without it),
+# which used to arrive via the host /usr bind. It binds no host /usr,
+# so it runs under gVisor with nothing host-specific.
 # Optional feature deps the old command grain picked up from the
 # host's /usr are NOT all bundled: exiftool, darktable and
 # rawtherapee are absent, so extended metadata and RAW conversion

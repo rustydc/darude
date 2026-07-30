@@ -23,7 +23,7 @@ matching Step 4 below.
 https://darude.example.com/             ← shell (login, admin, audit)
 https://wave-xxxxxxxx.darude.example.com/        ← Apache Wave grain
 https://basic-chat-xxxxxxxx.darude.example.com/  ← chat grain
-https://collab-notes-xxxxxxxx.darude.example.com/ ← Java notes grain
+https://photoprism-xxxxxxxx.darude.example.com/  ← photo library grain
 ```
 
 Each grain on its own subdomain (cookie isolation), TLS-terminated
@@ -74,7 +74,7 @@ For isolation, issue `*.darude.example.com` via DNS-01:
 - Elastic IP attached.
 - Security group: 80/443 inbound; 22 from your IP.
 - Ubuntu 24.04 kernels allow unprivileged user namespaces by
-  default (bwrap and runsc — the default gVisor grain tier — both
+  default (runsc — the default gVisor grain tier — and crun both
   need them).
 
 ```sh
@@ -124,7 +124,7 @@ which you get on any filesystem; see `docs/grain-templates.md`).
 `--with-apps` runs `scripts/setup-ubuntu.sh` + `scripts/build-apps.sh`
 on the host to build the bridged catalog (miniflux, forgejo, grist,
 hedgedoc, …) and seal their state templates — the Docker image itself
-only ships Wave, collab-notes, and the first-party grains, and the
+only ships Wave and the first-party grains, and the
 template builds boot each grain once under gVisor, which can't happen
 inside `docker build`.
 

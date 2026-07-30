@@ -408,7 +408,8 @@ impl Broker {
     //
     // Default isolation for every package is gVisor. A `privileged_isolation`
     // row opts a specific package *content digest* into a host-kernel tier
-    // ('bwrap'|'compose'). Keyed on the digest (not name/manifest, which an
+    // ('host-kernel'; legacy rows carry 'bwrap'|'compose'). Keyed on the
+    // digest (not name/manifest, which an
     // untrusted author controls), soft-revoked, and audited — the same
     // discipline as capability grants. See docs/isolation-tiers.md.
 
@@ -438,7 +439,7 @@ impl Broker {
         })
     }
 
-    /// Admin grants a digest a privileged tier ('bwrap'|'compose'). Returns
+    /// Admin grants a digest a privileged tier ('host-kernel'). Returns
     /// the grant id. Emits an audit row.
     pub fn grant_privileged_isolation(
         &self,

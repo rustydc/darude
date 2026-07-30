@@ -8,12 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// Resolve a bare command name (e.g. `java`, `node`) to an absolute host
-/// path via `$PATH`, canonicalizing symlinks (so `/usr/bin/java` →
-/// `/etc/alternatives/java` → the real JVM path is pinned up front, since
-/// `/etc/alternatives` isn't in the sandbox view). Shared by both launchers
-/// so a manifest's relative `command[0]` resolves identically under bwrap and
-/// gVisor.
+/// Resolve a bare program name to an absolute host path via `$PATH`,
+/// canonicalizing symlinks. Used for the launcher binaries (`runsc`, `crun`):
+/// the supervisor `env_clear()`s their environment, which drops `PATH`, so a
+/// bare name would not resolve at spawn time.
 pub fn resolve_from_host_path(name: &str) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
     for dir in path.split(':') {
@@ -22,9 +20,6 @@ pub fn resolve_from_host_path(name: &str) -> Option<String> {
         }
         let candidate = Path::new(dir).join(name);
         if candidate.exists() {
-            // Resolve symlinks: /usr/bin/java → /etc/alternatives/java →
-            // /usr/lib/jvm/.../bin/java; /etc/alternatives isn't in the
-            // sandbox namespace, so resolve to the final target up front.
             let real = std::fs::canonicalize(&candidate).unwrap_or(candidate);
             return Some(real.to_string_lossy().into_owned());
         }
@@ -86,7 +81,7 @@ pub struct OciGrainSpec {
     /// rootfs that relies on a runsc overlay for in-image writes (see
     /// `runsc_global_flags`' `overlay`).
     pub root_readonly: bool,
-    /// argv inside the sandbox, e.g. `["/darude/bin/llm-fake"]`.
+    /// argv inside the sandbox, e.g. `["/llm-fake"]` — a path in the image.
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
     /// Writable bind mounts — at minimum the state and run dirs; the run

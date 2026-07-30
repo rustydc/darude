@@ -99,7 +99,7 @@ gives each one its own mount and user namespaces, and `egress: false` means
 an empty network namespace, so a no-egress grain physically cannot reach
 the network — isolation by construction, not by policy check. A
 `compose`-runtime grain wraps an entire podman/docker-compose project as a
-single grain, with `crates/compose-runner` as the grain's process bringing
+single grain, with a compose-runner as the grain's process bringing
 the project up and bridging its socket.
 
 Every grain speaks exactly one protocol to platformd: the

@@ -229,7 +229,7 @@ fn bring_up_lo() {
     if bring_up_lo_ioctl() && lo_is_up() {
         return;
     }
-    // Fall back to an `ip` binary; /sbin/ip is the path the bwrap
+    // Fall back to an `ip` binary; /sbin/ip is the path the sandbox
     // start.sh scripts use (bind-mounted from the host rootfs).
     for ip in ["/sbin/ip", "/usr/sbin/ip", "ip"] {
         let r = Command::new(ip)
