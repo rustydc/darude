@@ -455,7 +455,7 @@ YAML
   N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -cE '(session opened|platform channel opened).*llm\.chat\.v1' || true)
   [ "${N:-0}" -ge 2 ] \
     || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
-  echo "PASS: packed-image llm-fake handshakes llm.chat.v1 across the gVisor boundary (A/B vs its binary twin)"
+  echo "PASS: uploaded llm-fake image handshakes llm.chat.v1 across the gVisor boundary"
 fi
 
 # ---- A seeded catalog grain, now image-packaged ----------------------------
