@@ -72,7 +72,7 @@ unchanged.
 10. **Java apps** — POST /api/apps endpoint lets admin install
     apps from a workspace dir (mirrors server.ts:/api/apps). The
     supervisor already handles command-type runtimes from slice 6,
-    and http.sock readiness from slice 7. ✅ — collab-notes runs
+    and http.sock readiness from slice 7. ✅ — wave runs
     end-to-end against the Rust binary; `e2e-wave-rs.sh` green.
 
 11. **Tear down TS platformd** — `packages/platformd/`,
@@ -131,7 +131,7 @@ integration). Run `bash scripts/e2e-mvp-rs.sh` etc. or `cargo test
    `app.shelf.v1`/`app.factory.v1` interfaces from the schema port.
    Each is ~80 lines following the LlmChatV1Caretaker template.
 
-4. **Wave / collab-notes (slice 10).** Once main glue is done,
+4. **Wave (slice 10).** Once main glue is done,
    these should work without further code: the supervisor handles
    command-type runtimes, the http.sock readiness path is in
    place, and the grain proxy injects identity headers the same

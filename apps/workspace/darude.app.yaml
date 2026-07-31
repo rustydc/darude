@@ -113,8 +113,10 @@ grains:
     name: Workspace Monitor
     auto_start: true
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/workspace-monitor"]
+      type: image
+      image: "darude.local/workspace-monitor"
+      archive: "monitor.tar"
+      command: ["/workspace-monitor"]
     routes:
       - path: /
         type: http

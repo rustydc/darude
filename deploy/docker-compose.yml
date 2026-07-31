@@ -27,7 +27,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    # bwrap needs to create user namespaces inside the container. The
+    # runsc/crun need to create namespaces inside the container. The
     # less-bad path is seccomp=unconfined + cap-add SYS_ADMIN; --privileged
     # works too. Ubuntu 24.04 host kernels support unprivileged user
     # namespaces (kernel.unprivileged_userns_clone=1 by default).

@@ -154,8 +154,10 @@ grains:
     auto_start: true
     offer_to: chat
     runtime:
-      type: command
-      command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
+      type: image
+      image: "darude.local/code-exec"
+      archive: "code.tar"
+      command: ["/code-exec"]
     rights: [run]
     api: code.exec.v1
     requires:

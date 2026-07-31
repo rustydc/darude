@@ -14,8 +14,10 @@ hidden: true
 # launch this — they'd install the real provider.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/llm-fake"]
+  type: image
+  image: "darude.local/llm-fake"
+  archive: "img.tar"
+  command: ["/llm-fake"]
 
 routes: []
 

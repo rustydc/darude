@@ -21,8 +21,10 @@ hidden: true
 # the shared target dir like every other grain.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/code-exec"]
+  type: image
+  image: "darude.local/code-exec"
+  archive: "img.tar"
+  command: ["/code-exec"]
 
 api: code.exec.v1
 

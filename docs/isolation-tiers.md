@@ -1,19 +1,25 @@
-# Isolation tiers: gVisor by default, bwrap by admin grant
+# Isolation tiers: gVisor by default, host kernel by admin grant
 
 **Status:** implemented and **rolled out — gVisor is the default.** The gVisor
 launcher was de-risked by two spikes: `platformd-rs/spikes/gvisor-bootstrap/`
 (raw `--host-uds` + capnp-rpc mechanics) and
 `platformd-rs/crates/gvisor-session-spike/` (the **real** `session_bootstrap`
-+ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). All ten
-build-order steps are wired and tested — control plane (1–2), launcher and
-resolver (3–4), admin panel (5), multi-arg / workspace-binary runtimes (6),
-proxied egress (7), rootless runsc (8), cgroup-v2 limit enforcement (9), and
-single-OCI-image packaging (10) — and the operational rollout is done: runsc
-(plus `skopeo`/`umoci` for image packaging) is provisioned in dev
-(`scripts/setup-ubuntu.sh`), CI (`ci.yml`), and the deploy image
-(`deploy/Dockerfile`); the catalog e2es run under gVisor; and the platform
-default is the gVisor trust class with `DARUDE_DEFAULT_ISOLATION=bwrap` as the
-explicit legacy opt-out (see "Rollout gate", below).
++ `llm.chat.v1` through an unmodified `llm-fake` grain under runsc). The
+operational rollout is done: runsc (plus `skopeo`/`umoci` for image packaging)
+is provisioned in dev (`scripts/setup-ubuntu.sh`), CI (`ci.yml`), and the
+deploy image (`deploy/Dockerfile`); the catalog e2es run under gVisor; and the
+platform default is the gVisor trust class with
+`DARUDE_DEFAULT_ISOLATION=bwrap` as the explicit legacy opt-out (see "Rollout
+gate", below).
+
+**Packaging collapsed to one shape.** Every grain now ships as a single OCI
+image (`runtime: image`) and runs as a single OCI bundle. The host-binary
+(`runtime: command`) and compose (`runtime: compose`) shapes are gone, and with
+them the second sandbox description language (a bwrap argv builder that had to
+be kept in lockstep with the OCI spec builder), the host `/usr` bind, host
+`$PATH` resolution of `command[0]`, `/darude/bin` argv[0] staging, the manifest
+`binds:` escape hatch, and the `podman unshare -- bwrap` compose nesting. What
+is left is one spec builder and two launchers.
 
 ## Motivation
 
@@ -33,40 +39,33 @@ and the governing rule is a **fail-safe default**:
 Nothing an app author writes can change its own tier. There is no manifest
 "request"; the admin alone decides.
 
-## Two axes: trust class × packaging → runtime
+## One axis: trust class → runtime
 
-Isolation is **not** a single "tier" enum. It's the product of two
-independent axes, owned by different parties, that the platform combines
-into a concrete runtime (`darude_sandbox::{TrustClass, Packaging, Runtime,
-resolve}`):
+Packaging used to be a second axis. It isn't any more: every grain is one OCI
+image, so the only thing left to decide is which runtime executes the bundle
+(`darude_sandbox::{TrustClass, Runtime, resolve}`).
 
 - **Trust class** — the *admin's* choice, the isolation axis.
   `Gvisor` (userspace kernel, the fail-safe default) or `HostKernel`
   (shared kernel, granted per content digest). `TrustClass::from_grant`
   maps any host-kernel grant — `"host-kernel"`, or the legacy
-  `"bwrap"`/`"compose"` aliases — to `HostKernel`; absent/unknown → `Gvisor`.
-- **Packaging** — the *author's* choice, declared in the manifest.
-  `Binary` or `Image` (both **single-container**: one OCI bundle, run
-  directly; they differ only in where the rootfs comes from) or `Compose`
-  (**multi-container**: needs an orchestrator). A single `Image` takes the
-  *same direct-bundle runtime* as `Binary` — never the compose path.
+  `"bwrap"`/`"compose"` aliases, which still parse so old grant rows keep
+  working — to `HostKernel`; absent/unknown → `Gvisor`.
 
-`resolve(class, packaging)` is **total** — every cell maps to a concrete
-`Runtime`; whether a cell is *wired* in the supervisor is separate:
+`resolve(class)` is **total** and both cells are wired:
 
-| | `Binary` | `Image` (single) | `Compose` (multi) |
-| --- | --- | --- | --- |
-| **HostKernel** (granted) | `Bwrap` ✅ | `Crun` ✅ | `PodmanCrun` ✅ |
-| **Gvisor** (default) | `Runsc` ✅ | `Runsc` ✅ | `PodmanRunsc` ⏳ |
+| | runtime |
+| --- | --- |
+| **Gvisor** (default) | `Runsc` ✅ |
+| **HostKernel** (granted) | `Crun` ✅ |
 
-✅ wired today; ⏳ resolves but the supervisor refuses with a clear "not yet
-wired" error (compose-under-gVisor `PodmanRunsc` is the last follow-up). The
-host-kernel single-image cell `Crun` is now wired: an image grain at
-`HostKernel` (a digest-granted package, or everything under the legacy
-`DARUDE_DEFAULT_ISOLATION=bwrap` opt-out) runs by `crun` on the real kernel —
-`build_crun_command`, same image ABI as the gVisor path but a per-instance
-reflink-or-copy of the rootfs (no gVisor overlay) and a single-uid user
-namespace for rootless. Unit-tested (`rootless_userns_adds_single_uid_map`),
+Both take the *same* OCI bundle from the *same* spec builder
+(`gvisor_oci_spec_image`). They differ in two places only: the runtime binary,
+and how the writable root is materialized — runsc lays a gVisor overlay over
+the shared image cache, crun reflink-or-copies it into a per-instance rootfs
+(it has no overlay flag). `build_crun_command` also adds a single-uid user
+namespace when platformd is non-root. Unit-tested
+(`rootless_userns_adds_single_uid_map`),
 e2e `scripts/e2e-crun-rs.sh` (self-skips where crun can't run, e.g. hybrid
 cgroups). Single-image **under gVisor** (`Runsc`) is now
 wired: a `runtime: image` grain's OCI image is pulled + unpacked to a shared,
@@ -77,14 +76,12 @@ overlay (`gvisor_oci_spec_image` + `--overlay2=root:memory`), with only the run
 can't be assumed to run in a foreign rootfs) — same mediated, audited per-grain
 proxy as every other tier.
 
-The key properties: **nothing an author controls picks the trust class, and
-nothing the admin controls picks the packaging** — the admin grants
-`HostKernel`, the author declares the shape, and the *platform* derives
-which of bwrap / crun / runsc / podman actually runs. "bwrap" is therefore
-not a thing anyone selects; it's just the `(HostKernel, Binary)` cell — the
-lightweight fast path for a trusted single binary. An ungranted `Compose`
-resolves to `PodmanRunsc` (its intended gVisor runtime), which is refused
-until wired — fail safe, loud, never silently host-kernel.
+The key property: **nothing an author controls picks the trust class.** The
+admin grants `HostKernel` against a content digest and the *platform* derives
+whether crun or runsc runs the bundle. "bwrap" is therefore not a thing anyone
+selects — it survives only as a legacy grant/env value meaning "host kernel",
+and the launcher it named is gone. Absent or unrecognized: gVisor. Fail safe,
+never silently host-kernel.
 
 ## Identity: grant the digest, never the name
 
@@ -116,7 +113,7 @@ audit). Admin-managed, platform-owned, no grain can reach it.
 CREATE TABLE privileged_isolation (
   id              TEXT PRIMARY KEY,
   content_digest  TEXT NOT NULL,        -- the package this grant authorizes
-  tier            TEXT NOT NULL,        -- 'bwrap' | 'compose'
+  tier            TEXT NOT NULL,        -- 'host-kernel' (legacy rows: 'bwrap' | 'compose')
   reason          TEXT NOT NULL,        -- admin's justification (shown in UI/audit)
   granted_by      TEXT NOT NULL,        -- admin user id
   created_at      INTEGER NOT NULL,
@@ -130,19 +127,13 @@ Grant and revoke each emit an `audit_events` row (it's a security-relevant
 admin action — the same stream caretaker calls and egress connections write
 to), so "who downgraded what, when, and why" is in the log.
 
-## Supervisor: resolving the cell
+## Supervisor: resolving the runtime
 
-At spawn the supervisor derives the two axes and calls the pure
-`resolve(class, packaging)` (implemented in `crates/sandbox/src/lib.rs`),
-then dispatches on the concrete `Runtime`:
+At spawn the supervisor derives the trust class and calls the pure
+`resolve(class)` (implemented in `crates/sandbox/src/lib.rs`), then dispatches
+on the concrete `Runtime`:
 
 ```rust
-// Author axis (manifest): compose => multi-container, image => single OCI
-// image, else a single host binary.
-let packaging = if is_compose { Packaging::Compose }
-                else if is_image { Packaging::Image }
-                else { Packaging::Binary };
-
 // Admin axis: gVisor by default, governed by the digest-grant whitelist.
 // Only the explicit legacy opt-out (DARUDE_DEFAULT_ISOLATION=bwrap) makes
 // everything HostKernel. Fail safe: absent/unknown grant => Gvisor.
@@ -154,26 +145,20 @@ let class = if darude_sandbox::gvisor_default(env) {
     TrustClass::HostKernel
 };
 
-match resolve(class, packaging) {
-    Runtime::Bwrap       => /* build_bwrap_argv + bwrap          (wired) */,
-    Runtime::PodmanCrun  => /* build_bwrap_argv + podman unshare (wired) */,
-    Runtime::Runsc       => /* build_gvisor_command + runsc run  (wired:
-                              binary rootfs over host /usr, OR an unpacked
-                              image rootfs for Packaging::Image) */,
-    Runtime::Crun        => /* build_crun_command + crun         (wired) */,
-    Runtime::PodmanRunsc => /* refuse: compose-under-gVisor not yet wired */,
+match resolve(class) {
+    Runtime::Runsc => /* build_gvisor_command + runsc run (gVisor overlay) */,
+    Runtime::Crun  => /* build_crun_command  + crun      (reflink clone)  */,
 }
 ```
 
-`resolve` is total and pure (unit-tested); the supervisor owns which cells
-are *implemented*. Under the legacy opt-out `class = HostKernel` for all,
-so binary→`Bwrap` and compose→`PodmanCrun` — identical to the pre-resolver
-code.
+`resolve` is total and pure (unit-tested); both cells are implemented. Under
+the legacy opt-out `class = HostKernel` for everything, so every grain takes
+crun.
 
-`SandboxSpec` (the existing `crates/sandbox` input — state dir, run dir,
-egress, unshare_net) is **tier-agnostic**: the same spec drives either
-launcher. That keeps the grain ABI identical across tiers (same sockets,
-same `session_bootstrap`), so moving a package between tiers is transparent
+`OciGrainSpec` (the `crates/sandbox` input — rootfs, binds, env, limits, caps)
+is **tier-agnostic**: one spec drives either launcher. That keeps the grain ABI
+identical across tiers (same sockets, same `session_bootstrap`), so moving a
+package between tiers is transparent
 to the app — a pure ops decision.
 
 ## Admin surface (shell)
@@ -401,13 +386,13 @@ deploy image, the catalog e2es run under it, and only the explicit
     `stage_image_rootfs` *discovers* the digest from the locally-built archive
     (first-party, trusted; the pin/verify path remains for uploads + registry).
     `scripts/pack-first-party.sh` builds each grain static-musl and packs its
-    archive (a gitignored build artifact; `pnpm build`, `dev-setup.sh`, and CI
-    run it; needs `musl-tools` for the sqlite/ring C deps). Exceptions kept as
-    `runtime: command`: `code-exec` (Monty/Python doesn't build static-musl) and
-    the hidden e2e fixtures `llm-fake` (binary-path probe) + `web-fetch`
-    (binary-egress probe). Consequence — **image grains run under crun/runsc,
-    not bwrap**, so the imaged catalog needs the gVisor gate (or crun where it
-    works); `dev-setup.sh` and the chat-chain e2es default
+    archive (a gitignored build artifact; `npm run build`, `dev-setup.sh`, and
+    CI run it; needs `musl-tools` for the sqlite/ring C deps). **No exceptions
+    remain** — `code-exec`, `github-bridge`, `ha-bridge`, `workspace-monitor`,
+    `llm-fake` and `web-fetch` are imaged too (all six build static-musl; the
+    long-standing claim that `code-exec`'s Monty interpreter could not was
+    simply stale), and the two shell-based e2e fixtures carry busybox images.
+    `dev-setup.sh` and the chat-chain e2es default
     `DARUDE_DEFAULT_ISOLATION=gvisor`. A native imaged grain (e.g. `basic-chat`)
     still binds `$DARUDE_HTTP_SOCKET` itself — ingress-bridging is keyed on a
     declared `runtime.port` (foreign TCP apps), not on having http routes.
@@ -423,4 +408,17 @@ OCI images — and the operational rollout is complete: runsc (and
 catalog e2es default to gVisor; and the supervisor's default trust class is
 gVisor, with `DARUDE_DEFAULT_ISOLATION=bwrap` as the explicit host-kernel
 opt-out.
+
+**11. ✅ Collapse to one packaging.** With the whole catalog imaged, the
+host-binary and compose shapes had no users left, so they're gone — along with
+the `bwrap` argv builder that was a *second, hand-synchronized* description of
+the same isolation policy, the `gvisor_oci_spec` restatement of it in OCI form,
+the `Packaging` axis, the manifest `binds:` field, `crates/compose-runner` and
+`crates/apps/immich`. `resolve` is now `TrustClass -> Runtime` over two wired
+cells, and one spec builder feeds both launchers. The catalog moves that
+unblocked it: photoprism packed as an image (it was the last grain whose host
+`/usr` borrowing was load-bearing — ffmpeg is bundled, exiftool/darktable are
+not, see its README), and collab-notes deleted (a wave spike that never ran and
+the only `binds:` user; `scripts/e2e-wave-rs.sh`, which tested collab-notes
+despite its name, now tests wave).
 ```

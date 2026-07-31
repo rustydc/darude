@@ -1161,17 +1161,17 @@ default_grain: chat
 grains:
   - id: provider
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     api: llm.chat.v1
   - id: enforcer
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     api: llm.chat.v1
     requires:
       llm: { interface: llm.chat.v1, rights: [complete], from: provider }
   - id: chat
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     routes: [{ path: /, type: http }]
     api: subagent.v1
     hooks: { accept_caps: true }

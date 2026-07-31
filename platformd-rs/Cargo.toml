@@ -37,7 +37,6 @@ members = [
     "crates/apps/web-search",
     "crates/apps/code-exec",
     "crates/apps/cap-echo",
-    "crates/compose-runner",
     "crates/egress-bridge",
     "crates/gvisor-session-spike",
 ]

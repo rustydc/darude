@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Host-kernel image tier e2e — proves the (HostKernel, Image) → Crun cell.
-# With the legacy host-kernel opt-out (DARUDE_DEFAULT_ISOLATION=bwrap; the
-# platform default is gVisor), every grain is host-kernel, so a
-# `runtime: image` grain resolves to crun: the same image ABI as the gVisor
-# path (staged + digest-verified rootfs, the unified grain bridge), but run by
-# crun on the real kernel from a per-instance cloned rootfs. Builds a real
-# local OCI image (no registry), uploads it, and asserts it reaches ready under
-# runtime=Crun with live HTTP ingress.
+# Host-kernel tier e2e — proves the HostKernel → Crun cell. With the legacy
+# host-kernel opt-out (DARUDE_DEFAULT_ISOLATION=bwrap; the platform default is
+# gVisor), every grain is host-kernel, so it resolves to crun: the same image
+# ABI as the gVisor path (staged + digest-verified rootfs, the unified grain
+# bridge), but run by crun on the real kernel from a per-instance cloned
+# rootfs. Builds a real local OCI image (no registry), uploads it, and asserts
+# it reaches ready under runtime=Crun with live HTTP ingress.
 #
 # Self-skips (exit 0) when crun / skopeo / umoci / a static busybox aren't
 # available, so it's safe in the e2e chain on a bare host. The launch path is
@@ -118,7 +117,7 @@ mkdir -p "$DATA_DIR"
 
 echo "crun: $("$CRUN" --version | head -1)"
 # Explicitly opt into the legacy host-kernel class (the platform default is
-# now gVisor) → an image grain resolves to (HostKernel, Image) → Crun.
+# now gVisor) → the grain resolves to HostKernel → Crun.
 ENVV=(
   DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" PATH="$PATH"
   DARUDE_CRUN="$CRUN" DARUDE_DEFAULT_ISOLATION=bwrap

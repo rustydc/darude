@@ -1,28 +1,54 @@
 # PhotoPrism grain
 
 Self-hosted photo library (https://www.photoprism.app) as a darude
-process grain. This is the catalog's photos app; it replaced the
-immich compose experiment (`platformd-rs/crates/apps/immich`), which
+image grain. This is the catalog's photos app; it replaced the
+immich compose experiment (since removed), which
 needed the multi-container compose runtime and a Postgres/Redis/ML
 service stack. PhotoPrism is one Go binary with an SQLite index and
-bundled CPU libtensorflow, so it runs in the ordinary bwrap sandbox.
+bundled CPU libtensorflow, so the whole app fits in one grain.
 
 ## Setup
 
 ```sh
 apps/photoprism/fetch.sh   # downloads upstream's prebuilt package (~400 MB)
+                           # and packs img.tar
 ```
 
 The package comes from `https://dl.photoprism.app/pkg/linux/<arch>.tar.gz`
 (amd64/arm64; glibc >= 2.35). Nothing is built and nothing is patched.
 
-The binary links `libvips` from the host (`libvips42`,
-installed by `scripts/setup-ubuntu.sh` and reached through the
-sandbox's read-only `/usr` bind) — without it photoprism won't start.
-Optional host packages photoprism probes at runtime: `ffmpeg` (video
-transcoding), `exiftool` (metadata extraction), `darktable` or
-`rawtherapee` (RAW conversion). Missing tools disable the matching
-feature only.
+## Packaging
+
+`fetch.sh` ends by packing a self-contained OCI archive with
+`scripts/pack-app-image.sh` (daemonless — skopeo + umoci, no Docker), so the
+grain binds **no host `/usr`** and runs under gVisor with nothing
+host-specific. What goes in the image:
+
+- `bin/photoprism` **plus its full `ldd` closure** at the paths the loader
+  looks for. That closure is what carries `libvips` (`libvips42`, installed by
+  `scripts/setup-ubuntu.sh`) and its transitive deps — photoprism won't start
+  without it, and it used to arrive through the sandbox's read-only `/usr`
+  bind. The build host still needs libvips installed; the difference is that
+  the bytes are now copied in at pack time instead of borrowed at runtime.
+- the bundled `lib/` (libtensorflow) and `assets/` from upstream's tarball
+- `photoprism-bridge` (the `photoprism.v1` capnp sidecar) when it's been built
+- a static busybox `/bin/sh` for `start.sh`
+- `ffmpeg` + its closure, **when the build host has it** — video transcoding is
+  the one optional feature worth carrying
+
+**Known gap:** `exiftool`, `darktable` and `rawtherapee` are **not** bundled.
+The old command grain probed them on the host `/usr`; an image would have to
+carry a whole perl tree for exiftool and two large RAW toolchains, so for now
+extended metadata and RAW conversion fall back to photoprism's internal
+decoders. Everything else — indexing, thumbnails, TensorFlow labelling, search
+— is unaffected.
+
+## Networking
+
+The manifest declares `port: 2342`, so the platform runs the grain behind the
+static ingress bridge: it binds `$DARUDE_HTTP_SOCKET` and forwards to
+`127.0.0.1:2342`. `start.sh` needs no socat shim and no `/sbin/ip link set lo
+up` (the same path wave and rustpad take).
 
 ## Model
 

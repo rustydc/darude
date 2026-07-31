@@ -1,8 +1,0 @@
-{
-  "name": "@darude/wave",
-  "version": "0.4.0-incubating",
-  "private": true,
-  "scripts": {
-    "build": "bash ./fetch.sh && bash ./bridge-java/build.sh"
-  }
-}

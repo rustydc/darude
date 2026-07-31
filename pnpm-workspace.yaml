@@ -1,6 +1,0 @@
-# Only the two Java apps remain as pnpm packages — their package.json
-# scripts drive `javac` (collab-notes) and the Apache Wave download
-# (wave). The Rust workspace lives under platformd-rs/.
-packages:
-  - "apps/collab-notes"
-  - "apps/wave"

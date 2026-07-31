@@ -202,7 +202,7 @@ rejected:
 The clone happens **host-side in platformd** at instance creation
 (`install::create_instance`), before any sandbox launches — the sandbox
 layers (bwrap argv, OCI config, runsc) are untouched, so the mechanism
-is identical across isolation tiers. Compose grains (immich) are out of
+is identical across isolation tiers. Grains are out of
 scope: podman owns their storage.
 
 ## The template build: one ordinary boot, denied its instance inputs

@@ -6,7 +6,7 @@
 # (musl) link is required because an `runtime: image` grain runs with the
 # image as its rootfs (its own libc, no bound host /usr), so a glibc binary
 # can't be assumed to run inside it; a static binary runs in any rootfs *and*
-# over host /usr, so binary/bwrap grains use the same artifact.
+# in any image rootfs, so every grain uses the same artifact.
 #
 # Output: platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
 # The supervisor looks there for every bridged grain (override with

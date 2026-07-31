@@ -92,15 +92,14 @@ asleep. Grains are described by a manifest that declares what each grain
 `provides` (interfaces it serves), what it `requires` (interfaces it needs,
 which platformd supplies as caps — a singular binding, or a `many: true`
 slot holding 0..N typed caps of one interface, grown at runtime by
-powerbox offers routed into it), its runtime (a plain command, a
-`compose` project, etc.), its HTTP routes, and its hibernation policy.
-Grains are mutually distrusting and isolated: `bubblewrap` (`crates/sandbox`)
-gives each one its own mount and user namespaces, and `egress: false` means
-an empty network namespace, so a no-egress grain physically cannot reach
-the network — isolation by construction, not by policy check. A
-`compose`-runtime grain wraps an entire podman/docker-compose project as a
-single grain, with `crates/compose-runner` as the grain's process bringing
-the project up and bridging its socket.
+powerbox offers routed into it), its runtime (always `image` — one OCI
+image), its HTTP routes, and its hibernation policy.
+Grains are mutually distrusting and isolated: the OCI bundle
+(`crates/sandbox`) gives each one its own mount, pid and user namespaces —
+run by `runsc` (gVisor, the default) or `crun` (host kernel, by admin
+grant) — and `egress: false` means an empty network namespace, so a
+no-egress grain physically cannot reach the network: isolation by
+construction, not by policy check.
 
 Every grain speaks exactly one protocol to platformd: the
 **SessionBootstrap** handshake, served on the grain's `session.sock`.

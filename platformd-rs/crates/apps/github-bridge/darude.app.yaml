@@ -28,8 +28,10 @@ rights: [read, write]
 # push, write files, comment, or merge.
 
 runtime:
-  type: command
-  command: ["{{workspace}}/platformd-rs/target/release/github-bridge"]
+  type: image
+  image: "darude.local/github-bridge"
+  archive: "img.tar"
+  command: ["/github-bridge"]
 
 routes:
   - path: /

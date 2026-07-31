@@ -195,23 +195,18 @@ if [ "$SKIP_BUILD" -ne 1 ] || [ ! -x "$BIN" ]; then
   # point.
   (cd platformd-rs && cargo build $PLATFORMD_CARGO_FLAG --bin platformd) \
     || die "cargo build (platformd)"
-  echo "dev-setup: building host grains (release)..."
-  # The `command`/`compose` grains platformd launches from
-  # target/release/<bin>. These stay on release because their paths are pinned
-  # to target/release in the app manifests and in manifest.rs (compose-runner),
-  # and they rarely change while you're iterating on platformd — so this is a
-  # near-instant no-op on a warm target/. We deliberately do NOT `--bins`:
-  # every other binary gets bundled into an image elsewhere — first-party agent
-  # grains are rebuilt for musl + packed by pack-first-party.sh (below), each
-  # third-party bridge is built + packed by its own apps/<x>/fetch.sh, and the
-  # egress bridge by build-egress-bridge-static.sh — so a host-target build of
-  # those ~20 bins here is pure waste. (Add a bin here only when a new
-  # command/compose grain runs from target/release.)
+  echo "dev-setup: building host-side app bridges (release)..."
+  # Every grain is an image now, so nothing here is a grain entrypoint. What
+  # IS still built on the host target: the capnp sidecars that get *packed
+  # into* third-party app images by their apps/<x>/fetch.sh
+  # (scripts/pack-app-image.sh copies them in with their glibc closure). We
+  # deliberately do NOT `--bins`: first-party grains are rebuilt for musl and
+  # packed by pack-first-party.sh (below), and the grain bridge by
+  # build-egress-bridge-static.sh — a host-target build of those ~20 bins here
+  # is pure waste.
   (cd platformd-rs && cargo build --release \
-      --bin web-fetch --bin code-exec --bin workspace-monitor --bin llm-fake \
-      --bin compose-runner --bin photoprism-bridge --bin ha-bridge \
-      --bin github-bridge) \
-    || die "cargo build (grains)"
+      --bin photoprism-bridge) \
+    || die "cargo build (app bridges)"
   # The static grain bridge (egress + image ingress). Now a single artifact
   # used by *every* egress grain — the agent's providers/search/fetch
   # included — so build it as part of the normal build. The script adds the
@@ -232,9 +227,9 @@ fi
 
 # --- 3. boot + admin -------------------------------------------------
 echo "dev-setup: starting platformd on $BASE"
-# First-party grains are image-packaged; image grains run under crun/runsc, not
-# bwrap. Default to the gVisor tier (runs everywhere runsc works, incl.
-# hybrid-cgroup hosts where crun can't); override to exercise host-kernel crun.
+# Every grain is image-packaged and runs under runsc or crun. Default to the
+# gVisor tier (runs everywhere runsc works, incl. hybrid-cgroup hosts where
+# crun can't); override to exercise host-kernel crun.
 export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \

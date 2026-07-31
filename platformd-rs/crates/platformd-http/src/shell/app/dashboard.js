@@ -1132,18 +1132,14 @@ export function UsersTab() {
 export function IsolationTab() {
   const app = useApp();
   const { data, reload } = useLoader(() => getJson("/api/admin/isolation"), [app.tick]);
-  const defaultIso = data?.defaultIsolation ?? "bwrap";
+  const defaultIso = data?.defaultIsolation ?? "gvisor";
   const count = data?.privilegedCount ?? 0;
   const pkgs = data?.packages || [];
 
   // The effective launcher for a package: an explicit grant wins; else the
-  // server default (gVisor when enabled, legacy bwrap otherwise). An
-  // ungranted compose package can't run under gVisor — flag it.
-  const effective = (p) => {
-    if (p.grantedTier) return p.grantedTier;
-    if (defaultIso === "gvisor") return p.isCompose ? "needs grant" : "gvisor";
-    return p.isCompose ? "compose" : "bwrap";
-  };
+  // server default (gVisor unless the host-kernel opt-out is set). Every
+  // package is one OCI image, so packaging no longer affects this.
+  const effective = (p) => p.grantedTier || defaultIso;
 
   async function grant(p, tier) {
     if (!p.contentDigest) {
@@ -1170,22 +1166,21 @@ export function IsolationTab() {
     <h2>isolation tiers</h2>
     <p class="status">
       Default sandbox: <code>${defaultIso}</code>${
-        defaultIso === "bwrap"
-          ? " (gVisor not enabled — set DARUDE_DEFAULT_ISOLATION=gvisor)"
-          : ""
+        defaultIso === "gvisor"
+          ? ""
+          : " (gVisor disabled — unset DARUDE_DEFAULT_ISOLATION to restore it)"
       }. ${count} package${count === 1 ? "" : "s"} granted a privileged
       (host-kernel) tier. Grants key on a package's content digest, so an
       update re-requires approval. See docs/isolation-tiers.md.
     </p>
     <table>
       <thead><tr>
-        <th>app</th><th>runtime</th><th>digest</th><th>effective tier</th><th>grant</th>
+        <th>app</th><th>digest</th><th>effective tier</th><th>grant</th>
       </tr></thead>
       <tbody>
         ${pkgs.map(
           (p) => html`<tr key=${p.packageId}>
             <td>${p.name}</td>
-            <td>${p.isCompose ? "compose" : "process"}</td>
             <td><code class="id">${p.contentDigest ? p.contentDigest.replace(/^sha256:/, "").slice(0, 10) : "—"}</code></td>
             <td>${
               p.grantedTier
@@ -1196,9 +1191,7 @@ export function IsolationTab() {
               ${
                 p.grantedTier
                   ? html`<button onClick=${() => revoke(p)}>revoke</button>`
-                  : p.isCompose
-                    ? html`<button onClick=${() => grant(p, "compose")}>grant compose</button>`
-                    : html`<button onClick=${() => grant(p, "bwrap")}>grant bwrap</button>`
+                  : html`<button onClick=${() => grant(p, "host-kernel")}>grant host-kernel</button>`
               }
             </td>
           </tr>`,

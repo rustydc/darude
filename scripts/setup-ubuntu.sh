@@ -4,12 +4,12 @@
 #
 # What this installs:
 #   - System packages: build toolchain, libs, sandboxing tools,
-#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (javac
-#     for collab-notes; the `jar` tool wave's fetch.sh patches the
-#     server jar with), Node.js (grist), Python 3 (grist),
+#     OpenJDK 8 JRE (wave's bundled runtime) + OpenJDK 21 JDK (the `jar`
+#     tool wave's fetch.sh patches the server jar with), Node.js (grist),
+#     Python 3 (grist),
 #     PostgreSQL (miniflux/outline's bundled datastore), Redis
 #     (outline bundles redis-server), curl / git / unzip /
-#     xxd / socat / bubblewrap / capnp / skopeo.
+#     xxd / socat / capnp / skopeo.
 #   - gVisor (runsc) — the untrusted-grain isolation tier — from the
 #     gVisor release bucket (sha512-verified), into /usr/local/bin.
 #   - umoci — unpacks OCI images for the `runtime: image` packaging
@@ -20,8 +20,8 @@
 #     NOT Ubuntu's `yarn` package, which is cmdtest's shell-test
 #     tool and collides on the name. If cmdtest yarn is detected
 #     we remove it first.
-#   - pnpm via corepack (used by apps/wave and apps/collab-notes
-#     for their build steps).
+#   - pnpm via corepack (apps/memos builds memos from upstream source,
+#     whose build uses pnpm).
 #
 # Doesn't touch: anything user-scoped beyond ~/.cargo, ~/.rustup,
 # corepack's per-user shims. No deps pulled into the project tree
@@ -62,7 +62,7 @@ warn() { printf "\033[1;33m   ! %s\033[0m\n" "$*"; }
 
 if [ "$CHECK_ONLY" = "1" ]; then
   step "Versions"
-  for c in rustc cargo go node npm corepack yarn pnpm capnp bwrap runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
+  for c in rustc cargo go node npm corepack yarn pnpm capnp runsc crun skopeo umoci newuidmap x86_64-linux-musl-gcc socat postgres java javac jar python3 git curl; do
     printf "  %-10s %s\n" "$c:" "$(version_of $c)"
   done
   exit 0
@@ -111,7 +111,6 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   jq \
   bash \
   socat \
-  bubblewrap \
   capnproto \
   skopeo \
   crun \
@@ -173,15 +172,14 @@ fi
 # --rootless whenever platformd is non-root, which uses a single-uid
 # /proc/self/uid_map — so no /etc/subuid ranges and no uidmap/newuidmap
 # setuid helpers. The one host prerequisite is unprivileged user namespaces
-# (user.max_user_namespaces > 0), the same thing the bwrap tier already needs.
+# (user.max_user_namespaces > 0).
 note "rootless runsc: requires unprivileged userns (user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo '?')); no subuid/newuidmap needed."
 
 # Ubuntu >= 23.10 additionally gates unprivileged userns behind AppArmor
 # (kernel.apparmor_restrict_unprivileged_userns=1 by default on 24.04):
 # a binary with no profile granting `userns` gets EPERM at clone time and
 # a rootless grain dies instantly at launch. Ubuntu ships grants for its
-# own packages (bwrap among them); our hand-installed runsc needs one of
-# its own. Install a minimal unconfined-with-userns profile whenever the
+# own packages; our hand-installed runsc needs one of its own. Install a minimal unconfined-with-userns profile whenever the
 # restriction knob exists. (GitHub's ubuntu-24.04 runners disable the
 # restriction, which is why CI never trips this.)
 step "AppArmor userns grant for runsc"
@@ -257,8 +255,8 @@ if have node && node -e 'process.exit(parseInt(process.versions.node.split(".")[
 else
   step "Node.js 24.x (via NodeSource)"
   # Non-fatal: a restricted network policy may block deb.nodesource.com, and
-  # only the JS apps (wave, collab-notes, memos web build) need node — the
-  # core platformd-rs workspace and dev-setup don't.
+  # only the JS apps (grist, memos web build) need node — the core
+  # platformd-rs workspace and dev-setup don't.
   if curl -fsSL https://deb.nodesource.com/setup_24.x | need_sudo bash - \
      && need_sudo apt-get install -y nodejs; then
     note "node $(node --version)"
@@ -335,13 +333,13 @@ note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 step "Corepack (yarn + pnpm)"
 # Non-fatal: needs node (skipped above if NodeSource was blocked) and reaches
 # repo.yarnpkg.com / the npm registry, which a restricted network policy may
-# block. yarn/pnpm are only for the JS apps (grist, wave, collab-notes).
+# block. yarn/pnpm are only for the JS apps (grist, memos).
 if have node \
    && need_sudo corepack enable \
    && corepack prepare yarn@stable --activate \
    && corepack prepare pnpm@latest --activate; then
   # Pin to current stable versions so grist's grist-core lockfile resolves
-  # cleanly and the wave/collab-notes pnpm packages too.
+  # cleanly, and memos' upstream pnpm lockfile too.
   note "yarn: $(yarn --version)"
   note "pnpm: $(pnpm --version)"
 else
@@ -353,7 +351,7 @@ fi
 step "Done"
 note "All build deps installed. Useful next steps:"
 note "  cd platformd-rs && cargo build --release --workspace"
-note "  pnpm install                              # apps/wave + apps/collab-notes"
+note "  bash apps/wave/fetch.sh                   # build the wave grain image"
 note "  ./apps/grist/fetch.sh                     # build grist-core (slow)"
 note "  ./apps/memos/fetch.sh                     # fetch memos binary"
 note "  ./apps/photoprism/fetch.sh                # fetch photoprism package (~400 MB)"

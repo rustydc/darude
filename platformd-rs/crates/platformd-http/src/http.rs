@@ -2551,7 +2551,7 @@ async fn route_api_users_post(
 // --- admin: isolation tiers (the host-kernel sandbox whitelist) --------
 //
 // Default isolation is gVisor; an admin opts a package's *content digest*
-// into a privileged host-kernel tier ('bwrap'|'compose'). See
+// into the privileged host-kernel tier. See
 // docs/isolation-tiers.md. Admin-only; keyed on digest (never name).
 
 /// GET /api/admin/isolation — packages with their digest + current grant,
@@ -2583,18 +2583,11 @@ async fn route_api_admin_isolation_get(
     let mut privileged_count = 0;
     for (id, digest, created_at) in rows {
         let manifest = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
-        let (name, is_compose) = match &manifest {
+        let name = match &manifest {
             Some(m) => {
-                let is_compose = matches!(
-                    m.primary_grain().runtime,
-                    darude_platformd_lib::manifest::RuntimeSpec::Compose { .. }
-                );
-                (
-                    if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
-                    is_compose,
-                )
+                if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
             }
-            None => (id.clone(), false),
+            None => id.clone(),
         };
         let granted = digest
             .as_deref()
@@ -2606,7 +2599,6 @@ async fn route_api_admin_isolation_get(
             "packageId": id,
             "name": name,
             "contentDigest": digest,
-            "isCompose": is_compose,
             "grantedTier": granted,
             "createdAt": created_at,
         }));
@@ -2614,7 +2606,7 @@ async fn route_api_admin_isolation_get(
     json(
         StatusCode::OK,
         serde_json::json!({
-            "defaultIsolation": if default_gvisor { "gvisor" } else { "bwrap" },
+            "defaultIsolation": if default_gvisor { "gvisor" } else { "host-kernel" },
             "privilegedCount": privileged_count,
             "packages": packages,
         }),
@@ -2642,8 +2634,11 @@ async fn route_api_admin_isolation_grant(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    if body.tier != "bwrap" && body.tier != "compose" {
-        return err(StatusCode::BAD_REQUEST, "tier must be 'bwrap' or 'compose'");
+    // 'host-kernel' is the tier; 'bwrap'/'compose' are legacy spellings of the
+    // same thing (TrustClass::from_grant maps all three), still accepted so
+    // old scripts keep working.
+    if body.tier != "host-kernel" && body.tier != "bwrap" && body.tier != "compose" {
+        return err(StatusCode::BAD_REQUEST, "tier must be 'host-kernel'");
     }
     if body.content_digest.is_empty() {
         return err(StatusCode::BAD_REQUEST, "contentDigest required");
@@ -5464,7 +5459,7 @@ mod tests {
     async fn launched_response_surfaces_routed_grain_as_primary() {
         use darude_platformd_lib::install::{InstalledInstance, LaunchedGrain};
         let m = darude_platformd_lib::manifest::parse(
-            "id: x\nname: X\nversion: '0'\nruntime: { type: command, command: [/bin/true] }\n",
+            "id: x\nname: X\nversion: '0'\nruntime: { type: image, image: darude.local/t, command: [/bin/true] }\n",
         )
         .unwrap();
         let mk = |grain: &str, inst: &str, route: Option<&str>| LaunchedGrain {
@@ -5973,7 +5968,7 @@ mod tests {
     }
 
     const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
-        runtime: { type: command, command: [/bin/true] }\n\
+        runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
         rights: [read, write]\n\
         api: forge.v1\n";
 
@@ -6003,7 +5998,7 @@ mod tests {
             "pkg2",
             "prov",
             "id: p\nname: P\nversion: '0'\n\
-             runtime: { type: command, command: [/bin/true] }\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              api: llm.chat.v1\n",
         );
         assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);

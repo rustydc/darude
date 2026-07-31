@@ -23,7 +23,7 @@ matching Step 4 below.
 https://darude.example.com/             ← shell (login, admin, audit)
 https://wave-xxxxxxxx.darude.example.com/        ← Apache Wave grain
 https://basic-chat-xxxxxxxx.darude.example.com/  ← chat grain
-https://collab-notes-xxxxxxxx.darude.example.com/ ← Java notes grain
+https://photoprism-xxxxxxxx.darude.example.com/  ← photo library grain
 ```
 
 Each grain on its own subdomain (cookie isolation), TLS-terminated
@@ -74,7 +74,7 @@ For isolation, issue `*.darude.example.com` via DNS-01:
 - Elastic IP attached.
 - Security group: 80/443 inbound; 22 from your IP.
 - Ubuntu 24.04 kernels allow unprivileged user namespaces by
-  default (bwrap and runsc — the default gVisor grain tier — both
+  default (runsc — the default gVisor grain tier — and crun both
   need them).
 
 ```sh
@@ -124,7 +124,7 @@ which you get on any filesystem; see `docs/grain-templates.md`).
 `--with-apps` runs `scripts/setup-ubuntu.sh` + `scripts/build-apps.sh`
 on the host to build the bridged catalog (miniflux, forgejo, grist,
 hedgedoc, …) and seal their state templates — the Docker image itself
-only ships Wave, collab-notes, and the first-party grains, and the
+only ships Wave and the first-party grains, and the
 template builds boot each grain once under gVisor, which can't happen
 inside `docker build`.
 
@@ -233,8 +233,9 @@ curl -X POST -H 'content-type: application/json' \
   the app is still booting. Wave takes 5–10s; readiness fires only
   after `start.sh` confirms the JVM is listening on `:9898`.
 
-- **`bwrap: setting up uid map: write...`** — the kernel is
-  blocking unprivileged user namespaces. On the host:
+- **Grain launches die creating user namespaces** (permission
+  errors from runsc/crun at clone time) — the kernel is blocking
+  unprivileged user namespaces. On the host:
   `sudo sysctl -w kernel.unprivileged_userns_clone=1` and add that
   line to `/etc/sysctl.d/99-darude.conf`. Ubuntu 24.04 has it on
   by default; some Debian images don't.

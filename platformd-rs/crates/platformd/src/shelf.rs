@@ -538,7 +538,7 @@ version: 0.0.0
 grains:
   - id: main
     auto_start: true
-    runtime: { type: command, command: ["/bin/true"] }
+    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
     routes: [{ path: /, type: http }]
     api: subagent.v1
     hooks: { accept_caps: true }

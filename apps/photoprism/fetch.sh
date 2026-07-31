@@ -37,25 +37,67 @@ DIST="dist/photoprism"
 
 if [ -x "$DIST/bin/photoprism" ] && [ -z "${PHOTOPRISM_CLEAN:-}" ]; then
   echo "photoprism: $DIST already fetched; re-run with PHOTOPRISM_CLEAN=1 to refresh."
-  exit 0
-fi
-
-if [ -n "${PHOTOPRISM_CLEAN:-}" ]; then
-  echo "photoprism: PHOTOPRISM_CLEAN=1 — wiping $DIST."
-  rm -rf "$DIST"
-fi
-
-echo "photoprism: downloading $URL..."
-mkdir -p "$DIST"
-if command -v curl >/dev/null; then
-  curl -fL "$URL" | tar -xz -C "$DIST"
 else
-  wget -qO- "$URL" | tar -xz -C "$DIST"
+  if [ -n "${PHOTOPRISM_CLEAN:-}" ]; then
+    echo "photoprism: PHOTOPRISM_CLEAN=1 — wiping $DIST."
+    rm -rf "$DIST"
+  fi
+
+  echo "photoprism: downloading $URL..."
+  mkdir -p "$DIST"
+  if command -v curl >/dev/null; then
+    curl -fL "$URL" | tar -xz -C "$DIST"
+  else
+    wget -qO- "$URL" | tar -xz -C "$DIST"
+  fi
+
+  if [ ! -x "$DIST/bin/photoprism" ]; then
+    echo "photoprism: extraction finished but $DIST/bin/photoprism is missing" >&2
+    exit 1
+  fi
+  "$DIST/bin/photoprism" --version || true
+  echo "photoprism: $DIST ready."
 fi
 
-if [ ! -x "$DIST/bin/photoprism" ]; then
-  echo "photoprism: extraction finished but $DIST/bin/photoprism is missing" >&2
-  exit 1
+# --- pack the grain image -------------------------------------------------
+# Self-contained OCI archive (runtime: image): the photoprism binary + its glibc
+# closure, the bundled libtensorflow, the embedded assets, the capnp bridge, and
+# a static busybox /bin/sh. Nothing of the host /usr is bound at runtime, which
+# is what lets the grain run under gVisor with no host coupling.
+REPO="$(cd ../.. && pwd)"
+
+BRIDGE="$REPO/platformd-rs/target/release/photoprism-bridge"
+PACK_ARGS=(
+  --bin "$DIST/bin/photoprism:/app/bin/photoprism"
+  --add "$DIST/lib:/app/lib"
+  --add "$DIST/assets:/app/assets"
+  --add "start.sh:/app/start.sh"
+  --busybox
+)
+
+# The capnp sidecar is optional (start.sh degrades to HTTP-only without it), so
+# only bundle it when the host has built it — same shape as rustpad.
+if [ -x "$BRIDGE" ]; then
+  PACK_ARGS+=(--bin "$BRIDGE:/app/bin/photoprism-bridge")
+else
+  echo "photoprism: photoprism-bridge not built; packing without photoprism.v1." >&2
+  echo "photoprism: (cd platformd-rs && cargo build --release -p darude-photoprism-bridge)" >&2
 fi
-"$DIST/bin/photoprism" --version || true
-echo "photoprism: $DIST ready."
+
+# ffmpeg is the one optional feature dep worth bundling: without it photoprism
+# can't transcode video. The old command-runtime grain picked it up from the
+# host's /usr ro-bind; an image has to carry it. exiftool/darktable/rawtherapee
+# are NOT bundled (exiftool is a perl script needing a whole interpreter tree),
+# so extended metadata and RAW conversion fall back to photoprism's internal
+# decoders. See README.
+if command -v ffmpeg >/dev/null; then
+  PACK_ARGS+=(--bin "$(command -v ffmpeg):/usr/bin/ffmpeg")
+else
+  echo "photoprism: ffmpeg not on this host; packing without video transcoding." >&2
+fi
+
+bash "$REPO/scripts/pack-app-image.sh" \
+  "${PACK_ARGS[@]}" \
+  --name "darude.local/photoprism" \
+  --out "img.tar" >/dev/null
+echo "photoprism: packed img.tar (runtime: image)"

@@ -622,7 +622,7 @@ mod tests {
 id: router
 name: Router
 version: 0.1.0
-runtime: { type: command, command: ["./r"] }
+runtime: { type: image, image: darude.local/t, command: ["./r"] }
 requires:
   providers: { interface: llm.chat.v1, rights: [complete], many: true }
   llm: { interface: llm.chat.v1, rights: [complete] }
