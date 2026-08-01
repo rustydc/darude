@@ -62,7 +62,8 @@ mkdir -p "$NODERED_USER_DIR"
 if [ ! -s "$SECRET_FILE" ]; then
   head -c 32 /dev/urandom | base64 | tr -d '/+=\n' > "$SECRET_FILE"
 fi
-export NODERED_CREDENTIAL_SECRET="$(cat "$SECRET_FILE")"
+NODERED_CREDENTIAL_SECRET="$(cat "$SECRET_FILE")"
+export NODERED_CREDENTIAL_SECRET
 export NODERED_LOG_LEVEL="${NODERED_LOG_LEVEL:-info}"
 
 # --- 2b. tool inlet: socket + custom node ---
@@ -94,7 +95,7 @@ node "$APP/gen-cap-nodes.cjs" "$DARUDE_NODERED_CAPS_FILE" \
 node "$RED_JS" --settings "$APP/settings.cjs" --userDir "$NODERED_USER_DIR" &
 NODERED_PID=$!
 
-for i in $(seq 1 120); do
+for _ in $(seq 1 120); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi

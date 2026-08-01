@@ -36,6 +36,7 @@ LOG=${LOG:-/tmp/darude-rs-subagent-keep.log}
 COOKIES=/tmp/darude-rs-subagent-keep.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES"
@@ -210,7 +211,7 @@ echo "PASS: platformd restarted, logged back in"
 # The first /api/tools request wakes the parent; the replay-on-ready
 # then re-delivers the keep grant into its stash. Poll for it.
 RESTASHED=0
-for i in $(seq 1 45); do
+for _ in $(seq 1 45); do
   sleep 1
   if echo " $(tool_handles 2>/dev/null || true) " | grep -q " worker "; then
     RESTASHED=1

@@ -38,6 +38,7 @@ COOKIES=/tmp/darude-rs-subbudget.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 FIX=scripts/fixtures/agent-budget
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 # The fixture reuses the platform's imaged enforcer + chat grains; stage

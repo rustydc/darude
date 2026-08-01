@@ -37,7 +37,7 @@ done
 # fully repopulated (6 caps for TARS, 4 for CASE).
 for pair in "$VTARS:6" "$VCASE:1"; do
   id="${pair%%:*}"; want="${pair#*:}"
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     n=$(curl -s --max-time 10 -b "$J" "$BASE/app/$id/api/tools" \
       | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('caps',[])))" 2>/dev/null || echo 0)
     [ "${n:-0}" -ge "$want" ] && break

@@ -33,6 +33,7 @@ COOKIES=/tmp/darude-rs-shelf.cookies
 BCOOK=/tmp/darude-rs-shelf-bob.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES" "$BCOOK"

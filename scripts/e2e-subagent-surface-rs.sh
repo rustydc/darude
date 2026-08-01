@@ -33,6 +33,7 @@ BCOOKIES=/tmp/darude-rs-surface-bob.cookies
 CCOOKIES=/tmp/darude-rs-surface-carol.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$ACOOKIES" "$BCOOKIES" "$CCOOKIES"

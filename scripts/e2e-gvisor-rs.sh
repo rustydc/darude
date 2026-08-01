@@ -35,7 +35,7 @@ IGNORE_CGROUPS=${DARUDE_RUNSC_IGNORE_CGROUPS:-1}
 # the launch path is also covered by the darude-sandbox unit tests and the
 # gvisor-session-spike. A real host runs the full assertion below.
 IGNORE_FLAG=""; [ "$IGNORE_CGROUPS" = "1" ] && IGNORE_FLAG="--ignore-cgroups"
-if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none do true >/dev/null 2>&1; then
+if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none "do" true >/dev/null 2>&1; then
   echo "SKIP: runsc present but can't execute here (platform=$PLATFORM); skipping gVisor e2e"
   exit 0
 fi
@@ -46,6 +46,7 @@ LOG=${LOG:-/tmp/darude-gvisor-e2e.log}
 COOKIES=/tmp/darude-gvisor-e2e.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 if [ ! -x "$BIN" ]; then
@@ -145,7 +146,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   sleep 1
   curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
 done
@@ -162,7 +163,7 @@ echo "launched llm-fake instance: $INSTANCE"
 
 # Wait for ready.
 READY=0
-for i in $(seq 1 40); do
+for _ in $(seq 1 40); do
   sleep 1
   ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
     | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
@@ -243,7 +244,7 @@ echo "PASS: OCI bundle is a self-contained image grain (no host binds, overlay-w
 WF_INSTANCE=$(launch_app "$COOKIES" "$PORT" web-fetch)
 echo "launched web-fetch instance: $WF_INSTANCE"
 WF_READY=0
-for i in $(seq 1 40); do
+for _ in $(seq 1 40); do
   sleep 1
   ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
     | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
@@ -340,7 +341,7 @@ YAML
   echo "PASS: package uploaded as a tarball + installed (no registry, no workspace write)"
 
   IMG_READY=0
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     sleep 1
     ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
       | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
@@ -389,7 +390,7 @@ PY
   HTTP_SOCK="$DATA_DIR/instances/$IMG_INST/run/http.sock"
   [ -S "$HTTP_SOCK" ] || { echo "FAIL: grain http.sock not bound at $HTTP_SOCK"; exit 1; }
   BODY=""
-  for i in $(seq 1 15); do
+  for _ in $(seq 1 15); do
     BODY=$(curl -s --unix-socket "$HTTP_SOCK" http://itest/ 2>/dev/null || true)
     echo "$BODY" | grep -q "$IMG_MARKER" && break
     sleep 1
@@ -441,7 +442,7 @@ YAML
   echo "PASS: packed llm-fake scratch image uploaded ($(du -h "$LF_APP/img.tar" | cut -f1) archive)"
   rm -rf "$LF_APP"
   LF_READY=0
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     sleep 1
     ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
       | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
@@ -472,7 +473,7 @@ else
     --out platformd-rs/crates/apps/cap-echo/img.tar --at /cap-echo --name darude.local/cap-echo --strip >/dev/null
   CE=$(launch_app "$COOKIES" "$PORT" cap-echo)
   CE_READY=0
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     sleep 1
     ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
       | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")

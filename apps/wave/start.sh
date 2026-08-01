@@ -93,7 +93,7 @@ JAVA_PID=$!
 
 # Wait up to ~30s for Wave's HTTP to accept connections. /dev/tcp is a
 # bash builtin so we don't add a binary dependency.
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi

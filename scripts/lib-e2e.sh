@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # ---------------------------------------------------------------------
 # Common boot/teardown harness for the platformd e2e scripts.
 #
@@ -44,7 +45,7 @@ start_platformd() {
     "$BIN" >> "$LOG" 2>&1 &
   PLATFORMD_PID=$!
   trap 'kill $PLATFORMD_PID 2>/dev/null || true; e2e_kill_stale' EXIT
-  for i in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     sleep 1
     curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
   done
@@ -71,7 +72,7 @@ api() { curl -sf -b "$COOKIES" "$@"; }
 # $COOKIES). Fails the script if they don't come up.
 e2e_wait_ready() {
   local want="$1" jar="${2:-$COOKIES}" ready=0
-  for i in $(seq 1 45); do
+  for _ in $(seq 1 45); do
     sleep 1
     ready=$(curl -sf -b "$jar" "http://localhost:$PORT/api/instances" \
       | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" \

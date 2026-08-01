@@ -29,6 +29,7 @@ LOG=${LOG:-/tmp/darude-rs-e2e.log}
 COOKIES=/tmp/darude-rs-e2e.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 # Host-run grain binaries from pre-image runs also need reaping.

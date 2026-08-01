@@ -87,7 +87,9 @@ apply_patch "$PATCH2" models/user/avatar.go darudeAvatarLink
 echo "forgejo: building (TAGS=\"$TAGS\") — frontend + backend, this is slow..."
 mkdir -p .gocache .gomodcache
 export GOFLAGS=-mod=mod
-export GOCACHE="$(pwd)/.gocache" GOMODCACHE="$(pwd)/.gomodcache"
+GOCACHE="$(pwd)/.gocache"
+GOMODCACHE="$(pwd)/.gomodcache"
+export GOCACHE GOMODCACHE
 # Derive a CLEAN semver for the build. A `--depth 1 --branch <branch>` clone
 # carries no tags, so the Makefile's `git describe --tags` falls back to a
 # bare commit SHA and produces a version like "bb5919e+gitea-1.22.0". The

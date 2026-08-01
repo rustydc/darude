@@ -67,7 +67,7 @@ set -euo pipefail
 MOUNT=/srv/darude
 REPO_URL=https://github.com/rustydc/darude.git
 BRANCH=main
-DEVICE= HOST= EMAIL=
+DEVICE="" HOST="" EMAIL=""
 WIPE=0 WITH_APPS=0 UP=0 ASSUME_YES=0
 
 while [ $# -gt 0 ]; do

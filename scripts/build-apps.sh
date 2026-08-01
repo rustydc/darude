@@ -28,7 +28,6 @@
 # platformd binary (built up front) + runsc on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ROOT="$(pwd)"
 
 CLEAN=0
 ASSUME_YES=0

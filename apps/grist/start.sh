@@ -229,7 +229,7 @@ GRIST_PID=$!
 # Wait for Grist to actually bind :$PORT before the doc bootstrap below needs
 # the REST API. Allow a generous window for cold-boot migrations; if Grist dies
 # outright, bail so the grain restarts cleanly.
-for i in $(seq 1 240); do
+for _ in $(seq 1 240); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi
@@ -257,7 +257,7 @@ api_ready=
 # Generous window: the grain is already Ready (socat is up), so a slow
 # cold-boot API warmup here doesn't risk the readiness deadline — only this
 # bootstrap waits, and timing out would needlessly restart a Ready grain.
-for i in $(seq 1 240); do
+for _ in $(seq 1 240); do
   code=$(curl -sS -o /tmp/grist-ws.json -w '%{http_code}' \
     -H "X-Darude-Username: $BOOT_USER" "$ORG_WS_URL" 2>/dev/null || echo 000)
   if [ "$code" = "200" ]; then

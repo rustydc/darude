@@ -1,0 +1,9 @@
+# Repo-wide shellcheck config. CI runs: shellcheck -x -P SCRIPTDIR -S warning
+#
+# SC2064 ("trap strings expand when set, not when signalled"): the
+# expand-now behavior is deliberate throughout. The e2e harness kills the
+# exact PID it just started and re-arms the trap after every platformd
+# (re)start (scripts/lib-e2e.sh); single-quoting would change which
+# process a stale trap kills. Cookie-file cleanups in the same traps are
+# fixed paths set once, so expansion time is immaterial there.
+disable=SC2064

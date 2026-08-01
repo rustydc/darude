@@ -45,7 +45,7 @@ fi
 PLATFORM=${DARUDE_RUNSC_PLATFORM:-systrap}
 IGNORE_CGROUPS=${DARUDE_RUNSC_IGNORE_CGROUPS:-1}
 IGNORE_FLAG=""; [ "$IGNORE_CGROUPS" = "1" ] && IGNORE_FLAG="--ignore-cgroups"
-if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none do true >/dev/null 2>&1; then
+if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none "do" true >/dev/null 2>&1; then
   echo "SKIP: runsc present but can't execute here (platform=$PLATFORM)"
   exit 0
 fi
@@ -54,6 +54,7 @@ for f in apps/forgejo/img.tar apps/workspace/img.tar; do
 done
 [ -d apps/forgejo/template ] || { echo "SKIP: apps/forgejo/template not sealed (run fetch.sh with platformd built)"; exit 0; }
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-rs-wsagent}
@@ -75,7 +76,7 @@ DARUDE_RUNSC_IGNORE_CGROUPS="$IGNORE_CGROUPS" \
 PID=$!
 trap "kill $PID 2>/dev/null || true; rm -f $COOK" EXIT
 
-for i in $(seq 1 20); do
+for _ in $(seq 1 20); do
   sleep 1
   curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break
 done
@@ -120,7 +121,7 @@ EOF
 
 wait_ready() { # <count> [timeout]
   local want="$1" t="${2:-120}" n=0
-  for i in $(seq 1 "$t"); do
+  for _ in $(seq 1 "$t"); do
     sleep 1
     n=$(curl -s -b "$COOK" "http://localhost:$PORT/api/instances" \
       | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i['status']=='ready'))" 2>/dev/null || echo 0)
@@ -165,7 +166,7 @@ ws_run() { # <workspace-grain-id> <command> [timeout-s]
 d=json.load(sys.stdin)
 print(d.get('result',{}).get('process','') if d.get('ok') else '')" 2>/dev/null)
   [ -n "$ref" ] || { echo "ws_run launch failed: $resp" >&2; echo 125; return 0; }
-  for i in $(seq 1 "$t"); do
+  for _ in $(seq 1 "$t"); do
     sleep 1
     code=$(cap_invoke "$ref" info '{}' | python3 -c "
 import json, sys
@@ -224,7 +225,7 @@ echo "PASS: repos slot bound (cap $WS1_SLOT_CAP, offerer=@coder, chained under t
 
 # Pre-clone happens off the handshake; wait until the tree exists.
 CODE=1
-for i in $(seq 1 12); do
+for _ in $(seq 1 12); do
   CODE=$(ws_run "$WS1_ID" 'cd ~/repos/*/ && git rev-parse --is-inside-work-tree' 30)
   [ "$CODE" = "0" ] && break
   sleep 3
@@ -312,7 +313,7 @@ WS2_SLOT_RIGHTS=$(sq "SELECT rights_json FROM capabilities WHERE subject_id=?1 A
 echo "PASS: delivered cap attenuated to [read] (share perms ∩ declared rights)"
 
 CODE=1
-for i in $(seq 1 12); do
+for _ in $(seq 1 12); do
   CODE=$(ws_run "$WS2_ID" 'cd ~/repos/*/ && git log --oneline -1 >/dev/null' 30)
   [ "$CODE" = "0" ] && break
   sleep 3

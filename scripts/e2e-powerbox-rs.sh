@@ -31,6 +31,7 @@ COOKIES=/tmp/darude-rs-pbox.cookies
 BCOOK=/tmp/darude-rs-pbox-bob.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES" "$BCOOK"
@@ -106,7 +107,7 @@ api -X POST -H 'content-type: application/json' \
 # Delivery is synchronous through OfferCap, but the accept lands on the
 # grain's session — poll a moment.
 GOT=0
-for i in $(seq 1 15); do
+for _ in $(seq 1 15); do
   sleep 1
   CNT=$(invoke "$ECHO_ID" receivedCount '{}' | python3 -c "import sys,json;print(json.load(sys.stdin)['result']['count'])")
   [ "$CNT" -ge 1 ] && { GOT=1; break; }
