@@ -24,6 +24,7 @@
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{Hit, WatchSet};
 // capnpc-generated code triggers style lints; we don't own it, so
@@ -110,13 +111,7 @@ impl WaveBridge {
     /// Reject a mutating call made through a read-only cap. Returns the
     /// guard error to hand straight back as the method's Promise.
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_mutate {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "wave: read-only cap — this method needs the `mutate` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("wave", "mutate", self.can_mutate)
     }
 
     /// Fire-and-check POST to one of DarudeWaveServlet's flat-JSON
@@ -1115,10 +1110,7 @@ fn main() -> Result<()> {
                     // a `read`-only cap gets a read-only view. "owner"
                     // (the supervisor's owner-session grant) implies
                     // mutate.
-                    let can_mutate = ctx
-                        .rights
-                        .iter()
-                        .any(|r| r == "mutate" || r == "owner");
+                    let can_mutate = rights::allows(&ctx.rights, "mutate");
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2 in docs/durable-held-caps.md).

@@ -29,6 +29,7 @@ use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
+use darude_runtime::rights;
 use darude_runtime::accept_cap;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
@@ -266,13 +267,7 @@ struct NoderedBridge {
 
 impl NoderedBridge {
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "nodered: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("nodered", "write", self.can_write)
     }
 
     /// GET `url`, returning the response body text.
@@ -807,7 +802,7 @@ fn main() -> Result<()> {
                     // saved token (Mechanism 2). Bind each back to its watch.
                     watches.rearm(&mut ctx.restored);
 
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    let can_write = rights::allow_write(&ctx.rights);
                     // Stamp the caller's real handle; Node-RED's header-token
                     // auth resolves it. Read/write is enforced here from the
                     // grant (Node-RED grants the API call full perms).

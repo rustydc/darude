@@ -38,6 +38,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use darude_wire::change_listener_capnp::{change_listener, subscription};
@@ -934,20 +935,8 @@ impl RustpadCap {
     /// Reject a mutating call made through a read-only cap. Returns the
     /// guard error to hand straight back as the method's Promise.
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "rustpad: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("rustpad", "write", self.can_write)
     }
-}
-
-/// Whether a grant's rights allow document mutation. "owner" (the
-/// supervisor's owner-session grant) implies write.
-fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
 }
 
 // Convenience: turn anyhow::Error into capnp::Error.
@@ -1549,7 +1538,7 @@ fn main() -> Result<()> {
                     // Mutating methods require an explicit `write` right;
                     // a `read`-only cap gets a read-only view. "owner"
                     // (the supervisor's owner-session grant) implies write.
-                    let can_write = rights_allow_write(&ctx.rights);
+                    let can_write = rights::allow_write(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2). Bind each back to its watch.
@@ -1595,20 +1584,6 @@ mod tests {
         // (std's DefaultHasher is per-process-seeded; this must not be).
         assert_eq!(text_hash(""), "cbf29ce484222325");
         assert_eq!(text_hash("hello pad"), text_hash("hello pad"));
-    }
-
-    #[test]
-    fn rights_allow_write_needs_write_or_owner() {
-        // `write` or `owner` unlocks mutation; `read` alone (or any
-        // unrelated right) does not — the declared-rights contract the
-        // session factory freezes into each cap.
-        assert!(rights_allow_write(&["write"]));
-        assert!(rights_allow_write(&["owner"]));
-        assert!(rights_allow_write(&["read", "write"]));
-        assert!(!rights_allow_write(&["read"]));
-        assert!(!rights_allow_write::<&str>(&[]));
-        // No substring/prefix leniency: rights match exactly.
-        assert!(!rights_allow_write(&["writer", "read-write"]));
     }
 
     #[test]

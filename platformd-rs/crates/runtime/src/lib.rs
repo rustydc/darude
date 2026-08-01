@@ -39,6 +39,12 @@ pub mod json_value;
 /// per-session provides from a `SessionContext`.
 pub mod sessions;
 
+/// Grant-rights checks: the shared "does this cap unlock mutation?"
+/// predicate and the standard read-only refusal, replacing per-bridge
+/// copies of both. Rights match exactly; `owner` implies every
+/// app-level right.
+pub mod rights;
+
 /// Source-side durable-watch bookkeeping (docs/durable-held-caps.md):
 /// save the caller's persistable Trigger, persist watch rows across
 /// hibernation, re-arm from the handshake re-vend, poll-and-fire with a

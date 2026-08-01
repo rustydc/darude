@@ -34,6 +34,7 @@ pub mod photoprism_v1_capnp {
 }
 use photoprism_v1_capnp::photoprism_v1;
 const PHOTOPRISM_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -162,13 +163,7 @@ struct PhotoprismBridge {
 
 impl PhotoprismBridge {
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "photoprism: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("photoprism", "write", self.can_write)
     }
 }
 
@@ -762,7 +757,7 @@ fn main() -> Result<()> {
                     // Mutating methods require an explicit `write`
                     // right; "owner" (the supervisor's owner-session
                     // grant) implies write.
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    let can_write = rights::allow_write(&ctx.rights);
                     let bridge = PhotoprismBridge { inner: inner.clone(), can_write };
                     let cap: photoprism_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
