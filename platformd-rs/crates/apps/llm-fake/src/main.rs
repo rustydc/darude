@@ -253,7 +253,7 @@ impl llm_chat_v1::Server for FakeLlm {
         resp.set_model("gpt-4o-mini-fake");
         resp.set_input_tokens(last_user.len() as u32);
         resp.set_output_tokens(last_user.len() as u32 + 11);
-        resp.set_provider_response_id(&format!("fake-{}", now_millis()));
+        resp.set_provider_response_id(format!("fake-{}", now_millis()));
         Promise::ok(())
     }
 
@@ -310,7 +310,7 @@ impl llm_chat_v1::Server for FakeLlm {
             // basic-chat turn is an agent turn now that the platform
             // notify tool is always stashed.)
             let mut resp = results.get().init_resp();
-            resp.set_text(&format!("fake-agent: {last_user}"));
+            resp.set_text(format!("fake-agent: {last_user}"));
             resp.set_error("");
             resp.set_model("gpt-4o-mini-fake");
             let _ = resp.init_steps(0);

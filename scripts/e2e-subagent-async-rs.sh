@@ -31,6 +31,7 @@ LOG=${LOG:-/tmp/darude-rs-subagent-async.log}
 COOKIES=/tmp/darude-rs-subagent-async.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES"
@@ -84,7 +85,7 @@ echo "PASS: worker_start returned (runId, conversationId) immediately"
 # model's reply to it.
 PARENT_DB="$DATA_DIR/instances/$CHAT_ID/state/chat.db"
 FIRED=""
-for i in $(seq 1 45); do
+for _ in $(seq 1 45); do
   sleep 1
   FIRED=$(python3 - "$PARENT_DB" <<'EOF' 2>/dev/null || true
 import sqlite3, sys

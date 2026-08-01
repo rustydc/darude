@@ -1103,7 +1103,7 @@ async fn route_app_proxy(
     // (ensure_running blocks until Ready) before proxying.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
-            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+            return err(StatusCode::BAD_GATEWAY, format!("grain wake failed: {e}"));
         }
     }
     if !sock.exists() {
@@ -2474,9 +2474,10 @@ async fn route_api_instance_rename(
     )
 }
 
-/// Owner-or-admin gate shared by the stop/delete/restart/rename
-/// endpoints. Returns the session user on success, or an error
-/// Response to short-circuit with.
+// Owner-or-admin gate shared by the stop/delete/restart/rename
+// endpoints (require_instance_manager, defined with the instance
+// routes). Returns the session user on success, or an error Response
+// to short-circuit with.
 
 /// POST /api/instances/:id/stop — terminate the running process
 /// (reversible; the grain stays installed and can be restarted).
@@ -4332,7 +4333,7 @@ async fn route_grain_subdomain(
         };
         if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
             if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
-                return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+                return err(StatusCode::BAD_GATEWAY, format!("grain wake failed: {e}"));
             }
         }
         if !sock.exists() {
@@ -4352,7 +4353,7 @@ async fn route_grain_subdomain(
         );
         return match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
             Ok(r) => r,
-            Err(e) => err(StatusCode::BAD_GATEWAY, &format!("grain proxy: {e}")),
+            Err(e) => err(StatusCode::BAD_GATEWAY, format!("grain proxy: {e}")),
         };
     }
     // Read grain cookie.
@@ -4426,7 +4427,7 @@ async fn route_grain_subdomain(
     // mid-provisioning — wake it (ensure_running blocks until Ready) first.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
         if let Err(e) = wake_http_grain(&state, &entry.instance_id).await {
-            return err(StatusCode::BAD_GATEWAY, &format!("grain wake failed: {e}"));
+            return err(StatusCode::BAD_GATEWAY, format!("grain wake failed: {e}"));
         }
     }
     if !sock.exists() {
@@ -4783,14 +4784,14 @@ async fn route_api_powerbox_request_approve(
         .ok()
         .map(|(m, gid)| {
             m.grain(&gid)
-                .map(|g| g.exports().iter().any(|e| *e == req.interface))
+                .map(|g| g.exports().contains(&req.interface))
                 .unwrap_or(false)
         })
         .unwrap_or(false);
     if !provides {
         return err(
             StatusCode::BAD_REQUEST,
-            &format!("source does not provide {}", req.interface),
+            format!("source does not provide {}", req.interface),
         );
     }
     let parent_id = source_access.and_then(|g| g.cap_id);
@@ -4944,7 +4945,7 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     };
     let body: InvokeReq = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad json: {e}")),
     };
 
     // Target: a stashed returned cap (self-authorizing) or a grain (access
@@ -5052,7 +5053,7 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
     };
     let body: ScheduleReq = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
-        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("bad json: {e}")),
     };
     let when = match (body.at_epoch_ms, body.after_ms, body.every_ms) {
         (Some(ms), None, None) => darude_platformd_lib::rpc::console::When::At(ms),
@@ -5078,7 +5079,7 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
         now,
     ) {
         Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -5106,7 +5107,7 @@ async fn route_api_grain_schedules(State(state): State<AppState>, req: Request<B
     // Rows are owned by the target grain id (owner_subject == grain_id).
     let rows = match state.broker.list_scheduled_triggers_for_owner(&grain_id) {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let out: Vec<serde_json::Value> = rows
         .iter()
@@ -5155,7 +5156,7 @@ async fn route_api_grain_schedule_cancel(
         .delete_scheduled_trigger(&sched_id, Some(&grain_id))
     {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

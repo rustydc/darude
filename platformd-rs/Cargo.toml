@@ -41,6 +41,16 @@ members = [
     "crates/gvisor-session-spike",
 ]
 
+[workspace.lints.clippy]
+# Session-factory and wiring callbacks carry their full signatures on
+# purpose; a type alias would move the complexity out of sight, not
+# remove it.
+type_complexity = "allow"
+# HTTP handlers put axum's Response in the Err position by design;
+# boxing every error to shrink the variant would churn each handler
+# for no behavioral gain.
+result_large_err = "allow"
+
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"

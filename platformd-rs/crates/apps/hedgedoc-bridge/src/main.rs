@@ -720,7 +720,7 @@ impl DocSession {
 
     async fn emit_operation(&self, revision: u64, op: &TextOp) -> Result<()> {
         let payload = sio::encode_event("operation", vec![json!(revision), op.to_json(), Value::Null]);
-        self.sink.lock().await.send(Message::Text(payload.into())).await?;
+        self.sink.lock().await.send(Message::Text(payload)).await?;
         Ok(())
     }
 
@@ -819,7 +819,7 @@ async fn sio_connect(cookie: &str, display_name: &str) -> Result<(WsSink, WsStre
     wait_for(&mut stream, deadline, |f| matches!(f.as_bytes().first(), Some(b'0')))
         .await
         .context("await engine.io OPEN")?;
-    sink.send(Message::Text("40".to_string().into())).await.context("send CONNECT")?;
+    sink.send(Message::Text("40".to_string())).await.context("send CONNECT")?;
     wait_for(&mut stream, deadline, |f| matches!(sio::parse(f), sio::Frame::Connect))
         .await
         .context("await socket.io CONNECT")?;
@@ -866,7 +866,7 @@ async fn bootstrap_doc(
         };
         match sio::parse(&frame) {
             sio::Frame::EnginePing => {
-                let _ = sink.lock().await.send(Message::Text("3".to_string().into())).await;
+                let _ = sink.lock().await.send(Message::Text("3".to_string())).await;
             }
             sio::Frame::Event(ev) if ev.name == "doc" => {
                 let obj = ev.args.first().ok_or_else(|| anyhow!("doc event has no payload"))?;
@@ -899,7 +899,7 @@ async fn read_loop(session: Rc<DocSession>, mut stream: WsStream) -> Result<()> 
         let frame = item?;
         match sio::parse(&frame) {
             sio::Frame::EnginePing => {
-                let _ = session.sink.lock().await.send(Message::Text("3".to_string().into())).await;
+                let _ = session.sink.lock().await.send(Message::Text("3".to_string())).await;
             }
             sio::Frame::Disconnect => break,
             sio::Frame::Event(ev) => handle_event(&session, ev).await,

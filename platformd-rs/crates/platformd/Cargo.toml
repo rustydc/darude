@@ -13,6 +13,9 @@ publish.workspace = true
 # Test-only grain binary for the durable-held-caps gVisor smoke test
 # (tests/durable_gvisor_smoke.rs). Defined here (not a separate crate) so the
 # integration test gets its built path via CARGO_BIN_EXE_durable-smoke-grain.
+[lints]
+workspace = true
+
 [[bin]]
 name = "durable-smoke-grain"
 path = "tests/bin/durable_smoke_grain.rs"

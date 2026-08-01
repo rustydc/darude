@@ -47,7 +47,7 @@ Three properties make it safe:
 | Platform-served impl (records + pokes; grants nothing) | `crates/platformd/src/rpc/powerbox.rs` |
 | Queue core (create/list/resolve; Send, Db-only) | `crates/platformd/src/powerbox.rs` |
 | Launch-time grant (self-referenced, severable alone) | `install::grant_powerbox_caps` |
-| Resolver branch (serves the cap at handshake) | `supervisor.rs` (`powerbox_request.v1`) |
+| Resolver branch (serves the cap at handshake) | `supervisor/resolvers.rs` (`powerbox_request.v1`) |
 | Consent API (list / approve / deny) | `http.rs` (`/api/powerbox/requests…`) |
 | Shell: consent cards + nav badge | `shell/app/dashboard.js` (`ConsentRequests`), `main.js` (`Nav`) |
 | Launch-time slot picker (the pre-launch face) | `shell/app/main.js` (`LaunchDialog`) |

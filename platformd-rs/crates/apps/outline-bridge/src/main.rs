@@ -658,85 +658,6 @@ async fn fetch_changes(
     Ok(parse_changes(resp.data, since))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use outline_v1_capnp::outline_v1::ChangeKind;
-
-    fn ev(name: &str, doc: &str, at: &str) -> WireEvent {
-        WireEvent {
-            name: name.into(),
-            document_id: Some(doc.into()),
-            collection_id: Some("col-1".into()),
-            created_at: at.into(),
-            actor: Some(WireActor { name: "Alice".into() }),
-        }
-    }
-
-    #[test]
-    fn classify_maps_event_names() {
-        assert_eq!(classify("documents.create"), ChangeKind::Created);
-        assert_eq!(classify("documents.update"), ChangeKind::Updated);
-        assert_eq!(classify("documents.publish"), ChangeKind::Updated);
-        assert_eq!(classify("documents.delete"), ChangeKind::Deleted);
-        assert_eq!(classify("collections.create"), ChangeKind::Other);
-    }
-
-    #[test]
-    fn parse_rfc3339_millis_basics() {
-        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z"), 0);
-        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:01Z"), 1000);
-        assert!(parse_rfc3339_millis("bad") == 0);
-        assert!(
-            parse_rfc3339_millis("2024-06-25T12:00:00Z")
-                > parse_rfc3339_millis("2024-06-25T11:59:59Z")
-        );
-    }
-
-    #[test]
-    fn parse_changes_filters_orders_and_cursors() {
-        // Outline returns newest-first; we keep at > since, oldest-first.
-        let events = vec![
-            ev("documents.update", "d3", "2024-01-01T00:00:30Z"),
-            ev("documents.create", "d2", "2024-01-01T00:00:20Z"),
-            ev("documents.update", "d1", "2024-01-01T00:00:10Z"),
-        ];
-        let since = parse_rfc3339_millis("2024-01-01T00:00:15Z");
-        let (changes, next) = parse_changes(events, since);
-        // Only d2 (20s) and d3 (30s) survive; ordered oldest-first.
-        let ids: Vec<&str> = changes.iter().map(|c| c.document_id.as_str()).collect();
-        assert_eq!(ids, ["d2", "d3"]);
-        assert_eq!(changes[0].kind, ChangeKind::Created);
-        assert_eq!(changes[0].actor, "Alice");
-        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30Z"));
-        // Nothing newer than the latest -> cursor unchanged, no changes.
-        let (none, n2) = parse_changes(vec![], next);
-        assert!(none.is_empty());
-        assert_eq!(n2, next);
-    }
-
-    #[test]
-    fn watch_scope_round_trips_without_the_session_token() {
-        // The Outline session token is runtime-only: a persisted scope must
-        // come back with an empty cell (first events.list 401s and re-mints).
-        let scope = WatchScope {
-            collection_id: "col-1".into(),
-            principal: "alice".into(),
-            display: "Alice".into(),
-            outline_token: Rc::new(RefCell::new("secret".into())),
-        };
-        let json = serde_json::to_string(&scope).unwrap();
-        assert!(!json.contains("secret"));
-        let back: WatchScope = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.collection_id, "col-1");
-        assert_eq!(back.principal, "alice");
-        assert!(back.outline_token.borrow().is_empty());
-    }
-
-    // Watch persistence + the fired {kind, nextCursor, extras} payload are
-    // the shared helper's now — covered by darude_runtime::watch's tests.
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -854,4 +775,83 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use outline_v1_capnp::outline_v1::ChangeKind;
+
+    fn ev(name: &str, doc: &str, at: &str) -> WireEvent {
+        WireEvent {
+            name: name.into(),
+            document_id: Some(doc.into()),
+            collection_id: Some("col-1".into()),
+            created_at: at.into(),
+            actor: Some(WireActor { name: "Alice".into() }),
+        }
+    }
+
+    #[test]
+    fn classify_maps_event_names() {
+        assert_eq!(classify("documents.create"), ChangeKind::Created);
+        assert_eq!(classify("documents.update"), ChangeKind::Updated);
+        assert_eq!(classify("documents.publish"), ChangeKind::Updated);
+        assert_eq!(classify("documents.delete"), ChangeKind::Deleted);
+        assert_eq!(classify("collections.create"), ChangeKind::Other);
+    }
+
+    #[test]
+    fn parse_rfc3339_millis_basics() {
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:01Z"), 1000);
+        assert!(parse_rfc3339_millis("bad") == 0);
+        assert!(
+            parse_rfc3339_millis("2024-06-25T12:00:00Z")
+                > parse_rfc3339_millis("2024-06-25T11:59:59Z")
+        );
+    }
+
+    #[test]
+    fn parse_changes_filters_orders_and_cursors() {
+        // Outline returns newest-first; we keep at > since, oldest-first.
+        let events = vec![
+            ev("documents.update", "d3", "2024-01-01T00:00:30Z"),
+            ev("documents.create", "d2", "2024-01-01T00:00:20Z"),
+            ev("documents.update", "d1", "2024-01-01T00:00:10Z"),
+        ];
+        let since = parse_rfc3339_millis("2024-01-01T00:00:15Z");
+        let (changes, next) = parse_changes(events, since);
+        // Only d2 (20s) and d3 (30s) survive; ordered oldest-first.
+        let ids: Vec<&str> = changes.iter().map(|c| c.document_id.as_str()).collect();
+        assert_eq!(ids, ["d2", "d3"]);
+        assert_eq!(changes[0].kind, ChangeKind::Created);
+        assert_eq!(changes[0].actor, "Alice");
+        assert_eq!(next, parse_rfc3339_millis("2024-01-01T00:00:30Z"));
+        // Nothing newer than the latest -> cursor unchanged, no changes.
+        let (none, n2) = parse_changes(vec![], next);
+        assert!(none.is_empty());
+        assert_eq!(n2, next);
+    }
+
+    #[test]
+    fn watch_scope_round_trips_without_the_session_token() {
+        // The Outline session token is runtime-only: a persisted scope must
+        // come back with an empty cell (first events.list 401s and re-mints).
+        let scope = WatchScope {
+            collection_id: "col-1".into(),
+            principal: "alice".into(),
+            display: "Alice".into(),
+            outline_token: Rc::new(RefCell::new("secret".into())),
+        };
+        let json = serde_json::to_string(&scope).unwrap();
+        assert!(!json.contains("secret"));
+        let back: WatchScope = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.collection_id, "col-1");
+        assert_eq!(back.principal, "alice");
+        assert!(back.outline_token.borrow().is_empty());
+    }
+
+    // Watch persistence + the fired {kind, nextCursor, extras} payload are
+    // the shared helper's now — covered by darude_runtime::watch's tests.
 }

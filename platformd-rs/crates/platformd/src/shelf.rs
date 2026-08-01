@@ -182,7 +182,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
         };
         let interface = crate::rpc::offer::read_manifest_for_instance(db, &instance_id)
             .ok()
-            .and_then(|m| m.grain(&grain_id).map(|g| primary_interface(g)))
+            .and_then(|m| m.grain(&grain_id).map(primary_interface))
             .flatten();
         let m = meta.get(&(EntryKind::Grain, instance_id.clone()));
         entries.push(ShelfEntryView {

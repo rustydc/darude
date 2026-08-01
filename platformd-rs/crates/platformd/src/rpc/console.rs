@@ -61,7 +61,7 @@ thread_local! {
     // token -> stashed cap, plus an insertion-order ring for eviction.
     static CAP_STASH: RefCell<HashMap<String, StashedCap>> = RefCell::new(HashMap::new());
     static STASH_ORDER: RefCell<std::collections::VecDeque<String>> =
-        RefCell::new(std::collections::VecDeque::new());
+        const { RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Stash a returned cap, returning its `cap-stash://<token>` ref.

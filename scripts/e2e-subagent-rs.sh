@@ -38,6 +38,7 @@ LOG=${LOG:-/tmp/darude-rs-subagent.log}
 COOKIES=/tmp/darude-rs-subagent.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES"

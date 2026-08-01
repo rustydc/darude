@@ -52,7 +52,7 @@ DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" \
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
 
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
   sleep 1
 done
@@ -91,7 +91,7 @@ echo "PASS: past the gate the grain is still starting (late path exercised)"
 
 # --- 2. becomes ready late, hands-off ---------------------------------
 READY=0
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   [ "$(status)" = "ready" ] && { READY=1; break; }
   sleep 1
 done
@@ -106,13 +106,13 @@ echo "PASS: HTTP proxy serves the grain"
 
 # --- 4. restart: fresh watcher, same late-ready behavior --------------
 api -X POST "http://localhost:$PORT/api/instances/$IID/stop" >/dev/null
-for i in $(seq 1 15); do
+for _ in $(seq 1 15); do
   [ "$(status)" = "stopped" ] && break
   sleep 1
 done
 api -X POST "http://localhost:$PORT/api/instances/$IID/restart" >/dev/null
 READY=0
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   [ "$(status)" = "ready" ] && { READY=1; break; }
   sleep 1
 done

@@ -87,7 +87,7 @@ impl cap_echo::Server for CapEcho {
             }
             let resp = req.send().promise.await?;
             let text = resp.get()?.get_resp()?.get_text()?.to_str()?.to_string();
-            results.get().set_text(&format!("cap-echo[{text}]"));
+            results.get().set_text(format!("cap-echo[{text}]"));
             Ok(())
         })
     }
@@ -109,7 +109,7 @@ impl cap_echo::Server for CapEcho {
         mut results: cap_echo::PingResults,
     ) -> Promise<(), capnp::Error> {
         let msg = pry!(pry!(pry!(params.get()).get_msg()).to_str()).to_string();
-        results.get().set_msg(&format!("pong: {msg}"));
+        results.get().set_msg(format!("pong: {msg}"));
         Promise::ok(())
     }
 

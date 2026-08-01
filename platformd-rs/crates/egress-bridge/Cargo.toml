@@ -11,6 +11,9 @@ publish = false
 # the supervised grain (the bridge is PID 1 in the grain's pid
 # namespace, so it must relay SIGTERM/SIGINT itself).
 
+[lints]
+workspace = true
+
 [dependencies]
 libc = "0.2"
 

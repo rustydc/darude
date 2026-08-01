@@ -623,7 +623,7 @@ mod tests {
             let mut resp = results.get().init_resp();
             resp.set_status(200);
             resp.set_content_type("text/plain");
-            resp.set_body(&format!("fetched {url} (max={max})"));
+            resp.set_body(format!("fetched {url} (max={max})"));
             resp.set_error("");
             resp.set_truncated(false);
             Promise::ok(())

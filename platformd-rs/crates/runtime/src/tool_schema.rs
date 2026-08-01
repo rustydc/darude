@@ -85,7 +85,7 @@ fn lower_struct_fields(schema: StructSchema, in_progress: &mut HashSet<u64>) -> 
         if matches!(field.get_type().which(), TypeVariant::Capability) {
             if let Some(iface) = cap_field_interface_name(field) {
                 if let Value::Object(m) = &mut lowered {
-                    m.insert("x-cap-interface".into(), Value::String(iface.into()));
+                    m.insert("x-cap-interface".into(), Value::String(iface));
                 }
             }
         }

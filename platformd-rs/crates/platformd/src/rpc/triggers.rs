@@ -249,6 +249,7 @@ fn take_batch(broker: &Arc<Broker>, holder: &str, token: &str) -> Result<Vec<Val
 ///     supervisor's schedule sweep fires it; digest repeats),
 ///   - Hold → nothing (a drain is already pending, or piggyback waits for the
 ///     holder's next handshake).
+///
 /// `payload` is a serialized TriggerValue. Returns false (caller may drop the
 /// wrapper) when the token isn't a registered saved cap.
 #[allow(clippy::too_many_arguments)]
@@ -365,7 +366,7 @@ struct DurableTriggerInner {
 }
 
 impl DurableTriggerHook {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::new_ret_no_self)]
     pub fn new(
         holder: String,
         token: String,
@@ -660,12 +661,11 @@ mod tests {
     use super::*;
     use crate::rpc::lazy_provider::NoopStarter;
     use darude_broker::Broker;
-    use std::path::PathBuf;
 
     fn deps() -> (Db, Arc<Broker>, Rc<SessionPool>, Rc<dyn InstanceStarter>) {
         let db = Db::memory().unwrap();
         let broker = Arc::new(Broker::new(db.clone()).unwrap());
-        let sessions = Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir())));
+        let sessions = Rc::new(SessionPool::new(std::env::temp_dir()));
         let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
         (db, broker, sessions, starter)
     }
@@ -864,7 +864,7 @@ mod tests {
             let hook2 = DurableTriggerHook::new(
                 "src".into(), token.clone(), None,
                 Db::memory().unwrap(), broker.clone(),
-                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                Rc::new(SessionPool::new(std::env::temp_dir())),
                 Rc::new(NoopStarter),
             );
             let client2: persistent::Client = FromClientHook::new(hook2);

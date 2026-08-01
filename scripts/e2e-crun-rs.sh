@@ -54,6 +54,7 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 MARKER="DARUDE-CRUN-INGRESS-OK"
 APP_DIR="apps/itest-crun"
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 if [ ! -x "$BIN" ]; then
@@ -138,7 +139,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   sleep 1
   curl -sf "http://localhost:$PORT/healthz" >/dev/null 2>&1 && break
 done
@@ -157,7 +158,7 @@ rm -f "$TGZ"
 echo "$RESP" | grep -q '\[http 2' || { echo "FAIL: upload: $RESP"; tail -30 "$LOG"; exit 1; }
 
 READY=0
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   sleep 1
   ST=$(curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
     | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
@@ -192,7 +193,7 @@ echo "PASS: per-instance cloned image rootfs, no host /usr bind"
 HTTP_SOCK="$DATA_DIR/instances/$INST/run/http.sock"
 [ -S "$HTTP_SOCK" ] || { echo "FAIL: grain http.sock not bound"; exit 1; }
 BODY=""
-for i in $(seq 1 15); do
+for _ in $(seq 1 15); do
   BODY=$(curl -s --unix-socket "$HTTP_SOCK" http://itest/ 2>/dev/null || true)
   echo "$BODY" | grep -q "$MARKER" && break
   sleep 1

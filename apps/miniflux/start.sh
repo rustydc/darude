@@ -162,7 +162,7 @@ PG_PID=$PG_LAST_PID
 # start reliable. The readiness loop below still does the real wait.
 sleep 2
 
-for i in $(seq 1 120); do
+for _ in $(seq 1 120); do
   if "$PGBIN/pg_isready" -h "$PGSOCK" -U postgres >/dev/null 2>&1; then
     break
   fi
@@ -206,7 +206,7 @@ LOG_LEVEL="${MINIFLUX_LOG_LEVEL:-info}" \
   "$MINIFLUX_BIN" &
 MINIFLUX_PID=$!
 
-for i in $(seq 1 120); do
+for _ in $(seq 1 120); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi

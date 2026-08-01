@@ -1,6 +1,11 @@
 name: ci
 
-# Primary CI gate for the workspace. Five jobs:
+# Primary CI gate for the workspace. Six jobs:
+#
+#   lint — `cargo clippy -D warnings` over the workspace (policy allows
+#          live in [workspace.lints.clippy]) plus `shellcheck -S warning`
+#          over every tracked *.sh (policy in .shellcheckrc). Fast; keeps
+#          the tree warning-free so real findings aren't buried.
 #
 #   unit — `cargo test --workspace`. Fast, deterministic, no sandbox
 #          needed (in-memory SQLite, OCI-config-as-data, etc.). Covers the
@@ -55,6 +60,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # capnpc shells out to `capnp` during the wire crate's build.
+      - name: Install capnproto + shellcheck
+        run: sudo apt-get update && sudo apt-get install -y capnproto shellcheck
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            platformd-rs/target
+          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-clippy-${{ runner.os }}-
+
+      - name: cargo clippy
+        working-directory: platformd-rs
+        run: |
+          rustup component add clippy
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # -x -P SCRIPTDIR lets the `# shellcheck source=` directives in the
+      # e2e scripts resolve lib-e2e.sh, so cross-file variable use checks.
+      - name: shellcheck
+        run: git ls-files '*.sh' | xargs shellcheck -x -P SCRIPTDIR -S warning
+
   unit:
     runs-on: ubuntu-latest
     steps:

@@ -102,11 +102,11 @@ impl llm_chat_v1::Server for OpenAIProvider {
                     .map(|m| m.joined_text())
                     .unwrap_or_default();
                 let mut resp = results.get().init_resp();
-                resp.set_text(&format!("fake-echo: {last_user}"));
-                resp.set_model(&format!("{model}-fake"));
+                resp.set_text(format!("fake-echo: {last_user}"));
+                resp.set_model(format!("{model}-fake"));
                 resp.set_input_tokens(last_user.len() as u32);
                 resp.set_output_tokens(last_user.len() as u32 + 11);
-                resp.set_provider_response_id(&format!("fake-{}", now_millis()));
+                resp.set_provider_response_id(format!("fake-{}", now_millis()));
                 return Ok(());
             }
 
@@ -128,7 +128,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
                 .await
                 .map_err(|e| capnp::Error::failed(e.to_string()))?;
             let mut resp = results.get().init_resp();
-            resp.set_text(&client::output_text(&j));
+            resp.set_text(client::output_text(&j));
             resp.set_model(j.get("model").and_then(Value::as_str).unwrap_or(""));
             if let Some(u) = j.get("usage") {
                 resp.set_input_tokens(u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32);
@@ -445,7 +445,7 @@ mod tests {
             _params: greeter::GreetParams,
             mut results: greeter::GreetResults,
         ) -> Promise<(), capnp::Error> {
-            results.get().set_message(&format!("hello {}", self.name));
+            results.get().set_message(format!("hello {}", self.name));
             Promise::ok(())
         }
     }

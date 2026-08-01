@@ -98,7 +98,7 @@ pub fn get_request(db: &Db, id: &str) -> Result<Option<RequestRow>> {
         c.query_row(
             &format!("SELECT {COLS} FROM powerbox_requests WHERE id = ?1"),
             params![id],
-            |r| row_from(r),
+            row_from,
         )
         .ok()
     }))
@@ -121,7 +121,7 @@ pub fn list_pending(db: &Db, decider_user_id: Option<&str>) -> Result<Vec<Reques
                      ORDER BY r.created_at ASC"
                 ))?;
                 let out = stmt
-                    .query_map(params![uid], |r| row_from(r))?
+                    .query_map(params![uid], row_from)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out
             }
@@ -131,7 +131,7 @@ pub fn list_pending(db: &Db, decider_user_id: Option<&str>) -> Result<Vec<Reques
                      WHERE status = 'pending' ORDER BY created_at ASC"
                 ))?;
                 let out = stmt
-                    .query_map([], |r| row_from(r))?
+                    .query_map([], row_from)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out
             }

@@ -18,6 +18,7 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 if [ ! -f apps/wave/img.tar ]; then
@@ -40,7 +41,7 @@ DARUDE_WORKSPACE="$(pwd)" \
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f \"$BIN\" 2>/dev/null || true; rm -f $ACOOK" EXIT
 
-for i in $(seq 1 20); do sleep 1; curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; done
+for _ in $(seq 1 20); do sleep 1; curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; done
 TOKEN=$(grep -oE 'setup\?token=[A-Za-z0-9_-]+' "$LOG" | head -1 | sed 's/setup?token=//')
 
 curl -sf -c "$ACOOK" -X POST -H 'content-type: application/json' \
@@ -62,7 +63,7 @@ echo "PASS: wave installed and provisioned at $WAVE_URL"
 # come up before the ingress bridge can bind http.sock — the manifest's
 # ready_secs budgets for it, so give the poll the same room.
 STATUS=unknown
-for i in $(seq 1 180); do
+for _ in $(seq 1 180); do
   STATUS=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/instances" \
     | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['status'] for i in a if i['id']=='$WAVE_ID'][0])" 2>/dev/null || echo unknown)
   [ "$STATUS" = "ready" ] && break

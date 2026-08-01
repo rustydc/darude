@@ -256,10 +256,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                 if let Some(mut s) = mgr.subscribe(&id) {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                         loop {
-                            match s.tail.recv().await {
-                                Err(RecvError::Closed) => break,
-                                _ => {}
-                            }
+                            if let Err(RecvError::Closed) = s.tail.recv().await { break }
                         }
                     })
                     .await;
@@ -1002,6 +999,26 @@ async fn forward_raw(sink: byte_writer::Client, mut stream: OutputStream) {
             Err(RecvError::Closed) => return,
             Err(RecvError::Lagged(_)) => {}
         }
+    }
+}
+
+fn fill_text_list(mut b: capnp::text_list::Builder, items: &[String]) {
+    for (i, s) in items.iter().enumerate() {
+        b.set(i as u32, s.as_str());
+    }
+}
+
+fn fill_info(mut b: workspace_v1::process_info::Builder, info: &ProcInfo) {
+    b.set_id(info.id.as_str());
+    b.set_pid(info.pid);
+    b.set_cwd(info.cwd.as_str());
+    b.set_principal(info.principal.as_str());
+    b.set_started_at(info.started_at.as_str());
+    b.set_running(info.running);
+    b.set_exit_code(info.exit_code);
+    let mut argv = b.reborrow().init_argv(info.argv.len() as u32);
+    for (i, a) in info.argv.iter().enumerate() {
+        argv.set(i as u32, a.as_str());
     }
 }
 
@@ -1748,25 +1765,5 @@ mod tests {
         assert!(exit_hit(&scope, ProcState::Exited(crate::process::Exit { code: 0, signal: 0 }))
             .is_none());
         assert!(exit_hit(&scope, ProcState::Unknown).is_none());
-    }
-}
-
-fn fill_text_list(mut b: capnp::text_list::Builder, items: &[String]) {
-    for (i, s) in items.iter().enumerate() {
-        b.set(i as u32, s.as_str());
-    }
-}
-
-fn fill_info(mut b: workspace_v1::process_info::Builder, info: &ProcInfo) {
-    b.set_id(info.id.as_str());
-    b.set_pid(info.pid);
-    b.set_cwd(info.cwd.as_str());
-    b.set_principal(info.principal.as_str());
-    b.set_started_at(info.started_at.as_str());
-    b.set_running(info.running);
-    b.set_exit_code(info.exit_code);
-    let mut argv = b.reborrow().init_argv(info.argv.len() as u32);
-    for (i, a) in info.argv.iter().enumerate() {
-        argv.set(i as u32, a.as_str());
     }
 }

@@ -70,6 +70,7 @@ trap cleanup EXIT
 
 log "launch grain under runsc"
 rm -f "$SOCK"
+# shellcheck disable=SC2024  # log owned by the invoking user, on purpose
 sudo "$RUNSC" "${RUNSC_FLAGS[@]}" run --bundle="$BUNDLE" "$CID" >"$WORK/grain.log" 2>&1 &
 
 for _ in $(seq 1 80); do [ -S "$SOCK" ] && break; sleep 0.25; done

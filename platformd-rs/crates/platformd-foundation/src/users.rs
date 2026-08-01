@@ -96,7 +96,7 @@ pub fn create_user(
 pub fn create_anonymous_user(db: &Db) -> Result<UserRow> {
     let now = wall_clock_millis();
     let id = Uuid::new_v4().to_string();
-    let handle = format!("anon-{}", Uuid::new_v4().to_string().replace('-', "")[..12].to_string());
+    let handle = format!("anon-{}", &Uuid::new_v4().to_string().replace('-', "")[..12]);
     db.with(|c| -> Result<()> {
         let tx = c.unchecked_transaction()?;
         tx.execute(

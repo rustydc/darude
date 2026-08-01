@@ -242,9 +242,8 @@ async fn handle_conn(
                 Ok(())
             }
         }
-    } else if target.starts_with("http://") {
+    } else if let Some(after) = target.strip_prefix("http://") {
         // Plain-HTTP absolute-form request from a proxy-aware client.
-        let after = &target["http://".len()..];
         let slash = after.find('/').unwrap_or(after.len());
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };

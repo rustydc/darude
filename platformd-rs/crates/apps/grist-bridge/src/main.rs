@@ -471,7 +471,7 @@ impl grist_v1::Server for GristBridge {
                 for (j, (k, v)) in r.fields.iter().enumerate() {
                     let mut f = fields.reborrow().get(j as u32);
                     f.set_key(k);
-                    f.set_value_json(&v.to_string());
+                    f.set_value_json(v.to_string());
                 }
             }
             Ok(())
@@ -1410,7 +1410,7 @@ mod tests {
             let mut resp = results.get().init_resp();
             resp.set_status(200);
             resp.set_content_type("text/plain");
-            resp.set_body(&format!("fetched {url} (max={max})"));
+            resp.set_body(format!("fetched {url} (max={max})"));
             resp.set_error("");
             resp.set_truncated(false);
             Promise::ok(())

@@ -303,7 +303,7 @@ mod tests {
         let (_c, schema) = echo_params_schema();
         // A supplied cap reference with no resolver is rejected...
         let j = json!({ "llm": "grain://g/llm.chat.v1" });
-        assert!(json_to_value(&j, schema.clone()).is_err());
+        assert!(json_to_value(&j, schema).is_err());
         // ...but an absent/empty cap field is simply left unset.
         let v = json_to_value(&json!({}), schema).unwrap();
         assert_eq!(v, Value::Struct(vec![]));

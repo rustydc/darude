@@ -30,6 +30,7 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 # A recognizable sentinel so the control-plane / audit grep is unambiguous.
 TESTKEY="sk-darude-e2e-SECRETKEY-do-not-leak-9f3a2b"
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES"
@@ -62,7 +63,7 @@ INST=$(api -X POST -H 'content-type: application/json' \
 # key file (state dir on the host: DATA_DIR/instances/<id>/state).
 KEYFILE="$DATA_DIR/instances/$INST/state/openai_key"
 GOT=0
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   sleep 1
   if [ -f "$KEYFILE" ] && grep -q "$TESTKEY" "$KEYFILE"; then GOT=1; break; fi
 done

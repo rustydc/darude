@@ -78,11 +78,11 @@ pub fn find_view(views: &[Value], view: &str) -> Result<usize, String> {
 /// `create` makes a missing cards array (for inserts); a lookup on a
 /// sections view with section -1 is refused with a pointer at the
 /// sections, so an agent's next call can be right.
-fn cards_slot<'a>(
-    view: &'a mut Value,
+fn cards_slot(
+    view: &mut Value,
     section: i32,
     create: bool,
-) -> Result<&'a mut Vec<Value>, String> {
+) -> Result<&mut Vec<Value>, String> {
     if section < 0 {
         let has_sections = view.get("sections").and_then(Value::as_array).is_some();
         if view.get("cards").is_none() {

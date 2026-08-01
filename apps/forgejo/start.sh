@@ -286,7 +286,7 @@ FORGEJO admin user create \
 FORGEJO web &
 FORGEJO_PID=$!
 
-for i in $(seq 1 120); do
+for _ in $(seq 1 120); do
   if (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     break
   fi

@@ -958,10 +958,10 @@ impl homeassistant_v1::dashboard::Server for DashboardImpl {
         Promise::from_future(async move {
             let config = dash.fetch_required(&url_path).await?;
             let mut out = results.get();
-            out.set_hash(&dashboards::hash_config(&config));
+            out.set_hash(dashboards::hash_config(&config));
             let body =
                 if summary { dashboards::summarize(&config) } else { config };
-            out.set_config_json(&body.to_string());
+            out.set_config_json(body.to_string());
             Ok(())
         })
     }
@@ -1619,17 +1619,17 @@ mod tests {
         // Unfiltered watch: anything pokes.
         assert!(state_event_pokes(&[all], &ev("sensor.x", "1", "2")));
         // Domain scope: only its domain.
-        assert!(state_event_pokes(&[lights.clone()], &ev("light.kitchen", "off", "on")));
-        assert!(!state_event_pokes(&[lights.clone()], &ev("sensor.x", "1", "2")));
+        assert!(state_event_pokes(std::slice::from_ref(&lights), &ev("light.kitchen", "off", "on")));
+        assert!(!state_event_pokes(std::slice::from_ref(&lights), &ev("sensor.x", "1", "2")));
         // stateChangesOnly sleeps through attribute-only churn (same
         // state value on both sides)…
         assert!(!state_event_pokes(
-            &[door_values_only.clone()],
+            std::slice::from_ref(&door_values_only),
             &ev("binary_sensor.door", "off", "off")
         ));
         // …but a value flip pokes.
         assert!(state_event_pokes(
-            &[door_values_only.clone()],
+            std::slice::from_ref(&door_values_only),
             &ev("binary_sensor.door", "off", "on")
         ));
         // Entity appearing (no old_state) counts as a value change.

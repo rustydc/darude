@@ -1355,7 +1355,7 @@ impl Broker {
     pub fn list_capabilities(&self) -> Result<Vec<CapabilityRow>> {
         self.db.with(|c| {
             let mut stmt = c.prepare("SELECT * FROM capabilities ORDER BY created_at DESC")?;
-            let rows = stmt.query_map([], |r| CapabilityRow::from_row(r))?;
+            let rows = stmt.query_map([], CapabilityRow::from_row)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
@@ -1378,7 +1378,7 @@ impl Broker {
                  WHERE subject_id = ?1 AND revoked_at IS NULL
                  ORDER BY created_at ASC",
             )?;
-            let rows = stmt.query_map(params![subject_id], |r| CapabilityRow::from_row(r))?;
+            let rows = stmt.query_map(params![subject_id], CapabilityRow::from_row)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
@@ -1854,7 +1854,7 @@ impl Broker {
                  WHERE owner_subject = ?1 ORDER BY fire_at ASC",
             )?;
             let rows =
-                stmt.query_map(params![owner_subject], |r| ScheduledTriggerRow::from_row(r))?;
+                stmt.query_map(params![owner_subject], ScheduledTriggerRow::from_row)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
@@ -1873,7 +1873,7 @@ impl Broker {
                 "SELECT * FROM scheduled_triggers
                  WHERE fire_at <= ?1 ORDER BY fire_at ASC",
             )?;
-            let rows = stmt.query_map(params![now_ms], |r| ScheduledTriggerRow::from_row(r))?;
+            let rows = stmt.query_map(params![now_ms], ScheduledTriggerRow::from_row)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);

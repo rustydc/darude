@@ -33,6 +33,7 @@ LOG=${LOG:-/tmp/darude-rs-slot.log}
 COOKIES=/tmp/darude-rs-slot.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
+# shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
 e2e_reset "$COOKIES"
@@ -47,7 +48,7 @@ api -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
   "http://localhost:$PORT/api/apps/$AGENT_PKG/launch" >/dev/null \
   || { echo "FAIL: launch agent"; exit 1; }
 
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   READY=$(api "http://localhost:$PORT/api/instances" | jqpy "
 a=json.load(sys.stdin)
 print(sum(1 for i in a if i.get('app_id')=='agent' and i['status']=='ready'))")
@@ -115,7 +116,7 @@ echo "PASS: powerbox offer auto-routed into the providers slot (3 bindings)"
 # catalog rebuild folds in the fake provider's listModels; the chat
 # reads it through the enforcer.
 MODELS=""
-for i in $(seq 1 20); do
+for _ in $(seq 1 20); do
   MODELS=$(api "http://localhost:$PORT/app/$CHAT_ID/api/models" || true)
   echo "$MODELS" | grep -q "gpt-4o-mini-fake" && break
   sleep 1
