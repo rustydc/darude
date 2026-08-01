@@ -13,7 +13,7 @@
 //
 // Surface: a `command` (native) grain, so it serves HTTP by binding
 // $DARUDE_HTTP_SOCKET directly (foreign image grains get a port bridge
-// instead; native grains bind the socket — see supervisor.rs). Caps are
+// instead; native grains bind the socket — see the supervisor module). Caps are
 // !Send, so the HTTP server and serve_sessions share one LocalSet.
 
 use std::cell::RefCell;

@@ -1,0 +1,1433 @@
+// Cold-start path: start_instance, the gVisor/crun command builders,
+// OCI spec + rootfs staging helpers, and the log-tailing task.
+
+use super::*;
+
+impl Supervisor {
+    pub async fn start_instance(self: &Rc<Self>, row: AppInstanceRow) -> Result<()> {
+        // Fail fast, never block: the command loop runs StartInstance
+        // inline, and the Resume command that releases a hold flows
+        // through that same loop — waiting here would deadlock it.
+        // Wake-on-call paths that can afford to wait go through
+        // ensure_running, which parks on the hold instead.
+        if self.maintenance_held(&row.id) {
+            return Err(anyhow!(
+                "instance {} is quiesced for backup/restore; try again when it finishes",
+                row.id
+            ));
+        }
+        if let Some(existing) = self.state.borrow().get(&row.id) {
+            match *existing.status.borrow() {
+                InstanceStatus::Ready | InstanceStatus::Starting => return Ok(()),
+                _ => {}
+            }
+            // Crash-loop backoff. A grain that dies seconds into every boot
+            // (workspace: ttyd exits, and ttyd IS the foreground process)
+            // would otherwise be restarted instantly and forever — the
+            // shell's wake page re-requests it the moment the reap marks it
+            // Stopped, so each cycle re-runs skopeo/umoci on a ~1GB image.
+            // After CRASH_LOOP_THRESHOLD consecutive short-lived boots,
+            // refuse to start until the cooldown elapses; a boot that
+            // survives longer than CRASH_LOOP_MIN_UPTIME clears the count
+            // (see mark_short_boot in the reap task).
+            let strikes = existing.crash_strikes.get();
+            if strikes >= CRASH_LOOP_THRESHOLD {
+                if let Some(since) = existing.last_crash_at.get().map(|t| t.elapsed()) {
+                    if since < CRASH_LOOP_COOLDOWN {
+                        let wait = CRASH_LOOP_COOLDOWN - since;
+                        return Err(anyhow!(
+                            "instance {} is crash-looping ({strikes} short-lived boots); \
+                             cooling down for another {}s — see the grain log for the cause",
+                            row.id,
+                            wait.as_secs() + 1
+                        ));
+                    }
+                    // Cooldown served: allow one probe boot.
+                    existing.crash_strikes.set(0);
+                }
+            }
+        }
+
+        let manifest = self.load_manifest(&row)?;
+        // Resolve which grain template this instance runs.
+        let grain = manifest
+            .grain(&row.grain_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "instance {} references grain `{}` not in package manifest {}",
+                    row.id,
+                    row.grain_id,
+                    manifest.id
+                )
+            })?
+            .clone();
+        let app_dir_rel = self.locate_app_dir(&row)?;
+        let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
+        std::fs::create_dir_all(&run_dir)?;
+        let http_socket_path = if grain_has_http(&grain) {
+            Some(run_dir.join("http.sock"))
+        } else {
+            None
+        };
+        if let Some(p) = &http_socket_path {
+            let _ = std::fs::remove_file(p);
+        }
+        // State-template builds are ordinary boots denied their instance
+        // inputs (docs/grain-templates.md): egress is forced off (and the
+        // synthetic build id has no grant rows, so requires resolve to
+        // nothing) — the build can only do package-generic init.
+        let is_template_build = self.template_builds.borrow().contains(&row.id);
+        let egress = grain_egress(&grain) && !is_template_build;
+        // The per-grain egress UDS: bound on the host by the forward
+        // proxy (below), bind-mounted into the grain's run dir, reached
+        // from inside the netns via the injected egress bridge.
+        let egress_sock = run_dir.join("egress.sock");
+        let _ = std::fs::remove_file(&egress_sock);
+        // Clear any stale session.sock from a previous boot of this instance
+        // id. The grain removes-and-rebinds it itself on start (serve_sessions),
+        // but if the launch fails *before* the grain runs — e.g. a stale runsc
+        // container refuses to start — a leftover socket would make the
+        // readiness sweep below falsely mark the dead grain "ready", and the
+        // next caretaker resolve would dial a socket with nothing behind it
+        // ("open session for grain … failed"). Clearing it keeps readiness honest.
+        let _ = std::fs::remove_file(run_dir.join("session.sock"));
+
+        let state = Rc::new(InstanceState {
+            row: row.clone(),
+            manifest: manifest.clone(),
+            grain: grain.clone(),
+            app_dir_rel: app_dir_rel.clone(),
+            run_dir: run_dir.clone(),
+            http_socket_path: http_socket_path.clone(),
+            egress,
+            status: RefCell::new(InstanceStatus::Starting),
+            status_change: Notify::new(),
+            last_seen_at: RefCell::new(std::time::Instant::now()),
+            pid: RefCell::new(None),
+            kill_deadline: RefCell::new(None),
+            active_calls: RefCell::new(0),
+            sigkilled: std::cell::Cell::new(false),
+            // Resolved after the runtime is picked (below); plain-bwrap
+            // grains get inner-process signalling for graceful stops.
+            runsc_stop: RefCell::new(None),
+            last_exit: RefCell::new(None),
+            crash_strikes: std::cell::Cell::new(0),
+            last_crash_at: std::cell::Cell::new(None),
+            log: Rc::new(crate::grain_log::GrainLog::open(
+                &self.data_dir.join("instances").join(&row.id),
+                self.snapshot.bus().cloned().map(|b| (b, row.id.clone())),
+            )),
+            started_at: std::time::Instant::now(),
+        });
+        self.state.borrow_mut().insert(row.id.clone(), state.clone());
+        self.push_snapshot(&row.id);
+
+        // 1. env + argv.
+        // Egress shape — two cases:
+        //   - no egress      → empty netns, no proxy
+        //   - egress         → empty netns; the grain reaches the network
+        //     ONLY through the per-grain forward proxy on its
+        //     bind-mounted UDS. Same allowlist, same SSRF filter, same
+        //     audit stream for every grain.
+        let proxied_egress = egress;
+
+        // Isolation = trust class → concrete runtime (docs/isolation-tiers.md).
+        // The admin owns the trust class (default gVisor; HostKernel by
+        // digest-keyed grant); packaging is no longer an axis, since every
+        // grain ships as one OCI image. Nothing an app author controls picks
+        // the class.
+        //
+        // Rollout gate — flipped: the default trust class is Gvisor, governed
+        // by the digest-keyed grant whitelist. Only an explicit
+        // DARUDE_DEFAULT_ISOLATION=bwrap|hostkernel opts the platform back into
+        // the legacy everything-host-kernel behavior (dev fast path, hosts
+        // where runsc can't run) — the value names are kept for compatibility
+        // with existing deployments and grant rows.
+        let class = if darude_sandbox::gvisor_default(
+            std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref(),
+        ) {
+            let digest = self.broker.content_digest_for_package(&row.package_id)?;
+            let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
+            TrustClass::from_grant(granted.as_deref())
+        } else {
+            // Legacy opt-out: every grain runs host-kernel (crun).
+            TrustClass::HostKernel
+        };
+        let runtime = resolve(class);
+        let state_dir_spec = PathBuf::from(&row.state_path);
+        let run_dir_spec = run_dir.clone();
+        let (state_base, run_base) =
+            ("/darude/state".to_string(), "/darude/run".to_string());
+        let mut env: Vec<(String, String)> = vec![
+            // Per-session inbound listener. The grain creates this
+            // listener and
+            // platformd dials per-session for inbound calls. Set
+            // unconditionally so grains can opt in without supervisor
+            // knowing whether they will.
+            ("DARUDE_SESSION_SOCKET".into(), format!("{run_base}/session.sock")),
+            ("DARUDE_STATE_DIR".into(), state_base.clone()),
+            ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
+        ];
+        if http_socket_path.is_some() {
+            env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
+        }
+        // Inject the grain's public-facing host so apps can match
+        // their self-referential URLs to what the browser will see.
+        // Wave reads this in start.sh to rewrite reference.conf's
+        // http_frontend_public_address; without it Wave's
+        // server.config fallback is "localhost:9898" (its internal
+        // Jetty bind) and the browser ends up trying to fetch from
+        // the wrong host.
+        if let Some(host) = &row.route_host {
+            let grain_host = format!("{}.{}", host, self.public_host);
+            env.push(("DARUDE_GRAIN_HOST".into(), grain_host.clone()));
+            env.push((
+                "DARUDE_GRAIN_URL".into(),
+                format!("{}://{grain_host}", self.public_scheme),
+            ));
+        }
+        // Owner identity deliberately does NOT reach the grain's
+        // environment. Grains are owner-agnostic: per-request identity
+        // arrives as proxy headers, per-session identity as the
+        // handshake Principal, and rights come from the grant. The
+        // owner is a control-plane fact (instance_owners) the platform
+        // uses (grain lists, open_owner_session) — never the app.
+
+        // No DARUDE_TEMPLATE_BUILD env: a template build is an ordinary
+        // boot (docs/grain-templates.md). The platform still
+        // withholds the build's instance inputs — egress is forced off
+        // above and the synthetic id has no grant rows — but the app runs
+        // ONE flow and never branches on "am I a build?". `is_template_build`
+        // stays a platform-only fact (egress off, longer readiness budget).
+
+        // Proxied-egress grains: point standard proxy env vars at the
+        // in-netns bridge listener (127.0.0.1:<EGRESS_PROXY_PORT>).
+        // reqwest, the OpenAI/Anthropic SDKs, curl, etc. all honor these.
+        // The grain does no DNS of its own — the proxy resolves — so
+        // there's nothing to leak by a name→IP mismatch.
+        if proxied_egress {
+            let proxy = format!("http://127.0.0.1:{EGRESS_PROXY_PORT}");
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                env.push((k.to_string(), proxy.clone()));
+            }
+            // Loopback never leaves the grain's netns, and grains do run
+            // loopback services proxy-honoring clients must reach
+            // directly — the workspace's git shim (git clones from
+            // 127.0.0.1:9419) and ttyd. Without this, git/curl route
+            // those through the egress proxy, whose SSRF guard refuses
+            // loopback targets (403).
+            for k in ["NO_PROXY", "no_proxy"] {
+                env.push((k.to_string(), "localhost,127.0.0.1,::1".to_string()));
+            }
+        }
+
+        // Substitute {{workspace}} → real workspace path in the
+        // manifest's command. The Rust apps' manifests use this
+        // placeholder so the manifest is checked in without an
+        // absolute host path baked in.
+        let workspace_str = self.workspace_root.to_string_lossy().into_owned();
+        let raw_command = grain_command(&grain);
+        let mut command: Vec<String> = raw_command
+            .into_iter()
+            .map(|s| s.replace("{{workspace}}", &workspace_str))
+            .collect();
+
+        // Proxied-egress grains are launched under the egress bridge:
+        // `darude-egress-bridge --listen 127.0.0.1:PORT --uds … -- <cmd>`.
+        // The bridge becomes the sandbox entrypoint; the sandbox builder
+        // binds its host path into /darude/bin. The inner grain command
+        // is rewritten to reference the workspace under its in-sandbox
+        // mount (/darude/workspace) since the builder only binds argv[0].
+        // The grain runs under `darude-egress-bridge` (as PID 1) when it needs
+        // proxied egress and/or platform-supplied HTTP ingress. Egress applies
+        // to any grain with egress (compose included — the bridge sits
+        // in the grain netns; containers reach it via slirp's
+        // host-loopback gateway). Ingress applies to image
+        // Ingress bridging is for a *foreign* app that serves HTTP on a TCP
+        // port (declared via `runtime.port`) rather than binding
+        // `$DARUDE_HTTP_SOCKET` itself. A native darude grain still binds
+        // http.sock on its own (it speaks the grain ABI), so it declares no
+        // port and is NOT bridged — only the socket env is injected, as for
+        // any http grain.
+        let image_ingress = grain.runtime.image_port().is_some();
+        if proxied_egress || image_ingress {
+            // One static (musl) bridge for every grain — a static binary runs
+            // inside any image rootfs, so there's a single artifact, built by
+            // scripts/build-egress-bridge-static.sh.
+            let bridge_host = std::env::var("DARUDE_EGRESS_BRIDGE_STATIC").unwrap_or_else(|_| {
+                format!(
+                    "{workspace_str}/platformd-rs/target/\
+                     x86_64-unknown-linux-musl/release/darude-egress-bridge"
+                )
+            });
+            if !std::path::Path::new(&bridge_host).exists() {
+                return Err(anyhow!(
+                    "instance {}: grain bridge not found at {bridge_host} — build it with \
+                     scripts/build-egress-bridge-static.sh (or set DARUDE_EGRESS_BRIDGE_STATIC)",
+                    row.id
+                ));
+            }
+            let inner: Vec<String> = command
+                .into_iter()
+                .map(|c| match c.strip_prefix(&workspace_str) {
+                    Some(rest) => format!("/darude/workspace{rest}"),
+                    None => c,
+                })
+                .collect();
+            let mut wrapped = vec![bridge_host];
+            if proxied_egress {
+                wrapped.extend([
+                    "--listen".to_string(),
+                    format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
+                    "--uds".to_string(),
+                    format!("{run_base}/egress.sock"),
+                ]);
+            }
+            if image_ingress {
+                let port = grain.runtime.image_port().expect("checked above");
+                wrapped.extend([
+                    "--http-sock".to_string(),
+                    format!("{run_base}/http.sock"),
+                    "--http-to".to_string(),
+                    format!("127.0.0.1:{port}"),
+                ]);
+            }
+            wrapped.push("--".to_string());
+            wrapped.extend(inner);
+            command = wrapped;
+        }
+
+        // Start the per-grain forward proxy before the grain comes up.
+        // Bind the UDS synchronously (so the bridge never races a
+        // not-yet-bound socket), then hand the listener to the proxy task.
+        if proxied_egress {
+            match tokio::net::UnixListener::bind(&egress_sock) {
+                Ok(listener) => {
+                    crate::egress::start(
+                        listener,
+                        Arc::new(EgressPolicy::new(grain_egress_allow(&grain))),
+                        self.broker.clone(),
+                        row.id.clone(),
+                    );
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "instance {}: failed to bind egress proxy socket {}: {e}",
+                        row.id,
+                        egress_sock.display()
+                    ));
+                }
+            }
+        }
+
+        tracing::info!(
+            instance = %manifest.id,
+            id = %&row.id[..8],
+            egress,
+            ?runtime,
+            "supervisor: starting"
+        );
+
+        // Launcher per concrete runtime. Runsc is the default; Crun runs
+        // digest-granted host-kernel packages (or everything, under the legacy
+        // DARUDE_DEFAULT_ISOLATION=bwrap opt-out). Both take the same OCI
+        // bundle — they differ only in the runtime binary and in how the
+        // writable root is materialized (gVisor overlay vs reflink clone).
+        //
+        // A local image archive (runtime.archive) resolved under the app dir —
+        // the egress-free source for stage_image_rootfs.
+        let image_archive_abs = grain
+            .runtime
+            .image_archive()
+            .map(|rel| self.workspace_root.join(&app_dir_rel).join(rel));
+        let bridged = proxied_egress || image_ingress;
+        let mut cmd = match runtime {
+            Runtime::Runsc => self.build_gvisor_command(
+                &row,
+                &command,
+                &env,
+                &run_dir_spec,
+                &state_dir_spec,
+                bridged,
+                grain.runtime.image(),
+                image_archive_abs.as_deref(),
+                &grain.caps,
+            ).await?,
+            Runtime::Crun => self.build_crun_command(
+                &row,
+                &command,
+                &env,
+                &run_dir_spec,
+                &state_dir_spec,
+                bridged,
+                grain.runtime.image(),
+                image_archive_abs.as_deref(),
+                &grain.caps,
+            ).await?,
+        };
+        let spawn_what = match runtime {
+            Runtime::Runsc => "spawn runsc",
+            Runtime::Crun => "spawn crun",
+        };
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| spawn_what)?;
+        // Record the pid so the hibernation sweep can SIGTERM it.
+        *state.pid.borrow_mut() = child.id();
+        state.log.marker(&format!(
+            "starting ({}, pid {})",
+            spawn_what.trim_start_matches("spawn "),
+            child.id().map_or_else(|| "?".into(), |p| p.to_string()),
+        ));
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        if let Some(s) = stdout {
+            tail_lines(s, state.log.clone(), "out", format!("[{}]", manifest.id));
+        }
+        if let Some(s) = stderr {
+            tail_lines(s, state.log.clone(), "err", format!("[{}]", manifest.id));
+        }
+
+        // 3. readiness — grain-authoritative (docs/grain-templates.md).
+        //    A grain is ready once *every* surface it declares is up:
+        //    - RPC grains: session.sock appears. That is the grain's
+        //      handshake listener, which it binds LAST, after first-boot
+        //      provisioning — so "ready" means "provisioned."
+        //    - HTTP grains: http.sock appears. For image grains the ingress
+        //      bridge binds it only once the app's TCP port answers
+        //      (egress-bridge serve_ingress), so it tracks real HTTP
+        //      readiness; native grains bind it themselves.
+        //    - Hybrid grains (RPC *and* HTTP — e.g. rustpad: a capnp bridge
+        //      sidecar plus an HTTP server behind the ingress bridge) must
+        //      satisfy BOTH. The two sockets are bound by independent
+        //      processes with no ordering guarantee: serve_sessions binds
+        //      session.sock the moment the bridge starts (the factory dials
+        //      the app lazily, per session), while http.sock waits on the
+        //      app's port. Gating on session.sock alone marks the grain
+        //      Ready before http.sock exists, and the HTTP proxy then fails
+        //      its post-wake sock.exists() check with "socket missing after
+        //      wake". Requiring both never fires earlier than session.sock
+        //      did before, so the provisioning guarantee is preserved.
+        //    - Neither: optimistic ready once spawned (rare).
+        let sup = self.clone();
+        let id = row.id.clone();
+        let manifest_id = manifest.id.clone();
+        let http_sock = http_socket_path.clone();
+        let session_sock = run_dir.join("session.sock");
+        let needs_rpc = grain_needs_rpc(&grain);
+        // Template builds get a longer readiness budget: an app's first
+        // boot runs its full init (initdb, migrations, doc/repo creation)
+        // before binding session.sock, precisely so "ready" means "init
+        // done" for the seal — which can exceed the normal 30s (grist).
+        // A template-less grain whose first boot is legitimately slow can
+        // widen its own budget via manifest `ready_secs:` (mealie's
+        // migration chain runs ~35s before the bridge binds session.sock).
+        let ready_deadline = if is_template_build {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(grain.ready_secs.unwrap_or(30))
+        };
+        // The pid THIS watcher is watching. A relaunch overwrites the
+        // instance's pid (and stop/reap clears it), which is how a stale
+        // watcher from a previous incarnation knows to retire instead of
+        // marking a successor's grain ready.
+        let watch_pid = *state.pid.borrow();
+        tokio::task::spawn_local(async move {
+            let deadline = tokio::time::Instant::now() + ready_deadline;
+            let mut past_gate = false;
+            loop {
+                // Retire if our child is gone or superseded: the reap task
+                // owns the Stopped transition, and a newer launch owns the
+                // fresh watcher. Without this check a long-lived watcher
+                // could mark a NEW incarnation ready off the OLD sockets.
+                let current_pid =
+                    sup.state.borrow().get(&id).and_then(|s| *s.pid.borrow());
+                if current_pid != watch_pid || watch_pid.is_none() {
+                    return;
+                }
+                // RPC surface up (or none required), AND HTTP surface up (or
+                // none declared). A grain with neither is ready immediately.
+                let rpc_ready = !needs_rpc || session_sock.exists();
+                let http_ready = http_sock.as_ref().is_none_or(|s| s.exists());
+                if rpc_ready && http_ready {
+                    // RPC grains: readiness IS the platform channel —
+                    // requires + restored delivered, exports returned and
+                    // validated against the manifest (api + hooks). A
+                    // failed handshake retries until the deadline (the
+                    // listener can be up a beat before the factory's
+                    // dependencies are).
+                    if needs_rpc {
+                        if let Err(e) = sup.open_platform_channel(&id).await {
+                            tracing::warn!(instance = %manifest_id, "platform channel: {e:#}");
+                            sup.sessions.evict_grain(&id);
+                            if tokio::time::Instant::now() >= deadline {
+                                if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                                    s.log.marker(&format!(
+                                        "readiness failed: platform channel: {e:#}"
+                                    ));
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    }
+                    sup.mark_ready(&id);
+                    return;
+                }
+                // Missing the gate is an alert, not a verdict. The old
+                // behavior returned here, which left a slow-but-healthy
+                // boot wedged at `starting` FOREVER: the process keeps
+                // running, the sockets appear seconds later, and nothing
+                // ever promotes the instance — ensure_running blocks on a
+                // ready that can't come, wake-on-demand 503s, offer replay
+                // skips the grain. Seen live: a cold-cache gVisor wake
+                // bound session.sock 4s after a 120s gate. So keep
+                // watching while the child is alive; mark_ready's
+                // "ready after N.Ns" marker records the lateness.
+                if !past_gate && tokio::time::Instant::now() >= deadline {
+                    past_gate = true;
+                    tracing::warn!(
+                        instance = %manifest_id,
+                        "supervisor: readiness gate ({ready_deadline:?}) passed; still waiting (process alive)"
+                    );
+                    if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                        s.log.marker(&format!(
+                            "readiness gate ({ready_deadline:?}) passed; still waiting (process alive)"
+                        ));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        // 4. reap.
+        let sup = self.clone();
+        let id = row.id.clone();
+        let manifest_id = manifest.id.clone();
+        tokio::task::spawn_local(async move {
+            let exit = match child.wait().await {
+                Ok(status) => {
+                    tracing::info!(instance = %manifest_id, ?status, "supervisor: child exited");
+                    Some(status)
+                }
+                Err(e) => {
+                    tracing::warn!("supervisor: wait failed: {e}");
+                    None
+                }
+            };
+            if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                match exit {
+                    Some(status) => s.log.marker(&format!("exited: {status}")),
+                    None => s.log.marker("exited: unknown (wait failed)"),
+                }
+            }
+            // Evict any cached SessionPool entries — the hooks they
+            // hold reference the now-dead RpcSystem driver task, and
+            // the next caretaker resolve must open a fresh session.
+            sup.sessions.evict_grain(&id);
+            if let Some(s) = sup.state.borrow().get(&id).cloned() {
+                // Crash-loop accounting: a boot that died young is a
+                // strike; anything longer-lived clears the count (a normal
+                // hibernation or a healthy grain's eventual stop).
+                if s.started_at.elapsed() < CRASH_LOOP_MIN_UPTIME
+                    && exit.map(|st| !st.success()).unwrap_or(true)
+                {
+                    s.crash_strikes.set(s.crash_strikes.get() + 1);
+                    s.last_crash_at.set(Some(std::time::Instant::now()));
+                    if s.crash_strikes.get() == CRASH_LOOP_THRESHOLD {
+                        s.log.marker(&format!(
+                            "crash loop detected ({} short-lived boots); pausing restarts for {}s",
+                            CRASH_LOOP_THRESHOLD,
+                            CRASH_LOOP_COOLDOWN.as_secs()
+                        ));
+                    }
+                } else {
+                    s.crash_strikes.set(0);
+                }
+                *s.last_exit.borrow_mut() = exit;
+                *s.status.borrow_mut() = InstanceStatus::Stopped;
+                *s.pid.borrow_mut() = None;
+                *s.kill_deadline.borrow_mut() = None;
+                s.status_change.notify_waiters();
+                // Mirror Stopped into the read snapshot so /api/instances
+                // reflects a hibernated/stopped grain (start_instance and
+                // mark_ready are the only other writers).
+                sup.push_snapshot(&id);
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Build the `runsc` command for a grain's gVisor sandbox (the untrusted
+    /// tier). Stages a readonly rootfs that mirrors a grain's bwrap view —
+    /// the host `/usr` bound read-only behind the merged-usr symlinks (so
+    /// interpreters and shared libs resolve), the workspace bound read-only at
+    /// `/darude/workspace`, the state/run dirs bound writable — then writes
+    /// the OCI bundle via `darude_sandbox::build_oci_config` and returns the
+    /// `runsc run` Command. The grain ABI is identical to bwrap (same
+    /// `/darude/run/session.sock` listener, same `/darude/workspace` layout,
+    /// same cwd), so a grain's `command` runs unmodified — single binary or
+    /// multi-arg (`[java, -cp, dist, Main]`, `[/bin/bash, ./start.sh]`).
+    /// Proven in `crates/gvisor-session-spike` and `scripts/e2e-gvisor-rs.sh`.
+    ///
+    /// Proxied egress works the same as under bwrap: the supervisor binds the
+    /// per-grain forward-proxy UDS in the run dir (already bound at
+    /// `/darude/run`) and wraps the command in `darude-egress-bridge`, which
+    /// listens on `127.0.0.1` (gVisor's netstack `lo`, up under
+    /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
+    /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
+    #[allow(clippy::too_many_arguments)]
+    async fn build_gvisor_command(
+        &self,
+        row: &AppInstanceRow,
+        command: &[String],
+        env: &[(String, String)],
+        run_dir: &std::path::Path,
+        state_dir: &std::path::Path,
+        // The command is wrapped by `darude-egress-bridge` (argv[0] is the
+        // bridge host path) — true for proxied egress and/or image ingress.
+        bridged: bool,
+        image: &str,
+        image_archive: Option<&std::path::Path>,
+        caps: &[String],
+    ) -> Result<tokio::process::Command> {
+        // The bundle (config.json + the overlay upper) lives under the
+        // instance run dir; the unpacked image is the rootfs.
+        let bundle = run_dir.join("oci-bundle");
+        let _ = std::fs::remove_dir_all(&bundle);
+        std::fs::create_dir_all(&bundle)?;
+
+        // The unpacked image *is* the rootfs (its own /usr + toolchain), shared
+        // read-only across instances and made writable by a runsc overlay.
+        // Nothing of the host filesystem is bound in.
+        //
+        // Staging (skopeo/umoci) is blocking; offload it so the
+        // single-threaded supervisor runtime stays responsive while a big
+        // image stages on first launch.
+        let rootfs = {
+            let data_dir = self.data_dir.clone();
+            let image = image.to_string();
+            let archive = image_archive.map(|p| p.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+            })
+            .await
+            .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+            .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+        };
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+        let overlay =
+            std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
+
+        // Resolve to an absolute path: we env_clear() the launcher below, which
+        // drops PATH, so a bare program name (the default) wouldn't resolve.
+        let runsc = std::env::var("DARUDE_RUNSC").unwrap_or_else(|_| "runsc".into());
+        let runsc = if runsc.starts_with('/') {
+            runsc
+        } else {
+            resolve_from_host_path(&runsc).unwrap_or(runsc)
+        };
+        let state_root = self.data_dir.join("runsc").to_string_lossy().into_owned();
+        let platform = std::env::var("DARUDE_RUNSC_PLATFORM").unwrap_or_else(|_| "systrap".into());
+        // Rootless unless we're root: runsc must remap into an unprivileged
+        // userns whenever platformd is non-root (otherwise it reaches for the
+        // newuidmap setuid helper and fails). Default off for root (today's
+        // behavior), on for non-root; `DARUDE_RUNSC_ROOTLESS` overrides either
+        // way. So an escape lands as the unprivileged host uid, not root.
+        let rootless = match std::env::var("DARUDE_RUNSC_ROOTLESS") {
+            Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Err(_) => unsafe { libc::geteuid() != 0 },
+        };
+        // Cgroup enforcement: the mem/pid/cpu caps in the OCI spec only bite if
+        // runsc can place the sandbox in a writable cgroup. Auto-detect a
+        // delegated cgroup-v2 subtree; when there is one, nest the grain's
+        // cgroup under it (so rootless enforcement works) and enforce; when
+        // there isn't, --ignore-cgroups so the launch degrades to limit-less
+        // rather than hard-failing (legacy v1 hosts, rootless w/o delegation).
+        // `DARUDE_RUNSC_IGNORE_CGROUPS` (1/0) forces either way.
+        let detected = cgroup2_enforceable(
+            std::path::Path::new("/sys/fs/cgroup"),
+            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        );
+        let (ignore_cgroups, cgroup_base) = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
+            .ok()
+            .as_deref()
+        {
+            Some("1") | Some("true") => (true, None),
+            Some("0") | Some("false") => (false, detected),
+            _ => (detected.is_none(), detected),
+        };
+        // See the crun path: app id, not the sandbox implementation.
+        spec.hostname = Some(sanitize_hostname(&row.name));
+        spec.cgroups_path = cgroup_base
+            .filter(|_| !ignore_cgroups)
+            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        tracing::info!(
+            instance = %row.id, %platform, rootless, ignore_cgroups,
+            cgroups_path = ?spec.cgroups_path, "gvisor: runsc launch"
+        );
+
+        let mut cfg = build_oci_config(&spec);
+        // Multi-uid grains: a grain that declares CAP_SETUID does so to drop a
+        // bundled server to a *second* uid (the manifest's self-service caps are
+        // exactly the privilege-drop set — e.g. Postgres at uid 999). Under
+        // rootless runsc the default single-uid map leaves that second uid
+        // unmapped, so the gofer can't `chown` host-backed state to it and
+        // `initdb` fails with EACCES. Give these grains a range-mapped userns
+        // (via /etc/subuid delegation + newuidmap, which runsc honors from the
+        // spec) instead of the `--rootless` single-uid map. Root platformd needs
+        // none of this — its gofer is real root and can reown freely — so this
+        // only applies on the rootless (non-root) path.
+        let mut flag_rootless = rootless;
+        let needs_uid_range = rootless && caps.iter().any(|c| c == "CAP_SETUID");
+        if needs_uid_range {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            let name = username_for_uid(uid);
+            let (sub_uid_base, sub_uid_count) = resolve_subid_range(
+                "/etc/subuid", "DARUDE_SUBUID_BASE", "DARUDE_SUBUID_COUNT", uid, name.as_deref(),
+            )
+            .ok_or_else(|| {
+                anyhow!(
+                    "instance {}: grain declares CAP_SETUID (drops to a second uid) but no \
+                     /etc/subuid range is delegated to uid {uid}. Add `<user>:100000:65536` to \
+                     /etc/subuid and /etc/subgid and install the uidmap package (newuidmap/\
+                     newgidmap), or run platformd as root.",
+                    row.id
+                )
+            })?;
+            let (sub_gid_base, sub_gid_count) = resolve_subid_range(
+                "/etc/subgid", "DARUDE_SUBGID_BASE", "DARUDE_SUBGID_COUNT", gid, name.as_deref(),
+            )
+            .unwrap_or((sub_uid_base, sub_uid_count));
+            apply_range_userns(
+                &mut cfg, uid, gid, sub_uid_base, sub_uid_count, sub_gid_base, sub_gid_count,
+            );
+            // runsc honors the spec's range userns via newuidmap; the --rootless
+            // flag would override it back to a single-uid map.
+            flag_rootless = false;
+            tracing::info!(
+                instance = %row.id, uid, sub_uid_base, sub_uid_count,
+                "gvisor: range-mapped userns (multi-uid grain)"
+            );
+        }
+        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+
+        let global_flags = runsc_global_flags(&state_root, &platform, ignore_cgroups, flag_rootless, &overlay);
+        let cid = format!("grain-{}", row.id);
+
+        // Record how to graceful-stop this grain via the OCI `kill` subcommand.
+        // A raw SIGTERM to the recorded `runsc run` pid does NOT reach pid 1
+        // inside the sandbox (verified: runsc dies signalled / exits its
+        // generic-error code, and the entrypoint's trap never runs), so the
+        // grain exits uncleanly and a state-template seal is refused. `runsc
+        // kill <id> SIGTERM` delivers to pid 1, so the entrypoint flushes and
+        // exits 0. Set before the spawn so a stop racing startup still finds it.
+        if let Some(s) = self.state.borrow().get(&row.id) {
+            *s.runsc_stop.borrow_mut() = Some(RunscStop {
+                runsc: runsc.clone(),
+                global_flags: global_flags.clone(),
+                container: cid.clone(),
+            });
+        }
+
+        // Reap any stale container of the same id left behind by a previous
+        // boot. runsc keeps per-container metadata under --root; if an earlier
+        // run of this instance was torn down without `runsc delete` (a crash,
+        // a host restart, a hibernate/SIGKILL), `runsc run grain-<id>` aborts
+        // with "cannot lock container metadata file: container already exists"
+        // and the grain enters a relaunch loop. A force-delete is a no-op when
+        // there's nothing to remove, so run it unconditionally before launch.
+        let mut reap = tokio::process::Command::new(&runsc);
+        reap.args(&global_flags)
+            .arg("delete")
+            .arg("--force")
+            .arg(&cid)
+            .env_clear();
+        match reap.output().await {
+            // Success means a stale container actually existed and was cleared.
+            Ok(out) if out.status.success() => {
+                tracing::info!(instance = %row.id, %cid, "gvisor: reaped stale container before relaunch");
+            }
+            // The common case: nothing to delete. runsc exits non-zero; debug only.
+            Ok(out) => {
+                tracing::debug!(
+                    instance = %row.id, %cid, code = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "gvisor: stale-container reap (no-op if none existed)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(instance = %row.id, "gvisor: stale-container reap could not spawn runsc: {e}");
+            }
+        }
+
+        let mut c = tokio::process::Command::new(&runsc);
+        c.args(global_flags);
+        c.arg("run")
+            .arg(format!("--bundle={}", bundle.display()))
+            .arg(&cid);
+        // runsc doesn't --clearenv the guest the way bwrap does; the guest's
+        // env is exactly the OCI spec's process.env. Clear the host env on
+        // the runsc process itself for hygiene — but keep PATH: when a grain
+        // gets a range-mapped userns (multi-uid grains, e.g. mealie/Postgres),
+        // runsc execs the `newuidmap`/`newgidmap` setuid helpers to write the
+        // map, and with an empty PATH it can't find them ("newuidmap failed:
+        // executable file not found in $PATH"), so the launch dies and the
+        // grain never becomes ready. PATH lives on runsc's own process, not
+        // the guest's (the guest env is the OCI spec's), so this can't leak in.
+        c.env_clear();
+        c.env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| {
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+            }),
+        );
+        Ok(c)
+    }
+
+    /// Build the `crun` command for a **host-kernel image** grain (the
+    /// `(HostKernel, Image)` cell). Same image ABI as the gVisor path — the
+    /// staged-and-verified image rootfs, `gvisor_oci_spec_image`'s bundle, the
+    /// unified grain bridge for egress/ingress — but run by `crun` on the real
+    /// host kernel (no gVisor sentry, ~bwrap speed), which is why this is the
+    /// host-kernel-by-grant tier rather than the fail-safe default.
+    ///
+    /// Two crun-vs-runsc differences:
+    ///   - **Writable root by clone, not overlay.** runsc gives each instance a
+    ///     gVisor overlay over the shared cache; crun has no such flag, so we
+    ///     reflink-or-copy (`clone_dir`) the cached rootfs into a per-instance
+    ///     bundle rootfs. The shared cache stays pristine; on a reflink fs the
+    ///     clone is ~free, on ext4 it's a byte copy (cheap for scratch/static
+    ///     images).
+    ///   - **Isolation via the OCI spec, not runsc flags.** The empty network
+    ///     namespace comes from the spec's `network` namespace (crun brings
+    ///     `lo` up automatically), and the per-instance session/http/egress
+    ///     sockets are real bind-mounted files — no `--host-uds`. When platformd
+    ///     is non-root, a single-uid user namespace maps container root → the
+    ///     host uid (rootless, no newuidmap helper), mirroring runsc `--rootless`.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_crun_command(
+        &self,
+        row: &AppInstanceRow,
+        command: &[String],
+        env: &[(String, String)],
+        run_dir: &std::path::Path,
+        state_dir: &std::path::Path,
+        bridged: bool,
+        image: &str,
+        image_archive: Option<&std::path::Path>,
+        caps: &[String],
+    ) -> Result<tokio::process::Command> {
+        let bundle = run_dir.join("oci-bundle");
+        let _ = std::fs::remove_dir_all(&bundle);
+        std::fs::create_dir_all(&bundle)?;
+
+        // Per-instance writable rootfs: reflink-or-copy the shared, digest-
+        // verified cache into the bundle so crun has a writable root without
+        // mutating (or overlay-mounting) the cache. The staging (skopeo/umoci)
+        // and the clone are blocking syscalls/subprocesses; run them on the
+        // blocking pool so the single-threaded supervisor runtime keeps
+        // serving other grains (and the readiness timer) while a big image
+        // stages on first launch.
+        let cached = {
+            let data_dir = self.data_dir.clone();
+            let image = image.to_string();
+            let archive = image_archive.map(|p| p.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                Self::stage_image_rootfs(&data_dir, &image, archive.as_deref())
+            })
+            .await
+            .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
+            .with_context(|| format!("instance {}: stage image rootfs", row.id))?
+        };
+        let rootfs = bundle.join("rootfs");
+        tracing::info!(instance = %row.id, "crun: cloning image rootfs into per-instance bundle");
+        {
+            let cached = cached.clone();
+            let rootfs = rootfs.clone();
+            tokio::task::spawn_blocking(move || crate::state_templates::clone_dir(&cached, &rootfs))
+                .await
+                .with_context(|| format!("instance {}: clone image rootfs task", row.id))?
+                .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+        }
+
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+
+        // Resource caps: enforced only where crun can place a cgroup. Mirror the
+        // runsc detection; without a writable delegated cgroup-v2 subtree, run
+        // crun with its cgroup manager disabled (limit-less, like the bwrap
+        // binary tier) rather than hard-failing.
+        let detected = cgroup2_enforceable(
+            std::path::Path::new("/sys/fs/cgroup"),
+            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        );
+        let enforce = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref() {
+            Some("1") | Some("true") => None,
+            Some("0") | Some("false") => detected.clone(),
+            _ => detected.clone(),
+        };
+        // Hostname = the app id, so a shell prompt inside the grain reads
+        // `root@workspace` instead of leaking the sandbox implementation
+        // (`root@runsc`).
+        spec.hostname = Some(sanitize_hostname(&row.name));
+        spec.cgroups_path = enforce
+            .as_ref()
+            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+
+        // Rootless: when platformd is non-root, crun needs a user namespace +
+        // single-uid map (container root → our uid) to create the other
+        // namespaces and mounts. Same trigger/override as runsc.
+        let rootless = match std::env::var("DARUDE_RUNSC_ROOTLESS") {
+            Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Err(_) => unsafe { libc::geteuid() != 0 },
+        };
+        let mut cfg = build_oci_config(&spec);
+        if rootless {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            apply_rootless_userns(&mut cfg, uid, gid);
+        }
+        std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+
+        let crun = std::env::var("DARUDE_CRUN").unwrap_or_else(|_| "crun".into());
+        let crun = if crun.starts_with('/') {
+            crun
+        } else {
+            resolve_from_host_path(&crun).unwrap_or(crun)
+        };
+        let state_root = self.data_dir.join("crun").to_string_lossy().into_owned();
+        let _ = std::fs::create_dir_all(&state_root); // crun --root + its runtime dir
+        tracing::info!(
+            instance = %row.id, rootless, enforce_cgroups = enforce.is_some(),
+            cgroups_path = ?spec.cgroups_path, "crun: launch"
+        );
+        // Reap any stale container of the same id — the crun twin of the
+        // runsc reap above. crun keeps container state under --root; a
+        // previous run torn down without `crun delete` (crash, SIGKILL
+        // escalation, host restart) makes `crun run grain-<id>` abort with
+        // "container `grain-<id>` already exists" and the grain can never
+        // wake again. Force-delete is a no-op when nothing exists.
+        {
+            let mut reap = tokio::process::Command::new(&crun);
+            reap.arg(format!("--root={state_root}"))
+                .arg("delete")
+                .arg("--force")
+                .arg(format!("grain-{}", row.id))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &state_root)
+                .env("XDG_RUNTIME_DIR", &state_root);
+            match reap.output().await {
+                Ok(out) if out.status.success() => {
+                    tracing::info!(instance = %row.id, "crun: reaped stale container before relaunch");
+                }
+                Ok(out) => {
+                    tracing::debug!(
+                        instance = %row.id, code = ?out.status.code(),
+                        stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                        "crun: stale-container reap (no-op if none existed)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %row.id, "crun: stale-container reap: {e}");
+                }
+            }
+        }
+        let mut c = tokio::process::Command::new(&crun);
+        c.arg(format!("--root={state_root}"));
+        if enforce.is_none() {
+            // No enforceable cgroup → don't let crun try to create one.
+            c.arg("--cgroup-manager=disabled");
+        }
+        c.arg("run")
+            .arg(format!("--bundle={}", bundle.display()))
+            .arg(format!("grain-{}", row.id));
+        // The grain's own env is the OCI spec's process.env; crun's *own*
+        // process just needs enough to operate rootless (a writable runtime
+        // dir + HOME for its state, PATH to find helpers). Clear the rest.
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &state_root)
+            .env("XDG_RUNTIME_DIR", &state_root);
+        Ok(c)
+    }
+
+    /// Stage an OCI image to a flat rootfs, cached by digest and shared
+    /// read-only by every instance of that image (a runsc overlay gives each
+    /// instance a writable upper, so the cached tree is never mutated).
+    /// Rootless and daemonless: `skopeo` copies the image into an oci-layout
+    /// dir, the staged manifest digest is **verified** against the pinned
+    /// `@sha256:` (fail-closed), then `umoci` unpacks it to a rootfs. The
+    /// cache lives at `<data>/runsc/images/<digest>/rootfs`; a present
+    /// `rootfs` is a hit.
+    ///
+    /// The source is `archive` when set — a local OCI archive/layout that
+    /// ships with the app, so the control plane makes **no** outbound
+    /// connection (the preferred, egress-free path). When `archive` is
+    /// `None` the platform falls back to a registry pull of `image`, which is
+    /// off by default (it gives the control plane ambient egress, outside the
+    /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
+    /// Mediating that pull through the forward proxy is a follow-up.
+    fn stage_image_rootfs(
+        data_dir: &std::path::Path,
+        image: &str,
+        archive: Option<&std::path::Path>,
+    ) -> Result<PathBuf> {
+        // The pin (`repo@sha256:…`), if any. Pinned refs cache-hit without
+        // staging and are verified on stage. An *un-pinned* ref is allowed only
+        // with a local archive (a first-party grain whose binary — hence image
+        // digest — changes every build, so a checked-in manifest can't carry a
+        // pin): the digest is discovered from the staged archive and used as
+        // the cache key. A registry pull still requires a pin.
+        let pin = image.rsplit_once('@').map(|(_, d)| d);
+        let images_dir = data_dir.join("runsc").join("images");
+        let cache_for = |digest: &str| -> PathBuf {
+            let safe: String = digest
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            images_dir.join(safe).join("rootfs")
+        };
+
+        // Fast path: pinned and already unpacked.
+        if let Some(pin) = pin {
+            let rootfs = cache_for(pin);
+            if rootfs.exists() {
+                return Ok(rootfs);
+            }
+        }
+        std::fs::create_dir_all(&images_dir)?;
+        let tmp = images_dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        // Best-effort cleanup of the temp dir on any early return.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp.clone());
+
+        let skopeo = std::env::var("DARUDE_SKOPEO").unwrap_or_else(|_| "skopeo".into());
+        let umoci = std::env::var("DARUDE_UMOCI").unwrap_or_else(|_| "umoci".into());
+        let oci_layout = tmp.join("oci");
+
+        let src = match archive {
+            Some(p) => {
+                if !p.exists() {
+                    return Err(anyhow!(
+                        "instance image archive not found: {} (runtime.archive)",
+                        p.display()
+                    ));
+                }
+                oci_copy_source(p)
+            }
+            None => {
+                let allow = std::env::var("DARUDE_ALLOW_REGISTRY_PULL")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if pin.is_none() {
+                    return Err(anyhow!(
+                        "image `{image}` is un-pinned and has no local archive — \
+                         an un-pinned ref needs a runtime.archive (a registry pull requires a digest pin)"
+                    ));
+                }
+                if !allow {
+                    return Err(anyhow!(
+                        "image `{image}` has no local archive and registry pull is disabled — \
+                         ship the bytes via runtime.archive, or set DARUDE_ALLOW_REGISTRY_PULL=1 \
+                         (note: a pull gives the control plane ambient egress, unproxied)"
+                    ));
+                }
+                format!("docker://{image}")
+            }
+        };
+
+        tracing::info!(%image, %src, "stage image: skopeo copy (this can take a while on first launch)");
+        let st = std::process::Command::new(&skopeo)
+            .arg("copy")
+            .arg(&src)
+            .arg(format!("oci:{}:img", oci_layout.display()))
+            .status()
+            .with_context(|| format!("running `{skopeo} copy {src}` (is skopeo installed?)"))?;
+        if !st.success() {
+            return Err(anyhow!("skopeo copy of {src} failed ({st})"));
+        }
+        tracing::info!(%image, "stage image: skopeo copy done");
+
+        // The staged image's actual manifest digest. With a pin, verify against
+        // it (fail-closed) — so we run exactly the named bytes, the identity an
+        // admin grants a tier against. Without a pin (local first-party
+        // archive), *discover* it: it's the true content digest, just not
+        // declared, and the source is local bytes we produced.
+        let got = read_oci_index_digest(&oci_layout)
+            .with_context(|| "reading staged OCI index digest")?;
+        if let Some(pin) = pin {
+            if got != pin {
+                return Err(anyhow!(
+                    "image digest mismatch: manifest pins `{pin}` but the staged image is `{got}` \
+                     (source: {src})"
+                ));
+            }
+        }
+
+        // Dedupe by the (verified or discovered) digest — re-staging the same
+        // bytes reuses the unpacked rootfs.
+        let rootfs = cache_for(&got);
+        if rootfs.exists() {
+            return Ok(rootfs);
+        }
+
+        tracing::info!(%image, digest = %got, "stage image: umoci unpack");
+        let st = std::process::Command::new(&umoci)
+            .arg("unpack")
+            .arg("--rootless")
+            .arg("--image")
+            .arg(format!("{}:img", oci_layout.display()))
+            .arg(tmp.join("unpacked"))
+            .status()
+            .with_context(|| format!("running `{umoci} unpack` (is umoci installed?)"))?;
+        if !st.success() {
+            return Err(anyhow!("umoci unpack of {image} failed ({st})"));
+        }
+        if let Some(parent) = rootfs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
+            .with_context(|| "moving unpacked image rootfs into the cache")?;
+        tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
+        Ok(rootfs)
+    }
+}
+
+/// Build the OCI spec for a grain. The unpacked image *is* the rootfs (its own
+/// `/usr` + toolchain), so nothing of the host is bound in: no host `/usr`, no
+/// workspace, no `$PATH` resolution or `/darude/bin` rewrite of argv[0] (the
+/// binary lives in the image and runs verbatim). Only the platform's run
+/// and state dirs are bound writable: the run dir carries `session.sock` /
+/// `http.sock` (the grain ABI), and the state dir is the grain's persistent
+/// private storage and `HOME`, so an app's caches/config survive restarts even
+/// though the image root is overlay-ephemeral. Pure but for the bind-source
+/// existence check.
+pub(super) fn gvisor_oci_spec_image(
+    rootfs: PathBuf,
+    command: &[String],
+    env: &[(String, String)],
+    run_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    bridged: bool,
+    caps: &[String],
+) -> std::result::Result<OciGrainSpec, String> {
+    if command.is_empty() {
+        return Err(
+            "image runtime requires an explicit command (image CMD/Entrypoint is not read yet)"
+                .into(),
+        );
+    }
+
+    let mut binds = vec![
+        OciBind { source: run_dir.to_path_buf(), destination: "/darude/run".into(), readonly: false },
+        OciBind {
+            source: state_dir.to_path_buf(),
+            destination: "/darude/state".into(),
+            readonly: false,
+        },
+    ];
+
+    // A bridged image grain (proxied egress and/or http ingress) is launched
+    // under the static bridge: the spawn path has already wrapped argv as
+    // `[<bridge-host-path>, <bridge flags…>, --, <image cmd>…]`. The bridge is
+    // a host binary, so bind it into the image at /darude/bin and rewrite
+    // argv[0] to that in-sandbox path; the *inner* command (after `--`) stays
+    // an image path, run by the bridge via the image's own PATH. (An unbridged
+    // image runs its argv verbatim — argv[0] lives in the image, nothing of
+    // the host is bound.)
+    let mut argv = command.to_vec();
+    if bridged {
+        let in_bin = "/darude/bin/darude-egress-bridge";
+        binds.push(OciBind {
+            source: PathBuf::from(&argv[0]),
+            destination: in_bin.to_string(),
+            readonly: true,
+        });
+        argv[0] = in_bin.to_string();
+    }
+    // The image provides its own PATH/toolchain. Just ensure HOME + the XDG
+    // caches resolve to the persistent state dir (installs/config survive the
+    // ephemeral root overlay), and default a conventional PATH only if the
+    // manifest set none (OCI needs one to resolve a bare argv[0] like
+    // `opencode`).
+    let mut env = env.to_vec();
+    let ensure = |env: &mut Vec<(String, String)>, k: &str, v: &str| {
+        if !env.iter().any(|(ek, _)| ek == k) {
+            env.push((k.to_string(), v.to_string()));
+        }
+    };
+    ensure(&mut env, "HOME", "/darude/state");
+    ensure(&mut env, "XDG_CACHE_HOME", "/darude/state/cache");
+    ensure(&mut env, "XDG_DATA_HOME", "/darude/state/data");
+    ensure(&mut env, "XDG_CONFIG_HOME", "/darude/state/config");
+    ensure(
+        &mut env,
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
+
+    Ok(OciGrainSpec {
+        hostname: None,
+        rootfs,
+        // The shared image rootfs stays pristine; a runsc overlay backs in-image
+        // writes (see `runsc_global_flags`' `overlay`).
+        root_readonly: false,
+        command: argv,
+        env,
+        binds,
+        // Run from the grain's persistent state (also HOME); the image's own
+        // WORKDIR isn't read yet.
+        cwd: "/darude/state".into(),
+        limits: OciResourceLimits {
+            // Heavier than a binary grain: an image bundles a dev toolchain
+            // (compilers, language servers) that builds and runs code.
+            memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            pids: Some(2048),
+            ..Default::default()
+        },
+        cgroups_path: None,
+        caps: caps.to_vec(),
+    })
+}
+
+/// Add a single-uid user namespace to a crun OCI spec for rootless launch:
+/// a `user` namespace plus a 1-wide map of container root → the host uid/gid.
+/// One identity needs no `/etc/subuid` range or `newuidmap` helper, so an
+/// unprivileged platformd can run crun directly (mirrors runsc `--rootless`).
+pub(super) fn apply_rootless_userns(cfg: &mut serde_json::Value, uid: u32, gid: u32) {
+    if let Some(ns) = cfg["linux"]["namespaces"].as_array_mut() {
+        if !ns.iter().any(|n| n.get("type").and_then(|t| t.as_str()) == Some("user")) {
+            ns.push(serde_json::json!({ "type": "user" }));
+        }
+    }
+    cfg["linux"]["uidMappings"] =
+        serde_json::json!([{ "containerID": 0, "hostID": uid, "size": 1 }]);
+    cfg["linux"]["gidMappings"] =
+        serde_json::json!([{ "containerID": 0, "hostID": gid, "size": 1 }]);
+}
+
+/// Add a **range-mapped** user namespace to an OCI spec for a rootless grain
+/// that drops to a *second* uid inside the sandbox (a bundled server which
+/// refuses to run as root — e.g. Outline/miniflux's PostgreSQL drops to uid
+/// 999). The single-uid `apply_rootless_userns` maps only container-root → the
+/// host uid, so any other container uid is unmapped: the gofer cannot `chown` a
+/// host-backed state file to it, and Postgres' `initdb`/server (which require
+/// the data dir to be *owned* by the running uid) fail with EACCES. This maps
+/// container-root → the host uid (size 1) **plus** container ids `1..=count` →
+/// the host's delegated sub-id range, so container uid 999 lands on a real
+/// (unprivileged) host sub-uid the gofer can reown. Container-root still maps to
+/// the platform uid, so at-rest state owned by container-root stays readable by
+/// platformd (the grain normalizes the drop-uid files back to root on clean
+/// shutdown). Mirrors how compose grains get multi-uid via podman's
+/// range-mapped userns; requires `/etc/subuid`+`/etc/subgid` delegation and the
+/// `newuidmap`/`newgidmap` setuid helpers (which runsc invokes).
+pub(super) fn apply_range_userns(
+    cfg: &mut serde_json::Value,
+    uid: u32,
+    gid: u32,
+    sub_uid_base: u32,
+    sub_uid_count: u32,
+    sub_gid_base: u32,
+    sub_gid_count: u32,
+) {
+    if let Some(ns) = cfg["linux"]["namespaces"].as_array_mut() {
+        if !ns.iter().any(|n| n.get("type").and_then(|t| t.as_str()) == Some("user")) {
+            ns.push(serde_json::json!({ "type": "user" }));
+        }
+    }
+    cfg["linux"]["uidMappings"] = serde_json::json!([
+        { "containerID": 0, "hostID": uid, "size": 1 },
+        { "containerID": 1, "hostID": sub_uid_base, "size": sub_uid_count },
+    ]);
+    cfg["linux"]["gidMappings"] = serde_json::json!([
+        { "containerID": 0, "hostID": gid, "size": 1 },
+        { "containerID": 1, "hostID": sub_gid_base, "size": sub_gid_count },
+    ]);
+}
+
+/// Look up the login name for a uid via `/etc/passwd` (no libc/unsafe). Used to
+/// match a `/etc/subuid` line, which may be keyed by name or by uid.
+pub(super) fn username_for_uid(uid: u32) -> Option<String> {
+    let id = uid.to_string();
+    for line in std::fs::read_to_string("/etc/passwd").ok()?.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 3 && f[2] == id {
+            return Some(f[0].to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the contiguous sub-id range delegated to a uid/gid from
+/// `/etc/subuid` or `/etc/subgid` (the same files `newuidmap`/`newgidmap`
+/// authorize against). Lines are `name-or-id:base:count`. Env overrides win for
+/// hosts that delegate ranges differently: `DARUDE_SUBUID_BASE`+
+/// `DARUDE_SUBUID_COUNT` (and the `_SUBGID_` pair). Returns `(base, count)`.
+pub(super) fn resolve_subid_range(
+    path: &str,
+    env_base: &str,
+    env_count: &str,
+    id: u32,
+    name: Option<&str>,
+) -> Option<(u32, u32)> {
+    if let (Ok(b), Ok(c)) = (std::env::var(env_base), std::env::var(env_count)) {
+        if let (Ok(b), Ok(c)) = (b.parse::<u32>(), c.parse::<u32>()) {
+            return Some((b, c));
+        }
+    }
+    let id_s = id.to_string();
+    for line in std::fs::read_to_string(path).ok()?.lines() {
+        let mut it = line.split(':');
+        let who = it.next()?;
+        let base: u32 = it.next()?.parse().ok()?;
+        let count: u32 = it.next()?.parse().ok()?;
+        if who == id_s || Some(who) == name {
+            return Some((base, count));
+        }
+    }
+    None
+}
+
+/// The skopeo source string for a local image: an OCI layout *directory* is
+/// `oci:<path>`, a *file* (a `.tar` archive) is `oci-archive:<path>`. Both are
+/// copied into a fresh layout we can verify + unpack.
+pub(super) fn oci_copy_source(path: &std::path::Path) -> String {
+    if path.is_dir() {
+        format!("oci:{}", path.display())
+    } else {
+        format!("oci-archive:{}", path.display())
+    }
+}
+
+/// Read the image manifest digest from a staged OCI layout's `index.json`.
+/// That digest is exactly what `repo@sha256:<digest>` names, so comparing it
+/// to the manifest pin verifies we run the named bytes. Errors if the index is
+/// missing/malformed or carries no manifest.
+pub(super) fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
+    let index = layout_dir.join("index.json");
+    let bytes = std::fs::read(&index)
+        .with_context(|| format!("read {}", index.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", index.display()))?;
+    v.get("manifests")
+        .and_then(|m| m.get(0))
+        .and_then(|m| m.get("digest"))
+        .and_then(|d| d.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("no manifest digest in {}", index.display()))
+}
+
+/// Decide whether the gVisor tier can *enforce* the OCI resource limits, and
+/// under which cgroup-v2 subtree. Enforcement needs a unified cgroup-v2
+/// hierarchy that has *delegated* a writable subtree to platformd — a systemd
+/// slice with `Delegate=yes`, or platformd as root on a complete cgroup2 host.
+/// Returns that subtree's absolute path (the grain's cgroup nests under it);
+/// `None` means "no writable cgroup" → the supervisor passes `--ignore-cgroups`
+/// so a limit-less launch degrades gracefully instead of hard-failing (legacy
+/// v1 hosts, or rootless without delegation). Reads `proc_self_cgroup` (the
+/// contents of `/proc/self/cgroup`) and the files under `sysfs_cgroup`.
+/// A manifest id reduced to a legal hostname label (RFC 1123): lowercase
+/// alnum + dashes, no leading/trailing dash, <= 63 chars. Empty input
+/// (or an id with nothing usable) falls back to "grain".
+pub(super) fn sanitize_hostname(app_id: &str) -> String {
+    let mut out: String = app_id
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() { c } else { '-' }
+        })
+        .collect();
+    out.truncate(63);
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "grain".into() } else { trimmed }
+}
+
+pub(super) fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    // A cgroup-v2 unified root carries cgroup.controllers; a v1/hybrid mount
+    // (per-controller dirs) does not — we only target the unified hierarchy.
+    if !sysfs_cgroup.join("cgroup.controllers").exists() {
+        return None;
+    }
+    // Our own cgroup is the unified ("0::<path>") line of /proc/self/cgroup.
+    let rel = proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let dir = sysfs_cgroup.join(rel.trim_start_matches('/'));
+    // The controllers we cap (memory, pids) must be delegated into our subtree
+    // — a delegated parent lists them in our cgroup.controllers.
+    let ctrls = std::fs::read_to_string(dir.join("cgroup.controllers")).ok()?;
+    let has = |c: &str| ctrls.split_whitespace().any(|x| x == c);
+    if !has("memory") || !has("pids") {
+        return None;
+    }
+    // And the subtree must be writable, so runsc can create the grain's child
+    // cgroup. access(W_OK) reflects the delegation for platformd's (non-root)
+    // uid; as root it's always writable, which is the correct answer there.
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+        return None;
+    }
+    // Listed + writable is necessary but NOT sufficient: the controllers must
+    // be enableable for children via cgroup.subtree_control, and the kernel's
+    // no-internal-process rule forbids exactly that in the environment that
+    // passes every check above — a privileged Docker container's root cgroup
+    // (the stock deploy), which already hosts processes. There runsc dies at
+    // launch writing subtree_control ("operation not supported") and crun's
+    // child cgroup never grows a memory.max. Probe what the runtime will do:
+    // enabled already, or enableable now, else honestly not enforceable (the
+    // caller then launches limit-less, matching the bwrap tier).
+    let sub = dir.join("cgroup.subtree_control");
+    let enabled = std::fs::read_to_string(&sub).unwrap_or_default();
+    let on = |c: &str| enabled.split_whitespace().any(|x| x == c);
+    if !(on("memory") && on("pids")) && std::fs::write(&sub, "+memory +pids").is_err() {
+        return None;
+    }
+    Some(if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") })
+}
+
+/// Spawn a task that pipes the child process's stdout/stderr into our
+/// tracing log, line by line, with the instance's `[<app-id>]` prefix.
+/// Tail one of the child's output streams into the grain's own log
+/// file (the shell's /api/instances/:id/log source). The old behavior
+/// — dumping every grain's output into platformd's combined stream —
+/// survives only at debug level, so the service log stays readable.
+pub(super) fn tail_lines<R>(stream: R, log: Rc<crate::grain_log::GrainLog>, tag: &'static str, prefix: String)
+where
+    R: tokio::io::AsyncRead + Unpin + 'static,
+{
+    use tokio::io::AsyncBufReadExt;
+    tokio::task::spawn_local(async move {
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => return,
+                Ok(_) => {
+                    let l = line.trim_end_matches(['\n', '\r']);
+                    log.line(tag, l);
+                    tracing::debug!("{prefix} {l}");
+                }
+                Err(e) => {
+                    tracing::warn!("supervisor: read child stream: {e}");
+                    return;
+                }
+            }
+        }
+    });
+}

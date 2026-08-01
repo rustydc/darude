@@ -87,7 +87,7 @@ just N unrevoked rows sharing `(subject_id, logical)`.
 
 ## Part 2 — Delivery (`crates/runtime/src/sessions.rs`, resolver)
 
-- `SupervisorRequiresResolver::resolve_for` (`supervisor.rs`) already
+- `SupervisorRequiresResolver::resolve_for` (`supervisor/resolvers.rs`) already
   walks every grant row for the subject and emits `(logical, hook)`
   pairs — it produces N entries for N rows with no change. The only
   addition: skip rows whose granted rights don't cover the require's

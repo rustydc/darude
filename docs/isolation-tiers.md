@@ -259,7 +259,7 @@ deploy image, the catalog e2es run under it, and only the explicit
 3. ✅ `darude_sandbox::build_oci_config` + `runsc_global_flags` — done in
    `crates/sandbox/src/lib.rs` (unit-tested; exercised end-to-end by
    `crates/gvisor-session-spike`).
-4. ✅ `resolve(class,packaging)` + dispatch at the launcher fork in `supervisor.rs`
+4. ✅ `resolve(class,packaging)` + dispatch at the launcher fork in `supervisor/launch.rs`
    (`build_gvisor_command`), behind the `DARUDE_DEFAULT_ISOLATION` gate.
    **Proven inside a running platformd** by `scripts/e2e-gvisor-rs.sh`
    (launches the real llm-fake grain under `runtime=Runsc`, asserts the real

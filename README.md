@@ -56,7 +56,7 @@ third-party apps.
 | Control-plane store (SQLite: objects, packages, instances, capabilities, audit, sturdy refs, triggers) | `platformd-rs/crates/broker` |
 | The membrane (durable grant rows + transitive sever + audit) | `crates/broker/src/lib.rs` |
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
-| Supervisor (spawns grains under gVisor/runsc or crun, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor.rs` |
+| Supervisor (spawns grains under gVisor/runsc or crun, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor/` |
 | Sandbox (the OCI bundle spec builder both launchers consume; the `trust class → runtime` resolver) | `crates/sandbox/src/lib.rs` |
 | HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |

@@ -157,7 +157,7 @@ sequenceDiagram
 ```
 
 The mechanics (`rpc/session_pool.rs`,
-`supervisor.rs::SupervisorRequiresResolver`):
+`supervisor/resolvers.rs::SupervisorRequiresResolver`):
 
 - **The broker row IS the delivery** for slot binds — no accept call.
   The offer path writes the row, then best-effort evicts the target's
@@ -206,7 +206,7 @@ never a silent leak.
 ## Hibernation and replay
 
 capnp references die with the connection; rows don't. On wake
-(`supervisor.rs::mark_ready`):
+(`supervisor/mod.rs::mark_ready`):
 
 - **Slot rows need no replay at all** — every re-handshake re-reads
   them. The warmed owner session triggers that.
