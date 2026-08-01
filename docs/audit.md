@@ -94,7 +94,44 @@ caretaker fire it on each call. Audit stops being a feature and becomes a
 pattern — *delegate with an observer attached* — and the enforcer becomes
 its first consumer instead of its lookalike.
 
-## The primitive
+## Record (pull) vs. react (push) — and why audit is a pull
+
+Before the observer-cap machinery, notice a split that makes most of it
+unnecessary for audit itself. There are two things a principal might want
+from an exercise, and they have very different costs:
+
+- **Record** — "let me *read*, later, what my authority did." A log.
+- **React** — "*do something* the instant it happens." Notify my phone;
+  veto this call.
+
+The whole save/token/wakeup-policy apparatus (see "Hibernation" below)
+exists only because **react is a push into a grain that may be asleep.**
+Record has no such need: nobody requires the row to *arrive* the moment it
+happens, only to *be there when they look* — and the reader is awake by
+definition when it reads. So **audit is a pull, not a push**, and the pull
+version needs none of the observer-cap durability story:
+
+> Record every exercise into a durable, **subtree-keyed** store the
+> platform owns, and let each principal **pull** their subtree when awake.
+> No `save()`, no token, no wakeup policy, no re-vend.
+
+This is not just simpler; it is strictly better than a pushed observer on
+three axes: the hot path is an **in-process append** (not a cross-grain
+RPC per call), nothing is **dropped while a reader sleeps**, and the save
+story disappears. And it is not the "ambient overseer" the current table
+is, because the objection to that table was never *hosting* — it was
+*addressing* (a global log read by the admin, authority he does not hold).
+A platform-hosted store that is **keyed to the grant subtree and readable
+only by the holder of that authority** is the same shape as the
+`capabilities` table itself: globally stored, per-principal projected. See
+"The one platform-wide thing" below.
+
+Push — the observer cap, `fire`/`gate` — is then the *advanced, opt-in*
+path, needed only for genuinely **reactive** observers (notify, enforce).
+The rest of this document specifies push; keep in mind that the default
+audit path does not use it.
+
+## The primitive (push: reactive observers)
 
 A grant may carry an **observer**: a `trigger.v1` cap (or the richer
 `observer.v1` sketched below), attached at delegation time next to the
@@ -209,8 +246,56 @@ would capture Bob's secret. So a delegate can narrow capture for their
 attenuates like every other. Without this, accepting delegated authority
 would silently expose everything you then do with it.
 
-## Delivery: ride the durable-trigger path
+## The one platform-wide thing: the shared exercise store
 
+The pull store forces exactly one piece of genuinely shared, platform-wide
+state, and it is worth naming the boundary precisely because everything
+else stays per-principal.
+
+Exercises are recorded **keyed by cap-id**, and the read is "give me
+exercises under caps I hold." The thing you index by — the cap/grant tree —
+is itself platform-global (it lives in `capabilities`; the parent-chain is
+platform-owned). So the store *cannot* be sharded per-grain without losing
+subtree projection: a subtree of caps spans many grains, and the index that
+says which caps are under your authority is platform-wide. The store
+follows the index — one shared append-only table in the control plane, next
+to `capabilities`, projected per-principal by the same parent-chain walk.
+
+**You already have that table.** `audit_events` + `flush_audit` is most of
+the pull store already: it is keyed on `caretaker_id` (the cap the subtree
+walk keys on), and the batched, coalescing `flush_audit` is exactly the
+right shared write path (in-process append, one transaction). What was
+wrong with it was never the storage — it was the **addressing**: the
+`is_admin` global read. So the change is small:
+
+- **Read: `is_admin` gate → subtree scope.** Reuse the authority walk the
+  shell already uses everywhere else (`owners::list_instances_for_user` for
+  the instance-scoped first cut; the cap-subtree walk that mirrors
+  `is_severed` for the precise version). This is the whole "pull" story.
+- **Key: already present** (`caretaker_id`) — no new index.
+- **Write path: keep it.** The coalescing buffer + `flush_audit` stay as
+  the cheap rollup; add a two-phase / per-call lane only where fidelity or
+  content is wanted.
+
+The platform-wide surface is exactly three things — the same trio
+`capabilities` already carries: **the table, the subtree read predicate,
+and a stable cursor/sequence** (a monotonic rowid so pull-since-cursor is
+totally ordered). Retention, content-capture choice, presentation, and
+reaction are all per-principal / per-grant and are *not* shared.
+
+The cost of the one shared thing: concentrating every principal's exercises
+in one table makes the **subtree read predicate the single global
+containment boundary** — a bug there is a cross-principal leak, exactly as
+the `is_admin` gate is the boundary today. That means it must be tested like
+the sever walk and the export tripwire are. The mitigating fact is that it
+*is* the sever walk — the same bounded `parent_of` traversal already trusted
+to collapse a subtree — so it reuses a trust primitive rather than
+introducing one.
+
+## Delivery (push only): ride the durable-trigger path
+
+This section applies to **reactive** observers (notify, enforce). The pull
+audit path above needs no delivery at all — the reader pulls. A pushed
 `fire` should not be a naive synchronous RPC per call — that would put the
 observer grain in the hot path and re-introduce the per-call cost the
 current buffer exists to avoid. It should ride the delivery machinery
@@ -219,10 +304,8 @@ current buffer exists to avoid. It should ride the delivery machinery
 - **Coalesced and batched.** `Trigger.trigger` already takes a *list* of
   payloads and coalesces a sink's pending pokes across watches into one
   re-entry (`schemas/trigger-v1.capnp`; `persistent.capnp`'s "wake +
-  deliver on every (coalesced) fire"). Coalescing moves out of the audit
-  table and into the delivery layer, where it belongs — and the platform
-  sheds `audit_events`, the memory buffer, the flush timer, and the
-  retention sweep entirely.
+  deliver on every (coalesced) fire"). For a reactive observer, coalescing
+  lives in the delivery layer rather than a table.
 - **Hibernation-safe — but only via the saved-cap path, not for free.**
   `Trigger extends(Persistent)` means an observer *can* be saved; it does
   not make a held observer durable. `watch.rs` is the ground truth (it
@@ -274,11 +357,19 @@ answer, and it falls out of the delegation:
   is *for*: the owner and the agent-as-principal, reading their own subtree,
   as activity/memory — not an admin, as compliance.
 
-There is no `is_admin` gate anywhere. An admin who wants to observe holds
-root caps and can attach observers from the root; that is authority, not a
-role. Node-wide forensics — "what did the *whole* node do" — is a distinct,
-later feature (observe-everything from the root), not the default, and its
-absence is correct: it is authority the default admin does not hold.
+The end-state ideal is no `is_admin` gate anywhere: an admin who wants to
+observe holds root caps and observes from the root — authority, not a role.
+But note a pragmatic reality about *this* codebase: it scopes authority
+views by `is_admin`-as-role **everywhere** today (`require_instance_manager`,
+`instances_payload` — admin gets the unfiltered set, everyone else gets
+`list_instances_for_user`). So the first implementation keeps that
+convention — **admin sees all, every other principal sees their subtree** —
+because making audit alone "authority not role" while the rest of the shell
+stays role-gated would be inconsistent, not principled. Removing the
+role shortcut is a separate, cross-cutting cleanup; audit should follow the
+shell's convention until then. Node-wide forensics as a *first-class* feature
+(observe-from-root for a hosted multi-tenant future) remains distinct and
+deferred.
 
 ## What this absorbs
 
@@ -306,23 +397,42 @@ default.
 
 ## Migration
 
-1. **Keep the cheap in-process `BrokerEvent::Audit`.** It is the platform's
-   internal tap and costs nothing; nothing here removes it.
-2. **Ship `fire`.** Add an optional observer to `GrantParams`; have the
-   observing caretaker deliver an inert `Exercise` via the existing
-   `trigger.v1` batch/coalesce path. Two-phase (started/ended) so in-flight
-   and crashed calls are visible. Prove it with an audit-log observer and a
-   notification observer.
-3. **Retire `audit_events`.** Once a log-grain observer exists, demote the
-   coalesced table to a dev-only debug view (or delete it) and drop the
-   `is_admin` audit tab. Note the one real dependency to unwind: the tags
-   e2e queries `audit_events` directly (`crates/platformd-http/src/http.rs`),
-   and the shell has an audit tab — this is a small teardown, not a delete.
-4. **Add content capture.** Opt-in on the grant, attenuable downward, caps
-   always rendered as placeholders.
-5. **Add `gate`, migrate the enforcer.** Only once `fire` is proven, since
-   `gate` is the piece that puts an observer grain in the synchronous call
-   path.
+The pull story is the near-term work and it *reuses* the existing table
+rather than retiring it. Push is a later, opt-in addition.
+
+1. **Scope the audit read to the caller's authority.** The one real behavior
+   change, and the first slice. `route_api_audit` today returns all of
+   `audit_events` behind an `is_admin` gate; scope it so a non-admin sees
+   only exercises whose subject is an instance they manage
+   (`owners::list_instances_for_user`), admin unchanged. This is the pull
+   story's essence — each principal reads their own subtree — reusing the
+   authority walk the rest of the shell already uses. **(This slice is
+   implemented.)**
+2. **Sharpen the scope to the cap subtree.** The instance-scoped cut above
+   answers "what did the grains I control do" but misses exercises by grains
+   you delegated to *another* principal (their subject isn't in your instance
+   set, but the caretaker cap is under your share). Add a broker
+   `cap_in_subtree` mirroring `is_severed` and scope by `caretaker_id` under
+   the caller's root cap.
+3. **Two-phase records.** Emit an `invoked` record before the forward, not
+   just the completion after, so in-flight and crashed calls are visible.
+   Keep the coalesced rollup; add the per-call lane where fidelity matters.
+4. **Keep the cheap in-process `BrokerEvent::Audit`.** It is the platform's
+   internal tap (`note_call` liveness) and costs nothing; nothing here
+   removes it.
+5. **(Push, later) Ship `fire`.** Add an optional observer to `GrantParams`;
+   the observing caretaker delivers an inert `Exercise` via the `trigger.v1`
+   batch/coalesce path, for reactive observers (notify, enforce). Prove it
+   with a notification observer.
+6. **(Push, later) Add content capture**, opt-in on the grant, attenuable
+   downward, caps always rendered as placeholders.
+7. **(Push, later) Add `gate`, migrate the enforcer**, once `fire` is
+   proven — it is the piece that puts an observer grain in the synchronous
+   call path.
+
+Note the dependency to keep working through all of this: the tags e2e
+queries `audit_events` directly, and the shell has an audit tab — the table
+stays; only its *read scope* changes.
 
 ## Open questions
 

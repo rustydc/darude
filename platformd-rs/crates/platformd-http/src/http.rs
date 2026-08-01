@@ -4024,6 +4024,75 @@ async fn route_api_capabilities(
     json(StatusCode::OK, rows)
 }
 
+/// Shape one `audit_events` row (LEFT JOIN capabilities for `display_tag`)
+/// into the JSON the shell audit tab consumes. Lifted to a fn so the
+/// admin-wide and subtree-scoped queries share one column contract.
+fn audit_row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "id": r.get::<_, String>(0)?,
+        "ts": r.get::<_, i64>(1)?,
+        "caretaker_id": r.get::<_, String>(2)?,
+        "subject_id": r.get::<_, String>(3)?,
+        "session_id": r.get::<_, Option<String>>(4)?,
+        "interface": r.get::<_, Option<String>>(5)?,
+        "operation": r.get::<_, String>(6)?,
+        "status": r.get::<_, String>(7)?,
+        "error": r.get::<_, Option<String>>(8)?,
+        "display_tag": r.get::<_, Option<String>>(9)?,
+        "count": r.get::<_, i64>(10)?,
+        "last_ts": r.get::<_, Option<i64>>(11)?,
+    }))
+}
+
+/// Read audit rows, most-recent first, up to `limit`.
+///
+/// `allowed_subjects` is the pull-story read scope (see `docs/audit.md`):
+///   - `None`   — unscoped (admin sees the whole node's log).
+///   - `Some(s)`— only exercises whose `subject_id` is an instance the
+///     caller manages. An empty set yields no rows (a principal with no
+///     instances sees nothing, never everything — fail closed).
+///
+/// This is the instance-scoped first cut. The cap-subtree-precise version
+/// (scoping by `caretaker_id` under the caller's root, which also captures
+/// exercises by grains delegated to another principal) is migration step 2.
+fn query_audit_rows(
+    db: &darude_broker::Db,
+    allowed_subjects: Option<&std::collections::HashSet<String>>,
+    limit: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    use rusqlite::types::Value;
+    // LEFT JOIN capabilities so the audit row's display_tag comes along —
+    // the tags e2e queries this directly.
+    const BASE: &str = "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
+                e.interface, e.operation, e.status, e.error, c.display_tag,
+                e.event_count, e.last_ts
+         FROM audit_events e
+         LEFT JOIN capabilities c ON c.id = e.caretaker_id";
+    db.with(|c| {
+        let (sql, vals): (String, Vec<Value>) = match allowed_subjects {
+            None => (
+                format!("{BASE} ORDER BY e.ts DESC LIMIT ?1"),
+                vec![Value::from(limit)],
+            ),
+            Some(set) => {
+                if set.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let placeholders = vec!["?"; set.len()].join(",");
+                let mut vals: Vec<Value> = set.iter().cloned().map(Value::from).collect();
+                vals.push(Value::from(limit));
+                (
+                    format!("{BASE} WHERE e.subject_id IN ({placeholders}) ORDER BY e.ts DESC LIMIT ?"),
+                    vals,
+                )
+            }
+        };
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), audit_row_json)?;
+        rows.collect()
+    })
+}
+
 async fn route_api_audit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4032,9 +4101,6 @@ async fn route_api_audit(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
-    }
     let limit: i64 = q
         .get("limit")
         .and_then(|s| s.parse().ok())
@@ -4045,40 +4111,27 @@ async fn route_api_audit(
     if let Err(e) = state.broker.flush_audit() {
         tracing::warn!("audit flush before read: {e}");
     }
-    let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
-        // LEFT JOIN capabilities so the audit row's display_tag comes
-        // along — the tags e2e queries this directly.
-        let mut stmt = c.prepare(
-            "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
-                    e.interface, e.operation, e.status, e.error, c.display_tag,
-                    e.event_count, e.last_ts
-             FROM audit_events e
-             LEFT JOIN capabilities c ON c.id = e.caretaker_id
-             ORDER BY e.ts DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![limit], |r| {
-            Ok(serde_json::json!({
-                "id": r.get::<_, String>(0)?,
-                "ts": r.get::<_, i64>(1)?,
-                "caretaker_id": r.get::<_, String>(2)?,
-                "subject_id": r.get::<_, String>(3)?,
-                "session_id": r.get::<_, Option<String>>(4)?,
-                "interface": r.get::<_, Option<String>>(5)?,
-                "operation": r.get::<_, String>(6)?,
-                "status": r.get::<_, String>(7)?,
-                "error": r.get::<_, Option<String>>(8)?,
-                "display_tag": r.get::<_, Option<String>>(9)?,
-                "count": r.get::<_, i64>(10)?,
-                "last_ts": r.get::<_, Option<i64>>(11)?,
-            }))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+    // Pull-story read scope (docs/audit.md): admin reads the whole node's
+    // log (unscoped, matching how the shell scopes every other view by
+    // is_admin today); every other principal reads only exercises whose
+    // subject is an instance they manage. A lookup failure fails closed to
+    // the empty scope rather than leaking the global log.
+    let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
+        None
+    } else {
+        match darude_platformd_lib::owners::list_instances_for_user(
+            &state.broker,
+            &state.db,
+            &user.id,
+        ) {
+            Ok(v) => Some(v.into_iter().collect()),
+            Err(e) => {
+                tracing::warn!("audit scope lookup for {}: {e}", user.id);
+                Some(std::collections::HashSet::new())
+            }
         }
-        Ok::<_, rusqlite::Error>(out)
-    });
-    match rows {
+    };
+    match query_audit_rows(&state.db, allowed.as_ref(), limit) {
         Ok(rows) => json(StatusCode::OK, rows),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -5520,6 +5573,42 @@ mod tests {
         // the fallback instead of panicking the request task.
         assert_eq!(header_or("user-42", "0").to_str().unwrap(), "user-42");
         assert_eq!(header_or("bad\nvalue", "0").to_str().unwrap(), "0");
+    }
+
+    #[test]
+    fn audit_read_scope_filters_by_subject() {
+        // The pull-story read scope (docs/audit.md): unscoped for admin,
+        // subject-filtered for a principal, empty-set fails closed.
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db.clone()).unwrap();
+        let mk = |cid: &str, sid: &str| darude_broker::AuditInput {
+            caretaker_id: cid.into(),
+            subject_id: sid.into(),
+            session_id: None,
+            interface: Some("llm.chat.v1".into()),
+            operation: "chat".into(),
+            status: darude_broker::AuditStatus::Ok,
+            error: None,
+        };
+        // Distinct caretaker_ids so coalescing keeps them as separate rows.
+        broker.audit(&mk("c1", "alice-grain")).unwrap();
+        broker.audit(&mk("c2", "bob-grain")).unwrap();
+        broker.audit(&mk("c3", "alice-grain")).unwrap();
+        broker.flush_audit().unwrap();
+
+        // Admin (None) sees the whole node's log.
+        assert_eq!(query_audit_rows(&db, None, 100).unwrap().len(), 3);
+
+        // Scoped to alice's instance: only exercises with that subject.
+        let alice: std::collections::HashSet<String> =
+            std::iter::once("alice-grain".to_string()).collect();
+        let scoped = query_audit_rows(&db, Some(&alice), 100).unwrap();
+        assert_eq!(scoped.len(), 2);
+        assert!(scoped.iter().all(|r| r["subject_id"] == "alice-grain"));
+
+        // A principal with no instances sees nothing — never the global log.
+        let empty = std::collections::HashSet::new();
+        assert!(query_audit_rows(&db, Some(&empty), 100).unwrap().is_empty());
     }
 
     /// wake_via round-trips an EnsureRunning command and surfaces
