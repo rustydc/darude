@@ -142,10 +142,10 @@ pub fn status_for_token(row: Option<&ShareTokenRow>) -> TokenStatus {
     if row.revoked_at.is_some() {
         return TokenStatus::Revoked;
     }
-    if row.expires_at.map_or(false, |e| e < now) {
+    if row.expires_at.is_some_and(|e| e < now) {
         return TokenStatus::Expired;
     }
-    if row.max_uses.map_or(false, |m| row.uses >= m) {
+    if row.max_uses.is_some_and(|m| row.uses >= m) {
         return TokenStatus::Exhausted;
     }
     TokenStatus::Ok

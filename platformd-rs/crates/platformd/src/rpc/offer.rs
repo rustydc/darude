@@ -585,110 +585,6 @@ pub async fn replay_auto_offers_for_target(
     Ok(())
 }
 
-/// End-to-end test for offer_cap. Stands up:
-///   - in-memory DB with a source-grain manifest on disk advertising
-///     `provides: wave.v1`,
-///   - a ProvidersRegistry with a stub wave.v1 cap for the source
-///     and a recording AcceptCap impl for the target,
-/// then runs offer_cap and checks the recording AcceptCap saw exactly
-/// one accept() call whose OpaqueCap carries the wave.v1 type id,
-/// the source-grain id as the label, and a non-empty CGR blob.
-
-// Unit tests for offer_cap were keyed to the legacy
-// ProvidersRegistry path; with session.sock as the only
-// receiver path, an in-process target requires a real
-// serve_sessions task on a temp socket. End-to-end coverage
-// will return as proper integration tests. The slot-routing
-// decision is pure and covered below.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn slot(logical: &str, rights: &[&str]) -> MatchingSlot {
-        MatchingSlot {
-            logical: logical.into(),
-            required_rights: rights.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-    fn rights(rs: &[&str]) -> Vec<String> {
-        rs.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn matching_slots_finds_many_requires_by_interface() {
-        let m = crate::manifest::parse(
-            r#"
-id: router
-name: Router
-version: 0.1.0
-runtime: { type: image, image: darude.local/t, command: ["./r"] }
-requires:
-  providers: { interface: llm.chat.v1, rights: [complete], many: true }
-  llm: { interface: llm.chat.v1, rights: [complete] }
-  web: { interface: web.fetch.v1, many: true }
-"#,
-        )
-        .unwrap();
-        let g = m.primary_grain();
-        let llm = matching_slots(g, "llm.chat.v1");
-        // Only the `many:` entry counts — the singular `llm` require
-        // is install-time wiring, not an offer destination.
-        assert_eq!(llm.len(), 1);
-        assert_eq!(llm[0].logical, "providers");
-        assert_eq!(matching_slots(g, "web.fetch.v1").len(), 1);
-        assert!(matching_slots(g, "wave.v1").is_empty());
-    }
-
-    #[test]
-    fn explicit_slot_binds_or_errors_hard() {
-        let c = vec![slot("providers", &["complete"])];
-        // Match with covering rights → bind.
-        let r = route_offer(Some("providers"), &c, &rights(&["complete"]), true, "llm.chat.v1");
-        assert_eq!(r.unwrap().as_deref(), Some("providers"));
-        // Missing right → hard error, never a downgrade or fallback.
-        let r = route_offer(Some("providers"), &c, &rights(&[]), true, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("complete"));
-        // Unknown slot name → hard error.
-        let r = route_offer(Some("nope"), &c, &rights(&["complete"]), true, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("no `many:` requires slot"));
-    }
-
-    #[test]
-    fn empty_slot_forces_tool_channel() {
-        let c = vec![slot("providers", &[])];
-        let r = route_offer(Some(""), &c, &rights(&[]), true, "llm.chat.v1");
-        assert_eq!(r.unwrap(), None);
-    }
-
-    #[test]
-    fn auto_route_binds_single_unambiguous_slot() {
-        let c = vec![slot("providers", &["complete"])];
-        // One eligible slot, no accept channel → bind.
-        let r = route_offer(None, &c, &rights(&["complete"]), false, "llm.chat.v1");
-        assert_eq!(r.unwrap().as_deref(), Some("providers"));
-        // No slots at all → accept channel.
-        let r = route_offer(None, &[], &rights(&["complete"]), true, "llm.chat.v1");
-        assert_eq!(r.unwrap(), None);
-        // A slot whose rights the offer doesn't cover isn't eligible —
-        // falls through to the accept channel rather than downgrading.
-        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
-        assert_eq!(r.unwrap(), None);
-    }
-
-    #[test]
-    fn auto_route_refuses_to_guess_when_ambiguous() {
-        // Slot + accept channel both possible → the user decides.
-        let c = vec![slot("providers", &[])];
-        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("ambiguous"));
-        // Two eligible slots → same, even without an accept channel.
-        let c2 = vec![slot("a", &[]), slot("b", &[])];
-        let r = route_offer(None, &c2, &rights(&[]), false, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("ambiguous"));
-    }
-}
-
 /// Look up the PrincipalKey for the owner of a grain instance —
 /// joins `instance_owners` to `users` so we get a properly-shaped
 /// principal for the SessionBootstrap dial. Returns None for grains
@@ -807,4 +703,108 @@ fn read_manifest_from_source_url(source_url: &str) -> Result<Manifest> {
     let raw = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     parse_manifest(&raw)
+}
+
+// End-to-end test for offer_cap. Stands up:
+//   - in-memory DB with a source-grain manifest on disk advertising
+//     `provides: wave.v1`,
+//   - a ProvidersRegistry with a stub wave.v1 cap for the source
+//     and a recording AcceptCap impl for the target,
+// then runs offer_cap and checks the recording AcceptCap saw exactly
+// one accept() call whose OpaqueCap carries the wave.v1 type id,
+// the source-grain id as the label, and a non-empty CGR blob.
+
+// Unit tests for offer_cap were keyed to the legacy
+// ProvidersRegistry path; with session.sock as the only
+// receiver path, an in-process target requires a real
+// serve_sessions task on a temp socket. End-to-end coverage
+// will return as proper integration tests. The slot-routing
+// decision is pure and covered below.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(logical: &str, rights: &[&str]) -> MatchingSlot {
+        MatchingSlot {
+            logical: logical.into(),
+            required_rights: rights.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    fn rights(rs: &[&str]) -> Vec<String> {
+        rs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn matching_slots_finds_many_requires_by_interface() {
+        let m = crate::manifest::parse(
+            r#"
+id: router
+name: Router
+version: 0.1.0
+runtime: { type: image, image: darude.local/t, command: ["./r"] }
+requires:
+  providers: { interface: llm.chat.v1, rights: [complete], many: true }
+  llm: { interface: llm.chat.v1, rights: [complete] }
+  web: { interface: web.fetch.v1, many: true }
+"#,
+        )
+        .unwrap();
+        let g = m.primary_grain();
+        let llm = matching_slots(g, "llm.chat.v1");
+        // Only the `many:` entry counts — the singular `llm` require
+        // is install-time wiring, not an offer destination.
+        assert_eq!(llm.len(), 1);
+        assert_eq!(llm[0].logical, "providers");
+        assert_eq!(matching_slots(g, "web.fetch.v1").len(), 1);
+        assert!(matching_slots(g, "wave.v1").is_empty());
+    }
+
+    #[test]
+    fn explicit_slot_binds_or_errors_hard() {
+        let c = vec![slot("providers", &["complete"])];
+        // Match with covering rights → bind.
+        let r = route_offer(Some("providers"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("providers"));
+        // Missing right → hard error, never a downgrade or fallback.
+        let r = route_offer(Some("providers"), &c, &rights(&[]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("complete"));
+        // Unknown slot name → hard error.
+        let r = route_offer(Some("nope"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("no `many:` requires slot"));
+    }
+
+    #[test]
+    fn empty_slot_forces_tool_channel() {
+        let c = vec![slot("providers", &[])];
+        let r = route_offer(Some(""), &c, &rights(&[]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+    }
+
+    #[test]
+    fn auto_route_binds_single_unambiguous_slot() {
+        let c = vec![slot("providers", &["complete"])];
+        // One eligible slot, no accept channel → bind.
+        let r = route_offer(None, &c, &rights(&["complete"]), false, "llm.chat.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("providers"));
+        // No slots at all → accept channel.
+        let r = route_offer(None, &[], &rights(&["complete"]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+        // A slot whose rights the offer doesn't cover isn't eligible —
+        // falls through to the accept channel rather than downgrading.
+        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
+        assert_eq!(r.unwrap(), None);
+    }
+
+    #[test]
+    fn auto_route_refuses_to_guess_when_ambiguous() {
+        // Slot + accept channel both possible → the user decides.
+        let c = vec![slot("providers", &[])];
+        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("ambiguous"));
+        // Two eligible slots → same, even without an accept channel.
+        let c2 = vec![slot("a", &[]), slot("b", &[])];
+        let r = route_offer(None, &c2, &rights(&[]), false, "llm.chat.v1");
+        assert!(r.unwrap_err().to_string().contains("ambiguous"));
+    }
 }

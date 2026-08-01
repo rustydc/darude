@@ -583,8 +583,8 @@ impl AppCtx {
         }
     }
 
-    /// Build the per-turn `self_notify` mint tool, bound to the conversation
-    /// + user a fired reminder should replay into. Vended as an OpaqueCap tool
+    /// Build the per-turn `self_notify` mint tool, bound to the conversation +
+    /// user a fired reminder should replay into. Vended as an OpaqueCap tool
     /// alongside the user's stashed caps (see the send handler).
     fn self_notify_tool(&self, conv_id: &str, u: &HeaderUser) -> StashedCap {
         let fire: Rc<dyn notify::SelfFire> = Rc::new(ChatFire { app: self.clone() });
@@ -1476,7 +1476,7 @@ async fn spawn_and_run(
             b.set_package_id("");
             b.set_interface("llm.chat.v1");
             b.set_grain_id("enforcer");
-            b.set_name(&format!("{name} (budget)"));
+            b.set_name(format!("{name} (budget)"));
             let init = serde_json::json!({ "budgetTokens": budget_tokens }).to_string();
             b.set_params(init.as_bytes());
             let mut grants = b.init_grants(1);
@@ -2621,6 +2621,10 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const MARKED_JS: &str = include_str!("../assets/marked.min.js");
 const PURIFY_JS: &str = include_str!("../assets/purify.min.js");
 
+// The `room` borrow is explicitly dropped before every await on the send
+// path; the lint can't see explicit drops (rust-clippy#6353) and flags a
+// borrow that is not actually held.
+#[allow(clippy::await_holding_refcell_ref)]
 async fn handle(
     ctx: AppCtx,
     req: Request<Incoming>,
@@ -2719,7 +2723,10 @@ async fn handle(
     // selection and recents — what the UI's model dropdown is built
     // from.
     if method == Method::GET && path == "/api/models" {
-        let models = match ctx.llm.borrow().clone() {
+        // Bind the clone first: a match scrutinee's temporaries (the
+        // RefCell guard) live for the whole match — across the await.
+        let llm = ctx.llm.borrow().clone();
+        let models = match llm {
             Some(llm) => ctx.fetch_models(&llm).await,
             None => Vec::new(),
         };

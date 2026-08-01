@@ -43,6 +43,7 @@ trap cleanup EXIT
 log "launch llm-fake under runsc"
 rm -f "$SOCK"
 # Global flags from darude_sandbox::runsc_global_flags (kept in sync here).
+# shellcheck disable=SC2024  # log owned by the invoking user, on purpose
 sudo "$RUNSC" --root="$STATE" --platform=systrap --ignore-cgroups \
      --network=none --host-uds=all --overlay2=none \
      run --bundle="$BUNDLE" "$CID" >"$WORK/grain.log" 2>&1 &

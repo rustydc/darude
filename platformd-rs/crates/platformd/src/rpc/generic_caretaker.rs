@@ -1085,7 +1085,6 @@ mod tests {
     use darude_wire::cap_echo_v1_capnp::cap_echo;
     use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
     use darude_wire::persistent_capnp::persistent;
-    use std::path::PathBuf;
 
     // An llm.chat.v1 grain whose agent() pulls the FIRST tool's cap out of
     // the `tools :List(OpaqueCap)` param and calls chat() on it. The tool
@@ -1824,7 +1823,7 @@ mod tests {
                 req.get().init_req().set_model("");
                 let resp = req.send().promise.await?;
                 let text = resp.get()?.get_resp()?.get_text()?.to_str()?.to_string();
-                results.get().set_text(&format!("cap-echo[{text}]"));
+                results.get().set_text(format!("cap-echo[{text}]"));
                 Ok(())
             })
         }
@@ -1864,7 +1863,7 @@ mod tests {
             "grain",
             interface,
             Rc::new(NoopStarter),
-            Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+            Rc::new(SessionPool::new(std::env::temp_dir())),
             PrincipalKey::anonymous(),
             Vec::new(),
         );
@@ -2140,7 +2139,7 @@ mod tests {
                 "llm-grain",
                 "llm.chat.v1",
                 Rc::new(NoopStarter),
-                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                Rc::new(SessionPool::new(std::env::temp_dir())),
                 PrincipalKey::anonymous(),
                 Vec::new(),
             );
@@ -2187,7 +2186,7 @@ mod tests {
                 "llm-grain",
                 "llm.chat.v1",
                 Rc::new(NoopStarter),
-                Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir()))),
+                Rc::new(SessionPool::new(std::env::temp_dir())),
                 PrincipalKey::anonymous(),
                 Vec::new(),
             );

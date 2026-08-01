@@ -264,7 +264,7 @@ impl code_exec_v1::Server for CodeExec {
             if let Err(e) = set.add(&sc.monty_name, &sc.interface, sc.hook.add_ref()) {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error(&format!("code-exec: static cap `{}`: {e}", sc.monty_name));
+                resp.set_error(format!("code-exec: static cap `{}`: {e}", sc.monty_name));
                 return Promise::ok(());
             }
         }
@@ -293,7 +293,7 @@ impl code_exec_v1::Server for CodeExec {
                     tracing::warn!(i, label = %label, "code-exec run: tools[{i}] cap is null/bad: {e}");
                     let mut resp = results.get().init_resp();
                     resp.set_ok(false);
-                    resp.set_error(&format!(
+                    resp.set_error(format!(
                         "code-exec: tools[{i}] (`{label}`) cap is null/bad: {e}"
                     ));
                     return Promise::ok(());
@@ -307,7 +307,7 @@ impl code_exec_v1::Server for CodeExec {
             if let Err(e) = set.add_with_schema(label_opt, interface_id, hook, &schema_bytes) {
                 let mut resp = results.get().init_resp();
                 resp.set_ok(false);
-                resp.set_error(&format!("code-exec: tools[{i}] (`{label}`): {e}"));
+                resp.set_error(format!("code-exec: tools[{i}] (`{label}`): {e}"));
                 return Promise::ok(());
             }
         }
@@ -1007,7 +1007,7 @@ mod tests {
             let mut resp = results.get().init_resp();
             resp.set_status(200);
             resp.set_content_type("text/plain");
-            resp.set_body(&format!("fetched {url}"));
+            resp.set_body(format!("fetched {url}"));
             resp.set_error("");
             resp.set_truncated(false);
             Promise::ok(())

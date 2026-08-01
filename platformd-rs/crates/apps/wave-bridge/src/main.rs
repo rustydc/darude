@@ -308,7 +308,7 @@ impl wave_v1::Server for WaveBridge {
             });
             let raw: serde_json::Value = inner
                 .http
-                .post(&format!("{WAVE_BASE}/_darude/wave/createWave"))
+                .post(format!("{WAVE_BASE}/_darude/wave/createWave"))
                 .header("X-Darude-Username", &author)
                 .json(&body)
                 .send()
@@ -452,7 +452,7 @@ impl wave_v1::Server for WaveBridge {
             });
             let raw: serde_json::Value = inner
                 .http
-                .post(&format!("{WAVE_BASE}/_darude/wave/appendBlip"))
+                .post(format!("{WAVE_BASE}/_darude/wave/appendBlip"))
                 .header("X-Darude-Username", &author)
                 .json(&body)
                 .send()
@@ -856,7 +856,7 @@ async fn run_subscription_stream(
     let body = serde_json::json!({ "waveIds": wave_ids });
     let resp = inner
         .http
-        .post(&format!("{WAVE_BASE}/_darude/wave/events"))
+        .post(format!("{WAVE_BASE}/_darude/wave/events"))
         .header("X-Darude-Username", &participant)
         .header("Accept", "text/event-stream")
         .json(&body)
@@ -898,9 +898,7 @@ async fn run_subscription_stream(
                         continue;
                     }
                     if let Some(data) = line.strip_prefix("data: ") {
-                        if let Err(e) = dispatch_event(&subscriber, data).await {
-                            return Err(e);
-                        }
+                        dispatch_event(&subscriber, data).await?
                     }
                     // Other SSE field lines (event:, id:, retry:) —
                     // we don't use them; ignore.
@@ -958,7 +956,7 @@ async fn run_listen_stream(
     use futures::StreamExt;
     let resp = inner
         .http
-        .post(&format!("{WAVE_BASE}/_darude/wave/events"))
+        .post(format!("{WAVE_BASE}/_darude/wave/events"))
         .header("X-Darude-Username", &participant)
         .header("Accept", "text/event-stream")
         .json(&serde_json::json!({}))
@@ -994,9 +992,7 @@ async fn run_listen_stream(
                         continue;
                     }
                     if let Some(data) = line.strip_prefix("data: ") {
-                        if let Err(e) = dispatch_listen_event(&listener, data).await {
-                            return Err(e);
-                        }
+                        dispatch_listen_event(&listener, data).await?
                     }
                 }
             }

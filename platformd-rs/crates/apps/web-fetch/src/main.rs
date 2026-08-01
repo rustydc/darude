@@ -75,7 +75,7 @@ impl web_fetch_v1::Server for WebFetch {
                                 resp.set_status(status);
                                 resp.set_content_type(&content_type);
                                 if bytes.len() > HARD_MAX_BYTES {
-                                    resp.set_error(&format!(
+                                    resp.set_error(format!(
                                         "binary response of {} bytes exceeds the {} byte cap",
                                         bytes.len(),
                                         HARD_MAX_BYTES,
@@ -84,14 +84,14 @@ impl web_fetch_v1::Server for WebFetch {
                                     resp.set_error("");
                                     let mut blob = resp.init_blob();
                                     blob.set_mime_type(&content_type);
-                                    blob.set_file_name(&file_name_from_url(&url));
+                                    blob.set_file_name(file_name_from_url(&url));
                                     blob.set_data(&bytes);
                                 }
                             }
                             Err(e) => {
                                 resp.set_status(status);
                                 resp.set_content_type(&content_type);
-                                resp.set_error(&format!("body read failed: {e}"));
+                                resp.set_error(format!("body read failed: {e}"));
                             }
                         }
                         return Ok(());
@@ -110,13 +110,13 @@ impl web_fetch_v1::Server for WebFetch {
                         Err(e) => {
                             resp.set_status(status);
                             resp.set_content_type(&content_type);
-                            resp.set_error(&format!("body decode failed: {e}"));
+                            resp.set_error(format!("body decode failed: {e}"));
                         }
                     }
                 }
                 Err(e) => {
                     resp.set_status(0);
-                    resp.set_error(&format!("request failed: {e}"));
+                    resp.set_error(format!("request failed: {e}"));
                 }
             }
             Ok(())
@@ -238,7 +238,7 @@ mod tests {
             let cap: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch { client });
 
             let mut req = cap.fetch_request();
-            req.get().init_req().set_url(&format!("http://{addr}/"));
+            req.get().init_req().set_url(format!("http://{addr}/"));
             let resp = req.send().promise.await.unwrap();
             let r = resp.get().unwrap().get_resp().unwrap();
             assert_eq!(r.get_status(), 200);

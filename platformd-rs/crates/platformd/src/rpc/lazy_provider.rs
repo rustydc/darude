@@ -249,7 +249,6 @@ impl LazyProvider {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::path::PathBuf;
 
     /// Counts ensure_running calls to confirm `resolve` wakes the
     /// provider even on its session-bound path.
@@ -285,7 +284,7 @@ mod tests {
             let counted = starter.clone();
             // SessionPool over a temp dir with no instances/.../session.sock
             // present, so get_or_open's poll loop will time out.
-            let pool = Rc::new(SessionPool::new(PathBuf::from(std::env::temp_dir())));
+            let pool = Rc::new(SessionPool::new(std::env::temp_dir()));
             let lp = LazyProvider::direct(
                 "missing-grain",
                 "llm.chat.v1",

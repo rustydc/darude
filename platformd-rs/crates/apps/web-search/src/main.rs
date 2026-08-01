@@ -123,18 +123,18 @@ impl web_search_v1::Server for WebSearch {
                 Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
                     Ok(v) => parse_brave(&v),
                     Err(e) => {
-                        resp.set_error(&format!("decode failed: {e}"));
+                        resp.set_error(format!("decode failed: {e}"));
                         resp.init_results(0);
                         return Ok(());
                     }
                 },
                 Ok(r) => {
-                    resp.set_error(&format!("search failed: HTTP {}", r.status().as_u16()));
+                    resp.set_error(format!("search failed: HTTP {}", r.status().as_u16()));
                     resp.init_results(0);
                     return Ok(());
                 }
                 Err(e) => {
-                    resp.set_error(&format!("request failed: {e}"));
+                    resp.set_error(format!("request failed: {e}"));
                     resp.init_results(0);
                     return Ok(());
                 }

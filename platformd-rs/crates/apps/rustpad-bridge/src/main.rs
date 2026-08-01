@@ -382,7 +382,7 @@ impl PadSession {
         };
         let msg = ClientMsg::ClientInfo(info);
         let payload = serde_json::to_string(&msg)?;
-        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        self.inner.tx.lock().await.send(Message::Text(payload)).await?;
         Ok(())
     }
 
@@ -402,7 +402,7 @@ impl PadSession {
         };
         let msg = ClientMsg::CursorData(data);
         let payload = serde_json::to_string(&msg)?;
-        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        self.inner.tx.lock().await.send(Message::Text(payload)).await?;
         self.inner.state.borrow_mut().cursor_visible = visible;
         Ok(())
     }
@@ -423,7 +423,7 @@ impl PadSession {
         // user_id, so we just await any History broadcast that
         // advances past our submitted revision and was authored by us.
         let target_rev = revision + 1;
-        self.inner.tx.lock().await.send(Message::Text(payload.into())).await?;
+        self.inner.tx.lock().await.send(Message::Text(payload)).await?;
         // Wait for our op to be acknowledged (i.e., the mirror's
         // revision is at least target_rev). The read loop notifies
         // on every state change.
@@ -657,7 +657,7 @@ fn apply_history(
     for entry in operations.iter().skip(skip) {
         let op = &entry.operation;
         let new_text = op
-            .apply(&state.text_snapshot())
+            .apply(state.text_snapshot())
             .map_err(|e| anyhow!("apply op to mirror: {e}"))?;
         // Transform our cursor + selection if this is someone else's op.
         let is_ours = my_id.map(|m| m == entry.id).unwrap_or(false);
@@ -728,7 +728,7 @@ async fn cursor_visibility_sweep(inner: &Rc<SessionInner>) {
         tx_guard = inner.tx.lock().await;
         let msg = ClientMsg::CursorData(CursorData::default());
         if let Ok(payload) = serde_json::to_string(&msg) {
-            let _ = tx_guard.send(Message::Text(payload.into())).await;
+            let _ = tx_guard.send(Message::Text(payload)).await;
         }
         drop(tx_guard);
         inner.state.borrow_mut().cursor_visible = false;

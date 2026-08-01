@@ -335,20 +335,18 @@ impl SessionPool {
         // Bindings bound to the INSTANCE (anonymous principal):
         // background work attributes as the grain — the honest actor.
         // Per-user attribution rides user sessions and offered caps.
-        let requires = self
-            .requires_resolver
-            .borrow()
-            .clone()
+        // Bind the clone first: `.borrow().clone()` inline keeps the Ref
+        // guard alive to the end of the statement — across the await.
+        let requires_resolver = self.requires_resolver.borrow().clone();
+        let requires = requires_resolver
             .resolve_for(grain_id, &PrincipalKey::anonymous(), &[])
             .await
             .with_context(|| format!("resolve requires for {grain_id}"))?;
         // Durable held caps to re-vend (Mechanism 2). A resolve failure
         // shouldn't sink the channel — log and offer none, so a grain
         // with a broken saved_cap row still gets its requires.
-        let restored = match self
-            .restored_resolver
-            .borrow()
-            .clone()
+        let restored_resolver = self.restored_resolver.borrow().clone();
+        let restored = match restored_resolver
             .resolve_for(grain_id, starter)
             .await
         {
@@ -381,11 +379,10 @@ impl SessionPool {
     async fn wait_for_listener(&self, grain_id: &str, sock_path: &Path) -> Result<()> {
         let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
         loop {
-            if sock_path.exists() {
-                match tokio::net::UnixStream::connect(&sock_path).await {
-                    Ok(_) => return Ok(()),
-                    Err(_) => {}
-                }
+            if sock_path.exists()
+                && tokio::net::UnixStream::connect(&sock_path).await.is_ok()
+            {
+                return Ok(());
             }
             if std::time::Instant::now() >= deadline {
                 return Err(anyhow!(

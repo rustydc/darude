@@ -106,11 +106,10 @@ impl SpawnScope {
         for r in rights {
             match r.strip_prefix("spawn:") {
                 Some("*") => out.star = true,
-                Some(pkg) if !pkg.is_empty() => {
-                    if !out.packages.iter().any(|p| p == pkg) {
+                Some(pkg) if !pkg.is_empty()
+                    && !out.packages.iter().any(|p| p == pkg) => {
                         out.packages.push(pkg.to_string());
                     }
-                }
                 _ => {}
             }
         }

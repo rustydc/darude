@@ -214,7 +214,7 @@ impl SseConn {
         // appending to whatever it had.
         let reset = chunk.reset || self.log_next.is_none();
         if reset || !chunk.data.is_empty() {
-            if let Ok(ev) = Event::default().event("log").json_data(&serde_json::json!({
+            if let Ok(ev) = Event::default().event("log").json_data(serde_json::json!({
                 "data": chunk.data,
                 "next": chunk.next,
                 "size": chunk.size,
