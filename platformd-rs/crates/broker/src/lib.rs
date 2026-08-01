@@ -328,6 +328,39 @@ impl Broker {
         Ok(id)
     }
 
+    /// Attach a saved Observer to a grant (docs/audit.md). The observer is a
+    /// live cap at grant/offer time; the caretaker `save()`s it and records
+    /// the resulting durable SturdyRef `token` here, on the grant row, so the
+    /// same row replayed on Ready re-vends the observer with no sidecar. This
+    /// is a *derived* write (save() is async), which is why it is set after
+    /// `grant_capability` rather than carried in `GrantParams`. Idempotent:
+    /// re-attaching overwrites (a re-save mints a fresh token for the same
+    /// grant). Purely observation metadata — the sever walk never reads it.
+    pub fn set_observer_token(&self, cap_id: &str, token: &str) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE capabilities SET observer_token = ?1 WHERE id = ?2",
+                params![token, cap_id],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The Observer token attached to a grant, if any — read by the caretaker
+    /// on mint/replay to re-vend the observer it should report exercises to.
+    /// None for grants with no observer (the common case).
+    pub fn observer_token(&self, cap_id: &str) -> Result<Option<String>> {
+        let tok = self.db.with(|c| {
+            c.query_row(
+                "SELECT observer_token FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+        })?;
+        Ok(tok.flatten())
+    }
+
     /// Find or create a tagged child capability under `parent_cap_id`.
     /// Tagged children let callers attribute calls ("alice [agent]")
     /// and are severable independently of the parent. We cache by
@@ -2193,6 +2226,21 @@ mod tests {
 
         // A leaf's subtree is just itself.
         assert_eq!(b.subtree_cap_ids(&grandchild), std::iter::once(grandchild).collect());
+    }
+
+    #[test]
+    fn observer_token_round_trips_on_grant() {
+        let b = fresh();
+        let cap = grant(&b, None);
+        // No observer by default.
+        assert_eq!(b.observer_token(&cap).unwrap(), None);
+        // Attach, read back, overwrite (a re-save mints a fresh token).
+        b.set_observer_token(&cap, "tok-1").unwrap();
+        assert_eq!(b.observer_token(&cap).unwrap(), Some("tok-1".to_string()));
+        b.set_observer_token(&cap, "tok-2").unwrap();
+        assert_eq!(b.observer_token(&cap).unwrap(), Some("tok-2".to_string()));
+        // An unknown cap has no token (and no row) — None, not an error.
+        assert_eq!(b.observer_token("nope").unwrap(), None);
     }
 
     #[test]

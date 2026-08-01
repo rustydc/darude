@@ -47,6 +47,9 @@ pub mod powerbox_request_capnp {
 pub mod user_notify_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/user_notify_v1_capnp.rs"));
 }
+pub mod observer_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/observer_v1_capnp.rs"));
+}
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
@@ -124,6 +127,8 @@ pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
 pub const USER_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/user-notify-v1.schema.bin"));
+pub const OBSERVER_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/observer-v1.schema.bin"));
 pub const PERSISTENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
 pub const RESTORABLE_SCHEMA: &[u8] =
@@ -198,6 +203,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
         compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
+        compiled!("observer.v1", observer_v1_capnp::observer::Client, OBSERVER_V1_SCHEMA);
         compiled!("self_notify.v1", self_notify_v1_capnp::self_notify::Client, SELF_NOTIFY_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
@@ -239,6 +245,10 @@ const PLATFORM_SEEDED: &[&str] = &[
     "schedule.v1",
     "text_writer.v1",
     "trigger.v1",
+    // The observation-is-a-capability primitive (docs/audit.md): an
+    // Observer passed into a grant is delivered to (fire) / consulted
+    // (gate) by the caretaker, so the platform must name + introspect it.
+    "observer.v1",
     "web.fetch.v1",
     "web.search.v1",
     "code.exec.v1",
