@@ -425,10 +425,20 @@ rather than retiring it. Push is a later, opt-in addition.
 4. **Keep the cheap in-process `BrokerEvent::Audit`.** It is the platform's
    internal tap (`note_call` liveness) and costs nothing; nothing here
    removes it.
-5. **(Push, later) Ship `fire`.** Add an optional observer to `GrantParams`;
-   the observing caretaker delivers an inert `Exercise` via the `trigger.v1`
-   batch/coalesce path, for reactive observers (notify, enforce). Prove it
-   with a notification observer.
+5. **Ship `fire`.** ✅ **Caretaker side implemented.** `observer.v1` (schema
+   + wire), grant-row `observer_token` (migration 0040, `set/observer_token`),
+   and the observing caretaker: on each completed forward it reports an inert
+   `Exercise` to the grant's saved Observer, detached (`spawn_observer_fire`
+   → `fire_observer`, reusing `restore_for_fire`), best-effort, and guarded
+   against self-observation (`observer_to_fire` skips the fire-delivery
+   session). Inertness is guaranteed by construction — the fire path's only
+   input is `ExerciseData`, plain data with no capability field — and locked
+   in by `exercise_descriptor_is_inert`. **Remaining:** the *attach* side —
+   the offer/powerbox flow `save()`ing an observer and calling
+   `set_observer_token` — so the feature is dormant in production until a
+   grant carries an observer (a safe default; nothing fires without a token).
+   End-to-end delivery (an observer grain receiving the `Exercise`) is best
+   covered by an e2e script, as trigger/subagent delivery is.
 6. **(Push, later) Add content capture**, opt-in on the grant, attenuable
    downward, caps always rendered as placeholders.
 7. **(Push, later) Add `gate`, migrate the enforcer**, once `fire` is

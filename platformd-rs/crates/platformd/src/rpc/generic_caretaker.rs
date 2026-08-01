@@ -89,7 +89,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::lazy_provider::LazyProvider;
+use super::lazy_provider::{InstanceStarter, LazyProvider};
+use super::session_pool::SessionPool;
+use capnp::capability::FromClientHook;
+use darude_wire::observer_v1_capnp::{exercise, observer};
 
 thread_local! {
     /// Per-thread schema cache for walking forwarded responses. The
@@ -315,6 +318,52 @@ impl GenericCaretakerHook {
             status,
             error,
         });
+    }
+
+    /// Report a completed exercise to this grant's Observer, if it has one
+    /// (docs/audit.md). Detached + best-effort — see `fire_observer`.
+    /// Skipped for fire-delivery caretakers (the recursion guard) so an
+    /// observer's own `fire` is not itself observed. The per-call token
+    /// lookup is a primary-key read, negligible beside the schema walks
+    /// `call` already runs for rewrapping.
+    fn spawn_observer_fire(
+        &self,
+        method_id: u16,
+        ok: bool,
+        error: String,
+        started_ms: i64,
+        ended_ms: i64,
+        cap_count: usize,
+    ) {
+        // No observer on this grant (the common case), a fire-delivery
+        // caretaker (recursion guard), or a lookup failure → nothing to
+        // report. Best-effort: a lookup error never fails the observed call.
+        let Some(token) = observer_to_fire(
+            &self.inner.broker,
+            &self.inner.capability_id,
+            self.inner.session_id.as_deref(),
+        ) else {
+            return;
+        };
+        let data = ExerciseData {
+            authority_cap_id: self.inner.capability_id.clone(),
+            // Absent an acts-as persona (resolved only at the HTTP proxy),
+            // actor and subject are both the holder. The acts-as split is a
+            // later refinement.
+            actor: self.inner.subject_id.clone(),
+            subject: self.inner.subject_id.clone(),
+            interface: self.inner.interface.clone(),
+            method: method_id,
+            ok,
+            error,
+            started_ms,
+            ended_ms,
+            cap_count: cap_count as u32,
+        };
+        let broker = self.inner.broker.clone();
+        let sessions = self.inner.provider.session.pool.clone();
+        let starter = self.inner.provider.starter.clone();
+        tokio::task::spawn_local(fire_observer(token, data, broker, sessions, starter));
     }
 
     /// Persistent.save: mint a SturdyRef pointing at the caretaker's
@@ -1007,16 +1056,31 @@ impl ClientHook for GenericCaretakerHook {
             // *before* the forward, so a call that hangs or dies mid-forward
             // still leaves a durable trace (an `invoked` with no matching
             // completion). The paired `ok`/`error` below closes it out.
+            let started_ms = now_millis();
             me.audit(method_id, AuditStatus::Invoked, None);
-            let response = match req.send().promise.await {
-                Ok(r) => {
-                    me.audit(method_id, AuditStatus::Ok, None);
-                    r
-                }
-                Err(e) => {
-                    me.audit(method_id, AuditStatus::Error, Some(e.to_string()));
-                    return Err(e);
-                }
+            let send_result = req.send().promise.await;
+            let ended_ms = now_millis();
+            let ok = send_result.is_ok();
+            let err_text = send_result
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            if ok {
+                me.audit(method_id, AuditStatus::Ok, None);
+            } else {
+                me.audit(method_id, AuditStatus::Error, Some(err_text.clone()));
+            }
+            // Observation (docs/audit.md): report the completed exercise to
+            // this grant's Observer, if it has one — detached, so the
+            // observer grain never sits in the observed call's latency path,
+            // and best-effort, so a dead observer can't fail the call. Fires
+            // for both outcomes; `wrapped` is the count of caps that crossed,
+            // surfaced only as inert placeholders.
+            me.spawn_observer_fire(method_id, ok, err_text, started_ms, ended_ms, wrapped);
+            let response = match send_result {
+                Ok(r) => r,
+                Err(e) => return Err(e),
             };
             let mut results = results;
             results.get()?.set_as(response.get()?)?;
@@ -1081,6 +1145,116 @@ pub fn mint_caretaker(
     Some(g.into_client_hook())
 }
 
+/// Session name `restore_for_fire` mints its caretakers under. A caretaker
+/// carrying this session is a fire-delivery hook (a trigger or observer
+/// being fired), so it must NOT itself spawn an observation — otherwise an
+/// observer's own `fire` call would be observed, recursing. Firing is
+/// skipped for it (the recursion guard in `call`).
+const FIRE_DELIVERY_SESSION: &str = "trigger-fire";
+
+/// Decide whether a completed call should report to an Observer, and which
+/// one. Returns the observer token to fire, or None to skip. Skips
+/// fire-delivery caretakers (the recursion guard: an observer's own `fire`
+/// must not itself be observed) and grants with no observer. A lookup error
+/// is treated as "no observer" — observation is best-effort and never fails
+/// the observed call. Free function so the decision is unit-testable without
+/// standing up a caretaker.
+fn observer_to_fire(broker: &Broker, cap_id: &str, session_id: Option<&str>) -> Option<String> {
+    if session_id == Some(FIRE_DELIVERY_SESSION) {
+        return None;
+    }
+    broker.observer_token(cap_id).ok().flatten()
+}
+
+/// Wall-clock millis since the epoch, for exercise timing.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A capability exercise, reduced to plain data. This is the ONLY input to
+/// `build_exercise`, and it is the crux of the inertness guarantee
+/// (docs/audit.md): every field is a `String`/number, so the Rust type
+/// system makes it impossible for a live capability to reach an observer
+/// through this path. Caps that crossed the observed call survive only as a
+/// count, rendered as inert `CapRef` placeholders.
+struct ExerciseData {
+    authority_cap_id: String,
+    actor: String,
+    subject: String,
+    interface: String,
+    method: u16,
+    /// false → the forward failed (`Phase::failed`); true → `Phase::ok`.
+    ok: bool,
+    error: String,
+    started_ms: i64,
+    ended_ms: i64,
+    /// How many caps crossed in the observed params — surfaced as this many
+    /// placeholder `CapRef`s, never the caps themselves.
+    cap_count: u32,
+}
+
+/// Populate an `Exercise` from plain data. No capability can enter here:
+/// `ExerciseData` carries none, and the `Exercise` schema has no capability
+/// field. Caps become empty-interface `CapRef` placeholders.
+fn build_exercise(mut b: exercise::Builder, d: &ExerciseData) {
+    b.set_authority_cap_id(&d.authority_cap_id);
+    b.set_actor(&d.actor);
+    b.set_subject(&d.subject);
+    b.set_interface(&d.interface);
+    b.set_method(d.method);
+    b.set_method_name("");
+    b.set_phase(if d.ok {
+        exercise::Phase::Ok
+    } else {
+        exercise::Phase::Failed
+    });
+    b.set_error(&d.error);
+    b.set_started_at_millis(d.started_ms);
+    b.set_ended_at_millis(d.ended_ms);
+    let mut caps = b.init_caps(d.cap_count);
+    for i in 0..d.cap_count {
+        caps.reborrow().get(i).set_interface("");
+    }
+}
+
+/// Report one completed exercise to a grant's Observer, fire-and-forget.
+/// Restores the saved observer from its token (the same saved-cap path
+/// `deliver` uses for triggers) and calls `fire` with a single inert
+/// `Exercise`. Errors are swallowed — a dead/severed observer or an
+/// unreachable observer grain must never fail the observed call. Spawned
+/// detached, so the observer grain is not in the observed call's latency
+/// path.
+async fn fire_observer(
+    token: String,
+    data: ExerciseData,
+    broker: Arc<Broker>,
+    sessions: Rc<SessionPool>,
+    starter: Rc<dyn InstanceStarter>,
+) {
+    let db = broker.db();
+    let hook = match super::triggers::restore_for_fire(&token, &db, &broker, sessions, starter).await
+    {
+        Ok(Some(h)) => h,
+        // Dead token (unknown/severed/forgotten) or restore failure: drop
+        // the fire. Observation is best-effort by construction.
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("observer fire: restore failed: {e}");
+            return;
+        }
+    };
+    let client: observer::Client = FromClientHook::new(hook);
+    let mut req = client.fire_request();
+    let events = req.get().init_events(1);
+    build_exercise(events.get(0), &data);
+    if let Err(e) = req.send().promise.await {
+        tracing::warn!("observer fire: fire() failed: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1264,84 @@ mod tests {
     use darude_wire::cap_echo_v1_capnp::cap_echo;
     use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
     use darude_wire::persistent_capnp::persistent;
+
+    /// Adversarial: an Exercise carries no live capability, ever. The fire
+    /// path's ONLY input is `ExerciseData` — plain strings/numbers with no
+    /// `ClientHook` field — so the Rust type system makes it impossible for
+    /// a cap to reach an observer through it. Caps that crossed the observed
+    /// call survive solely as a count, rendered as handle-less `CapRef`
+    /// placeholders. This test locks in that mapping (the type-level
+    /// guarantee is enforced by `ExerciseData`'s definition).
+    #[test]
+    fn exercise_descriptor_is_inert() {
+        let data = ExerciseData {
+            authority_cap_id: "cap-1".into(),
+            actor: "grain-a".into(),
+            subject: "grain-a".into(),
+            interface: "llm.chat.v1".into(),
+            method: 3,
+            ok: false,
+            error: "boom".into(),
+            started_ms: 1000,
+            ended_ms: 1200,
+            cap_count: 2,
+        };
+        let mut msg = capnp::message::Builder::new_default();
+        build_exercise(msg.init_root::<exercise::Builder>(), &data);
+
+        let r: exercise::Reader = msg.get_root_as_reader().unwrap();
+        assert_eq!(r.get_authority_cap_id().unwrap().to_str().unwrap(), "cap-1");
+        assert_eq!(r.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+        assert_eq!(r.get_method(), 3);
+        assert!(matches!(r.get_phase().unwrap(), exercise::Phase::Failed));
+        assert_eq!(r.get_error().unwrap().to_str().unwrap(), "boom");
+        assert_eq!(r.get_started_at_millis(), 1000);
+        assert_eq!(r.get_ended_at_millis(), 1200);
+        // Two caps crossed → two placeholders, each with NO interface name
+        // and — structurally, since Exercise has no capability field — no
+        // handle. A live cap cannot be represented here.
+        let caps = r.get_caps().unwrap();
+        assert_eq!(caps.len(), 2);
+        for c in caps.iter() {
+            assert_eq!(c.get_interface().unwrap().to_str().unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn observer_to_fire_gates_on_token_and_recursion_guard() {
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db).unwrap();
+        let cap = broker
+            .grant_capability(&GrantParams {
+                subject_id: "grain-a".into(),
+                object_id: "grain-b".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+
+        // No observer attached → nothing to fire.
+        assert_eq!(observer_to_fire(&broker, &cap, Some("sess")), None);
+
+        // Attach an observer → its token is what a completed call reports to.
+        broker.set_observer_token(&cap, "obs-token").unwrap();
+        assert_eq!(
+            observer_to_fire(&broker, &cap, Some("sess")),
+            Some("obs-token".to_string())
+        );
+
+        // Recursion guard: a fire-delivery caretaker never observes its own
+        // fire, even with a token attached.
+        assert_eq!(
+            observer_to_fire(&broker, &cap, Some(FIRE_DELIVERY_SESSION)),
+            None
+        );
+    }
 
     // An llm.chat.v1 grain whose agent() pulls the FIRST tool's cap out of
     // the `tools :List(OpaqueCap)` param and calls chat() on it. The tool
