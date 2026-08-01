@@ -42,6 +42,7 @@ pub mod homeassistant_v1_capnp {
 use homeassistant_v1_capnp::homeassistant_v1;
 const HOMEASSISTANT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/homeassistant-v1.schema.bin"));
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use std::cell::RefCell;
@@ -1375,18 +1376,6 @@ async fn subscription_manager(
     }
 }
 
-/// Whether a grant's rights allow calling services. "owner" (the
-/// supervisor's owner-session grant) implies write.
-fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
-}
-
-/// Whether a grant is the owner's — the gate on dashboard lifecycle
-/// (create/delete a dashboard), which is house-topology, not editing.
-fn rights_owner<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "owner")
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1558,8 +1547,8 @@ fn main() -> Result<()> {
                     // (create/delete — owner only). A `read`-only
                     // powerbox grant gets a look-don't-touch view of
                     // the house.
-                    let can_write = rights_allow_write(&ctx.rights);
-                    let is_owner = rights_owner(&ctx.rights);
+                    let can_write = rights::allow_write(&ctx.rights);
+                    let is_owner = rights::owner(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token. Bind each back to its watch (both sets
@@ -1610,20 +1599,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rights_allow_write_needs_write_or_owner() {
-        assert!(rights_allow_write(&["write"]));
-        assert!(rights_allow_write(&["owner"]));
-        assert!(rights_allow_write(&["read", "write"]));
-        assert!(!rights_allow_write(&["read"]));
-        assert!(!rights_allow_write::<&str>(&[]));
-        // No substring/prefix leniency: rights match exactly.
-        assert!(!rights_allow_write(&["writer", "read-write"]));
-        // Owner-gating is stricter still.
-        assert!(rights_owner(&["owner"]));
-        assert!(!rights_owner(&["read", "write"]));
-    }
 
     #[test]
     fn state_events_poke_only_matching_scopes() {

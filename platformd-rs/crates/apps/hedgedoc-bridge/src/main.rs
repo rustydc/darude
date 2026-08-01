@@ -33,6 +33,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use darude_runtime::{change_listener, subscription, text_writer};
@@ -980,20 +981,14 @@ struct HedgedocCap {
 /// share-dialog "edit" spelling keeps working if the vocabulary ever
 /// shifts; the HTTP-side realtime patch accepts the same three.
 fn rights_grant_write(rights: &[String]) -> bool {
-    rights.iter().any(|r| r == "write" || r == "edit" || r == "owner")
+    rights::allow_write(rights) || rights::allows(rights, "edit")
 }
 
 impl HedgedocCap {
     /// Reject a mutating call made through a read-only cap. Returns the
     /// guard error to hand straight back as the method's Promise.
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "hedgedoc: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("hedgedoc", "write", self.can_write)
     }
 }
 

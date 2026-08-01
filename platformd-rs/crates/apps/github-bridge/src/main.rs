@@ -40,6 +40,7 @@ use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_forgejo_git_shim::{forgejo_v1, FORGEJO_V1_SCHEMA};
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use reqwest::Method;
@@ -86,13 +87,7 @@ struct GithubBridge {
 
 impl GithubBridge {
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "github: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("github", "write", self.can_write)
     }
 }
 
@@ -1113,12 +1108,6 @@ fn write_pull(src: &WirePull, mut dest: forgejo_v1::pull_request::Builder) {
     dest.set_html_url(&src.html_url);
 }
 
-/// Whether a grant's rights allow mutations. "owner" (the supervisor's
-/// owner-session grant) implies write.
-fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1184,7 +1173,7 @@ fn main() -> Result<()> {
                     // The one per-session fact: whether the grant's rights
                     // allow mutations. Identity is pinned to the token
                     // (single-account posture), so nothing else varies.
-                    let can_write = rights_allow_write(&ctx.rights);
+                    let can_write = rights::allow_write(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token. Bind each back to its watch.
@@ -1223,17 +1212,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rights_allow_write_needs_write_or_owner() {
-        assert!(rights_allow_write(&["write"]));
-        assert!(rights_allow_write(&["owner"]));
-        assert!(rights_allow_write(&["read", "write"]));
-        assert!(!rights_allow_write(&["read"]));
-        assert!(!rights_allow_write::<&str>(&[]));
-        // No substring/prefix leniency: rights match exactly.
-        assert!(!rights_allow_write(&["writer", "read-write"]));
-    }
 
     #[test]
     fn merge_methods_map_to_github() {

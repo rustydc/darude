@@ -37,6 +37,7 @@ pub mod miniflux_v1_capnp {
 }
 use miniflux_v1_capnp::miniflux_v1;
 const MINIFLUX_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/miniflux-v1.schema.bin"));
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::{Deserialize, Serialize};
@@ -98,13 +99,7 @@ impl MinifluxBridge {
     /// Reject a mutating call made through a read-only cap. Returns the
     /// guard error to hand straight back as the method's Promise.
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "miniflux: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("miniflux", "write", self.can_write)
     }
 
     /// A GET with the principal header attached, decoded as JSON.
@@ -791,10 +786,7 @@ fn main() -> Result<()> {
                     // Mutating methods require an explicit `write` right;
                     // a `read`-only cap gets a read-only view. "owner"
                     // (the supervisor's owner-session grant) implies write.
-                    let can_write = ctx
-                        .rights
-                        .iter()
-                        .any(|r| r == "write" || r == "owner");
+                    let can_write = rights::allow_write(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2). Bind each back to its watch.

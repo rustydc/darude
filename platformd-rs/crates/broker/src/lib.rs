@@ -370,20 +370,29 @@ impl Broker {
     /// CapabilityRevoked. Descendants are NOT marked individually; the
     /// `is_severed` walk does that at call time.
     pub fn sever(&self, capability_id: &str, reason: &str) -> Result<()> {
-        {
-            let mut inner = self.inner.write().unwrap();
-            if !inner.severed.insert(capability_id.to_string()) {
-                return Ok(()); // already severed
-            }
+        if self.inner.read().unwrap().severed.contains(capability_id) {
+            return Ok(()); // already severed
         }
+        // Durable row first, memory second — the same order as
+        // grant_capability. Severing memory-first would make a failed DB
+        // write return Err while the runtime *behaves* severed, and the
+        // next rehydrate() would read the un-revoked row and silently
+        // resurrect the cap. This way a failure leaves both sides live
+        // and the caller knows to retry. The IS NULL guard keeps the
+        // original revocation timestamp if the row was already revoked
+        // by another path.
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
             c.execute(
-                "UPDATE capabilities SET revoked_at = ?1 WHERE id = ?2",
+                "UPDATE capabilities SET revoked_at = ?1
+                 WHERE id = ?2 AND revoked_at IS NULL",
                 params![now, capability_id],
             )?;
             Ok(())
         })?;
+        if !self.inner.write().unwrap().severed.insert(capability_id.to_string()) {
+            return Ok(()); // raced a concurrent sever; that one emitted
+        }
         self.emit(BrokerEvent::Sever {
             capability_id: capability_id.into(),
             reason: reason.into(),
@@ -391,17 +400,34 @@ impl Broker {
         Ok(())
     }
 
+    /// Ancestor-walk bound for `is_severed`. Real delegation chains are
+    /// a handful of hops; anything near this depth is a corrupt
+    /// parent_id cycle, and the walk holds the read lock on the audited
+    /// hot path, so it must never spin.
+    const MAX_SEVER_WALK: usize = 1024;
+
     /// True iff this capability or any ancestor has been severed.
     pub fn is_severed(&self, capability_id: &str) -> bool {
         let inner = self.inner.read().unwrap();
-        let mut cur = Some(capability_id.to_string());
-        while let Some(c) = cur {
-            if inner.severed.contains(&c) {
+        let mut cur = capability_id;
+        for _ in 0..Self::MAX_SEVER_WALK {
+            if inner.severed.contains(cur) {
                 return true;
             }
-            cur = inner.parent_of.get(&c).cloned();
+            match inner.parent_of.get(cur) {
+                Some(parent) => cur = parent.as_str(),
+                None => return false,
+            }
         }
-        false
+        // Walk exhausted: a parent_id cycle (nothing in the schema
+        // forbids one). Fail closed — refuse the cap rather than grant
+        // on a chain we couldn't finish checking.
+        tracing::error!(
+            capability_id,
+            "is_severed: parent chain exceeded {} hops (cycle?); treating as severed",
+            Self::MAX_SEVER_WALK
+        );
+        true
     }
 
     // --- Privileged isolation (the admin-controlled host-kernel whitelist) ---
@@ -2114,6 +2140,53 @@ mod tests {
         assert!(b.is_severed(&a));
         assert!(!b.is_severed(&bid));
         assert!(!b.is_severed(&parent));
+    }
+
+    #[test]
+    fn failed_sever_leaves_cap_live_for_retry() {
+        // sever() must write the durable row before the in-memory set:
+        // if the DB write fails, the cap stays live on both sides and
+        // the caller retries — never "reported Err, behaves severed,
+        // resurrects on the next rehydrate."
+        let db = Db::memory().unwrap();
+        let b = Broker::new(db.clone()).unwrap();
+        let id = grant(&b, None);
+        db.with(|c| {
+            c.execute("ALTER TABLE capabilities RENAME TO capabilities_hidden", [])
+                .unwrap()
+        });
+        assert!(b.sever(&id, "test").is_err());
+        assert!(!b.is_severed(&id), "failed sever must not mutate memory");
+        db.with(|c| {
+            c.execute("ALTER TABLE capabilities_hidden RENAME TO capabilities", [])
+                .unwrap()
+        });
+        b.sever(&id, "test").unwrap();
+        assert!(b.is_severed(&id));
+        // And the retried sever is durable.
+        let b2 = Broker::new(db).unwrap();
+        assert!(b2.is_severed(&id));
+    }
+
+    #[test]
+    fn sever_walk_survives_parent_cycle() {
+        // Nothing in the schema forbids a parent_id cycle; is_severed
+        // walks the chain on every audited call holding the read lock,
+        // so a cycle must terminate (fail closed), not hang.
+        let db = Db::memory().unwrap();
+        let b1 = Broker::new(db.clone()).unwrap();
+        let a = grant(&b1, None);
+        let c = grant(&b1, Some(&a));
+        db.with(|conn| {
+            conn.execute(
+                "UPDATE capabilities SET parent_id = ?1 WHERE id = ?2",
+                params![c, a],
+            )
+            .unwrap()
+        });
+        let b2 = Broker::new(db).unwrap();
+        assert!(b2.is_severed(&a), "unresolvable chain must fail closed");
+        assert!(b2.is_severed(&c));
     }
 
     #[test]

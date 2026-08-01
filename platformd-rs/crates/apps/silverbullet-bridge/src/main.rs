@@ -34,6 +34,7 @@ pub mod silverbullet_v1_capnp {
 use silverbullet_v1_capnp::silverbullet_v1;
 const SILVERBULLET_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/silverbullet-v1.schema.bin"));
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use futures::StreamExt;
@@ -647,12 +648,6 @@ async fn fetch_changes(
     Ok(parse_changes(files, since, limit))
 }
 
-/// Whether a grant's rights allow space mutation. "owner" (the
-/// supervisor's owner-session grant) implies write.
-fn rights_allow_write<S: AsRef<str>>(rights: &[S]) -> bool {
-    rights.iter().any(|r| r.as_ref() == "write" || r.as_ref() == "owner")
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -698,7 +693,7 @@ fn main() -> Result<()> {
                     // The one per-session fact: whether the grant's rights
                     // allow mutation. A `read`-only powerbox grant gets a
                     // read-only view; "owner" implies write.
-                    let can_write = rights_allow_write(&ctx.rights);
+                    let can_write = rights::allow_write(&ctx.rights);
 
                     // Re-arm: the platform re-vends a durable Trigger per saved
                     // token (Mechanism 2). Bind each back to its watch.
@@ -776,17 +771,6 @@ mod tests {
         let names: Vec<&str> = changes.iter().map(|c| c.file.name.as_str()).collect();
         assert_eq!(names, ["a.md", "b.md"]);
         assert_eq!(next, 20_000);
-    }
-
-    #[test]
-    fn rights_allow_write_needs_write_or_owner() {
-        assert!(rights_allow_write(&["write"]));
-        assert!(rights_allow_write(&["owner"]));
-        assert!(rights_allow_write(&["read", "write"]));
-        assert!(!rights_allow_write(&["read"]));
-        assert!(!rights_allow_write::<&str>(&[]));
-        // No substring/prefix leniency: rights match exactly.
-        assert!(!rights_allow_write(&["writer", "read-write"]));
     }
 
     #[test]

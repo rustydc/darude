@@ -33,6 +33,7 @@ use capnp_rpc::pry;
 // forgejo.v1 lives in the shared forgejo-git-shim crate (the bridge + the
 // git-shim + workspace-init all link it), not in darude_wire.
 use darude_forgejo_git_shim::{forgejo_v1, FORGEJO_V1_SCHEMA};
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::de::DeserializeOwned;
@@ -128,13 +129,7 @@ struct ForgejoBridge {
 
 impl ForgejoBridge {
     fn deny_if_readonly(&self) -> Option<capnp::Error> {
-        if self.can_write {
-            None
-        } else {
-            Some(capnp::Error::failed(
-                "forgejo: read-only cap — this method needs the `write` right".into(),
-            ))
-        }
+        rights::deny_if_readonly("forgejo", "write", self.can_write)
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -1400,7 +1395,7 @@ fn main() -> Result<()> {
                 let inner = inner.clone();
                 let watches = watches.clone();
                 Box::pin(async move {
-                    let can_write = ctx.rights.iter().any(|r| r == "write" || r == "owner");
+                    let can_write = rights::allow_write(&ctx.rights);
                     // Stamp the caller's real handle + their grant rights;
                     // Forgejo's reverse-proxy auth + our authz patch turn
                     // these into a real user with the matching repo role.

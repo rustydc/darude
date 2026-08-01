@@ -655,21 +655,51 @@ impl GenericCaretakerHook {
                         return Ok(());
                     }
                     let wrapped = self.wrap_cap(hook, 0, origin)?;
-                    if let dynamic_value::Builder::AnyPointer(mut ap) = builder.reborrow().init(field)? {
-                        ap.set_as_capability(wrapped);
+                    // Any variant other than the one the field's type
+                    // promises would drop the wrapper on the floor and
+                    // leave the raw cap in the message — a silent
+                    // membrane bypass. Fail closed, like List(AnyPointer).
+                    match builder.reborrow().init(field)? {
+                        dynamic_value::Builder::AnyPointer(mut ap) => {
+                            ap.set_as_capability(wrapped);
+                        }
+                        _ => {
+                            return Err(Error::failed(format!(
+                                "{}: AnyPointer field {} yielded a non-AnyPointer \
+                                 builder; refusing to forward the raw cap",
+                                self.inner.interface,
+                                field_label(field)
+                            )));
+                        }
                     }
                 }
             }
-            TypeVariant::Struct(_) => {
-                if let dynamic_value::Builder::Struct(mut sub) = builder.reborrow().get(field)? {
+            TypeVariant::Struct(_) => match builder.reborrow().get(field)? {
+                dynamic_value::Builder::Struct(mut sub) => {
                     self.rewrap_struct(&mut sub, origin)?;
                 }
-            }
-            TypeVariant::List(_) => {
-                if let dynamic_value::Builder::List(list) = builder.reborrow().get(field)? {
+                _ => {
+                    return Err(Error::failed(format!(
+                        "{}: struct field {} yielded a non-struct builder; \
+                         refusing to forward un-rewrapped contents",
+                        self.inner.interface,
+                        field_label(field)
+                    )));
+                }
+            },
+            TypeVariant::List(_) => match builder.reborrow().get(field)? {
+                dynamic_value::Builder::List(list) => {
                     self.rewrap_list(list, origin)?;
                 }
-            }
+                _ => {
+                    return Err(Error::failed(format!(
+                        "{}: list field {} yielded a non-list builder; \
+                         refusing to forward un-rewrapped contents",
+                        self.inner.interface,
+                        field_label(field)
+                    )));
+                }
+            },
             _ => {}
         }
         Ok(())

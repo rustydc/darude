@@ -49,6 +49,7 @@ mod workspace;
 use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
+use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides};
 use darude_runtime::watch::WatchSet;
 use darude_runtime::workspace_v1;
@@ -470,8 +471,7 @@ fn main() -> Result<()> {
             // console dispatches an owner's calls under it), so it
             // implies control — the forgejo bridge's write||owner
             // convention.
-            let allow_control =
-                sctx.rights.iter().any(|r| r == "control" || r == "owner");
+            let allow_control = rights::allows(&sctx.rights, "control");
             Box::pin(async move {
                 // Re-arm: the platform re-vends a durable Trigger per
                 // saved token (Mechanism 2). Bind each back to its watch.
