@@ -49,27 +49,27 @@ sequenceDiagram
     HTTP->>Brk: grant_capability rows for cluster wiring [1]
     HTTP->>Sup: StartInstance × 6 (provider, enforcer, chat, code, fetch, search)
     par each grain
-        Sup->>Prov: spawn bwrap → llm-openai-provider [2]
+        Sup->>Prov: spawn grain → llm-openai-provider [2]
         Prov->>Sup: cap.sock handshake (provides llm.chat.v1)
         Sup->>Reg: register(provider, llm.chat.v1, hook)
     and
-        Sup->>Enf: spawn bwrap → llm-enforcer
+        Sup->>Enf: spawn grain → llm-enforcer
         Enf->>Sup: cap.sock handshake (requires llm from provider; provides llm.chat.v1)
         Sup->>Reg: register(enforcer, llm.chat.v1, hook)
     and
-        Sup->>Chat: spawn bwrap → basic-chat
+        Sup->>Chat: spawn grain → basic-chat
         Chat->>Sup: cap.sock handshake (requires llm from enforcer; provides accept_cap.v1)
         Sup->>Reg: register(chat, accept_cap.v1, hook)
     and
-        Sup->>Code: spawn bwrap → code-exec
+        Sup->>Code: spawn grain → code-exec
         Code->>Sup: handshake (requires web from fetch; provides code.exec.v1)
         Sup->>Reg: register(code, code.exec.v1, hook)
     and
-        Sup->>Fetch: spawn bwrap → web-fetch
+        Sup->>Fetch: spawn grain → web-fetch
         Fetch->>Sup: handshake (provides web.fetch.v1)
         Sup->>Reg: register(fetch, web.fetch.v1, hook)
     and
-        Sup->>Search: spawn bwrap → web-search
+        Sup->>Search: spawn grain → web-search
         Search->>Sup: handshake (provides web.search.v1)
         Sup->>Reg: register(search, web.search.v1, hook)
     end
@@ -201,9 +201,11 @@ mints broker rows for every `from:` requirement in the manifest:
 the same rows that show up in the capabilities UI as
 `Agent (chat) → Agent (budget) llm.chat.v1 [cluster-wire]` etc.
 
-**[2] bwrap sandbox.** Every grain runs under `bubblewrap` with an
-empty network namespace by default (`egress:false`) or full network
-for grains marked `egress:true` (provider, fetch, search). The grain
+**[2] sandbox.** Every grain runs under **gVisor/runsc** by default (the
+host-kernel tier, via `crun`, is an admin-granted opt-in for trusted
+first-party packages — see [`isolation-tiers.md`](isolation-tiers.md)),
+with an empty network namespace by default (`egress:false`) or full
+network for grains marked `egress:true` (provider, fetch, search). The grain
 sees `/darude/run/cap.sock` (bound to platformd) and
 `/darude/state/` (its private RW dir). No platform identity is in the
 env — grains are owner-agnostic; the platform sets identity by scoping

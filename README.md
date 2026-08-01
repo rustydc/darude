@@ -27,7 +27,10 @@ Every internal arrow is a broker-minted **caretaker**: holding the
 reference *is* holding the capability. The broker mints caretakers,
 severs them (revocation cascades transitively down the delegation
 chain), and each caretaker logs its own invocations. Apps run under
-`bubblewrap`; an app with `egress: false` gets an **empty network
+**gVisor/runsc** by default (the host-kernel tier, via `crun`, is an
+admin-granted opt-in for trusted first-party code — see
+[`docs/isolation-tiers.md`](docs/isolation-tiers.md)); an app with
+`egress: false` gets an **empty network
 namespace** (`ENETUNREACH` — strong, free, impossible to misconfigure).
 An app with egress runs in *the same* empty namespace; its only way out
 is a bind-mounted socket served by a platform **forward proxy** that
@@ -397,8 +400,9 @@ silent leak.
 ### Honest caveats
 
 This proves the **grant / audit / revoke** control plane and a real
-**network-isolation** boundary. Isolation is **two-tier**: bubblewrap
-(the shared host kernel, via crun) for cooperative first-party
+**network-isolation** boundary. Isolation is **two-tier**: the
+**host-kernel tier** (namespaces + seccomp, shared host kernel, run via
+`crun`) for cooperative first-party
 code, and **gVisor/runsc** (an intercepting userspace kernel) as the
 **fail-safe default** for untrusted grains — the admin grants a package
 the privileged host-kernel tier per content digest, never the reverse,
@@ -438,14 +442,8 @@ gVisor is *not* VM-grade isolation, and:
   rejects bare IP-literal targets unless explicitly allowlisted, and
   audits every connection next to capability calls. It does **not**
   terminate TLS — a `CONNECT` is a blind tunnel, so the platform sees the
-  host but never plaintext prompts or keys. **Compose grains** are proxied
-  too: rootless podman runs inside the grain's empty netns (slirp4netns
-  does container networking in userspace against it, so containers have
-  no route of their own), and containers reach the same per-grain proxy
-  through slirp's host-loopback gateway — the compose runner pinned the
-  network backend and exports the container-visible proxy address for
-  compose-file interpolation. Residual: host-level allowlisting only (no
-  per-path/content DLP).
+  host but never plaintext prompts or keys. Residual: host-level
+  allowlisting only (no per-path/content DLP).
 - **Secrets are plaintext at rest** in the grain that holds them. An API
   key lives only in its provider grain's private state dir (a plaintext
   `openai_key` file), bind-mounted into that grain's sandbox and reachable
@@ -455,7 +453,7 @@ gVisor is *not* VM-grade isolation, and:
   at-rest sealing (TPM/KMS or an operator passphrase) is not yet wired, so
   the protection today is sandbox mount isolation, not crypto. The threat
   this leaves open is a stolen disk / leaked backup, not a live grain.
-- **Linux only.** bubblewrap and gVisor/runsc are the sandboxes; macOS
+- **Linux only.** crun and gVisor/runsc are the sandboxes; macOS
   needs a Linux VM.
 - **Single node.** Cross-node capability handoff is deferred;
   single-node delegation and attenuated subagents are core.
@@ -500,14 +498,13 @@ platformd-rs/
     broker/        durable membrane: grants, transitive sever, audit, migrations
     platformd/     supervisor, http + shell, per-grain proxy, rpc/ (caretaker,
                    offer, spawn, schedule, sessions, lazy provider)
-    sandbox/       bubblewrap argv builder + OCI/runsc spec + isolation-tier resolver
+    sandbox/       OCI bundle spec builder (both launchers consume it) + isolation-tier resolver
     wire/          capnp schemas → generated code + the schema registry
     runtime/       sessions, OpaqueCap introspection, tool-schema lowering
     agent-core/    provider-agnostic agent loop (OpenAI + Anthropic)
     apps/          first-party grains (agent, providers, enforcer, tools,
                    the *-bridge fronts, workspace-init / forgejo-git-shim, …)
     egress-bridge/ static helper bridging the per-grain forward-proxy UDS
-    compose runner shim that ran podman-compose grains under the sandbox
   schemas/         *.capnp interface + platform-primitive definitions
   vendor/capnp-rpc forked capnp-rpc-rust with a runtime SchemaLoader
 apps/              bridged third-party apps + the workspace grain (wave,

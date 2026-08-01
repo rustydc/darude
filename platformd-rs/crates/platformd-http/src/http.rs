@@ -291,6 +291,81 @@ fn clear_cookie() -> HeaderValue {
     .unwrap()
 }
 
+/// Reserved platform cookies that must NEVER reach a grain. `darude_session`
+/// is the shell session bearer — it is scoped `Path=/` on the shell origin,
+/// so the browser attaches it to `/app/<id>/…` path-proxied requests; a grain
+/// that received it could impersonate the user against the shell (account
+/// takeover from inside the sandbox). `darude_grain` is the HMAC handoff
+/// cookie platformd consumes itself; a grain has no use for it and forwarding
+/// it only widens the blast radius of a compromised grain. Both are stripped
+/// from the forwarded `Cookie` header on every proxy path.
+const RESERVED_FORWARD_COOKIES: [&str; 2] = [
+    SESSION_COOKIE_NAME,
+    darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
+];
+
+/// Drop reserved platform cookies from a `Cookie` header value. Returns the
+/// sanitized value, or `None` if nothing survives (in which case the caller
+/// omits the header entirely).
+fn sanitize_cookie_header(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split(';')
+        .map(|pair| pair.trim())
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("").trim();
+            !pair.is_empty() && !RESERVED_FORWARD_COOKIES.contains(&name)
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
+/// Build the outbound header set for a grain proxy from the inbound request.
+///
+/// Two scrubs happen here, and both are load-bearing for the security model:
+///   * `X-Darude-*` is dropped wholesale — per-request identity is injected
+///     by the caller from the authenticated session, never trusted from the
+///     client, so a grain can't spoof another user by setting the header.
+///   * the `Cookie` header has reserved platform cookies stripped
+///     (`RESERVED_FORWARD_COOKIES`) so the shell session/handoff bearers
+///     never cross into a grain.
+///
+/// Uses `append` (not `insert`) so repeated inbound headers keep all their
+/// values instead of collapsing to the last.
+fn forward_headers(inbound: &axum::http::HeaderMap) -> axum::http::HeaderMap {
+    let mut out = axum::http::HeaderMap::new();
+    for (k, v) in inbound {
+        let n = k.as_str().to_ascii_lowercase();
+        if n.starts_with("x-darude-") {
+            continue;
+        }
+        if n == "cookie" {
+            // Sanitize, then drop the header if nothing survives. An
+            // unparseable Cookie value (non-UTF-8) is also dropped rather
+            // than forwarded raw.
+            if let Ok(Some(clean)) = v.to_str().map(sanitize_cookie_header) {
+                if let Ok(hv) = HeaderValue::from_str(&clean) {
+                    out.append(axum::http::header::COOKIE, hv);
+                }
+            }
+            continue;
+        }
+        out.append(k, v.clone());
+    }
+    out
+}
+
+/// A header value from arbitrary text, with a safe fallback instead of a
+/// panic when the text contains bytes illegal in a header (control chars,
+/// non-ASCII). Platform-generated ids/handles are normally clean; this keeps
+/// a stray byte from panicking the request task on the proxy hot path.
+fn header_or(s: &str, fallback: &'static str) -> HeaderValue {
+    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(fallback))
+}
+
 // SameSite/Secure attributes for the per-grain cookie. The shell frames
 // grains in an iframe under the shell host, which makes the grain a
 // *cross-site* context (a grain lives on a different registrable domain,
@@ -1109,30 +1184,21 @@ async fn route_app_proxy(
     if !sock.exists() {
         return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
     }
-    // Build outbound headers: scrub X-Darude-*, inject identity.
-    let mut out_headers = axum::http::HeaderMap::new();
-    for (k, v) in req.headers() {
-        let n = k.as_str().to_ascii_lowercase();
-        if n.starts_with("x-darude-") {
-            continue;
-        }
-        out_headers.insert(k, v.clone());
-    }
-    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
-    out_headers.insert(
-        "x-darude-username",
-        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
-    );
+    // Build outbound headers: scrub X-Darude-* and reserved cookies, then
+    // inject identity from the authenticated session.
+    let mut out_headers = forward_headers(req.headers());
+    out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
+    out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
     out_headers.insert(
         "x-darude-display-name",
-        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+        header_or(&user.display_name, "u"),
     );
     // Pass the grant's own rights through verbatim — no remapping. The
     // owner cap carries the grain's owner vocabulary (declared rights +
     // the `owner` marker), so an owner's header is those concrete rights,
     // not a bare `owner` token every grain has to expand itself.
     let perms = rights.join(",");
-    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    out_headers.insert("x-darude-permissions", header_or(&perms, ""));
     inject_acts_as_headers(&state, &instance_id, &mut out_headers);
     let path_and_query = format!(
         "/{}{}",
@@ -4339,13 +4405,9 @@ async fn route_grain_subdomain(
         if !sock.exists() {
             return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
         }
-        let mut out_headers = axum::http::HeaderMap::new();
-        for (k, v) in req.headers() {
-            if k.as_str().to_ascii_lowercase().starts_with("x-darude-") {
-                continue;
-            }
-            out_headers.insert(k, v.clone());
-        }
+        // Anonymous fetch: no identity injected, but still scrub reserved
+        // cookies so the grain never sees the shell session/handoff bearers.
+        let out_headers = forward_headers(req.headers());
         let path_and_query = format!(
             "{}{}",
             req.uri().path(),
@@ -4433,23 +4495,14 @@ async fn route_grain_subdomain(
     if !sock.exists() {
         return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
     }
-    // Build the outbound headers — scrub X-Darude-*, inject identity.
-    let mut out_headers = axum::http::HeaderMap::new();
-    for (k, v) in req.headers() {
-        let n = k.as_str().to_ascii_lowercase();
-        if n.starts_with("x-darude-") {
-            continue;
-        }
-        out_headers.insert(k, v.clone());
-    }
-    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
-    out_headers.insert(
-        "x-darude-username",
-        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
-    );
+    // Build the outbound headers — scrub X-Darude-* and reserved cookies,
+    // then inject identity from the authenticated session.
+    let mut out_headers = forward_headers(req.headers());
+    out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
+    out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
     out_headers.insert(
         "x-darude-display-name",
-        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+        header_or(&user.display_name, "u"),
     );
     // Convert the broker's rights_json into the comma-joined header
     // form the grain reads. The owner cap carries the grain's owner
@@ -4457,7 +4510,7 @@ async fn route_grain_subdomain(
     // those concrete rights — no bare-`owner` short-circuit.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
     let perms = rights.join(",");
-    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    out_headers.insert("x-darude-permissions", header_or(&perms, ""));
     if let Some(tag) = &payload.tag {
         if let Ok(v) = tag.parse() {
             out_headers.insert("x-darude-share-tag", v);
@@ -5399,6 +5452,74 @@ mod tests {
         assert!(!http_route_allows(&v(&["read"]), &v(&["mutate"])));
         assert!(!http_route_allows(&v(&["mutate-ish"]), &v(&["mutate"])));
         assert!(!http_route_allows(&v(&[]), &v(&["write"])));
+    }
+
+    #[test]
+    fn sanitize_cookie_header_strips_reserved() {
+        // The shell session bearer is removed; unrelated cookies survive.
+        assert_eq!(
+            sanitize_cookie_header("darude_session=abc; theme=dark"),
+            Some("theme=dark".to_string())
+        );
+        // Whitespace and ordering don't help the reserved cookie hide.
+        assert_eq!(
+            sanitize_cookie_header("theme=dark;  darude_grain=xyz ; lang=en"),
+            Some("theme=dark; lang=en".to_string())
+        );
+        // A header carrying only reserved cookies collapses to None so the
+        // caller omits the header entirely.
+        assert_eq!(
+            sanitize_cookie_header("darude_session=abc; darude_grain=xyz"),
+            None
+        );
+        // Prefix/suffix collisions are not stripped (exact name match only).
+        assert_eq!(
+            sanitize_cookie_header("darude_session_x=keep; xdarude_grain=keep"),
+            Some("darude_session_x=keep; xdarude_grain=keep".to_string())
+        );
+    }
+
+    #[test]
+    fn forward_headers_scrubs_session_cookie_and_darude_headers() {
+        let mut inbound = axum::http::HeaderMap::new();
+        inbound.insert(
+            axum::http::header::COOKIE,
+            "darude_session=secret; theme=dark".parse().unwrap(),
+        );
+        // A client-supplied identity header must never survive — identity is
+        // injected from the authenticated session, not trusted from the wire.
+        inbound.insert("x-darude-user-id", "999".parse().unwrap());
+        inbound.insert("accept", "text/html".parse().unwrap());
+
+        let out = forward_headers(&inbound);
+
+        // Session bearer stripped, benign cookie kept.
+        assert_eq!(
+            out.get(axum::http::header::COOKIE).map(|v| v.to_str().unwrap()),
+            Some("theme=dark")
+        );
+        // Spoofed identity header dropped; ordinary header preserved.
+        assert!(out.get("x-darude-user-id").is_none());
+        assert_eq!(out.get("accept").map(|v| v.to_str().unwrap()), Some("text/html"));
+    }
+
+    #[test]
+    fn forward_headers_drops_cookie_when_only_reserved() {
+        let mut inbound = axum::http::HeaderMap::new();
+        inbound.insert(
+            axum::http::header::COOKIE,
+            "darude_grain=xyz".parse().unwrap(),
+        );
+        let out = forward_headers(&inbound);
+        assert!(out.get(axum::http::header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn header_or_falls_back_on_illegal_bytes() {
+        // A clean value round-trips; a newline (illegal in a header) yields
+        // the fallback instead of panicking the request task.
+        assert_eq!(header_or("user-42", "0").to_str().unwrap(), "user-42");
+        assert_eq!(header_or("bad\nvalue", "0").to_str().unwrap(), "0");
     }
 
     /// wake_via round-trips an EnsureRunning command and surfaces
