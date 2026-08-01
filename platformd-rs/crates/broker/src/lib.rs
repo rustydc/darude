@@ -430,6 +430,36 @@ impl Broker {
         true
     }
 
+    /// Every capability id in the subtree rooted at `root_id` (inclusive) —
+    /// the caps whose exercise is "under" the holder of `root_id`. This is
+    /// the `is_severed` walk in reverse: `is_severed` walks a cap *up* to
+    /// find a severed ancestor; this walks *down* from a root to enumerate
+    /// its descendants. Used to scope the audit read to a principal's own
+    /// authority (docs/audit.md) — an exercise whose `caretaker_id` is in
+    /// this set was made through authority the holder of `root_id` rooted.
+    ///
+    /// Cycle-safe (the visited set terminates any parent_id cycle) and bounded
+    /// by the size of the in-memory parent map.
+    pub fn subtree_cap_ids(&self, root_id: &str) -> HashSet<String> {
+        let inner = self.inner.read().unwrap();
+        // Invert the child→parent map into parent→children once, then DFS.
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, parent) in inner.parent_of.iter() {
+            children.entry(parent.as_str()).or_default().push(child.as_str());
+        }
+        let mut out = HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(cur) = stack.pop() {
+            if !out.insert(cur.to_string()) {
+                continue; // already visited — cycle-safe
+            }
+            if let Some(kids) = children.get(cur) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
+    }
+
     // --- Privileged isolation (the admin-controlled host-kernel whitelist) ---
     //
     // Default isolation for every package is gVisor. A `privileged_isolation`
@@ -2143,6 +2173,29 @@ mod tests {
     }
 
     #[test]
+    fn subtree_cap_ids_enumerates_descendants_inclusive() {
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root));
+        let grandchild = grant(&b, Some(&child));
+        // A separate root and its child — a different principal's authority.
+        let other = grant(&b, None);
+        let other_child = grant(&b, Some(&other));
+
+        let sub = b.subtree_cap_ids(&root);
+        // Root plus the whole chain beneath it, and nothing from the other tree.
+        assert!(sub.contains(&root));
+        assert!(sub.contains(&child));
+        assert!(sub.contains(&grandchild));
+        assert!(!sub.contains(&other));
+        assert!(!sub.contains(&other_child));
+        assert_eq!(sub.len(), 3);
+
+        // A leaf's subtree is just itself.
+        assert_eq!(b.subtree_cap_ids(&grandchild), std::iter::once(grandchild).collect());
+    }
+
+    #[test]
     fn failed_sever_leaves_cap_live_for_retry() {
         // sever() must write the durable row before the in-memory set:
         // if the DB write fails, the cap stays live on both sides and
@@ -2627,6 +2680,38 @@ mod tests {
         assert_eq!(count, 1);
         // Flushing again is a no-op.
         assert_eq!(b.flush_audit().unwrap(), 0);
+    }
+
+    #[test]
+    fn two_phase_invoked_then_completion_are_distinct_durable_rows() {
+        // The caretaker records `invoked` before the forward and `ok`/`error`
+        // after (docs/audit.md). They differ only by status, so they land as
+        // two coalesce keys — two durable rows — which is what lets an
+        // in-flight or crashed call show up as an `invoked` with no matching
+        // completion.
+        let b = fresh();
+        let mk = |status| AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: None,
+            interface: Some("llm.chat.v1".into()),
+            operation: "llm.chat.v1#0".into(),
+            status,
+            error: None,
+        };
+        b.audit(&mk(AuditStatus::Invoked)).unwrap();
+        b.audit(&mk(AuditStatus::Ok)).unwrap();
+        b.flush_audit().unwrap();
+        let statuses: Vec<String> = b.db().with(|c| {
+            let mut s = c
+                .prepare("SELECT status FROM audit_events ORDER BY status")
+                .unwrap();
+            s.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        });
+        assert_eq!(statuses, vec!["invoked".to_string(), "ok".to_string()]);
     }
 
     #[test]

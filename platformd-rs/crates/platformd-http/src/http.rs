@@ -4046,18 +4046,21 @@ fn audit_row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
 
 /// Read audit rows, most-recent first, up to `limit`.
 ///
-/// `allowed_subjects` is the pull-story read scope (see `docs/audit.md`):
+/// `allowed_caretakers` is the pull-story read scope (see `docs/audit.md`):
 ///   - `None`   — unscoped (admin sees the whole node's log).
-///   - `Some(s)`— only exercises whose `subject_id` is an instance the
-///     caller manages. An empty set yields no rows (a principal with no
-///     instances sees nothing, never everything — fail closed).
+///   - `Some(s)`— only exercises whose `caretaker_id` is a cap in the set,
+///     i.e. under authority the caller rooted. An empty set yields no rows
+///     (a principal with no authority sees nothing, never everything — fail
+///     closed).
 ///
-/// This is the instance-scoped first cut. The cap-subtree-precise version
-/// (scoping by `caretaker_id` under the caller's root, which also captures
-/// exercises by grains delegated to another principal) is migration step 2.
+/// Scoping on `caretaker_id` (the cap the call went through) rather than
+/// `subject_id` (the calling grain) is deliberate: it captures both the
+/// caller's own grains' calls *and* exercises by grains they delegated to
+/// another principal — those carry a foreign subject but a caretaker cap
+/// chained under the caller's root.
 fn query_audit_rows(
     db: &darude_broker::Db,
-    allowed_subjects: Option<&std::collections::HashSet<String>>,
+    allowed_caretakers: Option<&std::collections::HashSet<String>>,
     limit: i64,
 ) -> rusqlite::Result<Vec<serde_json::Value>> {
     use rusqlite::types::Value;
@@ -4069,7 +4072,7 @@ fn query_audit_rows(
          FROM audit_events e
          LEFT JOIN capabilities c ON c.id = e.caretaker_id";
     db.with(|c| {
-        let (sql, vals): (String, Vec<Value>) = match allowed_subjects {
+        let (sql, vals): (String, Vec<Value>) = match allowed_caretakers {
             None => (
                 format!("{BASE} ORDER BY e.ts DESC LIMIT ?1"),
                 vec![Value::from(limit)],
@@ -4082,7 +4085,7 @@ fn query_audit_rows(
                 let mut vals: Vec<Value> = set.iter().cloned().map(Value::from).collect();
                 vals.push(Value::from(limit));
                 (
-                    format!("{BASE} WHERE e.subject_id IN ({placeholders}) ORDER BY e.ts DESC LIMIT ?"),
+                    format!("{BASE} WHERE e.caretaker_id IN ({placeholders}) ORDER BY e.ts DESC LIMIT ?"),
                     vals,
                 )
             }
@@ -4113,18 +4116,16 @@ async fn route_api_audit(
     }
     // Pull-story read scope (docs/audit.md): admin reads the whole node's
     // log (unscoped, matching how the shell scopes every other view by
-    // is_admin today); every other principal reads only exercises whose
-    // subject is an instance they manage. A lookup failure fails closed to
-    // the empty scope rather than leaking the global log.
+    // is_admin today); every other principal reads only exercises made
+    // through caps in their own authority subtree — the set rooted at their
+    // root cap. Any failure to resolve that scope fails closed to the empty
+    // set rather than leaking the global log.
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
         None
     } else {
-        match darude_platformd_lib::owners::list_instances_for_user(
-            &state.broker,
-            &state.db,
-            &user.id,
-        ) {
-            Ok(v) => Some(v.into_iter().collect()),
+        match darude_platformd_lib::users::user_root_cap_id(&state.db, &user.id) {
+            Ok(Some(root)) => Some(state.broker.subtree_cap_ids(&root)),
+            Ok(None) => Some(std::collections::HashSet::new()),
             Err(e) => {
                 tracing::warn!("audit scope lookup for {}: {e}", user.id);
                 Some(std::collections::HashSet::new())
@@ -5576,9 +5577,9 @@ mod tests {
     }
 
     #[test]
-    fn audit_read_scope_filters_by_subject() {
+    fn audit_read_scope_filters_by_caretaker() {
         // The pull-story read scope (docs/audit.md): unscoped for admin,
-        // subject-filtered for a principal, empty-set fails closed.
+        // caretaker-subtree-filtered for a principal, empty-set fails closed.
         let db = Db::memory().unwrap();
         let broker = Broker::new(db.clone()).unwrap();
         let mk = |cid: &str, sid: &str| darude_broker::AuditInput {
@@ -5590,23 +5591,26 @@ mod tests {
             status: darude_broker::AuditStatus::Ok,
             error: None,
         };
-        // Distinct caretaker_ids so coalescing keeps them as separate rows.
+        // c1/c3 are caps in Alice's subtree; c2 is another principal's. Note
+        // c3's subject is a *foreign* grain — a delegate using Alice's share —
+        // which caretaker-scoping catches and subject-scoping would miss.
         broker.audit(&mk("c1", "alice-grain")).unwrap();
         broker.audit(&mk("c2", "bob-grain")).unwrap();
-        broker.audit(&mk("c3", "alice-grain")).unwrap();
+        broker.audit(&mk("c3", "carol-grain")).unwrap();
         broker.flush_audit().unwrap();
 
         // Admin (None) sees the whole node's log.
         assert_eq!(query_audit_rows(&db, None, 100).unwrap().len(), 3);
 
-        // Scoped to alice's instance: only exercises with that subject.
+        // Scoped to Alice's cap subtree {c1, c3}: her two exercises, including
+        // the one made by a foreign subject through a cap she rooted.
         let alice: std::collections::HashSet<String> =
-            std::iter::once("alice-grain".to_string()).collect();
+            ["c1".to_string(), "c3".to_string()].into_iter().collect();
         let scoped = query_audit_rows(&db, Some(&alice), 100).unwrap();
         assert_eq!(scoped.len(), 2);
-        assert!(scoped.iter().all(|r| r["subject_id"] == "alice-grain"));
+        assert!(scoped.iter().all(|r| r["caretaker_id"] != "c2"));
 
-        // A principal with no instances sees nothing — never the global log.
+        // A principal with no authority sees nothing — never the global log.
         let empty = std::collections::HashSet::new();
         assert!(query_audit_rows(&db, Some(&empty), 100).unwrap().is_empty());
     }

@@ -85,6 +85,12 @@ impl ScheduledTriggerRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditStatus {
+    /// The call was recorded *before* being forwarded — the write-ahead
+    /// half of a two-phase record (docs/audit.md). An `invoked` with no
+    /// matching `ok`/`error` for the same key is a call that is still in
+    /// flight, or one lost to a crash mid-forward — the exact case the
+    /// old completion-only record could not show.
+    Invoked,
     Ok,
     Error,
     Revoked,
@@ -93,6 +99,7 @@ pub enum AuditStatus {
 impl AuditStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            AuditStatus::Invoked => "invoked",
             AuditStatus::Ok => "ok",
             AuditStatus::Error => "error",
             AuditStatus::Revoked => "revoked",

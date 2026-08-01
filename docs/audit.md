@@ -400,23 +400,28 @@ default.
 The pull story is the near-term work and it *reuses* the existing table
 rather than retiring it. Push is a later, opt-in addition.
 
-1. **Scope the audit read to the caller's authority.** The one real behavior
-   change, and the first slice. `route_api_audit` today returns all of
-   `audit_events` behind an `is_admin` gate; scope it so a non-admin sees
-   only exercises whose subject is an instance they manage
-   (`owners::list_instances_for_user`), admin unchanged. This is the pull
-   story's essence — each principal reads their own subtree — reusing the
-   authority walk the rest of the shell already uses. **(This slice is
-   implemented.)**
-2. **Sharpen the scope to the cap subtree.** The instance-scoped cut above
-   answers "what did the grains I control do" but misses exercises by grains
-   you delegated to *another* principal (their subject isn't in your instance
-   set, but the caretaker cap is under your share). Add a broker
-   `cap_in_subtree` mirroring `is_severed` and scope by `caretaker_id` under
-   the caller's root cap.
-3. **Two-phase records.** Emit an `invoked` record before the forward, not
-   just the completion after, so in-flight and crashed calls are visible.
-   Keep the coalesced rollup; add the per-call lane where fidelity matters.
+1. **Scope the audit read to the caller's authority.** ✅ **Implemented.**
+   `route_api_audit` no longer returns all of `audit_events` behind an
+   `is_admin` gate; a non-admin now reads only exercises within their own
+   authority, admin unchanged. This is the pull story's essence — each
+   principal reads their own subtree — reusing the shell's authority
+   conventions.
+2. **Sharpen the scope to the cap subtree.** ✅ **Implemented.** The read
+   scopes by `caretaker_id` under the caller's root cap, via
+   `Broker::subtree_cap_ids` (the `is_severed` walk in reverse: down from a
+   root to enumerate descendants). This captures both the caller's own
+   grains' calls *and* exercises by grains delegated to *another* principal —
+   those carry a foreign subject but a caretaker cap chained under the
+   caller's share, which a subject-based scope would miss. The caller's root
+   is resolved read-only (`users::user_root_cap_id`); any failure fails
+   closed to the empty set.
+3. **Two-phase records.** ✅ **Implemented.** The caretaker records an
+   `invoked` before the forward and the `ok`/`error` after
+   (`generic_caretaker.rs`; `AuditStatus::Invoked`). An `invoked` with no
+   matching completion for the same key is a call still in flight or lost to
+   a crash mid-forward — the case the completion-only record could not show.
+   Coalescing keeps the two phases as separate keyed rows, so the rollup
+   stays bounded.
 4. **Keep the cheap in-process `BrokerEvent::Audit`.** It is the platform's
    internal tap (`note_call` liveness) and costs nothing; nothing here
    removes it.

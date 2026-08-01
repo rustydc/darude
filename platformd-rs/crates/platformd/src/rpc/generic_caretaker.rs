@@ -1003,6 +1003,11 @@ impl ClientHook for GenericCaretakerHook {
                 wrapped_caps = wrapped,
                 "caretaker: forwarding call (about to export params to upstream)"
             );
+            // Two-phase record (docs/audit.md): write-ahead the invocation
+            // *before* the forward, so a call that hangs or dies mid-forward
+            // still leaves a durable trace (an `invoked` with no matching
+            // completion). The paired `ok`/`error` below closes it out.
+            me.audit(method_id, AuditStatus::Invoked, None);
             let response = match req.send().promise.await {
                 Ok(r) => {
                     me.audit(method_id, AuditStatus::Ok, None);
