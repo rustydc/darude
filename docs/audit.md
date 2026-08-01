@@ -223,10 +223,30 @@ current buffer exists to avoid. It should ride the delivery machinery
   table and into the delivery layer, where it belongs — and the platform
   sheds `audit_events`, the memory buffer, the flush timer, and the
   retention sweep entirely.
-- **Hibernation-safe.** `Trigger extends(Persistent)`, so a saved observer
-  is re-derived from its token and delivered to across the observer grain's
-  hibernation — the same saved-cap path the schedule sweep and `self-notify`
-  already use.
+- **Hibernation-safe — but only via the saved-cap path, not for free.**
+  `Trigger extends(Persistent)` means an observer *can* be saved; it does
+  not make a held observer durable. `watch.rs` is the ground truth (it
+  exists because doing this correctly is "~250 lines"): `register` must
+  `save()` the observer, whereupon the caretaker forwards `save()` to the
+  Sink, which returns a durable **token** plus its wakeup policy — and only
+  then do "fires through this handle survive the Sink's hibernation (policy
+  + restore-based delivery)." A *live-only* observer reference is
+  session-scoped and goes stale the moment either end cycles, and a provider
+  that doesn't implement `Persistent` inherits defaults that *error*. So the
+  observing caretaker must `save()` the observer at grant time and persist
+  its token; a live-only observer is not durable.
+
+  Two things make the observer case *easier* than a general watch, though:
+  (a) **the source side is free** — a watch needs a poll-and-fire loop that
+  only runs while the source grain is awake, but an observer fires on a
+  *call*, which means the source is awake by definition; no poll loop, no
+  source-side re-arm. (b) **the grant is already the token's durable home**
+  — watch.rs had to invent a `watches.json` sidecar, but an observer hangs
+  off a grant, which is already a durable `capabilities` row re-minted on
+  replay-on-Ready, so the observer token rides the grant row and is
+  re-vended on the same path as the observing caretaker itself. Only the
+  observer (Sink) side needs the durable-delivery + wakeup-policy
+  treatment.
 
 The cost tradeoff is honest and worth naming: an in-process `BrokerEvent`
 is a function call; firing an observer cap is cross-grain delivery. That is
