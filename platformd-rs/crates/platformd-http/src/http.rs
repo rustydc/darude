@@ -4179,6 +4179,51 @@ async fn route_sever_capability(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct AttachObserverBody {
+    observer_instance: String,
+}
+
+/// Attach an Observer to a capability grant (docs/audit.md): thereafter each
+/// exercise of the grant is reported to the named observer grain. Admin-gated
+/// for now — wiring observation is platform tooling, and the principal-scoped
+/// attach (by the owner of the grant's own subtree) is a later refinement.
+/// The work — validating the grain exports `observer.v1`, minting the durable
+/// ref chained under the grant, recording the token — runs on the supervisor
+/// LocalSet (SessionPool is !Send).
+async fn route_api_attach_observer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(cap_id): axum::extract::Path<String>,
+    Json(body): Json<AttachObserverBody>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(darude_platformd_lib::state::SupervisorCmd::AttachObserver {
+            cap_id: cap_id.clone(),
+            observer_instance: body.observer_instance,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({"ok": true, "cap": cap_id})),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+}
+
 // --- Handoff dance --------------------------------------------------------
 //
 // /_handoff (on the shell host) — with the shell session in hand, mint a
@@ -5329,6 +5374,10 @@ pub fn build_router(state: AppState) -> Router {
             post(route_sever_capability),
         )
         .route("/api/audit", get(route_api_audit))
+        .route(
+            "/api/capabilities/:id/observer",
+            post(route_api_attach_observer),
+        )
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
         .route(
             "/api/service-accounts",

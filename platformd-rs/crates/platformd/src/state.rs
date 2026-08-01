@@ -98,6 +98,17 @@ pub enum SupervisorCmd {
         rights: Option<Vec<String>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Attach an Observer to a grant (docs/audit.md). Validates that
+    /// `observer_instance` exports `observer.v1`, mints a durable SturdyRef
+    /// for it chained under `cap_id` (so severing the grant tears down the
+    /// observation), and records the token on the grant row. Runs on the
+    /// LocalSet because opening the observer's session is !Send. Awaits a
+    /// result so the HTTP layer can report success/failure.
+    AttachObserver {
+        cap_id: String,
+        observer_instance: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
     /// A requires-bound grant (logical set) changed — typically a
     /// sever — so the holder's open sessions snapshot a stale binding
     /// set. Evict them and re-handshake the owner session so the

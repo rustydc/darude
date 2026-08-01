@@ -203,6 +203,11 @@ jobs:
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
+      # Observation-as-a-capability (docs/audit.md): attach an observer.v1
+      # grain to a capability grant, exercise it, and assert the observing
+      # caretaker fired an inert Exercise. Path-routed like the MVP chain.
+      - name: e2e — observer fire (observation as a capability)
+        run: bash scripts/e2e-observer-rs.sh
       # Attenuated subagents: spawn.v1 birth authority (SpawnGrants),
       # subagent.v1 run(), per-child audit rows, independent +
       # fail-closed sever. Path-routed like the MVP chain, so it's

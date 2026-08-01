@@ -346,9 +346,9 @@ impl Broker {
         Ok(())
     }
 
-    /// The Observer token attached to a grant, if any — read by the caretaker
-    /// on mint/replay to re-vend the observer it should report exercises to.
-    /// None for grants with no observer (the common case).
+    /// The Observer token attached directly to `cap_id`, if any. Exact
+    /// lookup, no chain walk — used by the attach path and tests. The fire
+    /// path wants `observer_token_for` (which covers child caretakers).
     pub fn observer_token(&self, cap_id: &str) -> Result<Option<String>> {
         let tok = self.db.with(|c| {
             c.query_row(
@@ -359,6 +359,49 @@ impl Broker {
             .optional()
         })?;
         Ok(tok.flatten())
+    }
+
+    /// The Observer token governing `cap_id`: its own, else the nearest
+    /// ancestor's. Observation attaches to a *grant* and covers the whole
+    /// subtree beneath it — and the caretaker that actually forwards a call
+    /// is typically a *child* of that grant (the session-bound cap minted
+    /// under the durable requires-grant), so an exact lookup on the calling
+    /// caretaker would miss it. This walks UP the parent chain, exactly like
+    /// `is_severed`, and returns the nearest observer. One DB query over the
+    /// (in-memory) ancestor chain — no per-ancestor round trips — so the
+    /// common no-observer case costs a single empty `IN` lookup per call.
+    pub fn observer_token_for(&self, cap_id: &str) -> Result<Option<String>> {
+        // Ancestor chain, self first, bounded + cycle-safe via the in-memory
+        // parent map.
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        // Single query for any observed cap on the chain, then pick the
+        // nearest (chain is ordered self→root).
+        let placeholders = vec!["?"; chain.len()].join(",");
+        let found: HashMap<String, String> = self.db.with(|c| -> Result<_> {
+            let sql = format!(
+                "SELECT id, observer_token FROM capabilities
+                 WHERE id IN ({placeholders}) AND observer_token IS NOT NULL"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain.iter().find_map(|id| found.get(id).cloned()))
     }
 
     /// Find or create a tagged child capability under `parent_cap_id`.
@@ -2241,6 +2284,34 @@ mod tests {
         assert_eq!(b.observer_token(&cap).unwrap(), Some("tok-2".to_string()));
         // An unknown cap has no token (and no row) — None, not an error.
         assert_eq!(b.observer_token("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn observer_token_for_walks_up_to_the_nearest_observer() {
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root)); // the caretaker minted for calls
+        let grandchild = grant(&b, Some(&child));
+
+        // No observer anywhere on the chain → None.
+        assert_eq!(b.observer_token_for(&grandchild).unwrap(), None);
+
+        // Attach to the grant; a descendant caretaker resolves to it.
+        b.set_observer_token(&root, "tok-grant").unwrap();
+        assert_eq!(b.observer_token_for(&child).unwrap(), Some("tok-grant".into()));
+        assert_eq!(
+            b.observer_token_for(&grandchild).unwrap(),
+            Some("tok-grant".into())
+        );
+
+        // A nearer observer wins over a farther one.
+        b.set_observer_token(&child, "tok-child").unwrap();
+        assert_eq!(
+            b.observer_token_for(&grandchild).unwrap(),
+            Some("tok-child".into())
+        );
+        // The exact-lookup variant still only sees a cap's own token.
+        assert_eq!(b.observer_token(&grandchild).unwrap(), None);
     }
 
     #[test]

@@ -323,6 +323,48 @@ async fn run() -> Result<()> {
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
                     }
+                    state::SupervisorCmd::AttachObserver {
+                        cap_id,
+                        observer_instance,
+                        respond,
+                    } => {
+                        // SessionPool is !Send, so resolving/validating the
+                        // observer runs on the LocalSet.
+                        let broker = sup.broker();
+                        let sessions = sup.sessions();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter { sup: sup.clone() });
+                        let result: Result<(), String> = async {
+                            // Validate the grain actually exports observer.v1
+                            // before minting a token that couldn't restore.
+                            let session = sessions
+                                .get_or_open_platform(&observer_instance, &starter)
+                                .await
+                                .map_err(|e| format!("open observer {observer_instance}: {e}"))?;
+                            if session.get("observer.v1").is_none() {
+                                return Err(format!(
+                                    "{observer_instance} does not export observer.v1"
+                                ));
+                            }
+                            // Mint a durable ref chained under the grant, so
+                            // severing the grant severs the observation too.
+                            let token = broker
+                                .mint_sturdy_ref(
+                                    &observer_instance,
+                                    "observer.v1",
+                                    None,
+                                    &observer_instance,
+                                    Some(&cap_id),
+                                )
+                                .map_err(|e| e.to_string())?;
+                            broker
+                                .set_observer_token(&cap_id, &token)
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        }
+                        .await;
+                        let _ = respond.send(result);
+                    }
                     state::SupervisorCmd::RebindRequires { instance_id } => {
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
@@ -592,6 +634,10 @@ fn maybe_seed_defaults(
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).
         "platformd-rs/crates/apps/cap-echo",
+        // observer-probe — hidden test grain (observer.v1) the audit e2e
+        // attaches to a grant to prove the observing-caretaker fire path
+        // (docs/audit.md); records each fired Exercise to state/fires.jsonl.
+        "platformd-rs/crates/apps/observer-probe",
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",

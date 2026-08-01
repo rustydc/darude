@@ -952,6 +952,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-observer-probe"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-outline-bridge"
 version = "0.0.0"
 dependencies = [

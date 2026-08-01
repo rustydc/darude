@@ -425,20 +425,24 @@ rather than retiring it. Push is a later, opt-in addition.
 4. **Keep the cheap in-process `BrokerEvent::Audit`.** It is the platform's
    internal tap (`note_call` liveness) and costs nothing; nothing here
    removes it.
-5. **Ship `fire`.** ✅ **Caretaker side implemented.** `observer.v1` (schema
-   + wire), grant-row `observer_token` (migration 0040, `set/observer_token`),
-   and the observing caretaker: on each completed forward it reports an inert
-   `Exercise` to the grant's saved Observer, detached (`spawn_observer_fire`
-   → `fire_observer`, reusing `restore_for_fire`), best-effort, and guarded
+5. **Ship `fire`.** ✅ **Implemented and verified end to end.** `observer.v1`
+   (schema + wire), grant-row `observer_token` (migration 0040), and the
+   observing caretaker: on each completed forward it reports an inert
+   `Exercise` to the grant's Observer, detached (`spawn_observer_fire` →
+   `fire_observer`, reusing `restore_for_fire`), best-effort, and guarded
    against self-observation (`observer_to_fire` skips the fire-delivery
-   session). Inertness is guaranteed by construction — the fire path's only
-   input is `ExerciseData`, plain data with no capability field — and locked
-   in by `exercise_descriptor_is_inert`. **Remaining:** the *attach* side —
-   the offer/powerbox flow `save()`ing an observer and calling
-   `set_observer_token` — so the feature is dormant in production until a
-   grant carries an observer (a safe default; nothing fires without a token).
-   End-to-end delivery (an observer grain receiving the `Exercise`) is best
-   covered by an e2e script, as trigger/subagent delivery is.
+   session). Observation resolves up the parent chain
+   (`Broker::observer_token_for`): attaching to a grant covers the child
+   caretakers actually minted for its calls, just as severing does. Inertness
+   is guaranteed by construction — the fire path's only input is
+   `ExerciseData`, plain data with no capability field. **Attach:** `POST
+   /api/capabilities/:id/observer` validates the grain exports `observer.v1`,
+   mints a durable ref chained under the grant, and records the token
+   (`SupervisorCmd::AttachObserver`). Nothing fires until a grant carries an
+   observer (a safe default). **Verified:** `scripts/e2e-observer-rs.sh`
+   attaches an `observer-probe` grain to a live chat→llm grant, drives a turn,
+   and asserts the probe recorded an inert `llm.chat.v1` exercise
+   (caps as a count, no live cap).
 6. **(Push, later) Add content capture**, opt-in on the grant, attenuable
    downward, caps always rendered as placeholders.
 7. **(Push, later) Add `gate`, migrate the enforcer**, once `fire` is

@@ -1163,7 +1163,10 @@ fn observer_to_fire(broker: &Broker, cap_id: &str, session_id: Option<&str>) -> 
     if session_id == Some(FIRE_DELIVERY_SESSION) {
         return None;
     }
-    broker.observer_token(cap_id).ok().flatten()
+    // Walk to the nearest observer on the chain: the caretaker forwarding a
+    // call is usually a child of the observed grant, so an exact lookup on
+    // `cap_id` would miss the observer attached to its parent.
+    broker.observer_token_for(cap_id).ok().flatten()
 }
 
 /// Wall-clock millis since the epoch, for exercise timing.
