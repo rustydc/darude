@@ -326,6 +326,8 @@ async fn run() -> Result<()> {
                     state::SupervisorCmd::AttachObserver {
                         cap_id,
                         observer_instance,
+                        capture,
+                        gate,
                         respond,
                     } => {
                         // SessionPool is !Send, so resolving/validating the
@@ -358,7 +360,7 @@ async fn run() -> Result<()> {
                                 )
                                 .map_err(|e| e.to_string())?;
                             broker
-                                .set_observer_token(&cap_id, &token)
+                                .set_observer_config(&cap_id, &token, capture, gate)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         }

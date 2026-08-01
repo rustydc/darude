@@ -4182,6 +4182,12 @@ async fn route_sever_capability(
 #[derive(serde::Deserialize)]
 struct AttachObserverBody {
     observer_instance: String,
+    /// Include a redacted params/results snapshot in fires (docs/audit.md).
+    #[serde(default)]
+    capture: bool,
+    /// Consult the observer before each forward and refuse on veto.
+    #[serde(default)]
+    gate: bool,
 }
 
 /// Attach an Observer to a capability grant (docs/audit.md): thereafter each
@@ -4211,6 +4217,8 @@ async fn route_api_attach_observer(
         .send(darude_platformd_lib::state::SupervisorCmd::AttachObserver {
             cap_id: cap_id.clone(),
             observer_instance: body.observer_instance,
+            capture: body.capture,
+            gate: body.gate,
             respond: resp_tx,
         })
         .is_err()

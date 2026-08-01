@@ -50,6 +50,14 @@ struct Exercise {
   # Caps that crossed in the observed message, as inert placeholders only.
   caps @10 :List(CapRef);
 
+  # Opt-in content capture (docs/audit.md), empty unless the grant's observer
+  # was attached with `capture`. Redacted JSON of the call's params and (on a
+  # successful forward) its results — with any capability rendered as a "«cap»"
+  # placeholder string, never a live reference. So capture enriches the
+  # descriptor without ever making it non-inert.
+  paramsJson  @11 :Text;
+  resultsJson @12 :Text;
+
   enum Phase {
     invoked @0;   # write-ahead, before the forward.
     ok      @1;

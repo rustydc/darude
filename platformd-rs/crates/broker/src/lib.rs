@@ -52,6 +52,19 @@ pub struct GrantParams {
     pub offer_interface: Option<String>,
 }
 
+/// The Observer governing a grant (docs/audit.md): its saved token plus the
+/// two per-grant flags. Returned by `observer_for` after the parent-chain
+/// walk, so a caretaker learns in one lookup whether to gate (pre-call) and
+/// whether to capture content.
+#[derive(Debug, Clone)]
+pub struct ObserverConfig {
+    pub token: String,
+    /// Include a redacted params/results snapshot in the fired Exercise.
+    pub capture: bool,
+    /// Consult the observer before the forward and refuse on veto.
+    pub gate: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SturdyRefRow {
     pub token: String,
@@ -346,6 +359,27 @@ impl Broker {
         Ok(())
     }
 
+    /// Attach an Observer with its flags (docs/audit.md) — the form the
+    /// attach path uses. `capture` includes a redacted params/results
+    /// snapshot in fires; `gate` consults the observer before each forward.
+    pub fn set_observer_config(
+        &self,
+        cap_id: &str,
+        token: &str,
+        capture: bool,
+        gate: bool,
+    ) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE capabilities
+                 SET observer_token = ?1, observer_capture = ?2, observer_gate = ?3
+                 WHERE id = ?4",
+                params![token, capture as i64, gate as i64, cap_id],
+            )
+        })?;
+        Ok(())
+    }
+
     /// The Observer token attached directly to `cap_id`, if any. Exact
     /// lookup, no chain walk — used by the attach path and tests. The fire
     /// path wants `observer_token_for` (which covers child caretakers).
@@ -370,7 +404,7 @@ impl Broker {
     /// `is_severed`, and returns the nearest observer. One DB query over the
     /// (in-memory) ancestor chain — no per-ancestor round trips — so the
     /// common no-observer case costs a single empty `IN` lookup per call.
-    pub fn observer_token_for(&self, cap_id: &str) -> Result<Option<String>> {
+    pub fn observer_for(&self, cap_id: &str) -> Result<Option<ObserverConfig>> {
         // Ancestor chain, self first, bounded + cycle-safe via the in-memory
         // parent map.
         let chain: Vec<String> = {
@@ -390,14 +424,21 @@ impl Broker {
         // Single query for any observed cap on the chain, then pick the
         // nearest (chain is ordered self→root).
         let placeholders = vec!["?"; chain.len()].join(",");
-        let found: HashMap<String, String> = self.db.with(|c| -> Result<_> {
+        let found: HashMap<String, ObserverConfig> = self.db.with(|c| -> Result<_> {
             let sql = format!(
-                "SELECT id, observer_token FROM capabilities
+                "SELECT id, observer_token, observer_capture, observer_gate FROM capabilities
                  WHERE id IN ({placeholders}) AND observer_token IS NOT NULL"
             );
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ObserverConfig {
+                        token: r.get::<_, String>(1)?,
+                        capture: r.get::<_, i64>(2)? != 0,
+                        gate: r.get::<_, i64>(3)? != 0,
+                    },
+                ))
             })?;
             Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
         })?;
@@ -2287,29 +2328,28 @@ mod tests {
     }
 
     #[test]
-    fn observer_token_for_walks_up_to_the_nearest_observer() {
+    fn observer_for_walks_up_to_the_nearest_observer() {
         let b = fresh();
         let root = grant(&b, None);
         let child = grant(&b, Some(&root)); // the caretaker minted for calls
         let grandchild = grant(&b, Some(&child));
 
         // No observer anywhere on the chain → None.
-        assert_eq!(b.observer_token_for(&grandchild).unwrap(), None);
+        assert!(b.observer_for(&grandchild).unwrap().is_none());
 
-        // Attach to the grant; a descendant caretaker resolves to it.
-        b.set_observer_token(&root, "tok-grant").unwrap();
-        assert_eq!(b.observer_token_for(&child).unwrap(), Some("tok-grant".into()));
-        assert_eq!(
-            b.observer_token_for(&grandchild).unwrap(),
-            Some("tok-grant".into())
-        );
+        // Attach to the grant with flags; a descendant caretaker resolves to
+        // it, flags and all.
+        b.set_observer_config(&root, "tok-grant", true, false).unwrap();
+        let c = b.observer_for(&child).unwrap().unwrap();
+        assert_eq!(c.token, "tok-grant");
+        assert!(c.capture && !c.gate);
+        assert_eq!(b.observer_for(&grandchild).unwrap().unwrap().token, "tok-grant");
 
         // A nearer observer wins over a farther one.
-        b.set_observer_token(&child, "tok-child").unwrap();
-        assert_eq!(
-            b.observer_token_for(&grandchild).unwrap(),
-            Some("tok-child".into())
-        );
+        b.set_observer_config(&child, "tok-child", false, true).unwrap();
+        let c = b.observer_for(&grandchild).unwrap().unwrap();
+        assert_eq!(c.token, "tok-child");
+        assert!(!c.capture && c.gate);
         // The exact-lookup variant still only sees a cap's own token.
         assert_eq!(b.observer_token(&grandchild).unwrap(), None);
     }

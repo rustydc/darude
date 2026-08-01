@@ -373,17 +373,25 @@ deferred.
 
 ## What this absorbs
 
-- **The enforcer** becomes "an observer with a `gate`" — `precheck` is the
-  pre-call gate, `record_and_cap` is the post-call response gate. It stops
-  being a bespoke grain that speaks both sides of `llm.chat.v1` and becomes
-  a small policy consumer of the primitive. The codebase shrinks.
 - **Notification** is an observer that pings ("your agent just wrote HA
   config").
 - **Activity history / agent memory** is an observer that records
   (content-captured) exercises into the owner's state.
-- **Metering** is an observer that counts.
+- **Policy gates** — deny by method/actor/interface, rate/call-count limits,
+  a kill switch — are observers with a `gate`.
 
 One primitive; the rest is userland.
+
+**Where it stops: the enforcer.** An earlier draft imagined `llm-enforcer`
+becoming "an observer with a gate." It can't, cleanly: the enforcer meters
+**tokens**, which are interface-specific data in the `llm.chat.v1` *result*,
+and a generic `gate` sees only the `Exercise`. The gate could veto on
+call-*count*, but not on token budget without the membrane learning to read
+`llm.chat.v1` results — exactly the interface coupling the generic caretaker
+exists to avoid. So the enforcer stays a bespoke `llm.chat.v1` proxy. The
+honest boundary: observers absorb the *interface-agnostic* policies (audit,
+notify, method/rate gating); interface-specific metering stays a typed
+proxy.
 
 ## What we give up
 
@@ -443,11 +451,35 @@ rather than retiring it. Push is a later, opt-in addition.
    attaches an `observer-probe` grain to a live chat→llm grant, drives a turn,
    and asserts the probe recorded an inert `llm.chat.v1` exercise
    (caps as a count, no live cap).
-6. **(Push, later) Add content capture**, opt-in on the grant, attenuable
-   downward, caps always rendered as placeholders.
-7. **(Push, later) Add `gate`, migrate the enforcer**, once `fire` is
-   proven — it is the piece that puts an observer grain in the synchronous
-   call path.
+6. **Content capture.** ✅ **Implemented and verified.** Opt-in per grant
+   (`observer_capture`, migration 0041; `capture` on the attach endpoint).
+   When on, the caretaker lowers the call's params and (on success) results
+   to redacted JSON via `struct_to_value` + `value_to_redacted_json`, carried
+   in the `Exercise`'s `paramsJson`/`resultsJson`. **Inert by return type:**
+   the redaction produces a `serde_json::Value`, which structurally cannot
+   hold a `ClientHook`, so any captured cap can only become the `"«cap»"`
+   string — never a live reference. The e2e attaches with `capture:true` and
+   asserts the prompt content round-trips into the probe's log. *Attenuation
+   note:* capture is set on the grant the observer is attached to; a child
+   with its *own* observer shadows an ancestor's (the walk-up-to-nearest in
+   `observer_for`), which is the narrowing mechanism. Fuller
+   downward attenuation without re-attaching is future work.
+7. **`gate`.** ✅ **Implemented and verified.** Opt-in per grant
+   (`observer_gate`; `gate` on the attach endpoint). Before the forward, the
+   caretaker consults the observer's `gate(Exercise)` and refuses on veto
+   (`gate_observer`). **Fail-closed:** anything short of an explicit
+   `allow=true` — a dead token, an unreachable/again-hibernating observer, a
+   gate-call error — denies the call (a gate you attached is a security
+   control; `restore_for_fire` still wakes a merely-hibernated observer). It
+   puts the observer grain in the synchronous call path, so it is separate
+   from `fire`. The e2e attaches with `gate:true` and drives a veto through
+   ordinary chat content. **On the enforcer:** the doc originally imagined
+   migrating `llm-enforcer` onto `gate`, but a generic gate sees only the
+   `Exercise`, not the interface-specific token counts the enforcer meters —
+   so token budgeting is *not* a clean fit and the enforcer stays as-is. The
+   gate is for policies expressible from the exercise (deny by
+   method/actor/interface, rate/call-count limits, kill switch), which is a
+   large and useful class.
 
 Note the dependency to keep working through all of this: the tags e2e
 queries `audit_events` directly, and the shell has an audit tab — the table

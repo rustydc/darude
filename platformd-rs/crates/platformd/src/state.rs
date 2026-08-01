@@ -107,6 +107,10 @@ pub enum SupervisorCmd {
     AttachObserver {
         cap_id: String,
         observer_instance: String,
+        /// Include a redacted params/results snapshot in fires.
+        capture: bool,
+        /// Consult the observer before each forward and refuse on veto.
+        gate: bool,
         respond: oneshot::Sender<Result<(), String>>,
     },
     /// A requires-bound grant (logical set) changed — typically a

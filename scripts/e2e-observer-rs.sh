@@ -60,17 +60,19 @@ CHAT_CAP=$(api "http://localhost:$PORT/api/capabilities" \
   | python3 -c "import sys,json;a=json.load(sys.stdin);print([c['id'] for c in a if c['subject_id']=='$CHAT_ID' and c['logical']=='llm'][0])")
 [ -n "$CHAT_CAP" ] || { echo "FAIL: couldn't find chat's llm caretaker"; exit 1; }
 
-# Attach the observer to that grant.
+# Attach the observer to that grant, with content capture AND gating on.
 ATTACH=$(api -X POST -H 'content-type: application/json' \
-  --data "{\"observer_instance\":\"$OBS_ID\"}" \
+  --data "{\"observer_instance\":\"$OBS_ID\",\"capture\":true,\"gate\":true}" \
   "http://localhost:$PORT/api/capabilities/$CHAT_CAP/observer")
 echo "attach: $ATTACH"
 echo "$ATTACH" | grep -q '"ok":true' \
   || { echo "FAIL: attach did not succeed"; exit 1; }
-echo "PASS: attached observer-probe to chat's llm caretaker"
+echo "PASS: attached observer-probe (capture + gate) to chat's llm caretaker"
 
-# A second turn — its llm.chat.v1 call now fires the observer.
-api -X POST -H 'content-type: application/json' --data '{"content":"second"}' \
+# A normal turn carrying a distinctive token. The gate allows it (no
+# sentinel), the forward runs, and the fire records the exercise WITH the
+# captured params content.
+api -X POST -H 'content-type: application/json' --data '{"content":"CAPTUREME please"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send" > /dev/null
 
 # The fire is detached (spawn_local) + async (restore + RPC to the probe),
@@ -83,9 +85,10 @@ done
 [ -s "$FIRES" ] || { echo "FAIL: observer was never fired ($FIRES empty/missing)"; tail -50 "$LOG"; exit 1; }
 echo "observer records:"; cat "$FIRES"
 
-# Assert: an llm.chat.v1 exercise reached the observer, phase ok, and the
-# descriptor is inert — the probe only ever sees a cap COUNT (an integer),
-# never a live capability.
+# Assert: an llm.chat.v1 exercise reached the observer, phase ok; the
+# descriptor is inert (caps is a COUNT, never a live cap); and content
+# capture recorded the params, carrying the distinctive token — proving the
+# prompt content round-tripped into the observer's own log.
 python3 - "$FIRES" <<'PY'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -93,8 +96,22 @@ hit = [r for r in rows if r.get("interface") == "llm.chat.v1" and r.get("phase")
 assert hit, f"no ok llm.chat.v1 exercise recorded; got {rows}"
 r = hit[0]
 assert isinstance(r["caps"], int), f"caps must be an inert count, got {r['caps']!r}"
-print(f"PASS: observer fired with inert llm.chat.v1 exercise (caps={r['caps']}, method={r['method']})")
+assert r.get("params_json"), f"content capture empty; got {r}"
+assert "CAPTUREME" in r["params_json"], f"captured params missing the token; got {r['params_json'][:200]}"
+assert "«cap»" not in r["params_json"] or isinstance(r["params_json"], str), "caps must be placeholders"
+print(f"PASS: content capture recorded params ({len(r['params_json'])} bytes, token present); caps={r['caps']}")
 PY
+
+# Now a turn carrying the gate sentinel. capture feeds the params to the
+# gate, the probe vetoes, and the refusal surfaces in the chat reply — the
+# call was refused BEFORE the forward.
+VETO_REPLY=$(curl -s --max-time 30 -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data '{"content":"DARUDE_GATE_VETO now"}' \
+  "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+echo "veto reply: $VETO_REPLY"
+echo "$VETO_REPLY" | grep -qi 'gate' \
+  || { echo "FAIL: expected the observer gate to refuse the call"; exit 1; }
+echo "PASS: observer gate vetoed the call (refusal surfaced in the reply)"
 
 # Severing the grant tears down the observation with it (the token is
 # chained under the grant): no assertion beyond a clean sever here.

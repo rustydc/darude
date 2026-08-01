@@ -46,6 +46,8 @@ impl observer::Server for Probe {
             let error = ev.get_error().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
             let phase = ev.get_phase().map(phase_str).unwrap_or("?");
             let caps = ev.get_caps().map(|c| c.len()).unwrap_or(0);
+            let params_json = ev.get_params_json().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let results_json = ev.get_results_json().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
             let line = serde_json::json!({
                 "interface": interface,
                 "method": ev.get_method(),
@@ -54,6 +56,8 @@ impl observer::Server for Probe {
                 "started_ms": ev.get_started_at_millis(),
                 "ended_ms": ev.get_ended_at_millis(),
                 "caps": caps,
+                "params_json": params_json,
+                "results_json": results_json,
             });
             out.push_str(&line.to_string());
             out.push('\n');
@@ -75,13 +79,24 @@ impl observer::Server for Probe {
 
     fn gate(
         &mut self,
-        _params: observer::GateParams,
+        params: observer::GateParams,
         mut results: observer::GateResults,
     ) -> Promise<(), Error> {
-        // An observer, not an enforcer: never veto.
+        // A probe, not a real policy: allow everything, EXCEPT a call whose
+        // captured params carry the sentinel `DARUDE_GATE_VETO` — that lets
+        // the e2e drive a veto through ordinary chat content and assert the
+        // call is refused. (A real gate would decide from method/actor/rate.)
+        let vetoed = params
+            .get()
+            .ok()
+            .and_then(|p| p.get_event().ok())
+            .and_then(|e| e.get_params_json().ok())
+            .and_then(|t| t.to_str().ok())
+            .map(|s| s.contains("DARUDE_GATE_VETO"))
+            .unwrap_or(false);
         let mut r = results.get();
-        r.set_allow(true);
-        r.set_reason("");
+        r.set_allow(!vetoed);
+        r.set_reason(if vetoed { "probe: sentinel veto" } else { "" });
         Promise::ok(())
     }
 }
