@@ -104,4 +104,23 @@ interface SubagentMgr {
   spawn @0 (task :Text, tools :List(Text), name :Text, budgetTokens :UInt64,
             keep :Bool, blobs :List(Blob))
         -> (result :Text, instanceId :Text, error :Text, steps :UInt32);
+
+  # Durably delegate one of the parent's stashed tools to another grain
+  # by handle — canonically a kept subagent the parent spawned. Unlike
+  # spawn()'s `tools` (a LIVE cap handed to the child at birth, alive
+  # only while the parent's session is), this hands the recipient its
+  # OWN durable hold: the parent save()s the named tool to a SturdyRef
+  # and calls delegate.v1, so the child re-vends the tool at its own
+  # handshake and keeps it across its own hibernation. The recipient's
+  # hold chains under the parent's, so severing the parent (or the tool)
+  # cascades, and the child's calls audit under its own row.
+  #
+  # `tool` is a stash handle (exact or sanitized, like spawn's `tools`);
+  # `recipient` is a grain instance id (e.g. an instanceId a keep-spawn
+  # returned). `rights` attenuates (empty = inherit the tool's rights).
+  # The parent must hold a delegate.v1 cap (the `delegate` require);
+  # errors (in `error`, ok=false) if the handle is unknown, the tool
+  # can't be saved, or delegation is refused.
+  delegate @1 (tool :Text, recipient :Text, rights :List(Text))
+           -> (ok :Bool, error :Text);
 }

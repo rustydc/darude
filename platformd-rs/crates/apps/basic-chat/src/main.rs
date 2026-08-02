@@ -42,6 +42,7 @@ use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
 use darude_runtime::{accept_cap, llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_wire::delegate_v1_capnp::delegate;
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
@@ -312,6 +313,11 @@ struct AppCtx {
     /// declares one. Held for the subagent manager tool — the model
     /// never touches it directly.
     spawner: Rc<RefCell<Option<spawn::Client>>>,
+    /// The platform's delegate.v1 cap (the `delegate` require) — held
+    /// for the subagent manager's `delegate` tool, which save()s a
+    /// stashed tool and hands a subagent its own durable hold. The model
+    /// never touches this cap directly (nor the tokens it mints).
+    delegate_cap: Rc<RefCell<Option<delegate::Client>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
     /// attention channel to the grain owner's devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
@@ -1435,6 +1441,104 @@ impl subagent_mgr::Server for SubagentMgrImpl {
             Ok(())
         })
     }
+
+    fn delegate(
+        &mut self,
+        params: subagent_mgr::DelegateParams,
+        mut results: subagent_mgr::DelegateResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let tool = pry!(pry!(p.get_tool()).to_str()).to_string();
+        let recipient = pry!(pry!(p.get_recipient()).to_str()).to_string();
+        let mut rights: Vec<String> = Vec::new();
+        for r in pry!(p.get_rights()).iter() {
+            rights.push(pry!(pry!(r).to_str()).to_string());
+        }
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            let mut r = results.get();
+            match delegate_tool(&app, &tool, &recipient, &rights).await {
+                Ok(()) => {
+                    r.set_ok(true);
+                    r.set_error("");
+                }
+                Err(e) => {
+                    r.set_ok(false);
+                    r.set_error(&e);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The parent side of `subagent_mgr.delegate`: hand a subagent (or any
+/// grain) a DURABLE hold on one of the parent's stashed tools, named by
+/// handle. Resolves the handle against the stash, `save()`s that cap to
+/// a SturdyRef token (a direct caretaker mints one in-broker and records
+/// it as the parent's saved cap — no provider Persistent needed), then
+/// calls the held delegate.v1 cap to mint the recipient its own hold.
+/// The model never sees the token. Errors surface the stage that failed.
+async fn delegate_tool(
+    app: &AppCtx,
+    tool: &str,
+    recipient: &str,
+    rights: &[String],
+) -> Result<(), String> {
+    use darude_wire::persistent_capnp::persistent;
+    if recipient.trim().is_empty() {
+        return Err("delegate: recipient must be a grain instance id".into());
+    }
+    let deleg = app
+        .delegate_cap
+        .borrow()
+        .clone()
+        .ok_or_else(|| "delegate: no delegate.v1 cap bound (missing `delegate` require)".to_string())?;
+    // Resolve the handle against the stash (exact or sanitized), like
+    // spawn's tool selection.
+    let cap = {
+        let stash = app.stash.borrow();
+        let hit = stash.iter().find(|sc| {
+            sc.label == *tool || sanitize_handle(&sc.label).is_some_and(|h| h == *tool)
+        });
+        match hit {
+            Some(sc) => sc.cap.add_ref(),
+            None => {
+                let known: Vec<String> = stash.iter().map(|s| s.label.clone()).collect();
+                return Err(format!("delegate: no stashed tool matches {tool:?} (available: {known:?})"));
+            }
+        }
+    };
+    // save() the tool to a durable token (records saved_cap(parent, token)).
+    let saver: persistent::Client = FromClientHook::new(cap);
+    let saved = saver
+        .save_request()
+        .send()
+        .promise
+        .await
+        .map_err(|e| format!("delegate: save {tool:?}: {e}"))?;
+    let token = saved
+        .get()
+        .map_err(|e| format!("delegate: save results: {e}"))?
+        .get_token()
+        .map_err(|e| format!("delegate: save token: {e}"))?
+        .to_vec();
+    // Hand the recipient its own durable hold via delegate.v1.
+    let mut req = deleg.delegate_request();
+    {
+        let mut b = req.get();
+        b.set_token(&token);
+        b.set_recipient(recipient);
+        let mut rj = b.init_rights(rights.len() as u32);
+        for (i, right) in rights.iter().enumerate() {
+            rj.set(i as u32, right.as_str());
+        }
+    }
+    req.send()
+        .promise
+        .await
+        .map_err(|e| format!("delegate: {e}"))?;
+    Ok(())
 }
 
 /// The parent-side spawn round trip. Tool selection is by handle:
@@ -3153,6 +3257,7 @@ fn main() -> Result<()> {
             subscribers: Rc::new(RefCell::new(Vec::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
+            delegate_cap: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
             depth,
@@ -3217,32 +3322,12 @@ fn main() -> Result<()> {
                         }
                     }
                     // The platform's delegate.v1 (the `delegate` require)
-                    // goes into the stash the same way: the model sees a
-                    // `delegate` tool — hand a saved sub-cap (a token from
-                    // save()) to a subagent it spawned, so the child holds
-                    // it durably too (schemas/delegate-v1.capnp). Dedup on
-                    // re-handshake like the notify path.
-                    if let Some(dc) = requires
-                        .take::<darude_wire::delegate_v1_capnp::delegate::Client>("delegate")
-                    {
-                        if let Some((iface_id, schema)) =
-                            darude_wire::compiled_schema_for_interface("delegate.v1")
-                        {
-                            let mut stash = stash_for_factory.borrow_mut();
-                            let entry = StashedCap {
-                                cap: dc.into_client_hook(),
-                                iface_id,
-                                label: "delegate".to_string(),
-                                schema: schema.to_vec(),
-                            };
-                            match stash
-                                .iter()
-                                .position(|s| s.iface_id == iface_id && s.label == "delegate")
-                            {
-                                Some(i) => stash[i] = entry,
-                                None => stash.push(entry),
-                            }
-                        }
+                    // is held for the subagent manager's `delegate` tool —
+                    // the model delegates a stashed tool to a subagent by
+                    // HANDLE, and the parent save()s it + hands over a
+                    // durable hold under the covers (never a raw token).
+                    if let Some(dc) = requires.take::<delegate::Client>("delegate") {
+                        *ctx_for_factory.delegate_cap.borrow_mut() = Some(dc);
                     }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
@@ -3306,44 +3391,51 @@ mod tests {
         }
     }
 
-    // A stub delegate.v1 server — the lowering path never calls it, it
-    // only introspects the compiled schema, so the impl can be empty.
-    struct StubDelegate;
-    impl darude_wire::delegate_v1_capnp::delegate::Server for StubDelegate {
+    // A stub subagent_mgr.v1 server — the lowering path only introspects
+    // the compiled schema, never calls it, so the impls can be empty.
+    struct StubMgr;
+    impl subagent_mgr::Server for StubMgr {
+        fn spawn(
+            &mut self,
+            _p: subagent_mgr::SpawnParams,
+            _r: subagent_mgr::SpawnResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
         fn delegate(
             &mut self,
-            _params: darude_wire::delegate_v1_capnp::delegate::DelegateParams,
-            _results: darude_wire::delegate_v1_capnp::delegate::DelegateResults,
+            _p: subagent_mgr::DelegateParams,
+            _r: subagent_mgr::DelegateResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
             capnp::capability::Promise::ok(())
         }
     }
 
     #[test]
-    fn delegate_cap_lowers_to_a_model_tool() {
-        // Phase 3: the delegate.v1 cap mirrored into the stash lowers to
-        // a `delegate` tool the model sees, with the delegate method
-        // exposed. Proves the require -> stash -> tool path end to end at
-        // the lowering layer (the same generic lowering `notify` uses).
-        use darude_wire::delegate_v1_capnp::delegate;
-        let client: delegate::Client = capnp_rpc::new_client(StubDelegate);
-        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("delegate.v1")
-            .expect("delegate.v1 schema is compiled into darude_wire");
+    fn subagent_mgr_lowers_spawn_and_delegate_tools() {
+        // Phase 3: the parent-side subagent manager exposes BOTH spawn and
+        // the new handle-based `delegate` to the model. Proves the method
+        // lowers into a callable tool over the same generic lowering the
+        // rest of the tool surface uses.
+        let client: subagent_mgr::Client = capnp_rpc::new_client(StubMgr);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("subagent_mgr.v1")
+            .expect("subagent_mgr.v1 schema is compiled into darude_wire");
         let sc = StashedCap {
             cap: client.into_client_hook(),
             iface_id,
-            label: "delegate".to_string(),
+            label: "subagent".to_string(),
             schema: schema.to_vec(),
         };
         let json = tools_json_from(std::iter::once(&sc));
-        let caps = json["caps"].as_array().expect("caps array");
-        let cap = caps.iter().find(|c| c["label"] == "delegate").expect("delegate cap lowered");
-        let tools = cap["tools"].as_array().expect("tools array");
-        // The delegate() method surfaces as a callable tool (name is the
-        // handle-prefixed method, e.g. `delegate_delegate`).
+        let tools = json["caps"][0]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
-            tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.ends_with("delegate"))),
-            "delegate method missing from lowered tools: {tools:?}"
+            names.iter().any(|n| n.ends_with("spawn")),
+            "spawn tool missing: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("delegate")),
+            "delegate tool missing: {names:?}"
         );
     }
 

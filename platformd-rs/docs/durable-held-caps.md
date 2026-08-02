@@ -435,20 +435,32 @@ grant's rights), and you can't hand out more than you hold.
 `delegate.v1` (`Delegate.delegate(token, recipient, rights) -> recipientToken`),
 a platform-served cap (`rpc::delegate::DelegateImpl`, vended at handshake like
 `schedule.v1`/`saver.v1`, launch-granted by `install::grant_delegate_caps`).
-An agent grain declares `requires: { delegate: { interface: delegate.v1 } }`
-and the platform lowers it into the model's tool stash (basic-chat), so the
-model gets a `delegate` tool. The returned `recipientToken` is the string the
-recipient will see keyed in its `restored` handshake map — an identifier to
-pass along, not extra authority.
+The returned `recipientToken` is the string the recipient will see keyed in its
+`restored` handshake map — an identifier to pass along, not extra authority.
+
+For agents, the token is hidden behind a **handle-based** tool. An agent grain
+declares `requires: { delegate: { interface: delegate.v1 } }`, and the chat
+grain exposes it as a `delegate` method on its per-turn subagent manager
+(`subagent_mgr.v1`). The model names a stashed **tool handle** + a recipient
+instance id (e.g. a kept subagent's `instanceId`); the parent side (`basic-chat`
+`delegate_tool`) resolves the handle, `save()`s that cap to a token — a direct
+caretaker mints one in-broker with no provider Persistent needed — and calls
+`delegate.v1` under the covers. The model never touches a raw token. This is
+delegation of a *durable* hold, distinct from `spawn`'s `tools` (a live cap
+handed to the child at birth): the child re-vends the delegated tool at its own
+handshake and keeps it across its own hibernation.
 
 Coverage: `delegate_held` broker test (mint + inherit policy + independent and
 cascade sever + authorization refusal); three `DelegateImpl` RPC tests
-(share / refuse-unheld / refuse-when-severed); a lowering test that the cap
-becomes a model tool (basic-chat); and
+(share / refuse-unheld / refuse-when-severed); a lowering test that
+`subagent_mgr.v1` exposes both `spawn` and `delegate` to the model (basic-chat);
 `delegated_cap_delivers_across_a_wake_then_severs` — the delegated cap delivers
-through a real SessionPool dial to a grain (the wake path) and then stops
-delivering once the holder's hold is severed (cascade), the full membrane path
-minus the sandbox.
+through a real SessionPool dial to a grain (the wake path) and then stops once
+the holder's hold is severed (cascade), the full membrane path minus the
+sandbox, in-process and CI-runnable; and `delegate_gvisor_smoke` — the same
+delegate → wake → sever path against a **real SIGTERM-hibernated sandboxed
+grain** (gated on `DARUDE_SMOKE_GRAIN=1` like `durable_gvisor_smoke`; accepts a
+prebuilt static-musl binary via `DARUDE_SMOKE_BIN`).
 
 ## Sizing
 

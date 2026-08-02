@@ -52,10 +52,11 @@ requires:
     interface: user-notify.v1
     rights: [notify]
   # Held-cap delegation: platform-served delegate.v1, launch-granted
-  # and self-referenced like `notify`. Lands in the tool stash, so the
-  # model gets a `delegate` tool — hand a saved sub-cap (a token from
-  # save()) to a subagent it spawned, so the child holds it durably
-  # too. See schemas/delegate-v1.capnp.
+  # and self-referenced like `notify`. Held for the subagent manager's
+  # `delegate` tool — the model hands a subagent a DURABLE hold on one
+  # of the parent's stashed tools by handle (the parent save()s it and
+  # delegates under the covers), so the child keeps the tool across its
+  # own hibernation. See schemas/delegate-v1.capnp + subagent.capnp.
   delegate:
     interface: delegate.v1
     rights: [delegate]
