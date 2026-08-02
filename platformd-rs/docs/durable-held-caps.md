@@ -393,6 +393,63 @@ the crash-without-`forget` backstops under "leak backstops"
 end-to-end (booted LLM + Outline) is the remaining validation; the RPC wiring
 is compile-verified and the restore-to-grain path is gVisor-smoked.
 
+## Held-cap delegation (`delegate.v1`)
+
+A saved cap is durable and holder-keyed, but until now only its *original*
+holder could hold it. Held-cap delegation lets a holder share a saved sub-cap
+it holds with **another grain** — primarily an agent handing one of its saved
+tool sub-caps to a subagent it spawned.
+
+A live cap can't cross into a grain you don't share a session with, and a raw
+SturdyRef token isn't authority on its own (restore is owner-scoped), so
+delegation is a platform act. `Broker::delegate_held(holder, source_token,
+recipient, rights)`:
+
+1. **authorizes** — the `(holder, source_token)` `saved_caps` row is the proof
+   the holder actually holds it;
+2. **mints the recipient its own grant** for the same sub-object, chained under
+   the holder's anchor cap (`source_token`'s `parent_cap_id`);
+3. **mints the recipient its own SturdyRef** for the same `(provider,
+   interface, objectId)`, owned by the recipient and anchored on that grant;
+4. **records `saved_caps(recipient, new_token)`** with the source's wakeup
+   policy (same sink, same tolerance).
+
+The recipient then picks the cap up through the **unchanged** per-holder
+re-vend (Mechanism 2): on its next handshake the platform enumerates *its*
+`saved_caps` and re-vends the delegated cap keyed by `new_token`, exactly like
+any saved cap it minted itself. Nothing on the re-vend/restore/wake path
+changes — a delegated cap is just a saved cap with a different holder.
+
+Because the recipient's grant chains under the holder's hold:
+
+- severing the **recipient's** grant revokes only the recipient;
+- severing the **holder's** hold (or any ancestor) cascades to it — the
+  recipient's `restore_sturdy_ref` walks the parent chain and returns `None`,
+  so a fire reports not-delivered and the row is GC'd;
+- the recipient's calls audit under the recipient's **own** row.
+
+Delegation only ever narrows: `rights` attenuates (empty inherits the source
+grant's rights), and you can't hand out more than you hold.
+
+**Surfaces.** The primitive is `Broker::delegate_held`. The grain-facing cap is
+`delegate.v1` (`Delegate.delegate(token, recipient, rights) -> recipientToken`),
+a platform-served cap (`rpc::delegate::DelegateImpl`, vended at handshake like
+`schedule.v1`/`saver.v1`, launch-granted by `install::grant_delegate_caps`).
+An agent grain declares `requires: { delegate: { interface: delegate.v1 } }`
+and the platform lowers it into the model's tool stash (basic-chat), so the
+model gets a `delegate` tool. The returned `recipientToken` is the string the
+recipient will see keyed in its `restored` handshake map — an identifier to
+pass along, not extra authority.
+
+Coverage: `delegate_held` broker test (mint + inherit policy + independent and
+cascade sever + authorization refusal); three `DelegateImpl` RPC tests
+(share / refuse-unheld / refuse-when-severed); a lowering test that the cap
+becomes a model tool (basic-chat); and
+`delegated_cap_delivers_across_a_wake_then_severs` — the delegated cap delivers
+through a real SessionPool dial to a grain (the wake path) and then stops
+delivering once the holder's hold is severed (cascade), the full membrane path
+minus the sandbox.
+
 ## Sizing
 
 - Schema: add `forget` to `persistent.capnp`.

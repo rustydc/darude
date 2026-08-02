@@ -3216,6 +3216,34 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    // The platform's delegate.v1 (the `delegate` require)
+                    // goes into the stash the same way: the model sees a
+                    // `delegate` tool — hand a saved sub-cap (a token from
+                    // save()) to a subagent it spawned, so the child holds
+                    // it durably too (schemas/delegate-v1.capnp). Dedup on
+                    // re-handshake like the notify path.
+                    if let Some(dc) = requires
+                        .take::<darude_wire::delegate_v1_capnp::delegate::Client>("delegate")
+                    {
+                        if let Some((iface_id, schema)) =
+                            darude_wire::compiled_schema_for_interface("delegate.v1")
+                        {
+                            let mut stash = stash_for_factory.borrow_mut();
+                            let entry = StashedCap {
+                                cap: dc.into_client_hook(),
+                                iface_id,
+                                label: "delegate".to_string(),
+                                schema: schema.to_vec(),
+                            };
+                            match stash
+                                .iter()
+                                .position(|s| s.iface_id == iface_id && s.label == "delegate")
+                            {
+                                Some(i) => stash[i] = entry,
+                                None => stash.push(entry),
+                            }
+                        }
+                    }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
                         subscribers: ctx_for_factory.subscribers.clone(),
@@ -3276,6 +3304,47 @@ mod tests {
             data: data.into(),
             thumb: thumb.into(),
         }
+    }
+
+    // A stub delegate.v1 server — the lowering path never calls it, it
+    // only introspects the compiled schema, so the impl can be empty.
+    struct StubDelegate;
+    impl darude_wire::delegate_v1_capnp::delegate::Server for StubDelegate {
+        fn delegate(
+            &mut self,
+            _params: darude_wire::delegate_v1_capnp::delegate::DelegateParams,
+            _results: darude_wire::delegate_v1_capnp::delegate::DelegateResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn delegate_cap_lowers_to_a_model_tool() {
+        // Phase 3: the delegate.v1 cap mirrored into the stash lowers to
+        // a `delegate` tool the model sees, with the delegate method
+        // exposed. Proves the require -> stash -> tool path end to end at
+        // the lowering layer (the same generic lowering `notify` uses).
+        use darude_wire::delegate_v1_capnp::delegate;
+        let client: delegate::Client = capnp_rpc::new_client(StubDelegate);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("delegate.v1")
+            .expect("delegate.v1 schema is compiled into darude_wire");
+        let sc = StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "delegate".to_string(),
+            schema: schema.to_vec(),
+        };
+        let json = tools_json_from(std::iter::once(&sc));
+        let caps = json["caps"].as_array().expect("caps array");
+        let cap = caps.iter().find(|c| c["label"] == "delegate").expect("delegate cap lowered");
+        let tools = cap["tools"].as_array().expect("tools array");
+        // The delegate() method surfaces as a callable tool (name is the
+        // handle-prefixed method, e.g. `delegate_delegate`).
+        assert!(
+            tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.ends_with("delegate"))),
+            "delegate method missing from lowered tools: {tools:?}"
+        );
     }
 
     #[test]
