@@ -1,0 +1,55 @@
+@0xe1c2a3b4d5e6f709;
+# self.v1 — the reflective handle a principal has on its own authority
+# (docs/self-discovery.md, "The `Self` metacap"). This is the READ half:
+# enumerate what you hold, and vend a live cap for one entry on demand.
+# (The operations half — observe/sever/spawn/attenuate — and `watch` are
+# staged later; see the migration in the doc.)
+#
+# Platform-served (like spawn/schedule/…): the cap on the wire is rooted
+# in platformd, not another grain. A grain receives it via the normal
+# `requires:` mechanism (`requires: { self: { interface: self.v1 } }`),
+# which the compatibility shim (migration step 4) eventually replaces
+# with a single bootstrap-issued Self.
+#
+# HELD, not rooted. `held()` enumerates the caps you *hold* (your shelf),
+# NOT the delegation subtree — the two are deliberately distinct
+# (docs/self-discovery.md, "Hold vs. rooted"). Sever/observe act on the
+# rooted subtree; discovery is what you can use.
+
+using Intro = import "introspectable.capnp";
+
+interface Self extends(Intro.Introspectable) {
+  # Enumerate the caps this principal holds, as cap-detail entries — the
+  # discovery walk (Broker::held_caps + the platformd interface/rights
+  # resolution). LAZY: entries carry metadata only, never a live cap, so
+  # enumerating wakes no saved provider ("restored on get, not on list").
+  held @0 () -> (entries :List(Entry));
+
+  # Vend a live cap for the entry labelled `label`. This is where a saved
+  # cap is restored (and its provider potentially woken) and a held grant
+  # is wrapped in a fresh caretaker — the cap comes back membraned, dialed
+  # under the grant's own rights, exactly as a handshake binding would.
+  # `interfaceId` + `schema` package it so the caller can lower it into an
+  # agent tool (an OpaqueCap) without compile-time knowledge of the type.
+  # `found` is false (and cap null) when no held entry carries that label.
+  get @1 (label :Text) -> (cap :Capability, interfaceId :UInt64, schema :Data, found :Bool);
+
+  # One held cap, projected. `label` names it (get() takes this back);
+  # `interface`/`interfaceId` say what it is (for dispatch + lowering);
+  # `rights` is what the grant carries; `source` distinguishes a live
+  # grant from a durable saved cap; `offerer`/`tag` are provenance.
+  struct Entry {
+    label       @0 :Text;
+    interface   @1 :Text;
+    interfaceId @2 :UInt64;
+    rights      @3 :List(Text);
+    source      @4 :Source;
+    offerer     @5 :Text;
+    tag         @6 :Text;
+  }
+
+  enum Source {
+    grant @0;   # a live broker grant (a bound/offered cap)
+    saved @1;   # a durable SturdyRef the principal holds
+  }
+}

@@ -65,6 +65,9 @@ pub mod restorable_capnp {
 pub mod self_notify_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/self_notify_v1_capnp.rs"));
 }
+pub mod self_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/self_v1_capnp.rs"));
+}
 pub mod session_capnp {
     include!(concat!(env!("OUT_DIR"), "/session_capnp.rs"));
 }
@@ -152,6 +155,8 @@ pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const SELF_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/self-notify-v1.schema.bin"));
+pub const SELF_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/self-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
@@ -211,6 +216,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
         compiled!("observer.v1", observer_v1_capnp::observer::Client, OBSERVER_V1_SCHEMA);
         compiled!("self_notify.v1", self_notify_v1_capnp::self_notify::Client, SELF_NOTIFY_V1_SCHEMA);
+        compiled!("self.v1", self_v1_capnp::self_::Client, SELF_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
@@ -276,6 +282,10 @@ const PLATFORM_SEEDED: &[&str] = &[
     // The attention channel (ping the grain owner's devices);
     // platform-served, lowered into agent tool lists.
     "user-notify.v1",
+    // The reflective self-discovery handle (docs/self-discovery.md): a
+    // grain enumerates its own held authority and vends a live cap per
+    // entry. Platform-served, so the platform must name + introspect it.
+    "self.v1",
     // The mint-a-durable-callback tool an agent grain vends to its own
     // model. It rides every agent turn as an OpaqueCap, so the dispatch
     // comes back through the membrane typed against this interface —

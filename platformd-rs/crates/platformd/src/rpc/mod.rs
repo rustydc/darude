@@ -20,6 +20,7 @@ pub mod notify;
 pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
+pub mod self_cap;
 pub mod shelf;
 pub mod spawner;
 pub mod triggers;
@@ -39,6 +40,7 @@ pub fn is_platform_synth(interface: &str) -> bool {
             | "schedule.v1"
             | "saver.v1"
             | "delegate.v1"
+            | "self.v1"
             | "deliver.v1"
             | "shelf.v1"
             | "factory.v1"

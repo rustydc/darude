@@ -177,6 +177,27 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
+                if interface == "self.v1" {
+                    use darude_wire::self_v1_capnp::self_;
+                    use capnp::capability::FromClientHook;
+                    let client: self_::Client =
+                        capnp_rpc::new_client(crate::rpc::self_cap::SelfImpl {
+                            db: self.sup.broker.db(),
+                            broker: self.sup.broker.clone(),
+                            sessions: self.sup.sessions.clone(),
+                            starter: starter.clone(),
+                            subject_id: grain_id.to_string(),
+                            principal: principal.clone(),
+                            authority_cap_id: cap.id.clone(),
+                            session_id: "platform-channel".to_string(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
                 if interface == "saver.v1" {
                     use darude_wire::saver_capnp::saver;
                     use capnp::capability::FromClientHook;

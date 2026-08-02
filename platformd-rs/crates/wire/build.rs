@@ -32,6 +32,7 @@ fn main() {
         "saver.capnp",
         "schedule-v1.capnp",
         "self-notify-v1.capnp",
+        "self-v1.capnp",
         "session.capnp",
         "shelf.capnp",
         "powerbox-request.capnp",

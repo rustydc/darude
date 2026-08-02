@@ -460,6 +460,8 @@ pub async fn launch_auto_start_grains(
         grant_user_notify_caps(broker, my_instance, grain)?;
         // Delegate caps (share a held sub-cap with another grain).
         grant_delegate_caps(broker, my_instance, grain)?;
+        // Self cap (the reflective self-discovery handle).
+        grant_self_caps(broker, my_instance, grain)?;
     }
 
     Ok(launched)
@@ -753,6 +755,41 @@ pub fn grant_delegate_caps(
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:delegate".into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant a Self cap for `requires:` entries whose interface is
+/// "self.v1" (docs/self-discovery.md, migration step 2). Self-referenced
+/// and parentless like the other platform-served caps: the object is the
+/// grain itself (its authority is its own subtree), and severing this grant
+/// only removes the grain's reflective handle — it revokes none of the caps
+/// the handle would have enumerated. Provisional wiring: the destination is
+/// a single bootstrap-issued Self (migration step 4), not a manifest opt-in.
+pub fn grant_self_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "self.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: instance_id.into(),
+            rights: vec!["read".into()],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:self".into()),
             offerer_username: None,
             offer_label: None,
             offer_interface: None,
