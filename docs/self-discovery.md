@@ -1,0 +1,263 @@
+# Self-discovery and the authority shelf
+
+**Status: design proposal, not yet implemented.** This is the design of
+record for a grain/agent/user's view of *its own authority* — how it
+discovers the caps it holds, organizes them, and administers the subtree it
+rooted. It unifies several things the platform does today in separate,
+bespoke ways: the bootstrap handshake's push of bound caps, the
+`restored`/replay-on-Ready re-push, `RebindRequires`, powerbox/offer
+delivery, the shelf projection, and the admin-only observer attach. The
+audit read-scope work (`Broker::subtree_cap_ids`, `observer_for`) already
+poured the foundation; this is what it's for.
+
+Nothing here ships yet; the last section stages the migration.
+
+## Why: one thing solved five ways
+
+A grain's relationship to its authority is currently a scatter of
+mechanisms that are all really *"this principal's authority changed,
+(re-)deliver it"*:
+
+- **Handshake push.** `SessionBootstrap.handshake(principal, requires,
+  restored) -> provides` (`schemas/session.capnp`) hands the grain its
+  bound caps as *arguments*. Authority is a fixed set pushed in per session.
+- **`restored`** re-vends durable (saved) caps at bootstrap — a second push.
+- **`RebindRequires`** (`state.rs`) evicts a grain's sessions and re-runs
+  the factory when a grant changes — a re-push on every change.
+- **Powerbox / `accept_cap`** thread offered caps in through yet another
+  channel.
+- **The shelf** projects the *user's* home from the lattice — a read view,
+  but only for users, and only in the shell.
+- **Observer attach** (the audit work) is admin-only HTTP; a grain can't
+  administer its own subtree.
+
+Every one of these is "read or react to my authority." One discoverable,
+watchable, administrable surface replaces all of them.
+
+## The foundation: two structures, not one
+
+The mistake to avoid is treating "the shelf" as a rendered view of the
+delegation lattice. There are **two different hierarchies** over the same
+caps, answering different questions, controlled by different parties:
+
+| | **Delegation lattice** | **Filing tree** |
+| --- | --- | --- |
+| Question | who granted this, who can revoke it | where do *I* keep it |
+| Edge | `parent_id` chains | filing location (shelf) |
+| Controlled by | the **granters** | the **holder** |
+| Mutable by you | **no** — you can't re-file authority out from under the granter who can revoke it | **yes** — arrange freely |
+| Drives | transitive sever, audit scope, metacap targets | discovery, the shelf, navigation |
+| Walk | `subtree_cap_ids` (parent-descendants) | roots-first navigation |
+
+They are orthogonal and meet in exactly one place: **the delegation lattice
+is the source of truth for a cap's *existence*, so a cap that gets revoked
+vanishes from wherever it's filed.** Filing organizes real holdings; it can
+never conjure, alias, or outlive one.
+
+### Hold vs. rooted (get this precise)
+
+A third relation — *who holds* a cap (`subject`) — selects *whose* shelf you
+are looking at, and it does **not** coincide with the delegation subtree:
+
+- **Held** (`subject = you`): what you can *use*. This is your shelf.
+- **Rooted** (descendants of your root in the delegation lattice): authority
+  you *granted*, whose exercise you can audit and whose caps you can sever.
+
+These overlap but differ, and the difference is load-bearing:
+
+- *Held ∩ rooted* — caps you own and use.
+- *Held − rooted* — a cap **shared to you**: you hold it, but it's chained
+  under the *sharer's* grant, so **they** revoke and audit it, not you. You
+  can drop it; you can't sever it.
+- *Rooted − held* — a cap you **delegated onward**: you rooted it (it's in
+  your subtree, you can sever it), but a delegate is the holder.
+
+So a cap Alice shares to Bob shows on **Bob's shelf** (he holds it) but in
+**Alice's audit scope** (she rooted it) — Alice lent Bob her authority and
+sees what he did with it; Bob's own subtree is unaffected. The shelf shows
+*held*; the metacap's sever/observe act on *rooted*. This falls straight out
+of the rooting rule (a share is "chained under the sharer's own cap").
+
+## The one walk, rooted per principal
+
+Discovery is a single function: *enumerate the caps a principal holds,
+organized by its filing tree.* What differs is only the root:
+
+| Principal | Discovery root | Sees |
+| --- | --- | --- |
+| **User** (console / shelf) | their (parentless) root | their held caps |
+| **Agent** | its root (parented under its owner) | the agent's held caps |
+| **Embodied grain** | *the agent's root*, via acts-as | the agent's drawer |
+| **Normal grain** | itself | its own bound + offered caps |
+
+The sharp point: **acts-as re-roots the walk.** Embodiment isn't a separate
+delivery path — it's "discover as the agent." An embodied grain sees the
+agent's holdings because its discovery root *is* the agent
+(`X-Darude-Acts-As`, resolved live per request today). One function, a
+root-resolution step, no `embodied`-vs-`normal` branch.
+
+**Saved persistent caps merge in.** A principal's durable SturdyRefs (the
+current `restored` list, `saved_caps`) appear in the same enumeration as
+*restorable* entries — filtered to the live ones (a saved token whose grant
+was severed doesn't appear), and **restored on `get`, not on list** (so
+enumerating doesn't wake every saved provider). This retires `restored` as a
+handshake argument: "caps I saved" is just another source the walk merges.
+
+## The shelf is the filing tree
+
+The shelf is **your roots, navigated** — not a flat projection of everything
+you transitively hold. Your main shelf shows top-level holdings; you descend
+into sub-shelves and agents to find the rest. Moving a cap into a sub-shelf
+genuinely relocates it: it leaves the main shelf and is reached only by
+opening that shelf. This is coherent precisely *because* filing changes
+location, not delegation — a single-location move that would be dangerous if
+it re-parented for revocation is safe when it only re-files.
+
+### Three entry kinds
+
+- **Leaf cap** — a grain/tool you use. Rendered as a leaf, though it still
+  *has* a walkable authority for management.
+- **Sub-principal** — an agent (or embodied body). Expands to *its* shelf
+  (the walk re-rooted at it). Recursive.
+- **Container** — either a **folder** (pure organization you own) or a
+  **nested `shelf.v1` cap** (someone else's shelf you hold a cap into).
+  Both expand; they mean different things on deletion (below).
+
+Structurally every principal has a walkable subtree, but entries are
+*rendered by role*: tools as leaves, agents and folders as expandable. Don't
+force-expand a leaf tool into its plumbing.
+
+### The three decisions filing forces
+
+1. **Revoke-while-filed.** A granter severs a cap you'd filed deep in a
+   folder → it just vanishes from that folder. The delegation lattice is the
+   source of truth for existence; a revoked cap is swept from its filing.
+2. **Delete a folder — cascade or spill?** It depends on ownership, and this
+   is not one operation. For caps you **rooted** (owned grains), the folder
+   can *be* their delegation parent, so deleting it deletes them (real
+   "trash the folder"). For caps **shared to you**, the folder is
+   location-only, so deleting it **spills them back to root** — you don't own
+   their lifetime and must not revoke them.
+3. **One location per cap.** Filing is single-location by construction. The
+   same grain in two folders means **two grants** (two cap rows — the
+   hardlink), not a second filing. No free aliasing.
+
+### Agents have two faces
+
+An agent entry is both *a drawer* (open it → its shelf, to see and prune
+exactly what it can do, drill into a sub-agent) and *an actor* (a persona
+you chat with, that runs a loop, that can be embodied). The shelf view is
+**one projection** of the agent — its authority — not the whole of it.
+"An agent is a shelf" is true structurally and misleading if taken to mean
+the agent is *only* its caps.
+
+## The `Self` metacap
+
+Bootstrap hands a grain **one cap: `Self`** — the reflective handle on its
+own authority. It has a **read half** (discovery) and an **operations half**
+(the metacap from the prior design):
+
+- `held()` / `get(label)` — navigate the filing tree; `get` restores saved
+  caps and re-roots into sub-principals.
+- `watch()` — a `trigger.v1` that fires on any authority change (a cap
+  offered, shared, severed), so the holder re-enumerates.
+- `observe(target, observer, capture, gate)` — attach an observer
+  (docs/audit.md) to a cap you rooted.
+- `sever(target)`, `tag(target, …)`, `spawn(package, …)`,
+  `attenuateAndDelegate(target, rights, to)` — the reflective operations.
+
+**Targeting reuses what exists.** A grain names a target by passing the cap
+it holds; the platform recovers its broker id with
+`hook.darude_caretaker_id()` — the exact move `spawner.rs:439` already makes
+for spawn-passed caps — then checks the id is in the caller's *rooted*
+subtree (`subtree_cap_ids`) before acting. `observe` then calls the same
+`mint_sturdy_ref` + `set_observer_config` the admin attach already uses. The
+machinery is built; `Self` is the grain-facing front door onto it.
+
+**Not a god-cap.** The operations are attenuable by a rights vocabulary
+(`[spawn, sever, observe, manage, delegate]`) — a `Self` with `rights:
+[spawn, observe]` can't sever — and every operation is scoped to what the
+walk returns: **you administer only authority you rooted, never outside your
+own subtree.** That scoping is the whole safety story, and it's the same
+`subtree_cap_ids` check throughout.
+
+**In / out.** In: reflective ops over your subtree (spawn, sever, observe,
+tag, attenuate-and-delegate) + discovery. Out: anything that reaches
+*outside* your subtree — sharing to arbitrary users, acts-as binding,
+node-wide admin — those stay owner/admin. Also out: interface-specific
+metering (token budgets live in `llm.chat.v1` results, so they're a
+specialized observer, not a generic metacap op — see docs/audit.md).
+
+## The handshake rethink
+
+Once a grain can *enumerate* its authority, it doesn't need it *pushed*. The
+factory stops being `handshake(requires, restored) -> provides` and becomes:
+bootstrap yields `Self`; the grain **pulls** its caps (`held`) and **watches**
+for changes. `provides` stays declared (the platform must know what a grain
+serves). What this retires:
+
+- `Required` handshake args → `held()` / `get()`.
+- `restored` re-vend → discovery merges saved caps, restored on `get`.
+- `RebindRequires` (evict + re-handshake on every grant change) → a `watch`
+  fire.
+- `accept_cap` / powerbox delivery → offered caps simply appear in `held`.
+
+Manifest `requires:` stays as **declared intent** — the launch dialog and
+review still need "what this grain wants" up front. Discovery *delivers*
+them; the manifest still *declares* them. And per-session rights filtering
+(today a handshake argument) becomes a **filter on the query**.
+
+## Migration
+
+Do not rewrite the handshake first — that would migrate ~25 grains to
+validate an unproven model. Sequence it so each step stands alone:
+
+1. **Generalize the walk.** `subtree_cap_ids` → a cap-*detail* enumeration
+   (interface, label, rights, provenance), rooted per principal, rights-
+   filtered, saved-caps merged. This is needed for `observe` regardless.
+2. **`Self` read** — `held()` / `get()` / `watch()` on that walk, plus the
+   subtree-authorization targeting.
+3. **Prove it on the agent.** The agent is already doing *ad-hoc* discovery
+   — it lowers held caps to LLM tools, stashes subagent caps, receives
+   auto-offers and powerbox offers through separate channels. Make its tool
+   set "enumerate `Self`, lower, re-enumerate on `watch`." The hardest
+   consumer validates the model.
+4. **Compatibility shim.** Keep `handshake(requires) -> provides` answered
+   *over* discovery internally, so existing grains don't change.
+5. **Retire the push paths** — `RebindRequires`, `restored`, bespoke offer
+   delivery — only once nothing depends on them.
+
+The handshake rethink is the destination; discovery-on-the-agent is how you
+reach it without a big-bang substrate rewrite.
+
+## What already exists (the foundation is poured)
+
+- `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
+- `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
+  attach machinery `Self.observe` reuses.
+- `hook.darude_caretaker_id()` at `spawner.rs:439` — the cap-id recovery
+  `Self`'s targeting needs, already used by spawn.
+- `shelf.v1` / `factory.v1`, the existing shelf — the user-facing precedent
+  this generalizes to every principal.
+- acts-as (`X-Darude-Acts-As`) — the re-rooting rule for embodiment.
+
+## Honest caveats and open questions
+
+- **Held vs. rooted must stay distinct in the code.** Discovery queries
+  *held* (`subject`); sever/observe/audit act on *rooted* (subtree). Prior
+  design notes fuzzed these; the implementation must not.
+- **Delete-folder semantics** (cascade vs. spill) branch on per-entry
+  ownership. Getting this wrong either orphans authority or silently revokes
+  a share you don't own.
+- **Deep / cyclic hierarchies.** Agents owning agents can nest deep; render
+  lazily (don't walk a sub-principal until expanded). Cycles are bounded by
+  the same guard `is_severed`/`subtree_cap_ids` already carry.
+- **Per-session rights as a query filter.** Moving rights filtering from a
+  handshake argument into a discovery filter is a real change to how a
+  grain's *provides* are computed per principal+rights.
+- **Watch semantics.** Reuse the coalesced `trigger.v1` delivery; a busy
+  authority (many rapid shares/severs) should coalesce to one re-enumerate.
+- **This is a proposal.** None of `Self`, the generalized walk, the
+  filing-tree store, or the discovery handshake exists yet. The audit
+  read-scope walk and the observer attach machinery do, and they are the
+  proof the shape is buildable.
