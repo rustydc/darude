@@ -91,6 +91,88 @@ pub struct SavedCapRow {
     pub created_at: i64,
 }
 
+/// Where a discovered cap came from — the two sources the discovery walk
+/// merges (docs/self-discovery.md, "The one walk"). Both are things the
+/// principal *holds*; they differ only in how they're stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapSource {
+    /// A live broker grant (the `capabilities` table). `cap_id` is the row id.
+    Grant,
+    /// A durable saved cap — a SturdyRef the principal holds, re-vended at
+    /// its handshake (docs/durable-held-caps.md). `token` identifies it;
+    /// restored on `get`, not on list, so enumerating wakes no provider.
+    Saved,
+}
+
+/// One row of the discovery walk: the cap-*detail* projection over the two
+/// structures (docs/self-discovery.md, "Generalize the walk"). This is the
+/// pure, broker-known view — interface as stored on the row, rights parsed,
+/// provenance carried. The platformd discovery layer resolves a
+/// requires-bound cap's interface from the holder's manifest and applies
+/// rights-filtering (with the platform-synth exemption); the broker stays
+/// policy-free.
+///
+/// NOTE — held, not rooted. `held_caps` enumerates what a principal
+/// *holds* (`subject`); it is deliberately NOT the delegation subtree
+/// (`subtree_cap_ids`), which drives sever/observe/audit. Keeping these
+/// distinct is load-bearing (docs/self-discovery.md, "Hold vs. rooted").
+#[derive(Debug, Clone)]
+pub struct CapDetail {
+    pub source: CapSource,
+    /// The broker grant id (`Grant`), or the anchoring grant of a saved
+    /// cap (`Saved`, from the SturdyRef's `parent_cap_id`; empty if none).
+    pub cap_id: String,
+    /// The durable token — set only for `Saved` entries.
+    pub token: Option<String>,
+    /// The provider grain this cap points at.
+    pub object_id: String,
+    /// The interface, when the row already knows it: `offer_interface` for
+    /// an offered grant, the SturdyRef's interface for a saved cap. `None`
+    /// for a requires-bound grant whose interface lives in the holder's
+    /// manifest — the platformd discovery layer fills that in.
+    pub interface: Option<String>,
+    /// The requires-slot name, when the grant fills one (naming + the
+    /// manifest interface lookup the platformd layer does).
+    pub logical: Option<String>,
+    /// A display label for the shelf: the offer label when set, else the
+    /// logical name, else the creation tag.
+    pub label: Option<String>,
+    /// The rights the grant carries (parsed from `rights_json`). Empty for a
+    /// saved cap (the token's authority is its parent grant's).
+    pub rights: Vec<String>,
+    /// Provenance: who offered it (powerbox), its delegation parent, and the
+    /// creation tag (`cluster-wire` / `powerbox:spawn` / `platform:*` / …).
+    pub offerer_username: Option<String>,
+    pub parent_id: Option<String>,
+    pub display_tag: Option<String>,
+}
+
+impl CapDetail {
+    /// Project a live grant row into the detail view.
+    fn from_grant(row: &CapabilityRow) -> Self {
+        let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+        let label = row
+            .offer_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row.logical.clone())
+            .or_else(|| row.display_tag.clone());
+        CapDetail {
+            source: CapSource::Grant,
+            cap_id: row.id.clone(),
+            token: None,
+            object_id: row.object_id.clone(),
+            interface: row.offer_interface.clone().filter(|s| !s.is_empty()),
+            logical: row.logical.clone(),
+            label,
+            rights,
+            offerer_username: row.offerer_username.clone(),
+            parent_id: row.parent_id.clone(),
+            display_tag: row.display_tag.clone(),
+        }
+    }
+}
+
 /// What `route_saved_cap_fire` tells the caller to do after coalescing a fire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FireAction {
@@ -1534,6 +1616,80 @@ impl Broker {
         })
     }
 
+    /// The discovery walk (docs/self-discovery.md, "Generalize the walk"):
+    /// enumerate the caps a principal *holds*, as cap-detail rows, merging
+    /// both sources — live grants and durable saved caps. This is the
+    /// broker-pure half; the platformd discovery layer resolves
+    /// requires-bound interfaces from the manifest and applies rights
+    /// filtering on top.
+    ///
+    /// Held, NOT rooted: this is `subject = subject_id`, the principal's own
+    /// holdings — the shelf. It is deliberately distinct from the delegation
+    /// subtree (`rooted_caps`/`subtree_cap_ids`), which drives
+    /// sever/observe/audit (docs/self-discovery.md, "Hold vs. rooted").
+    ///
+    /// Saved caps are LIVE-filtered: a token whose parent grant was severed
+    /// (its privileged restore returns `None`) is dropped, so a revoked cap
+    /// vanishes from the walk exactly as it vanishes from its filings. The
+    /// merge does NOT restore the provider — it reads the SturdyRef row only
+    /// (interface, provider, anchor), honouring "restored on get, not list".
+    pub fn held_caps(&self, subject_id: &str) -> Result<Vec<CapDetail>> {
+        let mut out: Vec<CapDetail> =
+            self.list_capabilities_for_subject(subject_id)?
+                .iter()
+                .map(CapDetail::from_grant)
+                .collect();
+        // Merge the principal's durable saved caps, live ones only.
+        for saved in self.list_saved_caps(subject_id)? {
+            let Some(row) = self.restore_sturdy_ref_privileged(&saved.token)? else {
+                // Severed/forgotten — not a live holding; skip (and it can be
+                // GC'd elsewhere, as the handshake re-vend already does).
+                continue;
+            };
+            out.push(CapDetail {
+                source: CapSource::Saved,
+                cap_id: row.parent_cap_id.clone().unwrap_or_default(),
+                token: Some(saved.token.clone()),
+                object_id: row.provider_id.clone(),
+                interface: Some(row.interface.clone()),
+                logical: None,
+                // No offer label on a saved cap; fall back to the interface as
+                // the shelf name until the filing layer names it (step 2+).
+                label: Some(row.interface.clone()),
+                rights: Vec::new(),
+                offerer_username: None,
+                parent_id: row.parent_cap_id.clone(),
+                display_tag: Some("saved".into()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The cap-detail projection over a principal's *rooted* subtree — the
+    /// delegation descendants of `root_id` (`subtree_cap_ids`), the authority
+    /// it granted. This is the targeting/observe view (docs/self-discovery.md,
+    /// "The `Self` metacap"): what a grain may sever/observe, all of it inside
+    /// its own subtree. Unlike `held_caps`, these span many subjects (every
+    /// delegate) and carry no saved-cap merge — a subtree is pure delegation.
+    /// The root itself is included (subtree_cap_ids is inclusive); callers
+    /// that want strictly-delegated caps can drop `cap_id == root_id`.
+    pub fn rooted_caps(&self, root_id: &str) -> Result<Vec<CapDetail>> {
+        let ids = self.subtree_cap_ids(root_id);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            // subtree_cap_ids walks the parent map, which sever does NOT
+            // prune, so filter revoked/transitively-severed caps here — a
+            // discovery view is of authority you can still act on.
+            if self.is_severed(&id) {
+                continue;
+            }
+            if let Some(row) = self.get_capability(&id)? {
+                out.push(CapDetail::from_grant(&row));
+            }
+        }
+        Ok(out)
+    }
+
     /// Mint a SturdyRef token for (provider_id, interface) on behalf
     /// of `owner_subject`. The `parent_cap_id` is the broker grant
     /// that authorized this save — restore walks the parent chain to
@@ -2754,6 +2910,147 @@ mod tests {
             b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
             "grain-b does not hold grain-c's token"
         );
+    }
+
+    #[test]
+    fn held_caps_projects_detail_and_merges_live_saved() {
+        // The discovery walk: a subject's held grants + its live saved caps,
+        // with detail (rights, label, interface, provenance), and severed
+        // saved caps dropped.
+        let b = fresh();
+        // A grant with full provenance: offered, labeled, rights, interface.
+        let g = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "backend".into(),
+                rights: vec!["read".into(), "write".into()],
+                parent_id: None,
+                logical: Some("repos".into()),
+                display_tag: None,
+                offerer_username: Some("alice".into()),
+                offer_label: Some("my-repo".into()),
+                offer_interface: Some("forgejo.v1".into()),
+            })
+            .unwrap();
+        // Two saved caps the subject holds: one live, one about-to-be-severed.
+        let anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let live_tok = b
+            .mint_sturdy_ref("provider", "trigger.v1", Some("o1"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &live_tok, "immediate", None).unwrap();
+        let dead_anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider2".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let dead_tok = b
+            .mint_sturdy_ref("provider2", "trigger.v1", Some("o2"), "me", Some(&dead_anchor))
+            .unwrap();
+        b.record_saved_cap("me", &dead_tok, "immediate", None).unwrap();
+        b.sever(&dead_anchor, "test").unwrap();
+
+        let held = b.held_caps("me").unwrap();
+        // The offered grant, projected with detail.
+        let repo = held.iter().find(|c| c.cap_id == g).expect("grant present");
+        assert_eq!(repo.source, CapSource::Grant);
+        assert_eq!(repo.interface.as_deref(), Some("forgejo.v1"));
+        assert_eq!(repo.label.as_deref(), Some("my-repo"));
+        assert_eq!(repo.rights, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(repo.offerer_username.as_deref(), Some("alice"));
+        assert_eq!(repo.object_id, "backend");
+        // The live saved cap merged in; the severed one did NOT.
+        let saved: Vec<_> = held.iter().filter(|c| c.source == CapSource::Saved).collect();
+        assert_eq!(saved.len(), 1, "only the live saved cap should merge");
+        assert_eq!(saved[0].token.as_deref(), Some(live_tok.as_str()));
+        assert_eq!(saved[0].interface.as_deref(), Some("trigger.v1"));
+        assert_eq!(saved[0].object_id, "provider");
+    }
+
+    #[test]
+    fn held_is_not_rooted() {
+        // Held (subject) and rooted (subtree) are different sets. A cap I
+        // delegated onward is in MY rooted subtree but on the DELEGATE's
+        // shelf, not mine; a cap shared to me is on my shelf but rooted by
+        // the sharer.
+        let b = fresh();
+        // My own root grant.
+        let my_root = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // I delegate it onward to a subagent (chained under my root).
+        let delegated = b
+            .grant_capability(&GrantParams {
+                subject_id: "subagent".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: Some(my_root.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+
+        let my_held: Vec<_> = b.held_caps("me").unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(my_held.contains(&my_root), "my root is on my shelf");
+        assert!(!my_held.contains(&delegated), "a cap I delegated onward is NOT on my shelf");
+
+        // But the delegated cap IS in my rooted subtree (I can sever it).
+        let my_rooted: Vec<_> =
+            b.rooted_caps(&my_root).unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(my_rooted.contains(&my_root), "root is in its own subtree");
+        assert!(my_rooted.contains(&delegated), "a cap I rooted is in my subtree");
+        // And it's on the delegate's shelf.
+        let sub_held: Vec<_> =
+            b.held_caps("subagent").unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert_eq!(sub_held, vec![delegated.clone()], "the delegate holds it");
+    }
+
+    #[test]
+    fn rooted_caps_filters_severed_descendants() {
+        // rooted_caps walks the subtree but drops severed caps (sever does
+        // not prune the parent map, so the walk must filter).
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root));
+        let grandchild = grant(&b, Some(&child));
+        // Sever the middle: child + grandchild go, root stays.
+        b.sever(&child, "test").unwrap();
+        let ids: Vec<_> = b.rooted_caps(&root).unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(ids.contains(&root));
+        assert!(!ids.contains(&child), "severed cap dropped");
+        assert!(!ids.contains(&grandchild), "transitively-severed cap dropped");
     }
 
     #[test]

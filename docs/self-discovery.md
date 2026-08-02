@@ -238,9 +238,16 @@ them; the manifest still *declares* them. And per-session rights filtering
 Do not rewrite the handshake first — that would migrate ~25 grains to
 validate an unproven model. Sequence it so each step stands alone:
 
-1. **Generalize the walk.** `subtree_cap_ids` → a cap-*detail* enumeration
-   (interface, label, rights, provenance), rooted per principal, rights-
-   filtered, saved-caps merged. This is needed for `observe` regardless.
+1. **Generalize the walk.** ✅ *Built.* `subtree_cap_ids` → a cap-*detail*
+   enumeration (interface, label, rights, provenance), rooted per principal,
+   rights-filtered, saved-caps merged. Two layers, held vs. rooted kept
+   distinct: the broker walk (`Broker::held_caps(subject)` — grants + live
+   saved-cap merge, projected to `CapDetail`; `Broker::rooted_caps(root)` —
+   the subtree view for observe/sever targeting, severed caps filtered) and
+   the platformd policy layer (`rpc::discovery::enumerate_held` — resolves a
+   requires-bound cap's interface from the holder's manifest and applies the
+   rights filter with the platform-synth exemption). Provisional: the
+   per-session rights-filter semantics (an open question below).
 2. **`Self` read** — `held()` / `get()` / `watch()` on that walk, plus the
    subtree-authorization targeting.
 3. **Prove it on the agent.** The agent is already doing *ad-hoc* discovery
@@ -258,6 +265,11 @@ reach it without a big-bang substrate rewrite.
 
 ## What already exists (the foundation is poured)
 
+- **The generalized walk (migration step 1).** `Broker::held_caps(subject)`
+  (the shelf: held grants + live saved-cap merge) and `Broker::rooted_caps(root)`
+  (the subtree: observe/sever targets), both projected to `CapDetail`; plus
+  `rpc::discovery::enumerate_held` (manifest interface resolution + rights
+  filter). This is what `Self`'s read half (step 2) calls.
 - `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
 - `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
   attach machinery `Self.observe` reuses.
