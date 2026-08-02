@@ -22,6 +22,7 @@ fn main() {
         "cap-echo-v1.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
+        "delegate-v1.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "observer-v1.capnp",

@@ -458,6 +458,8 @@ pub async fn launch_auto_start_grains(
         grant_powerbox_caps(broker, my_instance, grain)?;
         // User-notify caps (the attention channel: ping the owner).
         grant_user_notify_caps(broker, my_instance, grain)?;
+        // Delegate caps (share a held sub-cap with another grain).
+        grant_delegate_caps(broker, my_instance, grain)?;
     }
 
     Ok(launched)
@@ -715,6 +717,42 @@ pub fn grant_user_notify_caps(
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:notify".into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant Delegate caps for `requires:` entries whose interface is
+/// "delegate.v1". Same shape as grant_powerbox_caps: platform-vended,
+/// self-referenced, parentless — so a grain's ability to hand out its
+/// held sub-caps is severable on its own (revoke = it can delegate no
+/// more) without touching the delegations it already made (those chain
+/// under the holder's hold on each source cap, not under this grant).
+/// Canonically declared by an agent grain that shares saved tool
+/// sub-caps with the subagents it spawns.
+pub fn grant_delegate_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        let Requirement::Interface { interface, .. } = req else {
+            continue;
+        };
+        if interface != "delegate.v1" {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: instance_id.into(),
+            rights: vec!["delegate".into()],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:delegate".into()),
             offerer_username: None,
             offer_label: None,
             offer_interface: None,

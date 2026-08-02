@@ -26,6 +26,9 @@ pub mod change_listener_capnp {
 pub mod code_exec_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
 }
+pub mod delegate_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/delegate_v1_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
@@ -113,6 +116,8 @@ pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
+pub const DELEGATE_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/delegate-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
@@ -196,6 +201,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
+        compiled!("delegate.v1", delegate_v1_capnp::delegate::Client, DELEGATE_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
@@ -243,6 +249,9 @@ const PLATFORM_SEEDED: &[&str] = &[
     "saver.v1",
     "deliver.v1",
     "schedule.v1",
+    // Held-cap delegation: a platform-served cap a grain uses to share a
+    // saved sub-cap it holds with another grain (docs/durable-held-caps.md).
+    "delegate.v1",
     "text_writer.v1",
     "trigger.v1",
     // The observation-is-a-capability primitive (docs/audit.md): an

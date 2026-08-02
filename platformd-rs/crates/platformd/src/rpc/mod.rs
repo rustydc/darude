@@ -11,6 +11,7 @@
 // so they run on the same current-thread tokio runtime.
 
 pub mod console;
+pub mod delegate;
 pub mod generic_caretaker;
 pub mod lazy_provider;
 pub mod offer;
@@ -36,6 +37,7 @@ pub fn is_platform_synth(interface: &str) -> bool {
         "spawn.v1"
             | "schedule.v1"
             | "saver.v1"
+            | "delegate.v1"
             | "deliver.v1"
             | "shelf.v1"
             | "factory.v1"

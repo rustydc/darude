@@ -161,6 +161,22 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
+                if interface == "delegate.v1" {
+                    use darude_wire::delegate_v1_capnp::delegate;
+                    use capnp::capability::FromClientHook;
+                    let client: delegate::Client =
+                        capnp_rpc::new_client(crate::rpc::delegate::DelegateImpl {
+                            broker: self.sup.broker.clone(),
+                            holder_instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
                 if interface == "saver.v1" {
                     use darude_wire::saver_capnp::saver;
                     use capnp::capability::FromClientHook;
