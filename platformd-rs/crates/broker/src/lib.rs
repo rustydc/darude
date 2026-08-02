@@ -1716,6 +1716,69 @@ impl Broker {
         })
     }
 
+    /// Delegate a saved sub-cap that `holder` holds (identified by the durable
+    /// `source_token` it got from `save()`) to `recipient`. The recipient gets
+    /// its OWN grant + sturdy_ref for the SAME sub-object + a `saved_caps` row,
+    /// so the unchanged per-holder re-vend delivers it on the recipient's next
+    /// handshake and severing the holder's hold cascades (the mechanics the
+    /// `delegated_saved_sub_cap_revends_to_recipient_and_cascades` spike
+    /// proved). The recipient's grant is *independently* severable — severing
+    /// it revokes only the recipient; severing the holder's anchor revokes
+    /// everyone downstream. Returns `(recipient_grant_id, recipient_token)`.
+    ///
+    /// Only saved (`Persistent`) sub-caps are delegable this way — a
+    /// session-scoped captured cap has no token to pass. Errors if `holder`
+    /// doesn't actually hold `source_token`, if the source ref is gone, or if
+    /// it has no anchor cap to chain the recipient's revocation under.
+    pub fn delegate_held(
+        &self,
+        holder: &str,
+        source_token: &str,
+        recipient: &str,
+        rights: &[String],
+    ) -> Result<(String, String)> {
+        // Authorization: the holder must actually hold this token. The
+        // (holder, token) saved_caps row is the proof, and its policy is the
+        // sub-object's wakeup tolerance — inherited, since it's the same sink.
+        let src = self
+            .list_saved_caps(holder)?
+            .into_iter()
+            .find(|r| r.token == source_token)
+            .ok_or_else(|| anyhow::anyhow!("delegate_held: {holder} does not hold this token"))?;
+        // The sub-object identity + the holder's own anchor cap.
+        let row = self
+            .lookup_sturdy_ref(source_token)?
+            .ok_or_else(|| anyhow::anyhow!("delegate_held: source ref is gone"))?;
+        let anchor = row.parent_cap_id.clone().ok_or_else(|| {
+            anyhow::anyhow!("delegate_held: source ref has no anchor cap to chain under")
+        })?;
+        // The recipient's own grant, chained under the holder's anchor so a
+        // sever of the holder's hold cascades — yet severable on its own.
+        let grant = self.grant_capability(&GrantParams {
+            subject_id: recipient.into(),
+            object_id: row.provider_id.clone(),
+            rights: rights.to_vec(),
+            parent_id: Some(anchor),
+            logical: None,
+            display_tag: None,
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: Some(row.interface.clone()),
+        })?;
+        // The recipient's own token for the SAME sub-object, anchored on its
+        // grant (so restore's is_severed(parent) check cascades correctly) and
+        // owned by the recipient (so it can restore it).
+        let token = self.mint_sturdy_ref(
+            &row.provider_id,
+            &row.interface,
+            row.object_id.as_deref(),
+            recipient,
+            Some(&grant),
+        )?;
+        self.record_saved_cap(recipient, &token, &src.policy_kind, src.policy_interval_ms)?;
+        Ok((grant, token))
+    }
+
     /// The durable caps a holder holds — re-vended at its handshake.
     pub fn list_saved_caps(&self, holder: &str) -> Result<Vec<SavedCapRow>> {
         self.db.with(|c| -> Result<Vec<SavedCapRow>> {
@@ -2621,6 +2684,75 @@ mod tests {
         assert!(
             b.restore_sturdy_ref(&a_token, "grain-a").unwrap().is_none(),
             "A's own saved cap dies too"
+        );
+    }
+
+    #[test]
+    fn delegate_held_mints_recipient_grant_and_authorizes() {
+        // Phase 0: the delegate_held method drives what the spike did by hand.
+        let b = fresh();
+        let mk = |subject: &str, parent: Option<&str>| {
+            b.grant_capability(&GrantParams {
+                subject_id: subject.into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: parent.map(|s| s.to_string()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap()
+        };
+        // A holds a saved sub-cap (with a non-default wakeup policy).
+        let a_cap = mk("grain-a", None);
+        let a_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
+            .unwrap();
+        b.record_saved_cap("grain-a", &a_token, "debounce", Some(500)).unwrap();
+
+        // Delegate to B via the method.
+        let (b_grant, b_token) = b
+            .delegate_held("grain-a", &a_token, "grain-b", &["read".into()])
+            .unwrap();
+
+        // Recipient re-vend pickup, same sub-object, inherited policy.
+        let bs = b.list_saved_caps("grain-b").unwrap();
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].token, b_token);
+        assert_eq!(bs[0].policy_kind, "debounce", "policy inherited from the source");
+        let rb = b.restore_sturdy_ref_privileged(&b_token).unwrap().unwrap();
+        assert_eq!(rb.provider_id, "provider");
+        assert_eq!(rb.interface, "foo.v1");
+        assert_eq!(rb.object_id.as_deref(), Some("obj-1"));
+
+        // Independently severable: severing B's grant revokes only B.
+        // (Sever a fresh delegation to check this without disturbing the rest.)
+        let (b2_grant, b2_token) = b
+            .delegate_held("grain-a", &a_token, "grain-b2", &[])
+            .unwrap();
+        b.sever(&b2_grant, "test").unwrap();
+        assert!(b.restore_sturdy_ref(&b2_token, "grain-b2").unwrap().is_none());
+        assert!(
+            b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_some(),
+            "severing one recipient must not touch another"
+        );
+
+        // Cascade: severing A's hold revokes every delegate.
+        b.sever(&a_cap, "test").unwrap();
+        assert!(b.is_severed(&b_grant));
+        assert!(b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_none());
+
+        // Authorization: a grain that doesn't hold the token can't delegate it.
+        let c_cap = mk("grain-c", None);
+        let c_token = b
+            .mint_sturdy_ref("provider", "bar.v1", Some("o"), "grain-c", Some(&c_cap))
+            .unwrap();
+        b.record_saved_cap("grain-c", &c_token, "immediate", None).unwrap();
+        assert!(
+            b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
+            "grain-b does not hold grain-c's token"
         );
     }
 
