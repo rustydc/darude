@@ -2550,6 +2550,81 @@ mod tests {
     }
 
     #[test]
+    fn delegated_saved_sub_cap_revends_to_recipient_and_cascades() {
+        // Phase-2 spike (docs/self-discovery.md, "sharing a held cap"):
+        // delegating a saved sub-cap from holder A to recipient B is a pure
+        // recombination of existing broker methods — the re-vend
+        // (list_saved_caps by holder) and restore (token-keyed) paths need no
+        // change. This proves the delegation data model: B is re-vended the
+        // SAME sub-object, and severing A's hold cascades to B.
+        let b = fresh();
+
+        // A holds a captured sub-cap: A's grant + a sturdy_ref for the
+        // sub-object (host provider + object_id recreate key), chained under
+        // A's cap, recorded in A's saved_caps. (The shape handle_captured_save
+        // produces.)
+        let mk = |subject: &str, parent: Option<&str>| {
+            b.grant_capability(&GrantParams {
+                subject_id: subject.into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: parent.map(|s| s.to_string()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap()
+        };
+        let a_cap = mk("grain-a", None);
+        let a_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
+            .unwrap();
+        b.record_saved_cap("grain-a", &a_token, "immediate", None).unwrap();
+
+        // Delegate to B: B gets its OWN grant (chained under A's cap) and its
+        // OWN sturdy_ref for the SAME sub-object, recorded under holder=B.
+        let b_grant = mk("grain-b", Some(&a_cap));
+        let b_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-b", Some(&b_grant))
+            .unwrap();
+        b.record_saved_cap("grain-b", &b_token, "immediate", None).unwrap();
+
+        // (1) B's wake re-vend keys on holder — list_saved_caps(B) sees it, so
+        //     the unchanged resolver delivers it to B on handshake.
+        let bs = b.list_saved_caps("grain-b").unwrap();
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].token, b_token);
+
+        // (2) B re-derives the SAME sub-object as A (provider, interface,
+        //     object_id) — restore is token-keyed and holder-agnostic.
+        let ra = b.restore_sturdy_ref_privileged(&a_token).unwrap().unwrap();
+        let rb = b.restore_sturdy_ref_privileged(&b_token).unwrap().unwrap();
+        assert_eq!(rb.provider_id, "provider");
+        assert_eq!(rb.interface, "foo.v1");
+        assert_eq!(rb.object_id, ra.object_id, "same recreate key → same sub-object");
+
+        // (3) While A's hold is live, B restores its OWN token fine (owner
+        //     check passes — the ref was minted with owner_subject = grain-b).
+        assert!(b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_some());
+
+        // (4) Sever A's hold → cascades to B: B's grant is severed (chained
+        //     under A), and B's token stops restoring because restore checks
+        //     is_severed(parent). B can't outlive the authority A lent it.
+        b.sever(&a_cap, "test").unwrap();
+        assert!(b.is_severed(&b_grant), "sever of A cascades to B's grant");
+        assert!(
+            b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_none(),
+            "B's delegated saved cap dies with A's hold"
+        );
+        assert!(
+            b.restore_sturdy_ref(&a_token, "grain-a").unwrap().is_none(),
+            "A's own saved cap dies too"
+        );
+    }
+
+    #[test]
     fn saved_caps_record_list_pending_and_forget() {
         let b = fresh();
         b.record_saved_cap("source", "tokA", "piggyback", None).unwrap();
