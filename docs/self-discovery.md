@@ -60,12 +60,18 @@ single-location tree:
 
 - **Filing is multi-location.** The same grain in two shelves is *one cap
   with two membership edges*, not two grants. "Move" is remove-from-A +
-  add-to-B; "also-file" (an alias/tag) keeps it in both. The root shelf is
-  the navigation entry point (top-level: unfiled caps + top-level shelves),
-  *not* a flat projection of everything you transitively hold.
-- **Deleting a folder never revokes.** Folder-delete is a *filing* op — it
-  drops membership edges; the caps survive (still held, still in their other
-  shelves or at root). *Severing* is the separate *delegation* op that
+  add-to-B; "also-file" (an alias/tag) keeps it in both.
+- **Root is derived, not stored.** The root shelf is *not* an "unfiled
+  bucket" you maintain, nor a flat projection of everything you transitively
+  hold. It is exactly **the caps you hold that have no filing-parent** —
+  `held − filed`. So filing a cap anywhere removes it from root
+  automatically (it now has a parent in your tree); a newly-offered cap lands
+  at root automatically (it has none); and deleting a shelf re-surfaces its
+  now-orphaned members at root automatically (they lose their only edge).
+  There is no stored root and no "spill" operation — just the projection.
+- **Deleting a folder never revokes.** Folder-delete only drops membership
+  edges; by the projection, orphaned caps re-surface at root and everything
+  else survives untouched. *Severing* is the separate *delegation* op that
   actually revokes. They only look entangled if filing and delegation are
   conflated.
 
@@ -121,13 +127,15 @@ handshake argument: "caps I saved" is just another source the walk merges.
 ## The shelf is the filing graph
 
 The shelf is **your roots, navigated** — not a flat projection of everything
-you transitively hold. Your main shelf shows top-level holdings (unfiled
-caps + top-level shelves); you descend into sub-shelves and agents to find
-the rest. Filing a cap into a shelf adds a membership; *moving* it
-(remove-from-root + add-to-shelf) is one gesture, but a cap can equally be
-filed in several shelves at once. This is all coherent because filing is
-holder-controlled organization that changes *membership*, never delegation:
-the granter's power to revoke is untouched no matter where you file.
+you transitively hold. Root is derived: it's the caps you hold with no
+filing-parent (`held − filed`), so it behaves as an inbox — new caps appear
+there, and filing one anywhere removes it. From root you descend into
+sub-shelves and agents to find the rest. Filing a cap adds a membership edge;
+*moving* it is just remove-then-add, and a cap can be filed in several
+shelves at once. This is all coherent because filing is holder-controlled
+organization that changes *membership*, never delegation: the granter's power
+to revoke is untouched no matter where you file — and because root is the
+projection of the unfiled, it never needs its own bookkeeping.
 
 ### Three entry kinds
 
@@ -152,10 +160,10 @@ tree, the operations stay cleanly separated:
   vanishes from *all* its filings at once. The delegation lattice is the
   source of truth for existence.
 - **Delete a folder = unfile, never revoke.** Dropping a folder removes its
-  membership edges; the caps survive (still held, still in their other
-  shelves or at root). Revoking is the *separate* sever op on the delegation
-  lattice. No ownership-dependent cascade puzzle — the two are different
-  structures.
+  membership edges; caps left with no edge re-surface at root by the
+  projection, everything else is untouched, and nothing is revoked. Revoking
+  is the *separate* sever op on the delegation lattice. No ownership-dependent
+  cascade puzzle — the two are different structures.
 - **Multi-location, not hardlinks.** The same grain in two shelves is *one
   cap with two membership edges*, not two grants. Aliasing is free; it costs
   no extra delegation.
