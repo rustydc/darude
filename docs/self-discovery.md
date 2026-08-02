@@ -37,13 +37,13 @@ watchable, administrable surface replaces all of them.
 ## The foundation: two structures, not one
 
 The mistake to avoid is treating "the shelf" as a rendered view of the
-delegation lattice. There are **two different hierarchies** over the same
-caps, answering different questions, controlled by different parties:
+delegation lattice. There are **two different structures** over the same
+caps — and they differ in *shape*, not just in edge:
 
-| | **Delegation lattice** | **Filing tree** |
+| | **Delegation lattice** | **Filing** |
 | --- | --- | --- |
 | Question | who granted this, who can revoke it | where do *I* keep it |
-| Edge | `parent_id` chains | filing location (shelf) |
+| Shape | **single-parent tree** — one granter per cap (`parent_id`), because "who revokes" must be unambiguous | **many-to-many membership** — a cap belongs to zero, one, or many shelves; shelves nest and can be multi-membered |
 | Controlled by | the **granters** | the **holder** |
 | Mutable by you | **no** — you can't re-file authority out from under the granter who can revoke it | **yes** — arrange freely |
 | Drives | transitive sever, audit scope, metacap targets | discovery, the shelf, navigation |
@@ -51,8 +51,23 @@ caps, answering different questions, controlled by different parties:
 
 They are orthogonal and meet in exactly one place: **the delegation lattice
 is the source of truth for a cap's *existence*, so a cap that gets revoked
-vanishes from wherever it's filed.** Filing organizes real holdings; it can
-never conjure, alias, or outlive one.
+vanishes from all its filings at once.** Filing organizes real holdings; it
+can never conjure or outlive one, but it *can* place one in several shelves.
+
+Two consequences of the shape difference are worth stating up front, because
+they dissolve puzzles that only appear if you (wrongly) make filing a
+single-location tree:
+
+- **Filing is multi-location.** The same grain in two shelves is *one cap
+  with two membership edges*, not two grants. "Move" is remove-from-A +
+  add-to-B; "also-file" (an alias/tag) keeps it in both. The root shelf is
+  the navigation entry point (top-level: unfiled caps + top-level shelves),
+  *not* a flat projection of everything you transitively hold.
+- **Deleting a folder never revokes.** Folder-delete is a *filing* op — it
+  drops membership edges; the caps survive (still held, still in their other
+  shelves or at root). *Severing* is the separate *delegation* op that
+  actually revokes. They only look entangled if filing and delegation are
+  conflated.
 
 ### Hold vs. rooted (get this precise)
 
@@ -81,7 +96,7 @@ of the rooting rule (a share is "chained under the sharer's own cap").
 ## The one walk, rooted per principal
 
 Discovery is a single function: *enumerate the caps a principal holds,
-organized by its filing tree.* What differs is only the root:
+organized by its filing.* What differs is only the root:
 
 | Principal | Discovery root | Sees |
 | --- | --- | --- |
@@ -103,15 +118,16 @@ was severed doesn't appear), and **restored on `get`, not on list** (so
 enumerating doesn't wake every saved provider). This retires `restored` as a
 handshake argument: "caps I saved" is just another source the walk merges.
 
-## The shelf is the filing tree
+## The shelf is the filing graph
 
 The shelf is **your roots, navigated** — not a flat projection of everything
-you transitively hold. Your main shelf shows top-level holdings; you descend
-into sub-shelves and agents to find the rest. Moving a cap into a sub-shelf
-genuinely relocates it: it leaves the main shelf and is reached only by
-opening that shelf. This is coherent precisely *because* filing changes
-location, not delegation — a single-location move that would be dangerous if
-it re-parented for revocation is safe when it only re-files.
+you transitively hold. Your main shelf shows top-level holdings (unfiled
+caps + top-level shelves); you descend into sub-shelves and agents to find
+the rest. Filing a cap into a shelf adds a membership; *moving* it
+(remove-from-root + add-to-shelf) is one gesture, but a cap can equally be
+filed in several shelves at once. This is all coherent because filing is
+holder-controlled organization that changes *membership*, never delegation:
+the granter's power to revoke is untouched no matter where you file.
 
 ### Three entry kinds
 
@@ -121,26 +137,28 @@ it re-parented for revocation is safe when it only re-files.
   (the walk re-rooted at it). Recursive.
 - **Container** — either a **folder** (pure organization you own) or a
   **nested `shelf.v1` cap** (someone else's shelf you hold a cap into).
-  Both expand; they mean different things on deletion (below).
+  Both expand.
 
 Structurally every principal has a walkable subtree, but entries are
 *rendered by role*: tools as leaves, agents and folders as expandable. Don't
 force-expand a leaf tool into its plumbing.
 
-### The three decisions filing forces
+### What filing does and doesn't do
 
-1. **Revoke-while-filed.** A granter severs a cap you'd filed deep in a
-   folder → it just vanishes from that folder. The delegation lattice is the
-   source of truth for existence; a revoked cap is swept from its filing.
-2. **Delete a folder — cascade or spill?** It depends on ownership, and this
-   is not one operation. For caps you **rooted** (owned grains), the folder
-   can *be* their delegation parent, so deleting it deletes them (real
-   "trash the folder"). For caps **shared to you**, the folder is
-   location-only, so deleting it **spills them back to root** — you don't own
-   their lifetime and must not revoke them.
-3. **One location per cap.** Filing is single-location by construction. The
-   same grain in two folders means **two grants** (two cap rows — the
-   hardlink), not a second filing. No free aliasing.
+Because filing is many-to-many membership and delegation is a single-parent
+tree, the operations stay cleanly separated:
+
+- **Revoke-while-filed.** A granter severs a cap you'd filed anywhere → it
+  vanishes from *all* its filings at once. The delegation lattice is the
+  source of truth for existence.
+- **Delete a folder = unfile, never revoke.** Dropping a folder removes its
+  membership edges; the caps survive (still held, still in their other
+  shelves or at root). Revoking is the *separate* sever op on the delegation
+  lattice. No ownership-dependent cascade puzzle — the two are different
+  structures.
+- **Multi-location, not hardlinks.** The same grain in two shelves is *one
+  cap with two membership edges*, not two grants. Aliasing is free; it costs
+  no extra delegation.
 
 ### Agents have two faces
 
@@ -157,7 +175,7 @@ Bootstrap hands a grain **one cap: `Self`** — the reflective handle on its
 own authority. It has a **read half** (discovery) and an **operations half**
 (the metacap from the prior design):
 
-- `held()` / `get(label)` — navigate the filing tree; `get` restores saved
+- `held()` / `get(label)` — navigate the filing graph; `get` restores saved
   caps and re-roots into sub-principals.
 - `watch()` — a `trigger.v1` that fires on any authority change (a cap
   offered, shared, severed), so the holder re-enumerates.
@@ -246,9 +264,11 @@ reach it without a big-bang substrate rewrite.
 - **Held vs. rooted must stay distinct in the code.** Discovery queries
   *held* (`subject`); sever/observe/audit act on *rooted* (subtree). Prior
   design notes fuzzed these; the implementation must not.
-- **Delete-folder semantics** (cascade vs. spill) branch on per-entry
-  ownership. Getting this wrong either orphans authority or silently revokes
-  a share you don't own.
+- **Keep folder-delete and sever separate.** Deleting a folder must only
+  drop membership edges; if the code ever lets a folder-delete revoke a cap
+  (because the folder happened to be an owned cap's delegation parent), it
+  silently revokes authority a filing op should never touch. Filing and
+  delegation are different structures — the implementation must not fuse them.
 - **Deep / cyclic hierarchies.** Agents owning agents can nest deep; render
   lazily (don't walk a sub-principal until expanded). Cycles are bounded by
   the same guard `is_severed`/`subtree_cap_ids` already carry.
