@@ -314,7 +314,19 @@ validate an unproven model. Sequence it so each step stands alone:
      through this. Its sole effect is refreshing a *connected* grain's
      pushed `requires` set. Retireable once grains re-pull requires via
      `Self.held()`/`watch()` instead of consuming `ctx.requires` at
-     handshake. Smallest blast radius of the three.
+     handshake. Smallest blast radius of the three. **In progress:**
+     basic-chat's `RefreshTrigger` now re-pulls its *vendable* requires
+     slots reactively on a `Self.watch` fire — `llm` (a grant leaf) and
+     `delegate` (a platform-synth cap, made vendable through Self via
+     `SelfImpl::vend_synth`) — through the generic
+     `AppCtx::cap_from_self_by_slot`. The remaining blockers before the
+     push arm can go: (a) the *heavy* platform-synth managers (spawner,
+     notify, shelf, user-notify, self, powerbox_request) still can't be
+     built by `SelfImpl` — they need supervisor context (data_dir, push,
+     cmd_tx, scope) the handle doesn't carry, so they stay requires-only;
+     (b) the *initial* binding still comes from `ctx.requires` at handshake,
+     not a pull. Until both close, `RebindRequires` stays live as the
+     fallback for the slots the pull can't yet cover.
    - **`restored` re-vend** — **14 bridge grains** (outline/forgejo/wave/
      memos/miniflux/mealie/grist/nodered/hedgedoc/rustpad/silverbullet/ha/
      github/workspace) re-arm their durable poll-and-fire watches from
@@ -352,7 +364,12 @@ reach it without a big-bang substrate rewrite.
 - **The `Self` read half (migration step 2).** `self.v1` /
   `rpc::self_cap::SelfImpl` — `held()` + `get(label)`, vended per-session and
   sever-anchored. The agent (basic-chat) sources leaf tools through it
-  (`AppCtx::lower_self_tools`, step 3).
+  (`AppCtx::lower_self_tools`, step 3). `held()`/`get()` vend a live-but-lazy
+  cap per entry: a grant → caretaker over its provider, a saved cap →
+  caretaker over a restore-backed provider, and a *simple* platform-synth cap
+  (delegate/schedule/saver/deliver) → the same impl the requires resolver
+  builds, via `SelfImpl::vend_synth`. Heavy synth caps that need supervisor
+  context stay requires-only (`get()` → `found=false`).
 - `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
 - `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
   attach machinery `Self.observe` reuses.
