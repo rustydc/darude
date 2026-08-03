@@ -665,6 +665,59 @@ impl AppCtx {
         Self::lower_self_tools(&sc, &stashed).await
     }
 
+    /// Re-pull the `llm` requires binding from Self and update `self.llm`
+    /// (migration step 5, RebindRequires — docs/self-discovery.md). Fired on
+    /// a `Self.watch` authority-change poke, so a severed/rebound backend is
+    /// picked up reactively instead of only via the platform's evict +
+    /// re-handshake (which stays live as the fallback). Only CLEARS the
+    /// binding when the slot is positively absent (severed); a transient
+    /// discovery error leaves the current binding untouched.
+    async fn refresh_requires(&self) {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return;
+        };
+        // Ok(Some) refresh / Ok(None) drop; Err(()) is transient — keep the
+        // current binding rather than clearing on a discovery hiccup.
+        if let Ok(next) = Self::llm_from_self(&sc).await {
+            *self.llm.borrow_mut() = next;
+        }
+    }
+
+    /// Pull the `llm` requires binding out of Self by SLOT (its `logical`,
+    /// since a wired binding's label is the sibling id, not the slot).
+    /// `Ok(Some)` = refreshed cap; `Ok(None)` = the slot is no longer held
+    /// (drop it); `Err(())` = a transient discovery failure (leave as-is).
+    /// An associated fn so it's testable against a stub Self.
+    async fn llm_from_self(sc: &self_::Client) -> Result<Option<llm_chat_v1::Client>, ()> {
+        // Find the llm slot's label (owned, so the response reader isn't held
+        // across the get() await below).
+        let label: Option<String> = {
+            let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
+            let entries = resp.get().map_err(|_| ())?.get_entries().map_err(|_| ())?;
+            let mut lbl = None;
+            for e in entries.iter() {
+                let logical = e.get_logical().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+                if logical == "llm" {
+                    lbl = e.get_label().ok().and_then(|t| t.to_str().ok()).map(String::from);
+                    break;
+                }
+            }
+            lbl
+        };
+        let Some(label) = label else {
+            return Ok(None); // slot absent — the binding was severed
+        };
+        let mut req = sc.get_request();
+        req.get().set_label(label.as_str());
+        let got = req.send().promise.await.map_err(|_| ())?;
+        let r = got.get().map_err(|_| ())?;
+        if !r.get_found() {
+            return Ok(None);
+        }
+        let cap: llm_chat_v1::Client = r.get_cap().get_as_capability().map_err(|_| ())?;
+        Ok(Some(cap))
+    }
+
     /// "Enumerate Self, lower" (docs/self-discovery.md step 3): walk
     /// `sc.held()` and vend + lower each leaf-tool grant not already in
     /// `stashed`. An associated fn (no `&self`) so it's testable against a
@@ -1254,6 +1307,29 @@ fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: 
 /// AcceptCap server. Each accept() call pushes one StashedCap onto
 /// the shared stash. The chat's send-message handler reads the
 /// stash on every turn and forwards it as the agent() tools list.
+/// The `Self.watch` callback (migration step 5, RebindRequires): fired on an
+/// authority change, it re-pulls the grain's `llm` requires binding from Self
+/// (AppCtx::refresh_requires) instead of waiting for the platform to evict +
+/// re-handshake. A live cap the grain hands to `Self.watch`; empty Persistent
+/// (it is never saved — the platform fires it directly while connected).
+struct RefreshTrigger {
+    app: AppCtx,
+}
+impl darude_wire::persistent_capnp::persistent::Server for RefreshTrigger {}
+impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTrigger {
+    fn trigger(
+        &mut self,
+        _: darude_wire::trigger_v1_capnp::trigger::TriggerParams,
+        _: darude_wire::trigger_v1_capnp::trigger::TriggerResults,
+    ) -> Promise<(), capnp::Error> {
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            app.refresh_requires().await;
+            Ok(())
+        })
+    }
+}
+
 struct AcceptCapImpl {
     stash: Rc<RefCell<Vec<StashedCap>>>,
     /// Live SSE subscribers — every stash change is pushed to all
@@ -3450,7 +3526,23 @@ fn main() -> Result<()> {
                     // The reflective self-discovery handle, held for the
                     // per-turn "enumerate Self, lower" tool sourcing.
                     if let Some(sc) = requires.take::<self_::Client>("self") {
-                        *ctx_for_factory.self_cap.borrow_mut() = Some(sc);
+                        *ctx_for_factory.self_cap.borrow_mut() = Some(sc.clone());
+                        // Subscribe to authority changes so a severed/rebound
+                        // `llm` backend is re-pulled reactively (migration
+                        // step 5): the platform fires RefreshTrigger, which
+                        // re-pulls the binding via Self. RebindRequires stays
+                        // live as the fallback. Registered per platform
+                        // handshake (self-healing: a stale watch's callback
+                        // dies with its session and deregisters). Best-effort.
+                        let cb: darude_wire::trigger_v1_capnp::trigger::Client =
+                            capnp_rpc::new_client(RefreshTrigger {
+                                app: ctx_for_factory.clone(),
+                            });
+                        let mut wreq = sc.watch_request();
+                        wreq.get().set_cb(cb);
+                        if let Err(e) = wreq.send().promise.await {
+                            tracing::warn!("self.watch register: {e}");
+                        }
                     }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
@@ -3607,6 +3699,80 @@ mod tests {
             assert!(
                 AppCtx::lower_self_tools(&client, &stashed).await.is_empty(),
                 "an already-stashed tool is not re-sourced from Self"
+            );
+        });
+    }
+
+    // A stub self.v1 that presents an `llm` requires binding by slot.
+    struct StubSelfLlm {
+        has_llm: bool,
+    }
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelfLlm {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+    impl self_::Server for StubSelfLlm {
+        fn held(
+            &mut self,
+            _: self_::HeldParams,
+            mut results: self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            // The llm binding is labelled by the wired sibling id ("backend"),
+            // findable only by its `logical` slot. When has_llm is false the
+            // slot is absent (a tool takes its place), modelling a sever.
+            let mut list = results.get().init_entries(1);
+            let mut e = list.reborrow().get(0);
+            if self.has_llm {
+                e.set_label("backend");
+                e.set_logical("llm");
+                e.set_interface("llm.chat.v1");
+            } else {
+                e.set_label("fetch");
+                e.set_logical("");
+                e.set_interface("web.fetch.v1");
+            }
+            e.set_source(self_::Source::Grant);
+            capnp::capability::Promise::ok(())
+        }
+        fn get(
+            &mut self,
+            params: self_::GetParams,
+            mut results: self_::GetResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::capability::FromClientHook;
+            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let mut r = results.get();
+            if label == "backend" {
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                r.set_found(true);
+                r.init_cap().set_as_capability(cap.into_client_hook());
+            } else {
+                r.set_found(false);
+            }
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn llm_from_self_repulls_by_slot_and_drops_when_absent() {
+        // Step 5: re-pull the llm requires binding from Self by its `logical`
+        // slot (not label). Present -> Ok(Some); severed/absent -> Ok(None).
+        run(async {
+            let has: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: true });
+            assert!(
+                matches!(AppCtx::llm_from_self(&has).await, Ok(Some(_))),
+                "llm slot present -> the binding is re-pulled"
+            );
+            let gone: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: false });
+            assert!(
+                matches!(AppCtx::llm_from_self(&gone).await, Ok(None)),
+                "llm slot absent -> the binding is dropped (not left stale)"
             );
         });
     }

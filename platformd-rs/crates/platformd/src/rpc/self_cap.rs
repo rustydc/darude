@@ -146,6 +146,7 @@ impl self_::Server for SelfImpl {
             });
             ent.set_offerer(c.offerer_username.as_deref().unwrap_or(""));
             ent.set_tag(c.display_tag.as_deref().unwrap_or(""));
+            ent.set_logical(c.logical.as_deref().unwrap_or(""));
         }
         Promise::ok(())
     }
@@ -461,6 +462,14 @@ mod tests {
             assert_eq!(by_label["spawner"].0, "spawn.v1");
             // The saved cap is labelled by its interface today.
             assert_eq!(by_label["trigger.v1"].1, self_::Source::Saved);
+            // The requires SLOT is exposed so a grain can re-pull by slot.
+            let spawner_logical = entries
+                .iter()
+                .find(|e| e.get_label().unwrap().to_str().unwrap() == "spawner")
+                .and_then(|e| e.get_logical().ok())
+                .and_then(|t| t.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(spawner_logical, "spawner", "held() exposes the requires slot");
 
             // get() vends a live cap for the offered tool (lazily — no dial).
             let mut req = client.get_request();

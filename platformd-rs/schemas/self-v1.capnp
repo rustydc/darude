@@ -79,6 +79,12 @@ interface Self extends(Intro.Introspectable) {
     source      @4 :Source;
     offerer     @5 :Text;
     tag         @6 :Text;
+    # The requires SLOT this grant fills, when it fills one (empty for an
+    # offered/stashed cap). A grain re-pulls a backend binding by slot —
+    # get(label) of the entry whose `logical` is its slot — so it can
+    # refresh (or drop) a requires binding on a `watch` fire instead of
+    # waiting for the platform to evict + re-handshake it.
+    logical     @7 :Text;
   }
 
   enum Source {
