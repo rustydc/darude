@@ -260,9 +260,19 @@ validate an unproven model. Sequence it so each step stands alone:
    so a dead callback (grain gone) tears the watch down with no listener
    leak. A LIVE watch (connected sessions), not a durable wake — a
    hibernated holder isn't woken (that needs a durable callback, a later
-   step). Deferred: the operations half (observe/sever/spawn/attenuate) +
-   its subtree-authorization targeting, and vending platform-synth caps via
-   `get()`.
+   step). The operations half is landing incrementally (next item);
+   vending platform-synth caps via `get()` stays deferred.
+2a. **`Self` operations half** — ✅ *`sever` + `observe` built.* Both take a
+   `target` by passing the cap the caller holds; `SelfImpl::target_cap_id`
+   recovers the broker id (`spawner::caretaker_row_id`, the spawn move) and
+   checks it is in the caller's rooted subtree (`Broker::is_rooted_by` — the
+   union of `subtree_cap_ids` over the caller's held caps). Each op is
+   attenuated by the Self grant's rights (`sever` / `observe`), which the
+   manifest declares and `grant_self_caps` mints, so a Self minted without a
+   right can't perform that op. `observe` reuses the admin attach verbatim
+   (validate `observer.v1`, `mint_sturdy_ref` chained under the target grant,
+   `set_observer_config`). Deferred: `tag` / `spawn` (redundant with
+   `spawn.v1`) / `attenuateAndDelegate`.
 3. **Prove it on the agent.** ✅ *Built (additive).* basic-chat holds a
    `Self` cap and, each turn, enumerates `held()` and lowers any leaf-tool
    grant not already in the stash (`AppCtx::lower_self_tools`) — so a cap it

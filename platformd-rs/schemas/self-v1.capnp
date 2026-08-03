@@ -18,6 +18,7 @@
 
 using Intro = import "introspectable.capnp";
 using Trigger = import "trigger-v1.capnp";
+using Observer = import "observer-v1.capnp";
 
 interface Self extends(Intro.Introspectable) {
   # Enumerate the caps this principal holds, as cap-detail entries — the
@@ -44,6 +45,27 @@ interface Self extends(Intro.Introspectable) {
   # step); a grain that re-enumerates each turn doesn't need it. The fire
   # carries no payload — it's a "re-enumerate" poke, not a diff.
   watch @2 (cb :Trigger.Trigger) -> ();
+
+  # -- The operations half (docs/self-discovery.md, "The Self metacap") --
+  #
+  # Reflective ops over the caller's ROOTED subtree — the authority it
+  # granted. Each names its `target` by passing the cap the caller holds;
+  # the platform recovers the broker id (the same move spawn uses for
+  # spawn-passed caps) and checks it is in the caller's rooted subtree
+  # before acting — you administer only authority you rooted, never
+  # outside your own subtree. Attenuable: each op needs the matching right
+  # on the Self grant (`sever` / `observe`), so a Self minted without a
+  # right can't perform that op.
+
+  # Revoke `target` (and its whole subtree, transitively). Needs `sever`.
+  sever @3 (target :Capability) -> ();
+
+  # Attach `observer` to `target` (docs/audit.md): every call through the
+  # target grant fires the observer, with optional content `capture` and a
+  # pre-call `gate` veto. The observation is chained under the target grant,
+  # so severing the grant tears it down too. Needs `observe`.
+  observe @4 (target :Capability, observer :Observer.Observer,
+              capture :Bool, gate :Bool) -> ();
 
   # One held cap, projected. `label` names it (get() takes this back);
   # `interface`/`interfaceId` say what it is (for dispatch + lowering);

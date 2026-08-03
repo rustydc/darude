@@ -777,16 +777,20 @@ pub fn grant_self_caps(
 ) -> Result<()> {
     use crate::manifest::Requirement;
     for (logical, req) in &grain.requires {
-        let Requirement::Interface { interface, .. } = req else {
+        let Requirement::Interface { interface, rights, .. } = req else {
             continue;
         };
         if interface != "self.v1" {
             continue;
         }
+        // The manifest-declared rights ARE the Self vocabulary — `read`
+        // for discovery, plus any of `sever`/`observe`/… for the ops half.
+        // Attenuation stays visible at install/launch like every require.
+        let rights = if rights.is_empty() { vec!["read".into()] } else { rights.clone() };
         broker.grant_capability(&darude_broker::GrantParams {
             subject_id: instance_id.into(),
             object_id: instance_id.into(),
-            rights: vec!["read".into()],
+            rights,
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:self".into()),

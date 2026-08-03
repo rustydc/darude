@@ -1720,6 +1720,21 @@ impl Broker {
         Ok(out)
     }
 
+    /// Is `target_cap_id` within `subject`'s ROOTED authority — rooted under
+    /// (or equal to) some cap `subject` holds? This is the authorization
+    /// gate for the `Self` operations half (docs/self-discovery.md): a grain
+    /// may sever/observe only authority it *rooted*, never outside its own
+    /// subtree. The union of `subtree_cap_ids` over the subject's held caps
+    /// is exactly "authority I granted (transitively), plus my own caps".
+    pub fn is_rooted_by(&self, subject: &str, target_cap_id: &str) -> Result<bool> {
+        for cap in self.list_capabilities_for_subject(subject)? {
+            if self.subtree_cap_ids(&cap.id).contains(target_cap_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Mint a SturdyRef token for (provider_id, interface) on behalf
     /// of `owner_subject`. The `parent_cap_id` is the broker grant
     /// that authorized this save — restore walks the parent chain to
@@ -2964,6 +2979,57 @@ mod tests {
             b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
             "grain-b does not hold grain-c's token"
         );
+    }
+
+    #[test]
+    fn is_rooted_by_covers_own_and_delegated_but_not_others() {
+        let b = fresh();
+        // "me" holds a root and delegates a child onward to a subagent.
+        let my_root = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let delegated = b
+            .grant_capability(&GrantParams {
+                subject_id: "subagent".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: Some(my_root.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // Someone else's cap, unrelated to me.
+        let other = b
+            .grant_capability(&GrantParams {
+                subject_id: "other".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        assert!(b.is_rooted_by("me", &my_root).unwrap(), "my own cap");
+        assert!(b.is_rooted_by("me", &delegated).unwrap(), "a cap I delegated onward");
+        assert!(!b.is_rooted_by("me", &other).unwrap(), "someone else's cap is out of scope");
+        // The delegate does NOT root my cap (rooting is downward only).
+        assert!(!b.is_rooted_by("subagent", &my_root).unwrap());
     }
 
     #[test]

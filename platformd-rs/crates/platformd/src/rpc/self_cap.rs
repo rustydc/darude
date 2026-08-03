@@ -24,7 +24,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_broker::{Broker, CapSource, Db};
 
@@ -49,6 +49,10 @@ pub struct SelfImpl {
     /// Broker row anchoring sever for this handle.
     pub authority_cap_id: String,
     pub session_id: String,
+    /// The rights vocabulary this Self grant carries (from its rights_json):
+    /// `sever` / `observe` / … gate the matching operation. Empty = a
+    /// read-only Self (discovery works; no operations).
+    pub rights: Vec<String>,
 }
 
 impl SelfImpl {
@@ -60,6 +64,42 @@ impl SelfImpl {
             )));
         }
         Ok(())
+    }
+
+    /// Gate an operation on the Self grant carrying its right (attenuation:
+    /// "a Self without `sever` can't sever" — docs/self-discovery.md).
+    fn require_right(&self, right: &str) -> Result<(), capnp::Error> {
+        if self.rights.iter().any(|r| r == right) {
+            Ok(())
+        } else {
+            Err(capnp::Error::failed(format!(
+                "self: this handle lacks the `{right}` right"
+            )))
+        }
+    }
+
+    /// Recover the broker cap id behind a caller-passed cap and verify it is
+    /// in the caller's ROOTED subtree — the shared targeting + authorization
+    /// gate for every operation (docs/self-discovery.md). A raw (non-membrane)
+    /// cap, or one outside the caller's subtree, is refused.
+    fn target_cap_id(
+        &self,
+        hook: &dyn capnp::private::capability::ClientHook,
+    ) -> Result<String, capnp::Error> {
+        let cap_id = super::spawner::caretaker_row_id(hook).ok_or_else(|| {
+            capnp::Error::failed("self: target is not a platform caretaker".into())
+        })?;
+        let rooted = self
+            .broker
+            .is_rooted_by(&self.subject_id, &cap_id)
+            .map_err(|e| capnp::Error::failed(format!("self: rooted check: {e}")))?;
+        if !rooted {
+            return Err(capnp::Error::failed(format!(
+                "self: {cap_id} is not in your rooted subtree — you can only act on \
+                 authority you granted"
+            )));
+        }
+        Ok(cap_id)
     }
 }
 
@@ -248,6 +288,88 @@ impl self_::Server for SelfImpl {
         });
         Promise::ok(())
     }
+
+    fn sever(
+        &mut self,
+        params: self_::SeverParams,
+        _results: self_::SeverResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        pry!(self.require_right("sever"));
+        let target: self_::Client =
+            pry!(pry!(params.get()).get_target().get_as_capability());
+        let hook = FromClientHook::into_client_hook(target);
+        let cap_id = pry!(self.target_cap_id(&*hook));
+        pry!(self
+            .broker
+            .sever(&cap_id, "self.sever")
+            .map_err(|e| capnp::Error::failed(format!("self.sever: {e}"))));
+        Promise::ok(())
+    }
+
+    fn observe(
+        &mut self,
+        params: self_::ObserveParams,
+        _results: self_::ObserveResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        pry!(self.require_right("observe"));
+        let p = pry!(params.get());
+        let capture = p.get_capture();
+        let gate = p.get_gate();
+        // The target grant to observe (must be in my rooted subtree).
+        let target: self_::Client = pry!(p.get_target().get_as_capability());
+        let target_hook = FromClientHook::into_client_hook(target);
+        let target_cap_id = pry!(self.target_cap_id(&*target_hook));
+        // The observer grain, recovered from the passed observer cap.
+        let observer = pry!(p.get_observer());
+        let observer_hook = FromClientHook::into_client_hook(observer);
+        let Some(observer_cap_id) = super::spawner::caretaker_row_id(&*observer_hook) else {
+            return Promise::err(capnp::Error::failed(
+                "self.observe: observer is not a platform caretaker".into(),
+            ));
+        };
+        let observer_instance = match self.broker.get_capability(&observer_cap_id) {
+            Ok(Some(row)) => row.object_id,
+            _ => {
+                return Promise::err(capnp::Error::failed(
+                    "self.observe: observer cap row is gone".into(),
+                ))
+            }
+        };
+
+        let broker = self.broker.clone();
+        let sessions = self.sessions.clone();
+        let starter = self.starter.clone();
+        Promise::from_future(async move {
+            // Validate the observer actually exports observer.v1 before
+            // minting a token that couldn't restore (the admin attach's rule).
+            let session = sessions
+                .get_or_open_platform(&observer_instance, &starter)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("self.observe: open observer: {e}")))?;
+            if session.get("observer.v1").is_none() {
+                return Err(capnp::Error::failed(format!(
+                    "self.observe: {observer_instance} does not export observer.v1"
+                )));
+            }
+            // A durable ref chained under the target grant, so severing the
+            // grant severs the observation too — then wire it on the grant.
+            let token = broker
+                .mint_sturdy_ref(
+                    &observer_instance,
+                    "observer.v1",
+                    None,
+                    &observer_instance,
+                    Some(&target_cap_id),
+                )
+                .map_err(|e| capnp::Error::failed(format!("self.observe: mint: {e}")))?;
+            broker
+                .set_observer_config(&target_cap_id, &token, capture, gate)
+                .map_err(|e| capnp::Error::failed(format!("self.observe: config: {e}")))?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +409,10 @@ mod tests {
     }
 
     fn self_impl(b: &Arc<Broker>, subject: &str, auth: &str) -> SelfImpl {
+        self_impl_rights(b, subject, auth, &[])
+    }
+
+    fn self_impl_rights(b: &Arc<Broker>, subject: &str, auth: &str, rights: &[&str]) -> SelfImpl {
         let data_dir = std::env::temp_dir().join(format!("selftest-{}", uuid::Uuid::new_v4()));
         SelfImpl {
             db: b.db(),
@@ -297,6 +423,7 @@ mod tests {
             principal: PrincipalKey::anonymous(),
             authority_cap_id: auth.into(),
             session_id: "test".into(),
+            rights: rights.iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -402,6 +529,94 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(hits.get() >= 1, "watch cb should have been poked on the grant");
+        });
+    }
+
+    // Build a real caretaker hook for `cap_id` so caretaker_row_id recovers
+    // it — the way a grain names an op target by passing a cap it holds.
+    fn caretaker_for(si: &SelfImpl, cap_id: &str, interface: &str) -> Box<dyn capnp::private::capability::ClientHook> {
+        let row = si.broker.get_capability(cap_id).unwrap().unwrap();
+        let provider = LazyProvider::direct(
+            row.object_id.clone(),
+            interface.to_string(),
+            si.starter.clone(),
+            si.sessions.clone(),
+            PrincipalKey::anonymous(),
+            vec![],
+        );
+        mint_caretaker(&si.broker, &row, interface, &si.subject_id, "test", provider).unwrap()
+    }
+
+    #[test]
+    fn sever_revokes_a_rooted_cap_and_gates_on_right_and_subtree() {
+        run(async {
+            let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            // "me" holds a root and delegates a child onward.
+            let my_root = mk(&b, "me", "me", vec![], None, None, None, None);
+            let delegated = b
+                .grant_capability(&GrantParams {
+                    subject_id: "sub".into(),
+                    object_id: "toolgrain".into(),
+                    rights: vec![],
+                    parent_id: Some(my_root.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            // A cap "me" does NOT root.
+            let foreign = mk(&b, "other", "x", vec![], None, None, None, None);
+
+            // No `sever` right -> refused before touching the target.
+            {
+                let si = self_impl_rights(&b, "me", &my_root, &[]);
+                let hook = caretaker_for(&si, &delegated, "web.fetch.v1");
+                let client: self_::Client = capnp_rpc::new_client(si);
+                let mut req = client.sever_request();
+                req.get().init_target().set_as_capability(hook);
+                let err = req.send().promise.await.err().expect("no right -> err");
+                assert!(err.to_string().contains("`sever` right"), "got: {err}");
+                assert!(!b.is_severed(&delegated));
+            }
+            // Out of subtree -> refused.
+            {
+                let si = self_impl_rights(&b, "me", &my_root, &["sever"]);
+                let hook = caretaker_for(&si, &foreign, "web.fetch.v1");
+                let client: self_::Client = capnp_rpc::new_client(si);
+                let mut req = client.sever_request();
+                req.get().init_target().set_as_capability(hook);
+                let err = req.send().promise.await.err().expect("out of subtree -> err");
+                assert!(err.to_string().contains("rooted subtree"), "got: {err}");
+                assert!(!b.is_severed(&foreign));
+            }
+            // Rooted + right -> severs the target (and its subtree).
+            {
+                let si = self_impl_rights(&b, "me", &my_root, &["sever"]);
+                let hook = caretaker_for(&si, &delegated, "web.fetch.v1");
+                let client: self_::Client = capnp_rpc::new_client(si);
+                let mut req = client.sever_request();
+                req.get().init_target().set_as_capability(hook);
+                req.send().promise.await.unwrap();
+                assert!(b.is_severed(&delegated), "the rooted target is severed");
+            }
+        });
+    }
+
+    #[test]
+    fn observe_gates_on_the_observe_right() {
+        run(async {
+            let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let my_root = mk(&b, "me", "me", vec![], None, None, None, None);
+            let si = self_impl_rights(&b, "me", &my_root, &["sever"]); // has sever, NOT observe
+            let hook = caretaker_for(&si, &my_root, "web.fetch.v1");
+            let client: self_::Client = capnp_rpc::new_client(si);
+            let mut req = client.observe_request();
+            req.get().init_target().set_as_capability(hook);
+            // observer left null — the right check fires first regardless.
+            let err = req.send().promise.await.err().expect("no observe right -> err");
+            assert!(err.to_string().contains("`observe` right"), "got: {err}");
         });
     }
 

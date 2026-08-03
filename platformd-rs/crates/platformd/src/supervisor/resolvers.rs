@@ -190,6 +190,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             principal: principal.clone(),
                             authority_cap_id: cap.id.clone(),
                             session_id: "platform-channel".to_string(),
+                            rights: serde_json::from_str(&cap.rights_json).unwrap_or_default(),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,
