@@ -684,7 +684,7 @@ mod tests {
             let (db, broker, sessions, starter) = deps();
 
             // piggyback -> Hold: coalesce, schedule nothing.
-            broker.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+            broker.record_saved_cap("h", "pig", "piggyback", None, "").unwrap();
             assert!(fire_durable(
                 "h", "pig", b"c1", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
             ).await.unwrap());
@@ -695,7 +695,7 @@ mod tests {
             assert_eq!(pending.as_deref(), Some(&b"c1"[..]));
 
             // debounce -> Defer: a one-shot drain at now + interval.
-            broker.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+            broker.record_saved_cap("h", "deb", "debounce", Some(300_000), "").unwrap();
             assert!(fire_durable(
                 "h", "deb", b"c2", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
             ).await.unwrap());
@@ -729,7 +729,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let (db, broker, sessions, starter) = deps();
-            broker.record_saved_cap("h", "tok", "digest", Some(60_000)).unwrap();
+            broker.record_saved_cap("h", "tok", "digest", Some(60_000), "").unwrap();
 
             // Registered but nothing pending -> alive, nothing delivered.
             assert!(drain_durable(
@@ -777,8 +777,8 @@ mod tests {
         let t2 = broker
             .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
             .unwrap();
-        broker.record_saved_cap("srcA", &t1, "immediate", None).unwrap();
-        broker.record_saved_cap("srcB", &t2, "immediate", None).unwrap();
+        broker.record_saved_cap("srcA", &t1, "immediate", None, "").unwrap();
+        broker.record_saved_cap("srcB", &t2, "immediate", None, "").unwrap();
         broker.set_saved_cap_pending("srcA", &t1, &blob("cur-A")).unwrap();
         broker.set_saved_cap_pending("srcB", &t2, &blob("cur-B")).unwrap();
 
@@ -810,7 +810,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let (db, broker, sessions, starter) = deps();
-            broker.record_saved_cap("src", "tok", "debounce", Some(60_000)).unwrap();
+            broker.record_saved_cap("src", "tok", "debounce", Some(60_000), "").unwrap();
 
             let hook = DurableTriggerHook::new(
                 "src".into(), "tok".into(), None,
@@ -846,7 +846,7 @@ mod tests {
             let token = broker
                 .mint_sturdy_ref("provider", "trigger.v1", Some("obj"), "provider", None)
                 .unwrap();
-            broker.record_saved_cap("src", &token, "immediate", None).unwrap();
+            broker.record_saved_cap("src", &token, "immediate", None, "").unwrap();
 
             let hook = DurableTriggerHook::new(
                 "src".into(), token.clone(), None,
@@ -999,7 +999,7 @@ mod tests {
             let token = broker
                 .mint_sturdy_ref("sink", "trigger.v1", Some(&obj_b64), "sink", Some(&parent))
                 .unwrap();
-            broker.record_saved_cap("holder", &token, "immediate", None).unwrap();
+            broker.record_saved_cap("holder", &token, "immediate", None, "").unwrap();
 
             // Serialize a trigger batch (root = TriggerParams { payloads }) with
             // one text poke — the durable pending/scheduled format.
@@ -1151,7 +1151,7 @@ mod tests {
             let token_a = broker
                 .mint_sturdy_ref("sink", "trigger.v1", Some(&obj_b64), "holder", Some(&hold))
                 .unwrap();
-            broker.record_saved_cap("holder", &token_a, "immediate", None).unwrap();
+            broker.record_saved_cap("holder", &token_a, "immediate", None, "").unwrap();
 
             // Delegate it to "recipient" over the grain-facing surface.
             let auth = broker

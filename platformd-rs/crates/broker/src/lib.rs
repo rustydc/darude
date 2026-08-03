@@ -89,6 +89,9 @@ pub struct SavedCapRow {
     pub pending_payload: Option<Vec<u8>>,
     pub last_delivered_at: Option<i64>,
     pub created_at: i64,
+    /// Provider-offered display label for this saved sub-object (advisory;
+    /// the discovery walk uses it as the entry label, else the interface).
+    pub name: Option<String>,
 }
 
 /// Where a discovered cap came from — the two sources the discovery walk
@@ -1683,9 +1686,15 @@ impl Broker {
                 object_id: row.provider_id.clone(),
                 interface: Some(row.interface.clone()),
                 logical: None,
-                // No offer label on a saved cap; fall back to the interface as
-                // the shelf name until the filing layer names it (step 2+).
-                label: Some(row.interface.clone()),
+                // The provider-offered name labels the entry; fall back to the
+                // interface when the save was unnamed (docs/self-discovery.md).
+                label: Some(
+                    saved
+                        .name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| row.interface.clone()),
+                ),
                 rights: Vec::new(),
                 offerer_username: None,
                 parent_id: row.parent_cap_id.clone(),
@@ -1901,17 +1910,23 @@ impl Broker {
         token: &str,
         policy_kind: &str,
         policy_interval_ms: Option<i64>,
+        name: &str,
     ) -> Result<()> {
+        // Empty name = unnamed; store NULL so held() falls back to the
+        // interface. On re-save, only overwrite the name when a non-empty one
+        // is offered — a later unnamed save shouldn't wipe a provider's label.
+        let name: Option<&str> = if name.is_empty() { None } else { Some(name) };
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
             c.execute(
                 "INSERT INTO saved_caps
-                   (holder_id, token, policy_kind, policy_interval_ms, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                   (holder_id, token, policy_kind, policy_interval_ms, created_at, name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(holder_id, token) DO UPDATE SET
                    policy_kind = excluded.policy_kind,
-                   policy_interval_ms = excluded.policy_interval_ms",
-                params![holder, token, policy_kind, policy_interval_ms, now],
+                   policy_interval_ms = excluded.policy_interval_ms,
+                   name = COALESCE(excluded.name, saved_caps.name)",
+                params![holder, token, policy_kind, policy_interval_ms, now, name],
             )?;
             Ok(())
         })
@@ -1976,7 +1991,15 @@ impl Broker {
             recipient,
             Some(&grant),
         )?;
-        self.record_saved_cap(recipient, &token, &src.policy_kind, src.policy_interval_ms)?;
+        // The recipient inherits the provider-offered name (it's the same
+        // sub-object); the recipient can relabel it later via the shelf.
+        self.record_saved_cap(
+            recipient,
+            &token,
+            &src.policy_kind,
+            src.policy_interval_ms,
+            src.name.as_deref().unwrap_or(""),
+        )?;
         Ok((grant, token))
     }
 
@@ -1985,7 +2008,7 @@ impl Broker {
         self.db.with(|c| -> Result<Vec<SavedCapRow>> {
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 ORDER BY created_at",
             )?;
             let rows = stmt
@@ -2015,7 +2038,7 @@ impl Broker {
             }
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
             )?;
             let mut q = stmt.query(params![holder, token])?;
@@ -2127,7 +2150,7 @@ impl Broker {
         let Some(before) = self.db.with(|c| -> Result<Option<SavedCapRow>> {
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
             )?;
             let mut q = stmt.query(params![holder, token])?;
@@ -2207,6 +2230,7 @@ impl Broker {
             pending_payload: r.get(4)?,
             last_delivered_at: r.get(5)?,
             created_at: r.get(6)?,
+            name: r.get(7)?,
         })
     }
 
@@ -2869,7 +2893,7 @@ mod tests {
         let a_token = b
             .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
             .unwrap();
-        b.record_saved_cap("grain-a", &a_token, "immediate", None).unwrap();
+        b.record_saved_cap("grain-a", &a_token, "immediate", None, "").unwrap();
 
         // Delegate to B: B gets its OWN grant (chained under A's cap) and its
         // OWN sturdy_ref for the SAME sub-object, recorded under holder=B.
@@ -2877,7 +2901,7 @@ mod tests {
         let b_token = b
             .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-b", Some(&b_grant))
             .unwrap();
-        b.record_saved_cap("grain-b", &b_token, "immediate", None).unwrap();
+        b.record_saved_cap("grain-b", &b_token, "immediate", None, "").unwrap();
 
         // (1) B's wake re-vend keys on holder — list_saved_caps(B) sees it, so
         //     the unchanged resolver delivers it to B on handshake.
@@ -2935,7 +2959,7 @@ mod tests {
         let a_token = b
             .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
             .unwrap();
-        b.record_saved_cap("grain-a", &a_token, "debounce", Some(500)).unwrap();
+        b.record_saved_cap("grain-a", &a_token, "debounce", Some(500), "").unwrap();
 
         // Delegate to B via the method.
         let (b_grant, b_token) = b
@@ -2974,7 +2998,7 @@ mod tests {
         let c_token = b
             .mint_sturdy_ref("provider", "bar.v1", Some("o"), "grain-c", Some(&c_cap))
             .unwrap();
-        b.record_saved_cap("grain-c", &c_token, "immediate", None).unwrap();
+        b.record_saved_cap("grain-c", &c_token, "immediate", None, "").unwrap();
         assert!(
             b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
             "grain-b does not hold grain-c's token"
@@ -3089,7 +3113,7 @@ mod tests {
         let live_tok = b
             .mint_sturdy_ref("provider", "trigger.v1", Some("o1"), "me", Some(&anchor))
             .unwrap();
-        b.record_saved_cap("me", &live_tok, "immediate", None).unwrap();
+        b.record_saved_cap("me", &live_tok, "immediate", None, "").unwrap();
         let dead_anchor = b
             .grant_capability(&GrantParams {
                 subject_id: "me".into(),
@@ -3106,7 +3130,7 @@ mod tests {
         let dead_tok = b
             .mint_sturdy_ref("provider2", "trigger.v1", Some("o2"), "me", Some(&dead_anchor))
             .unwrap();
-        b.record_saved_cap("me", &dead_tok, "immediate", None).unwrap();
+        b.record_saved_cap("me", &dead_tok, "immediate", None, "").unwrap();
         b.sever(&dead_anchor, "test").unwrap();
 
         let held = b.held_caps("me").unwrap();
@@ -3124,6 +3148,47 @@ mod tests {
         assert_eq!(saved[0].token.as_deref(), Some(live_tok.as_str()));
         assert_eq!(saved[0].interface.as_deref(), Some("trigger.v1"));
         assert_eq!(saved[0].object_id, "provider");
+    }
+
+    #[test]
+    fn saved_cap_name_labels_the_held_entry() {
+        let b = fresh();
+        let anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // A named saved cap and an unnamed one.
+        let named = b
+            .mint_sturdy_ref("provider", "forgejo.v1", Some("o1"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &named, "immediate", None, "acme/backend · write").unwrap();
+        let unnamed = b
+            .mint_sturdy_ref("provider", "trigger.v1", Some("o2"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &unnamed, "immediate", None, "").unwrap();
+
+        let held = b.held_caps("me").unwrap();
+        let by_tok = |t: &str| {
+            held.iter()
+                .find(|c| c.token.as_deref() == Some(t))
+                .and_then(|c| c.label.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(by_tok(&named), "acme/backend · write", "the provider name labels the entry");
+        assert_eq!(by_tok(&unnamed), "trigger.v1", "an unnamed save falls back to the interface");
+
+        // A later unnamed re-save must NOT wipe the provider's name.
+        b.record_saved_cap("me", &named, "immediate", None, "").unwrap();
+        assert_eq!(by_tok(&named), "acme/backend · write", "re-save keeps the name");
     }
 
     #[test]
@@ -3196,12 +3261,12 @@ mod tests {
     #[test]
     fn saved_caps_record_list_pending_and_forget() {
         let b = fresh();
-        b.record_saved_cap("source", "tokA", "piggyback", None).unwrap();
-        b.record_saved_cap("source", "tokB", "debounce", Some(300_000)).unwrap();
+        b.record_saved_cap("source", "tokA", "piggyback", None, "").unwrap();
+        b.record_saved_cap("source", "tokB", "debounce", Some(300_000), "").unwrap();
         assert_eq!(b.list_saved_caps("source").unwrap().len(), 2);
 
         // Dedup per (holder, token): re-record updates the policy in place.
-        b.record_saved_cap("source", "tokA", "immediate", None).unwrap();
+        b.record_saved_cap("source", "tokA", "immediate", None, "").unwrap();
         let caps = b.list_saved_caps("source").unwrap();
         assert_eq!(caps.len(), 2);
         assert_eq!(
@@ -3242,9 +3307,9 @@ mod tests {
         let t1 = b.mint_sturdy_ref("sink", "trigger.v1", Some("a"), "sink", Some(&parent)).unwrap();
         let t2 = b.mint_sturdy_ref("sink", "trigger.v1", Some("b"), "sink", Some(&parent)).unwrap();
         let t3 = b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
-        b.record_saved_cap("src1", &t1, "piggyback", None).unwrap();
-        b.record_saved_cap("src2", &t2, "piggyback", None).unwrap();
-        b.record_saved_cap("src3", &t3, "piggyback", None).unwrap();
+        b.record_saved_cap("src1", &t1, "piggyback", None, "").unwrap();
+        b.record_saved_cap("src2", &t2, "piggyback", None, "").unwrap();
+        b.record_saved_cap("src3", &t3, "piggyback", None, "").unwrap();
 
         // Nothing pending yet -> nothing to drain.
         assert!(b.pending_piggyback_for_target("sink").unwrap().is_empty());
@@ -3258,7 +3323,7 @@ mod tests {
         // A non-piggyback pending targeting sink is NOT returned here (it
         // drains via immediate/Defer, not the natural-wake path).
         let t4 = b.mint_sturdy_ref("sink", "trigger.v1", Some("d"), "sink", Some(&parent)).unwrap();
-        b.record_saved_cap("src4", &t4, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("src4", &t4, "debounce", Some(1000), "").unwrap();
         b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
         assert_eq!(
             b.pending_piggyback_for_target("sink").unwrap(),
@@ -3282,9 +3347,9 @@ mod tests {
         let t_other = b
             .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-2"), "sink", Some(&parent))
             .unwrap();
-        b.record_saved_cap("outline", &t_out, "debounce", Some(1000)).unwrap();
-        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000)).unwrap();
-        b.record_saved_cap("outline", &t_other, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("outline", &t_out, "debounce", Some(1000), "").unwrap();
+        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000), "").unwrap();
+        b.record_saved_cap("outline", &t_other, "debounce", Some(1000), "").unwrap();
 
         // inbox_for_token resolves the (provider, object_id).
         assert_eq!(
@@ -3313,18 +3378,18 @@ mod tests {
         let p = b"cursor";
 
         // immediate -> deliver synchronously every fire.
-        b.record_saved_cap("h", "imm", "immediate", None).unwrap();
+        b.record_saved_cap("h", "imm", "immediate", None, "").unwrap();
         assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1000).unwrap(), FireAction::DeliverNow);
         assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1100).unwrap(), FireAction::DeliverNow);
 
         // piggyback -> never wake; just coalesce.
-        b.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+        b.record_saved_cap("h", "pig", "piggyback", None, "").unwrap();
         assert_eq!(b.route_saved_cap_fire("h", "pig", p, 1000).unwrap(), FireAction::Hold);
 
         // debounce -> first fire of a burst schedules a one-shot drain;
         // subsequent fires coalesce (Hold); after a drain, the next burst
         // schedules again.
-        b.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+        b.record_saved_cap("h", "deb", "debounce", Some(300_000), "").unwrap();
         assert_eq!(
             b.route_saved_cap_fire("h", "deb", p, 1_000).unwrap(),
             FireAction::Defer { fire_at: 301_000, repeat_ms: None }
@@ -3339,7 +3404,7 @@ mod tests {
         );
 
         // digest -> like debounce but periodic (repeat_ms set).
-        b.record_saved_cap("h", "dig", "digest", Some(86_400_000)).unwrap();
+        b.record_saved_cap("h", "dig", "digest", Some(86_400_000), "").unwrap();
         assert_eq!(
             b.route_saved_cap_fire("h", "dig", p, 0).unwrap(),
             FireAction::Defer { fire_at: 86_400_000, repeat_ms: Some(86_400_000) }

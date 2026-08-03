@@ -2,13 +2,13 @@
 // "The `Self` metacap", migration step 2). The READ half:
 //
 //   held() — enumerate the caps this principal holds, as cap-detail entries
-//            (rpc::discovery::enumerate_held over Broker::held_caps). Lazy:
-//            metadata only, no live cap, so listing wakes no saved provider.
-//   get(label) — vend a live cap for one entry, membraned and dialed under
-//            the grant's own rights: a held grant is wrapped in a fresh
-//            caretaker (mint_caretaker, exactly as the requires resolver and
-//            shelf do); a saved cap is re-vended as its durable wrapper
-//            (DurableTriggerHook, exactly as the handshake re-vend does).
+//            (rpc::discovery::enumerate_held over Broker::held_caps), each
+//            with an INLINE live-but-lazy cap (vend_entry): a grant forwards
+//            to its provider, a saved cap restores its sub-object at its real
+//            interface on first CALL. Vending dials nothing, so listing wakes
+//            no provider — for either kind.
+//   get(label) — the same vend addressed by one label (schema packaged for
+//            lowering), for a caller that wants one cap without the list.
 //
 // HELD, not rooted (docs/self-discovery.md, "Hold vs. rooted"): held()
 // enumerates `subject`'s holdings — the shelf — never the delegation
@@ -475,7 +475,7 @@ mod tests {
             // A durable saved cap the principal holds.
             let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
             let tok = b.mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor)).unwrap();
-            b.record_saved_cap("me", &tok, "immediate", None).unwrap();
+            b.record_saved_cap("me", &tok, "immediate", None, "").unwrap();
 
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &echo));
 

@@ -242,7 +242,7 @@ fn delegate_gvisor_smoke() {
         let token_a = broker
             .mint_sturdy_ref(&id, "trigger.v1", Some(&obj_b64), "source", Some(&hold))
             .unwrap();
-        broker.record_saved_cap("source", &token_a, "immediate", None).unwrap();
+        broker.record_saved_cap("source", &token_a, "immediate", None, "").unwrap();
 
         // Delegate it to "recipient": its own grant + token for the same
         // sub-object, chained under the holder's hold.

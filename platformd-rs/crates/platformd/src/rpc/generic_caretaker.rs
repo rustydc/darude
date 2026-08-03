@@ -404,7 +404,9 @@ impl GenericCaretakerHook {
         if let Err(e) = self
             .inner
             .broker
-            .record_saved_cap(&self.inner.subject_id, &token, "immediate", None)
+            // A direct save doesn't consult a provider, so there's no
+            // provider-offered name (unnamed -> the interface labels it).
+            .record_saved_cap(&self.inner.subject_id, &token, "immediate", None, "")
         {
             return Promise::err(Error::failed(format!("save: record_saved_cap: {e}")));
         }
@@ -499,6 +501,9 @@ impl GenericCaretakerHook {
             // the real token below, binding (provider, interface, objectId).
             let object_id = r.get_token()?;
             let policy = r.get_policy()?;
+            // The provider's suggested display name for this sub-object
+            // (advisory; empty if it offered none).
+            let offered_name = r.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
             let (kind, interval) = policy_to_db(policy)?;
             let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
             // Who HOSTS the captured cap (the grain restore dials, and the
@@ -525,7 +530,7 @@ impl GenericCaretakerHook {
                 .map_err(|e| Error::failed(format!("captured save: mint: {e}")))?;
             me.inner
                 .broker
-                .record_saved_cap(&holder, &token, kind, interval)
+                .record_saved_cap(&holder, &token, kind, interval, &offered_name)
                 .map_err(|e| Error::failed(format!("captured save: record_saved_cap: {e}")))?;
             // THE DURABLE FLIP: from here on, trigger.v1 fires (and
             // Persistent calls) on this caretaker route through the durable
@@ -549,6 +554,9 @@ impl GenericCaretakerHook {
             let any = results.get()?;
             let mut out: save_results::Builder = any.init_as();
             out.set_token(token.as_bytes());
+            // The provider's offered name, so the holder learns the label the
+            // platform recorded for its discovery walk.
+            out.set_name(&offered_name);
             let kind_enum = policy
                 .get_kind()
                 .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;

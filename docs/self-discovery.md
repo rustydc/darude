@@ -258,7 +258,12 @@ validate an unproven model. Sequence it so each step stands alone:
    earlier "restored on get, not list" split was a red herring (an eager
    restore we never actually did). `get(label)` is now just that same vend
    addressed by one label (schema packaged for lowering), for a caller that
-   wants one cap without the list. `watch(cb)`
+   wants one cap without the list. A saved entry is labelled by a
+   PROVIDER-OFFERED name — `Persistent.save()` returns a suggested display
+   name (the provider is the only party that knows what its objectId means),
+   recorded on the `saved_caps` row and used as the entry label (else the
+   interface). Advisory only; the holder can override it later via the shelf.
+   `watch(cb)`
    fires the callback (coalesced) on an authority change — a broker
    `subscribe` (a new removable-listener handle) bridged over an mpsc to a
    LocalSet task that owns the cap; the `Subscription` lives in that task,

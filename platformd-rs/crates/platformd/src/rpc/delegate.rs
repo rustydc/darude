@@ -112,7 +112,7 @@ mod tests {
             let src = b
                 .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "holder", Some(&hold))
                 .unwrap();
-            b.record_saved_cap("holder", &src, "immediate", None).unwrap();
+            b.record_saved_cap("holder", &src, "immediate", None, "").unwrap();
 
             // The Delegate cap the holder was vended.
             let auth = grant(&b, "holder");
@@ -152,7 +152,7 @@ mod tests {
             let foreign = b
                 .mint_sturdy_ref("provider", "foo.v1", Some("o"), "other", Some(&other))
                 .unwrap();
-            b.record_saved_cap("other", &foreign, "immediate", None).unwrap();
+            b.record_saved_cap("other", &foreign, "immediate", None, "").unwrap();
 
             let auth = grant(&b, "holder");
             let client: delegate::Client = capnp_rpc::new_client(DelegateImpl {
@@ -180,7 +180,7 @@ mod tests {
             let src = b
                 .mint_sturdy_ref("provider", "foo.v1", Some("o"), "holder", Some(&hold))
                 .unwrap();
-            b.record_saved_cap("holder", &src, "immediate", None).unwrap();
+            b.record_saved_cap("holder", &src, "immediate", None, "").unwrap();
 
             let auth = grant(&b, "holder");
             b.sever(&auth, "test").unwrap();

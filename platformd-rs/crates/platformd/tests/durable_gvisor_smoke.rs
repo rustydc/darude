@@ -247,7 +247,7 @@ fn durable_gvisor_smoke() {
         let token = broker
             .mint_sturdy_ref(&id, "trigger.v1", Some(&obj_b64), &id, Some(&parent))
             .unwrap();
-        broker.record_saved_cap("source", &token, "immediate", None).unwrap();
+        broker.record_saved_cap("source", &token, "immediate", None, "").unwrap();
 
         // Force hibernation: idle past idle_secs, then sweep -> SIGTERM.
         tokio::time::sleep(Duration::from_millis(1300)).await;
