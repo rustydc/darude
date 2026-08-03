@@ -116,9 +116,13 @@ impl SelfImpl {
             CapSource::Saved => self.vend_saved(entry, interface),
             CapSource::Grant => {
                 if super::is_platform_synth(interface) {
-                    return None;
+                    // Platform-served: vend the same impl the resolver does
+                    // (for the caps this handle can build); the rest stay
+                    // requires-only (None).
+                    self.vend_synth(entry, interface)
+                } else {
+                    self.vend_grant(entry, interface)
                 }
-                self.vend_grant(entry, interface)
             }
         }
     }
@@ -178,6 +182,61 @@ impl SelfImpl {
             ),
         };
         mint_caretaker(&self.broker, &anchor, interface, &self.subject_id, &self.session_id, provider)
+    }
+
+    /// Vend a PLATFORM-SYNTHESIZED cap (served by platformd, not a provider
+    /// grain) the same way the requires resolver does, so a grain can pull
+    /// its platform managers through Self instead of only receiving them as
+    /// pushed requires (docs/self-discovery.md, retiring the requires push).
+    /// Covers the caps SelfImpl already has the context to build — broker +
+    /// holder + the grant's own cap id. spawn/shelf/user-notify/self/
+    /// powerbox_request need supervisor context (data_dir, push, cmd_tx,
+    /// scope) this handle doesn't carry; they still arrive via requires until
+    /// that context is shared. `entry.cap_id` is the grant these anchor on.
+    fn vend_synth(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+        let auth = entry.cap_id.clone();
+        let hook = match interface {
+            "delegate.v1" => {
+                let c: darude_wire::delegate_v1_capnp::delegate::Client =
+                    capnp_rpc::new_client(super::delegate::DelegateImpl {
+                        broker: self.broker.clone(),
+                        holder_instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                    });
+                c.into_client_hook()
+            }
+            "schedule.v1" => {
+                let c: darude_wire::schedule_v1_capnp::schedule::Client =
+                    capnp_rpc::new_client(super::schedule::ScheduleImpl {
+                        broker: self.broker.clone(),
+                        holder_instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                    });
+                c.into_client_hook()
+            }
+            "saver.v1" => {
+                let c: darude_wire::saver_capnp::saver::Client =
+                    capnp_rpc::new_client(super::schedule::SaverImpl {
+                        broker: self.broker.clone(),
+                        holder_instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                    });
+                c.into_client_hook()
+            }
+            "deliver.v1" => {
+                let c: darude_wire::schedule_v1_capnp::deliver::Client =
+                    capnp_rpc::new_client(super::triggers::DeliverImpl {
+                        db: self.db.clone(),
+                        broker: self.broker.clone(),
+                        sessions: self.sessions.clone(),
+                        starter: self.starter.clone(),
+                        authority_cap_id: auth,
+                    });
+                c.into_client_hook()
+            }
+            _ => return None,
+        };
+        Some(hook)
     }
 }
 
@@ -250,18 +309,10 @@ impl self_::Server for SelfImpl {
             return Promise::ok(());
         };
         let interface = entry.interface.clone().unwrap_or_default();
-        // A platform-synthesized cap is served by platformd, not a provider
-        // grain — it arrives via requires, not a caretaker. Refuse explicitly
-        // (held() just leaves its cap null).
-        if entry.source == CapSource::Grant && super::is_platform_synth(&interface) {
-            return Promise::err(capnp::Error::failed(format!(
-                "self.get: {label:?} ({interface}) is a platform capability — \
-                 acquired via requires, not vendable through Self"
-            )));
-        }
-        // get() is now just held()'s inline vend, addressed by label —
-        // convenience for a caller that wants one cap without the list (and
-        // the schema packaged for lowering).
+        // get() is held()'s inline vend, addressed by label — a caller that
+        // wants one cap without the list (schema packaged for lowering).
+        // found=false for a cap the platform can't vend through Self yet
+        // (a heavy platform-synth manager still acquired via requires).
         let Some(hook) = self.vend_entry(&entry) else {
             results.get().set_found(false);
             return Promise::ok(());
@@ -470,8 +521,13 @@ mod tests {
             // An offered tool (a leaf cap the agent would lower).
             let echo = mk(&b, "me", "toolgrain", vec!["use".into()], None, Some("echo"),
                 Some("web.fetch.v1"), Some("alice"));
-            // A platform-synth grant (interface set on the row for the test).
+            // A heavy platform-synth grant: SelfImpl can't build spawn.v1 (needs
+            // supervisor context), so it stays requires-only — held() lists it
+            // but get() reports found=false rather than vending.
             mk(&b, "me", "me", vec![], Some("spawner"), Some("spawner"), Some("spawn.v1"), None);
+            // A simple platform-synth grant: delegate.v1 is one SelfImpl can
+            // synthesize inline from the broker + this entry's cap_id.
+            mk(&b, "me", "me", vec![], Some("delegate"), Some("delegate"), Some("delegate.v1"), None);
             // A durable saved cap the principal holds.
             let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
             let tok = b.mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor)).unwrap();
@@ -495,6 +551,7 @@ mod tests {
             assert_eq!(by_label["echo"].0, "web.fetch.v1");
             assert_eq!(by_label["echo"].1, self_::Source::Grant);
             assert_eq!(by_label["spawner"].0, "spawn.v1");
+            assert_eq!(by_label["delegate"].0, "delegate.v1");
             // The saved cap is labelled by its interface today.
             assert_eq!(by_label["trigger.v1"].1, self_::Source::Saved);
             // The requires SLOT is exposed so a grain can re-pull by slot.
@@ -512,6 +569,20 @@ mod tests {
                 .map(|e| e.has_cap())
                 .unwrap_or(false);
             assert!(echo_has_cap, "held() inlines the live cap for a grant");
+            // A simple platform-synth cap is inlined too — SelfImpl builds it.
+            let delegate_has_cap = entries
+                .iter()
+                .find(|e| e.get_label().unwrap().to_str().unwrap() == "delegate")
+                .map(|e| e.has_cap())
+                .unwrap_or(false);
+            assert!(delegate_has_cap, "held() inlines a simple platform-synth cap");
+            // A heavy platform-synth cap has no inline cap — requires-only.
+            let spawner_has_cap = entries
+                .iter()
+                .find(|e| e.get_label().unwrap().to_str().unwrap() == "spawner")
+                .map(|e| e.has_cap())
+                .unwrap_or(false);
+            assert!(!spawner_has_cap, "held() leaves a heavy synth cap requires-only");
 
             // get() vends a live cap for the offered tool (lazily — no dial).
             let mut req = client.get_request();
@@ -522,14 +593,20 @@ mod tests {
             assert_ne!(g.get_interface_id(), 0, "interfaceId packaged for lowering");
             assert!(g.has_cap(), "a live cap came back");
 
-            // A platform-synth cap is not vendable through Self yet.
+            // A simple platform-synth cap vends through Self.
+            let mut dreq = client.get_request();
+            dreq.get().set_label("delegate");
+            let dgot = dreq.send().promise.await.unwrap();
+            let dg = dgot.get().unwrap();
+            assert!(dg.get_found(), "delegate.v1 vends via Self.get");
+            assert!(dg.has_cap(), "a live synth cap came back");
+
+            // A heavy platform-synth cap SelfImpl can't build is requires-only:
+            // it surfaces in held() but get() reports found=false, not an error.
             let mut preq = client.get_request();
             preq.get().set_label("spawner");
-            let err = match preq.send().promise.await {
-                Ok(_) => panic!("platform-synth get should error"),
-                Err(e) => e,
-            };
-            assert!(err.to_string().contains("platform capability"), "got: {err}");
+            let pgot = preq.send().promise.await.unwrap();
+            assert!(!pgot.get().unwrap().get_found(), "heavy synth stays requires-only");
 
             // Unknown label -> found=false, no cap.
             let mut mreq = client.get_request();
