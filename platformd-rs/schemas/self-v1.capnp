@@ -17,6 +17,7 @@
 # rooted subtree; discovery is what you can use.
 
 using Intro = import "introspectable.capnp";
+using Trigger = import "trigger-v1.capnp";
 
 interface Self extends(Intro.Introspectable) {
   # Enumerate the caps this principal holds, as cap-detail entries — the
@@ -33,6 +34,16 @@ interface Self extends(Intro.Introspectable) {
   # agent tool (an OpaqueCap) without compile-time knowledge of the type.
   # `found` is false (and cap null) when no held entry carries that label.
   get @1 (label :Text) -> (cap :Capability, interfaceId :UInt64, schema :Data, found :Bool);
+
+  # Subscribe to authority changes: `cb` is fired (coalesced) whenever a
+  # cap is granted to this principal or a cap is revoked node-wide, so the
+  # holder re-runs held() to pick up the change. A LIVE subscription — it
+  # lasts while the caller's session (and this Self cap) does; the callback
+  # dying (grain gone / hibernated) tears the subscription down. It does
+  # NOT wake a hibernated holder (that needs a durable callback — a later
+  # step); a grain that re-enumerates each turn doesn't need it. The fire
+  # carries no payload — it's a "re-enumerate" poke, not a diff.
+  watch @2 (cb :Trigger.Trigger) -> ();
 
   # One held cap, projected. `label` names it (get() takes this back);
   # `interface`/`interfaceId` say what it is (for dispatch + lowering);

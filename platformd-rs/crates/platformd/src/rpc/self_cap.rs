@@ -33,6 +33,7 @@ use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
 use super::triggers::DurableTriggerHook;
 use darude_wire::self_v1_capnp::self_;
+use darude_wire::trigger_v1_capnp::trigger;
 
 pub struct SelfImpl {
     pub db: Db,
@@ -198,6 +199,55 @@ impl self_::Server for SelfImpl {
         r.init_cap().set_as_capability(hook);
         Promise::ok(())
     }
+
+    fn watch(
+        &mut self,
+        params: self_::WatchParams,
+        _results: self_::WatchResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let cb: trigger::Client = pry!(pry!(params.get()).get_cb());
+        let subject = self.subject_id.clone();
+
+        // A broker event listener (Send) can't hold the !Send Trigger cap or
+        // await, so it bridges over an mpsc to a LocalSet task that owns the
+        // cap and fires it. The Subscription lives in that task; when the cap
+        // dies (grain gone/hibernated) the fire fails, the task ends, and the
+        // Subscription drops — deregistering the listener. No leak, no wake.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let sub = self.broker.subscribe(move |ev| {
+            let hit = match ev {
+                // A cap granted TO me — a new tool/share appeared.
+                darude_broker::BrokerEvent::Mint { subject_id, .. } => *subject_id == subject,
+                // A revoke somewhere — coarse: re-enumerate to see if it was
+                // mine (severs are rare; the poke is cheap).
+                darude_broker::BrokerEvent::Sever { .. } => true,
+                _ => false,
+            };
+            if hit {
+                // Receiver gone (task ended) => ignore.
+                let _ = tx.send(());
+            }
+        });
+
+        tokio::task::spawn_local(async move {
+            // Move the Subscription in so it lives exactly as long as the
+            // firing loop; dropping it here deregisters the listener.
+            let _sub = sub;
+            while rx.recv().await.is_some() {
+                // Coalesce a burst into one poke (a busy authority shouldn't
+                // fire N re-enumerates).
+                while rx.try_recv().is_ok() {}
+                let mut req = cb.trigger_request();
+                req.get().init_payloads(0);
+                if req.send().promise.await.is_err() {
+                    // The callback is dead (holder gone). Stop watching.
+                    break;
+                }
+            }
+        });
+        Promise::ok(())
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +358,50 @@ mod tests {
             mreq.get().set_label("nope");
             let miss = mreq.send().promise.await.unwrap();
             assert!(!miss.get().unwrap().get_found());
+        });
+    }
+
+    #[test]
+    fn watch_fires_the_callback_on_a_grant_to_the_subject() {
+        use std::cell::Cell;
+        run(async {
+            let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let auth = mk(&b, "me", "me", vec![], None, None, None, None);
+            let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &auth));
+
+            // A recording callback that counts the pokes it receives.
+            let hits = Rc::new(Cell::new(0usize));
+            struct Rec {
+                hits: Rc<Cell<usize>>,
+            }
+            impl darude_wire::persistent_capnp::persistent::Server for Rec {}
+            impl trigger::Server for Rec {
+                fn trigger(
+                    &mut self,
+                    _: trigger::TriggerParams,
+                    _: trigger::TriggerResults,
+                ) -> Promise<(), capnp::Error> {
+                    self.hits.set(self.hits.get() + 1);
+                    Promise::ok(())
+                }
+            }
+            let cb: trigger::Client = capnp_rpc::new_client(Rec { hits: hits.clone() });
+
+            let mut req = client.watch_request();
+            req.get().set_cb(cb);
+            req.send().promise.await.unwrap();
+
+            // A grant TO "me" emits Mint -> the watch listener pokes the cb.
+            let _g = mk(&b, "me", "toolgrain", vec![], None, Some("new-tool"), Some("web.fetch.v1"), None);
+
+            // Let the bridged spawn_local task run the poke to completion.
+            for _ in 0..100 {
+                if hits.get() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(hits.get() >= 1, "watch cb should have been poked on the grant");
         });
     }
 

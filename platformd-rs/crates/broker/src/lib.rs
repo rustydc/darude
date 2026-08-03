@@ -14,7 +14,7 @@ pub mod row;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
@@ -286,7 +286,32 @@ pub enum BrokerEvent {
 #[error("capability {0} has been revoked")]
 pub struct CapabilityRevoked(pub String);
 
-type Listener = Box<dyn Fn(&BrokerEvent) + Send + Sync>;
+/// `Arc` (not `Box`) so `emit` can clone the callbacks out from under the
+/// listeners lock and invoke them unlocked — a listener that drops its own
+/// `Subscription` (re-locking the list) then can't deadlock.
+type Listener = Arc<dyn Fn(&BrokerEvent) + Send + Sync>;
+
+/// The set of event listeners, keyed by id so a `subscribe` handle can
+/// remove exactly its own on drop (unlike `on_event`, which is permanent).
+/// Shared via `Arc` so a `Subscription` can reach it after the fact.
+type Listeners = Arc<Mutex<Vec<(u64, Listener)>>>;
+
+/// A removable event subscription (docs/self-discovery.md, `Self.watch`).
+/// Holding it keeps the listener registered; dropping it deregisters —
+/// so a per-grain watch doesn't leak a listener for the process lifetime
+/// the way `on_event` would. Returned by [`Broker::subscribe`].
+pub struct Subscription {
+    listeners: Listeners,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Ok(mut ls) = self.listeners.lock() {
+            ls.retain(|(i, _)| *i != self.id);
+        }
+    }
+}
 
 pub struct Broker {
     db: Db,
@@ -295,7 +320,10 @@ pub struct Broker {
     /// `grantCapability` / `sever`. Read-heavy: isSevered walks the
     /// chain on every audited call.
     inner: RwLock<Inner>,
-    listeners: Mutex<Vec<Listener>>,
+    listeners: Listeners,
+    /// Monotonic id source for keyed listeners (both `on_event` and
+    /// `subscribe` take one; only `subscribe` hands back the key).
+    next_listener_id: std::sync::atomic::AtomicU64,
     /// In-memory audit buffer. `audit()` pushes here (cheap) instead of
     /// writing through to SQLite on every forwarded call — the per-call
     /// fsync was the dominant hot-path cost. `flush_audit()` drains the
@@ -362,7 +390,8 @@ impl Broker {
         Ok(Self {
             db,
             inner: RwLock::new(inner),
-            listeners: Mutex::new(Vec::new()),
+            listeners: Arc::new(Mutex::new(Vec::new())),
+            next_listener_id: std::sync::atomic::AtomicU64::new(0),
             audit_buf: Mutex::new(Vec::new()),
             now: || chrono_millis(),
         })
@@ -374,7 +403,8 @@ impl Broker {
         Ok(Self {
             db,
             inner: RwLock::new(inner),
-            listeners: Mutex::new(Vec::new()),
+            listeners: Arc::new(Mutex::new(Vec::new())),
+            next_listener_id: std::sync::atomic::AtomicU64::new(0),
             audit_buf: Mutex::new(Vec::new()),
             now,
         })
@@ -2342,13 +2372,37 @@ impl Broker {
         })
     }
 
+    /// Register a PERMANENT event listener — never removed for the process
+    /// lifetime. For the SSE/notify feeders that live as long as the node.
+    /// For a scoped listener (a per-grain watch), use [`subscribe`].
     pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
-        self.listeners.lock().unwrap().push(Box::new(listener));
+        let id = self.next_listener_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().push((id, Arc::new(listener)));
+    }
+
+    /// Register a REMOVABLE event listener. The returned [`Subscription`]
+    /// keeps it registered; dropping the handle deregisters it — so a
+    /// per-grain `Self.watch` doesn't leak a listener the way `on_event`
+    /// would (docs/self-discovery.md, migration step 2, `watch`).
+    #[must_use = "dropping the Subscription immediately deregisters the listener"]
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(&BrokerEvent) + Send + Sync + 'static,
+    ) -> Subscription {
+        let id = self.next_listener_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().push((id, Arc::new(listener)));
+        Subscription { listeners: self.listeners.clone(), id }
     }
 
     fn emit(&self, event: BrokerEvent) {
-        let listeners = self.listeners.lock().unwrap();
-        for l in listeners.iter() {
+        // Clone the Arc callbacks out under the lock, then invoke UNLOCKED —
+        // so a listener that drops its own Subscription (which re-locks the
+        // list to deregister) doesn't deadlock on the listeners mutex.
+        let cbs: Vec<Listener> = {
+            let listeners = self.listeners.lock().unwrap();
+            listeners.iter().map(|(_, l)| l.clone()).collect()
+        };
+        for l in &cbs {
             // Listener panics don't escape into broker invariants.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(&event)));
         }
@@ -2910,6 +2964,26 @@ mod tests {
             b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
             "grain-b does not hold grain-c's token"
         );
+    }
+
+    #[test]
+    fn subscribe_fires_events_and_drop_deregisters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let b = fresh();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let sub = b.subscribe(move |ev| {
+            if matches!(ev, BrokerEvent::Mint { .. }) {
+                h2.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // A grant emits Mint -> the listener runs.
+        let _g = grant(&b, None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Dropping the handle deregisters: further events don't reach it.
+        drop(sub);
+        let _g2 = grant(&b, None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "dropped subscription must not fire");
     }
 
     #[test]

@@ -253,10 +253,15 @@ validate an unproven model. Sequence it so each step stands alone:
    `held()` projects the walk (lazy — metadata only, no cap, so listing
    wakes no saved provider); `get(label)` vends a live cap (a held grant
    wrapped in a fresh caretaker, a saved cap re-vended as its durable
-   wrapper), packaged with interfaceId + schema for lowering. Deferred:
-   `watch()` (needs broker listener handles — grains re-enumerate per turn
-   until then), the operations half (observe/sever/spawn/attenuate) + its
-   subtree-authorization targeting, and vending platform-synth caps via
+   wrapper), packaged with interfaceId + schema for lowering. `watch(cb)`
+   fires the callback (coalesced) on an authority change — a broker
+   `subscribe` (a new removable-listener handle) bridged over an mpsc to a
+   LocalSet task that owns the cap; the `Subscription` lives in that task,
+   so a dead callback (grain gone) tears the watch down with no listener
+   leak. A LIVE watch (connected sessions), not a durable wake — a
+   hibernated holder isn't woken (that needs a durable callback, a later
+   step). Deferred: the operations half (observe/sever/spawn/attenuate) +
+   its subtree-authorization targeting, and vending platform-synth caps via
    `get()`.
 3. **Prove it on the agent.** ✅ *Built (additive).* basic-chat holds a
    `Self` cap and, each turn, enumerates `held()` and lowers any leaf-tool
