@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
-# Typed `many:` requires slots e2e — the multi-provider agent wiring.
+# Typed `many:` requires slots e2e — runtime slot binding via the
+# powerbox, on individually launched single-grain packages (no
+# multi-grain wiring; install-time `from:` lists are gone).
+#
+# Cluster: llm-fake + llm-router + basic-chat, wired at launch
+# (chat's `llm` require binds to the router via requiresBindings). The
+# router's `providers` slot (`many: true`) starts legitimately EMPTY —
+# every binding arrives at runtime through the powerbox.
 #
 # Asserts:
-#   - the agent package launches with 8 grains (openai + anthropic +
-#     router + enforcer + chat + 3 tools), wired chat → enforcer →
-#     router → { openai, anthropic } via `from:` lists
-#   - the router instance holds one `providers` broker grant per
-#     wired sibling (logical = "providers", labels = grain ids)
-#   - a standalone llm.chat.v1 grain (llm-fake) can be powerbox-offered
-#     INTO the router's `providers` slot at runtime, and the chat's
-#     model list picks up its catalog without any restart (slot grant →
-#     session re-handshake → router catalog rebuild → enforcer → chat)
-#   - the chat itself REFUSES an llm.chat.v1 cap on its accept channel
+#   - the chat REFUSES an llm.chat.v1 cap on its accept channel
 #     (a provider must not become an agent tool)
-#   - auto-routing binds a slot when it's the only channel, and a chat
-#     turn routed to the fake provider's model round-trips through the
-#     full chain
+#   - a standalone llm.chat.v1 grain (llm-fake) powerbox-offered at the
+#     router is AUTO-ROUTED into the `providers` slot (the slot is the
+#     only channel — the router has no accept_cap.v1), minting a
+#     labeled broker grant under logical='providers'
+#   - the chat's model list picks up the new provider's catalog with no
+#     restart anywhere (slot grant → session re-handshake → router
+#     catalog rebuild → chat)
+#   - a SECOND provider offered into the same slot grows the binding
+#     set (0 → 1 → 2 grants) — the multi-binding semantics
+#   - a chat turn routed to the slot-bound provider's model round-trips
+#     through the full chain (chat → router → fake)
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-
-# First-party chat/agent grains are now image-packaged (runtime: image),
+# First-party chat/agent grains are image-packaged (runtime: image),
 # which run under runsc or crun. Default this run to the gVisor
 # tier (the path proven in CI) so the imaged catalog launches; override
 # DARUDE_DEFAULT_ISOLATION to exercise the host-kernel crun path.
@@ -36,55 +41,38 @@ BIN=${BIN:-platformd-rs/target/release/platformd}
 # shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
+for app in llm-fake llm-router basic-chat; do
+  [ -f "platformd-rs/crates/apps/$app/img.tar" ] \
+    || { echo "FAIL: missing $app/img.tar — run scripts/pack-first-party.sh"; exit 1; }
+done
 e2e_reset "$COOKIES"
 start_platformd
 e2e_setup_admin "$COOKIES"
-jqpy() { python3 -c "import sys,json;$1"; }
 
-# --- launch the agent cluster ---------------------------------------
-AGENT_PKG=$(find_package "$COOKIES" "$PORT" agent)
-[ -n "$AGENT_PKG" ] || { echo "FAIL: agent package not in catalog"; exit 1; }
-api -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
-  "http://localhost:$PORT/api/apps/$AGENT_PKG/launch" >/dev/null \
-  || { echo "FAIL: launch agent"; exit 1; }
+# --- launch fake + router + chat, wired chat → router ---------------
+FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT") || { echo "FAIL: launch llm-fake"; exit 1; }
+ROUTER_ID=$(launch_app "$COOKIES" "$PORT" llm-router router) || { echo "FAIL: launch router"; exit 1; }
+CHAT_ID=$(launch_basic_chat "$COOKIES" "$PORT" "$ROUTER_ID") || { echo "FAIL: launch chat"; exit 1; }
+[ -n "$FAKE_ID" ] && [ -n "$ROUTER_ID" ] && [ -n "$CHAT_ID" ] || { echo "FAIL: ids"; exit 1; }
+e2e_wait_ready 3
+echo "PASS: fake + router + chat up; chat's llm bound to the router at launch"
 
-for _ in $(seq 1 60); do
-  READY=$(api "http://localhost:$PORT/api/instances" | jqpy "
-a=json.load(sys.stdin)
-print(sum(1 for i in a if i.get('app_id')=='agent' and i['status']=='ready'))")
-  [ "${READY:-0}" -ge 8 ] && break
-  sleep 1
-done
-[ "${READY:-0}" -ge 8 ] || { echo "FAIL: agent grains ready=$READY/8"; exit 1; }
-echo "PASS: agent cluster up (8 grains: openai+anthropic+router+enforcer+chat+3 tools)"
-
-agent_grain() {
-  api "http://localhost:$PORT/api/instances" | jqpy "
-a=json.load(sys.stdin)
-m=[i['id'] for i in a if i.get('app_id')=='agent' and i.get('grain_id')=='$1']
-print(m[0] if m else '')"
-}
-ROUTER_ID=$(agent_grain router)
-CHAT_ID=$(agent_grain chat)
-[ -n "$ROUTER_ID" ] && [ -n "$CHAT_ID" ] || { echo "FAIL: router/chat ids"; exit 1; }
-
-# --- the from: list minted one providers grant per sibling ----------
-LABELS=$(python3 - "$DATA_DIR/control.sqlite" "$ROUTER_ID" <<'EOF'
+slot_grants() { # count of live providers-slot grants on the router
+  python3 - "$DATA_DIR/control.sqlite" "$ROUTER_ID" <<'EOF'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
-rows = c.execute(
-    "SELECT offer_label FROM capabilities WHERE subject_id=? "
-    "AND logical='providers' AND revoked_at IS NULL ORDER BY offer_label",
-    (sys.argv[2],)).fetchall()
-print(",".join(r[0] or "" for r in rows))
+print(c.execute(
+    "SELECT COUNT(*) FROM capabilities WHERE subject_id=? "
+    "AND logical='providers' AND revoked_at IS NULL",
+    (sys.argv[2],)).fetchone()[0])
 EOF
-)
-[ "$LABELS" = "anthropic,openai" ] || {
-  echo "FAIL: router providers grants = [$LABELS], want [anthropic,openai]"; exit 1; }
-echo "PASS: router holds a labeled providers grant per from: sibling"
+}
+
+# --- the router's many: slot starts empty ---------------------------
+[ "$(slot_grants)" = "0" ] || { echo "FAIL: providers slot not empty at launch"; exit 1; }
+echo "PASS: the providers slot starts empty (no install-time wiring)"
 
 # --- the chat refuses llm.chat.v1 on its accept channel -------------
-FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT") || { echo "FAIL: launch llm-fake"; exit 1; }
 REFUSE=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$CHAT_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"slot\":\"\"}" \
   "http://localhost:$PORT/api/powerbox/offer")
@@ -99,22 +87,13 @@ api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$ROUTER_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"fake\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
   || { echo "FAIL: slot offer"; exit 1; }
-N=$(python3 - "$DATA_DIR/control.sqlite" "$ROUTER_ID" <<'EOF'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
-print(c.execute(
-    "SELECT COUNT(*) FROM capabilities WHERE subject_id=? "
-    "AND logical='providers' AND revoked_at IS NULL",
-    (sys.argv[2],)).fetchone()[0])
-EOF
-)
-[ "$N" = "3" ] || { echo "FAIL: providers grants after offer = $N, want 3"; exit 1; }
-echo "PASS: powerbox offer auto-routed into the providers slot (3 bindings)"
+[ "$(slot_grants)" = "1" ] || { echo "FAIL: providers grants = $(slot_grants), want 1"; exit 1; }
+echo "PASS: powerbox offer auto-routed into the providers slot"
 
 # --- the chat's model list picks the new provider up live -----------
 # No restart anywhere: the slot bind re-handshakes the router, whose
 # catalog rebuild folds in the fake provider's listModels; the chat
-# reads it through the enforcer.
+# reads it through its router binding.
 MODELS=""
 for _ in $(seq 1 20); do
   MODELS=$(api "http://localhost:$PORT/app/$CHAT_ID/api/models" || true)
@@ -125,7 +104,29 @@ echo "$MODELS" | grep -q "gpt-4o-mini-fake" || {
   echo "FAIL: chat model list lacks the slot-bound provider: $MODELS"; exit 1; }
 echo "PASS: chat model list includes the slot-bound provider's catalog"
 
-# --- a chat turn routed to the new provider round-trips -------------
+# --- a second provider grows the binding set (many semantics) -------
+FAKE2_ID=$(launch_fake_llm "$COOKIES" "$PORT") || { echo "FAIL: launch second llm-fake"; exit 1; }
+e2e_wait_ready 4
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$ROUTER_ID\",\"source\":\"$FAKE2_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"fake2\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: second slot offer"; exit 1; }
+[ "$(slot_grants)" = "2" ] || { echo "FAIL: providers grants = $(slot_grants), want 2"; exit 1; }
+LABELS=$(python3 - "$DATA_DIR/control.sqlite" "$ROUTER_ID" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+rows = c.execute(
+    "SELECT offer_label FROM capabilities WHERE subject_id=? "
+    "AND logical='providers' AND revoked_at IS NULL ORDER BY offer_label",
+    (sys.argv[2],)).fetchall()
+print(",".join(r[0] or "" for r in rows))
+EOF
+)
+[ "$LABELS" = "fake,fake2" ] || {
+  echo "FAIL: providers labels = [$LABELS], want [fake,fake2]"; exit 1; }
+echo "PASS: a second offer grew the slot to 2 labeled bindings"
+
+# --- a chat turn routed to the slot-bound provider round-trips ------
 api -X PUT -H 'content-type: application/json' \
   --data '{"model":"gpt-4o-mini-fake"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/models/select" >/dev/null || true
@@ -133,13 +134,12 @@ REPLY=$(api -X POST -H 'content-type: application/json' \
   --data '{"content":"hello"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
 echo "chat reply: $REPLY"
-# The agent chat has tool caps stashed (search/fetch/code auto-offers),
-# so the turn runs the provider's agent() loop — llm-fake answers
-# "fake-agent: ..." there ("fake-echo: ..." is its plain chat() shape).
+# No tools are stashed, so the turn is the provider's plain chat()
+# shape ("fake-echo: ..."); "fake-agent: ..." is its agent() shape.
 # Either prefix proves the turn landed on the slot-bound provider.
 echo "$REPLY" | grep -qE "fake-(agent|echo)" || {
   echo "FAIL: chat turn did not route to the slot-bound provider"; exit 1; }
-echo "PASS: chat → enforcer → router → slot-bound provider round-trip"
+echo "PASS: chat → router → slot-bound provider round-trip"
 
 echo
-echo "OK — typed \`many:\` requires slots pass end to end."
+echo "OK — typed \`many:\` requires slots pass end to end (runtime binding only)."

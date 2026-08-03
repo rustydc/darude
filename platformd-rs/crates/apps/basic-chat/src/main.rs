@@ -1731,21 +1731,20 @@ async fn spawn_and_run(
     // Per-child budget: spawn a fresh enforcer for the child, wired
     // under OUR llm cap, and point the child's llm at it. The child
     // then runs `child chat → child enforcer(budget) → our llm`: it
-    // can't exceed its budget, nor through it drain ours. Needs a
-    // sibling `enforcer` grain in our package (grain-addressed spawn)
-    // — the e2e budget fixture ships one; the default agent package
-    // does NOT (the enforcer left its wiring — unfinished design), so
-    // a budgeted spawn there fails loudly right here. Budget 0 skips
-    // all of this and shares our llm cap directly. The enforcer cap is
-    // held by us (spawn returns a caretaker whose subject is this
-    // grain), so it's delegatable into the child at the next spawn.
+    // can't exceed its budget, nor through it drain ours. The enforcer
+    // is the standalone llm-enforcer package, addressed by packageId —
+    // our manifest's spawner scope names it. If it isn't installed in
+    // the catalog, a budgeted spawn fails loudly right here. Budget 0
+    // skips all of this and shares our llm cap directly. The enforcer
+    // cap is held by us (spawn returns a caretaker whose subject is
+    // this grain), so it's delegatable into the child at the next
+    // spawn.
     let child_llm: Box<dyn ClientHook> = if budget_tokens > 0 {
         let mut ereq = spawner.spawn_request();
         {
             let mut b = ereq.get();
-            b.set_package_id("");
+            b.set_package_id("llm-enforcer");
             b.set_interface("llm.chat.v1");
-            b.set_grain_id("enforcer");
             b.set_name(format!("{name} (budget)"));
             let init = serde_json::json!({ "budgetTokens": budget_tokens }).to_string();
             b.set_params(init.as_bytes());
@@ -1796,7 +1795,8 @@ async fn spawn_and_run(
     let mut req = spawner.spawn_request();
     {
         let mut b = req.get();
-        // Empty packageId = "my own package" (sibling-only allowlist).
+        // Empty packageId = "my own package" (in scope by name via the
+        // manifest's explicit spawn:basic-chat entry).
         b.set_package_id("");
         b.set_interface("subagent.v1");
         b.set_name(name);

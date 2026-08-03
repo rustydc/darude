@@ -137,11 +137,13 @@ wait_ready() { # cookie_jar instance_id timeout_s label
 # on http://*.localhost — browsers accept it, scripts shouldn't try.)
 grain_base() { echo "$BASE/app/$1/"; }
 
-# Instance id of a grain within an app the given user launched.
-grain_of() { # cookie_jar app_id grain_id
+# Instance id by display name, as seen by the given user (re-run
+# reuse: the seed names every instance it launches, so a rerun finds
+# them by the same names).
+instance_named() { # cookie_jar name
   curl -sf -b "$1" "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
-m=[i['id'] for i in a if i.get('app_id')=='$2' and i.get('grain_id')=='$3']
+m=[i['id'] for i in a if i.get('name')=='$2']
 print(m[0] if m else '')"
 }
 
@@ -204,7 +206,7 @@ api "$BASE/api/instances" >/dev/null 2>&1 \
 CHAT_ID=$(api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
 tars=[i['id'] for i in a if i.get('name')=='TARS']
-any_chat=[i['id'] for i in a if i.get('app_id')=='agent' and i.get('grain_id')=='chat']
+any_chat=[i['id'] for i in a if i.get('app_id')=='basic-chat']
 print(tars[0] if tars else (any_chat[0] if any_chat else ''))")
 [ -n "$CHAT_ID" ] || die "no agent chat instance — dev-setup.sh should have launched the agent cluster"
 note "parent's agent chat (TARS): $CHAT_ID"
@@ -231,9 +233,13 @@ restart_parent_agent_cluster() {
   owner=$(api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
 print([i['owner_id'] for i in a if i['id']=='$CHAT_ID'][0])")
+  # The cluster is individually launched single-grain packages
+  # (dev-setup's recipe): everything agent-shaped the owner runs.
   ids=$(api "$BASE/api/instances" | jq_py "
+CLUSTER={'llm-openai-provider','llm-anthropic-provider','llm-router',
+         'basic-chat','web-search','web-fetch','code-exec'}
 a=json.load(sys.stdin)
-print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_id')=='$owner'))")
+print(' '.join(i['id'] for i in a if i.get('app_id') in CLUSTER and i.get('owner_id')=='$owner'))")
   for id in $ids; do
     api -X POST "$BASE/api/instances/$id/stop" >/dev/null 2>&1 || true
   done
@@ -252,7 +258,9 @@ print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i.get('owner_i
 GRANTED_DIGESTS=""
 if [ "${DEMO_HOST_TIER:-1}" = 1 ]; then
   ISOLATION=$(api "$BASE/api/admin/isolation")
-  for app_id in agent mealie photoprism basic-chat memos grist miniflux; do
+  for app_id in llm-openai-provider llm-anthropic-provider llm-router \
+                web-search web-fetch code-exec \
+                mealie photoprism basic-chat memos grist miniflux; do
     PKG=$(pkg_for "$app_id")
     [ -n "$PKG" ] || continue
     read -r DIGEST TIER <<EOF
@@ -833,40 +841,46 @@ if [ -n "$PP_ID" ]; then
 fi
 
 # --- 6. the kid's agent: CASE ------------------------------------------
-AGENT_PKG=$(pkg_for agent)
+# A deliberately MINIMAL cluster, launched as individual single-grain
+# packages and wired explicitly (the recipe pattern): OpenAI provider →
+# enforcer (the hard budget ceiling) → chat. No router, no tool grains
+# — CASE's story is the budget and the read-only Mealie share.
 KID_CHAT=""
-if [ -n "$AGENT_PKG" ]; then
-  if [ -n "$(grain_of "$KID_COOKIES" agent chat)" ]; then
-    note "reusing @$KID_HANDLE's existing agent cluster"
+if [ -n "$(pkg_for basic-chat)" ] && [ -n "$(pkg_for llm-enforcer)" ] \
+    && [ -n "$(pkg_for llm-openai-provider)" ]; then
+  KID_CHAT=$(instance_named "$KID_COOKIES" CASE)
+  KID_ENFORCER=$(instance_named "$KID_COOKIES" "CASE (enforcer)")
+  KID_PROVIDER=$(instance_named "$KID_COOKIES" "CASE (OpenAI)")
+  if [ -n "$KID_CHAT" ]; then
+    note "reusing @$KID_HANDLE's existing CASE cluster"
     # A reused cluster may be partly stopped (hibernation, a prior
-    # tier bounce) — kick everything before the readiness count.
-    for id in $(kapi "$BASE/api/instances" | jq_py "
-a=json.load(sys.stdin)
-print(' '.join(i['id'] for i in a if i.get('app_id')=='agent' and i['status']!='ready'))"); do
+    # tier bounce) — kick everything before proceeding.
+    for id in $KID_CHAT $KID_ENFORCER $KID_PROVIDER; do
       kapi -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
     done
   else
-    kapi -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
-      "$BASE/api/apps/$AGENT_PKG/launch" >/dev/null || die "kid agent launch"
-    note "launched @$KID_HANDLE's agent cluster…"
+    klaunch() { # app_id name [requiresBindings-json]
+      local pkg body
+      pkg=$(pkg_for "$1")
+      body=$(python3 -c "
+import json, sys
+b = {'name': sys.argv[1]}
+if len(sys.argv) > 2 and sys.argv[2]:
+    b['requiresBindings'] = json.loads(sys.argv[2])
+print(json.dumps(b))" "$2" "${3:-}")
+      kapi -X POST -H 'content-type: application/json' --data "$body" \
+        "$BASE/api/apps/$pkg/launch" | jq_py "print(json.load(sys.stdin)['instanceId'])"
+    }
+    KID_PROVIDER=$(klaunch llm-openai-provider "CASE (OpenAI)") \
+      || die "kid provider launch"
+    KID_ENFORCER=$(klaunch llm-enforcer "CASE (enforcer)" "{\"llm\":\"$KID_PROVIDER\"}") \
+      || die "kid enforcer launch"
+    KID_CHAT=$(klaunch basic-chat "CASE" "{\"llm\":\"$KID_ENFORCER\"}") \
+      || die "kid chat launch"
+    note "launched @$KID_HANDLE's CASE cluster (provider → enforcer → chat)…"
   fi
-  for i in $(seq 1 60); do
-    READY=$(kapi "$BASE/api/instances" | jq_py "
-a=json.load(sys.stdin)
-print(sum(1 for i in a if i.get('app_id')=='agent' and i['status']=='ready'))")
-    [ "${READY:-0}" -ge 8 ] && break
-    sleep 1
-  done
-  note "kid agent grains ready ($READY/8)"
 
-  KID_CHAT=$(grain_of "$KID_COOKIES" agent chat)
-  KID_ENFORCER=$(grain_of "$KID_COOKIES" agent enforcer)
-  KID_PROVIDER=$(grain_of "$KID_COOKIES" agent openai)
-
-  # Name it. TARS's sibling gets the sibling's name.
   if [ -n "$KID_CHAT" ]; then
-    kapi -X POST -H 'content-type: application/json' --data '{"name":"CASE"}' \
-      "$BASE/api/instances/$KID_CHAT/rename" >/dev/null || true
     CASE_ID=$(kapi -X POST -H 'content-type: application/json' \
       --data '{"handle":"case","displayName":"CASE"}' \
       "$BASE/api/service-accounts" 2>/dev/null | jq_py "
@@ -904,7 +918,7 @@ except Exception: print('')" || true)
       || note "WARN: read-only mealie offer into CASE failed"
   fi
 else
-  note "SKIP kid agent: agent package not in catalog"
+  note "SKIP kid agent: basic-chat/llm-enforcer/llm-openai-provider not all in catalog"
 fi
 
 # --- 7. Grandma's link --------------------------------------------------

@@ -2,8 +2,9 @@
 
 Three sequence diagrams cover the full path:
 
-1. **Cluster launch + powerbox grant** — installing the agent
-   package, installing rustpad, the user sharing their pad cap into
+1. **Cluster launch + powerbox grant** — launching the agent cluster
+   (individual single-grain packages, wired at launch + via the
+   powerbox), installing rustpad, the user sharing their pad cap into
    the chat grain.
 2. **Agent turn** — a user message reaches the model and the model
    asks to invoke a tool.
@@ -44,9 +45,9 @@ sequenceDiagram
     participant RPB as rustpad-bridge
     participant RPS as rustpad-server
 
-    Note over Browser,RPS: Phase A — install + launch agent package
-    Browser->>HTTP: POST /api/apps/agent/launch
-    HTTP->>Brk: grant_capability rows for cluster wiring [1]
+    Note over Browser,RPS: Phase A — launch the cluster (one package per grain)
+    Browser->>HTTP: POST /api/apps/:pkg/launch × 6 (requiresBindings) [1]
+    HTTP->>Brk: grant_capability rows for the launch bindings [1]
     HTTP->>Sup: StartInstance × 6 (provider, enforcer, chat, code, fetch, search)
     par each grain
         Sup->>Prov: spawn grain → llm-openai-provider [2]
@@ -193,13 +194,14 @@ sequenceDiagram
 
 ## Notes
 
-**[1] Cluster wiring at install.** `install::launch_auto_start_grains`
-mints broker rows for every `from:` requirement in the manifest:
-`chat→enforcer` for `llm`, `enforcer→provider` for `llm`,
-`code→fetch` for `web`. Each gets `display_tag="cluster-wire"` and no
-`offerer_username` (system-driven, no per-user identity). These are
-the same rows that show up in the capabilities UI as
-`Agent (chat) → Agent (budget) llm.chat.v1 [cluster-wire]` etc.
+**[1] Cluster wiring at launch.** The cluster is individual
+single-grain packages — there is no multi-grain package or
+install-time `from:` wiring. Each launch's `requiresBindings` names
+the instance that fills a require slot (`chat→enforcer` for `llm`,
+`enforcer→provider` for `llm`, `code→fetch` for `web`), and the
+launch handler mints one broker grant per binding. These are the same
+rows that show up in the capabilities UI, e.g.
+`Agent (chat) → Agent (budget) llm.chat.v1`.
 
 **[2] sandbox.** Every grain runs under **gVisor/runsc** by default (the
 host-kernel tier, via `crun`, is an admin-granted opt-in for trusted
@@ -212,11 +214,11 @@ env — grains are owner-agnostic; the platform sets identity by scoping
 each grain session to a `Principal` at handshake, and per-request
 identity arrives as proxy headers.
 
-**[3] Auto-offer at launch.** The agent app manifest declares
-`offer_to: chat` on the search/fetch/code grains. The launch handler,
-after dispatching `StartInstance`, iterates these and fires
-`OfferCap` for each with `offerer_username: None` — system-driven, no
-identity binding. The broker rows are durable
+**[3] Tool offers via the powerbox.** The search/fetch/code grains'
+caps reach the chat as ordinary powerbox offers
+(`POST /api/powerbox/offer`), fired by whoever assembles the cluster
+(dev-setup's recipe, or the user by hand) — there is no manifest
+`offer_to:` auto-offer. The broker rows are durable
 (`display_tag="powerbox:<source>"`).
 
 **[4] OpaqueCap on the wire.** Every offered cap is wrapped in an

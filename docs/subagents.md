@@ -91,25 +91,23 @@ child gets its own from its manifest, scoped by the platform.
 
 ## Per-child budgets
 
-**Status:** implemented, covered by the e2e fixture
-(`scripts/e2e-subagent-budget-rs.sh`, `scripts/fixtures/agent-budget`)
-— but **not available in the default agent package**, which no longer
-bundles an enforcer grain (the enforcer's ledger is in-memory and
-resets on restart/hibernation; until that design settles it ships only
-as a standalone building-block package). In a package without a
-sibling `enforcer` grain, a `budgetTokens > 0` spawn fails loudly at
-the enforcer-spawn step. With no budget, a subagent's delegated llm cap
-is a plain delegation of the parent's. In a package that does bundle
-one, pass `budgetTokens` to `subagent_mgr.spawn` and the parent spawns
-a **fresh enforcer for the child**:
+**Status:** implemented, covered end to end by
+`scripts/e2e-subagent-budget-rs.sh` (individually launched single-grain
+packages — no fixture). The chat addresses the **standalone
+`llm-enforcer` package by `packageId`**; its manifest spawner scope
+names it (`spawn:llm-enforcer`, next to `spawn:basic-chat` for
+subagent copies). If llm-enforcer isn't installed in the catalog, a
+`budgetTokens > 0` spawn fails loudly at the enforcer-spawn step. With
+no budget, a subagent's delegated llm cap is a plain delegation of the
+parent's. Pass `budgetTokens` to `subagent_mgr.spawn` and the parent
+spawns a **fresh enforcer for the child**:
 
 ```
 child chat → child enforcer (budget) → parent enforcer → provider
 ```
 
-- The parent spawns the enforcer grain from its own package
-  (grain-addressed spawn: `spawn.v1`'s `grainId`, needed because the
-  agent package has several grains providing `llm.chat.v1`), delegating
+- The parent spawns the standalone llm-enforcer package
+  (package-addressed spawn: `spawn.v1`'s `packageId`), delegating
   its *own* llm cap as that enforcer's upstream. So the child's spend
   still flows through — and counts against — the parent's enforcer; the
   child enforcer adds a **tighter, independent cap on top**. A runaway

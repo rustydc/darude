@@ -260,8 +260,15 @@ fn main() -> Result<()> {
                 let upstreams: HashMap<String, llm_chat_v1::Client> = cached.borrow().clone();
                 let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
                 ordered.sort(); // deterministic default
+                // ZERO upstreams is a legitimate launch state: with
+                // install-time wiring gone, every provider arrives at
+                // runtime through the powerbox (`providers` slot). Vend
+                // a working session anyway — the catalog is empty and
+                // each chat call fails with a clear "no provider" until
+                // the first offer lands, which re-handshakes this grain
+                // with the new binding set.
                 if upstreams.is_empty() {
-                    return Err(anyhow::anyhow!("router: no llm.chat.v1 upstreams bound yet"));
+                    tracing::info!("router: no upstreams bound yet — serving an empty catalog");
                 }
 
                 // (Re)build the shared catalog when the binding set

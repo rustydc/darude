@@ -263,8 +263,17 @@ pub fn spawn_authorized(
     scope: &SpawnScope,
     spawner_id: &str,
     package_id: &str,
+    app_id: &str,
 ) -> anyhow::Result<()> {
-    if scope.packages.iter().any(|p| p == package_id) {
+    // An explicit entry may name either identity: the install-minted
+    // package ROW id (the sibling-only default entry) or the
+    // manifest-stable APP id (what a manifest-declared `spawn:<id>`
+    // names — row ids are per-install uuids a manifest can't know).
+    if scope
+        .packages
+        .iter()
+        .any(|p| p == package_id || (!app_id.is_empty() && p == app_id))
+    {
         return Ok(());
     }
     if scope.star {
@@ -286,6 +295,39 @@ pub fn spawn_authorized(
         "cap not authorized to spawn package {package_id} (explicit scope: {:?})",
         scope.packages
     )
+}
+
+/// Resolve a spawn() packageId reference to an installed package.
+/// Accepts either a package ROW id (the install-minted uuid — what
+/// the empty-packageId self-spawn resolves to) or a manifest APP id
+/// (`id:` in the yaml — the stable name a caller or a manifest's
+/// `spawn:<id>` scope entry can know statically). An app-id lookup
+/// takes the newest install. Returns (row_id, manifest).
+pub fn resolve_package_ref(
+    db: &Db,
+    package_ref: &str,
+) -> anyhow::Result<(String, crate::manifest::Manifest)> {
+    if let Ok(m) = crate::rpc::offer::read_manifest_for_package(db, package_ref) {
+        return Ok((package_ref.to_string(), m));
+    }
+    let rows: Vec<(String, String)> = db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = c.prepare(
+            "SELECT id, manifest_json FROM app_packages ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for (row_id, manifest_json) in rows {
+        let is_match = serde_json::from_str::<serde_json::Value>(&manifest_json)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(|i| i == package_ref))
+            .unwrap_or(false);
+        if is_match {
+            let m = crate::rpc::offer::read_manifest_for_package(db, &row_id)?;
+            return Ok((row_id, m));
+        }
+    }
+    anyhow::bail!("package {package_ref} not registered")
 }
 
 /// Is `package_id` blocked in the spawn ledger for `spawner_id` or
@@ -824,13 +866,23 @@ async fn do_spawn(
     spawn_mask: Vec<String>,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
-    // 0. Authorization + governance, all before any row exists, all
+    // 0. Resolve the packageId reference. spawn() addresses a package
+    //    by either its install-minted ROW id (what the empty-packageId
+    //    self-spawn resolves to) or its manifest-stable APP id (what a
+    //    caller names statically — e.g. basic-chat spawning
+    //    "llm-enforcer"; row ids are per-install uuids no manifest can
+    //    know). Resolved before the gate so authorization sees both
+    //    identities and the ledger records the real row.
+    let (package_id, pkg_manifest) = resolve_package_ref(&db, &package_id)?;
+    let app_id = pkg_manifest.id.clone();
+
+    // 0.5 Authorization + governance, all before any row exists, all
     //    recorded in the spawn ledger (refusals included — the owner
     //    sees what a grain TRIED, the egress-ledger discipline):
     //    scope gate (explicit entry, or star ∩ live owner launch
     //    policy), owner blocks (spawner or any ancestor), then the
     //    platform resource limits (depth / subtree / rate).
-    let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id)
+    let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id, &app_id)
         .and_then(|()| {
             match spawn_block_on_chain(&db, &broker, &spawner_id, &package_id)? {
                 Some(holder) if holder == spawner_id => {
@@ -853,13 +905,11 @@ async fn do_spawn(
     // policy event; no ledger row).
     let child_bound = narrow_mask(&scope, &spawn_mask)?;
 
-    // 1. Look up the package + its manifest, then pick the grain
-    //    template. When `grain_hint` names a grain, use it (and check
-    //    it advertises the interface); otherwise select by interface
-    //    alone, which is an error if more than one grain matches (the
-    //    caller must then disambiguate with grainId).
-    let pkg_manifest = crate::rpc::offer::read_manifest_for_package(&db, &package_id)
-        .with_context(|| format!("package {package_id} not registered"))?;
+    // 1. Pick the grain template out of the resolved manifest. When
+    //    `grain_hint` names a grain, use it (and check it advertises
+    //    the interface); otherwise select by interface alone, which is
+    //    an error if more than one grain matches (the caller must then
+    //    disambiguate with grainId).
     let grain = if !grain_hint.is_empty() {
         let g = pkg_manifest.grain(&grain_hint).ok_or_else(|| {
             anyhow::anyhow!("package {package_id} has no grain `{grain_hint}`")
@@ -1628,12 +1678,12 @@ grains:
 
         // published (the default) ⇒ any real user ⇒ permitted, even
         // from the grain-held child.
-        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap();
 
         // Flip the package to restricted: the same call refuses at
         // the very next evaluation — nothing stored, nothing synced.
         f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
-        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id)
+        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "")
             .unwrap_err();
         assert!(err.to_string().contains("launch policy"), "{err}");
 
@@ -1641,12 +1691,12 @@ grains:
         let root =
             crate::users::ensure_user_root_cap(&f.db, "owner-user").unwrap();
         f.broker.grant_launch("owner-user", &f.package_id, &root).unwrap();
-        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap();
 
         // An explicit entry ignores policy entirely — it IS the grant.
         let explicit = SpawnScope { star: false, packages: vec![f.package_id.clone()] };
         f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
-        spawn_authorized(&f.db, &f.broker, &explicit, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &explicit, &f.child_inst, &f.package_id, "").unwrap();
 
         // Empty scope spawns nothing, and an unknown package refuses.
         let err = spawn_authorized(
@@ -1655,6 +1705,24 @@ grains:
             &SpawnScope::default(),
             &f.child_inst,
             &f.package_id,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not authorized"), "{err}");
+
+        // An explicit entry naming the manifest-stable APP id admits a
+        // spawn of that package too (row ids are per-install uuids a
+        // manifest's declared `spawn:<id>` can't know).
+        let by_app = SpawnScope { star: false, packages: vec!["llm-enforcer".into()] };
+        spawn_authorized(&f.db, &f.broker, &by_app, &f.child_inst, &f.package_id, "llm-enforcer")
+            .unwrap();
+        let err = spawn_authorized(
+            &f.db,
+            &f.broker,
+            &by_app,
+            &f.child_inst,
+            &f.package_id,
+            "other-app",
         )
         .unwrap_err();
         assert!(err.to_string().contains("not authorized"), "{err}");
@@ -1667,7 +1735,7 @@ grains:
         // the users table doesn't know — fail closed.
         let star = SpawnScope { star: true, packages: vec![] };
         let err =
-            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap_err();
+            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap_err();
         assert!(err.to_string().contains("no live owning user"), "{err}");
     }
 

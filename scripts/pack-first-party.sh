@@ -41,19 +41,6 @@ pack() { # <binary> <out-archive>
 
 for b in "${STANDALONE[@]}"; do pack "$b" "$APPS/$b/img.tar"; done
 
-# The agent multi-grain package: one archive per grain.
-pack llm-openai-provider    "$APPS/agent/openai.tar"
-pack llm-anthropic-provider "$APPS/agent/anthropic.tar"
-pack llm-router             "$APPS/agent/router.tar"
-pack basic-chat             "$APPS/agent/chat.tar"
-pack web-search             "$APPS/agent/search.tar"
-pack web-fetch              "$APPS/agent/fetch.tar"
-pack code-exec              "$APPS/agent/code.tar"
-
-# apps/workspace bundles the monitor as a sibling grain (its own archive next to
-# the workspace image built by apps/workspace/build.sh).
-pack workspace-monitor      "$ROOT/apps/workspace/monitor.tar"
-
 # --- e2e fixtures ---------------------------------------------------------
 # Two fixtures are shell scripts rather than Rust binaries. They used to run
 # /bin/sh out of the host /usr bind; with the binary tier gone they carry a
@@ -73,4 +60,4 @@ bash "$PACK_APP" --busybox \
   --name "darude.local/late-ready" \
   --out "$FIXTURES/late-ready/img.tar" >/dev/null
 
-echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 7 agent + monitor + 2 fixture archives"
+echo "pack-first-party: packed ${#STANDALONE[@]} standalone + 2 fixture archives"

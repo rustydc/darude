@@ -656,8 +656,6 @@ fn maybe_seed_defaults(
         // fine-grained PAT entered via the grain's own UI; egress
         // pinned to api.github.com + github.com).
         "platformd-rs/crates/apps/github-bridge",
-        // The agent multi-grain package — the user-facing chat.
-        "platformd-rs/crates/apps/agent",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
         // host before launch.
         "apps/wave",
