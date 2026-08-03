@@ -50,10 +50,12 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         &'a self,
         grain_id: &'a str,
         principal: &'a crate::rpc::session_pool::PrincipalKey,
-        // The consumer session's own rights are NOT used to dial the
-        // provider — each binding is dialed under its GRANT's rights
-        // (see below), so an attenuated cap stays attenuated.
-        _rights: &'a [String],
+        // Per-session rights are the discovery-query filter now (step 4):
+        // passed straight to enumerate_held. Empty on the platform channel
+        // (where requires resolve), so today this filters nothing. Each
+        // binding is still DIALED under its own GRANT's rights (below), so an
+        // attenuated cap stays attenuated regardless of the session.
+        rights: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RequiredCap>>> + 'a>>
     {
         Box::pin(async move {
@@ -73,14 +75,33 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
             let grain = manifest
                 .grain(&grain_template_id)
                 .unwrap_or_else(|| manifest.primary_grain());
-            let caps = self
-                .sup
-                .broker
-                .list_capabilities_for_subject(grain_id)?;
+            // Source the enumeration from the discovery walk (docs/
+            // self-discovery.md, migration step 4: the handshake is answered
+            // OVER discovery). `enumerate_held` is the same held-grants walk
+            // `Self.held()` uses; the requires resolver picks the grants whose
+            // `logical` fills a manifest slot, and `rights` is the discovery
+            // query filter. Behaviour-preserving today: the platform channel
+            // passes empty rights (no filtering) and the grant set + order
+            // match the old list_capabilities_for_subject. Saved caps are
+            // skipped here — requires are LIVE grants; durable held caps
+            // re-vend through the restored resolver.
+            let details = crate::rpc::discovery::enumerate_held(
+                &self.sup.broker.db(),
+                &self.sup.broker,
+                grain_id,
+                rights,
+            )?;
             let starter: Rc<dyn InstanceStarter> =
                 Rc::new(SupervisorStarter { sup: self.sup.clone() });
             let mut out: Vec<crate::rpc::session_pool::RequiredCap> = Vec::new();
-            for cap in caps {
+            for d in details {
+                if d.source != darude_broker::CapSource::Grant {
+                    continue;
+                }
+                // The row backs the per-cap vending below (arms + caretaker).
+                let Some(cap) = self.sup.broker.get_capability(&d.cap_id)? else {
+                    continue;
+                };
                 let Some(logical) = cap.logical.clone() else {
                     continue;
                 };

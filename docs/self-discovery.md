@@ -280,8 +280,18 @@ validate an unproven model. Sequence it so each step stands alone:
    deduped: the stash stays primary; Self fills the gap. Re-enumeration is
    per-turn (the turn loop already rebuilds tools) pending `watch()`. Full
    replacement of the ad-hoc tool assembly is the eventual destination.
-4. **Compatibility shim.** Keep `handshake(requires) -> provides` answered
-   *over* discovery internally, so existing grains don't change.
+4. **Compatibility shim.** ✅ *Built.* `SupervisorRequiresResolver` now
+   sources its cap enumeration from `rpc::discovery::enumerate_held` (the
+   same held-grants walk `Self.held()` uses) instead of a separate
+   `list_capabilities_for_subject`, picking the grants whose `logical` fills
+   a manifest slot. Per-session `rights` is passed straight through as the
+   discovery query filter — so "per-session rights filtering becomes a
+   filter on the query" is now literally true (empty on the platform channel
+   today, hence behaviour-preserving: same grant set + order, unchanged
+   per-cap vending). The handshake and discovery share one walk, which is
+   what lets step 5 retire the push paths. `provides` stays declared;
+   grains are unchanged. Proven end to end by
+   `tests/handshake_over_discovery.rs` (real install → wire → resolve).
 5. **Retire the push paths** — `RebindRequires`, `restored`, bespoke offer
    delivery — only once nothing depends on them.
 
