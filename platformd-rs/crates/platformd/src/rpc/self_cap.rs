@@ -31,7 +31,7 @@ use darude_broker::{Broker, CapSource, Db};
 use super::generic_caretaker::mint_caretaker;
 use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
-use super::triggers::DurableTriggerHook;
+use capnp::private::capability::ClientHook;
 use darude_wire::self_v1_capnp::self_;
 use darude_wire::trigger_v1_capnp::trigger;
 
@@ -101,6 +101,84 @@ impl SelfImpl {
         }
         Ok(cap_id)
     }
+
+    /// Vend the live-but-LAZY cap for a discovered entry — the shared core of
+    /// held()'s inline cap and get(). A grant becomes a caretaker over its
+    /// provider; a SAVED cap becomes a caretaker over a *restore-backed*
+    /// provider (LazyProvider::sub_object), so calling it wakes the provider
+    /// and restore()s the sub-object at its REAL interface. Neither dials
+    /// anything until called — enumerating wakes nothing. None for a
+    /// platform-synthesized cap (served by platformd, acquired via requires,
+    /// not vendable through Self) or a vend failure.
+    fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+        let interface = entry.interface.as_deref()?;
+        match entry.source {
+            CapSource::Saved => self.vend_saved(entry, interface),
+            CapSource::Grant => {
+                if super::is_platform_synth(interface) {
+                    return None;
+                }
+                self.vend_grant(entry, interface)
+            }
+        }
+    }
+
+    fn vend_grant(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+        let row = self.broker.get_capability(&entry.cap_id).ok().flatten()?;
+        // Dial as the offerer for an offered cap, else as the session
+        // principal — the requires resolver's exact rule.
+        let source_principal = match row.offerer_username.as_deref() {
+            Some(u) if !u.is_empty() => PrincipalKey {
+                username: u.to_string(),
+                display_name: super::offer::lookup_display_name(&self.db, u).unwrap_or_default(),
+            },
+            _ => self.principal.clone(),
+        };
+        let provider = LazyProvider::direct(
+            row.object_id.clone(),
+            interface.to_string(),
+            self.starter.clone(),
+            self.sessions.clone(),
+            source_principal,
+            entry.rights.clone(),
+        );
+        mint_caretaker(&self.broker, &row, interface, &self.subject_id, &self.session_id, provider)
+    }
+
+    fn vend_saved(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+        use base64::Engine;
+        // The SturdyRef backs the restore: (provider, real interface,
+        // sub-object key, sever anchor). Live-filtered — a severed ref is
+        // gone. The provider is NOT dialed here; the caretaker restores on
+        // first call, so listing wakes nothing.
+        let token = entry.token.as_deref()?;
+        let row = self.broker.restore_sturdy_ref_privileged(token).ok().flatten()?;
+        let anchor = self.broker.get_capability(row.parent_cap_id.as_deref()?).ok().flatten()?;
+        let provider = match row.object_id.as_deref() {
+            Some(b64) => {
+                let obj = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64).ok()?;
+                LazyProvider::sub_object(
+                    row.provider_id.clone(),
+                    interface.to_string(),
+                    obj,
+                    self.starter.clone(),
+                    self.sessions.clone(),
+                    self.principal.clone(),
+                    Vec::new(),
+                )
+            }
+            // A whole-bootstrap saved ref (no sub-object): dial its interface.
+            None => LazyProvider::direct(
+                row.provider_id.clone(),
+                interface.to_string(),
+                self.starter.clone(),
+                self.sessions.clone(),
+                self.principal.clone(),
+                Vec::new(),
+            ),
+        };
+        mint_caretaker(&self.broker, &anchor, interface, &self.subject_id, &self.session_id, provider)
+    }
 }
 
 impl darude_wire::introspectable_capnp::introspectable::Server for SelfImpl {
@@ -147,6 +225,13 @@ impl self_::Server for SelfImpl {
             ent.set_offerer(c.offerer_username.as_deref().unwrap_or(""));
             ent.set_tag(c.display_tag.as_deref().unwrap_or(""));
             ent.set_logical(c.logical.as_deref().unwrap_or(""));
+            // The live-but-lazy cap, inline. For grants (the common case) this
+            // is one round trip — no follow-up get() needed; for saved caps a
+            // restore-backed caretaker. Null when the platform can't vend it
+            // (a platform-synth manager). Nothing is dialed here.
+            if let Some(hook) = self.vend_entry(c) {
+                ent.init_cap().set_as_capability(hook);
+            }
         }
         Promise::ok(())
     }
@@ -165,72 +250,22 @@ impl self_::Server for SelfImpl {
             return Promise::ok(());
         };
         let interface = entry.interface.clone().unwrap_or_default();
-
-        let hook: Box<dyn capnp::private::capability::ClientHook> = match entry.source {
-            CapSource::Saved => {
-                // Re-vend the durable wrapper, exactly as the handshake does.
-                DurableTriggerHook::new(
-                    self.subject_id.clone(),
-                    entry.token.clone().unwrap_or_default(),
-                    entry.parent_id.clone(),
-                    self.db.clone(),
-                    self.broker.clone(),
-                    self.sessions.clone(),
-                    self.starter.clone(),
-                )
-            }
-            CapSource::Grant => {
-                // Platform-synthesized caps are served by platformd, not a
-                // provider grain — they arrive via requires, not through a
-                // caretaker. Vending them through Self is a later step.
-                if super::is_platform_synth(&interface) {
-                    return Promise::err(capnp::Error::failed(format!(
-                        "self.get: {label:?} ({interface}) is a platform capability — \
-                         acquired via requires, not vendable through Self yet"
-                    )));
-                }
-                let Ok(Some(row)) = self.broker.get_capability(&entry.cap_id) else {
-                    return Promise::err(capnp::Error::failed(format!(
-                        "self.get: cap row {} is gone",
-                        entry.cap_id
-                    )));
-                };
-                // Dial as the offerer for an offered cap, else as the session
-                // principal — the requires resolver's exact rule.
-                let source_principal = match row.offerer_username.as_deref() {
-                    Some(u) if !u.is_empty() => PrincipalKey {
-                        username: u.to_string(),
-                        display_name: super::offer::lookup_display_name(&self.db, u)
-                            .unwrap_or_default(),
-                    },
-                    _ => self.principal.clone(),
-                };
-                let provider = LazyProvider::direct(
-                    row.object_id.clone(),
-                    interface.clone(),
-                    self.starter.clone(),
-                    self.sessions.clone(),
-                    source_principal,
-                    entry.rights.clone(),
-                );
-                match mint_caretaker(
-                    &self.broker,
-                    &row,
-                    &interface,
-                    &self.subject_id,
-                    &self.session_id,
-                    provider,
-                ) {
-                    Some(h) => h,
-                    None => {
-                        return Promise::err(capnp::Error::failed(format!(
-                            "self.get: could not mint caretaker for {label:?}"
-                        )))
-                    }
-                }
-            }
+        // A platform-synthesized cap is served by platformd, not a provider
+        // grain — it arrives via requires, not a caretaker. Refuse explicitly
+        // (held() just leaves its cap null).
+        if entry.source == CapSource::Grant && super::is_platform_synth(&interface) {
+            return Promise::err(capnp::Error::failed(format!(
+                "self.get: {label:?} ({interface}) is a platform capability — \
+                 acquired via requires, not vendable through Self"
+            )));
+        }
+        // get() is now just held()'s inline vend, addressed by label —
+        // convenience for a caller that wants one cap without the list (and
+        // the schema packaged for lowering).
+        let Some(hook) = self.vend_entry(&entry) else {
+            results.get().set_found(false);
+            return Promise::ok(());
         };
-
         let mut r = results.get();
         if let Some((iface_id, schema)) = darude_wire::schema_for_interface(&interface) {
             r.set_interface_id(iface_id);
@@ -470,6 +505,13 @@ mod tests {
                 .and_then(|t| t.to_str().ok())
                 .unwrap_or("");
             assert_eq!(spawner_logical, "spawner", "held() exposes the requires slot");
+            // The live cap is inline for a grant — no follow-up get() needed.
+            let echo_has_cap = entries
+                .iter()
+                .find(|e| e.get_label().unwrap().to_str().unwrap() == "echo")
+                .map(|e| e.has_cap())
+                .unwrap_or(false);
+            assert!(echo_has_cap, "held() inlines the live cap for a grant");
 
             // get() vends a live cap for the offered tool (lazily — no dial).
             let mut req = client.get_request();

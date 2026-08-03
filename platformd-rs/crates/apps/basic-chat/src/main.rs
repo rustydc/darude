@@ -689,33 +689,22 @@ impl AppCtx {
     /// (drop it); `Err(())` = a transient discovery failure (leave as-is).
     /// An associated fn so it's testable against a stub Self.
     async fn llm_from_self(sc: &self_::Client) -> Result<Option<llm_chat_v1::Client>, ()> {
-        // Find the llm slot's label (owned, so the response reader isn't held
-        // across the get() await below).
-        let label: Option<String> = {
-            let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
-            let entries = resp.get().map_err(|_| ())?.get_entries().map_err(|_| ())?;
-            let mut lbl = None;
-            for e in entries.iter() {
-                let logical = e.get_logical().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
-                if logical == "llm" {
-                    lbl = e.get_label().ok().and_then(|t| t.to_str().ok()).map(String::from);
-                    break;
+        // held() inlines the live cap, so one round trip: find the entry whose
+        // slot is "llm" and take its cap. get_as_capability owns the hook
+        // (add_ref), so the returned Client outlives the response reader.
+        let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
+        let entries = resp.get().map_err(|_| ())?.get_entries().map_err(|_| ())?;
+        for e in entries.iter() {
+            let logical = e.get_logical().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if logical == "llm" {
+                if !e.has_cap() {
+                    return Ok(None); // slot present but not vendable
                 }
+                let cap: llm_chat_v1::Client = e.get_cap().get_as_capability().map_err(|_| ())?;
+                return Ok(Some(cap));
             }
-            lbl
-        };
-        let Some(label) = label else {
-            return Ok(None); // slot absent — the binding was severed
-        };
-        let mut req = sc.get_request();
-        req.get().set_label(label.as_str());
-        let got = req.send().promise.await.map_err(|_| ())?;
-        let r = got.get().map_err(|_| ())?;
-        if !r.get_found() {
-            return Ok(None);
         }
-        let cap: llm_chat_v1::Client = r.get_cap().get_as_capability().map_err(|_| ())?;
-        Ok(Some(cap))
+        Ok(None) // slot absent — the binding was severed
     }
 
     /// "Enumerate Self, lower" (docs/self-discovery.md step 3): walk
@@ -726,78 +715,55 @@ impl AppCtx {
         sc: &self_::Client,
         stashed: &std::collections::HashSet<String>,
     ) -> Vec<StashedCap> {
-        // Pass 1: enumerate, collecting owned (label, interface) for the
-        // lowerable leaves — so the capnp response reader isn't held across
-        // the get() awaits below.
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        match sc.held_request().send().promise.await {
-            Ok(resp) => match resp.get().and_then(|r| r.get_entries()) {
-                Ok(entries) => {
-                    for e in entries.iter() {
-                        // Only live grants; a saved cap re-vends as a trigger
-                        // wrapper, not its own interface, so can't be lowered.
-                        if e.get_source().unwrap_or(self_::Source::Saved)
-                            != self_::Source::Grant
-                        {
-                            continue;
-                        }
-                        let label =
-                            e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
-                        let interface = e
-                            .get_interface()
-                            .ok()
-                            .and_then(|t| t.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        // Skip infrastructure + already-stashed tools.
-                        if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
-                            continue;
-                        }
-                        if stashed.contains(&label) {
-                            continue;
-                        }
-                        candidates.push((label, interface));
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("self.held entries: {e}");
-                    return Vec::new();
-                }
-            },
+        // One pass: held() now inlines the live cap per entry, so there's no
+        // follow-up get() — and no await inside the loop, so the response
+        // reader can stay borrowed throughout.
+        let resp = match sc.held_request().send().promise.await {
+            Ok(r) => r,
             Err(e) => {
                 tracing::warn!("self.held: {e}");
                 return Vec::new();
             }
-        }
-        // Pass 2: vend + lower each leaf whose schema we can package.
+        };
+        let entries = match resp.get().and_then(|r| r.get_entries()) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("self.held entries: {e}");
+                return Vec::new();
+            }
+        };
         let mut out = Vec::new();
-        for (label, interface) in candidates {
-            let Some((iface_id, schema)) = darude_wire::compiled_schema_for_interface(&interface)
+        for e in entries.iter() {
+            // Only live grants; a saved cap's inline caretaker restores on
+            // call — fine to lower too, but the tool stash is grant-shaped, so
+            // keep to grants for now.
+            if e.get_source().unwrap_or(self_::Source::Saved) != self_::Source::Grant {
+                continue;
+            }
+            let label = e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let interface = e.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            // Skip infrastructure, already-stashed tools, and any entry the
+            // platform couldn't vend (a platform-synth manager: no inline cap).
+            if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
+                continue;
+            }
+            if stashed.contains(label) || !e.has_cap() {
+                continue;
+            }
+            let Some((iface_id, schema)) = darude_wire::compiled_schema_for_interface(interface)
             else {
                 continue;
             };
-            let mut req = sc.get_request();
-            req.get().set_label(label.as_str());
-            let got = match req.send().promise.await {
-                Ok(g) => g,
-                // get() refuses platform-synth caps (managers) — expected; skip.
-                Err(_) => continue,
-            };
-            let Ok(reader) = got.get() else { continue };
-            if !reader.get_found() {
-                continue;
-            }
-            let cap_ptr = reader.get_cap();
             // The phantom type on get_as_capability is irrelevant — the
             // underlying hook is the real cap; StashedCap carries the schema
             // + iface_id separately for lowering.
-            let Ok(carrier) = cap_ptr.get_as_capability::<self_::Client>() else {
+            let Ok(carrier) = e.get_cap().get_as_capability::<self_::Client>() else {
                 continue;
             };
             out.push(StashedCap {
                 cap: carrier.into_client_hook(),
                 iface_id,
-                label,
+                label: label.to_string(),
                 schema: schema.to_vec(),
             });
         }
@@ -3648,12 +3614,17 @@ mod tests {
                 ("llm", "llm.chat.v1", self_::Source::Grant),
                 ("cb", "trigger.v1", self_::Source::Saved),
             ];
+            use capnp::capability::FromClientHook;
             let mut list = results.get().init_entries(rows.len() as u32);
             for (i, (label, iface, source)) in rows.iter().enumerate() {
                 let mut e = list.reborrow().get(i as u32);
                 e.set_label(label);
                 e.set_interface(iface);
                 e.set_source(*source);
+                // held() inlines the live cap; a lowerable grant carries one.
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                e.init_cap().set_as_capability(cap.into_client_hook());
             }
             capnp::capability::Promise::ok(())
         }
@@ -3737,6 +3708,11 @@ mod tests {
                 e.set_interface("web.fetch.v1");
             }
             e.set_source(self_::Source::Grant);
+            // held() inlines the live cap; llm_from_self reads it directly.
+            use capnp::capability::FromClientHook;
+            let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                capnp_rpc::new_client(NullCap);
+            e.init_cap().set_as_capability(cap.into_client_hook());
             capnp::capability::Promise::ok(())
         }
         fn get(

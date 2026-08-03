@@ -250,10 +250,15 @@ validate an unproven model. Sequence it so each step stands alone:
    per-session rights-filter semantics (an open question below).
 2. **`Self` read** — ✅ *Built (read half).* `self.v1`
    (`rpc::self_cap::SelfImpl`, vended as a platform require like spawn/…):
-   `held()` projects the walk (lazy — metadata only, no cap, so listing
-   wakes no saved provider); `get(label)` vends a live cap (a held grant
-   wrapped in a fresh caretaker, a saved cap re-vended as its durable
-   wrapper), packaged with interfaceId + schema for lowering. `watch(cb)`
+   `held()` projects the walk and **inlines a live-but-lazy cap per entry** —
+   a grant forwards to its provider; a saved cap is a *restore-backed*
+   caretaker (`LazyProvider::sub_object`) that wakes the provider +
+   `restore()`s the sub-object at its real interface on first call. Neither
+   dials anything until called, so enumerating still wakes nothing — the
+   earlier "restored on get, not list" split was a red herring (an eager
+   restore we never actually did). `get(label)` is now just that same vend
+   addressed by one label (schema packaged for lowering), for a caller that
+   wants one cap without the list. `watch(cb)`
    fires the callback (coalesced) on an authority change — a broker
    `subscribe` (a new removable-listener handle) bridged over an mpsc to a
    LocalSet task that owns the cap; the `Subscription` lives in that task,

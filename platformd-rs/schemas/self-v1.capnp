@@ -85,6 +85,13 @@ interface Self extends(Intro.Introspectable) {
     # refresh (or drop) a requires binding on a `watch` fire instead of
     # waiting for the platform to evict + re-handshake it.
     logical     @7 :Text;
+    # The LIVE cap for this entry — a lazy caretaker that dials nothing
+    # until called (a grant forwards to its provider; a SAVED cap wakes the
+    # provider + restore()s the sub-object on first call, at its real
+    # interface). So enumerating still wakes nothing — the "wake" only ever
+    # happens on use, for either kind. Null for a cap the platform can't vend
+    # through Self (a platform-synthesized manager — acquired via requires).
+    cap         @8 :Capability;
   }
 
   enum Source {
