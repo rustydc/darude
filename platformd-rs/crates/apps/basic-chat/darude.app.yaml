@@ -60,4 +60,12 @@ requires:
   delegate:
     interface: delegate.v1
     rights: [delegate]
+  # The reflective self-discovery handle (self.v1). Each turn the agent
+  # enumerates its held authority through this and lowers any leaf-tool
+  # cap not already in the stash — so a cap it holds but that never rode
+  # the powerbox (e.g. one delegated to it) still becomes a usable tool.
+  # See docs/self-discovery.md (migration step 3).
+  self:
+    interface: self.v1
+    rights: [read]
 

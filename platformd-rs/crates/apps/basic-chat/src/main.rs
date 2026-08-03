@@ -43,6 +43,7 @@ use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
 use darude_runtime::{accept_cap, llm_chat_v1, subagent_mgr, subagent_v1, taggable};
 use darude_wire::delegate_v1_capnp::delegate;
+use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
@@ -318,6 +319,12 @@ struct AppCtx {
     /// stashed tool and hands a subagent its own durable hold. The model
     /// never touches this cap directly (nor the tokens it mints).
     delegate_cap: Rc<RefCell<Option<delegate::Client>>>,
+    /// The reflective self-discovery handle (self.v1, the `self` require).
+    /// Each turn the agent enumerates its held authority through this and
+    /// lowers any leaf-tool caps that aren't already in the stash — so a
+    /// cap it holds but that never rode the powerbox (e.g. one delegated to
+    /// it) still becomes a usable tool (docs/self-discovery.md, step 3).
+    self_cap: Rc<RefCell<Option<self_::Client>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
     /// attention channel to the grain owner's devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
@@ -635,6 +642,113 @@ impl AppCtx {
             label: "subagent".into(),
             schema: schema.to_vec(),
         })
+    }
+
+    /// Source extra tools from the reflective Self handle (self.v1),
+    /// migration step 3: "enumerate Self, lower." Each turn we walk the
+    /// agent's *held* authority and lower any LEAF-tool cap that isn't
+    /// already a stash tool — so a cap the agent holds but that never rode
+    /// the powerbox (e.g. one delegated to it) still becomes callable. This
+    /// is additive and deduped: the stash stays the primary source; Self
+    /// only fills the gap. Best-effort — a discovery hiccup drops the extra
+    /// tools for a turn, it never fails the turn (the stash still stands).
+    ///
+    /// Bounded to what get() can vend today: live GRANT leaves (a saved
+    /// cap re-vends as a trigger wrapper, not its own interface; the llm
+    /// backend + the platform managers are infrastructure, not tools).
+    async fn tools_from_self(&self) -> Vec<StashedCap> {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return Vec::new();
+        };
+        let stashed: std::collections::HashSet<String> =
+            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
+        Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// "Enumerate Self, lower" (docs/self-discovery.md step 3): walk
+    /// `sc.held()` and vend + lower each leaf-tool grant not already in
+    /// `stashed`. An associated fn (no `&self`) so it's testable against a
+    /// stub Self without a full AppCtx. Best-effort.
+    async fn lower_self_tools(
+        sc: &self_::Client,
+        stashed: &std::collections::HashSet<String>,
+    ) -> Vec<StashedCap> {
+        // Pass 1: enumerate, collecting owned (label, interface) for the
+        // lowerable leaves — so the capnp response reader isn't held across
+        // the get() awaits below.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        match sc.held_request().send().promise.await {
+            Ok(resp) => match resp.get().and_then(|r| r.get_entries()) {
+                Ok(entries) => {
+                    for e in entries.iter() {
+                        // Only live grants; a saved cap re-vends as a trigger
+                        // wrapper, not its own interface, so can't be lowered.
+                        if e.get_source().unwrap_or(self_::Source::Saved)
+                            != self_::Source::Grant
+                        {
+                            continue;
+                        }
+                        let label =
+                            e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
+                        let interface = e
+                            .get_interface()
+                            .ok()
+                            .and_then(|t| t.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        // Skip infrastructure + already-stashed tools.
+                        if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
+                            continue;
+                        }
+                        if stashed.contains(&label) {
+                            continue;
+                        }
+                        candidates.push((label, interface));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("self.held entries: {e}");
+                    return Vec::new();
+                }
+            },
+            Err(e) => {
+                tracing::warn!("self.held: {e}");
+                return Vec::new();
+            }
+        }
+        // Pass 2: vend + lower each leaf whose schema we can package.
+        let mut out = Vec::new();
+        for (label, interface) in candidates {
+            let Some((iface_id, schema)) = darude_wire::compiled_schema_for_interface(&interface)
+            else {
+                continue;
+            };
+            let mut req = sc.get_request();
+            req.get().set_label(label.as_str());
+            let got = match req.send().promise.await {
+                Ok(g) => g,
+                // get() refuses platform-synth caps (managers) — expected; skip.
+                Err(_) => continue,
+            };
+            let Ok(reader) = got.get() else { continue };
+            if !reader.get_found() {
+                continue;
+            }
+            let cap_ptr = reader.get_cap();
+            // The phantom type on get_as_capability is irrelevant — the
+            // underlying hook is the real cap; StashedCap carries the schema
+            // + iface_id separately for lowering.
+            let Ok(carrier) = cap_ptr.get_as_capability::<self_::Client>() else {
+                continue;
+            };
+            out.push(StashedCap {
+                cap: carrier.into_client_hook(),
+                iface_id,
+                label,
+                schema: schema.to_vec(),
+            });
+        }
+        out
     }
 
     /// One subagent task, run in THIS grain: a task turn, one agent
@@ -3143,6 +3257,9 @@ async fn handle(
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
                 }
+                // Self-discovered leaf tools: caps the agent holds that
+                // aren't already stash tools (docs/self-discovery.md step 3).
+                extra_tools.extend(ctx.tools_from_self().await);
                 let snapshot =
                     context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                 let (text, model, inp, out, steps) =
@@ -3258,6 +3375,7 @@ fn main() -> Result<()> {
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
             delegate_cap: Rc::new(RefCell::new(None)),
+            self_cap: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
             depth,
@@ -3329,6 +3447,11 @@ fn main() -> Result<()> {
                     if let Some(dc) = requires.take::<delegate::Client>("delegate") {
                         *ctx_for_factory.delegate_cap.borrow_mut() = Some(dc);
                     }
+                    // The reflective self-discovery handle, held for the
+                    // per-turn "enumerate Self, lower" tool sourcing.
+                    if let Some(sc) = requires.take::<self_::Client>("self") {
+                        *ctx_for_factory.self_cap.borrow_mut() = Some(sc);
+                    }
                     let accept = AcceptCapImpl {
                         stash: stash_for_factory,
                         subscribers: ctx_for_factory.subscribers.clone(),
@@ -3389,6 +3512,103 @@ mod tests {
             data: data.into(),
             thumb: thumb.into(),
         }
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, f)
+    }
+
+    // A trivial capability get() can hand back — lower_self_tools stores the
+    // hook + schema but never calls it, so any cap will do.
+    struct NullCap;
+    impl darude_wire::introspectable_capnp::introspectable::Server for NullCap {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    // A stub self.v1 server: held() offers a lowerable leaf tool, an llm
+    // (infrastructure), and a saved cap; get() vends only the leaf.
+    struct StubSelf;
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+    impl self_::Server for StubSelf {
+        fn held(
+            &mut self,
+            _: self_::HeldParams,
+            mut results: self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let rows = [
+                ("fetch", "web.fetch.v1", self_::Source::Grant),
+                ("llm", "llm.chat.v1", self_::Source::Grant),
+                ("cb", "trigger.v1", self_::Source::Saved),
+            ];
+            let mut list = results.get().init_entries(rows.len() as u32);
+            for (i, (label, iface, source)) in rows.iter().enumerate() {
+                let mut e = list.reborrow().get(i as u32);
+                e.set_label(label);
+                e.set_interface(iface);
+                e.set_source(*source);
+            }
+            capnp::capability::Promise::ok(())
+        }
+        fn get(
+            &mut self,
+            params: self_::GetParams,
+            mut results: self_::GetResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::capability::FromClientHook;
+            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let mut r = results.get();
+            if label == "fetch" {
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                r.set_found(true);
+                r.init_cap().set_as_capability(cap.into_client_hook());
+            } else {
+                r.set_found(false);
+            }
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn lower_self_tools_lowers_leaf_grants_and_dedups_the_stash() {
+        // Step 3: the agent enumerates Self and lowers a leaf-tool grant into
+        // a callable tool, skipping the llm backend (infrastructure) and the
+        // saved cap (not lowerable as its own interface yet).
+        run(async {
+            let client: self_::Client = capnp_rpc::new_client(StubSelf);
+            let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let tools = AppCtx::lower_self_tools(&client, &none).await;
+            assert_eq!(tools.len(), 1, "only the web.fetch leaf lowers; got {:?}",
+                tools.iter().map(|t| &t.label).collect::<Vec<_>>());
+            assert_eq!(tools[0].label, "fetch");
+            let (want_id, _) = darude_wire::compiled_schema_for_interface("web.fetch.v1").unwrap();
+            assert_eq!(tools[0].iface_id, want_id, "lowered with the tool's real interface id");
+            assert!(!tools[0].schema.is_empty(), "schema packaged for the model");
+
+            // Dedup: a label already in the stash is not re-lowered.
+            let mut stashed = std::collections::HashSet::new();
+            stashed.insert("fetch".to_string());
+            assert!(
+                AppCtx::lower_self_tools(&client, &stashed).await.is_empty(),
+                "an already-stashed tool is not re-sourced from Self"
+            );
+        });
     }
 
     // A stub subagent_mgr.v1 server — the lowering path only introspects

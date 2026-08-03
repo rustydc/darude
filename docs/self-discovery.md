@@ -248,13 +248,23 @@ validate an unproven model. Sequence it so each step stands alone:
    requires-bound cap's interface from the holder's manifest and applies the
    rights filter with the platform-synth exemption). Provisional: the
    per-session rights-filter semantics (an open question below).
-2. **`Self` read** — `held()` / `get()` / `watch()` on that walk, plus the
-   subtree-authorization targeting.
-3. **Prove it on the agent.** The agent is already doing *ad-hoc* discovery
-   — it lowers held caps to LLM tools, stashes subagent caps, receives
-   auto-offers and powerbox offers through separate channels. Make its tool
-   set "enumerate `Self`, lower, re-enumerate on `watch`." The hardest
-   consumer validates the model.
+2. **`Self` read** — ✅ *Built (read half).* `self.v1`
+   (`rpc::self_cap::SelfImpl`, vended as a platform require like spawn/…):
+   `held()` projects the walk (lazy — metadata only, no cap, so listing
+   wakes no saved provider); `get(label)` vends a live cap (a held grant
+   wrapped in a fresh caretaker, a saved cap re-vended as its durable
+   wrapper), packaged with interfaceId + schema for lowering. Deferred:
+   `watch()` (needs broker listener handles — grains re-enumerate per turn
+   until then), the operations half (observe/sever/spawn/attenuate) + its
+   subtree-authorization targeting, and vending platform-synth caps via
+   `get()`.
+3. **Prove it on the agent.** ✅ *Built (additive).* basic-chat holds a
+   `Self` cap and, each turn, enumerates `held()` and lowers any leaf-tool
+   grant not already in the stash (`AppCtx::lower_self_tools`) — so a cap it
+   holds but that never rode the powerbox becomes callable. Additive and
+   deduped: the stash stays primary; Self fills the gap. Re-enumeration is
+   per-turn (the turn loop already rebuilds tools) pending `watch()`. Full
+   replacement of the ad-hoc tool assembly is the eventual destination.
 4. **Compatibility shim.** Keep `handshake(requires) -> provides` answered
    *over* discovery internally, so existing grains don't change.
 5. **Retire the push paths** — `RebindRequires`, `restored`, bespoke offer
@@ -270,6 +280,10 @@ reach it without a big-bang substrate rewrite.
   (the subtree: observe/sever targets), both projected to `CapDetail`; plus
   `rpc::discovery::enumerate_held` (manifest interface resolution + rights
   filter). This is what `Self`'s read half (step 2) calls.
+- **The `Self` read half (migration step 2).** `self.v1` /
+  `rpc::self_cap::SelfImpl` — `held()` + `get(label)`, vended per-session and
+  sever-anchored. The agent (basic-chat) sources leaf tools through it
+  (`AppCtx::lower_self_tools`, step 3).
 - `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
 - `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
   attach machinery `Self.observe` reuses.
