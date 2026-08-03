@@ -77,17 +77,20 @@ impl persistent::Server for SelfTrigger {
         mut results: persistent::SaveResults,
     ) -> Promise<(), Error> {
         // objectId = memo_id (the platform mints the token); policy from the
-        // wake string the agent chose at notifyMe time.
-        let wake = self
-            .store
-            .get_reminder(&self.memo_id)
-            .ok()
-            .flatten()
-            .map(|r| r.wake)
-            .unwrap_or_default();
+        // wake string the agent chose at notifyMe time; name = the reminder's
+        // own text, so a source that saves this callback sees it labelled by
+        // what it's FOR ("build finished") in its discovery walk, not the
+        // bare interface.
+        let row = self.store.get_reminder(&self.memo_id).ok().flatten();
+        let wake = row.as_ref().map(|r| r.wake.clone()).unwrap_or_default();
         let (kind, interval) = parse_wake(&wake);
         let mut r = results.get();
         r.set_token(self.memo_id.as_bytes());
+        if let Some(memo) = row.as_ref().map(|r| r.memo.trim()).filter(|s| !s.is_empty()) {
+            // A display label, so keep it short.
+            let name: String = memo.chars().take(60).collect();
+            r.set_name(&name);
+        }
         let mut pol = r.init_policy();
         pol.set_kind(kind);
         pol.set_interval_ms(interval);
