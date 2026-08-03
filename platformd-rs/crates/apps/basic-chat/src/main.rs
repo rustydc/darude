@@ -665,42 +665,51 @@ impl AppCtx {
         Self::lower_self_tools(&sc, &stashed).await
     }
 
-    /// Re-pull the `llm` requires binding from Self and update `self.llm`
-    /// (migration step 5, RebindRequires — docs/self-discovery.md). Fired on
-    /// a `Self.watch` authority-change poke, so a severed/rebound backend is
-    /// picked up reactively instead of only via the platform's evict +
-    /// re-handshake (which stays live as the fallback). Only CLEARS the
-    /// binding when the slot is positively absent (severed); a transient
-    /// discovery error leaves the current binding untouched.
+    /// Re-pull the grain's requires bindings from Self and update the live
+    /// caps (migration step 5, RebindRequires — docs/self-discovery.md).
+    /// Fired on a `Self.watch` authority-change poke, so a severed/rebound
+    /// binding is picked up reactively instead of only via the platform's
+    /// evict + re-handshake (which stays live as the fallback). Each slot
+    /// re-pulls independently: `Ok(None)` (positively severed) CLEARS the
+    /// binding, `Err(())` (a transient discovery hiccup) leaves it untouched.
+    /// Covers every requires slot Self can vend today — `llm` (a grant leaf)
+    /// and `delegate` (a platform-synth cap, now vendable through Self); the
+    /// heavy managers (spawner, notify) stay requires-only until Self can
+    /// build them, so they still ride the push.
     async fn refresh_requires(&self) {
         let Some(sc) = self.self_cap.borrow().clone() else {
             return;
         };
-        // Ok(Some) refresh / Ok(None) drop; Err(()) is transient — keep the
-        // current binding rather than clearing on a discovery hiccup.
-        if let Ok(next) = Self::llm_from_self(&sc).await {
+        if let Ok(next) = Self::cap_from_self_by_slot::<llm_chat_v1::Client>(&sc, "llm").await {
             *self.llm.borrow_mut() = next;
+        }
+        if let Ok(next) = Self::cap_from_self_by_slot::<delegate::Client>(&sc, "delegate").await {
+            *self.delegate_cap.borrow_mut() = next;
         }
     }
 
-    /// Pull the `llm` requires binding out of Self by SLOT (its `logical`,
-    /// since a wired binding's label is the sibling id, not the slot).
-    /// `Ok(Some)` = refreshed cap; `Ok(None)` = the slot is no longer held
+    /// Pull a requires binding out of Self by SLOT (its `logical`, since a
+    /// wired binding's label is the sibling id, not the slot). `Ok(Some)` =
+    /// refreshed cap; `Ok(None)` = the slot is no longer held or not vendable
     /// (drop it); `Err(())` = a transient discovery failure (leave as-is).
-    /// An associated fn so it's testable against a stub Self.
-    async fn llm_from_self(sc: &self_::Client) -> Result<Option<llm_chat_v1::Client>, ()> {
+    /// Generic over the wire interface so one walk serves any slot; an
+    /// associated fn so it's testable against a stub Self.
+    async fn cap_from_self_by_slot<T: FromClientHook>(
+        sc: &self_::Client,
+        slot: &str,
+    ) -> Result<Option<T>, ()> {
         // held() inlines the live cap, so one round trip: find the entry whose
-        // slot is "llm" and take its cap. get_as_capability owns the hook
+        // slot matches and take its cap. get_as_capability owns the hook
         // (add_ref), so the returned Client outlives the response reader.
         let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
         let entries = resp.get().map_err(|_| ())?.get_entries().map_err(|_| ())?;
         for e in entries.iter() {
             let logical = e.get_logical().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
-            if logical == "llm" {
+            if logical == slot {
                 if !e.has_cap() {
                     return Ok(None); // slot present but not vendable
                 }
-                let cap: llm_chat_v1::Client = e.get_cap().get_as_capability().map_err(|_| ())?;
+                let cap: T = e.get_cap().get_as_capability().map_err(|_| ())?;
                 return Ok(Some(cap));
             }
         }
@@ -1274,10 +1283,11 @@ fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: 
 /// the shared stash. The chat's send-message handler reads the
 /// stash on every turn and forwards it as the agent() tools list.
 /// The `Self.watch` callback (migration step 5, RebindRequires): fired on an
-/// authority change, it re-pulls the grain's `llm` requires binding from Self
-/// (AppCtx::refresh_requires) instead of waiting for the platform to evict +
-/// re-handshake. A live cap the grain hands to `Self.watch`; empty Persistent
-/// (it is never saved — the platform fires it directly while connected).
+/// authority change, it re-pulls the grain's vendable requires bindings from
+/// Self — `llm` and `delegate` (AppCtx::refresh_requires) — instead of waiting
+/// for the platform to evict + re-handshake. A live cap the grain hands to
+/// `Self.watch`; empty Persistent (it is never saved — the platform fires it
+/// directly while connected).
 struct RefreshTrigger {
     app: AppCtx,
 }
@@ -3736,19 +3746,35 @@ mod tests {
     }
 
     #[test]
-    fn llm_from_self_repulls_by_slot_and_drops_when_absent() {
-        // Step 5: re-pull the llm requires binding from Self by its `logical`
-        // slot (not label). Present -> Ok(Some); severed/absent -> Ok(None).
+    fn cap_from_self_repulls_by_slot_and_drops_when_absent() {
+        // Step 5: re-pull a requires binding from Self by its `logical` slot
+        // (not label). Present -> Ok(Some); severed/absent -> Ok(None). The
+        // helper is generic over the wire interface — the same walk serves
+        // llm, delegate, and any other vendable slot.
         run(async {
             let has: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: true });
             assert!(
-                matches!(AppCtx::llm_from_self(&has).await, Ok(Some(_))),
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&has, "llm").await,
+                    Ok(Some(_))
+                ),
                 "llm slot present -> the binding is re-pulled"
             );
             let gone: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: false });
             assert!(
-                matches!(AppCtx::llm_from_self(&gone).await, Ok(None)),
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&gone, "llm").await,
+                    Ok(None)
+                ),
                 "llm slot absent -> the binding is dropped (not left stale)"
+            );
+            // A slot the stub never presents -> Ok(None), same as severed.
+            assert!(
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<delegate::Client>(&has, "delegate").await,
+                    Ok(None)
+                ),
+                "an unpresented slot -> the binding is absent"
             );
         });
     }
