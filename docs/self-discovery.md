@@ -293,7 +293,41 @@ validate an unproven model. Sequence it so each step stands alone:
    grains are unchanged. Proven end to end by
    `tests/handshake_over_discovery.rs` (real install → wire → resolve).
 5. **Retire the push paths** — `RebindRequires`, `restored`, bespoke offer
-   delivery — only once nothing depends on them.
+   delivery — only once nothing depends on them. ⏳ *Audited; not yet
+   retireable — none of the three is dead.* The prerequisite (consumers
+   pulling instead of receiving-pushed) is unmet for all three, so deleting
+   any now breaks the platform. Readiness, per path:
+
+   - **`RebindRequires`** (evict + re-handshake on a requires-sever) — **one
+     sender**: the admin `sever` endpoint (`http.rs`), only for a
+     `logical`-bound cap; the powerbox `many:`-slot bind evicts inline, not
+     through this. Its sole effect is refreshing a *connected* grain's
+     pushed `requires` set. Retireable once grains re-pull requires via
+     `Self.held()`/`watch()` instead of consuming `ctx.requires` at
+     handshake. Smallest blast radius of the three.
+   - **`restored` re-vend** — **14 bridge grains** (outline/forgejo/wave/
+     memos/miniflux/mealie/grist/nodered/hedgedoc/rustpad/silverbullet/ha/
+     github/workspace) re-arm their durable poll-and-fire watches from
+     `ctx.restored` via `WatchSet::rearm`. `enumerate_held` *already merges*
+     saved caps (step 1), so the pull side exists on the platform; retiring
+     needs those 14 to re-arm from `Self.get(token)` instead. Most
+     load-bearing; most consumers. (basic-chat does **not** consume
+     `restored` — its `restore` hook is the separate `restorable.v1`
+     rebuild path.)
+   - **`accept_cap` / powerbox** — **4 provider grains** (basic-chat,
+     nodered, grist, cap-echo) + the readiness `replay_auto_offers_for_target`
+     that repopulates the stash after hibernation. Offered caps already
+     appear in `held()` (they're grants with an offerer), and step 3's
+     `lower_self_tools` pulls them additively; retiring needs each provider
+     to source its stash from `Self.held()` as the *primary* path and the
+     replay to fall away. basic-chat + cap-echo are e2e-verifiable here
+     (no external backend); nodered/grist are not.
+
+   Recommended order: `RebindRequires` first (one sender, smallest radius,
+   and `watch()` is built) → `accept_cap` (migrate basic-chat's stash to
+   Self-primary, e2e-verifiable) → `restored` (the 14 bridges, last and
+   largest). Each path keeps BOTH mechanisms live until every consumer is
+   migrated, then the push arm is deleted.
 
 The handshake rethink is the destination; discovery-on-the-agent is how you
 reach it without a big-bang substrate rewrite.
