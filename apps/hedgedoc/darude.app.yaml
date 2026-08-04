@@ -85,3 +85,8 @@ api: hedgedoc.v1
 #     only the baseline for writable shares.
 #   - hedgedoc.v1: the bridge freezes can_write from the session grant's
 #     rights at handshake and rejects mutating calls on read-only caps.
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

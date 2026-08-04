@@ -42,6 +42,9 @@ routes:
 api: homeassistant.v1
 
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # The target is one user-configured base URL, unknown at package
     # time, so this stays `true` (any public host — a Nabu Casa remote

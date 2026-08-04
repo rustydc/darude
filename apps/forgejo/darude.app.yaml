@@ -85,3 +85,8 @@ api: forgejo.v1
 # Roles, declared in the forge's own vocabulary (the share dialog offers
 # these, the proxy passes them through verbatim, and the authz patch reads
 # them): read → clone/browse, write → push. Owner is the grain owner.
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

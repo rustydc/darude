@@ -473,10 +473,18 @@ fn main() -> Result<()> {
             // convention.
             let allow_control = rights::allows(&sctx.rights, "control");
             Box::pin(async move {
-                // Re-arm: the platform re-vends a durable Trigger per
-                // saved token (Mechanism 2). Bind each back to its watch.
-                watches.rearm(&mut sctx.restored);
                 let mut requires = sctx.requires;
+                // PULL-FIRST re-arm (docs/self-discovery.md step 5):
+                // re-derive each saved token's durable Trigger via
+                // Self.restore. The pushed `restored` re-vend below
+                // stays as the fallback until every consumer is
+                // migrated and the push arm is deleted.
+                if let Some(sc) =
+                    requires.take::<darude_runtime::self_::Client>("self")
+                {
+                    watches.rearm_from_self(&sc).await;
+                }
+                watches.rearm(&mut sctx.restored);
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
                 if !bound.is_empty() {
                     // Unique names from the binding labels (dedup defensively).

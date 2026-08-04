@@ -116,6 +116,9 @@ ready_secs: 240
 api: mealie.v1
 
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # importRecipeUrl fetches arbitrary user/agent-supplied pages, so it
     # can't be pinned to a host list — stays `true` (any host). Still

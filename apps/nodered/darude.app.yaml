@@ -62,6 +62,9 @@ api: nodered.v1
 hooks: { accept_caps: true }
 
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # Node-RED exists to reach other systems. Its HTTP Request nodes honor
     # http_proxy/https_proxy, so the HTTPS_PROXY the supervisor injects

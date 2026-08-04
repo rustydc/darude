@@ -200,6 +200,40 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         }
     }
 
+    /// PULL variant of `rearm` (docs/self-discovery.md step 5 — retiring
+    /// the handshake's `restored` re-vend): re-derive each persisted
+    /// watch's Trigger from its saved-cap TOKEN via `Self.restore`,
+    /// instead of consuming a pushed list. Call from the session factory
+    /// after taking the `self` require. Semantics match the push: a
+    /// token that no longer restores (severed/forgotten) leaves its
+    /// entry un-armed (the poll loop skips fireless watches), and the
+    /// returned Trigger is the wakeup-policy-aware durable one.
+    /// Best-effort per token — one dead token doesn't stop the rest.
+    pub async fn rearm_from_self(&self, sc: &darude_wire::self_v1_capnp::self_::Client) {
+        let tokens: Vec<String> = self.entries.borrow().keys().cloned().collect();
+        for t in tokens {
+            let mut req = sc.restore_request();
+            req.get().set_token(&t);
+            let resp = match req.send().promise.await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(token = %t, "watch rearm: self.restore: {e}");
+                    continue;
+                }
+            };
+            let Ok(r) = resp.get() else { continue };
+            if !r.get_found() {
+                continue;
+            }
+            let Ok(cap) = r.get_cap().get_as_capability::<trigger::Client>() else {
+                continue;
+            };
+            if let Some(w) = self.entries.borrow_mut().get_mut(&t) {
+                w.fire = Some(cap);
+            }
+        }
+    }
+
     /// Run the poll-and-fire loop while the grain is awake: every
     /// `interval`, run `probe(scope, cursor)` for each armed watch; on a
     /// `Hit`, fire the watch's Trigger with `{kind, nextCursor}`, advance

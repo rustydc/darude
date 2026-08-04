@@ -77,6 +77,18 @@ interface Self extends(Intro.Introspectable) {
   # Revoke `target` (and its whole subtree, transitively). Needs `sever`.
   sever @3 (target :Capability) -> ();
 
+  # Re-derive a live cap from a durable saved-cap TOKEN this principal
+  # holds (docs/durable-held-caps.md, docs/self-discovery.md step 5 —
+  # the pull that retires the handshake's `restored` re-vend). Only the
+  # holder's OWN tokens restore (`found` is false for anyone else's, or
+  # for a token whose SturdyRef was severed/forgotten — which is also
+  # GC'd, exactly like the push path did). A trigger token comes back as
+  # the wakeup-policy-aware durable trigger (fire() applies the Sink's
+  # policy — queue vs wake); any other saved cap comes back as a
+  # restore-backed caretaker at its real interface. Lazy either way:
+  # nothing is dialed until the returned cap is called.
+  restore @5 (token :Text) -> (cap :Capability, found :Bool);
+
   # Attach `observer` to `target` (docs/audit.md): every call through the
   # target grant fires the observer, with optional content `capture` and a
   # pre-call `gate` veto. The observation is chained under the target grant,

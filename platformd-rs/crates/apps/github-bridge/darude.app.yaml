@@ -40,6 +40,9 @@ routes:
 api: forgejo.v1
 
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # Both hosts are known at package time (contrast ha-bridge's
     # user-configured base URL), so the allowlist is pinned:

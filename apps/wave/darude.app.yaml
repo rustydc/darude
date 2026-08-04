@@ -62,3 +62,8 @@ api: wave.v1
 # X-Darude-Permissions would let read grants have a (genuinely
 # read-only) web UI. Deep upstream surgery in a retired codebase — parked.
 
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

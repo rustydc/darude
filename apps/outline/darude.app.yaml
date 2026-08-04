@@ -89,3 +89,8 @@ api: outline.v1
 # permission strings the share dialog can attach to share-link rights. The proxy
 # plugin maps these onto Outline roles: owner -> Admin, edit -> Member,
 # view -> Viewer.
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

@@ -150,12 +150,17 @@ impl SelfImpl {
     }
 
     fn vend_saved(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+        self.vend_token(entry.token.as_deref()?, interface)
+    }
+
+    /// The token-addressed core of vend_saved: re-derive a live cap from
+    /// a saved-cap token at `interface`. Also serves `restore(token)`.
+    fn vend_token(&self, token: &str, interface: &str) -> Option<Box<dyn ClientHook>> {
         use base64::Engine;
         // The SturdyRef backs the restore: (provider, real interface,
         // sub-object key, sever anchor). Live-filtered — a severed ref is
         // gone. The provider is NOT dialed here; the caretaker restores on
         // first call, so listing wakes nothing.
-        let token = entry.token.as_deref()?;
         let row = self.broker.restore_sturdy_ref_privileged(token).ok().flatten()?;
         let anchor = self.broker.get_capability(row.parent_cap_id.as_deref()?).ok().flatten()?;
         let provider = match row.object_id.as_deref() {
@@ -394,6 +399,63 @@ impl self_::Server for SelfImpl {
             r.set_interface_id(iface_id);
             r.set_schema(schema);
         }
+        r.set_found(true);
+        r.init_cap().set_as_capability(hook);
+        Promise::ok(())
+    }
+
+    fn restore(
+        &mut self,
+        params: self_::RestoreParams,
+        mut results: self_::RestoreResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let token = pry!(pry!(pry!(params.get()).get_token()).to_str()).to_string();
+        // AUTHORITY: only the holder's OWN saved tokens restore. The
+        // saved_caps registry is the source of truth for "who holds
+        // this token" — anyone else's token is found=false, never an
+        // oracle for whether it exists.
+        let owned = self
+            .broker
+            .list_saved_caps(&self.subject_id)
+            .ok()
+            .map(|rows| rows.iter().any(|r| r.token == token))
+            .unwrap_or(false);
+        if !owned {
+            results.get().set_found(false);
+            return Promise::ok(());
+        }
+        // Dead SturdyRef (severed/forgotten provider side): GC the
+        // registry row and report not-found — the same cleanup the
+        // pushed re-vend performed.
+        let Some(row) = self.broker.restore_sturdy_ref_privileged(&token).ok().flatten() else {
+            let _ = self.broker.delete_saved_cap(&self.subject_id, &token);
+            results.get().set_found(false);
+            return Promise::ok(());
+        };
+        // A trigger token restores as the wakeup-policy-aware durable
+        // trigger — fire() re-derives the live cap and lets the Sink's
+        // policy decide queue-vs-wake — exactly what the handshake's
+        // `restored` push handed back. Anything else restores at its
+        // real interface via the generic restore-backed caretaker.
+        let hook = if row.interface == "trigger.v1" {
+            super::triggers::DurableTriggerHook::new(
+                self.subject_id.clone(),
+                token.clone(),
+                row.parent_cap_id.clone(),
+                self.db.clone(),
+                self.broker.clone(),
+                self.sessions.clone(),
+                self.starter.clone(),
+            )
+        } else {
+            let Some(h) = self.vend_token(&token, &row.interface) else {
+                results.get().set_found(false);
+                return Promise::ok(());
+            };
+            h
+        };
+        let mut r = results.get();
         r.set_found(true);
         r.init_cap().set_as_capability(hook);
         Promise::ok(())
@@ -782,6 +844,50 @@ mod tests {
                 "slot bindings must not leak into the stash: {labels:?}"
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn restore_rederives_own_tokens_and_refuses_foreign_ones() {
+        run(async {
+            let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let auth = mk(&b, "me", "me", vec![], None, None, None, None);
+            // "me" holds a saved trigger; "other" holds a different one.
+            let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
+            let tok = b.mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor)).unwrap();
+            b.record_saved_cap("me", &tok, "immediate", None, "").unwrap();
+            let other_anchor = mk(&b, "other", "provider", vec![], None, None, None, None);
+            let other_tok = b
+                .mint_sturdy_ref("provider", "trigger.v1", Some("x"), "other", Some(&other_anchor))
+                .unwrap();
+            b.record_saved_cap("other", &other_tok, "immediate", None, "").unwrap();
+
+            let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &auth));
+
+            // Own token → found, with a live (durable-trigger) cap.
+            let mut req = client.restore_request();
+            req.get().set_token(&tok);
+            let got = req.send().promise.await.unwrap();
+            assert!(got.get().unwrap().get_found(), "own token restores");
+            assert!(got.get().unwrap().has_cap(), "a live cap came back");
+
+            // Someone ELSE's token → found=false (never an oracle).
+            let mut req = client.restore_request();
+            req.get().set_token(&other_tok);
+            let got = req.send().promise.await.unwrap();
+            assert!(!got.get().unwrap().get_found(), "a foreign token must not restore");
+
+            // A DEAD token (anchor severed) → found=false AND the
+            // registry row is GC'd, like the pushed re-vend did.
+            b.sever(&anchor, "test").unwrap();
+            let mut req = client.restore_request();
+            req.get().set_token(&tok);
+            let got = req.send().promise.await.unwrap();
+            assert!(!got.get().unwrap().get_found(), "a severed token must not restore");
+            assert!(
+                b.list_saved_caps("me").unwrap().iter().all(|r| r.token != tok),
+                "the dead saved-cap row is GC'd"
+            );
         });
     }
 

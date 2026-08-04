@@ -1550,9 +1550,19 @@ fn main() -> Result<()> {
                     let can_write = rights::allow_write(&ctx.rights);
                     let is_owner = rights::owner(&ctx.rights);
 
-                    // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token. Bind each back to its watch (both sets
-                    // share the re-vend pool; tokens are disjoint).
+                    // PULL-FIRST re-arm (docs/self-discovery.md step 5):
+                    // re-derive each saved token's durable Trigger via
+                    // Self.restore — all three sets pull from the same
+                    // handle (tokens are disjoint). The pushed `restored`
+                    // re-vend below stays as the fallback until every
+                    // consumer is migrated and the push arm is deleted.
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        watches.rearm_from_self(&sc).await;
+                        dash_watches.rearm_from_self(&sc).await;
+                        template_watches.rearm_from_self(&sc).await;
+                    }
                     watches.rearm(&mut ctx.restored);
                     dash_watches.rearm(&mut ctx.restored);
                     template_watches.rearm(&mut ctx.restored);

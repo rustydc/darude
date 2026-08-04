@@ -81,6 +81,9 @@ caps:
 rights: [observe, control]
 api: workspace.v1
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   # The git connection(s). A `many` require: bind any number of forgejo
   # grains (read → clone, write → push). Unbound by default — bind by
   # hand or via the powerbox. workspace-init resolves each repo's

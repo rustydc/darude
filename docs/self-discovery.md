@@ -342,15 +342,21 @@ validate an unproven model. Sequence it so each step stands alone:
      (b) the *initial* binding still comes from `ctx.requires` at handshake,
      not a pull. Until both close, `RebindRequires` stays live as the
      fallback for the slots the pull can't yet cover.
-   - **`restored` re-vend** — **14 bridge grains** (outline/forgejo/wave/
-     memos/miniflux/mealie/grist/nodered/hedgedoc/rustpad/silverbullet/ha/
-     github/workspace) re-arm their durable poll-and-fire watches from
-     `ctx.restored` via `WatchSet::rearm`. `enumerate_held` *already merges*
-     saved caps (step 1), so the pull side exists on the platform; retiring
-     needs those 14 to re-arm from `Self.get(token)` instead. Most
-     load-bearing; most consumers. (basic-chat does **not** consume
-     `restored` — its `restore` hook is the separate `restorable.v1`
-     rebuild path.)
+   - **`restored` re-vend** — **all 14 bridge grains are on the pull**
+     (outline/forgejo/wave/memos/miniflux/mealie/grist/nodered/hedgedoc/
+     rustpad/silverbullet/ha/github/workspace): `self.v1` gained
+     `restore(token)` — the holder presents a saved-cap TOKEN it owns and
+     gets the live cap back (a trigger token restores as the
+     wakeup-policy-aware `DurableTriggerHook`, anything else as the
+     restore-backed caretaker at its real interface; a foreign token is
+     `found=false`, never an oracle; a dead one is GC'd like the push
+     did). `WatchSet::rearm_from_self(sc)` is the one shared re-arm all
+     bridges now call from their factories (each declares a `self`
+     require), with `rearm(ctx.restored)` kept as the fallback until the
+     push arm is deleted. Not locally e2e-verifiable (bridges need
+     external backends; CI's workspace job covers workspace-init).
+     (basic-chat does **not** consume `restored` — its `restore` hook is
+     the separate `restorable.v1` rebuild path.)
    - **`accept_cap` / powerbox** — **basic-chat is DONE**: it dropped
      `hooks.accept_caps` entirely; its tool stash is a PROJECTION of
      `Self.held()` entries, synced at every platform handshake and on
