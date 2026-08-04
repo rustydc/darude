@@ -371,19 +371,24 @@ validate an unproven model. Sequence it so each step stands alone:
      pins the contract: the resolver delivers `self` and NOT the
      provider binding; the same broker state projects that binding as
      a vendable `Self.held()` slot.
-   - **`restored` re-vend** — **all 14 bridge grains are on the pull**
+   - **`restored` re-vend — DONE, push arm DELETED.** All 14 bridge
+     grains re-arm exclusively via the pull
      (outline/forgejo/wave/memos/miniflux/mealie/grist/nodered/hedgedoc/
-     rustpad/silverbullet/ha/github/workspace): `self.v1` gained
+     rustpad/silverbullet/ha/github/workspace): `self.v1`'s
      `restore(token)` — the holder presents a saved-cap TOKEN it owns and
      gets the live cap back (a trigger token restores as the
      wakeup-policy-aware `DurableTriggerHook`, anything else as the
      restore-backed caretaker at its real interface; a foreign token is
      `found=false`, never an oracle; a dead one is GC'd like the push
-     did). `WatchSet::rearm_from_self(sc)` is the one shared re-arm all
-     bridges now call from their factories (each declares a `self`
-     require), with `rearm(ctx.restored)` kept as the fallback until the
-     push arm is deleted. Not locally e2e-verifiable (bridges need
-     external backends; CI's workspace job covers workspace-init).
+     did). `WatchSet::rearm_from_self(sc)` is the one re-arm — the
+     push-based `WatchSet::rearm(ctx.restored)` fallback is gone, and so
+     is the whole delivery arm: `SupervisorRestoredResolver`, the
+     session-pool `RestoredResolver` plumbing, the handshake's
+     `restored` list write, and the runtime's `SessionRestored` /
+     `ctx.restored`. The wire schema's `restored` fields stay (unset,
+     never read) for numbering stability. Durable-trigger e2e coverage:
+     subagent-async/late-ready/observer exercise save + post-hibernation
+     fire on the pull-only platform.
      (basic-chat does **not** consume `restored` — its `restore` hook is
      the separate `restorable.v1` rebuild path.)
    - **`accept_cap` / powerbox — DONE, push arm DELETED.** Every
@@ -411,11 +416,12 @@ validate an unproven model. Sequence it so each step stands alone:
      were never granted their declared self/notify/delegate platform
      caps — the accept push had masked it.
 
-   Status: `accept_cap` is fully retired (consumers migrated, push arm
-   deleted). The requires push is down to the platform-synth bootstrap
-   (provider bindings are pulled; blockers (a) and (b) both closed) —
-   `RebindRequires` survives only as a re-pull nudge. `restored` keeps
-   its push fallback until CI confirms the bridge pull.
+   Status: ALL THREE push paths are retired. `accept_cap` and
+   `restored` are deleted outright (consumers pull via
+   `Self.held()`/`Self.restore`); the requires push is down to the
+   platform-synth bootstrap (provider bindings are pulled; blockers
+   (a) and (b) both closed) — `RebindRequires` survives only as a
+   re-pull nudge.
 
 The handshake rethink is the destination; discovery-on-the-agent is how you
 reach it without a big-bang substrate rewrite.

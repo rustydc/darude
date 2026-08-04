@@ -49,18 +49,16 @@ impl Supervisor {
         }
 
         let manifest = self.load_manifest(&row)?;
-        // Resolve which grain template this instance runs.
-        let grain = manifest
-            .grain(&row.grain_id)
-            .ok_or_else(|| {
-                anyhow!(
-                    "instance {} references grain `{}` not in package manifest {}",
-                    row.id,
-                    row.grain_id,
-                    manifest.id
-                )
-            })?
-            .clone();
+        // The package's one grain; the row's grain_id must agree.
+        if manifest.grain.id != row.grain_id {
+            return Err(anyhow!(
+                "instance {} references grain `{}` not in package manifest {}",
+                row.id,
+                row.grain_id,
+                manifest.id
+            ));
+        }
+        let grain = manifest.grain.clone();
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
@@ -454,7 +452,7 @@ impl Supervisor {
                 let http_ready = http_sock.as_ref().is_none_or(|s| s.exists());
                 if rpc_ready && http_ready {
                     // RPC grains: readiness IS the platform channel —
-                    // requires + restored delivered, exports returned and
+                    // requires delivered, exports returned and
                     // validated against the manifest (api + hooks). A
                     // failed handshake retries until the deadline (the
                     // listener can be up a beat before the factory's

@@ -159,7 +159,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
 
     // -- grain entries: live caps over live instances ------------------
     for instance_id in crate::owners::list_instances_for_user(broker, db, &user.id)? {
-        let (name, package_id, grain_id, route_host, status, parent_id) = match db.with(|c| {
+        let (name, package_id, _grain_id, route_host, status, parent_id) = match db.with(|c| {
             c.query_row(
                 "SELECT name, package_id, grain_id, route_host, status, parent_id
                  FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
@@ -181,8 +181,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
         };
         let interface = crate::rpc::offer::read_manifest_for_instance(db, &instance_id)
             .ok()
-            .and_then(|m| m.grain(&grain_id).map(primary_interface))
-            .flatten();
+            .and_then(|m| primary_interface(&m.grain));
         let m = meta.get(&(EntryKind::Grain, instance_id.clone()));
         entries.push(ShelfEntryView {
             entry_id: entry_id(EntryKind::Grain, &instance_id),
@@ -417,10 +416,7 @@ pub async fn spawn_from_package(
     // BEFORE its process exists, so the first boot reads it (grain
     // convention: $DARUDE_STATE_DIR/init.dat).
     if let Some(cfg) = &init_config {
-        let target = launched
-            .iter()
-            .find(|l| l.grain_id == manifest.default_grain_id())
-            .unwrap_or(&launched[0]);
+        let target = &launched[0];
         std::fs::write(
             target.instance.state_dir.join("init.dat"),
             serde_json::to_vec(cfg).unwrap_or_default(),

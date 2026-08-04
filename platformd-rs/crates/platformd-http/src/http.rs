@@ -2030,7 +2030,7 @@ async fn route_api_apps_list(
         let Ok(manifest) = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id) else {
             continue;
         };
-        let primary = manifest.primary_grain();
+        let primary = manifest.grain;
         let requires: serde_json::Value = primary
             .requires
             .iter()
@@ -2795,7 +2795,7 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         else {
             continue;
         };
-        if !darude_platformd_lib::manifest::grain_egress(manifest.primary_grain()) {
+        if !darude_platformd_lib::manifest::grain_egress(&manifest.grain) {
             continue;
         }
         instances.push(serde_json::json!({
@@ -3774,9 +3774,9 @@ fn delivery_rights_for(
     source_instance: &str,
     share_perms: &[String],
 ) -> Option<Vec<String>> {
-    let (manifest, grain_id) =
-        darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
-    let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+    let manifest =
+        darude_platformd_lib::rpc::offer::read_manifest_for_instance(db, source_instance).ok()?;
+    let grain = &manifest.grain;
     let declared = darude_platformd_lib::manifest::grain_declared_roles(grain);
     if declared.is_empty() {
         return None;
@@ -3859,10 +3859,10 @@ async fn route_api_service_account_bind(
     // out of Self.held() — the tool channel, e.g. the chat) or a typed
     // `many:` requires slot the powerbox can auto-route into (the
     // workspace's `repos`).
-    let accepts = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
+    let accepts = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.instance_id)
         .ok()
-        .map(|(manifest, grain_id)| {
-            let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+        .map(|manifest| {
+            let grain = &manifest.grain;
             grain.requires.iter().any(|(_, r)| {
                 matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
                     || matches!(r, darude_platformd_lib::manifest::Requirement::Interface { interface, .. }
@@ -4931,13 +4931,9 @@ async fn route_api_powerbox_request_approve(
     }
     // The source must actually provide what was asked for — checked
     // here for a clean 400 (offer_cap would fail later anyway).
-    let provides = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.source)
+    let provides = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.source)
         .ok()
-        .map(|(m, gid)| {
-            m.grain(&gid)
-                .map(|g| g.exports().contains(&req.interface))
-                .unwrap_or(false)
-        })
+        .map(|m| m.grain.exports().contains(&req.interface))
         .unwrap_or(false);
     if !provides {
         return err(

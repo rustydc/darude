@@ -242,35 +242,6 @@ impl SessionRequires {
     }
 }
 
-/// The durable held caps the platform re-vends at this handshake
-/// (docs/durable-held-caps.md, Mechanism 2), keyed by the saved-cap
-/// `token` the grain persisted. A grain that `save()`d a peer's cap gets
-/// it back here on its own wake and just *calls* it — the platform owns
-/// the token/restore/wake machinery. The grain correlates each token to
-/// its own subscription record (the irreducible app-side residue).
-///
-/// Empty for the common case (a grain that never saved a peer cap).
-#[derive(Default)]
-pub struct SessionRestored {
-    inner: HashMap<String, Box<dyn ClientHook>>,
-}
-
-impl SessionRestored {
-    /// Take the re-vended cap for `token`, typed as `T`. None if the
-    /// platform didn't re-vend that token this handshake (forgotten,
-    /// severed, or never saved).
-    pub fn take<T: FromClientHook>(&mut self, token: &str) -> Option<T> {
-        self.inner.remove(token).map(FromClientHook::new)
-    }
-    /// The tokens re-vended this handshake, in arbitrary order.
-    pub fn tokens(&self) -> impl Iterator<Item = &str> {
-        self.inner.keys().map(|s| s.as_str())
-    }
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-}
-
 /// The Principal struct the factory receives, as plain Rust strings.
 /// Mirrors the schema's Principal — the helper does the wire
 /// extraction once so each grain doesn't have to.
@@ -297,21 +268,24 @@ impl PrincipalInfo {
 ///
 /// Two channels share this shape (and the one factory):
 ///   - the PLATFORM CHANNEL (`is_platform == true`), dialed once per
-///     boot: `requires` + `restored` are populated, `rights` is the
+///     boot: `requires` is populated (the platform-synth bootstrap;
+///     provider slots merge in via `pull_from_self`), `rights` is the
 ///     grain's full owner vocabulary, and the returned provides are
 ///     the grain's exports (validated against the manifest —
 ///     completing it is readiness);
 ///   - USER SESSIONS (`is_platform == false`), per (principal,
-///     rights): `requires`/`restored` are EMPTY — a user session is
-///     an attribution + rights view, never a delivery vehicle. Grains
+///     rights): `requires` is EMPTY — a user session is an
+///     attribution + rights view, never a delivery vehicle. Grains
 ///     that stash bindings in instance state (`if let Some(x) =
 ///     requires.take(..)`) work unchanged: the platform channel fills
 ///     the stash once, and user sessions simply find nothing to take.
+///
+/// (The push-era `restored` re-vend is gone: a grain re-derives its
+/// saved caps via `Self.restore(token)` — `WatchSet::rearm_from_self`.)
 pub struct SessionContext {
     pub principal: PrincipalInfo,
     pub rights: Vec<String>,
     pub requires: SessionRequires,
-    pub restored: SessionRestored,
     pub is_platform: bool,
 }
 
@@ -422,24 +396,6 @@ fn read_requires(
     Ok(requires)
 }
 
-/// Read a wire `List(Restored)` into SessionRestored. A missing field
-/// (dialer minted before it existed) reads as "none".
-fn read_restored(
-    p_restored: capnp::Result<capnp::struct_list::Reader<'_, darude_wire::session_capnp::session_bootstrap::restored::Owned>>,
-) -> capnp::Result<SessionRestored> {
-    let mut restored = SessionRestored::default();
-    if let Ok(restored_reader) = p_restored {
-        for i in 0..restored_reader.len() {
-            let r = restored_reader.get(i);
-            let token = r.get_token()?.to_str()?.to_string();
-            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
-                r.get_cap().get_as_capability()?;
-            restored.inner.insert(token, cap.into_client_hook());
-        }
-    }
-    Ok(restored)
-}
-
 /// Drive the factory and write its provides/exports into `write`.
 fn respond_with_provides(
     factory: &SessionFactory,
@@ -486,16 +442,16 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
         let principal = PrincipalInfo { username, display_name };
         let rights = pry!(read_rights(pry!(p.get_rights())));
-        // User sessions carry no requires/restored anymore (those are
-        // platform-channel facts); tolerate a dialer that still sends
-        // them so the two sides can roll independently.
+        // User sessions carry no requires anymore (platform-channel
+        // facts); tolerate a dialer that still sends them so the two
+        // sides can roll independently. (The wire `restored` list is
+        // ignored entirely — grains Self.restore their own tokens.)
         let requires = pry!(read_requires(pry!(p.get_requires())));
-        let restored = pry!(read_restored(p.get_restored()));
         tracing::debug!(
             user = %principal.username, rights = ?rights,
             "SessionBootstrap.handshake"
         );
-        let ctx = SessionContext { principal, rights, requires, restored, is_platform: false };
+        let ctx = SessionContext { principal, rights, requires, is_platform: false };
         respond_with_provides(&self.factory, ctx, move |provides| {
             let b = results.get().init_provides(provides.entries.len() as u32);
             write_provides_list(b, provides);
@@ -511,18 +467,15 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         let p = pry!(params.get());
         let rights = pry!(read_rights(pry!(p.get_rights())));
         let requires = pry!(read_requires(pry!(p.get_requires())));
-        let restored = pry!(read_restored(p.get_restored()));
         tracing::debug!(
             rights = ?rights,
             requires = ?requires.logical_names().collect::<Vec<_>>(),
-            restored = ?restored.tokens().collect::<Vec<_>>(),
             "SessionBootstrap.platformHandshake"
         );
         let ctx = SessionContext {
             principal: PrincipalInfo::default(),
             rights,
             requires,
-            restored,
             is_platform: true,
         };
         respond_with_provides(&self.factory, ctx, move |provides| {
@@ -578,19 +531,6 @@ mod tests {
         assert!(r.take::<accept_cap::Client>("llm").is_some());
         assert!(r.take::<accept_cap::Client>("llm").is_none());
         assert!(r.take::<accept_cap::Client>("absent").is_none());
-    }
-
-    #[test]
-    fn restored_take_is_keyed_by_token_and_consuming() {
-        let mut r = SessionRestored::default();
-        r.inner.insert("tok-a".to_string(), hook());
-        assert!(!r.is_empty());
-        assert_eq!(r.tokens().collect::<Vec<_>>(), ["tok-a"]);
-        assert!(r.take::<accept_cap::Client>("tok-a").is_some());
-        // Consumed: a second take is None, and an unknown token is None.
-        assert!(r.take::<accept_cap::Client>("tok-a").is_none());
-        assert!(r.take::<accept_cap::Client>("absent").is_none());
-        assert!(r.is_empty());
     }
 
     // A stub Self whose held() serves a canned slots view: the shapes

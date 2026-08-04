@@ -436,12 +436,11 @@ async fn run() -> Result<()> {
                             // need to open a session: introspecting a
                             // grain's API doesn't require waking it.
                             let r = (|| {
-                                let (m, gid) =
-                                    rpc::offer::read_manifest_and_grain_for_instance(
-                                        &sup.db(),
-                                        &grain_id,
-                                    )?;
-                                let grain = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                                let m = rpc::offer::read_manifest_for_instance(
+                                    &sup.db(),
+                                    &grain_id,
+                                )?;
+                                let grain = &m.grain;
                                 let provides = grain.exports();
                                 rpc::console::list_methods(&provides)
                             })()
@@ -574,9 +573,11 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
     let result = async {
         let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
         let mut built = 0usize;
-        for grain in pkg.manifest.grains.clone() {
+        // A package IS one grain; build its template when it declares one.
+        {
+            let grain = pkg.manifest.grain.clone();
             let Some(tmpl_rel) = grain.template.clone() else {
-                continue;
+                return Ok::<usize, anyhow::Error>(built);
             };
             tracing::info!(grain = %grain.id, "build-state-template: building…");
             let sealed =

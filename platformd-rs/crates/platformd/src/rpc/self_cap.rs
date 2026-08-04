@@ -390,12 +390,11 @@ impl SelfImpl {
     /// (the manifest's BTreeMap order), so held() is deterministic.
     fn declared_slots(&self) -> Vec<(String, String, Vec<String>, bool)> {
         use crate::manifest::Requirement;
-        let Ok((manifest, grain_id)) =
-            super::offer::read_manifest_and_grain_for_instance(&self.db, &self.subject_id)
+        let Ok(manifest) = super::offer::read_manifest_for_instance(&self.db, &self.subject_id)
         else {
             return Vec::new();
         };
-        let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+        let grain = &manifest.grain;
         grain
             .requires
             .iter()
@@ -555,7 +554,7 @@ impl self_::Server for SelfImpl {
         // A trigger token restores as the wakeup-policy-aware durable
         // trigger — fire() re-derives the live cap and lets the Sink's
         // policy decide queue-vs-wake — exactly what the handshake's
-        // `restored` push handed back. Anything else restores at its
+        // retired `restored` push handed back. Anything else restores at its
         // real interface via the generic restore-backed caretaker.
         let hook = if row.interface == "trigger.v1" {
             super::triggers::DurableTriggerHook::new(

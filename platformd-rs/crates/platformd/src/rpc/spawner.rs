@@ -546,9 +546,9 @@ pub fn mint_spawn_grant(
     // both shapes — and its declared api, the interface a stash
     // delivery vends.
     let (source_provides, source_api): (Vec<String>, Option<String>) =
-        match crate::rpc::offer::read_manifest_and_grain_for_instance(db, &row.object_id) {
-            Ok((m, gid)) => {
-                let sg = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+        match crate::rpc::offer::read_manifest_for_instance(db, &row.object_id) {
+            Ok(m) => {
+                let sg = &m.grain;
                 (sg.exports(), sg.api.clone())
             }
             Err(e) => anyhow::bail!("grant cap {}: source manifest: {e}", row.id),
@@ -818,11 +818,12 @@ impl spawn::Server for SpawnImpl {
             .into_iter()
             .filter_map(|pkg| {
                 let m = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg).ok()?;
-                let grains = m
-                    .grains
-                    .iter()
-                    .filter_map(|g| g.api.clone().map(|api| (g.id.clone(), api)))
-                    .collect();
+                let g = &m.grain;
+                let grains = g
+                    .api
+                    .clone()
+                    .map(|api| vec![(g.id.clone(), api)])
+                    .unwrap_or_default();
                 Some(Row { id: pkg, name: m.name.clone(), version: m.version.clone(), grains })
             })
             .collect();
@@ -904,36 +905,19 @@ async fn do_spawn(
     // policy event; no ledger row).
     let child_bound = narrow_mask(&scope, &spawn_mask)?;
 
-    // 1. Pick the grain template out of the resolved manifest. When
-    //    `grain_hint` names a grain, use it (and check it advertises
-    //    the interface); otherwise select by interface alone, which is
-    //    an error if more than one grain matches (the caller must then
-    //    disambiguate with grainId).
-    let grain = if !grain_hint.is_empty() {
-        let g = pkg_manifest.grain(&grain_hint).ok_or_else(|| {
-            anyhow::anyhow!("package {package_id} has no grain `{grain_hint}`")
-        })?;
-        if g.api.as_deref() != Some(interface.as_str()) {
-            anyhow::bail!("grain `{grain_hint}` does not declare api {interface}");
-        }
-        g
-    } else {
-        let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
-            .grains
-            .iter()
-            .filter(|g| g.api.as_deref() == Some(interface.as_str()))
-            .collect();
-        match matching.as_slice() {
-            [g] => *g,
-            [] => anyhow::bail!(
-                "package {package_id} has no grain advertising interface {interface}"
-            ),
-            _ => anyhow::bail!(
-                "package {package_id} has multiple grains advertising {interface}; \
-                 pass grainId to disambiguate"
-            ),
-        }
-    };
+    // 1. The package's one grain must advertise the requested
+    //    interface. `grain_hint` (the wire's grainId, a multi-grain
+    //    relic) is validated when present but selects nothing — a
+    //    package IS a grain now.
+    let grain = &pkg_manifest.grain;
+    if !grain_hint.is_empty() && grain_hint != grain.id {
+        anyhow::bail!("package {package_id} has no grain `{grain_hint}`");
+    }
+    if grain.api.as_deref() != Some(interface.as_str()) {
+        anyhow::bail!(
+            "package {package_id} does not advertise interface {interface}"
+        );
+    }
     let grain_id = grain.id.clone();
 
     // 1b. A keep-spawn ends with the child's interface granted back
@@ -942,12 +926,9 @@ async fn do_spawn(
     //     is created, so a keep that could never be seen fails with no
     //     orphan (same fail-closed posture as grant validation).
     if keep {
-        let (spawner_manifest, spawner_grain_id) =
-            crate::rpc::offer::read_manifest_and_grain_for_instance(&db, &spawner_id)
-                .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
-        let spawner_grain = spawner_manifest
-            .grain(&spawner_grain_id)
-            .unwrap_or_else(|| spawner_manifest.primary_grain());
+        let spawner_manifest = crate::rpc::offer::read_manifest_for_instance(&db, &spawner_id)
+            .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
+        let spawner_grain = &spawner_manifest.grain;
         let can_pull = spawner_grain.requires.values().any(|r| {
             matches!(r, crate::manifest::Requirement::Interface { interface, .. }
                 if interface == "self.v1")
@@ -1312,7 +1293,7 @@ mod tests {
     }
 
     fn chat_grain(m: &crate::manifest::Manifest) -> &crate::manifest::GrainConfig {
-        m.primary_grain()
+        &m.grain
     }
 
     fn row(db: &Db, id: &str) -> (String, String, Option<String>, Option<String>, String, Option<String>) {

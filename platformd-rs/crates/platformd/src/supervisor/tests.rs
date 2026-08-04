@@ -297,7 +297,6 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
     GrainConfig {
         id: "main".into(),
         name: None,
-        auto_start: true,
         runtime: RuntimeSpec::Image {
             image: "darude.local/t".into(),
             archive: None,
@@ -324,8 +323,7 @@ fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
         version: "0.0.0".into(),
         hidden: false,
         icon: None,
-        grains: vec![dummy_grain(hibernate)],
-        default_grain: crate::manifest::DEFAULT_GRAIN_ID.into(),
+        grain: dummy_grain(hibernate),
         config: vec![],
     }
 }

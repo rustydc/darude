@@ -1,5 +1,5 @@
-// The supervisor's session-pool glue: InstanceStarter, the requires/
-// restored resolvers the handshake calls, and the in-flight call guard.
+// The supervisor's session-pool glue: InstanceStarter, the requires
+// resolver the handshake calls, and the in-flight call guard.
 
 use super::*;
 
@@ -62,20 +62,15 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         Box::pin(async move {
             // Read the consumer's manifest so we know each logical's
             // interface (capabilities table no longer carries that).
-            let (manifest, grain_template_id) =
-                match crate::rpc::offer::read_manifest_and_grain_for_instance(
-                    &self.sup.db,
-                    grain_id,
-                ) {
+            let manifest =
+                match crate::rpc::offer::read_manifest_for_instance(&self.sup.db, grain_id) {
                     Ok(v) => v,
                     Err(_) => {
                         // No manifest = no requires we can resolve.
                         return Ok(Vec::new());
                     }
                 };
-            let grain = manifest
-                .grain(&grain_template_id)
-                .unwrap_or_else(|| manifest.primary_grain());
+            let grain = &manifest.grain;
             // Source the enumeration from the discovery walk (docs/
             // self-discovery.md, migration step 4: the handshake is answered
             // OVER discovery). `enumerate_held` is the same held-grants walk
@@ -85,7 +80,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
             // passes empty rights (no filtering) and the grant set + order
             // match the old list_capabilities_for_subject. Saved caps are
             // skipped here — requires are LIVE grants; durable held caps
-            // re-vend through the restored resolver.
+            // re-derive via Self.restore.
             let details = crate::rpc::discovery::enumerate_held(
                 &self.sup.broker.db(),
                 &self.sup.broker,
@@ -354,58 +349,10 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
     }
 }
 
-/// Re-vends durable held caps at a grain's handshake (Mechanism 2,
-/// docs/durable-held-caps.md). For each `saved_caps` row whose holder is
-/// this grain, hands back a `DurableTriggerHook` keyed by the saved-cap
-/// token: calling it re-derives a live cap from the token and applies the
-/// Sink's wakeup policy, so the grain just calls its saved caps again
-/// after its own hibernation. Rows whose underlying sturdy_ref is gone
-/// (forgotten/severed) are skipped and GC'd.
-pub struct SupervisorRestoredResolver {
-    pub sup: Rc<Supervisor>,
-}
-
-impl crate::rpc::session_pool::RestoredResolver for SupervisorRestoredResolver {
-    fn resolve_for<'a>(
-        &'a self,
-        grain_id: &'a str,
-        starter: &'a Rc<dyn InstanceStarter>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RestoredCap>>> + 'a>>
-    {
-        Box::pin(async move {
-            let saved = self.sup.broker.list_saved_caps(grain_id)?;
-            let db = self.sup.broker.db();
-            let mut out = Vec::new();
-            for row in saved {
-                // A saved_cap whose sturdy_ref no longer resolves (the
-                // provider forgot it, or a parent grant was severed) is
-                // dead — drop the registry row and don't re-vend it.
-                let parent_cap_id = match self
-                    .sup
-                    .broker
-                    .restore_sturdy_ref_privileged(&row.token)?
-                {
-                    Some(sr) => sr.parent_cap_id,
-                    None => {
-                        let _ = self.sup.broker.delete_saved_cap(grain_id, &row.token);
-                        continue;
-                    }
-                };
-                let hook = crate::rpc::triggers::DurableTriggerHook::new(
-                    grain_id.to_string(),
-                    row.token.clone(),
-                    parent_cap_id,
-                    db.clone(),
-                    self.sup.broker.clone(),
-                    self.sup.sessions.clone(),
-                    starter.clone(),
-                );
-                out.push(crate::rpc::session_pool::RestoredCap { token: row.token, hook });
-            }
-            Ok(out)
-        })
-    }
-}
+// (The push-era SupervisorRestoredResolver is gone: a grain re-derives
+// its own saved caps via `Self.restore(token)` — the same
+// DurableTriggerHook construction, served by `SelfImpl::restore` with
+// identical dead-token GC — so nothing re-vends at handshake anymore.)
 
 struct SupervisorCallGuard {
     state: Rc<InstanceState>,

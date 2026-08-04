@@ -1361,7 +1361,7 @@ fn main() -> Result<()> {
         }
 
         // Durable watches: persisted rows reload cap-less; each is re-armed
-        // from ctx.restored at the next handshake. The poller probes the
+        // via Self.restore at the next handshake. The poller probes the
         // doc's updatedAt (as each watch's registering principal) and fires
         // on a cursor advance. (Grist coalesces edits into the metadata
         // timestamp, and we only poll while awake — see the schema note on
@@ -1398,13 +1398,9 @@ fn main() -> Result<()> {
                         ANON_USER.to_string()
                     };
 
-                    // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token (Mechanism 2). Bind each back to its watch.
-                    // PULL-FIRST re-arm (docs/self-discovery.md step 5):
-                    // re-derive each saved token's durable Trigger via
-                    // Self.restore. The pushed `restored` re-vend below
-                    // stays as the fallback until every consumer is
-                    // migrated and the push arm is deleted.
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore (the
+                    // pushed `restored` re-vend is retired).
                     if let Some(sc) =
                         ctx.requires.take::<darude_runtime::self_::Client>("self")
                     {
@@ -1429,7 +1425,6 @@ fn main() -> Result<()> {
                         // delivery, so it must be just as prompt.
                         sync_tools_from_self(&inner, &sc).await;
                     }
-                    watches.rearm(&mut ctx.restored);
 
                     let bridge = GristBridge {
                         inner: inner.clone(),

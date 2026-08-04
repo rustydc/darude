@@ -209,11 +209,9 @@ pub async fn offer_cap(
     // export (e.g. `accept_cap.v1` to chain receivers — an automation
     // grain that introduces caps to a chat on the user's behalf), but
     // defaulting to a hook would surprise.
-    let (manifest, source_grain_id) = read_manifest_and_grain_for_instance(db, &source)
+    let manifest = read_manifest_for_instance(db, &source)
         .with_context(|| format!("read manifest for source grain {source}"))?;
-    let source_grain = manifest
-        .grain(&source_grain_id)
-        .unwrap_or_else(|| manifest.primary_grain());
+    let source_grain = &manifest.grain;
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
             if !source_grain.exports().iter().any(|a| a == iface) {
@@ -251,12 +249,9 @@ pub async fn offer_cap(
     // 1b. Route the offer: a requires slot on the target (typed
     // binding via the session handshake) vs the tool channel (opaque
     // stash grant). See OfferParams::slot for the contract.
-    let (target_manifest, target_grain_id) =
-        read_manifest_and_grain_for_instance(db, &target)
-            .with_context(|| format!("read manifest for target grain {target}"))?;
-    let target_grain = target_manifest
-        .grain(&target_grain_id)
-        .unwrap_or_else(|| target_manifest.primary_grain());
+    let target_manifest = read_manifest_for_instance(db, &target)
+        .with_context(|| format!("read manifest for target grain {target}"))?;
+    let target_grain = &target_manifest.grain;
     let candidates = matching_slots(target_grain, &primary_iface);
     let chosen_slot = route_offer(
         params.slot.as_deref(),
@@ -415,34 +410,9 @@ fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
     })
 }
 
-/// The grain id an instance runs. Multi-grain packages instantiate
-/// each grain as its own row; callers that need the instance's actual
-/// `provides`/`requires` must resolve THIS grain, not the manifest's
-/// primary grain. NULL (pre-multigrain rows) → the default "main".
-pub fn read_grain_id_for_instance(db: &Db, instance_id: &str) -> Result<String> {
-    db.with(|c| -> Result<String> {
-        let g: Option<String> = c.query_row(
-            "SELECT grain_id FROM app_instances WHERE id = ?1",
-            rusqlite::params![instance_id],
-            |r| r.get(0),
-        )?;
-        Ok(g.unwrap_or_else(|| crate::manifest::DEFAULT_GRAIN_ID.to_string()))
-    })
-}
-
-/// Resolve the GrainConfig an instance actually runs: its manifest +
-/// the grain matching the instance's stored grain_id. Falls back to
-/// the primary grain if the stored id is missing from the manifest.
-pub fn read_manifest_and_grain_for_instance(
-    db: &Db,
-    instance_id: &str,
-) -> Result<(Manifest, String)> {
-    let manifest = read_manifest_for_instance(db, instance_id)?;
-    let grain_id = read_grain_id_for_instance(db, instance_id)
-        .unwrap_or_else(|_| manifest.primary_grain().id.clone());
-    Ok((manifest, grain_id))
-}
-
+/// Resolve an instance's manifest — and with it the package's ONE
+/// grain (`manifest.grain`; a package IS a grain, the app_instances
+/// grain_id column is always "main").
 pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {
     let source_url = db.with(|c| -> Result<String> {
         let s: String = c.query_row(
@@ -516,7 +486,7 @@ requires:
 "#,
         )
         .unwrap();
-        let g = m.primary_grain();
+        let g = &m.grain;
         // Every wiring is runtime wiring: singular slots are offer
         // destinations too (binding one replaces the old binding).
         let llm = matching_slots(g, "llm.chat.v1");

@@ -46,15 +46,9 @@ pub fn enumerate_held(
     // Resolve requires-bound interfaces from the holder's manifest (read
     // once; a user principal has none, which is fine — those caps keep the
     // interface the row already carried, if any).
-    let grain = crate::rpc::offer::read_manifest_and_grain_for_instance(db, subject)
+    let grain = crate::rpc::offer::read_manifest_for_instance(db, subject)
         .ok()
-        .map(|(manifest, grain_id)| {
-            let g = manifest
-                .grain(&grain_id)
-                .unwrap_or_else(|| manifest.primary_grain())
-                .clone();
-            g
-        });
+        .map(|manifest| manifest.grain);
     if let Some(grain) = grain.as_ref() {
         for c in caps.iter_mut() {
             if c.interface.is_some() {

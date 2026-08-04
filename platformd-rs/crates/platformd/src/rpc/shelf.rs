@@ -313,9 +313,7 @@ impl factory::Server for FactoryImpl {
         let manifest =
             pry!(crate::rpc::offer::read_manifest_for_package(&self.ctx.db, &self.package_id)
                 .map_err(|e| capnp::Error::failed(e.to_string())));
-        let grain = manifest
-            .grain(manifest.default_grain_id())
-            .unwrap_or_else(|| manifest.primary_grain());
+        let grain = &manifest.grain;
         let mut info = results.get().init_info();
         info.set_app_id(self.package_id.as_str());
         info.set_app_name(manifest.name.as_str());
@@ -411,13 +409,9 @@ impl factory::Server for FactoryImpl {
             // and the cap stays null.
             let manifest = crate::rpc::offer::read_manifest_for_package(&ctx.db, &package_id)
                 .map_err(|e| capnp::Error::failed(e.to_string()))?;
-            let default_grain_id = manifest.default_grain_id().to_string();
-            let primary = launched
-                .iter()
-                .find(|l| l.grain_id == default_grain_id)
-                .unwrap_or(&launched[0]);
+            let primary = &launched[0];
             results.get().set_instance_id(primary.instance.instance_id.as_str());
-            let iface = manifest.grain(&primary.grain_id).and_then(|g| g.api.clone());
+            let iface = manifest.grain.api.clone();
             if let Some(iface) = iface {
                 if let Some(hook) = grain_entry_hook(
                     &ctx,

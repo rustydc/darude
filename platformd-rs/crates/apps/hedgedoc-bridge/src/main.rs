@@ -1358,7 +1358,7 @@ fn main() -> Result<()> {
         let http = reqwest::Client::builder().no_proxy().build()?;
 
         // Durable watches: persisted rows reload cap-less; each is re-armed
-        // from ctx.restored at the next handshake. The poller re-downloads
+        // via Self.restore at the next handshake. The poller re-downloads
         // the note and fires when its content hash moves.
         let watches: Watches =
             WatchSet::load("hedgedoc.changed", darude_runtime::watch::default_run_dir());
@@ -1395,19 +1395,14 @@ fn main() -> Result<()> {
                     // Same split the miniflux bridge enforces.
                     let can_write = rights_grant_write(&ctx.rights);
 
-                    // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token (Mechanism 2). Bind each back to its watch.
-                    // PULL-FIRST re-arm (docs/self-discovery.md step 5):
-                    // re-derive each saved token's durable Trigger via
-                    // Self.restore. The pushed `restored` re-vend below
-                    // stays as the fallback until every consumer is
-                    // migrated and the push arm is deleted.
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore (the
+                    // pushed `restored` re-vend is retired).
                     if let Some(sc) =
                         ctx.requires.take::<darude_runtime::self_::Client>("self")
                     {
                         watches.rearm_from_self(&sc).await;
                     }
-                    watches.rearm(&mut ctx.restored);
 
                     let session = DocSession::open(identity)
                         .await

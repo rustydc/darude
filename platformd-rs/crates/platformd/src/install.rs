@@ -167,10 +167,10 @@ pub async fn create_instance(
     parent_id: Option<&str>,
 ) -> Result<InstalledInstance> {
     let now = wall_clock_millis();
-    let grain: &GrainConfig = pkg
-        .manifest
-        .grain(grain_id)
-        .ok_or_else(|| anyhow!("package {} has no grain `{grain_id}`", pkg.package_id))?;
+    let grain: &GrainConfig = &pkg.manifest.grain;
+    if grain.id != grain_id {
+        return Err(anyhow!("package {} has no grain `{grain_id}`", pkg.package_id));
+    }
     let instance_id = Uuid::new_v4().to_string();
     let state_dir = data_dir.join("instances").join(&instance_id).join("state");
     let run_dir = data_dir.join("instances").join(&instance_id).join("run");
@@ -319,7 +319,8 @@ pub async fn launch_auto_start_grains(
     owner_id: &str,
 ) -> Result<Vec<LaunchedGrain>> {
     let mut launched: Vec<LaunchedGrain> = Vec::new();
-    for grain in pkg.manifest.auto_start_grains() {
+    {
+        let grain = &pkg.manifest.grain;
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
         let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None).await?;
         let owner_roles = crate::manifest::grain_owner_roles(grain);
@@ -332,10 +333,7 @@ pub async fn launch_auto_start_grains(
 
     // Platform caps for the launched grain.
     for lg in &launched {
-        let grain = pkg
-            .manifest
-            .grain(&lg.grain_id)
-            .ok_or_else(|| anyhow!("no grain `{}` in manifest", lg.grain_id))?;
+        let grain = &pkg.manifest.grain;
         let my_instance = &lg.instance.instance_id;
         // Spawn caps (manifest-declared scope; own-package default).
         grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None, None)?;
@@ -376,7 +374,7 @@ pub fn grant_bindings(
     // Bindings apply to the instance's grain. Callers operate on
     // single-grain (flat) manifests today, so the primary grain is
     // the right requires map.
-    let grain_requires = &manifest.primary_grain().requires;
+    let grain_requires = &manifest.grain.requires;
     for (logical, binding_grain) in bindings {
         let req = grain_requires.get(logical).ok_or_else(|| {
             anyhow!("manifest has no requires entry `{logical}`")
@@ -393,7 +391,7 @@ pub fn grant_bindings(
         let bindee_manifest = crate::rpc::offer::read_manifest_for_instance(db, binding_grain)
             .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
         if !bindee_manifest
-            .primary_grain()
+            .grain
             .exports()
             .iter()
             .any(|e| crate::rpc::same_interface(e, interface))

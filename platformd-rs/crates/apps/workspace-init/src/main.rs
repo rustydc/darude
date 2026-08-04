@@ -416,7 +416,7 @@ fn main() -> Result<()> {
         let mgr = ProcessManager::new(home_dir());
 
         // Durable exit watches: persisted rows reload cap-less; each is
-        // re-armed from ctx.restored at the next handshake. The probe is a
+        // re-armed via Self.restore at the next handshake. The probe is a
         // registry lookup (Sync, in-memory), so the WatchSet (Rc, !Send)
         // stays on this LocalSet with serve_sessions while the poller reads
         // through the manager's thread-safe API. An unknown id means the
@@ -457,7 +457,7 @@ fn main() -> Result<()> {
         let dir_f = repos_dir.clone();
         let mgr_f = mgr.clone();
         let watches_f = watches.clone();
-        let factory: SessionFactory = Rc::new(move |mut sctx: SessionContext| {
+        let factory: SessionFactory = Rc::new(move |sctx: SessionContext| {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
             let mgr = mgr_f.clone();
             let watches = watches_f.clone();
@@ -474,11 +474,9 @@ fn main() -> Result<()> {
             let allow_control = rights::allows(&sctx.rights, "control");
             Box::pin(async move {
                 let mut requires = sctx.requires;
-                // PULL-FIRST re-arm (docs/self-discovery.md step 5):
-                // re-derive each saved token's durable Trigger via
-                // Self.restore. The pushed `restored` re-vend below
-                // stays as the fallback until every consumer is
-                // migrated and the push arm is deleted.
+                // Re-arm persisted watches: re-derive each saved
+                // token's durable Trigger via Self.restore (the
+                // pushed `restored` re-vend is retired).
                 if let Some(sc) =
                     requires.take::<darude_runtime::self_::Client>("self")
                 {
@@ -489,7 +487,6 @@ fn main() -> Result<()> {
                     // take_all below.
                     requires.pull_from_self(&sc).await;
                 }
-                watches.rearm(&mut sctx.restored);
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
                 if !bound.is_empty() {
                     // Unique names from the binding labels (dedup defensively).

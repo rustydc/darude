@@ -125,23 +125,21 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // call.
             // Resolve THIS instance's grain within its package. For a
             // multi-grain package the primary grain (the provider) is
-            // not the grain this instance runs, so we key off the
-            // instance's own grain_id.
-            let mani = crate::rpc::offer::read_manifest_and_grain_for_instance(
+            let mani = crate::rpc::offer::read_manifest_for_instance(
                 &state.db, &e.instance_id,
             )
             .ok();
-            // Which grain template this instance runs. The shell groups
-            // grains into an app tree via parent_id and labels each app
-            // by its root grain's (renameable) name — there's no separate
-            // package "app name" in the running-grain UI.
-            let grain_id = mani.as_ref().map(|(_, g)| g.clone());
+            // Which grain template this instance runs — always the
+            // package's one grain now. The shell groups grains into an
+            // app tree via parent_id and labels each app by its root
+            // grain's (renameable) name.
+            let grain_id = mani.as_ref().map(|m| m.grain.id.clone());
             // "provides" in the payload = the grain's exports (api +
             // hook interfaces) — same contents the old provides list
             // carried, so the shell's filters keep working.
             let provides: Vec<String> = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| m.grain(grain_id).map(|g| g.exports()))
+                .map(|m| m.grain.exports())
                 .unwrap_or_default();
             // interface -> the grain's declared rights, so the powerbox UI
             // can render a checkbox per right for the chosen source. Rights
@@ -150,14 +148,13 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // from that one set.
             let provides_rights: serde_json::Map<String, serde_json::Value> = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| {
-                    m.grain(grain_id).map(|g| {
-                        let roles = crate::manifest::grain_declared_roles(g);
-                        g.exports()
-                            .into_iter()
-                            .map(|i| (i, serde_json::json!(roles)))
-                            .collect()
-                    })
+                .map(|m| {
+                    let g = &m.grain;
+                    let roles = crate::manifest::grain_declared_roles(g);
+                    g.exports()
+                        .into_iter()
+                        .map(|i| (i, serde_json::json!(roles)))
+                        .collect()
                 })
                 .unwrap_or_default();
             // Open `many:` requires slots, so the powerbox UI can offer
@@ -165,25 +162,24 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // tool channel when the source interface matches.
             let slots: Vec<serde_json::Value> = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| {
-                    m.grain(grain_id).map(|g| {
-                        g.requires
-                            .iter()
-                            .filter_map(|(logical, req)| match req {
-                                crate::manifest::Requirement::Interface {
-                                    interface,
-                                    rights,
-                                    many: true,
-                                    ..
-                                } => Some(serde_json::json!({
-                                    "logical": logical,
-                                    "interface": interface,
-                                    "rights": rights,
-                                })),
-                                _ => None,
-                            })
-                            .collect()
-                    })
+                .map(|m| {
+                    m.grain
+                        .requires
+                        .iter()
+                        .filter_map(|(logical, req)| match req {
+                            crate::manifest::Requirement::Interface {
+                                interface,
+                                rights,
+                                many: true,
+                                ..
+                            } => Some(serde_json::json!({
+                                "logical": logical,
+                                "interface": interface,
+                                "rights": rights,
+                            })),
+                            _ => None,
+                        })
+                        .collect()
                 })
                 .unwrap_or_default();
             // The grain's declared roles (grain-level `rights:`) — the ONE
@@ -192,7 +188,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // X-Darude-Permissions header carry.
             let permissions = mani
                 .as_ref()
-                .and_then(|(m, grain_id)| m.grain(grain_id).map(crate::manifest::grain_declared_roles))
+                .map(|m| crate::manifest::grain_declared_roles(&m.grain))
                 .unwrap_or_default();
             serde_json::json!({
                 "id": e.instance_id,

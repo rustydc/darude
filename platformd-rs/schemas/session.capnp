@@ -58,22 +58,18 @@ interface SessionBootstrap {
   #     anonymous principal — background work attributes as the grain,
   #     which is the honest actor; per-user attribution rides user
   #     sessions and offered caps, not instance bindings);
-  #   - `restored`: the durable held caps re-vended for the grain's
-  #     saved tokens (docs/durable-held-caps.md Mechanism 2) — no
-  #     longer repeated on every user handshake;
   #   - `rights`: the grain's full owner vocabulary, so rights-gated
   #     factories construct their complete surface.
   # The grain returns its EXPORTS — the declared `api:` plus each
   # `hooks:` interface — which platformd validates against the
   # manifest: completing this handshake with every declared export
-  # present IS readiness. Platform work (powerbox delivery into
-  # accept_cap, restores, spawn provisioning) lands on this channel;
-  # it no longer borrows an owner's principal.
+  # present IS readiness. Platform work (spawn provisioning, wakes)
+  # lands on this channel; it no longer borrows an owner's principal.
   #
   # User sessions still call handshake() above, now carrying ONLY
-  # principal + rights (their `requires`/`restored` lists are empty):
-  # a user session is an attribution + rights-filtered view, cheap to
-  # open, never a delivery vehicle.
+  # principal + rights (their `requires` list is empty): a user
+  # session is an attribution + rights-filtered view, cheap to open,
+  # never a delivery vehicle.
   platformHandshake @1 (
     rights    :List(Text),
     requires  :List(Required),
@@ -94,15 +90,11 @@ interface SessionBootstrap {
     interfaceId @2 :UInt64;
     schema      @3 :Data;
   }
-  # A durable held cap the platform re-vends at the holder's handshake
-  # (docs/durable-held-caps.md, Mechanism 2). When a grain `save()`d a
-  # peer's cap, the platform recorded the holder<->token link; on the
-  # holder's next wake it hands the cap back here so the grain can just
-  # *call* it again — no token-restore bookkeeping. Across the provider's
-  # hibernation, each call wakes the provider; the holder sees an ordinary
-  # cap. `token` is the saved-cap token the grain persisted, so it can
-  # correlate the cap back to its own subscription record (the one piece of
-  # state the platform can't invent — see the doc's "irreducible residue").
+  # RETIRED (docs/self-discovery.md step 5): the pushed re-vend of a
+  # holder's saved caps. Both `restored` lists above are always left
+  # unset and never read — a grain re-derives its saved tokens itself
+  # via `Self.restore(token)` (WatchSet::rearm_from_self). The struct
+  # and fields stay only for wire-numbering stability.
   struct Restored {
     token @0 :Text;
     cap   @1 :Capability;
