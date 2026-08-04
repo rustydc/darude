@@ -334,12 +334,6 @@ pub async fn spawn_from_package(
     package_id: &str,
     display_name: Option<&str>,
     bindings: &std::collections::BTreeMap<String, String>,
-    // init_config: first-run config (Factory.spawn's initialConfig),
-    // written as JSON to the default grain's `init.dat` before it
-    // boots — the same convention as spawn.v1's params payload. May
-    // carry secrets: it goes to the grain's private state and nowhere
-    // else (never the control plane, never audit).
-    init_config: Option<serde_json::Value>,
 ) -> Result<Vec<crate::install::LaunchedGrain>, SpawnError> {
 
     if !may_launch_package(broker, user, package_id) {
@@ -411,18 +405,6 @@ pub async fn spawn_from_package(
         Some(&user.id),
     )
     .map_err(|e| SpawnError::bad(e.to_string()))?;
-
-    // First-run config lands in the user-facing grain's private state
-    // BEFORE its process exists, so the first boot reads it (grain
-    // convention: $DARUDE_STATE_DIR/init.dat).
-    if let Some(cfg) = &init_config {
-        let target = &launched[0];
-        std::fs::write(
-            target.instance.state_dir.join("init.dat"),
-            serde_json::to_vec(cfg).unwrap_or_default(),
-        )
-        .map_err(|e| SpawnError { status: 500, msg: format!("write init.dat: {e}") })?;
-    }
 
     // Start everything.
     if let Some(tx) = supervisor_tx {

@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
-# User-supplied LLM keys e2e — first-run config (docs/user-keys.md).
+# User-supplied LLM keys e2e (docs/user-keys.md).
 #
-# The OpenAI provider is a normal installable factory whose manifest
-# declares a `config:` block (an API key, a model). Launching it with
-# initialConfig writes those answers to the grain's PRIVATE init.dat
-# before boot; the grain promotes the key into its canonical private
-# key file on first start. The key is grain-private state end to end.
+# The OpenAI provider is a normal installable app. It launches KEYLESS;
+# the key is entered afterwards through the grain's OWN web UI (its
+# key-entry page, proxied like any grain route) and stored as private
+# grain state. There is no platform config form anymore — the retired
+# `config:` manifest schema is rejected at parse, and /api/apps
+# advertises no config fields.
 #
 # Asserts:
-#   - /api/apps advertises the provider's config schema (key marked
-#     secret), so the shell knows to render a first-run form
-#   - launching with initialConfig lands the key in the grain's private
-#     state dir (the same file the web UI writes)
+#   - /api/apps does NOT advertise a config schema (the form is gone)
+#   - the provider launches keyless
+#   - POSTing the key to the grain's own /api/key lands it in the
+#     grain's private state file (the canonical key file)
 #   - the key NEVER appears in the control plane (control.sqlite) or in
 #     the audit log — it is not a platform secret
-#   - init.dat is first-run only: a second launch without a key doesn't
-#     clobber a configured grain (fresh instance, no key, stays keyless)
+#   - a second launch is an independent, keyless instance (no key
+#     bleed between grains)
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -37,7 +38,7 @@ e2e_reset "$COOKIES"
 start_platformd
 e2e_setup_admin "$COOKIES"
 
-# --- 1. the provider's config schema is advertised --------------------
+# --- 1. no config schema is advertised (the form is gone) -------------
 PKG=$(find_package "$COOKIES" "$PORT" llm-openai-provider)
 [ -n "$PKG" ] || { echo "FAIL: provider package not installed"; exit 1; }
 APPS=$(api "http://localhost:$PORT/api/apps")
@@ -46,29 +47,49 @@ import json, sys
 apps = json.loads(sys.argv[1])
 p = [a for a in apps if a["id"] == sys.argv[2]]
 assert p, "provider missing from /api/apps"
-cfg = {f["key"]: f for f in p[0].get("config", [])}
-assert "key" in cfg, f"no key config field: {p[0].get('config')}"
-assert cfg["key"]["secret"] is True, "the API key field must be marked secret"
+assert not p[0].get("config"), f"config schema should be gone: {p[0].get('config')}"
 EOF
-echo "PASS: /api/apps advertises the provider's config schema (key is secret)"
+echo "PASS: /api/apps advertises no first-run config schema"
 
-# --- 2. launch with initialConfig; key lands in private state ---------
+# --- 2. launch keyless; configure through the grain's own key UI ------
 INST=$(api -X POST -H 'content-type: application/json' \
-  --data "{\"name\":\"my-openai\",\"initialConfig\":{\"key\":\"$TESTKEY\",\"model\":\"gpt-e2e\"}}" \
+  --data '{"name":"my-openai"}' \
   "http://localhost:$PORT/api/apps/$PKG/launch" \
   | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])")
 [ -n "$INST" ] || { echo "FAIL: launch returned no instance"; tail -40 "$LOG"; exit 1; }
 
-# The grain seeds its key from init.dat on first boot; poll the private
-# key file (state dir on the host: DATA_DIR/instances/<id>/state).
 KEYFILE="$DATA_DIR/instances/$INST/state/openai_key"
-GOT=0
+# Freshly launched: keyless.
+sleep 2
+if [ -f "$KEYFILE" ] && [ -s "$KEYFILE" ]; then
+  echo "FAIL: fresh launch already has a key ($KEYFILE)"; exit 1
+fi
+echo "PASS: provider launches keyless"
+
+# The key goes in through the grain's OWN HTTP face (proxied app
+# route), exactly what the key-entry page does. Owner session carries
+# edit permission. Retry while the grain's HTTP surface comes up.
+OK=0
 for _ in $(seq 1 30); do
+  CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIES" \
+    -X POST -H 'content-type: application/json' \
+    --data "{\"key\":\"$TESTKEY\"}" \
+    "http://localhost:$PORT/app/$INST/api/key" || true)
+  if [ "$CODE" = "200" ]; then OK=1; break; fi
   sleep 1
+done
+[ "$OK" = "1" ] || { echo "FAIL: POST /api/key never succeeded (last=$CODE)"; tail -40 "$LOG"; exit 1; }
+curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data '{"model":"gpt-e2e"}' \
+  "http://localhost:$PORT/app/$INST/api/model" > /dev/null
+
+GOT=0
+for _ in $(seq 1 15); do
   if [ -f "$KEYFILE" ] && grep -q "$TESTKEY" "$KEYFILE"; then GOT=1; break; fi
+  sleep 1
 done
 [ "$GOT" = "1" ] || { echo "FAIL: key never reached the grain's private state ($KEYFILE)"; tail -40 "$LOG"; exit 1; }
-echo "PASS: launcher-supplied key landed in the grain's private key file"
+echo "PASS: key entered via the grain's own UI landed in its private key file"
 
 # --- 3. the key is NOT in the control plane or the audit log ----------
 # control.sqlite: the whole DB, dumped, must not contain the key.
@@ -79,14 +100,11 @@ else
   # No sqlite3: grep the raw DB file (the key would appear verbatim if stored).
   grep -aq "$TESTKEY" "$DATA_DIR/control.sqlite" && { echo "FAIL: key bytes present in control.sqlite"; exit 1; }
 fi
-# init.dat legitimately holds the key (it's private grain state) — but
-# nothing under the control plane should. Audit endpoint too:
 api "http://localhost:$PORT/api/audit" | grep -q "$TESTKEY" && { echo "FAIL: key leaked into audit"; exit 1; }
 echo "PASS: key is absent from the control plane and the audit log"
 
-# --- 4. init.dat is first-run only ------------------------------------
-# A second launch WITHOUT a key produces a fresh, keyless instance —
-# the config seed doesn't resurrect from a prior grain's state.
+# --- 4. instances are independent -------------------------------------
+# A second launch is a fresh, keyless grain — no key bleed.
 INST2=$(api -X POST -H 'content-type: application/json' \
   --data '{"name":"keyless-openai"}' \
   "http://localhost:$PORT/api/apps/$PKG/launch" \
@@ -97,7 +115,7 @@ KEYFILE2="$DATA_DIR/instances/$INST2/state/openai_key"
 if [ -f "$KEYFILE2" ] && [ -s "$KEYFILE2" ]; then
   echo "FAIL: keyless launch somehow got a key ($KEYFILE2)"; exit 1
 fi
-echo "PASS: a keyless launch stays keyless (init.dat is first-run only, per-instance)"
+echo "PASS: a second launch is an independent, keyless instance"
 
 echo
 echo "ALL PASS: user-supplied LLM keys e2e"

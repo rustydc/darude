@@ -41,7 +41,7 @@ pub fn load_persisted(state_dir: &Path) -> Config {
     Config { repo: read(REPO_FILE), token: read(TOKEN_FILE) }
 }
 
-/// First-run seed from `init.dat` (Factory.spawn's initialConfig,
+/// First-run seed from `init.dat` (spawn.v1 `params`,
 /// JSON: {"repo": …, "token": …}). Idempotent: does nothing once a
 /// repo is saved — the web UI stays the durable store.
 pub fn seed_from_init(state_dir: &Path) {

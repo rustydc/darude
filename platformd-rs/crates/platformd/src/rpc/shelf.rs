@@ -347,17 +347,9 @@ impl factory::Server for FactoryImpl {
                 }
             }
         }
-        // First-run config fields (manifest `config:`) → the shell's
-        // instantiation form. `secret` marks password inputs.
-        {
-            let mut cs = info.init_config_schema(manifest.config.len() as u32);
-            for (i, f) in manifest.config.iter().enumerate() {
-                let mut cf = cs.reborrow().get(i as u32);
-                cf.set_key(f.key.as_str());
-                cf.set_label(f.label.as_deref().unwrap_or(&f.key));
-                cf.set_secret(f.secret);
-            }
-        }
+        // (The wire's configSchema stays empty: first-run config forms
+        // are retired — a grain serves its own config page, and a
+        // spawner seeds a child via spawn.v1 params.)
         Promise::ok(())
     }
 
@@ -371,12 +363,9 @@ impl factory::Server for FactoryImpl {
         }
         let p = pry!(params.get());
         let display_name = pry!(pry!(p.get_display_name()).to_str()).to_string();
-        let mut init_config = serde_json::Map::new();
-        for c in pry!(p.get_initial_config()).iter() {
-            let k = pry!(pry!(c.get_key()).to_str()).to_string();
-            let v = pry!(pry!(c.get_value()).to_str()).to_string();
-            init_config.insert(k, serde_json::Value::String(v));
-        }
+        // The wire's initialConfig is ignored (retired with the
+        // first-run form); a spawner that wants to seed a child uses
+        // spawn.v1 params instead.
         let ctx = self.ctx.clone();
         let user_id = self.user_id.clone();
         let package_id = self.package_id.clone();
@@ -395,8 +384,6 @@ impl factory::Server for FactoryImpl {
                 &package_id,
                 (!display_name.is_empty()).then_some(display_name.as_str()),
                 &std::collections::BTreeMap::new(),
-                (!init_config.is_empty())
-                    .then(|| serde_json::Value::Object(init_config.clone())),
             )
             .await
             .map_err(|e| capnp::Error::failed(format!("factory spawn: {e}")))?;

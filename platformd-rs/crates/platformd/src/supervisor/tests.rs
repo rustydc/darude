@@ -324,7 +324,6 @@ fn dummy_manifest(hibernate: Option<HibernatePolicy>) -> Manifest {
         hidden: false,
         icon: None,
         grain: dummy_grain(hibernate),
-        config: vec![],
     }
 }
 

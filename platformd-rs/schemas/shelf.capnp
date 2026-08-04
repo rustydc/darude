@@ -52,6 +52,10 @@ interface Factory extends(Intro.Introspectable) {
   # user-facing (default) grain's instance for shells/tools that
   # address grains by id. `grain` is null for HTTP-only apps (nothing
   # callable to wrap — the shelf entry's url is the surface).
+  # `initialConfig` is RETIRED (never read): first-run config forms are
+  # gone — a grain serves its own config UI after launch, and a spawning
+  # grain seeds a child via spawn.v1 `params` -> init.dat. The field
+  # stays for wire-numbering stability.
   spawn @1 (displayName :Text, initialConfig :List(ConfigEntry))
         -> (grain :Capability, instanceId :Text);
 
@@ -62,8 +66,9 @@ interface Factory extends(Intro.Introspectable) {
     iconUrl     @3 :Text;
     permissions @4 :List(Text);
     requires    @5 :List(Requirement);
-    # For instantiation forms ("paste your OpenAI key here") on factories
-    # whose first-run needs secrets / config.
+    # RETIRED (always empty): the first-run instantiation form is gone;
+    # a grain's config lives behind its own web UI. Field stays for
+    # wire-numbering stability.
     configSchema @6 :List(ConfigField);
   }
 

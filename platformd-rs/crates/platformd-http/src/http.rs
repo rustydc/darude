@@ -2067,13 +2067,6 @@ async fn route_api_apps_list(
             "hidden": manifest.hidden,
             "provides": primary.exports(),
             "requires": requires,
-            // First-run config fields — the shell renders a form for
-            // these before launch (secret fields as password inputs).
-            "config": manifest.config.iter().map(|f| serde_json::json!({
-                "key": f.key,
-                "label": f.label.clone().unwrap_or_else(|| f.key.clone()),
-                "secret": f.secret,
-            })).collect::<Vec<_>>(),
             "created_at": created_at,
         }));
     }
@@ -2094,13 +2087,6 @@ struct LaunchPayload {
     /// picks each binding explicitly.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
-    /// First-run config answers (manifest `config:` → the default
-    /// grain's private init.dat before boot). Keys must match the
-    /// manifest's declared config keys; unknown keys are ignored.
-    /// Secret values (API keys) go straight to grain-private state,
-    /// never the control plane or audit.
-    #[serde(default, rename = "initialConfig", alias = "initial_config")]
-    initial_config: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -2189,16 +2175,6 @@ async fn route_api_apps_launch(
         &package_id,
         body.name.as_deref(),
         &body.requires_bindings,
-        // First-run config → JSON init.dat before boot. Empty map ⇒
-        // None (no init.dat written), preserving today's behavior.
-        (!body.initial_config.is_empty()).then(|| {
-            serde_json::Value::Object(
-                body.initial_config
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect(),
-            )
-        }),
     )
     .await
     {

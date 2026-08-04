@@ -51,27 +51,6 @@ pub struct Manifest {
     pub icon: Option<String>,
     /// The package's ONE grain (a package IS a grain; id "main").
     pub grain: GrainConfig,
-    /// First-run configuration fields the launcher is prompted for
-    /// (`Factory.describe().configSchema`, docs/user-keys.md). Each
-    /// entry becomes a form field; the launcher's answers ride
-    /// `Factory.spawn().initialConfig` → the default grain's private
-    /// `init.dat` (JSON) before boot. `secret: true` fields are
-    /// redacted from audit and rendered as password inputs — this is
-    /// the "paste your OpenAI key" hook. Empty for apps with no
-    /// first-run config.
-    pub config: Vec<ConfigField>,
-}
-
-/// One first-run config field (manifest `config:` entry).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConfigField {
-    pub key: String,
-    /// Human label for the form field; falls back to `key`.
-    #[serde(default)]
-    pub label: Option<String>,
-    /// Password-style input; redacted from audit. Default false.
-    #[serde(default)]
-    pub secret: bool,
 }
 
 /// The package's sandboxed process.
@@ -333,7 +312,7 @@ struct RawManifest {
     #[serde(default)]
     default_grain: Option<serde_yaml::Value>,
     #[serde(default)]
-    config: Vec<ConfigField>,
+    config: Option<serde_yaml::Value>,
 }
 
 /// Validate a grain's `api:` declaration (and reject the retired
@@ -416,6 +395,18 @@ pub fn parse(raw: &str) -> Result<Manifest> {
              project them from Self.held()"
         ));
     }
+    // First-run config forms are retired: grains configure through their
+    // own web UI after launch (every real key/connection UI already lives
+    // in-grain), and a SPAWNING grain seeds a child via spawn.v1 `params`
+    // -> init.dat. Reject the schema with the pointer.
+    if raw_m.config.is_some() {
+        return Err(anyhow!(
+            "manifest: `config:` is gone — the first-run config form was \
+             retired. Serve a config page from the grain's own web UI \
+             (grain-private state); spawn-time init rides spawn.v1 params \
+             -> init.dat"
+        ));
+    }
     let grain = GrainConfig {
         id: DEFAULT_GRAIN_ID.to_string(),
         name: None,
@@ -459,7 +450,6 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         hidden: raw_m.hidden,
         icon: raw_m.icon,
         grain,
-        config: raw_m.config,
     })
 }
 
@@ -933,8 +923,11 @@ runtime: { type: image, image: darude.local/t, command: ["./solo"] }
     }
 
     #[test]
-    fn config_fields_parse_with_defaults() {
-        let m = parse(
+    fn config_block_is_rejected_with_pointer() {
+        // The first-run config form is retired; the schema must fail
+        // loudly with the migration pointer, not parse into a form
+        // nobody renders.
+        let err = parse(
             r#"
 id: prov
 name: Provider
@@ -942,23 +935,13 @@ version: 1.0.0
 runtime: { type: image, image: darude.local/t, command: ["./prov"] }
 config:
   - key: key
-    label: API key
     secret: true
-  - key: model
 "#,
         )
-        .unwrap();
-        assert_eq!(m.config.len(), 2);
-        assert_eq!(m.config[0].key, "key");
-        assert_eq!(m.config[0].label.as_deref(), Some("API key"));
-        assert!(m.config[0].secret);
-        // Defaults: no label, secret false.
-        assert_eq!(m.config[1].key, "model");
-        assert_eq!(m.config[1].label, None);
-        assert!(!m.config[1].secret);
-        // Absent config → empty.
-        let flat = parse("id: x\nname: X\nversion: '0'\nruntime: { type: image, image: darude.local/t, command: [/bin/true] }\n").unwrap();
-        assert!(flat.config.is_empty());
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`config:` is gone"), "{err}");
+        assert!(err.contains("web UI"), "error must point at the replacement: {err}");
     }
 
     #[test]
