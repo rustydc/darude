@@ -483,6 +483,11 @@ fn main() -> Result<()> {
                     requires.take::<darude_runtime::self_::Client>("self")
                 {
                     watches.rearm_from_self(&sc).await;
+                    // Initial bindings are a PULL: the handshake pushes
+                    // only the platform-synth bootstrap; the `repos`
+                    // slot merges in from Self.held() before the
+                    // take_all below.
+                    requires.pull_from_self(&sc).await;
                 }
                 watches.rearm(&mut sctx.restored);
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");

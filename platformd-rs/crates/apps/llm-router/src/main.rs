@@ -232,6 +232,14 @@ fn main() -> Result<()> {
             let cached = cached.clone();
             Box::pin(async move {
                 let mut requires = ctx.requires;
+                // Initial bindings are a PULL (docs/self-discovery.md
+                // step 5): take the platform's `self` handle out FIRST
+                // (it must not be mistaken for a provider below), then
+                // merge the `providers` slot bindings in from
+                // Self.held().
+                if let Some(sc) = requires.take::<darude_runtime::self_::Client>("self") {
+                    requires.pull_from_self(&sc).await;
+                }
                 // Every cap bound under any logical name is a provider,
                 // keyed by its binding label. (The manifest declares one
                 // `providers:` slot; reading every logical keeps a

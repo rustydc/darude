@@ -1,8 +1,11 @@
-// Migration step 4 (docs/self-discovery.md): the handshake's `requires`
-// resolution is answered OVER the discovery walk. This proves the live
-// SupervisorRequiresResolver — now sourcing its enumeration from
-// rpc::discovery::enumerate_held — still binds a grain's declared requires
-// to live caps end to end (a real install + wire + resolve, no sandbox).
+// Migration steps 4+5 (docs/self-discovery.md): the handshake's `requires`
+// resolution is answered OVER the discovery walk, and — blocker (b) closed —
+// the handshake pushes only the PLATFORM-SYNTH BOOTSTRAP. Provider-backed
+// bindings are pulled by the grain from Self.held() at factory time
+// (SessionRequires::pull_from_self). This proves both halves against a real
+// install + wire (no sandbox): the resolver delivers `self` and NOT the
+// provider binding, and the same broker state projects that binding as a
+// vendable Self.held() slot — the pull's source of truth.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -55,7 +58,8 @@ fn handshake_requires_are_sourced_from_discovery() {
             "id: chat\nname: Chat\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              routes: [{ path: /, type: http }]\n\
-             requires:\n  llm: { interface: llm.chat.v1 }\n",
+             requires:\n  llm: { interface: llm.chat.v1 }\n\
+             \x20\x20self: { interface: self.v1, rights: [read] }\n",
         );
         let provider_inst =
             install::launch_auto_start_grains(&db, &broker, &provider_pkg, &data_dir, "owner")
@@ -87,16 +91,65 @@ fn handshake_requires_are_sourced_from_discovery() {
         ));
         let resolver = SupervisorRequiresResolver { sup };
 
-        // The requires resolution (now discovery-sourced) binds the chat's
-        // declared `llm` require to a live cap.
+        // The handshake push is the platform-synth bootstrap ONLY:
+        // `self` rides it; the provider-backed `llm` binding does not.
         let binds = resolver
             .resolve_for(&chat_inst, &PrincipalKey::anonymous(), &[])
             .await
             .expect("resolve_for");
+        let logicals: Vec<String> = binds.iter().map(|b| b.logical.clone()).collect();
         assert!(
-            binds.iter().any(|b| b.logical == "llm"),
-            "llm require resolved over discovery; got {:?}",
-            binds.iter().map(|b| b.logical.clone()).collect::<Vec<_>>()
+            logicals.iter().any(|l| l == "self"),
+            "the self bootstrap rides the handshake; got {logicals:?}"
+        );
+        assert!(
+            !logicals.iter().any(|l| l == "llm"),
+            "provider bindings are pulled, not pushed; got {logicals:?}"
+        );
+
+        // The pull's source of truth: the same broker state projects the
+        // llm binding as a Self.held() slot with a vendable inline cap.
+        let anchor = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: chat_inst.clone(),
+                object_id: chat_inst.clone(),
+                rights: Vec::new(),
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let sessions = Rc::new(darude_platformd_lib::rpc::session_pool::SessionPool::new(
+            data_dir.clone(),
+        ));
+        let self_impl = darude_platformd_lib::rpc::self_cap::SelfImpl {
+            db: db.clone(),
+            broker: broker.clone(),
+            sessions,
+            starter: Rc::new(darude_platformd_lib::rpc::lazy_provider::NoopStarter),
+            subject_id: chat_inst.clone(),
+            principal: PrincipalKey::anonymous(),
+            authority_cap_id: anchor,
+            session_id: "test".into(),
+            rights: Vec::new(),
+            synth: None,
+        };
+        let sc: darude_wire::self_v1_capnp::self_::Client = capnp_rpc::new_client(self_impl);
+        let resp = sc.held_request().send().promise.await.unwrap();
+        let r = resp.get().unwrap();
+        let slots = r.get_slots().unwrap();
+        let llm_slot = slots
+            .iter()
+            .find(|s| s.get_name().unwrap().to_str().unwrap() == "llm")
+            .expect("llm slot declared");
+        let bindings = llm_slot.get_bindings().unwrap();
+        assert_eq!(bindings.len(), 1, "the launch binding fills the slot");
+        assert!(
+            bindings.get(0).has_cap(),
+            "the slot binding vends inline — what pull_from_self wires"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

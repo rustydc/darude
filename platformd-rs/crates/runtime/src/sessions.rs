@@ -137,6 +137,109 @@ impl SessionRequires {
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
+
+    /// PULL the grain's slot bindings from `Self.held()` and merge them
+    /// in, replacing any pushed entry of the same logical
+    /// (docs/self-discovery.md step 5: initial bindings are a pull; the
+    /// handshake pushes only the platform-synth bootstrap). Call from
+    /// the factory right after taking the `self` require:
+    ///
+    ///   if let Some(sc) = ctx.requires.take::<self_::Client>("self") {
+    ///       ctx.requires.pull_from_self(&sc).await;
+    ///       // keep sc for watch/get/restore …
+    ///   }
+    ///
+    /// Rules, mirroring the retired platform-side resolver:
+    ///   - a binding whose rights don't cover the slot's declared
+    ///     rights is skipped (never silently wire a downgraded
+    ///     backend);
+    ///   - the self.v1 slot is left alone (the caller already took it);
+    ///   - a declared-but-empty slot REMOVES a stale entry, so a
+    ///     rewire-to-unbound is honest.
+    ///
+    /// Best-effort: a discovery error leaves the map untouched.
+    pub async fn pull_from_self(&mut self, sc: &darude_wire::self_v1_capnp::self_::Client) {
+        use capnp::traits::HasTypeId;
+        let self_id = <darude_wire::self_v1_capnp::self_::Client as HasTypeId>::TYPE_ID;
+        let resp = match sc.held_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("pull_from_self: self.held: {e}");
+                return;
+            }
+        };
+        let slots = match resp.get().and_then(|r| r.get_slots()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("pull_from_self: slots: {e}");
+                return;
+            }
+        };
+        for s in slots.iter() {
+            let name = match s.get_name().ok().and_then(|t| t.to_str().ok()) {
+                Some(n) if !n.is_empty() => n.to_string(),
+                _ => continue,
+            };
+            let iface = s.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if s.get_interface_id() == self_id || iface == "self.v1" {
+                continue;
+            }
+            let declared: Vec<String> = s
+                .get_rights()
+                .map(|r| {
+                    r.iter()
+                        .filter_map(|t| t.ok().and_then(|t| t.to_str().ok()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Ok(bindings) = s.get_bindings() else { continue };
+            let mut entries: Vec<(String, Box<dyn ClientHook>)> = Vec::new();
+            for b in bindings.iter() {
+                if !b.has_cap() {
+                    continue;
+                }
+                let granted: Vec<String> = b
+                    .get_rights()
+                    .map(|r| {
+                        r.iter()
+                            .filter_map(|t| {
+                                t.ok().and_then(|t| t.to_str().ok()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(missing) =
+                    declared.iter().find(|r| !granted.iter().any(|g| &g == r))
+                {
+                    tracing::warn!(
+                        slot = %name, %missing,
+                        "pull_from_self: binding lacks a declared right; skipping"
+                    );
+                    continue;
+                }
+                let label = b
+                    .get_label()
+                    .ok()
+                    .and_then(|t| t.to_str().ok())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(&name)
+                    .to_string();
+                // The phantom type is irrelevant — the hook is the cap.
+                let Ok(carrier) = b
+                    .get_cap()
+                    .get_as_capability::<darude_wire::self_v1_capnp::self_::Client>()
+                else {
+                    continue;
+                };
+                entries.push((label, carrier.into_client_hook()));
+            }
+            if entries.is_empty() {
+                self.inner.remove(&name);
+            } else {
+                self.inner.insert(name, entries);
+            }
+        }
+    }
 }
 
 /// The durable held caps the platform re-vends at this handshake
@@ -488,5 +591,107 @@ mod tests {
         assert!(r.take::<accept_cap::Client>("tok-a").is_none());
         assert!(r.take::<accept_cap::Client>("absent").is_none());
         assert!(r.is_empty());
+    }
+
+    // A stub Self whose held() serves a canned slots view: the shapes
+    // pull_from_self must handle — a bound provider slot, a slot whose
+    // only binding is under-righted, a declared-but-empty slot, and the
+    // self.v1 slot itself.
+    struct StubSelf;
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {}
+    impl darude_wire::self_v1_capnp::self_::Server for StubSelf {
+        fn held(
+            &mut self,
+            _: darude_wire::self_v1_capnp::self_::HeldParams,
+            mut results: darude_wire::self_v1_capnp::self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::traits::HasTypeId;
+            let mut out = results.get();
+            let mut slots = out.reborrow().init_slots(4);
+            {
+                // llm: one properly-righted binding, labeled "fake".
+                let mut s = slots.reborrow().get(0);
+                s.set_name("llm");
+                s.set_interface("llm.chat.v1");
+                s.reborrow().init_rights(1).set(0, "complete");
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("fake");
+                e.reborrow().init_rights(1).set(0, "complete");
+                e.init_cap().set_as_capability(hook());
+            }
+            {
+                // weak: its only binding lacks the declared right.
+                let mut s = slots.reborrow().get(1);
+                s.set_name("weak");
+                s.set_interface("llm.chat.v1");
+                s.reborrow().init_rights(1).set(0, "complete");
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("under");
+                e.init_cap().set_as_capability(hook());
+            }
+            {
+                // empty: declared, no bindings.
+                let mut s = slots.reborrow().get(2);
+                s.set_name("empty");
+                s.set_interface("web.fetch.v1");
+                s.init_bindings(0);
+            }
+            {
+                // self: bound, but the caller already holds its Self.
+                let mut s = slots.reborrow().get(3);
+                s.set_name("self");
+                s.set_interface("self.v1");
+                s.set_interface_id(
+                    <darude_wire::self_v1_capnp::self_::Client as HasTypeId>::TYPE_ID,
+                );
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("self");
+                e.init_cap().set_as_capability(hook());
+            }
+            out.init_entries(0);
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn pull_from_self_wires_slots_and_replaces_stale_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sc: darude_wire::self_v1_capnp::self_::Client =
+                capnp_rpc::new_client(StubSelf);
+            let mut r = SessionRequires::default();
+            // Stale pushed entries: llm (to be replaced), empty (to be
+            // removed — the slot is now unbound), weak (to be removed —
+            // its binding is under-righted).
+            r.inner.entry("llm".into()).or_default().push(("stale".into(), hook()));
+            r.inner.entry("empty".into()).or_default().push(("stale".into(), hook()));
+            r.inner.entry("weak".into()).or_default().push(("stale".into(), hook()));
+            r.pull_from_self(&sc).await;
+            let llm = r.take_all::<accept_cap::Client>("llm");
+            assert_eq!(
+                llm.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+                vec!["fake"],
+                "the pulled binding replaces the stale entry"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("empty").is_empty(),
+                "an unbound slot removes its stale entry"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("weak").is_empty(),
+                "an under-righted binding never wires (no silent downgrade)"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("self").is_empty(),
+                "the self.v1 slot is left to the caller"
+            );
+        });
     }
 }

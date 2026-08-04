@@ -256,6 +256,15 @@ fn main() -> Result<()> {
                 let upstream_cell = upstream_cell.clone();
                 Box::pin(async move {
                     let mut requires = ctx.requires;
+                    // Initial bindings are a PULL (docs/self-discovery.md
+                    // step 5): the handshake pushes only the platform-
+                    // synth bootstrap; the `llm` upstream merges in from
+                    // Self.held() before the take below.
+                    if let Some(sc) =
+                        requires.get::<darude_runtime::self_::Client>("self")
+                    {
+                        requires.pull_from_self(&sc).await;
+                    }
                     if let Some(up) = requires.take::<llm_chat_v1::Client>("llm") {
                         *upstream_cell.borrow_mut() = Some(up);
                     }

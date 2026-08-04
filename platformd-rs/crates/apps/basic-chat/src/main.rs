@@ -3480,6 +3480,14 @@ fn main() -> Result<()> {
                     // the fresh bindings — the stale-rebind race the
                     // slot e2e pins.
                     ctx_for_factory.requires_gen.set(ctx_for_factory.requires_gen.get() + 1);
+                    // INITIAL bindings are a PULL (docs/self-discovery.md
+                    // step 5, blocker (b)): the handshake pushes only the
+                    // platform-synth bootstrap; provider-backed slots
+                    // (llm) merge in from Self.held() here, before the
+                    // takes below read the map.
+                    if let Some(sc) = requires.get::<self_::Client>("self") {
+                        requires.pull_from_self(&sc).await;
+                    }
                     if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
                         // Delivered on the PLATFORM CHANNEL only (user
                         // sessions carry no requires), so this single

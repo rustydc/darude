@@ -346,10 +346,31 @@ validate an unproven model. Sequence it so each step stands alone:
      it: platform-synth grants NEVER fall into the stash `entries` —
      they're slot machinery, visible only as slot bindings — so a raw
      spawn/shelf manager can't be lowered into an LLM tool by a stash
-     sweep even when its slot isn't declared. The one remaining blocker:
-     (b) the *initial* binding still comes from `ctx.requires` at
-     handshake, not a pull. Until it closes, `RebindRequires` stays
-     live as the fallback.
+     sweep even when its slot isn't declared. **Blocker (b) is CLOSED:
+     the requires push carries only the PLATFORM-SYNTH BOOTSTRAP.**
+     `SupervisorRequiresResolver` no longer resolves provider-backed
+     bindings — its LazyProvider/mint arm is deleted; it vends self and
+     its synth siblings, nothing else. Grains pull their provider slots
+     from `Self.held()` at factory time via the shared
+     `SessionRequires::pull_from_self(sc)` (runtime): it merges each
+     slot's bindings into `ctx.requires` REPLACING pushed entries,
+     removes entries for now-empty slots (rewire-to-unbound is honest),
+     skips under-righted bindings (the resolver's no-silent-downgrade
+     rule, now consumer-side), and leaves the self.v1 slot to the
+     caller. One vend path instead of two: the slot binding a grain
+     wires is the same inline cap `held()` lists. Consumers on the
+     pull: basic-chat (llm), llm-enforcer (llm), llm-router
+     (providers), workspace-init (repos), workspace-monitor
+     (workspaces), code-exec (web) — each declares a `self` require.
+     `RebindRequires` (evict + reopen on an admin sever) SURVIVES but
+     changed meaning: it no longer refreshes a push — it forces the
+     grain's factory to re-pull, the same nudge the powerbox slot-bind
+     does inline; a sever now lands as a clean UNBIND at the consumer
+     (basic-chat reports "llm not bound", not a stale revoked-cap
+     error — e2e-mvp pins it). `tests/handshake_over_discovery.rs`
+     pins the contract: the resolver delivers `self` and NOT the
+     provider binding; the same broker state projects that binding as
+     a vendable `Self.held()` slot.
    - **`restored` re-vend** — **all 14 bridge grains are on the pull**
      (outline/forgejo/wave/memos/miniflux/mealie/grist/nodered/hedgedoc/
      rustpad/silverbullet/ha/github/workspace): `self.v1` gained
@@ -391,9 +412,10 @@ validate an unproven model. Sequence it so each step stands alone:
      caps — the accept push had masked it.
 
    Status: `accept_cap` is fully retired (consumers migrated, push arm
-   deleted). `restored` keeps its push fallback until CI confirms the
-   bridge pull. `RebindRequires` stays until blocker (b) — the initial
-   binding as a pull — closes.
+   deleted). The requires push is down to the platform-synth bootstrap
+   (provider bindings are pulled; blockers (a) and (b) both closed) —
+   `RebindRequires` survives only as a re-pull nudge. `restored` keeps
+   its push fallback until CI confirms the bridge pull.
 
 The handshake rethink is the destination; discovery-on-the-agent is how you
 reach it without a big-bang substrate rewrite.

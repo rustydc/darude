@@ -35,12 +35,13 @@ impl InstanceStarter for SupervisorStarter {
     }
 }
 
-/// Per-session requires resolver. Walks the broker's capability
-/// rows for `grain_id`, builds a session-bound caretaker for each
-/// non-`egress` row, and returns them keyed by logical name. The
-/// caretakers route through SessionPool — every call from the
-/// grain through one of these caps lands on the right source-grain
-/// session for `principal`.
+/// Per-session requires resolver — the PLATFORM-SYNTH BOOTSTRAP.
+/// Walks the broker's capability rows for `grain_id` and vends the
+/// platform-synthesized caps (self, spawner, notify, delegate, …)
+/// whose grants fill declared slots. Provider-backed bindings are NOT
+/// pushed: the grain pulls them from `Self.held()` at factory time
+/// (docs/self-discovery.md step 5) — this resolver only has to get
+/// `Self` (and its synth siblings) into the grain's hands.
 pub struct SupervisorRequiresResolver {
     pub sup: Rc<Supervisor>,
 }
@@ -110,28 +111,24 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     // declares — orphan, skip.
                     continue;
                 };
-                let (interface, req_rights) = match req {
+                let interface = match req {
                     crate::manifest::Requirement::Egress { .. } => continue,
-                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
-                        (interface.clone(), rights.clone())
+                    crate::manifest::Requirement::Interface { interface, .. } => {
+                        interface.clone()
                     }
                 };
-                // Rights coverage: the grant must hold every right the
-                // require declares — never silently hand the grain a
-                // downgraded backend. (Platform-synthesized interfaces
-                // encode scopes, not rights, in rights_json — skip them.)
+                // PROVIDER-BACKED bindings are no longer pushed
+                // (docs/self-discovery.md step 5, blocker (b)): the
+                // grain pulls them from its Self.held() slots at
+                // factory time (SessionRequires::pull_from_self),
+                // where the same grant row vends the same
+                // session-bound caretaker — one vend path instead of
+                // two. Only the platform-synthesized caps ride the
+                // handshake: they are the bootstrap (Self itself must
+                // arrive somehow), and their impls need no provider
+                // dial.
                 if !crate::rpc::is_platform_synth(&interface) {
-                    let granted: Vec<String> =
-                        serde_json::from_str(&cap.rights_json).unwrap_or_default();
-                    if let Some(missing) =
-                        req_rights.iter().find(|r| !granted.iter().any(|g| g == *r))
-                    {
-                        tracing::warn!(
-                            grain = %grain_id, %logical, cap = %cap.id, %missing,
-                            "requires grant lacks a declared right; skipping binding"
-                        );
-                        continue;
-                    }
+                    continue;
                 }
                 // Per-binding label: the offer label when the grant
                 // carries one (powerbox slot offers, labeled `from:`
@@ -339,49 +336,13 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
-                // Source-side principal: a powerbox-offered binding
-                // (slot offers carry offerer_username) dials the source
-                // grain as the offerer, mirroring offer_cap's behavior
-                // on the accept channel. Platform-wired grants (no
-                // offerer) keep the session's own principal.
-                let source_principal = match cap.offerer_username.as_deref() {
-                    Some(u) if !u.is_empty() => crate::rpc::session_pool::PrincipalKey {
-                        username: u.to_string(),
-                        display_name: crate::rpc::offer::lookup_display_name(&self.sup.db, u)
-                            .unwrap_or_default(),
-                    },
-                    _ => principal.clone(),
-                };
-                // The provider session is dialed under the GRANT's rights
-                // (rights_json on this cap row) — the authority the
-                // delegated cap actually carries — NOT the consumer
-                // grain's own session rights. Using the latter would let
-                // a cap attenuated at grant time (an offered read-only
-                // forgejo.v1 in the workspace's `repos` slot) reach the
-                // provider with the workspace holder's wider rights,
-                // silently un-attenuating it. Mirrors offer_cap, which
-                // dials the accept channel with the offer's effective
-                // rights. Malformed/empty → no rights (fail-safe deny).
-                let grant_rights: Vec<String> =
-                    serde_json::from_str(&cap.rights_json).unwrap_or_default();
-                let provider = crate::rpc::LazyProvider::direct(
-                    cap.object_id.clone(),
-                    interface.clone(),
-                    starter.clone(),
-                    self.sup.sessions.clone(),
-                    source_principal,
-                    grant_rights,
+                // Unreachable: every platform-synth interface matched an
+                // arm above. A new synth without an arm is a bug we want
+                // loud in logs, not a silent missing binding.
+                tracing::warn!(
+                    grain = %grain_id, %logical, %interface,
+                    "requires resolver: platform-synth interface with no vend arm"
                 );
-                if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
-                    &self.sup.broker,
-                    &cap,
-                    &interface,
-                    grain_id,
-                    "platform-channel",
-                    provider,
-                ) {
-                    out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
-                }
             }
             tracing::debug!(
                 grain = %grain_id,
