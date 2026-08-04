@@ -323,8 +323,11 @@ validate an unproven model. Sequence it so each step stands alone:
      alongside:** boot-time requires are gone (launch never demands
      bindings; `requiresBindings` is optional sugar), and SINGULAR slots
      are powerbox-wired like `many:` ones — binding an occupied singular
-     slot REPLACES it (severs the old grant, re-handshakes), which is
-     the sever → error → rewire loop as a first-class flow
+     slot REPLACES it by UNBINDING the displaced grant (`logical`
+     cleared; the authority stays live and held, severable explicitly —
+     rebinding repoints the consumer, never destroys authority as a
+     side effect), then re-handshakes. This is the sever → error →
+     rewire loop as a first-class flow
      (`e2e-slot-rs.sh` pins launch-unbound → clean per-turn error →
      wire → rebind-replaces). Two rebind-consistency bugs fell out and
      are fixed in basic-chat: a stale in-flight `Self.watch` re-pull

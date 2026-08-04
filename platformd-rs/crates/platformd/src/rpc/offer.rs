@@ -72,7 +72,9 @@ pub struct OfferParams {
     ///   - `Some(name)` — bind into the target's requires slot `name`
     ///     (typed; delivered on the session handshake). A `many:` slot
     ///     accumulates bindings; a singular slot holds at most one —
-    ///     binding it REPLACES (severs) the previous binding, which is
+    ///     binding it REPLACES the previous binding by UNBINDING it
+    ///     (the displaced grant stays live and held, just no longer in
+    ///     the slot; severing stays an explicit, separate act). This is
     ///     the runtime rewire path. Hard error if the slot doesn't
     ///     exist, the interface doesn't match, or the offered rights
     ///     don't cover the slot's.
@@ -88,7 +90,7 @@ pub struct OfferParams {
 
 /// A requires slot on the offer target that the offered interface
 /// can bind into — `many:` (0..N bindings) or singular (at most one
-/// live binding; a new bind REPLACES the old).
+/// binding; a new bind REPLACES the old by unbinding it).
 struct MatchingSlot {
     logical: String,
     required_rights: Vec<String>,
@@ -279,12 +281,16 @@ pub async fn offer_cap(
     )?;
 
     if let Some(slot) = chosen_slot {
-        // Singular slot: at most one live binding — a new bind
-        // REPLACES the old, severing the previous grant on this
-        // logical (launch-time binding or earlier powerbox bind
-        // alike). This is the runtime rewire path: sever → the grain
-        // errors per-call → bind a replacement here → re-handshake
-        // below delivers it. `many:` slots accumulate instead.
+        // Singular slot: at most one binding — a new bind REPLACES the
+        // old by UNBINDING it (clearing its `logical`), never by
+        // severing. Rebinding repoints the consumer; it must not
+        // destroy the displaced authority as a side effect: the
+        // offerer here was never authorized over the OLD grant, and a
+        // sever would cascade to delegations chained under it (a
+        // running subagent's llm, say). The displaced cap stays a live
+        // held grant — visible in Self.held() and the capabilities UI,
+        // severable there explicitly. `many:` slots accumulate
+        // instead.
         let is_many = candidates.iter().any(|c| c.logical == slot && c.many);
         if !is_many {
             for row in broker
@@ -293,8 +299,8 @@ pub async fn offer_cap(
                 .iter()
                 .filter(|r| r.logical.as_deref() == Some(slot.as_str()))
             {
-                if let Err(e) = broker.sever(&row.id, "slot-rebind") {
-                    tracing::warn!(cap = %row.id, "slot rebind: sever old binding: {e}");
+                if let Err(e) = broker.unbind_slot(&row.id) {
+                    tracing::warn!(cap = %row.id, "slot rebind: unbind old binding: {e}");
                 }
             }
         }

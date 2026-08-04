@@ -25,8 +25,10 @@
 #   - SINGULAR slots are runtime-wired too (boot is not special): a
 #     chat launches with its `llm` require UNBOUND, errors cleanly on
 #     a turn, gets an llm powerbox-offered into slot `llm`, and works;
-#     a second offer into the same slot REPLACES the binding (the old
-#     grant is severed — at most one live binding on a singular slot)
+#     a second offer into the same slot REPLACES the binding — the old
+#     grant is UNBOUND (logical cleared), never severed: rebinding
+#     repoints the consumer without destroying the displaced authority,
+#     which stays a live held grant severable explicitly
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -191,13 +193,29 @@ echo "$REPLY2" | grep -qE "fake-(agent|echo)" || {
 echo "PASS: powerbox-wiring the singular llm slot brings the chat to life"
 
 # Rebind: a second offer into the same singular slot REPLACES the
-# binding — the old grant is severed, exactly one live binding remains.
+# binding. The old grant is UNBOUND, not severed: exactly one grant
+# remains IN the slot, while the displaced one stays a live held grant
+# (logical cleared) — rebinding repoints the consumer, it does not
+# destroy the displaced authority (that stays an explicit sever).
 api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$CHAT2_ID\",\"source\":\"$FAKE2_ID\",\"slot\":\"llm\",\"label\":\"llm\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
   || { echo "FAIL: singular-slot rebind offer"; exit 1; }
 [ "$(chat2_llm_grants)" = "1" ] || {
-  echo "FAIL: llm grants after rebind = $(chat2_llm_grants), want 1 (old binding severed)"; exit 1; }
+  echo "FAIL: llm grants after rebind = $(chat2_llm_grants), want 1 (old binding unbound)"; exit 1; }
+python3 - "$DATA_DIR/control.sqlite" "$CHAT2_ID" "$FAKE_ID" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+rows = c.execute(
+    "SELECT logical, revoked_at IS NULL FROM capabilities "
+    "WHERE subject_id=? AND object_id=?",
+    (sys.argv[2], sys.argv[3])).fetchall()
+assert rows, "the displaced grant row must still exist"
+for logical, live in rows:
+    assert live == 1, "the displaced grant must stay LIVE (unbound, not severed)"
+    assert logical is None, f"the displaced grant must leave the slot (logical={logical!r})"
+EOF
+echo "PASS: the displaced binding stays a live held grant (unbound, not severed)"
 # The swap (sever → grant → re-handshake → the grain's own re-pull) is
 # eventually consistent; a turn in the window may still error. Assert
 # the chat RECOVERS promptly, not that no request ever lands in it.

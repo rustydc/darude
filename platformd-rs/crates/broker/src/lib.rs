@@ -632,6 +632,29 @@ impl Broker {
         Ok(())
     }
 
+    /// Retire a grant from its requires SLOT without touching the
+    /// authority: clears `logical`, so the row stops answering the slot
+    /// (handshake resolution, slot counts) while remaining a live held
+    /// grant — still in `held_caps`/`Self.held()`, delegations chained
+    /// under it intact, severable EXPLICITLY by whoever holds that
+    /// authority. The runtime rewire path uses this when a new binding
+    /// replaces an occupied singular slot (`rpc::offer`): rebinding
+    /// repoints the consumer; it must not destroy the displaced
+    /// authority as a side effect (severing is its own deliberate act,
+    /// and a sever here would cascade to delegations — e.g. a running
+    /// subagent's llm chained under the displaced grant). No event is
+    /// emitted: in the rewire flow the follow-up mint of the
+    /// replacement binding is the authority change watchers care about.
+    pub fn unbind_slot(&self, capability_id: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET logical = NULL WHERE id = ?1",
+                params![capability_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Ancestor-walk bound for `is_severed`. Real delegation chains are
     /// a handful of hops; anything near this depth is a corrupt
     /// parent_id cycle, and the walk holds the read lock on the audited
@@ -3074,6 +3097,43 @@ mod tests {
         drop(sub);
         let _g2 = grant(&b, None);
         assert_eq!(hits.load(Ordering::Relaxed), 1, "dropped subscription must not fire");
+    }
+
+    #[test]
+    fn unbind_slot_retires_the_binding_but_keeps_the_authority() {
+        let b = fresh();
+        let id = b
+            .grant_capability(&GrantParams {
+                subject_id: "chat".into(),
+                object_id: "provider".into(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: Some("llm".into()),
+                offer_interface: Some("llm.chat.v1".into()),
+            })
+            .unwrap();
+        // A delegation chained under the binding (a subagent's llm).
+        let child = grant(&b, Some(&id));
+
+        b.unbind_slot(&id).unwrap();
+
+        // The slot membership is gone...
+        let row = b.get_capability(&id).unwrap().unwrap();
+        assert_eq!(row.logical, None, "unbind clears the slot's logical");
+        // ...but the authority is untouched: the row is live, still a
+        // held cap (label preserved), and the delegation under it works.
+        assert!(!b.is_severed(&id), "unbind must not sever");
+        assert!(!b.is_severed(&child), "delegations under the displaced grant survive");
+        let held = b.held_caps("chat").unwrap();
+        let h = held.iter().find(|c| c.cap_id == id).expect("still held");
+        assert_eq!(h.logical, None);
+        assert_eq!(h.label.as_deref(), Some("llm"), "display label survives the unbind");
+        // Severing remains available as its own explicit act.
+        b.sever(&id, "explicit").unwrap();
+        assert!(b.is_severed(&child), "an explicit sever still cascades");
     }
 
     #[test]
