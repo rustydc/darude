@@ -709,32 +709,39 @@ impl AppCtx {
         }
     }
 
-    /// Pull a requires binding out of Self by SLOT (its `logical`, since a
-    /// wired binding's label is the sibling id, not the slot). `Ok(Some)` =
-    /// refreshed cap; `Ok(None)` = the slot is no longer held or not vendable
-    /// (drop it); `Err(())` = a transient discovery failure (leave as-is).
-    /// Generic over the wire interface so one walk serves any slot; an
-    /// associated fn so it's testable against a stub Self.
+    /// Pull a requires binding out of Self's SLOTS view. `Ok(Some)` =
+    /// refreshed cap; `Ok(None)` = the slot is declared but EMPTY (the
+    /// binding was severed/unbound — drop ours) or wired-but-unvendable;
+    /// `Err(())` = a transient discovery failure OR the slot isn't
+    /// declared at all (a manifest/protocol mismatch — not a sever, so
+    /// leave the current binding untouched). Generic over the wire
+    /// interface so one walk serves any slot; an associated fn so it's
+    /// testable against a stub Self.
     async fn cap_from_self_by_slot<T: FromClientHook>(
         sc: &self_::Client,
         slot: &str,
     ) -> Result<Option<T>, ()> {
-        // held() inlines the live cap, so one round trip: find the entry whose
-        // slot matches and take its cap. get_as_capability owns the hook
-        // (add_ref), so the returned Client outlives the response reader.
+        // held() inlines the live cap per binding, so one round trip.
+        // get_as_capability owns the hook (add_ref), so the returned
+        // Client outlives the response reader.
         let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
-        let entries = resp.get().map_err(|_| ())?.get_entries().map_err(|_| ())?;
-        for e in entries.iter() {
-            let logical = e.get_logical().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
-            if logical == slot {
+        let slots = resp.get().map_err(|_| ())?.get_slots().map_err(|_| ())?;
+        for s in slots.iter() {
+            let name = s.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if name == slot {
+                let bindings = s.get_bindings().map_err(|_| ())?;
+                if bindings.is_empty() {
+                    return Ok(None); // declared but unbound — severed/rewired away
+                }
+                let e = bindings.get(0);
                 if !e.has_cap() {
-                    return Ok(None); // slot present but not vendable
+                    return Ok(None); // wired but not vendable through Self
                 }
                 let cap: T = e.get_cap().get_as_capability().map_err(|_| ())?;
                 return Ok(Some(cap));
             }
         }
-        Ok(None) // slot absent — the binding was severed
+        Err(()) // slot not declared — a mismatch, not a sever; change nothing
     }
 
     /// "Enumerate Self, lower" (docs/self-discovery.md step 3): walk
@@ -764,6 +771,8 @@ impl AppCtx {
         };
         let mut out = Vec::new();
         for e in entries.iter() {
+            // entries is the pure STASH now — slot bindings live in the
+            // separate slots view, so no wiring can leak in here.
             // Only live grants; a saved cap's inline caretaker restores on
             // call — fine to lower too, but the tool stash is grant-shaped, so
             // keep to grants for now.
@@ -772,8 +781,10 @@ impl AppCtx {
             }
             let label = e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
             let interface = e.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
-            // Skip infrastructure, already-stashed tools, and any entry the
-            // platform couldn't vend (a platform-synth manager: no inline cap).
+            // Grain POLICY, not slot mechanics: a model backend must not
+            // become one of this agent's tools (same rule as the accept
+            // channel's refusal) — this also keeps a DISPLACED llm binding,
+            // which lands in the stash after a rewire, out of the tool list.
             if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
                 continue;
             }
@@ -3737,26 +3748,27 @@ mod tests {
             _: self_::HeldParams,
             mut results: self_::HeldResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
-            // The llm binding is labelled by the wired sibling id ("backend"),
-            // findable only by its `logical` slot. When has_llm is false the
-            // slot is absent (a tool takes its place), modelling a sever.
-            let mut list = results.get().init_entries(1);
-            let mut e = list.reborrow().get(0);
-            if self.has_llm {
-                e.set_label("backend");
-                e.set_logical("llm");
-                e.set_interface("llm.chat.v1");
-            } else {
-                e.set_label("fetch");
-                e.set_logical("");
-                e.set_interface("web.fetch.v1");
-            }
-            e.set_source(self_::Source::Grant);
-            // held() inlines the live cap; llm_from_self reads it directly.
+            // The slots view: the declared `llm` slot, bound (one binding
+            // with an inline cap) or EMPTY (zero bindings — modelling a
+            // sever/rewire-away). The declared slot is always present.
             use capnp::capability::FromClientHook;
-            let cap: darude_wire::introspectable_capnp::introspectable::Client =
-                capnp_rpc::new_client(NullCap);
-            e.init_cap().set_as_capability(cap.into_client_hook());
+            let mut r = results.get();
+            let mut slots = r.reborrow().init_slots(1);
+            let mut s = slots.reborrow().get(0);
+            s.set_name("llm");
+            s.set_interface("llm.chat.v1");
+            s.set_many(false);
+            let n = if self.has_llm { 1 } else { 0 };
+            let mut bindings = s.init_bindings(n);
+            if self.has_llm {
+                let mut e = bindings.reborrow().get(0);
+                e.set_label("backend");
+                e.set_interface("llm.chat.v1");
+                e.set_source(self_::Source::Grant);
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                e.init_cap().set_as_capability(cap.into_client_hook());
+            }
             capnp::capability::Promise::ok(())
         }
         fn get(
@@ -3780,11 +3792,13 @@ mod tests {
     }
 
     #[test]
-    fn cap_from_self_repulls_by_slot_and_drops_when_absent() {
-        // Step 5: re-pull a requires binding from Self by its `logical` slot
-        // (not label). Present -> Ok(Some); severed/absent -> Ok(None). The
-        // helper is generic over the wire interface — the same walk serves
-        // llm, delegate, and any other vendable slot.
+    fn cap_from_self_repulls_by_slot_and_drops_when_empty() {
+        // Step 5: re-pull a requires binding from Self's SLOTS view.
+        // Bound -> Ok(Some); declared-but-EMPTY (a sever/rewire-away) ->
+        // Ok(None) so the stale binding is dropped; slot NOT DECLARED ->
+        // Err(()) — a manifest/protocol mismatch, never treated as a
+        // sever. The helper is generic over the wire interface — the
+        // same walk serves llm, delegate, and any other vendable slot.
         run(async {
             let has: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: true });
             assert!(
@@ -3792,7 +3806,7 @@ mod tests {
                     AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&has, "llm").await,
                     Ok(Some(_))
                 ),
-                "llm slot present -> the binding is re-pulled"
+                "bound slot -> the binding is re-pulled"
             );
             let gone: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: false });
             assert!(
@@ -3800,15 +3814,15 @@ mod tests {
                     AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&gone, "llm").await,
                     Ok(None)
                 ),
-                "llm slot absent -> the binding is dropped (not left stale)"
+                "declared-but-empty slot -> the binding is dropped (not left stale)"
             );
-            // A slot the stub never presents -> Ok(None), same as severed.
+            // A slot the manifest never declared -> Err (leave things be).
             assert!(
                 matches!(
                     AppCtx::cap_from_self_by_slot::<delegate::Client>(&has, "delegate").await,
-                    Ok(None)
+                    Err(())
                 ),
-                "an unpresented slot -> the binding is absent"
+                "an undeclared slot is a mismatch, not a sever"
             );
         });
     }

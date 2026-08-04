@@ -238,6 +238,61 @@ impl SelfImpl {
         };
         Some(hook)
     }
+
+    /// Project one CapDetail into an Entry builder, vending its
+    /// live-but-lazy inline cap. Shared by the slot-binding and stash
+    /// halves of held(). Nothing is dialed here — the cap is a lazy
+    /// caretaker (null when the platform can't vend it through Self:
+    /// a heavy platform-synth manager still acquired via requires).
+    fn fill_entry(&self, mut ent: self_::entry::Builder<'_>, c: &darude_broker::CapDetail) {
+        ent.set_label(c.label.as_deref().unwrap_or(""));
+        if let Some(iface) = c.interface.as_deref() {
+            ent.set_interface(iface);
+            if let Some((iface_id, _)) = darude_wire::schema_for_interface(iface) {
+                ent.set_interface_id(iface_id);
+            }
+        }
+        let mut rights = ent.reborrow().init_rights(c.rights.len() as u32);
+        for (j, r) in c.rights.iter().enumerate() {
+            rights.set(j as u32, r.as_str());
+        }
+        ent.set_source(match c.source {
+            CapSource::Grant => self_::Source::Grant,
+            CapSource::Saved => self_::Source::Saved,
+        });
+        ent.set_offerer(c.offerer_username.as_deref().unwrap_or(""));
+        ent.set_tag(c.display_tag.as_deref().unwrap_or(""));
+        if let Some(hook) = self.vend_entry(c) {
+            ent.init_cap().set_as_capability(hook);
+        }
+    }
+
+    /// The declared requires SLOTS of this principal's manifest —
+    /// (name, interface, rights, many) per interface-typed entry. A
+    /// principal with no manifest (a user) has none. Ordered by name
+    /// (the manifest's BTreeMap order), so held() is deterministic.
+    fn declared_slots(&self) -> Vec<(String, String, Vec<String>, bool)> {
+        use crate::manifest::Requirement;
+        let Ok((manifest, grain_id)) =
+            super::offer::read_manifest_and_grain_for_instance(&self.db, &self.subject_id)
+        else {
+            return Vec::new();
+        };
+        let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+        grain
+            .requires
+            .iter()
+            .filter_map(|(logical, req)| match req {
+                Requirement::Interface { interface, rights, many } => Some((
+                    logical.clone(),
+                    interface.clone(),
+                    rights.clone(),
+                    *many,
+                )),
+                Requirement::Egress { .. } => None,
+            })
+            .collect()
+    }
 }
 
 impl darude_wire::introspectable_capnp::introspectable::Server for SelfImpl {
@@ -263,34 +318,51 @@ impl self_::Server for SelfImpl {
         // enumerate_held for attenuated sessions (unused here for now).
         let caps = pry!(super::discovery::enumerate_held(&self.db, &self.broker, &self.subject_id, &[])
             .map_err(|e| capnp::Error::failed(format!("self.held: {e:#}"))));
-        let mut list = results.get().init_entries(caps.len() as u32);
-        for (i, c) in caps.iter().enumerate() {
-            let mut ent = list.reborrow().get(i as u32);
-            ent.set_label(c.label.as_deref().unwrap_or(""));
-            if let Some(iface) = c.interface.as_deref() {
-                ent.set_interface(iface);
-                if let Some((iface_id, _)) = darude_wire::schema_for_interface(iface) {
-                    ent.set_interface_id(iface_id);
+
+        // Partition: a grant whose `logical` names a DECLARED slot is that
+        // slot's binding; everything else — offered tools, delegated and
+        // displaced caps, saved caps, and orphaned bindings whose slot left
+        // the manifest — is the stash.
+        let declared = self.declared_slots();
+        let mut bindings: std::collections::BTreeMap<&str, Vec<&darude_broker::CapDetail>> =
+            std::collections::BTreeMap::new();
+        let mut stash: Vec<&darude_broker::CapDetail> = Vec::new();
+        for c in &caps {
+            let slot = c
+                .logical
+                .as_deref()
+                .filter(|l| declared.iter().any(|(name, ..)| name == l));
+            match slot {
+                Some(l) => bindings.entry(l).or_default().push(c),
+                None => stash.push(c),
+            }
+        }
+
+        let mut out = results.get();
+        {
+            let mut slots = out.reborrow().init_slots(declared.len() as u32);
+            for (i, (name, interface, rights, many)) in declared.iter().enumerate() {
+                let mut s = slots.reborrow().get(i as u32);
+                s.set_name(name);
+                s.set_interface(interface);
+                if let Some((iface_id, _)) = darude_wire::schema_for_interface(interface) {
+                    s.set_interface_id(iface_id);
+                }
+                let mut r = s.reborrow().init_rights(rights.len() as u32);
+                for (j, right) in rights.iter().enumerate() {
+                    r.set(j as u32, right.as_str());
+                }
+                s.set_many(*many);
+                let bound = bindings.get(name.as_str()).map(|v| v.as_slice()).unwrap_or(&[]);
+                let mut bl = s.init_bindings(bound.len() as u32);
+                for (j, c) in bound.iter().enumerate() {
+                    self.fill_entry(bl.reborrow().get(j as u32), c);
                 }
             }
-            let mut rights = ent.reborrow().init_rights(c.rights.len() as u32);
-            for (j, r) in c.rights.iter().enumerate() {
-                rights.set(j as u32, r.as_str());
-            }
-            ent.set_source(match c.source {
-                CapSource::Grant => self_::Source::Grant,
-                CapSource::Saved => self_::Source::Saved,
-            });
-            ent.set_offerer(c.offerer_username.as_deref().unwrap_or(""));
-            ent.set_tag(c.display_tag.as_deref().unwrap_or(""));
-            ent.set_logical(c.logical.as_deref().unwrap_or(""));
-            // The live-but-lazy cap, inline. For grants (the common case) this
-            // is one round trip — no follow-up get() needed; for saved caps a
-            // restore-backed caretaker. Null when the platform can't vend it
-            // (a platform-synth manager). Nothing is dialed here.
-            if let Some(hook) = self.vend_entry(c) {
-                ent.init_cap().set_as_capability(hook);
-            }
+        }
+        let mut list = out.init_entries(stash.len() as u32);
+        for (i, c) in stash.iter().enumerate() {
+            self.fill_entry(list.reborrow().get(i as u32), c);
         }
         Promise::ok(())
     }
@@ -535,8 +607,15 @@ mod tests {
 
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &echo));
 
-            // held(): all three sources surface, with detail.
+            // held(): with no manifest (this subject has no instance row),
+            // there are no declared slots — EVERYTHING is stash, orphaned
+            // logical-bearing grants included.
             let resp = client.held_request().send().promise.await.unwrap();
+            assert_eq!(
+                resp.get().unwrap().get_slots().unwrap().len(),
+                0,
+                "no manifest -> no declared slots"
+            );
             let entries = resp.get().unwrap().get_entries().unwrap();
             let mut by_label = std::collections::HashMap::new();
             for e in entries.iter() {
@@ -554,14 +633,6 @@ mod tests {
             assert_eq!(by_label["delegate"].0, "delegate.v1");
             // The saved cap is labelled by its interface today.
             assert_eq!(by_label["trigger.v1"].1, self_::Source::Saved);
-            // The requires SLOT is exposed so a grain can re-pull by slot.
-            let spawner_logical = entries
-                .iter()
-                .find(|e| e.get_label().unwrap().to_str().unwrap() == "spawner")
-                .and_then(|e| e.get_logical().ok())
-                .and_then(|t| t.to_str().ok())
-                .unwrap_or("");
-            assert_eq!(spawner_logical, "spawner", "held() exposes the requires slot");
             // The live cap is inline for a grant — no follow-up get() needed.
             let echo_has_cap = entries
                 .iter()
@@ -613,6 +684,104 @@ mod tests {
             mreq.get().set_label("nope");
             let miss = mreq.send().promise.await.unwrap();
             assert!(!miss.get().unwrap().get_found());
+        });
+    }
+
+    #[test]
+    fn held_partitions_declared_slots_from_the_stash() {
+        // The slots/entries split: a manifest-backed grain sees its declared
+        // requires as SLOTS (with fill state — empty is representable), and
+        // everything held outside a slot as stash ENTRIES.
+        run(async {
+            let tmp = std::env::temp_dir().join(format!("darude-selfslots-{}", uuid::Uuid::new_v4()));
+            let db = Db::memory().unwrap();
+            let b = Arc::new(Broker::new(db.clone()).unwrap());
+            let data_dir = tmp.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let mk_pkg = |id: &str, yaml: &str| {
+                let dir = tmp.join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+                crate::install::install_app(&db, &tmp, &dir).unwrap()
+            };
+            let provider_pkg = mk_pkg(
+                "provider",
+                "id: provider\nname: P\nversion: '0'\n\
+                 runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 api: llm.chat.v1\n",
+            );
+            let chat_pkg = mk_pkg(
+                "chat",
+                "id: chat\nname: Chat\nversion: '0'\n\
+                 runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 api: subagent.v1\n\
+                 requires:\n\
+                 \x20\x20llm: { interface: llm.chat.v1, rights: [complete] }\n\
+                 \x20\x20web: { interface: web.fetch.v1, many: true }\n\
+                 \x20\x20spawner: { interface: spawn.v1 }\n",
+            );
+            let provider_inst = crate::install::launch_auto_start_grains(&db, &b, &provider_pkg, &data_dir, "owner")
+                .await
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+            let chat_inst = crate::install::launch_auto_start_grains(&db, &b, &chat_pkg, &data_dir, "owner")
+                .await
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+            let bindings: std::collections::BTreeMap<String, String> =
+                [("llm".to_string(), provider_inst.clone())].into();
+            crate::install::grant_bindings(&db, &b, &chat_inst, &chat_pkg.manifest, &bindings, None)
+                .unwrap();
+            // An offered tool, held OUTSIDE any slot — the stash.
+            mk(&b, &chat_inst, "toolgrain", vec!["use".into()], None, Some("echo"),
+                Some("web.search.v1"), Some("alice"));
+
+            let auth = mk(&b, &chat_inst, &chat_inst, vec![], None, None, None, None);
+            let client: self_::Client = capnp_rpc::new_client(self_impl(&b, &chat_inst, &auth));
+            let resp = client.held_request().send().promise.await.unwrap();
+            let r = resp.get().unwrap();
+
+            // Slots: the three declared interface-requires, by name.
+            let slots = r.get_slots().unwrap();
+            let mut by_name = std::collections::HashMap::new();
+            for s in slots.iter() {
+                by_name.insert(s.get_name().unwrap().to_str().unwrap().to_string(), s);
+            }
+            assert_eq!(by_name.len(), 3, "llm + web + spawner declared");
+            // Bound singular slot: one binding, live inline cap.
+            let llm = &by_name["llm"];
+            assert_eq!(llm.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+            assert!(!llm.get_many());
+            let llm_bindings = llm.get_bindings().unwrap();
+            assert_eq!(llm_bindings.len(), 1, "the launch binding fills the slot");
+            assert!(llm_bindings.get(0).has_cap(), "a bound grant vends inline");
+            // Declared-but-unbound many: slot: present, zero bindings.
+            let web = &by_name["web"];
+            assert!(web.get_many());
+            assert_eq!(web.get_bindings().unwrap().len(), 0, "empty slot is representable");
+            // Platform slot: bound (the platform granted it at launch), but a
+            // heavy synth cap has no inline cap — requires-delivered only.
+            let spawner = &by_name["spawner"];
+            let sb = spawner.get_bindings().unwrap();
+            assert_eq!(sb.len(), 1, "platform granted the spawn cap at launch");
+            assert!(!sb.get(0).has_cap(), "heavy synth binding is wired but not vendable");
+
+            // Stash: the offered tool only — no slot bindings leak in.
+            let entries = r.get_entries().unwrap();
+            let labels: Vec<String> = entries
+                .iter()
+                .map(|e| e.get_label().unwrap().to_str().unwrap().to_string())
+                .collect();
+            assert!(labels.contains(&"echo".to_string()), "offered tool is stash: {labels:?}");
+            assert!(
+                !labels.iter().any(|l| l == "llm" || l == "spawner"),
+                "slot bindings must not leak into the stash: {labels:?}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
         });
     }
 

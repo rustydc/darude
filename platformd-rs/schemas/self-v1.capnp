@@ -21,11 +21,28 @@ using Trigger = import "trigger-v1.capnp";
 using Observer = import "observer-v1.capnp";
 
 interface Self extends(Intro.Introspectable) {
-  # Enumerate the caps this principal holds, as cap-detail entries — the
+  # Enumerate this principal's authority surface in ONE response — the
   # discovery walk (Broker::held_caps + the platformd interface/rights
-  # resolution). LAZY: entries carry metadata only, never a live cap, so
-  # enumerating wakes no saved provider ("restored on get, not on list").
-  held @0 () -> (entries :List(Entry));
+  # resolution), partitioned into the two kinds of holding:
+  #
+  #   `slots`   — the DECLARED requires slots (from the manifest), each
+  #               with its current bindings. A slot exists whether or not
+  #               anything is bound: an empty `bindings` list is
+  #               "declared and waiting" — what an agent needs to ask for
+  #               a fill, and what a powerbox UI needs for "what can I
+  #               wire here". Singular slots carry 0..1 bindings; `many:`
+  #               slots 0..N. A principal with no manifest (a user) has
+  #               no slots.
+  #   `entries` — everything held OUTSIDE a slot: offered tools,
+  #               delegated caps, displaced (unbound) former bindings,
+  #               and durable saved caps. The stash. Grants whose slot
+  #               was dropped from the manifest land here too (orphans).
+  #
+  # One call returns both so a watch()-driven re-enumerate can never see
+  # a torn state between the two views. LAZY throughout: inline caps are
+  # caretakers that dial nothing until called, so enumerating wakes no
+  # provider ("restored on use, not on list").
+  held @0 () -> (slots :List(Slot), entries :List(Entry));
 
   # Vend a live cap for the entry labelled `label`. This is where a saved
   # cap is restored (and its provider potentially woken) and a held grant
@@ -67,6 +84,21 @@ interface Self extends(Intro.Introspectable) {
   observe @4 (target :Capability, observer :Observer.Observer,
               capture :Bool, gate :Bool) -> ();
 
+  # One declared requires slot, with its live fill state. `name` is the
+  # manifest logical; `interface`/`rights`/`many` are the DECLARATION
+  # (what may bind here, the minimum rights a binding needs, and the
+  # cardinality); `bindings` is what's bound right now. A binding entry
+  # whose `cap` is null is wired but not vendable through Self (a heavy
+  # platform-synthesized manager — still delivered via requires).
+  struct Slot {
+    name        @0 :Text;
+    interface   @1 :Text;
+    interfaceId @2 :UInt64;
+    rights      @3 :List(Text);
+    many        @4 :Bool;
+    bindings    @5 :List(Entry);
+  }
+
   # One held cap, projected. `label` names it (get() takes this back);
   # `interface`/`interfaceId` say what it is (for dispatch + lowering);
   # `rights` is what the grant carries; `source` distinguishes a live
@@ -79,19 +111,13 @@ interface Self extends(Intro.Introspectable) {
     source      @4 :Source;
     offerer     @5 :Text;
     tag         @6 :Text;
-    # The requires SLOT this grant fills, when it fills one (empty for an
-    # offered/stashed cap). A grain re-pulls a backend binding by slot —
-    # get(label) of the entry whose `logical` is its slot — so it can
-    # refresh (or drop) a requires binding on a `watch` fire instead of
-    # waiting for the platform to evict + re-handshake it.
-    logical     @7 :Text;
     # The LIVE cap for this entry — a lazy caretaker that dials nothing
     # until called (a grant forwards to its provider; a SAVED cap wakes the
     # provider + restore()s the sub-object on first call, at its real
     # interface). So enumerating still wakes nothing — the "wake" only ever
     # happens on use, for either kind. Null for a cap the platform can't vend
     # through Self (a platform-synthesized manager — acquired via requires).
-    cap         @8 :Capability;
+    cap         @7 :Capability;
   }
 
   enum Source {

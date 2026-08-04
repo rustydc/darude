@@ -378,13 +378,21 @@ reach it without a big-bang substrate rewrite.
   filter). This is what `Self`'s read half (step 2) calls.
 - **The `Self` read half (migration step 2).** `self.v1` /
   `rpc::self_cap::SelfImpl` — `held()` + `get(label)`, vended per-session and
-  sever-anchored. The agent (basic-chat) sources leaf tools through it
-  (`AppCtx::lower_self_tools`, step 3). `held()`/`get()` vend a live-but-lazy
-  cap per entry: a grant → caretaker over its provider, a saved cap →
-  caretaker over a restore-backed provider, and a *simple* platform-synth cap
-  (delegate/schedule/saver/deliver) → the same impl the requires resolver
-  builds, via `SelfImpl::vend_synth`. Heavy synth caps that need supervisor
-  context stay requires-only (`get()` → `found=false`).
+  sever-anchored. `held()` returns the authority surface PARTITIONED in one
+  response: `slots` (the manifest-declared requires slots, each with its
+  current bindings — an EMPTY slot is representable, "declared and waiting")
+  and `entries` (the stash: everything held outside a slot — offered tools,
+  delegated caps, displaced former bindings, saved caps, orphans). The agent
+  (basic-chat) re-pulls backends from `slots` by name
+  (`AppCtx::cap_from_self_by_slot` — bound → refresh, declared-but-empty →
+  drop, undeclared → mismatch/leave-alone) and sources leaf tools from
+  `entries` (`AppCtx::lower_self_tools`, step 3). Both views vend a
+  live-but-lazy cap per entry: a grant → caretaker over its provider, a
+  saved cap → caretaker over a restore-backed provider, and a *simple*
+  platform-synth cap (delegate/schedule/saver/deliver) → the same impl the
+  requires resolver builds, via `SelfImpl::vend_synth`. Heavy synth caps
+  that need supervisor context appear as bindings with no inline cap
+  (wired, requires-delivered, not vendable through Self).
 - `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
 - `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
   attach machinery `Self.observe` reuses.
