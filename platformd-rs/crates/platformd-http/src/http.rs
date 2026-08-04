@@ -2129,22 +2129,11 @@ fn launched_response(
             })
         })
         .collect();
-    // Primary = the public-facing grain. A bundled agent now has two
-    // routed grains (the chat UI and the provider's key-entry UI), so
-    // prefer the routed grain that provides accept_cap.v1 (the chat) —
-    // the user should land on the chat, not the key page. Fall back to
-    // any routed grain, then the first launched grain.
+    // Primary = the public-facing grain: the routed grain (a package
+    // is one grain now, so this is just "the grain, if routed").
     let primary = launched
         .iter()
-        .find(|l| {
-            l.instance.route_host.is_some()
-                && l.instance
-                    .manifest
-                    .grain(&l.grain_id)
-                    .map(|g| g.hooks.accept_caps)
-                    .unwrap_or(false)
-        })
-        .or_else(|| launched.iter().find(|l| l.instance.route_host.is_some()))
+        .find(|l| l.instance.route_host.is_some())
         .unwrap_or(&launched[0]);
     json(
         StatusCode::OK,
@@ -3866,23 +3855,25 @@ async fn route_api_service_account_bind(
     }
     // The grain must be able to receive caps, or the binding could never
     // deliver anything — refuse early with a clear error. Two receiving
-    // shapes qualify: an accept_cap.v1 provide (opaque tool channel, the
-    // chat) or a typed `many:` requires slot the powerbox can auto-route
-    // into (the workspace's `repos`).
+    // shapes qualify: a self.v1 require (the grain projects stash grants
+    // out of Self.held() — the tool channel, e.g. the chat) or a typed
+    // `many:` requires slot the powerbox can auto-route into (the
+    // workspace's `repos`).
     let accepts = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
         .ok()
         .map(|(manifest, grain_id)| {
             let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
-            grain.hooks.accept_caps
-                || grain.requires.iter().any(|(_, r)| {
-                    matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
-                })
+            grain.requires.iter().any(|(_, r)| {
+                matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
+                    || matches!(r, darude_platformd_lib::manifest::Requirement::Interface { interface, .. }
+                        if interface == "self.v1")
+            })
         })
         .unwrap_or(false);
     if !accepts {
         return err(
             StatusCode::BAD_REQUEST,
-            "grain accepts no capabilities (no accept_cap.v1 provide, no `many:` requires slot) — it could never receive the agent's caps",
+            "grain accepts no capabilities (no self.v1 require to pull stash grants, no `many:` requires slot) — it could never receive the agent's caps",
         );
     }
     let cap_id = match darude_platformd_lib::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {

@@ -948,30 +948,15 @@ impl Supervisor {
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);
-        // Re-deliver any "powerbox:" auto-offer broker grants targeting
-        // this instance. The launch handler creates the rows once; this
-        // path keeps the receiver's in-memory stash honoured across
-        // restarts/hibernation/platformd reboots. Spawned because
-        // mark_ready is sync but the replay does capnp calls.
+        // No powerbox re-push here anymore: "powerbox:" grants are
+        // durable rows the receiver projects out of Self.held() in its
+        // platform-channel factory, which ran before readiness — the
+        // stash is already honoured on every wake.
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
-            // The platform channel is already open (readiness gates on
-            // it), so the grain's requires are provisioned before any
-            // HTTP request or user session lands.
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
-            if let Err(e) = crate::rpc::offer::replay_powerbox_offers_for_target(
-                &id,
-                &sup.db,
-                &sup.broker,
-                sup.sessions.clone(),
-                starter.clone(),
-            )
-            .await
-            {
-                tracing::warn!(target = %id, "replay auto-offers: {e}");
-            }
             // Piggyback drain: this grain is the target of any `piggyback`
             // durable caps. It's waking anyway, so deliver anything pending
             // now — "store-and-forward for free," zero extra wakes

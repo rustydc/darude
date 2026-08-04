@@ -1,28 +1,23 @@
-// Powerbox-offer driver — the platform side of `AcceptCap.accept`.
+// Powerbox-offer driver — GRANT-FIRST, pull-delivered.
 //
-// The receiver-side capnp interface (`AcceptCap`) lives in
-// schemas/accept-cap.capnp. Any grain opting in with
-// `hooks: { accept_caps: true }` receives caps offered by
-// the user. The driver below is the *platform side* of that flow:
+// The accept_cap push (`AcceptCap.accept` + the replay-on-Ready
+// re-push) is retired (docs/self-discovery.md step 5). An offer is:
 //
 //   1. An HTTP handler authenticates the user, validates they own
 //      both `target` and `source` grain instances, and dispatches
 //      an `offer_cap(target, source)` call via the supervisor
-//      command channel (because we need to land on the LocalSet —
-//      ProvidersRegistry is !Send).
-//   2. On the LocalSet, `offer_cap` does the actual capnp work:
-//      pull the source's primary provided cap from the providers
-//      registry, package it as an OpaqueCap (with inline CGR bytes
-//      via `darude_wire::schema_for_interface`), look up the
-//      target's `accept_cap.v1` cap the same way, and call
-//      `target.accept(opaqueCap).send().promise.await`.
-//   3. A broker grant row is recorded for audit + revocation
-//      (`display_tag = "powerbox:<source>"`).
+//      command channel (the work must land on the LocalSet).
+//   2. On the LocalSet, `offer_cap` routes the offer — a typed
+//      requires-slot binding, or the tool channel — and records the
+//      broker grant row (`display_tag = "powerbox:<source>"` /
+//      `"powerbox-slot:<source>"`). The row IS the delivery: a
+//      running receiver's `Self.watch` fires on the mint and it
+//      re-projects `Self.held()`; a dormant one syncs at its next
+//      platform handshake (offer_cap wakes it to make that prompt).
+//      Audit + revocation ride the same row.
 
 use anyhow::{anyhow, Context, Result};
-use capnp::capability::FromClientHook;
 use darude_broker::{Broker, Db, GrantParams};
-use darude_wire::accept_cap_capnp::accept_cap;
 use std::sync::Arc;
 
 use super::session_pool::{PrincipalKey, SessionPool};
@@ -78,12 +73,12 @@ pub struct OfferParams {
     ///     the runtime rewire path. Hard error if the slot doesn't
     ///     exist, the interface doesn't match, or the offered rights
     ///     don't cover the slot's.
-    ///   - `Some("")` — force the accept_cap.v1 channel (an opaque
-    ///     tool, from an agent's view).
+    ///   - `Some("")` — force the tool channel (an opaque tool, from
+    ///     an agent's view: a plain stash grant the receiver projects
+    ///     out of `Self.held()`).
     ///   - `None` — auto-route: the matching slot when exactly one
-    ///     matches and the target has no accept_cap.v1; the accept
-    ///     channel when nothing matches; an error naming the options
-    ///     when both routes are possible (the caller — powerbox UI —
+    ///     matches; the tool channel when none does; an error naming
+    ///     the slots when several match (the caller — powerbox UI —
     ///     re-asks the user with an explicit choice).
     pub slot: Option<String>,
 }
@@ -123,14 +118,13 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
         .collect()
 }
 
-/// The routing decision: which `many:` slot (if any) this offer binds
-/// into. `Ok(None)` = the accept_cap.v1 channel. Pure so it's
+/// The routing decision: which slot (if any) this offer binds into.
+/// `Ok(None)` = the tool channel (a plain stash grant). Pure so it's
 /// unit-testable; see OfferParams::slot for the contract.
 fn route_offer(
     slot_param: Option<&str>,
     candidates: &[MatchingSlot],
     effective_rights: &[String],
-    target_has_accept: bool,
     iface: &str,
 ) -> Result<Option<String>> {
     let covers = |s: &MatchingSlot| {
@@ -164,26 +158,19 @@ fn route_offer(
         None => {
             let eligible: Vec<&MatchingSlot> =
                 candidates.iter().filter(|s| covers(s)).collect();
-            match (eligible.len(), target_has_accept) {
-                (0, _) => Ok(None),
-                (1, false) => Ok(Some(eligible[0].logical.clone())),
-                // Both routes possible (or several slots): the user
-                // decides, not an interface-id guess. The powerbox UI
-                // surfaces this error as an explicit choice.
+            match eligible.len() {
+                0 => Ok(None),
+                1 => Ok(Some(eligible[0].logical.clone())),
+                // Several slots: the user decides, not an interface-id
+                // guess. The powerbox UI surfaces this error as an
+                // explicit choice.
                 _ => {
                     let names: Vec<&str> =
                         eligible.iter().map(|s| s.logical.as_str()).collect();
                     Err(anyhow!(
-                        "ambiguous offer: target accepts {iface} as a typed \
-                         binding (slot{} {}) {}— pass `slot` to pick one, or \"\" for \
-                         the tool channel",
-                        if names.len() > 1 { "s" } else { "" },
+                        "ambiguous offer: target accepts {iface} in slots {} \
+                         — pass `slot` to pick one, or \"\" for the tool channel",
                         names.join(", "),
-                        if target_has_accept {
-                            "or as an opaque tool (accept_cap.v1) "
-                        } else {
-                            ""
-                        },
                     ))
                 }
             }
@@ -192,10 +179,11 @@ fn route_offer(
 }
 
 /// Execute an offer on the LocalSet. Looks up the source's primary
-/// provided interface from its manifest, builds an OpaqueCap, finds
-/// the target's accept_cap.v1, calls accept, records the broker
-/// grant. The Send-ness of the future is irrelevant — callers
-/// should only invoke this on the LocalSet.
+/// provided interface from its manifest, routes the offer (typed slot
+/// binding vs tool channel), and records the broker grant — the
+/// durable delivery the receiver pulls through Self. The Send-ness of
+/// the future is irrelevant — callers should only invoke this on the
+/// LocalSet.
 pub async fn offer_cap(
     params: OfferParams,
     db: &Db,
@@ -260,24 +248,20 @@ pub async fn offer_cap(
             .cloned()
             .collect(),
     };
-    let rights_json = serde_json::to_string(&effective_rights).unwrap_or_else(|_| "[]".into());
-
-    // 1b. Route the offer: a `many:` requires slot on the target
-    // (typed binding via the session handshake) vs the accept_cap.v1
-    // channel (opaque tool). See OfferParams::slot for the contract.
+    // 1b. Route the offer: a requires slot on the target (typed
+    // binding via the session handshake) vs the tool channel (opaque
+    // stash grant). See OfferParams::slot for the contract.
     let (target_manifest, target_grain_id) =
         read_manifest_and_grain_for_instance(db, &target)
             .with_context(|| format!("read manifest for target grain {target}"))?;
     let target_grain = target_manifest
         .grain(&target_grain_id)
         .unwrap_or_else(|| target_manifest.primary_grain());
-    let target_has_accept = target_grain.hooks.accept_caps;
     let candidates = matching_slots(target_grain, &primary_iface);
     let chosen_slot = route_offer(
         params.slot.as_deref(),
         &candidates,
         &effective_rights,
-        target_has_accept,
         &primary_iface,
     )?;
 
@@ -338,293 +322,41 @@ pub async fn offer_cap(
         return Ok(());
     }
 
-    // 2. Record the broker grant FIRST — the grant row IS the durable
-    // delivery. A pull-first receiver (docs/self-discovery.md step 5)
-    // learns of it through `Self.watch` (the mint pokes watchers) and
-    // re-enumerates `Self.held()`, where the grant vends as an inline
-    // lazy cap; the accept push below is the legacy path for grains
-    // that still export the hook. Keyed by display_tag =
+    // 2. Record the broker grant — the grant row IS the delivery
+    // (docs/self-discovery.md step 5; the accept push is retired). A
+    // running receiver learns of it through `Self.watch` (the mint
+    // pokes watchers) and re-enumerates `Self.held()`, where the grant
+    // vends as an inline lazy cap. Keyed by display_tag =
     // "powerbox:<source>" so the UI can recognize powerbox-mediated
-    // grants. The new cap id becomes the parent of the caretaker we
-    // mint below, so receiver-side calls attribute to this grant.
-    let intro_cap_id = broker.grant_capability(&GrantParams {
+    // grants. The persisted offerer/label/interface are what Self's
+    // vend reads back: the caretaker dials as the offerer, the label
+    // names the tool, and offer_interface pins WHAT WAS GRANTED (an
+    // explicitly-pinned offer survives wakes).
+    broker.grant_capability(&GrantParams {
         subject_id: target.clone(),
         object_id: source.clone(),
         rights: effective_rights.clone(),
         parent_id: params.parent_id.clone(),
         logical: None,
         display_tag: Some(format!("powerbox:{source}")),
-        // Persist the offerer's identity so the replay-on-Ready path
-        // can re-mint the session-bound caretaker with the same
-        // principal after the receiver hibernates (the cached
-        // LazyProvider is gone after a restart; the broker row is
-        // the durable source of truth).
         offerer_username: params.offerer_username.clone(),
-        // Persist the label so replay re-delivers under the same name.
         offer_label: Some(label.clone()),
-        // Persist the vended interface so replay re-delivers WHAT WAS
-        // GRANTED (an explicitly-pinned hook offer survives wakes).
         offer_interface: Some(primary_iface.clone()),
     })?;
 
-    // 3. The legacy accept push: only for a target that still exports
-    // accept_cap.v1. A pull-first grain doesn't — the grant above is
-    // its delivery — so a missing hook is DONE, not an error. When the
-    // hook exists, delivery rides the target's PLATFORM CHANNEL (the
-    // platform is the actor here; the accept inlet is a hook exported
-    // to the platform), and the source cap is wrapped in a caretaker
-    // below so all the standard broker plumbing (audit, sever, save)
-    // applies.
-    let target_session = sessions
-        .get_or_open_platform(&target, &starter)
-        .await
-        .with_context(|| format!("open platform channel for target {target}"))?;
-    let Some(target_accept_hook) = target_session.get("accept_cap.v1") else {
-        tracing::info!(
-            target = %target, source = %source, iface = %primary_iface,
-            "powerbox: offered cap (grant only — pull-first target, no accept hook)"
-        );
-        return Ok(());
-    };
-
-    // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
-    // change the receiver got the raw provider hook — no audit, no
-    // sever check, no cap.save(). Now every offered cap goes through
-    // mint_caretaker: a typed override (llm.chat.v1) when one's
-    // registered, otherwise the GenericCaretaker which works for any
-    // interface. The receiver always sees a wrapped cap.
-    let cap_row = darude_broker::CapabilityRow {
-        id: intro_cap_id.clone(),
-        subject_id: target.clone(),
-        object_id: source.clone(),
-        rights_json: rights_json.clone(),
-        parent_id: params.parent_id.clone(),
-        logical: None,
-        display_tag: Some(format!("powerbox:{source}")),
-        offerer_username: params.offerer_username.clone(),
-        offer_label: None,
-        offer_interface: Some(primary_iface.clone()),
-        created_at: 0,
-        expires_at: None,
-        revoked_at: None,
-    };
-    // The source-side dial uses the offerer's principal when known
-    // (so calls land already attributed to that user); anonymous
-    // otherwise (auto-offer, system-driven shares).
-    let source_principal = match params.offerer_username.as_deref() {
-        Some(u) if !u.is_empty() => PrincipalKey {
-            username: u.to_string(),
-            display_name: lookup_display_name(db, u).unwrap_or_default(),
-        },
-        _ => PrincipalKey::anonymous(),
-    };
-    let lp = super::lazy_provider::LazyProvider::direct(
-        source.clone(),
-        primary_iface.clone(),
-        starter,
-        sessions.clone(),
-        source_principal,
-        effective_rights.clone(),
-    );
-    let offered_hook = super::generic_caretaker::mint_caretaker(
-        broker,
-        &cap_row,
-        &primary_iface,
-        &target,
-        // Audit actor: the platform's powerbox flow, not a user session.
-        "platform:powerbox",
-        lp,
-    )
-    .ok_or_else(|| anyhow!("mint_caretaker returned None for {primary_iface}"))?;
-
-    // 5. Construct the AcceptCap.accept call. The capnp method is
-    // `accept(cap :OpaqueCap)`, so we fill the request's `cap`
-    // field — an OpaqueCap struct — with the source's interface
-    // id, label (override / source grain display name; see above),
-    // inline CGR bytes, and the caretaker-wrapped cap.
-    let (type_id, schema_bytes) =
-        darude_wire::schema_for_interface(&primary_iface).ok_or_else(|| {
-            anyhow!("no schema registered for interface {primary_iface}")
-        })?;
-    let accept_client: accept_cap::Client = FromClientHook::new(target_accept_hook);
-    let mut req = accept_client.accept_request();
-    {
-        let mut oc = req.get().init_cap();
-        oc.set_interface_id(type_id);
-        oc.set_label(&label);
-        oc.set_schema(schema_bytes);
-        oc.reborrow().init_cap().set_as_capability(offered_hook);
+    // 3. Wake the target so the grant lands promptly: a dormant grain
+    // has no live `Self.watch`, but its platform-channel factory syncs
+    // the stash from `Self.held()` on handshake. Best-effort — the
+    // grant is durable; a failed wake just defers delivery to the next
+    // natural handshake.
+    if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+        tracing::warn!(target = %target, "offer: wake target: {e}");
     }
-    req.send()
-        .promise
-        .await
-        .map_err(|e| anyhow!("target.acceptCap.accept failed: {e}"))?;
 
     tracing::info!(
         target = %target, source = %source, iface = %primary_iface,
-        "powerbox: offered cap"
+        "powerbox: offered cap (durable grant; receiver pulls via Self)"
     );
-    Ok(())
-}
-
-/// Re-deliver every live `display_tag = "powerbox:..."` grant whose
-/// subject is `target` by re-running the caretaker-mint + AcceptCap.accept
-/// half of offer_cap. The broker row is reused as-is — no new grant is
-/// recorded, the existing cap id stays stable, and severs taken in the
-/// audit UI still apply.
-///
-/// Called from the supervisor's `mark_ready` so a chat-style receiver
-/// that hibernated, crashed, restarted, or just came up fresh on a
-/// platformd restart gets its in-memory cap stash repopulated without
-/// anyone re-offering by hand. offer_cap creates the broker rows when
-/// an offer first happens (powerbox or spawn-time stash grant); this
-/// is the replay path that keeps them honoured for the rest of the
-/// receiver's lifetime. (Formerly `replay_auto_offers_for_target` —
-/// named for the install-time auto-offers that died with multi-grain
-/// packages; the mechanism was always the general powerbox replay.)
-///
-/// Receivers should dedup on `(source_instance_id, interface)` so a
-/// replay that overlaps the initial offer doesn't double-stash.
-pub async fn replay_powerbox_offers_for_target(
-    target: &str,
-    db: &Db,
-    broker: &Arc<Broker>,
-    sessions: std::rc::Rc<SessionPool>,
-    starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
-) -> Result<()> {
-    let rows = broker
-        .list_capabilities_for_subject(target)
-        .with_context(|| format!("list caps for subject {target}"))?;
-    let powerbox_rows: Vec<_> = rows
-        .into_iter()
-        .filter(|r| {
-            r.display_tag
-                .as_deref()
-                .map(|t| t.starts_with("powerbox:"))
-                .unwrap_or(false)
-        })
-        .collect();
-    if powerbox_rows.is_empty() {
-        return Ok(());
-    }
-
-    // Open (or reuse) the target's owner session and pull
-    // accept_cap.v1 from its provides. If the grain doesn't
-    // advertise accept_cap.v1 the replay has nothing to deliver
-    // into — return Ok rather than erroring.
-    let session = match sessions.get_or_open_platform(target, &starter).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(target = %target, "replay: open platform channel: {e}");
-            return Ok(());
-        }
-    };
-    let Some(target_accept_hook) = session.get("accept_cap.v1") else {
-        return Ok(());
-    };
-    let accept_client: accept_cap::Client = FromClientHook::new(target_accept_hook);
-
-    for row in powerbox_rows {
-        let source = row.object_id.clone();
-        // Re-deliver WHAT WAS GRANTED: the offer path persists the
-        // vended interface on the row (offer_interface — delivery
-        // metadata, not authorization). Rows minted before that
-        // column fall back to the source grain's declared api — the
-        // same default the original offer used.
-        let iface = match row.offer_interface.clone().filter(|s| !s.is_empty()) {
-            Some(i) => i,
-            None => match read_manifest_and_grain_for_instance(db, &source) {
-                Ok((m, gid)) => {
-                    let g = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
-                    match g.api.clone() {
-                        Some(i) => i,
-                        None => {
-                            tracing::warn!(source = %source, "replay: source declares no api");
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(source = %source, "replay: manifest: {e}");
-                    continue;
-                }
-            },
-        };
-        let source_principal = match row.offerer_username.as_deref() {
-            Some(u) if !u.is_empty() => PrincipalKey {
-                username: u.to_string(),
-                display_name: lookup_display_name(db, u).unwrap_or_default(),
-            },
-            _ => PrincipalKey::anonymous(),
-        };
-        // Warm the source (liveness only — the caretaker's first call
-        // dials its own attributed session). Platform channel: this is
-        // the platform poking a grain awake, no borrowed principal.
-        if let Err(e) = sessions.get_or_open_platform(&source, &starter).await {
-            tracing::warn!(target = %target, source = %source, "replay: open source: {e}");
-            continue;
-        }
-        // Label must match the original offer so the receiver dedups the
-        // initial delivery and this replay as one cap (the bridge keys
-        // its tool registry by label/handle). Prefer the label persisted
-        // on the grant (offer_cap stores the override / display name);
-        // fall back to the same default offer_cap would have used —
-        // source grain display name, else instance id — for older grants
-        // minted before the column existed.
-        let label = row
-            .offer_label
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| instance_display_name(db, &source).ok().flatten())
-            .unwrap_or_else(|| source.clone());
-        let (type_id, schema_bytes) = match darude_wire::schema_for_interface(&iface) {
-            Some(p) => p,
-            None => {
-                tracing::warn!(iface = %iface, "replay: no schema for interface");
-                continue;
-            }
-        };
-        // Re-grant the same rights the original offer recorded, so a
-        // restart/hibernation replay restores write access rather than
-        // silently downgrading the cap to read-only.
-        let row_rights: Vec<String> =
-            serde_json::from_str(&row.rights_json).unwrap_or_default();
-        let lp = super::lazy_provider::LazyProvider::direct(
-            source.clone(),
-            iface.clone(),
-            starter.clone(),
-            sessions.clone(),
-            source_principal,
-            row_rights,
-        );
-        let Some(offered_hook) = super::generic_caretaker::mint_caretaker(
-            broker,
-            &row,
-            &iface,
-            target,
-            "auto-offer-replay",
-            lp,
-        ) else {
-            tracing::warn!(cap = %row.id, "replay: mint_caretaker returned None");
-            continue;
-        };
-        let mut req = accept_client.accept_request();
-        {
-            let mut oc = req.get().init_cap();
-            oc.set_interface_id(type_id);
-            oc.set_label(&label);
-            oc.set_schema(schema_bytes);
-            oc.reborrow().init_cap().set_as_capability(offered_hook);
-        }
-        if let Err(e) = req.send().promise.await {
-            tracing::warn!(cap = %row.id, "replay: accept failed: {e}");
-        } else {
-            tracing::info!(
-                target = %target, source = %source, iface = %iface,
-                "powerbox: replayed cap"
-            );
-        }
-    }
     Ok(())
 }
 
@@ -748,21 +480,10 @@ fn read_manifest_from_source_url(source_url: &str) -> Result<Manifest> {
     parse_manifest(&raw)
 }
 
-// End-to-end test for offer_cap. Stands up:
-//   - in-memory DB with a source-grain manifest on disk advertising
-//     `provides: wave.v1`,
-//   - a ProvidersRegistry with a stub wave.v1 cap for the source
-//     and a recording AcceptCap impl for the target,
-// then runs offer_cap and checks the recording AcceptCap saw exactly
-// one accept() call whose OpaqueCap carries the wave.v1 type id,
-// the source-grain id as the label, and a non-empty CGR blob.
-
-// Unit tests for offer_cap were keyed to the legacy
-// ProvidersRegistry path; with session.sock as the only
-// receiver path, an in-process target requires a real
-// serve_sessions task on a temp socket. End-to-end coverage
-// will return as proper integration tests. The slot-routing
-// decision is pure and covered below.
+// offer_cap's observable outcome is a broker grant row (+ a target
+// wake); end-to-end delivery — the receiver projecting the grant out
+// of Self.held() — is covered by the e2e scripts (powerbox, slot,
+// subagent). The slot-routing decision is pure and covered below.
 
 #[cfg(test)]
 mod tests {
@@ -827,47 +548,43 @@ requires:
     fn explicit_slot_binds_or_errors_hard() {
         let c = vec![slot("providers", &["complete"])];
         // Match with covering rights → bind.
-        let r = route_offer(Some("providers"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        let r = route_offer(Some("providers"), &c, &rights(&["complete"]), "llm.chat.v1");
         assert_eq!(r.unwrap().as_deref(), Some("providers"));
         // Missing right → hard error, never a downgrade or fallback.
-        let r = route_offer(Some("providers"), &c, &rights(&[]), true, "llm.chat.v1");
+        let r = route_offer(Some("providers"), &c, &rights(&[]), "llm.chat.v1");
         assert!(r.unwrap_err().to_string().contains("complete"));
         // Unknown slot name → hard error.
-        let r = route_offer(Some("nope"), &c, &rights(&["complete"]), true, "llm.chat.v1");
+        let r = route_offer(Some("nope"), &c, &rights(&["complete"]), "llm.chat.v1");
         assert!(r.unwrap_err().to_string().contains("no requires slot"));
     }
 
     #[test]
     fn empty_slot_forces_tool_channel() {
         let c = vec![slot("providers", &[])];
-        let r = route_offer(Some(""), &c, &rights(&[]), true, "llm.chat.v1");
+        let r = route_offer(Some(""), &c, &rights(&[]), "llm.chat.v1");
         assert_eq!(r.unwrap(), None);
     }
 
     #[test]
     fn auto_route_binds_single_unambiguous_slot() {
         let c = vec![slot("providers", &["complete"])];
-        // One eligible slot, no accept channel → bind.
-        let r = route_offer(None, &c, &rights(&["complete"]), false, "llm.chat.v1");
+        // One eligible slot → bind.
+        let r = route_offer(None, &c, &rights(&["complete"]), "llm.chat.v1");
         assert_eq!(r.unwrap().as_deref(), Some("providers"));
-        // No slots at all → accept channel.
-        let r = route_offer(None, &[], &rights(&["complete"]), true, "llm.chat.v1");
+        // No slots at all → the tool channel (a plain stash grant).
+        let r = route_offer(None, &[], &rights(&["complete"]), "llm.chat.v1");
         assert_eq!(r.unwrap(), None);
         // A slot whose rights the offer doesn't cover isn't eligible —
-        // falls through to the accept channel rather than downgrading.
-        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
+        // falls through to the tool channel rather than downgrading.
+        let r = route_offer(None, &c, &rights(&[]), "llm.chat.v1");
         assert_eq!(r.unwrap(), None);
     }
 
     #[test]
     fn auto_route_refuses_to_guess_when_ambiguous() {
-        // Slot + accept channel both possible → the user decides.
-        let c = vec![slot("providers", &[])];
-        let r = route_offer(None, &c, &rights(&[]), true, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("ambiguous"));
-        // Two eligible slots → same, even without an accept channel.
+        // Two eligible slots → the user decides, not an interface-id guess.
         let c2 = vec![slot("a", &[]), slot("b", &[])];
-        let r = route_offer(None, &c2, &rights(&[]), false, "llm.chat.v1");
+        let r = route_offer(None, &c2, &rights(&[]), "llm.chat.v1");
         assert!(r.unwrap_err().to_string().contains("ambiguous"));
     }
 }

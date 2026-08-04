@@ -118,12 +118,11 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 .ok()
                 .flatten();
             let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
-            // Pluck the manifest's `provides:` interface names so
-            // the shell can filter which grains are valid powerbox
-            // targets (must provide accept_cap.v1) vs valid sources
-            // (must have at least one non-acceptCap interface).
-            // Missing/unreadable manifest → empty list rather than
-            // erroring the whole call.
+            // Pluck the grain's exported interface names so the shell
+            // can filter which grains are valid powerbox sources (must
+            // export an offerable interface). Missing/unreadable
+            // manifest → empty list rather than erroring the whole
+            // call.
             // Resolve THIS instance's grain within its package. For a
             // multi-grain package the primary grain (the provider) is
             // not the grain this instance runs, so we key off the
@@ -163,7 +162,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 .unwrap_or_default();
             // Open `many:` requires slots, so the powerbox UI can offer
             // "bind into <slot>" alongside (or instead of) the opaque
-            // accept_cap.v1 channel when the source interface matches.
+            // tool channel when the source interface matches.
             let slots: Vec<serde_json::Value> = mani
                 .as_ref()
                 .and_then(|(m, grain_id)| {

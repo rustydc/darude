@@ -365,28 +365,35 @@ validate an unproven model. Sequence it so each step stands alone:
      external backends; CI's workspace job covers workspace-init).
      (basic-chat does **not** consume `restored` — its `restore` hook is
      the separate `restorable.v1` rebuild path.)
-   - **`accept_cap` / powerbox** — **basic-chat is DONE**: it dropped
-     `hooks.accept_caps` entirely; its tool stash is a PROJECTION of
+   - **`accept_cap` / powerbox — DONE, push arm DELETED.** Every
+     consumer is pull-first: basic-chat, cap-echo, nodered, and grist
+     all dropped the hook; each projects its tool surface out of
      `Self.held()` entries, synced at every platform handshake and on
      each `Self.watch` poke (offered tools appear, severed ones
      DISAPPEAR — the push-era stash was append-only and kept stale
-     hooks). Platform-side, offer's tool channel is grant-first: the
-     grant row is the durable delivery, the accept push is best-effort
-     legacy for grains that still export the hook, and a missing hook
-     is done-not-error. Keep-spawn preflight accepts either channel.
+     hooks). The bridges' generic dispatch survives the pull: an entry
+     whose interface id the bridge's compiled registry doesn't know
+     fetches its CGR schema via `Self.get(label)` (the platform's
+     registry learns foreign interfaces at their grain's handshake).
+     Platform-side deletions: offer_cap's AcceptCap.accept call and
+     offer-time caretaker mint (the grant row IS the delivery; the
+     target is woken so a dormant grain's handshake sync lands it
+     promptly), `replay_powerbox_offers_for_target` + its mark_ready
+     and spawn-time callers (stash-grant rows exist before the child
+     launches, so its factory pulls them during the readiness
+     handshake), and the accept-vs-slot ambiguity in auto-routing
+     (one matching slot now auto-binds). `hooks.accept_caps` is
+     REJECTED at parse with a pointer to the pull path; keep-spawn
+     preflight requires a self.v1 require. The accept_cap.v1 capnp
+     schema stays (bridges use its Client as a phantom cast type).
      Going pull-first surfaced (and fixed) a real gap: SPAWNED grains
      were never granted their declared self/notify/delegate platform
-     caps — the accept push had masked it. Remaining consumers on the
-     push: **nodered, grist, cap-echo** (all still export accept_cap;
-     cap-echo is e2e-verifiable, nodered/grist are not) + the
-     `replay_powerbox_offers_for_target` readiness re-push, which
-     skips no-hook grains and dies with the last accept exporter.
+     caps — the accept push had masked it.
 
-   Recommended order: `RebindRequires` first (one sender, smallest radius,
-   and `watch()` is built) → `accept_cap` (migrate basic-chat's stash to
-   Self-primary, e2e-verifiable) → `restored` (the 14 bridges, last and
-   largest). Each path keeps BOTH mechanisms live until every consumer is
-   migrated, then the push arm is deleted.
+   Status: `accept_cap` is fully retired (consumers migrated, push arm
+   deleted). `restored` keeps its push fallback until CI confirms the
+   bridge pull. `RebindRequires` stays until blocker (b) — the initial
+   binding as a pull — closes.
 
 The handshake rethink is the destination; discovery-on-the-agent is how you
 reach it without a big-bang substrate rewrite.

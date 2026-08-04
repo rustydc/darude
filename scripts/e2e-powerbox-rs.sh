@@ -4,16 +4,17 @@
 # offer machinery (docs/powerbox.md).
 #
 # Uses cap-echo as both requester and receiver: requestCap() files a
-# request through its powerbox_request.v1 cap; approved caps land on
-# its accept_cap.v1 channel, which receivedCount() reports.
+# request through its powerbox_request.v1 cap; an approved cap is a
+# durable GRANT the grain sees in Self.held(), which receivedCount()
+# reports (pull-first — there is no accept push).
 #
 # Asserts:
 #   - a grain files a request; it shows up in the owner's queue
 #     (/api/powerbox/requests), scoped to the owner
 #   - request() is idempotent while pending (retry ⇒ same id, one row)
 #   - deny grants nothing (receivedCount stays 0) and clears the queue
-#   - approve runs a real offer: the cap lands on the grain's
-#     accept_cap.v1 channel (receivedCount rises), chained under the
+#   - approve runs a real offer: the grant lands in the grain's
+#     Self.held() stash (receivedCount rises), chained under the
 #     approver's own access to the source
 #   - a non-owner cannot decide another owner's request (403)
 #   - severing the approver's source access transitively severs the
@@ -104,7 +105,7 @@ echo "PASS: deny grants nothing and clears the queue"
 api -X POST -H 'content-type: application/json' \
   --data "{\"source\":\"$FAKE_ID\"}" \
   "http://localhost:$PORT/api/powerbox/requests/$REQ1/approve" > /dev/null
-# Delivery is synchronous through OfferCap, but the accept lands on the
+# The grant row is minted synchronously through OfferCap; the count is read on the
 # grain's session — poll a moment.
 GOT=0
 for _ in $(seq 1 15); do
@@ -116,7 +117,7 @@ done
 # The request is now resolved (off the pending queue).
 api "http://localhost:$PORT/api/powerbox/requests" \
   | python3 -c "import sys,json;assert not any(r['id']=='$REQ1' for r in json.load(sys.stdin)['requests']), 'approved request still pending'"
-echo "PASS: approve ran a real offer — cap landed on the grain's accept channel"
+echo "PASS: approve ran a real offer — grant visible in the grain's held stash"
 
 # --- 5. severing the source access severs the introduction ------------
 # The introduction chains under alice's owner cap on the source

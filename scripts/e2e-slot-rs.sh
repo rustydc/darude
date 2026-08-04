@@ -9,12 +9,12 @@
 # every binding arrives at runtime through the powerbox.
 #
 # Asserts:
-#   - the chat REFUSES an llm.chat.v1 cap on its accept channel
+#   - the chat REFUSES an llm.chat.v1 cap as a stash tool
 #     (a provider must not become an agent tool)
 #   - a standalone llm.chat.v1 grain (llm-fake) powerbox-offered at the
-#     router is AUTO-ROUTED into the `providers` slot (the slot is the
-#     only channel — the router has no accept_cap.v1), minting a
-#     labeled broker grant under logical='providers'
+#     router is AUTO-ROUTED into the `providers` slot (the one
+#     matching slot), minting a labeled broker grant under
+#     logical='providers'
 #   - the chat's model list picks up the new provider's catalog with no
 #     restart anywhere (slot grant → session re-handshake → router
 #     catalog rebuild → chat)
@@ -80,7 +80,7 @@ EOF
 echo "PASS: the providers slot starts empty (no install-time wiring)"
 
 # --- an llm can't become one of the chat's TOOLS --------------------
-# The chat is pull-first (no accept channel): a tool-channel offer of
+# The chat is pull-first: a tool-channel offer of
 # an llm.chat.v1 mints a grant, but the chat's stash policy (a model
 # backend must not become a tool) keeps it out of the tool list. The
 # grant simply sits held — visible in discovery, never lowered.
@@ -96,8 +96,8 @@ TOOLS_AFTER=$(api "http://localhost:$PORT/app/$CHAT_ID/api/tools")
 echo "PASS: an llm offered on the tool channel never becomes a tool (policy)"
 
 # --- offer the fake provider into the router's slot (auto-routed) ---
-# No `slot` passed: the router's `providers` slot is the only channel
-# (the router has no accept_cap.v1), so auto-routing must bind it.
+# No `slot` passed: the router's `providers` slot is the one matching
+# slot, so auto-routing must bind it.
 api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$ROUTER_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"fake\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
@@ -184,9 +184,8 @@ print(c.execute(
 EOF
 }
 
-# Wire it: offer the fake into the chat's singular `llm` slot (explicit
-# slot pick — the chat also has an accept channel, so auto-routing
-# would refuse to guess).
+# Wire it: offer the fake into the chat's singular `llm` slot
+# (explicit slot pick, same as the powerbox UI's rewire flow).
 api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$CHAT2_ID\",\"source\":\"$FAKE_ID\",\"slot\":\"llm\",\"label\":\"llm\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \

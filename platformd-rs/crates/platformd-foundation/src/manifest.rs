@@ -277,8 +277,10 @@ pub struct HttpRoute {
     pub require: Vec<String>,
 }
 
-/// Wire interface behind `hooks.accept_caps` — the powerbox delivery
-/// inlet. The platform owns this mapping; manifests never name it.
+/// The retired powerbox delivery inlet's wire name. Kept only so a
+/// manifest declaring `api: accept_cap.v1` gets the platform-mechanism
+/// refusal; the accept push itself is gone (offered caps are grants,
+/// pulled from Self.held()).
 pub const ACCEPT_CAP_IFACE: &str = "accept_cap.v1";
 /// Wire interface behind `hooks.restore` — the durable-cap
 /// wake-rebuild hook (docs/durable-held-caps.md).
@@ -294,9 +296,9 @@ pub const RESTORABLE_IFACE: &str = "restorable.v1";
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hooks {
-    /// Exports `accept_cap.v1`: caps offered to this grain (powerbox,
-    /// spawn-time stash grants, replay-on-ready) land in its stash.
-    /// Makes the grain a valid offer target.
+    /// RETIRED — parsed only so `parse()` can refuse it with a
+    /// pointer (offered caps are grants, pulled from Self.held()).
+    /// Always false in a parsed Manifest.
     #[serde(default)]
     pub accept_caps: bool,
     /// Exports `restorable.v1`: the platform can rebuild this grain's
@@ -403,8 +405,7 @@ fn validate_api(
         return Err(anyhow!(
             "manifest: grain `{grain_id}` uses `provides:` — that shape is gone. \
              Declare the grain's single offerable interface as `api: <interface>` \
-             and platform mechanisms under `hooks:` (accept_caps: true / \
-             restore: true)"
+             and platform mechanisms under `hooks:` (restore: true)"
         ));
     }
     if let Some(a) = &api {
@@ -444,6 +445,18 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         .ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
     let requires = decode_requires(yaml.get("requires"))?;
     let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
+    // The accept_cap push is retired (docs/self-discovery.md step 5):
+    // offered caps are durable grants the grain projects out of
+    // Self.held(). Reject the opt-in with a pointer instead of
+    // silently never delivering.
+    if raw_m.hooks.as_ref().is_some_and(|h| h.accept_caps) {
+        return Err(anyhow!(
+            "manifest: `hooks.accept_caps` is gone — the accept_cap push was \
+             retired. Offered caps are durable grants; declare a \
+             `self: {{ interface: self.v1, rights: [read] }}` require and \
+             project them from Self.held()"
+        ));
+    }
     let grains = vec![GrainConfig {
         id: DEFAULT_GRAIN_ID.to_string(),
         name: None,
@@ -610,7 +623,7 @@ pub fn grain_egress_allow(g: &GrainConfig) -> Vec<String> {
 /// hook, or requires an interface). Pure-HTTP grains get readiness
 /// from http.sock.
 pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
-    if g.api.is_some() || g.hooks.accept_caps || g.hooks.restore {
+    if g.api.is_some() || g.hooks.restore {
         return true;
     }
     g.requires
@@ -643,9 +656,6 @@ impl GrainConfig {
         let mut out = Vec::new();
         if let Some(a) = &self.api {
             out.push(a.clone());
-        }
-        if self.hooks.accept_caps {
-            out.push(ACCEPT_CAP_IFACE.to_string());
         }
         if self.hooks.restore {
             out.push(RESTORABLE_IFACE.to_string());
@@ -1099,13 +1109,27 @@ caps: [{caps}]
 
     #[test]
     fn hooks_map_to_exports() {
-        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\napi: wave.v1\nhooks: { accept_caps: true, restore: true }\n";
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\napi: wave.v1\nhooks: { restore: true }\n";
         let m = parse(yaml).unwrap();
         let g = m.primary_grain();
         assert_eq!(g.api.as_deref(), Some("wave.v1"));
-        assert!(g.hooks.accept_caps && g.hooks.restore);
-        assert_eq!(g.exports(), vec!["wave.v1", ACCEPT_CAP_IFACE, RESTORABLE_IFACE]);
+        assert!(g.hooks.restore);
+        assert_eq!(g.exports(), vec!["wave.v1", RESTORABLE_IFACE]);
         assert!(grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn accept_caps_hook_is_rejected_with_pointer() {
+        // The accept push is retired; the opt-in must fail loudly with
+        // the migration pointer, not parse into a hook nobody serves.
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nhooks: { accept_caps: true }\n";
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("accept_caps"), "{err}");
+        assert!(err.contains("Self.held"), "error must point at the pull path: {err}");
+        // An explicit false still parses (the field exists only for
+        // the refusal).
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nhooks: { accept_caps: false }\n";
+        assert!(parse(yaml).is_ok());
     }
 
     #[test]

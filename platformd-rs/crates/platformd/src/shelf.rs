@@ -55,8 +55,7 @@ pub struct ShelfEntryView {
     pub label: String,
     /// The package behind this entry (for grains: their package).
     pub app_id: String,
-    /// The entry's callable interface: the grain's primary provided
-    /// capnp interface (offer-cap rule: first non-accept_cap provide),
+    /// The entry's callable interface: the grain's declared `api:`,
     /// or "factory.v1". None for HTTP-only grains.
     pub interface: Option<String>,
     pub route_host: Option<String>,
@@ -468,7 +467,6 @@ version: 0.0.0
 runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
 routes: [{ path: /, type: http }]
 api: subagent.v1
-hooks: { accept_caps: true }
 "#,
         )
         .unwrap();
@@ -518,7 +516,7 @@ hooks: { accept_caps: true }
         assert_eq!(g.ref_id, inst);
         assert_eq!(g.app_id, fx.pkg_id);
         assert_eq!(g.owner_id.as_deref(), Some(alice.id.as_str()));
-        assert_eq!(g.interface.as_deref(), Some("subagent.v1"), "offer-cap rule: first non-accept_cap");
+        assert_eq!(g.interface.as_deref(), Some("subagent.v1"), "the grain's declared api");
     }
 
     #[test]

@@ -56,21 +56,21 @@ pub enum SupervisorCmd {
         instance_id: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    /// Powerbox-offer: introduce `source` to `target` by calling
-    /// `target.acceptCap.accept(opaqueCap(source))`. Runs on the
-    /// supervisor's LocalSet because the providers registry is
-    /// !Send. The HTTP layer fires this and awaits the response
-    /// channel for the result.
+    /// Powerbox-offer: introduce `source` to `target` by recording a
+    /// durable grant the target pulls through Self (a slot binding or
+    /// a stash tool). Runs on the supervisor's LocalSet because the
+    /// session pool is !Send. The HTTP layer fires this and awaits
+    /// the response channel for the result.
     OfferCap {
         target: String,
         source: String,
-        /// Which of the source's provided interfaces to introduce.
-        /// None means "pick the first non-acceptCap interface".
+        /// Which of the source's exported interfaces to introduce.
+        /// None means the source grain's declared `api:`.
         interface: Option<String>,
         /// Where the cap lands on the target: None = auto-route
-        /// (matching `many:` slot when unambiguous, else accept_cap),
+        /// (matching slot when unambiguous, else the tool channel),
         /// Some(name) = bind into that requires slot, Some("") =
-        /// force the accept_cap.v1 channel. See OfferParams::slot.
+        /// force the tool channel. See OfferParams::slot.
         slot: Option<String>,
         /// Human-readable label the user picked at offer time;
         /// becomes OpaqueCap.label so the receiver can name the

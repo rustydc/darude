@@ -555,9 +555,9 @@ pub fn mint_spawn_grant(
         };
 
     let (logical, display_tag, offer_label, offer_interface) = if g.slot.is_empty() {
-        // Stash delivery: vends the source's api through the child's
-        // accept_cap inlet (persisted on the row; the readiness
-        // replay re-delivers exactly it).
+        // Stash delivery: a plain grant of the source's api, which the
+        // child projects out of Self.held() (the persisted interface
+        // pins exactly what was granted).
         let Some(api) = source_api else {
             anyhow::bail!(
                 "grant cap {}: source {} declares no api to deliver",
@@ -651,8 +651,7 @@ impl spawn::Server for SpawnImpl {
             let list = pry!(p.get_grants());
             for g in list.iter() {
                 // Any typed client works as a carrier for pulling the
-                // raw hook out of the cap pointer (same trick as the
-                // accept_cap receivers).
+                // raw hook out of the cap pointer.
                 let carrier: spawn::Client = pry!(g.get_cap().get_as_capability());
                 let hook = capnp::capability::FromClientHook::into_client_hook(carrier);
                 let Some(caretaker_id) = caretaker_row_id(&*hook) else {
@@ -937,11 +936,11 @@ async fn do_spawn(
     };
     let grain_id = grain.id.clone();
 
-    // 1b. A keep-spawn ends with the child's interface offered back
-    //     through the spawner's accept_cap.v1 inlet — validate the
-    //     inlet exists BEFORE the instance is created, so a keep that
-    //     can't be honored fails with no orphan (same fail-closed
-    //     posture as grant validation).
+    // 1b. A keep-spawn ends with the child's interface granted back
+    //     to the spawner, who pulls it from Self.held() — validate the
+    //     spawner HAS a Self (a self.v1 require) BEFORE the instance
+    //     is created, so a keep that could never be seen fails with no
+    //     orphan (same fail-closed posture as grant validation).
     if keep {
         let (spawner_manifest, spawner_grain_id) =
             crate::rpc::offer::read_manifest_and_grain_for_instance(&db, &spawner_id)
@@ -949,20 +948,15 @@ async fn do_spawn(
         let spawner_grain = spawner_manifest
             .grain(&spawner_grain_id)
             .unwrap_or_else(|| spawner_manifest.primary_grain());
-        // The kept cap lands EITHER through the legacy accept push
-        // (hooks.accept_caps) or through the pull path — a grain that
-        // requires self.v1 sees the durable grant in Self.held() and
-        // stashes it on its next sync. Only a grain with neither
-        // channel truly has nowhere to land it.
         let can_pull = spawner_grain.requires.values().any(|r| {
             matches!(r, crate::manifest::Requirement::Interface { interface, .. }
                 if interface == "self.v1")
         });
-        if !spawner_grain.hooks.accept_caps && !can_pull {
+        if !can_pull {
             anyhow::bail!(
-                "keep: spawner grain neither accepts caps (hooks.accept_caps) nor \
-                 requires self.v1 (the pull path), so the kept child cap has \
-                 nowhere to land"
+                "keep: spawner grain does not require self.v1, so it could \
+                 never see the kept child cap — offered caps are grants \
+                 pulled from Self.held()"
             );
         }
     }
@@ -1104,34 +1098,21 @@ async fn do_spawn(
         ));
     }
 
-    // 8. Deliver the stash grants now, synchronously. mark_ready's
-    //    async replay would get there too, but "the returned cap is
-    //    usable now" must include the child's toolbox — a parent
-    //    that calls run() the moment spawn returns must not race
-    //    the delivery. The receiver dedups by (label, interface),
-    //    so the eventual replay is harmless.
-    if grants.iter().any(|g| g.slot.is_empty()) {
-        crate::rpc::offer::replay_powerbox_offers_for_target(
-            &inst.instance_id,
-            &db,
-            &broker,
-            sessions.clone(),
-            starter.clone(),
-        )
-        .await
-        .with_context(|| "deliver spawn-time stash grants")?;
-    }
+    // 8. Stash-grant delivery is the rows themselves: they were minted
+    //    before the child launched, so the child's platform-channel
+    //    factory already projected them out of Self.held() during the
+    //    handshake step 7 gated on — "the returned cap is usable now"
+    //    includes the child's toolbox, no re-push needed.
 
     // 8b. keep: offer the child's `interface` back to the spawner as
     //     a durable powerbox-style grant. offer_cap does the whole
     //     job — mints the `powerbox:<child>` row (parented under the
-    //     ownership grant, so the sever walk covers it), wraps a
-    //     LazyProvider caretaker (calls wake a hibernated child), and
-    //     delivers it through the spawner's accept_cap.v1 now. The
-    //     replay-on-ready re-delivers from the row on every spawner
-    //     wake, which is what makes the hold durable. slot "" forces
-    //     the tool channel: a kept child is a tool, never a typed
-    //     binding. This runs BEFORE the child's first task, so a
+    //     ownership grant, so the sever walk covers it) and wakes the
+    //     spawner, whose Self.watch/handshake sync stashes it; calls
+    //     through the vended caretaker wake a hibernated child. The
+    //     durable row is what makes the hold survive restarts. slot ""
+    //     forces the tool channel: a kept child is a tool, never a
+    //     typed binding. This runs BEFORE the child's first task, so a
     //     keep-spawn whose offer fails errors out with the child
     //     idle, not mid-work.
     if keep {
@@ -1265,8 +1246,8 @@ mod tests {
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              routes: [{ path: /, type: http }]\n\
              api: subagent.v1\n\
-             hooks: { accept_caps: true }\n\
              requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n\
+             \x20\x20self: { interface: self.v1, rights: [read] }\n\
              \x20\x20spawner: { interface: spawn.v1 }\n",
         );
 
