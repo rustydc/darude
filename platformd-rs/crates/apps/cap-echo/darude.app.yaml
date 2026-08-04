@@ -19,7 +19,9 @@ runtime:
 routes: []
 
 api: cap_echo.v1
-hooks: { accept_caps: true }
+# PULL-FIRST: no accept_caps hook. An offered/approved cap is a grant;
+# receivedCount() counts Self.held() stash entries at call time
+# (docs/self-discovery.md step 5).
 
 requires:
   # The owner's shelf — platform-served (no binding needed at launch).
@@ -28,4 +30,6 @@ requires:
   # The consent flow's grain-side door (platform-served). requestCap()
   # files through it; the powerbox e2e drives request → approve → use.
   powerbox: { interface: powerbox_request.v1 }
+  # The reflective self-discovery handle — what receivedCount() reads.
+  self: { interface: self.v1, rights: [read] }
 

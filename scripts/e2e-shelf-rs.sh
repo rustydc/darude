@@ -114,11 +114,10 @@ echo "PASS: grain walks its owner's shelf via shelf.v1 (labels + hidden filter)"
 
 # --- 5. a grain spawns through a factory riding in a shelf entry ------
 # 5a. A hidden package (basic-chat is a building block) projects no
-# factory entry, so a grain can't reach it through the shelf at all;
-# and the shared spawn pipeline refuses a bindings-less launch of a
-# package whose interface requires are unbound (fail loudly, never
-# boot half-provisioned) — asserted at the HTTP door of the same
-# spawn_from_package core factory.spawn uses.
+# factory entry, so a grain can't reach it through the shelf at all.
+# (Boot-time requires are GONE: a bindings-less launch of a package
+# with unbound interface requires now SUCCEEDS — every slot is wired
+# at runtime through the powerbox; the slot e2e covers that story.)
 BASIC_PKG=$(find_package "$COOKIES" "$PORT" basic-chat)
 REFUSED=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$BASIC_PKG\",\"name\":\"nope\"}}" \
@@ -127,9 +126,9 @@ echo "$REFUSED" | grep -q "no factory entry" \
   || { echo "FAIL: hidden package reachable through the shelf: $REFUSED"; exit 1; }
 UNBOUND=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data '{}' "http://localhost:$PORT/api/apps/$BASIC_PKG/launch")
-echo "$UNBOUND" | grep -q "unbound" \
-  || { echo "FAIL: unbound-requires launch not refused: $UNBOUND"; exit 1; }
-echo "PASS: hidden factories unreachable from grains; unbound requires refused"
+echo "$UNBOUND" | grep -q '"ok":true' \
+  || { echo "FAIL: unbound launch should succeed (runtime wiring): $UNBOUND"; exit 1; }
+echo "PASS: hidden factories unreachable from grains; unbound launch is runtime-wired"
 
 # 5b. A self-contained package spawns clean. The fixture is installed
 # by the admin mid-test, so this also proves new installs project onto

@@ -1102,8 +1102,16 @@ impl Supervisor {
         if let Some(parent) = rootfs.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
-            .with_context(|| "moving unpacked image rootfs into the cache")?;
+        // Two instances of the same (cold) image can stage concurrently;
+        // whoever renames second hits the already-populated cache dir
+        // (ENOTEMPTY). The digest names identical bytes, so losing the
+        // race IS success — use the winner's rootfs.
+        if let Err(e) = std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs) {
+            if !rootfs.is_dir() {
+                return Err(e).with_context(|| "moving unpacked image rootfs into the cache");
+            }
+            tracing::debug!(rootfs = %rootfs.display(), "stage image: lost the cache race; reusing winner");
+        }
         tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }
