@@ -240,8 +240,12 @@ echo "PASS: post-restart worker_run woke the child and ran the task"
 api -X POST "http://localhost:$PORT/api/capabilities/$KEEP_CAP/sever" >/dev/null
 REPLY5=$(send_turn 'try the dead worker
 !tool worker_run {"task": "anyone home?"}')
-echo "$REPLY5" | grep -qi 'revoked' \
-  || { echo "FAIL: severed keep row should surface a revocation error"; exit 1; }
+# Pull-first stash: the sever pokes the parent's Self.watch and the
+# sync REMOVES the dead worker tool ("no such tool"), instead of the
+# push-era stale hook that only errored 'revoked' when called. Both
+# are fail-closed; the removal is the expected path now.
+echo "$REPLY5" | grep -qiE 'revoked|no such tool' \
+  || { echo "FAIL: severed keep row should surface as revoked or removed: $REPLY5"; exit 1; }
 REPLY6=$(send_turn 'parent still works
 !tool echo_ping {"msg": "parent-direct"}')
 echo "$REPLY6" | grep -q 'pong: parent-direct' \

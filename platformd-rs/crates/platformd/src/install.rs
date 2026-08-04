@@ -396,7 +396,7 @@ pub fn grant_bindings(
             .primary_grain()
             .exports()
             .iter()
-            .any(|e| e == interface)
+            .any(|e| crate::rpc::same_interface(e, interface))
         {
             return Err(anyhow!(
                 "grain {binding_grain} does not advertise interface {interface}"

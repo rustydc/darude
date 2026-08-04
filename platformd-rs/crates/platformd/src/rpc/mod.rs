@@ -49,6 +49,29 @@ pub fn is_platform_synth(interface: &str) -> bool {
     )
 }
 
+/// Interface IDENTITY: the capnp type id is the authoritative key;
+/// dotted names are display aliases (yaml ergonomics). Two declarations
+/// name the same interface when their registered ids match — so an
+/// alias (two names registered for one schema) wires, and two distinct
+/// interfaces can never false-match however their names read. Names
+/// with no registered schema fall back to verbatim string equality, so
+/// unregistered/foreign interfaces still wire by name. Use this
+/// wherever two interface DECLARATIONS are compared (slot matching,
+/// binding validation) — transport/registry lookups keyed by name are
+/// unchanged.
+pub fn same_interface(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        darude_wire::schema_for_interface(a),
+        darude_wire::schema_for_interface(b),
+    ) {
+        (Some((ia, _)), Some((ib, _))) => ia == ib,
+        _ => false,
+    }
+}
+
 #[allow(unused_imports)]
 pub use offer::{offer_cap, OfferParams};
 #[allow(unused_imports)]

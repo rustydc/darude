@@ -79,13 +79,21 @@ EOF
 [ "$(slot_grants)" = "0" ] || { echo "FAIL: providers slot not empty at launch"; exit 1; }
 echo "PASS: the providers slot starts empty (no install-time wiring)"
 
-# --- the chat refuses llm.chat.v1 on its accept channel -------------
-REFUSE=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
-  --data "{\"target\":\"$CHAT_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"slot\":\"\"}" \
-  "http://localhost:$PORT/api/powerbox/offer")
-echo "$REFUSE" | grep -q "model backend" || {
-  echo "FAIL: chat accepted an llm.chat.v1 tool offer: $REFUSE"; exit 1; }
-echo "PASS: chat refuses an llm.chat.v1 cap on the tool channel"
+# --- an llm can't become one of the chat's TOOLS --------------------
+# The chat is pull-first (no accept channel): a tool-channel offer of
+# an llm.chat.v1 mints a grant, but the chat's stash policy (a model
+# backend must not become a tool) keeps it out of the tool list. The
+# grant simply sits held — visible in discovery, never lowered.
+TOOLS_BEFORE=$(api "http://localhost:$PORT/app/$CHAT_ID/api/tools")
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$CHAT_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"slot\":\"\",\"label\":\"sneaky\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: grant-only tool offer errored"; exit 1; }
+sleep 2
+TOOLS_AFTER=$(api "http://localhost:$PORT/app/$CHAT_ID/api/tools")
+[ "$TOOLS_BEFORE" = "$TOOLS_AFTER" ] || {
+  echo "FAIL: an llm.chat.v1 offer changed the tool list: $TOOLS_AFTER"; exit 1; }
+echo "PASS: an llm offered on the tool channel never becomes a tool (policy)"
 
 # --- offer the fake provider into the router's slot (auto-routed) ---
 # No `slot` passed: the router's `providers` slot is the only channel

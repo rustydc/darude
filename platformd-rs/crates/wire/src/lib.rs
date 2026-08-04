@@ -182,6 +182,7 @@ pub const WORKSPACE_V1_SCHEMA: &[u8] =
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+#[derive(Clone, Copy)]
 struct SchemaEntry {
     id: u64,
     bytes: &'static [u8],
@@ -325,7 +326,20 @@ fn registry() -> &'static RwLock<Registry> {
 /// owned `Vec<u8>` (e.g. from a grain's handshake) and transfer ownership.
 pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     let mut reg = registry().write().unwrap();
-    if reg.id_to_name.contains_key(&id) || reg.by_name.contains_key(name) {
+    // A NAME maps to exactly one id, first registration wins — a
+    // built-in can never be shadowed.
+    if reg.by_name.contains_key(name) {
+        return;
+    }
+    // The capnp type id is the interface's IDENTITY; names are aliases.
+    // A new name for an already-known id is an ALIAS: it resolves by
+    // name (same id, the CANONICAL registration's bytes — one id is one
+    // schema, an alias never swaps the bytes), while the reverse
+    // id→name lookup keeps answering the canonical (first) name.
+    if let Some(canonical) = reg.id_to_name.get(&id).cloned() {
+        if let Some(entry) = reg.by_name.get(&canonical).copied() {
+            reg.by_name.insert(name.to_string(), entry);
+        }
         return;
     }
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
@@ -425,13 +439,18 @@ mod tests {
     }
 
     #[test]
-    fn register_schema_dedups_on_type_id() {
-        // A different name reusing an already-mapped type id is rejected:
-        // one type id is one schema.
+    fn register_schema_aliases_on_type_id() {
+        // The type id is the interface's IDENTITY; names are aliases. A
+        // second name for a known id resolves to the CANONICAL schema
+        // (an alias never swaps the bytes — one id is one schema), and
+        // the reverse lookup keeps answering the canonical name.
         let id = 0x0bad_f00d_0bad_f00d;
         register_schema("alpha.v1", id, vec![7, 7]);
         register_schema("alpha-alias.v1", id, vec![8]);
-        assert!(schema_for_interface("alpha-alias.v1").is_none());
+        let (alias_id, alias_bytes) =
+            schema_for_interface("alpha-alias.v1").expect("alias resolves");
+        assert_eq!(alias_id, id);
+        assert_eq!(alias_bytes, &[7, 7], "alias serves the canonical bytes");
         assert_eq!(interface_name_for_id(id).as_deref(), Some("alpha.v1"));
         assert_eq!(schema_for_interface_id(id), Some(&[7u8, 7][..]));
     }

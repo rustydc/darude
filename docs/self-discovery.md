@@ -351,14 +351,22 @@ validate an unproven model. Sequence it so each step stands alone:
      load-bearing; most consumers. (basic-chat does **not** consume
      `restored` — its `restore` hook is the separate `restorable.v1`
      rebuild path.)
-   - **`accept_cap` / powerbox** — **4 provider grains** (basic-chat,
-     nodered, grist, cap-echo) + the readiness `replay_powerbox_offers_for_target`
-     that repopulates the stash after hibernation. Offered caps already
-     appear in `held()` (they're grants with an offerer), and step 3's
-     `lower_self_tools` pulls them additively; retiring needs each provider
-     to source its stash from `Self.held()` as the *primary* path and the
-     replay to fall away. basic-chat + cap-echo are e2e-verifiable here
-     (no external backend); nodered/grist are not.
+   - **`accept_cap` / powerbox** — **basic-chat is DONE**: it dropped
+     `hooks.accept_caps` entirely; its tool stash is a PROJECTION of
+     `Self.held()` entries, synced at every platform handshake and on
+     each `Self.watch` poke (offered tools appear, severed ones
+     DISAPPEAR — the push-era stash was append-only and kept stale
+     hooks). Platform-side, offer's tool channel is grant-first: the
+     grant row is the durable delivery, the accept push is best-effort
+     legacy for grains that still export the hook, and a missing hook
+     is done-not-error. Keep-spawn preflight accepts either channel.
+     Going pull-first surfaced (and fixed) a real gap: SPAWNED grains
+     were never granted their declared self/notify/delegate platform
+     caps — the accept push had masked it. Remaining consumers on the
+     push: **nodered, grist, cap-echo** (all still export accept_cap;
+     cap-echo is e2e-verifiable, nodered/grist are not) + the
+     `replay_powerbox_offers_for_target` readiness re-push, which
+     skips no-hook grains and dies with the last accept exporter.
 
    Recommended order: `RebindRequires` first (one sender, smallest radius,
    and `watch()` is built) → `accept_cap` (migrate basic-chat's stash to

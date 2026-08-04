@@ -41,7 +41,7 @@ use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
-use darude_runtime::{accept_cap, llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_runtime::{llm_chat_v1, subagent_mgr, subagent_v1, taggable};
 use darude_wire::delegate_v1_capnp::delegate;
 use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
@@ -84,6 +84,11 @@ struct StashedCap {
     iface_id: u64,
     label: String,
     schema: Vec<u8>,
+    /// True for an entry sourced from `Self.held()` (the pull-primary
+    /// stash sync replaces these wholesale on every sync); false for a
+    /// platform-pushed entry (the `notify` require tool) and per-turn
+    /// synthesized tools, which the sync leaves alone.
+    pulled: bool,
 }
 
 /// One binary attachment on a user message: an image or a PDF the
@@ -624,6 +629,7 @@ impl AppCtx {
             iface_id,
             label: "self_notify".into(),
             schema: schema.to_vec(),
+            pulled: false,
         }
     }
 
@@ -649,6 +655,7 @@ impl AppCtx {
             iface_id,
             label: "subagent".into(),
             schema: schema.to_vec(),
+            pulled: false,
         })
     }
 
@@ -671,6 +678,47 @@ impl AppCtx {
         let stashed: std::collections::HashSet<String> =
             self.stash.borrow().iter().map(|s| s.label.clone()).collect();
         Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// Rebuild the PULLED portion of the tool stash from `Self.held()` —
+    /// the pull-primary stash (docs/self-discovery.md step 5, retiring
+    /// the accept_cap push). Offered/delegated caps become tools when
+    /// they appear in the walk and DISAPPEAR when severed — the stash is
+    /// a projection of held authority, not an append-only inbox.
+    /// Platform-pushed entries (`pulled: false` — the notify tool) are
+    /// left alone. Broadcasts the tools SSE event when the set changed.
+    /// Best-effort: a discovery hiccup keeps the current stash.
+    async fn sync_stash_from_self(&self) {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return;
+        };
+        // Dedup pulled entries against the platform-pushed labels so a
+        // held grant can't shadow e.g. the notify tool.
+        let kept: std::collections::HashSet<String> = self
+            .stash
+            .borrow()
+            .iter()
+            .filter(|s| !s.pulled)
+            .map(|s| s.label.clone())
+            .collect();
+        let fresh = Self::lower_self_tools(&sc, &kept).await;
+        let changed = {
+            let mut stash = self.stash.borrow_mut();
+            let before: Vec<(String, u64)> = stash
+                .iter()
+                .filter(|s| s.pulled)
+                .map(|s| (s.label.clone(), s.iface_id))
+                .collect();
+            let after: Vec<(String, u64)> =
+                fresh.iter().map(|s| (s.label.clone(), s.iface_id)).collect();
+            stash.retain(|s| !s.pulled);
+            stash.extend(fresh);
+            before != after
+        };
+        if changed {
+            let tools = stash_tools_json(&self.stash);
+            broadcast_all(&self.subscribers, "tools", &tools.to_string());
+        }
     }
 
     /// Re-pull the grain's requires bindings from Self and update the live
@@ -806,6 +854,7 @@ impl AppCtx {
                 iface_id,
                 label: label.to_string(),
                 schema: schema.to_vec(),
+                pulled: true,
             });
         }
         out
@@ -1333,72 +1382,12 @@ impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTrigger {
         let app = self.app.clone();
         Promise::from_future(async move {
             app.refresh_requires().await;
+            // Authority changed — the tool stash is a projection of
+            // held authority, so re-project it too (new offers appear,
+            // severed tools disappear, SSE keeps the panel live).
+            app.sync_stash_from_self().await;
             Ok(())
         })
-    }
-}
-
-struct AcceptCapImpl {
-    stash: Rc<RefCell<Vec<StashedCap>>>,
-    /// Live SSE subscribers — every stash change is pushed to all
-    /// connected clients as a `tools` event so the UI's tools panel
-    /// live-updates.
-    subscribers: Rc<RefCell<Vec<Subscriber>>>,
-}
-
-impl accept_cap::Server for AcceptCapImpl {
-    fn accept(
-        &mut self,
-        params: accept_cap::AcceptParams,
-        _: accept_cap::AcceptResults,
-    ) -> Promise<(), capnp::Error> {
-        let oc = pry!(pry!(params.get()).get_cap());
-        let iface_id = oc.get_interface_id();
-        // Refuse llm.chat.v1: this grain consumes its model backend
-        // through the `llm` require, and stashing a provider as a tool
-        // would hand the model the provider's own chat/agent surface —
-        // confusing at best, recursion-capable at worst. The error
-        // surfaces in the powerbox so the user is redirected, not
-        // silently mis-wired.
-        if let Some((llm_id, _)) = darude_wire::compiled_schema_for_interface("llm.chat.v1") {
-            if iface_id == llm_id {
-                return Promise::err(capnp::Error::failed(
-                    "this app takes its model backend via its `llm` require, not as a \
-                     tool; offer the provider into an llm router's `providers` slot \
-                     instead"
-                        .into(),
-                ));
-            }
-        }
-        let label = pry!(pry!(oc.get_label()).to_str()).to_string();
-        let schema = pry!(oc.get_schema()).to_vec();
-        // Extract the cap as a hook via any typed carrier.
-        let carrier: darude_runtime::accept_cap::Client =
-            pry!(oc.get_cap().get_as_capability());
-        let cap_hook = carrier.into_client_hook();
-        // Dedup on (label, interface_id): the platform's
-        // replay-on-Ready re-delivers every auto-offer broker grant on
-        // each Ready transition, which on the very first launch
-        // overlaps the launch-handler's one-shot offer. The label is
-        // the source grain id, stable across redeliveries; replace the
-        // existing entry so the freshest hook wins.
-        {
-            let mut stash = self.stash.borrow_mut();
-            let dup = stash
-                .iter()
-                .position(|s| s.iface_id == iface_id && s.label == label);
-            let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
-            match dup {
-                Some(i) => stash[i] = entry,
-                None => stash.push(entry),
-            }
-        }
-        // Push the new tool set to every connected client so the UI's
-        // tools panel live-updates. (The borrow_mut above must be
-        // dropped first: lowering re-borrows the stash.)
-        let tools = stash_tools_json(&self.stash);
-        broadcast_all(&self.subscribers, "tools", &tools.to_string());
-        Promise::ok(())
     }
 }
 
@@ -3472,10 +3461,10 @@ fn main() -> Result<()> {
             models: Rc::new(RefCell::new(None)),
         };
 
-        // SessionBootstrap server: every session gets a fresh
-        // AcceptCapImpl bound to the shared stash, and any
-        // requires.llm offered on the session lands in ctx.llm so
-        // HTTP handlers can use it.
+        // SessionBootstrap server: requires bindings land in AppCtx on
+        // each platform handshake, and the tool stash SYNCS from
+        // Self.held() — the pull-primary path (docs/self-discovery.md
+        // step 5); there is no accept_cap push channel anymore.
         let ctx_for_factory = ctx.clone();
         let stash_for_factory = stash.clone();
         let factory: darude_runtime::sessions::SessionFactory =
@@ -3526,6 +3515,7 @@ fn main() -> Result<()> {
                                 iface_id,
                                 label: "notify".to_string(),
                                 schema: schema.to_vec(),
+                                pulled: false,
                             };
                             match stash
                                 .iter()
@@ -3564,12 +3554,14 @@ fn main() -> Result<()> {
                         if let Err(e) = wreq.send().promise.await {
                             tracing::warn!("self.watch register: {e}");
                         }
+                        // Prime the tool stash from Self BEFORE the
+                        // handshake completes: a spawned child's tools
+                        // (stash grants minted at spawn) must be in
+                        // hand before the parent's first run() call
+                        // lands — the pull replaces the old accept-push
+                        // delivery, so it must be just as prompt.
+                        ctx_for_factory.sync_stash_from_self().await;
                     }
-                    let accept = AcceptCapImpl {
-                        stash: stash_for_factory,
-                        subscribers: ctx_for_factory.subscribers.clone(),
-                    };
-                    let cap: accept_cap::Client = capnp_rpc::new_client(accept);
                     // restorable.v1: lets the platform rebuild a durable
                     // self-callback (SelfTrigger) on wake, keyed by the
                     // reminder's memo_id (the SturdyRef objectId).
@@ -3583,7 +3575,6 @@ fn main() -> Result<()> {
                     let runner: subagent_v1::Client =
                         capnp_rpc::new_client(SubagentRunImpl { app: ctx_for_factory.clone() });
                     Ok(SessionProvides::new()
-                        .add("accept_cap.v1", cap.into_client_hook())
                         .add("restorable.v1", restorer.into_client_hook())
                         .add("subagent.v1", runner.into_client_hook()))
                 })
@@ -3861,6 +3852,7 @@ mod tests {
             iface_id,
             label: "subagent".to_string(),
             schema: schema.to_vec(),
+            pulled: false,
         };
         let json = tools_json_from(std::iter::once(&sc));
         let tools = json["caps"][0]["tools"].as_array().expect("tools array");

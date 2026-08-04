@@ -109,7 +109,8 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
         .iter()
         .filter_map(|(logical, req)| match req {
             crate::manifest::Requirement::Interface { interface, rights, many }
-                if interface == iface && !crate::rpc::is_platform_synth(interface) =>
+                if crate::rpc::same_interface(interface, iface)
+                    && !crate::rpc::is_platform_synth(interface) =>
             {
                 Some(MatchingSlot {
                     logical: logical.clone(),
@@ -337,28 +338,15 @@ pub async fn offer_cap(
         return Ok(());
     }
 
-    // 2. Target's accept_cap (the receiver). The source cap is NOT
-    // pulled raw — we wrap it in a caretaker below so all the
-    // standard broker plumbing (audit, sever, save) applies.
-    //
-    // Delivery rides the target's PLATFORM CHANNEL: the platform is
-    // the actor here, not a borrowed owner principal — the accept
-    // inlet is a hook, exported to the platform. ensure_running
-    // happens inside get_or_open_platform.
-    let target_session = sessions
-        .get_or_open_platform(&target, &starter)
-        .await
-        .with_context(|| format!("open platform channel for target {target}"))?;
-    let target_accept_hook = target_session
-        .get("accept_cap.v1")
-        .ok_or_else(|| anyhow!("target {target} does not export accept_cap.v1"))?;
-
-    // 3. Record a broker grant so the introduction shows up in the
-    // audit trail and the user can revoke it later. Keyed by
-    // display_tag = "powerbox:<source>" so the UI can recognize
-    // powerbox-mediated grants. The new cap id becomes the parent
-    // of the caretaker we mint below, so receiver-side calls
-    // attribute to this grant.
+    // 2. Record the broker grant FIRST — the grant row IS the durable
+    // delivery. A pull-first receiver (docs/self-discovery.md step 5)
+    // learns of it through `Self.watch` (the mint pokes watchers) and
+    // re-enumerates `Self.held()`, where the grant vends as an inline
+    // lazy cap; the accept push below is the legacy path for grains
+    // that still export the hook. Keyed by display_tag =
+    // "powerbox:<source>" so the UI can recognize powerbox-mediated
+    // grants. The new cap id becomes the parent of the caretaker we
+    // mint below, so receiver-side calls attribute to this grant.
     let intro_cap_id = broker.grant_capability(&GrantParams {
         subject_id: target.clone(),
         object_id: source.clone(),
@@ -378,6 +366,26 @@ pub async fn offer_cap(
         // GRANTED (an explicitly-pinned hook offer survives wakes).
         offer_interface: Some(primary_iface.clone()),
     })?;
+
+    // 3. The legacy accept push: only for a target that still exports
+    // accept_cap.v1. A pull-first grain doesn't — the grant above is
+    // its delivery — so a missing hook is DONE, not an error. When the
+    // hook exists, delivery rides the target's PLATFORM CHANNEL (the
+    // platform is the actor here; the accept inlet is a hook exported
+    // to the platform), and the source cap is wrapped in a caretaker
+    // below so all the standard broker plumbing (audit, sever, save)
+    // applies.
+    let target_session = sessions
+        .get_or_open_platform(&target, &starter)
+        .await
+        .with_context(|| format!("open platform channel for target {target}"))?;
+    let Some(target_accept_hook) = target_session.get("accept_cap.v1") else {
+        tracing::info!(
+            target = %target, source = %source, iface = %primary_iface,
+            "powerbox: offered cap (grant only — pull-first target, no accept hook)"
+        );
+        return Ok(());
+    };
 
     // 4. Wrap the source cap in a caretaker. Pre-the-broker-membrane
     // change the receiver got the raw provider hook — no audit, no
@@ -800,6 +808,19 @@ requires:
         assert!(matching_slots(g, "wave.v1").is_empty());
         // Platform-synthesized interfaces are never offer destinations.
         assert!(matching_slots(g, "spawn.v1").is_empty());
+
+        // Interface IDENTITY is the capnp type id, not the name: an
+        // ALIAS (a second name registered for the same schema) matches
+        // the slot, while an unregistered stranger name does not.
+        let (fetch_id, fetch_schema) =
+            darude_wire::schema_for_interface("web.fetch.v1").unwrap();
+        darude_wire::register_schema("test.fetch.alias", fetch_id, fetch_schema.to_vec());
+        assert_eq!(
+            matching_slots(g, "test.fetch.alias").len(),
+            1,
+            "an alias name with the same type id matches the declared slot"
+        );
+        assert!(matching_slots(g, "test.fetch.stranger").is_empty());
     }
 
     #[test]

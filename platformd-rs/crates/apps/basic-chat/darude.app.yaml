@@ -25,11 +25,14 @@ routes:
 # a spawned copy of this grain is addressed through — and what makes
 # a shared chat usable as a tool by another agent.
 api: subagent.v1
-# accept_caps: powerbox offers land in the tool stash for the next
-# agent turn. restore: the platform rebuilds a SelfTrigger on wake,
-# so a fired reminder/watch re-enters the chat
+# PULL-FIRST: no accept_caps hook. Powerbox offers mint a grant, and
+# the chat's tool stash is a PROJECTION of Self.held() — synced at
+# every platform handshake and on each Self.watch poke, so offered
+# tools appear (and severed ones disappear) without any push channel
+# (docs/self-discovery.md step 5). restore: the platform rebuilds a
+# SelfTrigger on wake, so a fired reminder/watch re-enters the chat
 # (platformd-rs/docs/durable-held-caps.md).
-hooks: { accept_caps: true, restore: true }
+hooks: { restore: true }
 
 requires:
   llm:

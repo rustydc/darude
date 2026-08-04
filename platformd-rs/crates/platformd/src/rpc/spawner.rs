@@ -949,10 +949,20 @@ async fn do_spawn(
         let spawner_grain = spawner_manifest
             .grain(&spawner_grain_id)
             .unwrap_or_else(|| spawner_manifest.primary_grain());
-        if !spawner_grain.hooks.accept_caps {
+        // The kept cap lands EITHER through the legacy accept push
+        // (hooks.accept_caps) or through the pull path — a grain that
+        // requires self.v1 sees the durable grant in Self.held() and
+        // stashes it on its next sync. Only a grain with neither
+        // channel truly has nowhere to land it.
+        let can_pull = spawner_grain.requires.values().any(|r| {
+            matches!(r, crate::manifest::Requirement::Interface { interface, .. }
+                if interface == "self.v1")
+        });
+        if !spawner_grain.hooks.accept_caps && !can_pull {
             anyhow::bail!(
-                "keep: spawner grain does not accept caps (hooks.accept_caps), so \
-                 the kept child cap has nowhere to land"
+                "keep: spawner grain neither accepts caps (hooks.accept_caps) nor \
+                 requires self.v1 (the pull path), so the kept child cap has \
+                 nowhere to land"
             );
         }
     }
@@ -1049,6 +1059,19 @@ async fn do_spawn(
         // delegation only narrows, at any recursion depth.
         Some(&child_bound),
     )?;
+    // The child's OTHER declared platform caps — notify, delegate,
+    // self — exactly as a launch grants them. Spawned grains used to
+    // miss these entirely (the accept-cap push masked it: spawn-time
+    // tools arrived pushed, so nobody noticed the child had no Self).
+    // Now the tool stash is PULLED through Self, so the self cap is
+    // load-bearing for a child's spawn-time tools; notify/delegate
+    // make a child's attention + delegation tools work like its
+    // parent's. (shelf/powerbox-request stay launch-only: they carry
+    // user-scoped authority a spawned child shouldn't inherit
+    // implicitly.)
+    crate::install::grant_user_notify_caps(&broker, &inst.instance_id, grain)?;
+    crate::install::grant_delegate_caps(&broker, &inst.instance_id, grain)?;
+    crate::install::grant_self_caps(&broker, &inst.instance_id, grain)?;
 
     // 6. Kick the supervisor to spawn the sandboxed process. Same
     //    code path the install handler uses.
