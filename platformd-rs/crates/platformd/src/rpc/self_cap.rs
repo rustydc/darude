@@ -53,6 +53,23 @@ pub struct SelfImpl {
     /// `sever` / `observe` / … gate the matching operation. Empty = a
     /// read-only Self (discovery works; no operations).
     pub rights: Vec<String>,
+    /// Supervisor context for vending the HEAVY platform-synthesized
+    /// caps (spawn/shelf/user-notify/powerbox_request/self) through
+    /// this handle — the pieces the resolver reads off the Supervisor
+    /// that a bare SelfImpl doesn't otherwise carry. None (tests,
+    /// attenuated vends) leaves those interfaces requires-only, the
+    /// pre-context behavior.
+    pub synth: Option<SynthCtx>,
+}
+
+/// See [`SelfImpl::synth`]. Cheap to clone: handles and small strings.
+#[derive(Clone)]
+pub struct SynthCtx {
+    pub data_dir: std::path::PathBuf,
+    pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>,
+    pub events: Option<crate::events::EventBus>,
+    pub public_scheme: String,
+    pub public_host: String,
 }
 
 impl SelfImpl {
@@ -193,11 +210,13 @@ impl SelfImpl {
     /// grain) the same way the requires resolver does, so a grain can pull
     /// its platform managers through Self instead of only receiving them as
     /// pushed requires (docs/self-discovery.md, retiring the requires push).
-    /// Covers the caps SelfImpl already has the context to build — broker +
-    /// holder + the grant's own cap id. spawn/shelf/user-notify/self/
-    /// powerbox_request need supervisor context (data_dir, push, cmd_tx,
-    /// scope) this handle doesn't carry; they still arrive via requires until
-    /// that context is shared. `entry.cap_id` is the grant these anchor on.
+    /// The simple caps (delegate/saver/…) need only broker + holder + the
+    /// grant's own cap id; the HEAVY ones (spawn/shelf/user-notify/self/
+    /// powerbox_request) additionally need the supervisor context in
+    /// `self.synth` — a handle minted without a SynthCtx (tests, attenuated
+    /// re-vends) leaves them requires-only (None). `entry.cap_id` is the
+    /// grant each impl anchors on; scopes/rights come from that grant row,
+    /// exactly as the resolver reads them.
     fn vend_synth(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
         let auth = entry.cap_id.clone();
         let hook = match interface {
@@ -239,6 +258,99 @@ impl SelfImpl {
                     });
                 c.into_client_hook()
             }
+            // -- The HEAVY synths: need supervisor context (SynthCtx).
+            // Each mirrors the requires resolver's construction exactly,
+            // anchored on THIS grant's cap id and rights.
+            "spawn.v1" => {
+                let ctx = self.synth.as_ref()?;
+                let scope = super::spawner::SpawnScope::from_rights(
+                    entry.rights.iter().map(|s| s.as_str()),
+                );
+                let c: darude_wire::spawn_capnp::spawn::Client =
+                    capnp_rpc::new_client(super::spawner::SpawnImpl {
+                        db: self.db.clone(),
+                        broker: self.broker.clone(),
+                        sessions: self.sessions.clone(),
+                        starter: self.starter.clone(),
+                        data_dir: ctx.data_dir.clone(),
+                        spawner_instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                        scope,
+                        session_id: self.session_id.clone(),
+                    });
+                c.into_client_hook()
+            }
+            "user-notify.v1" => {
+                let ctx = self.synth.as_ref()?;
+                let push = std::sync::Arc::new(crate::push::PushCtx::from_parts(
+                    &ctx.data_dir,
+                    &ctx.public_scheme,
+                    &ctx.public_host,
+                ));
+                let c: darude_wire::user_notify_v1_capnp::user_notify_v1::Client =
+                    capnp_rpc::new_client(super::notify::NotifyImpl {
+                        db: self.db.clone(),
+                        broker: self.broker.clone(),
+                        instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                        push,
+                        limiter: super::notify::global_limiter(),
+                    });
+                c.into_client_hook()
+            }
+            "powerbox_request.v1" => {
+                let ctx = self.synth.as_ref()?;
+                let c: darude_wire::powerbox_request_capnp::powerbox_request::Client =
+                    capnp_rpc::new_client(super::powerbox::PowerboxRequestImpl {
+                        db: self.db.clone(),
+                        broker: self.broker.clone(),
+                        instance_id: self.subject_id.clone(),
+                        authority_cap_id: auth,
+                        events: ctx.events.clone(),
+                    });
+                c.into_client_hook()
+            }
+            "shelf.v1" => {
+                let ctx = self.synth.as_ref()?;
+                let c: darude_wire::shelf_capnp::shelf::Client =
+                    capnp_rpc::new_client(super::shelf::ShelfImpl {
+                        ctx: super::shelf::ShelfCtx {
+                            db: self.db.clone(),
+                            broker: self.broker.clone(),
+                            sessions: self.sessions.clone(),
+                            starter: self.starter.clone(),
+                            data_dir: ctx.data_dir.clone(),
+                            cmd_tx: ctx.cmd_tx.clone(),
+                            events: ctx.events.clone(),
+                            public_scheme: ctx.public_scheme.clone(),
+                            public_host: ctx.public_host.clone(),
+                        },
+                        // The shelf grant's object_id names WHOSE shelf
+                        // (the grain's owner at grant time).
+                        user_id: entry.object_id.clone(),
+                        authority_cap_id: auth,
+                        session_id: self.session_id.clone(),
+                    });
+                c.into_client_hook()
+            }
+            "self.v1" => {
+                // A Self can vend a Self: same subject, anchored on the
+                // enumerated grant and carrying ITS rights (which may be
+                // narrower than this handle's).
+                let c: self_::Client = capnp_rpc::new_client(SelfImpl {
+                    db: self.db.clone(),
+                    broker: self.broker.clone(),
+                    sessions: self.sessions.clone(),
+                    starter: self.starter.clone(),
+                    subject_id: self.subject_id.clone(),
+                    principal: self.principal.clone(),
+                    authority_cap_id: auth,
+                    session_id: self.session_id.clone(),
+                    rights: entry.rights.clone(),
+                    synth: self.synth.clone(),
+                });
+                c.into_client_hook()
+            }
             _ => return None,
         };
         Some(hook)
@@ -247,8 +359,8 @@ impl SelfImpl {
     /// Project one CapDetail into an Entry builder, vending its
     /// live-but-lazy inline cap. Shared by the slot-binding and stash
     /// halves of held(). Nothing is dialed here — the cap is a lazy
-    /// caretaker (null when the platform can't vend it through Self:
-    /// a heavy platform-synth manager still acquired via requires).
+    /// caretaker (null when this handle can't vend it through Self: a
+    /// heavy platform-synth manager on a handle without a SynthCtx).
     fn fill_entry(&self, mut ent: self_::entry::Builder<'_>, c: &darude_broker::CapDetail) {
         ent.set_label(c.label.as_deref().unwrap_or(""));
         if let Some(iface) = c.interface.as_deref() {
@@ -327,7 +439,12 @@ impl self_::Server for SelfImpl {
         // Partition: a grant whose `logical` names a DECLARED slot is that
         // slot's binding; everything else — offered tools, delegated and
         // displaced caps, saved caps, and orphaned bindings whose slot left
-        // the manifest — is the stash.
+        // the manifest — is the stash. EXCEPT platform-synthesized grants:
+        // those are slot machinery (spawn, shelf, notify, self …), visible
+        // only as slot bindings. An undeclared one never falls into the
+        // stash — consumers lower the stash into model-facing tools, and a
+        // raw platform manager must not become an LLM tool by accident.
+        // (get() by label still vends it; it's hidden, not revoked.)
         let declared = self.declared_slots();
         let mut bindings: std::collections::BTreeMap<&str, Vec<&darude_broker::CapDetail>> =
             std::collections::BTreeMap::new();
@@ -339,6 +456,8 @@ impl self_::Server for SelfImpl {
                 .filter(|l| declared.iter().any(|(name, ..)| name == l));
             match slot {
                 Some(l) => bindings.entry(l).or_default().push(c),
+                None if c.source == CapSource::Grant
+                    && c.interface.as_deref().is_some_and(super::is_platform_synth) => {}
                 None => stash.push(c),
             }
         }
@@ -388,8 +507,8 @@ impl self_::Server for SelfImpl {
         let interface = entry.interface.clone().unwrap_or_default();
         // get() is held()'s inline vend, addressed by label — a caller that
         // wants one cap without the list (schema packaged for lowering).
-        // found=false for a cap the platform can't vend through Self yet
-        // (a heavy platform-synth manager still acquired via requires).
+        // found=false for a cap this handle can't vend (a heavy
+        // platform-synth manager on a handle without a SynthCtx).
         let Some(hook) = self.vend_entry(&entry) else {
             results.get().set_found(false);
             return Promise::ok(());
@@ -645,6 +764,7 @@ mod tests {
             authority_cap_id: auth.into(),
             session_id: "test".into(),
             rights: rights.iter().map(|s| s.to_string()).collect(),
+            synth: None,
         }
     }
 
@@ -655,12 +775,11 @@ mod tests {
             // An offered tool (a leaf cap the agent would lower).
             let echo = mk(&b, "me", "toolgrain", vec!["use".into()], None, Some("echo"),
                 Some("web.fetch.v1"), Some("alice"));
-            // A heavy platform-synth grant: SelfImpl can't build spawn.v1 (needs
-            // supervisor context), so it stays requires-only — held() lists it
-            // but get() reports found=false rather than vending.
+            // Platform-synth grants (one heavy, one simple). With no manifest
+            // there's no declared slot to bind them to — and platform
+            // machinery never falls into the stash, so held() shows NEITHER.
+            // They stay reachable by label through get().
             mk(&b, "me", "me", vec![], Some("spawner"), Some("spawner"), Some("spawn.v1"), None);
-            // A simple platform-synth grant: delegate.v1 is one SelfImpl can
-            // synthesize inline from the broker + this entry's cap_id.
             mk(&b, "me", "me", vec![], Some("delegate"), Some("delegate"), Some("delegate.v1"), None);
             // A durable saved cap the principal holds.
             let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
@@ -670,8 +789,11 @@ mod tests {
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &echo));
 
             // held(): with no manifest (this subject has no instance row),
-            // there are no declared slots — EVERYTHING is stash, orphaned
-            // logical-bearing grants included.
+            // there are no declared slots — everything NON-PLATFORM is stash.
+            // The platform-synth grants (spawner, delegate) are slot machinery
+            // with no slot to live in, so they're invisible here: the stash is
+            // what consumers lower into model-facing tools, and a raw platform
+            // manager must never end up there.
             let resp = client.held_request().send().promise.await.unwrap();
             assert_eq!(
                 resp.get().unwrap().get_slots().unwrap().len(),
@@ -691,8 +813,8 @@ mod tests {
             }
             assert_eq!(by_label["echo"].0, "web.fetch.v1");
             assert_eq!(by_label["echo"].1, self_::Source::Grant);
-            assert_eq!(by_label["spawner"].0, "spawn.v1");
-            assert_eq!(by_label["delegate"].0, "delegate.v1");
+            assert!(!by_label.contains_key("spawner"), "platform-synth grants stay out of the stash");
+            assert!(!by_label.contains_key("delegate"), "platform-synth grants stay out of the stash");
             // The saved cap is labelled by its interface today.
             assert_eq!(by_label["trigger.v1"].1, self_::Source::Saved);
             // The live cap is inline for a grant — no follow-up get() needed.
@@ -702,20 +824,6 @@ mod tests {
                 .map(|e| e.has_cap())
                 .unwrap_or(false);
             assert!(echo_has_cap, "held() inlines the live cap for a grant");
-            // A simple platform-synth cap is inlined too — SelfImpl builds it.
-            let delegate_has_cap = entries
-                .iter()
-                .find(|e| e.get_label().unwrap().to_str().unwrap() == "delegate")
-                .map(|e| e.has_cap())
-                .unwrap_or(false);
-            assert!(delegate_has_cap, "held() inlines a simple platform-synth cap");
-            // A heavy platform-synth cap has no inline cap — requires-only.
-            let spawner_has_cap = entries
-                .iter()
-                .find(|e| e.get_label().unwrap().to_str().unwrap() == "spawner")
-                .map(|e| e.has_cap())
-                .unwrap_or(false);
-            assert!(!spawner_has_cap, "held() leaves a heavy synth cap requires-only");
 
             // get() vends a live cap for the offered tool (lazily — no dial).
             let mut req = client.get_request();
@@ -825,12 +933,13 @@ mod tests {
             let web = &by_name["web"];
             assert!(web.get_many());
             assert_eq!(web.get_bindings().unwrap().len(), 0, "empty slot is representable");
-            // Platform slot: bound (the platform granted it at launch), but a
-            // heavy synth cap has no inline cap — requires-delivered only.
+            // Platform slot: bound (the platform granted it at launch). This
+            // handle has no SynthCtx, so the heavy synth binding lists
+            // without an inline cap.
             let spawner = &by_name["spawner"];
             let sb = spawner.get_bindings().unwrap();
             assert_eq!(sb.len(), 1, "platform granted the spawn cap at launch");
-            assert!(!sb.get(0).has_cap(), "heavy synth binding is wired but not vendable");
+            assert!(!sb.get(0).has_cap(), "no SynthCtx -> heavy synth binding not vendable");
 
             // Stash: the offered tool only — no slot bindings leak in.
             let entries = r.get_entries().unwrap();
@@ -842,6 +951,30 @@ mod tests {
             assert!(
                 !labels.iter().any(|l| l == "llm" || l == "spawner"),
                 "slot bindings must not leak into the stash: {labels:?}"
+            );
+
+            // The SAME handle carrying a SynthCtx vends the heavy platform
+            // binding inline — the resolver's construction, through Self.
+            let mut with_synth = self_impl(&b, &chat_inst, &auth);
+            with_synth.synth = Some(SynthCtx {
+                data_dir: data_dir.clone(),
+                cmd_tx: None,
+                events: None,
+                public_scheme: "http".into(),
+                public_host: "localhost".into(),
+            });
+            let client2: self_::Client = capnp_rpc::new_client(with_synth);
+            let resp2 = client2.held_request().send().promise.await.unwrap();
+            let r2 = resp2.get().unwrap();
+            let spawner2 = r2
+                .get_slots()
+                .unwrap()
+                .iter()
+                .find(|s| s.get_name().unwrap().to_str().unwrap() == "spawner")
+                .unwrap();
+            assert!(
+                spawner2.get_bindings().unwrap().get(0).has_cap(),
+                "with a SynthCtx the heavy synth binding vends through Self"
             );
             let _ = std::fs::remove_dir_all(&tmp);
         });

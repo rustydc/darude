@@ -334,14 +334,22 @@ validate an unproven model. Sequence it so each step stands alone:
      could clobber a fresher binding (now guarded by `requires_gen`,
      last-started-wins), and the `llm_for` delegation-tag cache kept
      `withTag` children of the replaced root (now cleared on every
-     binding write). The remaining blockers before the push arm can go:
-     (a) the *heavy* platform-synth managers (spawner, notify, shelf,
-     user-notify, self, powerbox_request) still can't be built by
-     `SelfImpl` — they need supervisor context (data_dir, push,
-     cmd_tx, scope) the handle doesn't carry, so they stay requires-only;
-     (b) the *initial* binding still comes from `ctx.requires` at handshake,
-     not a pull. Until both close, `RebindRequires` stays live as the
-     fallback for the slots the pull can't yet cover.
+     binding write). Blocker (a) — the *heavy* platform-synth managers —
+     is CLOSED: the platform-channel `SelfImpl` now carries a `SynthCtx`
+     (data_dir, cmd_tx, event bus, public scheme/host), so `vend_synth`
+     builds spawn/user-notify/powerbox_request/shelf/self exactly as the
+     requires resolver does, anchored on the enumerated grant's cap id
+     with scope/rights from that grant row. Every platform-synth cap is
+     now pullable through `Self.held()`/`get()`. (A handle minted
+     WITHOUT the context — tests, attenuated re-vends — leaves them
+     requires-only, listed with no inline cap.) Guardrail landed with
+     it: platform-synth grants NEVER fall into the stash `entries` —
+     they're slot machinery, visible only as slot bindings — so a raw
+     spawn/shelf manager can't be lowered into an LLM tool by a stash
+     sweep even when its slot isn't declared. The one remaining blocker:
+     (b) the *initial* binding still comes from `ctx.requires` at
+     handshake, not a pull. Until it closes, `RebindRequires` stays
+     live as the fallback.
    - **`restored` re-vend** — **all 14 bridge grains are on the pull**
      (outline/forgejo/wave/memos/miniflux/mealie/grist/nodered/hedgedoc/
      rustpad/silverbullet/ha/github/workspace): `self.v1` gained
@@ -402,11 +410,14 @@ reach it without a big-bang substrate rewrite.
   drop, undeclared → mismatch/leave-alone) and sources leaf tools from
   `entries` (`AppCtx::lower_self_tools`, step 3). Both views vend a
   live-but-lazy cap per entry: a grant → caretaker over its provider, a
-  saved cap → caretaker over a restore-backed provider, and a *simple*
-  platform-synth cap (delegate/schedule/saver/deliver) → the same impl the
-  requires resolver builds, via `SelfImpl::vend_synth`. Heavy synth caps
-  that need supervisor context appear as bindings with no inline cap
-  (wired, requires-delivered, not vendable through Self).
+  saved cap → caretaker over a restore-backed provider, and a
+  platform-synth cap → the same impl the requires resolver builds, via
+  `SelfImpl::vend_synth` (the simple ones from broker + grant alone; the
+  heavy ones — spawn/user-notify/powerbox_request/shelf/self — from the
+  `SynthCtx` the platform-channel handle carries; a context-less handle
+  lists them as bindings with no inline cap). Platform-synth grants are
+  slot-only: they never appear in the stash `entries`, so a stash sweep
+  can't turn a platform manager into a model-facing tool.
 - `Broker::subtree_cap_ids(root)` — the rooted-subtree walk (audit scope).
 - `Broker::observer_for` / `set_observer_config`, `mint_sturdy_ref` — the
   attach machinery `Self.observe` reuses.

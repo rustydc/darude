@@ -212,6 +212,13 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             authority_cap_id: cap.id.clone(),
                             session_id: "platform-channel".to_string(),
                             rights: serde_json::from_str(&cap.rights_json).unwrap_or_default(),
+                            synth: Some(crate::rpc::self_cap::SynthCtx {
+                                data_dir: self.sup.data_dir.clone(),
+                                cmd_tx: self.sup.cmd_tx(),
+                                events: self.sup.snapshot.bus().cloned(),
+                                public_scheme: self.sup.public_scheme.clone(),
+                                public_host: self.sup.public_host.clone(),
+                            }),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,
