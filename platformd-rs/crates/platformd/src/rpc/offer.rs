@@ -69,12 +69,15 @@ pub struct OfferParams {
     /// and enforces read vs write accordingly.
     pub rights: Option<Vec<String>>,
     /// Where the cap lands on the target:
-    ///   - `Some(name)` — bind into the target's `many:` requires slot
-    ///     `name` (typed; delivered on the session handshake). Hard
-    ///     error if the slot doesn't exist, the interface doesn't
-    ///     match, or the offered rights don't cover the slot's.
+    ///   - `Some(name)` — bind into the target's requires slot `name`
+    ///     (typed; delivered on the session handshake). A `many:` slot
+    ///     accumulates bindings; a singular slot holds at most one —
+    ///     binding it REPLACES (severs) the previous binding, which is
+    ///     the runtime rewire path. Hard error if the slot doesn't
+    ///     exist, the interface doesn't match, or the offered rights
+    ///     don't cover the slot's.
     ///   - `Some("")` — force the accept_cap.v1 channel (an opaque
-    ///     tool, from an agent's view). Used by bare `offer_to:`.
+    ///     tool, from an agent's view).
     ///   - `None` — auto-route: the matching slot when exactly one
     ///     matches and the target has no accept_cap.v1; the accept
     ///     channel when nothing matches; an error naming the options
@@ -83,30 +86,35 @@ pub struct OfferParams {
     pub slot: Option<String>,
 }
 
-/// A `many:` requires slot on the offer target that the offered
-/// interface can bind into.
+/// A requires slot on the offer target that the offered interface
+/// can bind into — `many:` (0..N bindings) or singular (at most one
+/// live binding; a new bind REPLACES the old).
 struct MatchingSlot {
     logical: String,
     required_rights: Vec<String>,
+    many: bool,
 }
 
-/// The target grain's `many:` slots whose interface matches what's
-/// being offered. Rights are checked at routing time (an explicit
-/// slot pick with missing rights is a hard error, not a downgrade).
+/// The target grain's requires slots whose interface matches what's
+/// being offered — singular slots included, since every slot is wired
+/// (and rewired) at runtime; boot is not special. Platform-synthesized
+/// interfaces are excluded (the platform grants those itself). Rights
+/// are checked at routing time (an explicit slot pick with missing
+/// rights is a hard error, not a downgrade).
 fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<MatchingSlot> {
     grain
         .requires
         .iter()
         .filter_map(|(logical, req)| match req {
-            crate::manifest::Requirement::Interface {
-                interface,
-                rights,
-                many: true,
-                ..
-            } if interface == iface => Some(MatchingSlot {
-                logical: logical.clone(),
-                required_rights: rights.clone(),
-            }),
+            crate::manifest::Requirement::Interface { interface, rights, many }
+                if interface == iface && !crate::rpc::is_platform_synth(interface) =>
+            {
+                Some(MatchingSlot {
+                    logical: logical.clone(),
+                    required_rights: rights.clone(),
+                    many: *many,
+                })
+            }
             _ => None,
         })
         .collect()
@@ -134,7 +142,7 @@ fn route_offer(
         Some(name) => {
             let Some(slot) = candidates.iter().find(|s| s.logical == name) else {
                 return Err(anyhow!(
-                    "target has no `many:` requires slot `{name}` for interface {iface}"
+                    "target has no requires slot `{name}` for interface {iface}"
                 ));
             };
             if let Some(missing) = slot
@@ -271,6 +279,25 @@ pub async fn offer_cap(
     )?;
 
     if let Some(slot) = chosen_slot {
+        // Singular slot: at most one live binding — a new bind
+        // REPLACES the old, severing the previous grant on this
+        // logical (launch-time binding or earlier powerbox bind
+        // alike). This is the runtime rewire path: sever → the grain
+        // errors per-call → bind a replacement here → re-handshake
+        // below delivers it. `many:` slots accumulate instead.
+        let is_many = candidates.iter().any(|c| c.logical == slot && c.many);
+        if !is_many {
+            for row in broker
+                .list_capabilities_for_subject(&target)
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.logical.as_deref() == Some(slot.as_str()))
+            {
+                if let Err(e) = broker.sever(&row.id, "slot-rebind") {
+                    tracing::warn!(cap = %row.id, "slot rebind: sever old binding: {e}");
+                }
+            }
+        }
         // Slot binding: the broker row IS the delivery — resolve_for
         // re-reads it on every session handshake (no accept call, no
         // replay needed; revocation works the same way). The distinct
@@ -731,6 +758,7 @@ mod tests {
         MatchingSlot {
             logical: logical.into(),
             required_rights: rights.iter().map(|s| s.to_string()).collect(),
+            many: true,
         }
     }
     fn rights(rs: &[&str]) -> Vec<String> {
@@ -738,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_slots_finds_many_requires_by_interface() {
+    fn matching_slots_finds_requires_by_interface() {
         let m = crate::manifest::parse(
             r#"
 id: router
@@ -749,17 +777,23 @@ requires:
   providers: { interface: llm.chat.v1, rights: [complete], many: true }
   llm: { interface: llm.chat.v1, rights: [complete] }
   web: { interface: web.fetch.v1, many: true }
+  spawner: { interface: spawn.v1 }
 "#,
         )
         .unwrap();
         let g = m.primary_grain();
+        // Every wiring is runtime wiring: singular slots are offer
+        // destinations too (binding one replaces the old binding).
         let llm = matching_slots(g, "llm.chat.v1");
-        // Only the `many:` entry counts — the singular `llm` require
-        // is install-time wiring, not an offer destination.
-        assert_eq!(llm.len(), 1);
-        assert_eq!(llm[0].logical, "providers");
+        assert_eq!(llm.len(), 2);
+        let providers = llm.iter().find(|s| s.logical == "providers").unwrap();
+        assert!(providers.many);
+        let singular = llm.iter().find(|s| s.logical == "llm").unwrap();
+        assert!(!singular.many);
         assert_eq!(matching_slots(g, "web.fetch.v1").len(), 1);
         assert!(matching_slots(g, "wave.v1").is_empty());
+        // Platform-synthesized interfaces are never offer destinations.
+        assert!(matching_slots(g, "spawn.v1").is_empty());
     }
 
     #[test]
@@ -773,7 +807,7 @@ requires:
         assert!(r.unwrap_err().to_string().contains("complete"));
         // Unknown slot name → hard error.
         let r = route_offer(Some("nope"), &c, &rights(&["complete"]), true, "llm.chat.v1");
-        assert!(r.unwrap_err().to_string().contains("no `many:` requires slot"));
+        assert!(r.unwrap_err().to_string().contains("no requires slot"));
     }
 
     #[test]

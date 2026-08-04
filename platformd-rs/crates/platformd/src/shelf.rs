@@ -343,7 +343,6 @@ pub async fn spawn_from_package(
     // else (never the control plane, never audit).
     init_config: Option<serde_json::Value>,
 ) -> Result<Vec<crate::install::LaunchedGrain>, SpawnError> {
-    use crate::manifest::Requirement;
 
     if !may_launch_package(broker, user, package_id) {
         return Err(SpawnError { status: 403, msg: "not authorized to launch this app".into() });
@@ -374,65 +373,46 @@ pub async fn spawn_from_package(
         ));
     }
 
-    if launched.len() == 1 {
-        // Single-grain legacy path: ad-hoc requires bindings for the
-        // grain's unbound (no-from:) interface requires.
-        let only = &launched[0];
-        // Honor the caller-supplied display name. Multi-grain packages
-        // skip this — a single name across a cluster would be
-        // ambiguous. The DB write lands before the StartInstance below,
-        // so the supervisor reads the chosen name for the snapshot.
-        if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Err(e) = crate::install::rename_instance(db, &only.instance.instance_id, name) {
-                tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
-            }
+    let only = &launched[0];
+    // Honor the caller-supplied display name. The DB write lands
+    // before the StartInstance below, so the supervisor reads the
+    // chosen name for the snapshot.
+    if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = crate::install::rename_instance(db, &only.instance.instance_id, name) {
+            tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
         }
-        let grain = manifest.grain(&only.grain_id).expect("launched grain is in manifest");
-        for (logical, req) in &grain.requires {
-            // `many:` slots are legitimately empty at launch (bound
-            // later via powerbox); only singular requires must arrive
-            // bound. Platform-synthesized interfaces are granted by the
-            // platform itself at launch, never bound by the caller.
-            if let Requirement::Interface { interface, many: false, .. } = req {
-                if !crate::rpc::is_platform_synth(interface) && !bindings.contains_key(logical) {
-                    return Err(SpawnError::bad(format!(
-                        "requires.{logical} unbound; pass it in requiresBindings"
-                    )));
-                }
-            }
-        }
-        // Auth on bindings: caller must have access to every grain
-        // they bind into (owner OR share-grantee).
-        if !user.is_admin {
-            for (logical, grain_id) in bindings {
-                let has = crate::owners::check_app_access(broker, db, &user.id, grain_id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !has {
-                    return Err(SpawnError {
-                        status: 403,
-                        msg: format!("no access to grain bound at requires.{logical}"),
-                    });
-                }
-            }
-        }
-        crate::install::grant_bindings(
-            db,
-            broker,
-            &only.instance.instance_id,
-            &manifest,
-            bindings,
-            Some(&user.id),
-        )
-        .map_err(|e| SpawnError::bad(e.to_string()))?;
-    } else if !bindings.is_empty() {
-        // Multi-grain packages wire their grains via `from:`; ad-hoc
-        // bindings would be ambiguous (which grain?).
-        return Err(SpawnError::bad(
-            "this package auto-wires its grains; requiresBindings not accepted",
-        ));
     }
+    // Requires bindings are OPTIONAL launch-time sugar, never an
+    // obligation: every slot — singular or `many:` — may launch
+    // unbound and be wired (or rewired) later through the powerbox.
+    // A grain must survive an unbound slot anyway, because any
+    // binding can be severed at any moment; boot is not special.
+    //
+    // Auth on bindings: caller must have access to every grain
+    // they bind into (owner OR share-grantee).
+    if !user.is_admin {
+        for (logical, grain_id) in bindings {
+            let has = crate::owners::check_app_access(broker, db, &user.id, grain_id)
+                .ok()
+                .flatten()
+                .is_some();
+            if !has {
+                return Err(SpawnError {
+                    status: 403,
+                    msg: format!("no access to grain bound at requires.{logical}"),
+                });
+            }
+        }
+    }
+    crate::install::grant_bindings(
+        db,
+        broker,
+        &only.instance.instance_id,
+        &manifest,
+        bindings,
+        Some(&user.id),
+    )
+    .map_err(|e| SpawnError::bad(e.to_string()))?;
 
     // First-run config lands in the user-facing grain's private state
     // BEFORE its process exists, so the first boot reads it (grain

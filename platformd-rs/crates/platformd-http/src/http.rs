@@ -2085,11 +2085,13 @@ struct LaunchPayload {
     /// Display name for the new instance (defaults to the app id).
     #[serde(default)]
     name: Option<String>,
-    /// Map of logical-name → grain id for every interface-typed
-    /// `requires:` entry in the manifest. There's no platform-side
-    /// auto-binding — the caller picks each one explicitly. Missing
-    /// entries fail the launch with a message naming the unbound
-    /// logical.
+    /// OPTIONAL launch-time sugar: logical-name → grain id for any
+    /// interface-typed `requires:` entry the caller wants pre-wired.
+    /// Nothing is mandatory — every slot may launch unbound and be
+    /// wired (or rewired) later through the powerbox; a grain must
+    /// survive an unbound slot anyway since any binding can be
+    /// severed. There's no platform-side auto-binding — the caller
+    /// picks each binding explicitly.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
     /// First-run config answers (manifest `config:` → the default
@@ -2157,17 +2159,14 @@ fn launched_response(
     )
 }
 
-/// Launches every auto_start grain and enacts its `from:` sibling
-/// wiring (so a multi-grain package like chat-stack comes up as a
-/// wired cluster in one call). Single-grain packages additionally
-/// accept ad-hoc `requiresBindings` for their unbound (no-`from:`)
-/// interface requires — the basic-chat-picks-its-llm flow. The
-/// caller owns the launched grains.
+/// Launches the package's grain, applying any optional ad-hoc
+/// `requiresBindings` — the basic-chat-picks-its-llm flow. The
+/// caller owns the launched grain; unbound slots are wired later
+/// through the powerbox.
 /// Whether `user` may instantiate `package_id` (published ⇒ any real
 /// user; restricted ⇒ holds a launch grant; admins always). The gate
 /// lives at the HTTP doors only — never inside launch_auto_start_grains,
-/// which also runs cluster `from:` wiring and admin install that must
-/// not be blocked.
+/// which admin install also runs and must not be blocked.
 fn check_launch_allowed(
     state: &AppState,
     user: &darude_platformd_lib::users::UserRow,

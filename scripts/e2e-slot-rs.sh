@@ -22,6 +22,11 @@
 #     set (0 → 1 → 2 grants) — the multi-binding semantics
 #   - a chat turn routed to the slot-bound provider's model round-trips
 #     through the full chain (chat → router → fake)
+#   - SINGULAR slots are runtime-wired too (boot is not special): a
+#     chat launches with its `llm` require UNBOUND, errors cleanly on
+#     a turn, gets an llm powerbox-offered into slot `llm`, and works;
+#     a second offer into the same slot REPLACES the binding (the old
+#     grant is severed — at most one live binding on a singular slot)
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -141,5 +146,72 @@ echo "$REPLY" | grep -qE "fake-(agent|echo)" || {
   echo "FAIL: chat turn did not route to the slot-bound provider"; exit 1; }
 echo "PASS: chat → router → slot-bound provider round-trip"
 
+# --- singular slots: launch unbound, wire at runtime, rebind --------
+# Boot is not special: a chat launches with its singular `llm` require
+# UNBOUND (this used to fail the launch), errors cleanly per-turn, and
+# is wired by powerbox-offering an llm into the named slot.
+CHAT2_ID=$(launch_app "$COOKIES" "$PORT" basic-chat bare-chat) \
+  || { echo "FAIL: unbound chat launch refused"; exit 1; }
+[ -n "$CHAT2_ID" ] || { echo "FAIL: unbound chat launch"; exit 1; }
+e2e_wait_ready 5
+echo "PASS: a chat launches with its singular llm slot unbound"
+
+UNBOUND=$(api -X POST -H 'content-type: application/json' \
+  --data '{"content":"hello"}' \
+  "http://localhost:$PORT/app/$CHAT2_ID/api/conversations/c1/send" || true)
+echo "$UNBOUND" | grep -qE "fake-(agent|echo)" && {
+  echo "FAIL: unbound chat answered a turn: $UNBOUND"; exit 1; }
+echo "PASS: the unbound chat errors cleanly on a turn"
+
+chat2_llm_grants() { # live grants on the chat's singular llm slot
+  python3 - "$DATA_DIR/control.sqlite" "$CHAT2_ID" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+print(c.execute(
+    "SELECT COUNT(*) FROM capabilities WHERE subject_id=? "
+    "AND logical='llm' AND revoked_at IS NULL",
+    (sys.argv[2],)).fetchone()[0])
+EOF
+}
+
+# Wire it: offer the fake into the chat's singular `llm` slot (explicit
+# slot pick — the chat also has an accept channel, so auto-routing
+# would refuse to guess).
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$CHAT2_ID\",\"source\":\"$FAKE_ID\",\"slot\":\"llm\",\"label\":\"llm\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: singular-slot offer"; exit 1; }
+[ "$(chat2_llm_grants)" = "1" ] || { echo "FAIL: llm grants = $(chat2_llm_grants), want 1"; exit 1; }
+sleep 2
+REPLY2=$(api -X POST -H 'content-type: application/json' \
+  --data '{"content":"hello again"}' \
+  "http://localhost:$PORT/app/$CHAT2_ID/api/conversations/c1/send")
+echo "$REPLY2" | grep -qE "fake-(agent|echo)" || {
+  echo "FAIL: chat did not pick up the runtime-wired llm: $REPLY2"; exit 1; }
+echo "PASS: powerbox-wiring the singular llm slot brings the chat to life"
+
+# Rebind: a second offer into the same singular slot REPLACES the
+# binding — the old grant is severed, exactly one live binding remains.
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$CHAT2_ID\",\"source\":\"$FAKE2_ID\",\"slot\":\"llm\",\"label\":\"llm\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: singular-slot rebind offer"; exit 1; }
+[ "$(chat2_llm_grants)" = "1" ] || {
+  echo "FAIL: llm grants after rebind = $(chat2_llm_grants), want 1 (old binding severed)"; exit 1; }
+# The swap (sever → grant → re-handshake → the grain's own re-pull) is
+# eventually consistent; a turn in the window may still error. Assert
+# the chat RECOVERS promptly, not that no request ever lands in it.
+REPLY3=""
+for _ in $(seq 1 15); do
+  REPLY3=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+    --data '{"content":"once more"}' \
+    "http://localhost:$PORT/app/$CHAT2_ID/api/conversations/c1/send" || true)
+  echo "$REPLY3" | grep -qE "fake-(agent|echo)" && break
+  sleep 1
+done
+echo "$REPLY3" | grep -qE "fake-(agent|echo)" || {
+  echo "FAIL: chat did not recover after a singular-slot rebind: $REPLY3"; exit 1; }
+echo "PASS: rebinding the singular slot replaces the old binding (1 live grant)"
+
 echo
-echo "OK — typed \`many:\` requires slots pass end to end (runtime binding only)."
+echo "OK — requires slots are runtime-wired end to end (many: and singular)."

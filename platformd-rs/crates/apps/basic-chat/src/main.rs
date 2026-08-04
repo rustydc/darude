@@ -319,6 +319,14 @@ struct AppCtx {
     /// stashed tool and hands a subagent its own durable hold. The model
     /// never touches this cap directly (nor the tokens it mints).
     delegate_cap: Rc<RefCell<Option<delegate::Client>>>,
+    /// Generation counter for the requires bindings (llm/delegate).
+    /// Bumped by every writer — the session factory on a handshake
+    /// delivery, and each `refresh_requires` as it starts — so an
+    /// in-flight re-pull whose enumeration snapshot has been
+    /// superseded (a rebind landed while it awaited) DROPS its result
+    /// instead of clobbering the fresher binding. Last-started wins,
+    /// which is correct because pokes fire after commits.
+    requires_gen: Rc<std::cell::Cell<u64>>,
     /// The reflective self-discovery handle (self.v1, the `self` require).
     /// Each turn the agent enumerates its held authority through this and
     /// lowers any leaf-tool caps that aren't already in the stash — so a
@@ -680,11 +688,24 @@ impl AppCtx {
         let Some(sc) = self.self_cap.borrow().clone() else {
             return;
         };
+        // Claim a generation: any binding write that happens while our
+        // re-pull is in flight (a handshake delivery, a newer re-pull)
+        // bumps past us, and we discard our now-stale snapshot instead
+        // of clobbering the fresher binding with it.
+        let my_gen = self.requires_gen.get() + 1;
+        self.requires_gen.set(my_gen);
         if let Ok(next) = Self::cap_from_self_by_slot::<llm_chat_v1::Client>(&sc, "llm").await {
-            *self.llm.borrow_mut() = next;
+            if self.requires_gen.get() == my_gen {
+                // New root ⇒ the tagged-delegation cache (withTag
+                // children of the old root) is dead; drop it too.
+                self.tagged.borrow_mut().clear();
+                *self.llm.borrow_mut() = next;
+            }
         }
         if let Ok(next) = Self::cap_from_self_by_slot::<delegate::Client>(&sc, "delegate").await {
-            *self.delegate_cap.borrow_mut() = next;
+            if self.requires_gen.get() == my_gen {
+                *self.delegate_cap.borrow_mut() = next;
+            }
         }
     }
 
@@ -3427,6 +3448,7 @@ fn main() -> Result<()> {
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
             delegate_cap: Rc::new(RefCell::new(None)),
+            requires_gen: Rc::new(Cell::new(0)),
             self_cap: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
@@ -3451,12 +3473,24 @@ fn main() -> Result<()> {
                 let stash_for_factory = stash_for_factory.clone();
                 Box::pin(async move {
                     let mut requires = sctx.requires;
+                    // A handshake delivery supersedes any in-flight
+                    // Self.watch re-pull: bump the requires generation
+                    // so a re-pull whose snapshot predates this
+                    // handshake drops its result instead of clobbering
+                    // the fresh bindings — the stale-rebind race the
+                    // slot e2e pins.
+                    ctx_for_factory.requires_gen.set(ctx_for_factory.requires_gen.get() + 1);
                     if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
                         // Delivered on the PLATFORM CHANNEL only (user
                         // sessions carry no requires), so this single
                         // holder is written once per boot — background
                         // work attributes as the grain, the honest
-                        // actor. No more last-session-wins races.
+                        // actor. The tagged-delegation cache holds
+                        // withTag children of the PREVIOUS root — all
+                        // dead after a rebind — so drop it with the
+                        // root it derived from (re-minted per tag on
+                        // the next turn).
+                        ctx_for_factory.tagged.borrow_mut().clear();
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {

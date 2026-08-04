@@ -319,10 +319,22 @@ validate an unproven model. Sequence it so each step stands alone:
      slots reactively on a `Self.watch` fire — `llm` (a grant leaf) and
      `delegate` (a platform-synth cap, made vendable through Self via
      `SelfImpl::vend_synth`) — through the generic
-     `AppCtx::cap_from_self_by_slot`. The remaining blockers before the
-     push arm can go: (a) the *heavy* platform-synth managers (spawner,
-     notify, shelf, user-notify, self, powerbox_request) still can't be
-     built by `SelfImpl` — they need supervisor context (data_dir, push,
+     `AppCtx::cap_from_self_by_slot`. **Everything-runtime wiring landed
+     alongside:** boot-time requires are gone (launch never demands
+     bindings; `requiresBindings` is optional sugar), and SINGULAR slots
+     are powerbox-wired like `many:` ones — binding an occupied singular
+     slot REPLACES it (severs the old grant, re-handshakes), which is
+     the sever → error → rewire loop as a first-class flow
+     (`e2e-slot-rs.sh` pins launch-unbound → clean per-turn error →
+     wire → rebind-replaces). Two rebind-consistency bugs fell out and
+     are fixed in basic-chat: a stale in-flight `Self.watch` re-pull
+     could clobber a fresher binding (now guarded by `requires_gen`,
+     last-started-wins), and the `llm_for` delegation-tag cache kept
+     `withTag` children of the replaced root (now cleared on every
+     binding write). The remaining blockers before the push arm can go:
+     (a) the *heavy* platform-synth managers (spawner, notify, shelf,
+     user-notify, self, powerbox_request) still can't be built by
+     `SelfImpl` — they need supervisor context (data_dir, push,
      cmd_tx, scope) the handle doesn't carry, so they stay requires-only;
      (b) the *initial* binding still comes from `ctx.requires` at handshake,
      not a pull. Until both close, `RebindRequires` stays live as the

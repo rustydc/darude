@@ -376,6 +376,11 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
                 }
             }
+            tracing::debug!(
+                grain = %grain_id,
+                logicals = ?out.iter().map(|c| c.logical.as_str()).collect::<Vec<_>>(),
+                "requires resolver: delivering"
+            );
             Ok(out)
         })
     }
