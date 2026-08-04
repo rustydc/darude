@@ -210,10 +210,8 @@ scope: podman owns their storage.
 Opt-in, per grain, by declaring a template directory:
 
 ```yaml
-grains:
-  - id: main
-    runtime: ...
-    template: template   # path (rel. to the app dir) for the sealed state
+runtime: ...
+template: template   # path (rel. to the app dir) for the sealed state
 ```
 
 `platformd build-state-template <app-dir>` (run by `fetch.sh` at package

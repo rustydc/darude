@@ -1088,7 +1088,7 @@ async fn do_spawn(
     //    the delivery. The receiver dedups by (label, interface),
     //    so the eventual replay is harmless.
     if grants.iter().any(|g| g.slot.is_empty()) {
-        crate::rpc::offer::replay_auto_offers_for_target(
+        crate::rpc::offer::replay_powerbox_offers_for_target(
             &inst.instance_id,
             &db,
             &broker,
@@ -1179,14 +1179,17 @@ async fn do_spawn(
 mod tests {
     use super::*;
 
-    /// Stand up the chat-stack fixture (provider → enforcer → chat,
-    /// launch-wired) plus a "child" instance of the chat grain, and
-    /// return everything a mint_spawn_grant call needs. The chat
-    /// instance plays the SPAWNER; its launch-wired `llm` grant row
-    /// (rights ["complete"]) is the cap being delegated.
+    /// Stand up the chat-stack fixture — provider → enforcer → chat as
+    /// THREE single-grain packages wired at launch (grant_bindings,
+    /// the requiresBindings path) — plus a "child" instance of the
+    /// chat package, and return everything a mint_spawn_grant call
+    /// needs. The chat instance plays the SPAWNER; its launch-bound
+    /// `llm` grant row (rights ["complete"]) is the cap being
+    /// delegated.
     struct Fixture {
         db: Db,
         broker: darude_broker::Broker,
+        /// The CHAT package's manifest (the spawner's own package).
         manifest: crate::manifest::Manifest,
         provider_inst: String,
         enforcer_inst: String,
@@ -1194,67 +1197,73 @@ mod tests {
         child_inst: String,
         /// The spawner's own llm cap row (chat → enforcer, logical llm).
         chat_llm_cap: String,
+        /// The CHAT package's id (the spawn target in these tests).
         package_id: String,
     }
 
     fn fixture() -> Fixture {
         let tmp = std::env::temp_dir().join(format!("darude-spawner-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: chat-stack
-name: Chat Stack
-version: 0.0.0
-default_grain: chat
-grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-  - id: enforcer
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-    requires:
-      llm: { interface: llm.chat.v1, rights: [complete], from: provider }
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    api: subagent.v1
-    hooks: { accept_caps: true }
-    requires:
-      llm: { interface: llm.chat.v1, rights: [complete], from: enforcer }
-      spawner: { interface: spawn.v1 }
-"#,
-        )
-        .unwrap();
         let db = Db::memory().unwrap();
         let broker = darude_broker::Broker::new(db.clone()).unwrap();
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pkg = crate::install::install_app(&db, &tmp, &tmp).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let launched = rt
-            .block_on(crate::install::launch_auto_start_grains(
-                &db, &broker, &pkg, &data_dir, "owner-user",
-            ))
-            .unwrap();
-        let inst_of = |gid: &str| -> String {
-            launched.iter().find(|l| l.grain_id == gid).unwrap().instance.instance_id.clone()
+
+        // Install + launch one single-grain package; returns (pkg, inst).
+        let mk = |id: &str, yaml: &str| -> (crate::install::InstalledPackage, String) {
+            let dir = tmp.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+            let pkg = crate::install::install_app(&db, &tmp, &dir).unwrap();
+            let launched = rt
+                .block_on(crate::install::launch_auto_start_grains(
+                    &db, &broker, &pkg, &data_dir, "owner-user",
+                ))
+                .unwrap();
+            let inst = launched[0].instance.instance_id.clone();
+            (pkg, inst)
         };
-        let provider_inst = inst_of("provider");
-        let enforcer_inst = inst_of("enforcer");
-        let chat_inst = inst_of("chat");
-        // A fresh instance of the chat grain plays the spawned child.
+        let (_provider_pkg, provider_inst) = mk(
+            "provider",
+            "id: provider\nname: Provider\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n",
+        );
+        let (enforcer_pkg, enforcer_inst) = mk(
+            "enforcer",
+            "id: enforcer\nname: Enforcer\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n\
+             requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n",
+        );
+        let (chat_pkg, chat_inst) = mk(
+            "chat",
+            "id: chat\nname: Chat\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             routes: [{ path: /, type: http }]\n\
+             api: subagent.v1\n\
+             hooks: { accept_caps: true }\n\
+             requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n\
+             \x20\x20spawner: { interface: spawn.v1 }\n",
+        );
+
+        // Wire the chain the way a launch does (requiresBindings).
+        let bind = |inst: &str, m: &crate::manifest::Manifest, target: &str| {
+            let bindings: std::collections::BTreeMap<String, String> =
+                [("llm".to_string(), target.to_string())].into();
+            crate::install::grant_bindings(&db, &broker, inst, m, &bindings, None).unwrap();
+        };
+        bind(&enforcer_inst, &enforcer_pkg.manifest, &provider_inst);
+        bind(&chat_inst, &chat_pkg.manifest, &enforcer_inst);
+
+        // A fresh instance of the chat package plays the spawned child.
         let child = rt
             .block_on(crate::install::create_instance(
                 &db,
-                &pkg,
+                &chat_pkg,
                 &data_dir,
                 Some("subagent"),
-                "chat",
+                crate::manifest::DEFAULT_GRAIN_ID,
                 Some(&chat_inst),
             ))
             .unwrap();
@@ -1269,13 +1278,13 @@ grains:
         Fixture {
             db,
             broker,
-            manifest: pkg.manifest.clone(),
+            manifest: chat_pkg.manifest.clone(),
             provider_inst,
             enforcer_inst,
             chat_inst,
             child_inst: child.instance_id,
             chat_llm_cap,
-            package_id: pkg.package_id.clone(),
+            package_id: chat_pkg.package_id.clone(),
         }
     }
 
@@ -1299,7 +1308,7 @@ grains:
     }
 
     fn chat_grain(m: &crate::manifest::Manifest) -> &crate::manifest::GrainConfig {
-        m.grain("chat").unwrap()
+        m.primary_grain()
     }
 
     fn row(db: &Db, id: &str) -> (String, String, Option<String>, Option<String>, String, Option<String>) {

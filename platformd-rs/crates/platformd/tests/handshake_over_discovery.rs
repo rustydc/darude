@@ -31,45 +31,50 @@ fn handshake_requires_are_sourced_from_discovery() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let tmp = std::env::temp_dir().join(format!("darude-hod-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: hod-stack
-name: HOD
-version: 0.0.0
-default_grain: chat
-grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    requires:
-      llm: { interface: llm.chat.v1, from: provider }
-"#,
-        )
-        .unwrap();
-
         let db = Db::memory().unwrap();
         let broker = Arc::new(Broker::new(db.clone()).unwrap());
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pkg = install::install_app(&db, &tmp, &tmp).unwrap();
-        let launched =
-            install::launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner")
+        // Two single-grain packages wired at launch (grant_bindings —
+        // the requiresBindings path), the only wiring left since
+        // multi-grain packages were retired.
+        let mk = |id: &str, yaml: &str| {
+            let dir = tmp.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+            install::install_app(&db, &tmp, &dir).unwrap()
+        };
+        let provider_pkg = mk(
+            "provider",
+            "id: provider\nname: P\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n",
+        );
+        let chat_pkg = mk(
+            "chat",
+            "id: chat\nname: Chat\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             routes: [{ path: /, type: http }]\n\
+             requires:\n  llm: { interface: llm.chat.v1 }\n",
+        );
+        let provider_inst =
+            install::launch_auto_start_grains(&db, &broker, &provider_pkg, &data_dir, "owner")
                 .await
-                .unwrap();
-        let chat_inst = launched
-            .iter()
-            .find(|l| l.grain_id == "chat")
-            .unwrap()
-            .instance
-            .instance_id
-            .clone();
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+        let chat_inst =
+            install::launch_auto_start_grains(&db, &broker, &chat_pkg, &data_dir, "owner")
+                .await
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+        let bindings: std::collections::BTreeMap<String, String> =
+            [("llm".to_string(), provider_inst.clone())].into();
+        install::grant_bindings(&db, &broker, &chat_inst, &chat_pkg.manifest, &bindings, None)
+            .unwrap();
 
         let sup = Rc::new(Supervisor::new(
             db.clone(),

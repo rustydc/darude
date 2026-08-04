@@ -128,14 +128,6 @@ pub struct GrainConfig {
     /// across instances, so nothing instance-private is exposed — every
     /// data fetch the page or SW makes still rides the grain cookie.
     pub service_worker: Option<String>,
-    /// Launch-time auto-offer: the sibling grain into whose
-    /// `accept_cap.v1` (or, with `slot:`, typed `many:` requires slot)
-    /// this grain's primary interface is offered when the package
-    /// launches. Same effect as the user picking this grain as a
-    /// powerbox source and the sibling as target — but wired
-    /// automatically so a bundled agent comes up with its tools
-    /// already in hand. None = not auto-offered.
-    pub offer_to: Option<OfferTo>,
     /// A pre-sealed state-template directory (path relative to the app dir),
     /// or None. When set, instance creation clones this directory into the new
     /// grain's state dir instead of cold-booting (docs/grain-templates.md): the
@@ -163,29 +155,25 @@ pub struct GrainConfig {
 }
 
 impl Manifest {
-    /// Resolve a grain by id.
+    /// Resolve a grain by id. A package has exactly ONE grain since
+    /// multi-grain packages were retired; the Vec (and this lookup)
+    /// remain so instance rows keyed by grain_id keep resolving.
     pub fn grain(&self, grain_id: &str) -> Option<&GrainConfig> {
         self.grains.iter().find(|g| g.id == grain_id)
     }
 
-    /// The "primary" grain: the first auto_start grain, falling back
-    /// to the first grain. Used by call sites that predate multi-
-    /// grain and operate on "the app's grain" (e.g. powerbox offer
-    /// reading the app's provided interfaces).
+    /// The package's one grain. (The name predates the retirement of
+    /// multi-grain packages, when this picked the first auto_start
+    /// grain out of several.)
     pub fn primary_grain(&self) -> &GrainConfig {
-        self.grains
-            .iter()
-            .find(|g| g.auto_start)
-            .or_else(|| self.grains.first())
-            .expect("manifest always has at least one grain")
+        self.grains.first().expect("manifest always has exactly one grain")
     }
 
     pub fn auto_start_grains(&self) -> impl Iterator<Item = &GrainConfig> {
         self.grains.iter().filter(|g| g.auto_start)
     }
 
-    /// The user-facing default grain id (see the field). Always a valid
-    /// grain id — parse() validates it.
+    /// The user-facing default grain id — the one grain's id.
     pub fn default_grain_id(&self) -> &str {
         &self.default_grain
     }
@@ -317,51 +305,13 @@ pub struct Hooks {
     pub restore: bool,
 }
 
-/// `offer_to:` destination. The bare-string form (`offer_to: chat`)
-/// delivers into the sibling's `accept_cap.v1` as an OpaqueCap (a
-/// tool, from an agent's point of view). The object form
-/// (`offer_to: { grain: chat, slot: providers }`) binds into the
-/// sibling's named `many:` requires slot instead — typed, not opaque.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum OfferTo {
-    Grain(String),
-    Slotted {
-        grain: String,
-        #[serde(default)]
-        slot: Option<String>,
-    },
-}
-
-impl OfferTo {
-    pub fn grain(&self) -> &str {
-        match self {
-            OfferTo::Grain(g) => g,
-            OfferTo::Slotted { grain, .. } => grain,
-        }
-    }
-    pub fn slot(&self) -> Option<&str> {
-        match self {
-            OfferTo::Grain(_) => None,
-            OfferTo::Slotted { slot, .. } => slot.as_deref(),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum Requirement {
     Interface {
         interface: String,
         rights: Vec<String>,
-        /// Intra-package wiring: sibling grain ids whose matching
-        /// `provides` satisfy this requirement. Resolved at install
-        /// (auto_start grains) or spawn (templates) time by minting
-        /// one broker grant per sibling. Empty = unbound; the user
-        /// wires it via powerbox / admin. More than one entry needs
-        /// `many: true`.
-        from: Vec<String>,
         /// Multi-binding slot: 0..N caps of `interface` may be bound
-        /// under this logical name (install-time `from:` list, ad-hoc
+        /// under this logical name (launch-time bindings, ad-hoc
         /// bindings, or powerbox offers routed into the slot). The
         /// session handshake delivers every binding; the grain reads
         /// them with `SessionRequires::take_all`. Singular requires
@@ -414,42 +364,15 @@ struct RawManifest {
     caps: Vec<String>,
     #[serde(default)]
     ready_secs: Option<u64>,
-    grains: Option<Vec<RawGrain>>,
+    /// Retired multi-grain shapes, kept only to reject them with a
+    /// pointer at the runtime-wiring replacement instead of a silent
+    /// ignore.
     #[serde(default)]
-    default_grain: Option<String>,
+    grains: Option<serde_yaml::Value>,
+    #[serde(default)]
+    default_grain: Option<serde_yaml::Value>,
     #[serde(default)]
     config: Vec<ConfigField>,
-}
-
-#[derive(Deserialize)]
-struct RawGrain {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    auto_start: bool,
-    runtime: RuntimeSpec,
-    #[serde(default)]
-    routes: Vec<HttpRoute>,
-    #[serde(default)]
-    api: Option<String>,
-    #[serde(default)]
-    hooks: Option<Hooks>,
-    #[serde(default)]
-    provides: Option<serde_yaml::Value>,
-    #[serde(default)]
-    rights: Vec<String>,
-    hibernate: Option<HibernatePolicy>,
-    #[serde(default)]
-    service_worker: Option<String>,
-    #[serde(default)]
-    offer_to: Option<OfferTo>,
-    #[serde(default)]
-    template: Option<String>,
-    #[serde(default)]
-    caps: Vec<String>,
-    #[serde(default)]
-    ready_secs: Option<u64>,
 }
 
 /// Validate a grain's `api:` declaration (and reject the retired
@@ -503,78 +426,40 @@ pub fn parse(raw: &str) -> Result<Manifest> {
     let raw_m: RawManifest =
         serde_yaml::from_value(yaml.clone()).map_err(|e| anyhow!("manifest parse: {e}"))?;
 
-    let grains = match &raw_m.grains {
-        // Multi-grain: decode each grain's requires from the YAML
-        // by id, attach to the typed grain config.
-        Some(raw_grains) => {
-            let grains_yaml = yaml
-                .get("grains")
-                .and_then(|g| g.as_sequence())
-                .ok_or_else(|| anyhow!("manifest: grains not a sequence"))?;
-            let mut out = Vec::with_capacity(raw_grains.len());
-            for (i, rg) in raw_grains.iter().enumerate() {
-                let grain_yaml = grains_yaml
-                    .get(i)
-                    .ok_or_else(|| anyhow!("manifest: grain index {i} missing"))?;
-                let requires = decode_requires(grain_yaml.get("requires"))?;
-                let api = validate_api(&rg.id, rg.provides.as_ref(), rg.api.clone())?;
-                out.push(GrainConfig {
-                    id: rg.id.clone(),
-                    name: rg.name.clone(),
-                    auto_start: rg.auto_start,
-                    runtime: rg.runtime.clone(),
-                    routes: rg.routes.clone(),
-                    api,
-                    hooks: rg.hooks.clone().unwrap_or_default(),
-                    requires,
-                    rights: rg.rights.clone(),
-                    hibernate: rg.hibernate.clone(),
-                    service_worker: validate_service_worker(&rg.id, rg.service_worker.clone())?,
-                    offer_to: rg.offer_to.clone(),
-                    template: rg.template.clone(),
-                    caps: rg.caps.clone(),
-                    ready_secs: rg.ready_secs,
-                });
-            }
-            if out.is_empty() {
-                return Err(anyhow!("manifest: grains list is empty"));
-            }
-            // Enforce unique grain ids — the Spawn allowlist and
-            // wiring key off them.
-            for (i, g) in out.iter().enumerate() {
-                if out[..i].iter().any(|h| h.id == g.id) {
-                    return Err(anyhow!("manifest: duplicate grain id `{}`", g.id));
-                }
-            }
-            out
-        }
-        // Flat: auto-promote to a single auto_start grain.
-        None => {
-            let runtime = raw_m
-                .runtime
-                .clone()
-                .ok_or_else(|| anyhow!("manifest: flat manifest needs a `runtime`"))?;
-            let requires = decode_requires(yaml.get("requires"))?;
-            let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
-            vec![GrainConfig {
-                id: DEFAULT_GRAIN_ID.to_string(),
-                name: None,
-                auto_start: true,
-                runtime,
-                routes: raw_m.routes.clone(),
-                api,
-                hooks: raw_m.hooks.clone().unwrap_or_default(),
-                requires,
-                rights: raw_m.rights.clone(),
-                hibernate: raw_m.hibernate.clone(),
-                service_worker: validate_service_worker(DEFAULT_GRAIN_ID, raw_m.service_worker.clone())?,
-                offer_to: None,
-                template: raw_m.template.clone(),
-                caps: raw_m.caps.clone(),
-                ready_secs: raw_m.ready_secs,
-            }]
-        }
-    };
+    // Multi-grain packages are gone: a package IS one grain. Reject the
+    // retired shape with a pointer instead of silently mis-parsing.
+    // Composition happens at runtime — launch each grain's package and
+    // wire with requiresBindings / powerbox offers (the recipe pattern).
+    if raw_m.grains.is_some() || raw_m.default_grain.is_some() {
+        return Err(anyhow!(
+            "manifest: `grains:`/`default_grain:` are gone — multi-grain packages \
+             were retired. Ship one package per grain and wire them at runtime \
+             (launch `requiresBindings`, powerbox offers)"
+        ));
+    }
+
+    let runtime = raw_m
+        .runtime
+        .clone()
+        .ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
+    let requires = decode_requires(yaml.get("requires"))?;
+    let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
+    let grains = vec![GrainConfig {
+        id: DEFAULT_GRAIN_ID.to_string(),
+        name: None,
+        auto_start: true,
+        runtime,
+        routes: raw_m.routes.clone(),
+        api,
+        hooks: raw_m.hooks.clone().unwrap_or_default(),
+        requires,
+        rights: raw_m.rights.clone(),
+        hibernate: raw_m.hibernate.clone(),
+        service_worker: validate_service_worker(DEFAULT_GRAIN_ID, raw_m.service_worker.clone())?,
+        template: raw_m.template.clone(),
+        caps: raw_m.caps.clone(),
+        ready_secs: raw_m.ready_secs,
+    }];
 
     // Reject any self-declared capability outside the safe, self-service set.
     // A manifest may take the privilege-drop essentials (to run a bundled
@@ -598,26 +483,8 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         }
     }
 
-    // Resolve the user-facing default grain. Multi-grain packages MUST
-    // declare `default_grain:` (the first auto_start grain is usually a
-    // provider, the wrong thing to open); single-grain packages default
-    // to their one grain.
-    let default_grain = match (&raw_m.default_grain, grains.len()) {
-        (Some(id), _) => {
-            if !grains.iter().any(|g| &g.id == id) {
-                return Err(anyhow!("manifest: default_grain `{id}` is not a declared grain"));
-            }
-            id.clone()
-        }
-        (None, 1) => grains[0].id.clone(),
-        (None, _) => {
-            return Err(anyhow!(
-                "manifest: multi-grain package `{}` must declare `default_grain:` \
-                 (the grain the shell opens when the app is clicked)",
-                raw_m.id
-            ));
-        }
-    };
+    // The user-facing default grain is the package's one grain.
+    let default_grain = grains[0].id.clone();
 
     Ok(Manifest {
         id: raw_m.id,
@@ -678,36 +545,20 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                         .collect()
                 })
                 .unwrap_or_default();
-            // `from` accepts a bare string (the original singular
-            // shape) or a list of sibling grain ids (needs `many`).
-            let from: Vec<String> = match entry.get(Yaml::String("from".into())) {
-                Some(Yaml::String(s)) => vec![s.clone()],
-                Some(Yaml::Sequence(seq)) => seq
-                    .iter()
-                    .map(|x| {
-                        x.as_str().map(|s| s.to_string()).ok_or_else(|| {
-                            anyhow!("manifest: requires.{logical}.from entries must be strings")
-                        })
-                    })
-                    .collect::<Result<_>>()?,
-                Some(_) => {
-                    return Err(anyhow!(
-                        "manifest: requires.{logical}.from must be a grain id or a list of them"
-                    ))
-                }
-                None => Vec::new(),
-            };
+            // `from:` (install-time sibling wiring) died with
+            // multi-grain packages — bind at launch (requiresBindings)
+            // or via the powerbox instead.
+            if entry.get(Yaml::String("from".into())).is_some() {
+                return Err(anyhow!(
+                    "manifest: requires.{logical}.from is gone — install-time sibling \
+                     wiring was retired with multi-grain packages. Bind at launch \
+                     (requiresBindings) or offer via the powerbox"
+                ));
+            }
             let many = entry
                 .get(Yaml::String("many".into()))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if from.len() > 1 && !many {
-                return Err(anyhow!(
-                    "manifest: requires.{logical} has {} `from` entries but is a \
-                     single-binding require; add `many: true`",
-                    from.len()
-                ));
-            }
             // The platform-synthesized interfaces are singletons by
             // construction — a multi-binding slot of them is meaningless.
             if many
@@ -723,12 +574,7 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             }
             out.insert(
                 logical,
-                Requirement::Interface {
-                    interface: iface.clone(),
-                    rights,
-                    from,
-                    many,
-                },
+                Requirement::Interface { interface: iface.clone(), rights, many },
             );
         } else {
             return Err(anyhow!("manifest: requires.{logical} unrecognized"));
@@ -903,9 +749,8 @@ requires:
         assert!(grain_needs_rpc(g));
         assert!(!grain_egress(g));
         match g.requires.get("llm").unwrap() {
-            Requirement::Interface { interface, from, many, .. } => {
+            Requirement::Interface { interface, many, .. } => {
                 assert_eq!(interface, "llm.chat.v1");
-                assert!(from.is_empty());
                 assert!(!many);
             }
             _ => panic!("wrong kind"),
@@ -1013,91 +858,46 @@ requires:
     }
 
     #[test]
-    fn parses_multigrain_with_sibling_wiring() {
+    fn multigrain_shape_is_rejected_with_a_pointer() {
+        // The retired `grains:` list must fail loudly at the pointer,
+        // not silently mis-parse into a single-grain manifest.
         let yaml = r#"
 id: chat-stack
 name: Chat Stack
 version: 1.0.0
 default_grain: chat
 grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./provider"] }
-    api: llm.chat.v1
-  - id: enforcer
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./enforcer"] }
-    api: llm.chat.v1
-    requires:
-      llm:
-        interface: llm.chat.v1
-        from: provider
   - id: chat
     auto_start: true
     runtime: { type: image, image: darude.local/t, command: ["./chat"] }
-    routes:
-      - { path: /, type: http }
-    requires:
-      llm:
-        interface: llm.chat.v1
-        from: enforcer
 "#;
-        let m = parse(yaml).unwrap();
-        assert_eq!(m.grains.len(), 3);
-        assert_eq!(m.auto_start_grains().count(), 3);
-        let enforcer = m.grain("enforcer").unwrap();
-        match enforcer.requires.get("llm").unwrap() {
-            Requirement::Interface { from, .. } => {
-                assert_eq!(from, &["provider".to_string()]);
-            }
-            _ => panic!("wrong kind"),
-        }
-        // The chat grain is the only one with an HTTP route.
-        assert!(grain_has_http(m.grain("chat").unwrap()));
-        assert!(!grain_has_http(m.grain("provider").unwrap()));
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("multi-grain"), "got: {err}");
+        assert!(err.contains("requiresBindings"), "got: {err}");
     }
 
     #[test]
-    fn parses_many_require_with_from_list() {
+    fn from_wiring_is_rejected_with_a_pointer() {
+        // `from:` (install-time sibling wiring) died with multi-grain
+        // packages; the error names the runtime replacement.
         let yaml = r#"
-id: router
-name: Router
+id: enforcer
+name: Enforcer
 version: 0.1.0
-default_grain: router
-grains:
-  - id: a
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./a"] }
-    api: llm.chat.v1
-  - id: b
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./b"] }
-    api: llm.chat.v1
-  - id: router
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./router"] }
-    requires:
-      providers:
-        interface: llm.chat.v1
-        rights: [complete]
-        many: true
-        from: [a, b]
+runtime: { type: image, image: darude.local/t, command: ["./enforcer"] }
+requires:
+  llm:
+    interface: llm.chat.v1
+    from: provider
 "#;
-        let m = parse(yaml).unwrap();
-        match m.grain("router").unwrap().requires.get("providers").unwrap() {
-            Requirement::Interface { interface, rights, from, many } => {
-                assert_eq!(interface, "llm.chat.v1");
-                assert_eq!(rights, &["complete".to_string()]);
-                assert_eq!(from, &["a".to_string(), "b".to_string()]);
-                assert!(many);
-            }
-            _ => panic!("wrong kind"),
-        }
+        let err = parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("from is gone"), "got: {err}");
+        assert!(err.contains("powerbox"), "got: {err}");
     }
 
     #[test]
     fn many_require_unbound_parses() {
-        // An open slot: many, no from — bound at runtime via powerbox.
+        // An open slot: many, no bindings — bound at runtime via powerbox.
         let yaml = r#"
 id: router
 name: Router
@@ -1110,28 +910,11 @@ requires:
 "#;
         let m = parse(yaml).unwrap();
         match m.primary_grain().requires.get("providers").unwrap() {
-            Requirement::Interface { from, many, .. } => {
-                assert!(from.is_empty());
+            Requirement::Interface { many, .. } => {
                 assert!(many);
             }
             _ => panic!("wrong kind"),
         }
-    }
-
-    #[test]
-    fn from_list_without_many_is_rejected() {
-        let yaml = r#"
-id: router
-name: Router
-version: 0.1.0
-runtime: { type: image, image: darude.local/t, command: ["./router"] }
-requires:
-  providers:
-    interface: llm.chat.v1
-    from: [a, b]
-"#;
-        let err = parse(yaml).unwrap_err().to_string();
-        assert!(err.contains("many: true"), "got: {err}");
     }
 
     #[test]
@@ -1151,39 +934,8 @@ requires:
     }
 
     #[test]
-    fn offer_to_parses_both_forms() {
-        let yaml = r#"
-id: stack
-name: Stack
-version: 0.1.0
-default_grain: chat
-grains:
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./chat"] }
-  - id: search
-    auto_start: true
-    offer_to: chat
-    runtime: { type: image, image: darude.local/t, command: ["./search"] }
-    api: web.search.v1
-  - id: model
-    auto_start: true
-    offer_to: { grain: chat, slot: providers }
-    runtime: { type: image, image: darude.local/t, command: ["./model"] }
-    api: llm.chat.v1
-"#;
-        let m = parse(yaml).unwrap();
-        let search = m.grain("search").unwrap().offer_to.as_ref().unwrap();
-        assert_eq!(search.grain(), "chat");
-        assert_eq!(search.slot(), None);
-        let model = m.grain("model").unwrap().offer_to.as_ref().unwrap();
-        assert_eq!(model.grain(), "chat");
-        assert_eq!(model.slot(), Some("providers"));
-    }
-
-    #[test]
-    fn template_parses_flat_and_per_grain_default_none() {
-        // Flat manifest: top-level key reaches the auto-promoted grain.
+    fn template_parses() {
+        // Top-level key reaches the package's one grain.
         let flat = parse(
             r#"
 id: reader
@@ -1195,81 +947,22 @@ runtime: { type: image, image: darude.local/t, command: ["./start.sh"] }
         )
         .unwrap();
         assert_eq!(flat.primary_grain().template.as_deref(), Some("template"));
-
-        // Multi-grain: per-grain key, absent defaults to None.
-        let multi = parse(
-            r#"
-id: stack
-name: Stack
-version: 1.0.0
-default_grain: face
-grains:
-  - id: face
-    auto_start: true
-    template: template
-    runtime: { type: image, image: darude.local/t, command: ["./face"] }
-  - id: db
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./db"] }
-"#,
-        )
-        .unwrap();
-        assert_eq!(multi.grain("face").unwrap().template.as_deref(), Some("template"));
-        assert_eq!(multi.grain("db").unwrap().template, None);
     }
 
     #[test]
-    fn template_grains_are_not_auto_start() {
-        let yaml = r#"
-id: wave
-name: Wave
+    fn default_grain_is_the_one_grain() {
+        // A stray `default_grain:` key is a retired multi-grain shape.
+        let with_key = r#"
+id: solo
+name: Solo
 version: 1.0.0
-default_grain: launcher
-grains:
-  - id: launcher
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./launcher"] }
-    requires:
-      spawner: { interface: spawn.v1 }
-  - id: wave-grain
-    runtime: { type: image, image: darude.local/t, command: ["./wave-grain"] }
-    api: wave.v1
+default_grain: solo
+runtime: { type: image, image: darude.local/t, command: ["./solo"] }
 "#;
-        let m = parse(yaml).unwrap();
-        assert_eq!(m.auto_start_grains().count(), 1);
-        assert_eq!(m.primary_grain().id, "launcher");
-        assert!(!m.grain("wave-grain").unwrap().auto_start);
-        // default_grain is the declared face grain, not the (auto_start)
-        // primary one.
-        assert_eq!(m.default_grain_id(), "launcher");
-    }
+        let err = parse(with_key).unwrap_err().to_string();
+        assert!(err.contains("multi-grain"), "got: {err}");
 
-    #[test]
-    fn default_grain_rules() {
-        // Multi-grain without default_grain is rejected.
-        let multi = r#"
-id: two
-name: Two
-version: 1.0.0
-grains:
-  - id: a
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./a"] }
-  - id: b
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["./b"] }
-"#;
-        assert!(parse(multi).is_err());
-
-        // ...and rejected when it names a grain that doesn't exist.
-        let bad = multi.replace("name: Two", "name: Two\ndefault_grain: nope");
-        assert!(parse(&bad).is_err());
-
-        // ...and accepted (with the named grain) otherwise.
-        let good = multi.replace("name: Two", "name: Two\ndefault_grain: b");
-        assert_eq!(parse(&good).unwrap().default_grain_id(), "b");
-
-        // Single/flat manifest defaults to its one grain, no field needed.
+        // The default grain is always the package's one grain.
         let flat = r#"
 id: solo
 name: Solo
@@ -1314,20 +1007,17 @@ config:
 id: opencode
 name: opencode
 version: 0.1.0
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "ghcr.io/example/opencode-dev@sha256:abc123"
-      archive: "img.tar"
-      command: ["opencode", "serve", "--port", "4096"]
-      port: 4096
-    routes:
-      - { path: /, type: http }
+runtime:
+  type: image
+  image: "ghcr.io/example/opencode-dev@sha256:abc123"
+  archive: "img.tar"
+  command: ["opencode", "serve", "--port", "4096"]
+  port: 4096
+routes:
+  - { path: /, type: http }
 "#;
         let m = parse(yaml).unwrap();
-        let g = m.grain("app").unwrap();
+        let g = m.primary_grain();
         match &g.runtime {
             RuntimeSpec::Image { image, archive, command, port } => {
                 assert_eq!(image, "ghcr.io/example/opencode-dev@sha256:abc123");
@@ -1377,21 +1067,6 @@ caps: [{caps}]
         let err = parse(&with_caps("CAP_SYS_ADMIN")).unwrap_err().to_string();
         assert!(err.contains("CAP_SYS_ADMIN"), "got: {err}");
         assert!(err.contains("not"), "should explain it's not self-service: {err}");
-    }
-
-    #[test]
-    fn rejects_duplicate_grain_ids() {
-        let yaml = r#"
-id: dup
-name: Dup
-version: 1.0.0
-grains:
-  - id: a
-    runtime: { type: image, image: darude.local/t, command: ["./a"] }
-  - id: a
-    runtime: { type: image, image: darude.local/t, command: ["./a2"] }
-"#;
-        assert!(parse(yaml).is_err());
     }
 
     /// Every checked-in app manifest parses. Catches a manifest typo

@@ -961,7 +961,7 @@ impl Supervisor {
             // HTTP request or user session lands.
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
-            if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
+            if let Err(e) = crate::rpc::offer::replay_powerbox_offers_for_target(
                 &id,
                 &sup.db,
                 &sup.broker,

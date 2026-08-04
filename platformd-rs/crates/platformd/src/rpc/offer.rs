@@ -435,14 +435,16 @@ pub async fn offer_cap(
 /// Called from the supervisor's `mark_ready` so a chat-style receiver
 /// that hibernated, crashed, restarted, or just came up fresh on a
 /// platformd restart gets its in-memory cap stash repopulated without
-/// the user re-launching the package. The launch handler still fires
-/// offer_cap once at launch time to create the broker rows; this is the
-/// replay path that keeps them honoured for the rest of the cluster's
-/// lifetime.
+/// anyone re-offering by hand. offer_cap creates the broker rows when
+/// an offer first happens (powerbox or spawn-time stash grant); this
+/// is the replay path that keeps them honoured for the rest of the
+/// receiver's lifetime. (Formerly `replay_auto_offers_for_target` —
+/// named for the install-time auto-offers that died with multi-grain
+/// packages; the mechanism was always the general powerbox replay.)
 ///
 /// Receivers should dedup on `(source_instance_id, interface)` so a
 /// replay that overlaps the initial offer doesn't double-stash.
-pub async fn replay_auto_offers_for_target(
+pub async fn replay_powerbox_offers_for_target(
     target: &str,
     db: &Db,
     broker: &Arc<Broker>,

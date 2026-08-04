@@ -143,45 +143,42 @@ mod tests {
     #[test]
     fn enumerate_resolves_requires_bound_interface_from_manifest() {
         let tmp = std::env::temp_dir().join(format!("darude-disco-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: disco-stack
-name: Disco
-version: 0.0.0
-default_grain: chat
-grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    requires:
-      llm: { interface: llm.chat.v1, from: provider }
-"#,
-        )
-        .unwrap();
-
         let db = Db::memory().unwrap();
         let broker = Arc::new(Broker::new(db.clone()).unwrap());
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pkg = crate::install::install_app(&db, &tmp, &tmp).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let launched = rt
-            .block_on(crate::install::launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner"))
+        let mk = |id: &str, yaml: &str| {
+            let dir = tmp.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+            let pkg = crate::install::install_app(&db, &tmp, &dir).unwrap();
+            let launched = rt
+                .block_on(crate::install::launch_auto_start_grains(
+                    &db, &broker, &pkg, &data_dir, "owner",
+                ))
+                .unwrap();
+            (pkg, launched[0].instance.instance_id.clone())
+        };
+        let (_ppkg, provider_inst) = mk(
+            "provider",
+            "id: provider\nname: P\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n",
+        );
+        let (cpkg, chat_inst) = mk(
+            "chat",
+            "id: chat\nname: Chat\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             routes: [{ path: /, type: http }]\n\
+             requires:\n  llm: { interface: llm.chat.v1 }\n",
+        );
+        // Wire chat → provider the way a requiresBindings launch does:
+        // the minted grant carries NO interface on its row.
+        let bindings: std::collections::BTreeMap<String, String> =
+            [("llm".to_string(), provider_inst.clone())].into();
+        crate::install::grant_bindings(&db, &broker, &chat_inst, &cpkg.manifest, &bindings, None)
             .unwrap();
-        let chat_inst = launched
-            .iter()
-            .find(|l| l.grain_id == "chat")
-            .unwrap()
-            .instance
-            .instance_id
-            .clone();
 
         // The chat holds a cluster-wire `llm` grant with a NULL row interface.
         let caps = enumerate_held(&db, &broker, &chat_inst, &[]).unwrap();

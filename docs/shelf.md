@@ -29,10 +29,12 @@ their shelves materialize from caps they already hold.
 ## One spawn pipeline
 
 `shelf::spawn_from_package` is the single launch path: policy check,
-instance-per-auto_start-grain, ownership grant (owner = the calling
-user, **parented to their root cap, not to the factory** — uninstalling
-an app never reaps the grains spawned from it), `from:` cluster wiring,
-ad-hoc requires bindings, process start, launch-time auto-offers.
+instance creation, ownership grant (owner = the calling user,
+**parented to their root cap, not to the factory** — uninstalling
+an app never reaps the grains spawned from it), requires bindings
+(`requiresBindings` — the only wiring; install-time `from:` and
+launch-time auto-offers died with multi-grain packages), process
+start.
 
 Both doors call it:
 

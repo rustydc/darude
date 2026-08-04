@@ -30,9 +30,14 @@ A Spawn cap's grant row carries its scope in the same `spawn:` rights
 vocabulary as before (`SpawnScope::from_rights_json`):
 
 - **`spawn:<package_id>` — explicit.** This package, statically, no
-  further checks. The entry *is* the grant. The manifest default is
-  one explicit entry, the grain's own package (sibling-only, exactly
-  the old behavior — existing packages are unchanged).
+  further checks. The entry *is* the grant. An entry may name either
+  identity: the install-minted package ROW id (a uuid) or the
+  manifest-stable APP id (`id:` in the yaml) — a manifest-declared
+  entry like `spawn:llm-enforcer` uses the app id, since row ids are
+  per-install and unknowable statically. `spawn()`'s `packageId`
+  parameter resolves both forms the same way. The manifest default is
+  one explicit entry, the grain's own package (self-spawn only,
+  exactly the old behavior — existing packages are unchanged).
 - **`spawn:*` — derived.** Whatever the grain's **owning user** may
   currently launch. Nothing is enumerated, nothing stored: `spawn()`
   resolves the owner and asks the launch policy per call.

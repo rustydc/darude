@@ -311,7 +311,6 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         rights: vec![],
         hibernate,
         service_worker: None,
-        offer_to: None,
         template: None,
         caps: vec![],
         ready_secs: None,

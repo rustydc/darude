@@ -2036,14 +2036,15 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, from, many } => {
-                        // `from` non-null = auto-wired to sibling(s) at
-                        // launch; the shell skips prompting for these.
-                        // (Kept null-when-absent for shell compat.)
+                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many } => {
+                        // `from` is always null now — install-time
+                        // sibling wiring is gone. (Key kept for shell
+                        // compat; the shell prompts for every unbound
+                        // singular require.)
                         serde_json::json!({
                             "interface": interface,
                             "rights": rights,
-                            "from": (!from.is_empty()).then_some(from),
+                            "from": serde_json::Value::Null,
                             "many": many,
                         })
                     }

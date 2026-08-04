@@ -337,7 +337,7 @@ validate an unproven model. Sequence it so each step stands alone:
      `restored` — its `restore` hook is the separate `restorable.v1`
      rebuild path.)
    - **`accept_cap` / powerbox** — **4 provider grains** (basic-chat,
-     nodered, grist, cap-echo) + the readiness `replay_auto_offers_for_target`
+     nodered, grist, cap-echo) + the readiness `replay_powerbox_offers_for_target`
      that repopulates the stash after hibernation. Offered caps already
      appear in `held()` (they're grants with an offerer), and step 3's
      `lower_self_tools` pulls them additively; retiring needs each provider

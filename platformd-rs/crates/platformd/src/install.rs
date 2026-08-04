@@ -158,39 +158,6 @@ fn install_app_inner(
 /// manifest to instantiate; pass DEFAULT_GRAIN_ID ("main") for
 /// auto-promoted flat manifests. The instance's route_host is
 /// allocated only if that grain has an HTTP route.
-/// The grain that should *parent* `grain_id` in the app tree: the
-/// sibling that consumes it (requires it via `from:`, or is the target
-/// of its `offer_to`), else the package's default/face grain. Returns
-/// None for the default grain itself — it's the root.
-fn parent_grain_of(
-    manifest: &crate::manifest::Manifest,
-    grain_id: &str,
-    default_grain: &str,
-) -> Option<String> {
-    use crate::manifest::Requirement;
-    if grain_id == default_grain {
-        return None;
-    }
-    // A sibling whose `requires.<x>.from` names this grain consumes it.
-    for h in &manifest.grains {
-        for req in h.requires.values() {
-            if let Requirement::Interface { from, .. } = req {
-                if from.iter().any(|f| f == grain_id) {
-                    return Some(h.id.clone());
-                }
-            }
-        }
-    }
-    // Or this grain auto-offers into a sibling (`offer_to`).
-    if let Some(g) = manifest.grain(grain_id) {
-        if let Some(target) = &g.offer_to {
-            return Some(target.grain().to_string());
-        }
-    }
-    // Otherwise nest directly under the face grain.
-    Some(default_grain.to_string())
-}
-
 pub async fn create_instance(
     db: &Db,
     pkg: &InstalledPackage,
@@ -331,28 +298,19 @@ pub fn rename_instance(db: &Db, instance_id: &str, name: &str) -> Result<()> {
     })
 }
 
-/// One auto-started grain from a multi-grain package install.
+/// One auto-started grain from a package install.
 pub struct LaunchedGrain {
     pub grain_id: String,
     pub instance: InstalledInstance,
 }
 
-/// Orchestrate the auto_start grains of a freshly-installed package:
-///   1. create an instance for every `auto_start: true` grain,
-///   2. enact `from:` sibling wiring (mint broker grants between the
-///      just-created instances),
-///   3. grant sibling-scoped Spawn caps to grains that require
-///      spawn.v1.
-///
-/// Returns the launched instances; the caller starts them (the
-/// supervisor's topological_order uses the grants from step 2 to
-/// bring providers up before consumers). Template grains
-/// (auto_start: false) are NOT touched — they come alive only via
-/// the Spawn cap.
-///
-/// Single-grain (auto-promoted) packages flow through here too:
-/// one auto_start grain, no siblings, no wiring — same result as
-/// the old create_instance + start.
+/// Launch a freshly-installed package's grain: create its instance,
+/// set the owner, and grant its platform caps (spawn/shelf/powerbox/
+/// user-notify/delegate/self). Returns the launched instance; the
+/// caller starts it. There is no install-time wiring — a package IS
+/// one grain since multi-grain packages were retired, and every
+/// cross-grain edge is made at runtime (launch requiresBindings,
+/// powerbox offers).
 pub async fn launch_auto_start_grains(
     db: &Db,
     broker: &darude_broker::Broker,
@@ -360,97 +318,26 @@ pub async fn launch_auto_start_grains(
     data_dir: &Path,
     owner_id: &str,
 ) -> Result<Vec<LaunchedGrain>> {
-    use crate::manifest::Requirement;
-    use std::collections::BTreeMap;
-
-    // 1. Instance per auto_start grain. Record grain_id → instance_id
-    //    so step 2 can resolve `from:` references.
     let mut launched: Vec<LaunchedGrain> = Vec::new();
-    let mut instance_of: BTreeMap<String, String> = BTreeMap::new();
     for grain in pkg.manifest.auto_start_grains() {
         let display = crate::manifest::grain_display_name(&pkg.manifest, grain);
         let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None).await?;
         let owner_roles = crate::manifest::grain_owner_roles(grain);
         let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id, &owner_roles);
-        instance_of.insert(grain.id.clone(), inst.instance_id.clone());
         launched.push(LaunchedGrain {
             grain_id: grain.id.clone(),
             instance: inst,
         });
     }
 
-    // 1b. Parent links: each grain's parent is the sibling that
-    //     consumes it (via `from:` / `offer_to`), falling back to the
-    //     package's default grain. The default grain stays a ROOT
-    //     (parent NULL), so this launch is one tree the shell can show.
-    let default_grain = pkg.manifest.default_grain_id().to_string();
-    for grain in pkg.manifest.auto_start_grains() {
-        let Some(parent_grain) = parent_grain_of(&pkg.manifest, &grain.id, &default_grain) else {
-            continue; // the default grain — leave it a root
-        };
-        let (Some(child), Some(parent)) =
-            (instance_of.get(&grain.id), instance_of.get(&parent_grain))
-        else {
-            continue; // parent grain not instantiated (e.g. a template)
-        };
-        let child = child.clone();
-        let parent = parent.clone();
-        db.with(|c| -> Result<()> {
-            c.execute(
-                "UPDATE app_instances SET parent_id = ?1 WHERE id = ?2",
-                params![parent, child],
-            )?;
-            Ok(())
-        })?;
-    }
-
-    // 2. Sibling wiring + spawn caps. A `many:` require's `from:` list
-    //    mints one grant per sibling, all on the same logical name —
-    //    the resolver delivers every row, labeled by sibling grain id.
-    for grain in pkg.manifest.auto_start_grains() {
-        let my_instance = &instance_of[&grain.id];
-        for (logical, req) in &grain.requires {
-            let Requirement::Interface { interface, rights, from, .. } = req else {
-                continue;
-            };
-            for sibling in from {
-                let sib_instance = instance_of.get(sibling).ok_or_else(|| {
-                    anyhow!(
-                        "grain `{}` requires.{logical} from `{sibling}`, which is not an \
-                         auto_start grain in this package (templates can't satisfy \
-                         install-time wiring)",
-                        grain.id
-                    )
-                })?;
-                // Validate the sibling actually provides the interface.
-                let sib_grain = pkg
-                    .manifest
-                    .grain(sibling)
-                    .ok_or_else(|| anyhow!("no grain `{sibling}` in manifest"))?;
-                if !sib_grain.exports().iter().any(|e| e == interface) {
-                    return Err(anyhow!(
-                        "grain `{sibling}` does not export `{interface}` for `{}`.{logical}",
-                        grain.id
-                    ));
-                }
-                broker.grant_capability(&darude_broker::GrantParams {
-                    subject_id: my_instance.clone(),
-                    object_id: sib_instance.clone(),
-                    rights: rights.clone(),
-                    // Platform-wired siblings, not a user delegation —
-                    // no parent in the sever chain. Revoking is per-edge.
-                    parent_id: None,
-                    logical: Some(logical.clone()),
-                    display_tag: Some("cluster-wire".into()),
-                    offerer_username: None,
-                    // The sibling grain id labels this binding so a
-                    // `many:` consumer can tell its upstreams apart.
-                    offer_label: Some(sibling.clone()),
-                    offer_interface: None,
-                })?;
-            }
-        }
-        // Spawn caps (manifest-declared scope; sibling-only default).
+    // Platform caps for the launched grain.
+    for lg in &launched {
+        let grain = pkg
+            .manifest
+            .grain(&lg.grain_id)
+            .ok_or_else(|| anyhow!("no grain `{}` in manifest", lg.grain_id))?;
+        let my_instance = &lg.instance.instance_id;
+        // Spawn caps (manifest-declared scope; own-package default).
         grant_spawn_caps(broker, my_instance, grain, &pkg.package_id, None, None)?;
         // Shelf caps (the owner's home, chained under their root).
         grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
@@ -845,161 +732,68 @@ mod tests {
         assert_eq!(slugify_app_id(""), "app");
     }
 
-    /// Installing a multi-grain package creates one instance per
-    /// auto_start grain and enacts `from:` sibling wiring as broker
-    /// grants. Verifies the chat-stack shape: provider/enforcer/chat
-    /// all instantiated, enforcer→provider and chat→enforcer grants
-    /// minted with the right subject/object/interface.
+    /// Launch two single-grain packages and wire them the way a
+    /// requiresBindings launch does (grant_bindings — the only wiring
+    /// path left now that install-time `from:` is gone). The consumer's
+    /// `llm` require becomes a broker grant subject=consumer →
+    /// object=provider under the declared logical name.
     #[test]
-    fn launch_auto_start_wires_siblings() {
+    fn launch_and_bind_wires_the_chain() {
         let tmp = std::env::temp_dir().join(format!("darude-cluster-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: chat-stack
-name: Chat Stack
-version: 0.0.0
-default_grain: chat
-grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-  - id: enforcer
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-    requires:
-      llm: { interface: llm.chat.v1, from: provider }
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    requires:
-      llm: { interface: llm.chat.v1, from: enforcer }
-"#,
-        )
-        .unwrap();
-
-        let db = Db::memory().unwrap();
-        // owners::set_owner needs the users table to be sane; an
-        // unknown owner id is fine — set_owner just records a row.
-        let broker = darude_broker::Broker::new(db.clone()).unwrap();
-        let data_dir = tmp.join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        // workspace_root = tmp so install_app's under-workspace
-        // check passes (app dir IS the workspace root here).
-        let pkg = install_app(&db, &tmp, &tmp).unwrap();
-        assert_eq!(pkg.manifest.grains.len(), 3);
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let launched = rt
-            .block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user"))
-            .unwrap();
-        assert_eq!(launched.len(), 3, "all three auto_start grains launched");
-
-        // Map grain_id → instance_id for assertions.
-        let inst_of = |gid: &str| -> String {
-            launched
-                .iter()
-                .find(|l| l.grain_id == gid)
-                .unwrap()
-                .instance
-                .instance_id
-                .clone()
-        };
-        let provider_inst = inst_of("provider");
-        let enforcer_inst = inst_of("enforcer");
-        let chat_inst = inst_of("chat");
-
-        // enforcer→provider grant exists with logical "llm".
-        let enf_to_prov: i64 = db.with(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM capabilities
-                 WHERE subject_id = ?1 AND object_id = ?2
-                   AND logical = 'llm'
-                   AND display_tag = 'cluster-wire'",
-                rusqlite::params![enforcer_inst, provider_inst],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
-        assert_eq!(enf_to_prov, 1, "enforcer wired to provider");
-
-        // chat→enforcer grant exists.
-        let chat_to_enf: i64 = db.with(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM capabilities
-                 WHERE subject_id = ?1 AND object_id = ?2
-                   AND logical = 'llm'",
-                rusqlite::params![chat_inst, enforcer_inst],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
-        assert_eq!(chat_to_enf, 1, "chat wired to enforcer");
-
-        // No stray grant chat→provider (wiring is one hop each).
-        let chat_to_prov: i64 = db.with(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM capabilities
-                 WHERE subject_id = ?1 AND object_id = ?2",
-                rusqlite::params![chat_inst, provider_inst],
-                |r| r.get(0),
-            )
-            .unwrap()
-        });
-        assert_eq!(chat_to_prov, 0, "no direct chat→provider edge");
-    }
-
-    /// A `from:` reference to a non-auto_start (template) grain is
-    /// rejected — templates have no instance at install time, so
-    /// they can't satisfy install-time wiring.
-    #[test]
-    fn launch_rejects_from_template_sibling() {
-        let tmp = std::env::temp_dir().join(format!("darude-cluster-bad-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: bad
-name: Bad
-version: 0.0.0
-default_grain: consumer
-grains:
-  - id: consumer
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    requires:
-      llm: { interface: llm.chat.v1, from: template-provider }
-  - id: template-provider
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-"#,
-        )
-        .unwrap();
         let db = Db::memory().unwrap();
         let broker = darude_broker::Broker::new(db.clone()).unwrap();
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pkg = install_app(&db, &tmp, &tmp).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let err = match rt.block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner")) {
-            Ok(_) => panic!("from: template sibling should be rejected"),
-            Err(e) => e,
+        let mk = |id: &str, yaml: &str| {
+            let dir = tmp.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+            let pkg = install_app(&db, &tmp, &dir).unwrap();
+            let launched = rt
+                .block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user"))
+                .unwrap();
+            assert_eq!(launched.len(), 1, "a package launches its one grain");
+            (pkg, launched[0].instance.instance_id.clone())
         };
-        assert!(
-            err.to_string().contains("not an auto_start grain"),
-            "expected template-wiring rejection, got: {err}"
+        let (_ppkg, provider_inst) = mk(
+            "provider",
+            "id: provider\nname: P\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n",
         );
+        let (cpkg, consumer_inst) = mk(
+            "consumer",
+            "id: consumer\nname: C\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n",
+        );
+
+        let bindings: std::collections::BTreeMap<String, String> =
+            [("llm".to_string(), provider_inst.clone())].into();
+        grant_bindings(&db, &broker, &consumer_inst, &cpkg.manifest, &bindings, None).unwrap();
+
+        // consumer→provider grant exists with logical "llm".
+        let wired: i64 = db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM capabilities
+                 WHERE subject_id = ?1 AND object_id = ?2 AND logical = 'llm'",
+                rusqlite::params![consumer_inst, provider_inst],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(wired, 1, "consumer wired to provider");
+
+        // Binding a grain that doesn't advertise the interface refuses.
+        let bad: std::collections::BTreeMap<String, String> =
+            [("llm".to_string(), consumer_inst.clone())].into();
+        let err = grant_bindings(&db, &broker, &provider_inst, &cpkg.manifest, &bad, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("does not advertise"), "got: {err}");
     }
 
     #[test]
@@ -1020,13 +814,10 @@ grains:
 id: ext-img
 name: ext
 version: 0.0.0
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "x@sha256:abc"
-      command: ["/bin/true"]
+runtime:
+  type: image
+  image: "x@sha256:abc"
+  command: ["/bin/true"]
 "#,
         )
         .unwrap();

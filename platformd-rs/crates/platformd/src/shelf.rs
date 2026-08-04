@@ -393,11 +393,8 @@ pub async fn spawn_from_package(
             // later via powerbox); only singular requires must arrive
             // bound. Platform-synthesized interfaces are granted by the
             // platform itself at launch, never bound by the caller.
-            if let Requirement::Interface { interface, from, many: false, .. } = req {
-                if !crate::rpc::is_platform_synth(interface)
-                    && from.is_empty()
-                    && !bindings.contains_key(logical)
-                {
+            if let Requirement::Interface { interface, many: false, .. } = req {
+                if !crate::rpc::is_platform_synth(interface) && !bindings.contains_key(logical) {
                     return Err(SpawnError::bad(format!(
                         "requires.{logical} unbound; pass it in requiresBindings"
                     )));
@@ -452,59 +449,12 @@ pub async fn spawn_from_package(
         .map_err(|e| SpawnError { status: 500, msg: format!("write init.dat: {e}") })?;
     }
 
-    // Start everything (topological order via the from: grants).
+    // Start everything.
     if let Some(tx) = supervisor_tx {
         for lg in &launched {
             let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
                 lg.instance.instance_id.clone(),
             ));
-        }
-    }
-
-    // Launch-time auto-offers: any grain with `offer_to:` has its
-    // primary interface introduced into the named sibling's
-    // accept_cap.v1 (or typed many: slot), so a bundled agent comes up
-    // with its tool caps already stashed. Same machinery as the
-    // user-driven powerbox; OfferCap waits for target readiness.
-    if let Some(tx) = supervisor_tx {
-        let inst_of = |gid: &str| {
-            launched.iter().find(|l| l.grain_id == gid).map(|l| l.instance.instance_id.clone())
-        };
-        for lg in &launched {
-            let Some(grain) = manifest.grain(&lg.grain_id) else { continue };
-            let Some(offer_to) = grain.offer_to.as_ref() else { continue };
-            let target_grain = offer_to.grain();
-            let Some(target_instance) = inst_of(target_grain) else {
-                tracing::warn!(
-                    grain = %lg.grain_id, target = %target_grain,
-                    "offer_to names a grain that wasn't launched; skipping auto-offer"
-                );
-                continue;
-            };
-            let _ = tx.send(crate::state::SupervisorCmd::OfferCap {
-                target: target_instance,
-                source: lg.instance.instance_id.clone(),
-                // None → offer_cap picks the source grain's first
-                // non-acceptCap interface (the tool's interface).
-                interface: None,
-                // Object-form `offer_to: { grain, slot }` binds into
-                // the sibling's `many:` requires slot; the bare form
-                // pins the accept_cap.v1 channel (Some("") = explicit
-                // tools route).
-                slot: Some(offer_to.slot().unwrap_or("").to_string()),
-                // Label with the grain id — the provider lowers the
-                // label to the tool-name prefix.
-                label: Some(lg.grain_id.clone()),
-                // Platform-wired, like the from: cluster grants.
-                parent_id: None,
-                offerer_username: None,
-                // None → the interface's full declared rights.
-                rights: None,
-                respond: {
-                    let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
-                    tx_r
-                },
-            });
         }
     }
 
@@ -535,13 +485,10 @@ mod tests {
 id: shelf-test-app
 name: Shelf Test App
 version: 0.0.0
-grains:
-  - id: main
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    api: subagent.v1
-    hooks: { accept_caps: true }
+runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
+routes: [{ path: /, type: http }]
+api: subagent.v1
+hooks: { accept_caps: true }
 "#,
         )
         .unwrap();
