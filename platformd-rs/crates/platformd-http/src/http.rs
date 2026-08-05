@@ -1634,12 +1634,24 @@ fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant
             .unwrap_or_default()
             .into_iter()
             .map(|(cap_id, subject, rights, _)| {
+                // The subject is a user (handle share) or a grain
+                // instance (agent-leg share); render whichever it is.
                 let handle = darude_platformd_lib::users::get_user_by_id(&state.db, &subject)
                     .ok()
                     .flatten()
                     .map(|u| u.handle);
+                let instance_name: Option<String> = handle.is_none().then(|| {
+                    state.db.with(|c| {
+                        c.query_row(
+                            "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                            rusqlite::params![subject],
+                            |r| r.get::<_, String>(0),
+                        ).ok()
+                    })
+                }).flatten();
                 serde_json::json!({
-                    "capId": cap_id, "userId": subject, "handle": handle, "rights": rights,
+                    "capId": cap_id, "userId": subject, "handle": handle,
+                    "instanceName": instance_name, "rights": rights,
                 })
             })
             .collect()
@@ -1898,7 +1910,15 @@ async fn route_api_shelf_items_reorder(
 
 #[derive(serde::Deserialize)]
 struct ShelfSharePayload {
-    handle: String,
+    /// Share with a USER: their handle. Exactly one of handle /
+    /// instanceId must be set.
+    #[serde(default)]
+    handle: Option<String>,
+    /// Share with a GRAIN (the agent leg, docs/shelves.md): the target
+    /// instance id. The grant lands in that grain's Self.held() and
+    /// lowers into its tool list as a shelves.v1 cap.
+    #[serde(default, rename = "instanceId", alias = "instance_id")]
+    instance_id: Option<String>,
     /// Subset of ["view", "edit"]; capped to the granter's own rights.
     rights: Vec<String>,
 }
@@ -1915,14 +1935,28 @@ async fn route_api_shelf_share_post(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if shelves::get_shelf(&state.db, &shelf_id).ok().flatten().is_none() {
+    let Some(shelf) = shelves::get_shelf(&state.db, &shelf_id).ok().flatten() else {
         return err(StatusCode::NOT_FOUND, "no such shelf");
-    }
-    let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
-        Ok(Some(u)) => u,
-        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
     };
-    match shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights) {
+    let shared = match (&body.handle, &body.instance_id) {
+        (Some(handle), None) => {
+            let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, handle) {
+                Ok(Some(u)) => u,
+                _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+            };
+            shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights)
+        }
+        (None, Some(instance_id)) => shelves::share_shelf_with_grain(
+            &state.broker,
+            &state.db,
+            &user,
+            &shelf,
+            instance_id,
+            &body.rights,
+        ),
+        _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
+    };
+    match shared {
         Ok(cap_id) => {
             state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
             json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))

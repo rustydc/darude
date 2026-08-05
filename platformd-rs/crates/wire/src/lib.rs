@@ -225,6 +225,11 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("subagent.v1", subagent_capnp::subagent_v1::Client, SUBAGENT_SCHEMA);
         compiled!("subagent_mgr.v1", subagent_capnp::subagent_mgr::Client, SUBAGENT_SCHEMA);
         compiled!("shelf.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
+        // A NAMED shelf shared with a grain (docs/shelves.md, agent leg):
+        // same wire type as the home shelf, distinct dotted name so the
+        // grant is ordinary shareable authority — NOT platform-synth, so
+        // it flows into Self.held()'s stash and lowers as an agent tool.
+        compiled!("shelves.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
         compiled!("factory.v1", shelf_capnp::factory::Client, SHELF_SCHEMA);
         compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
         compiled!("user-notify.v1", user_notify_v1_capnp::user_notify_v1::Client, USER_NOTIFY_V1_SCHEMA);
@@ -277,6 +282,7 @@ const PLATFORM_SEEDED: &[&str] = &[
     // catalog's app-classes); their caps flow to grains as OpaqueCaps
     // (shelf entries), so the platform must name and describe them.
     "shelf.v1",
+    "shelves.v1",
     "factory.v1",
     // The consent flow's grain-side door; platform-served.
     "powerbox_request.v1",

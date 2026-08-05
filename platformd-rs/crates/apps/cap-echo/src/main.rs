@@ -146,7 +146,8 @@ impl cap_echo::Server for CapEcho {
                 // Factory entries are `f:<packageId>`; appId carries the
                 // package id either way.
                 if e.get_id()?.to_str()?.starts_with("f:") && e.get_app_id()?.to_str()? == app_id {
-                    fac = Some(e.get_cap().get_as_capability()?);
+                    // Entry.cap is an OpaqueCap; the factory client is inside.
+                    fac = Some(e.get_cap()?.get_cap().get_as_capability()?);
                     break;
                 }
             }

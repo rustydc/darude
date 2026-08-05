@@ -132,7 +132,14 @@ impl SelfImpl {
         match entry.source {
             CapSource::Saved => self.vend_saved(entry, interface),
             CapSource::Grant => {
-                if super::is_platform_synth(interface) {
+                if interface == crate::shelves::SHELVES_IFACE {
+                    // A NAMED shelf shared with this grain (docs/shelves.md,
+                    // agent leg): platform-served like a synth, but ordinary
+                    // shareable authority — deliberately NOT in
+                    // is_platform_synth, so it lands in the stash and
+                    // lowers as a tool.
+                    self.vend_named_shelf(entry)
+                } else if super::is_platform_synth(interface) {
                     // Platform-served: vend the same impl the resolver does
                     // (for the caps this handle can build); the rest stay
                     // requires-only (None).
@@ -142,6 +149,32 @@ impl SelfImpl {
                 }
             }
         }
+    }
+
+    /// Vend the shelf-scoped server for a `shelves.v1` share grant
+    /// (object = the shelf id). Needs the SynthCtx for ShelfCtx's
+    /// supervisor half — a context-less handle lists it capless.
+    fn vend_named_shelf(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+        let ctx = self.synth.as_ref()?;
+        let c: darude_wire::shelf_capnp::shelf::Client =
+            capnp_rpc::new_client(super::shelf::NamedShelfImpl {
+                ctx: super::shelf::ShelfCtx {
+                    db: self.db.clone(),
+                    broker: self.broker.clone(),
+                    sessions: self.sessions.clone(),
+                    starter: self.starter.clone(),
+                    data_dir: ctx.data_dir.clone(),
+                    cmd_tx: ctx.cmd_tx.clone(),
+                    events: ctx.events.clone(),
+                    public_scheme: ctx.public_scheme.clone(),
+                    public_host: ctx.public_host.clone(),
+                },
+                shelf_id: entry.object_id.clone(),
+                holder_instance_id: self.subject_id.clone(),
+                authority_cap_id: entry.cap_id.clone(),
+                session_id: self.session_id.clone(),
+            });
+        Some(c.into_client_hook())
     }
 
     fn vend_grant(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
@@ -974,6 +1007,124 @@ mod tests {
             assert!(
                 spawner2.get_bindings().unwrap().get(0).has_cap(),
                 "with a SynthCtx the heavy synth binding vends through Self"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    // The agent leg of named shelves (docs/shelves.md): a shelf shared
+    // WITH A GRAIN lands as a shelves.v1 grant in the grain's stash,
+    // vends through Self as a shelf-scoped cap, and list() projects the
+    // shelf's live items with live-but-lazy caps — while unsharing kills
+    // the vended surface on the next call.
+    #[test]
+    fn named_shelf_share_vends_through_self_and_lists_items() {
+        run(async {
+            let tmp = std::env::temp_dir().join(format!("darude-selfshelf-{}", uuid::Uuid::new_v4()));
+            let db = Db::memory().unwrap();
+            let b = Arc::new(Broker::new(db.clone()).unwrap());
+            let data_dir = tmp.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let alice =
+                crate::users::create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
+            let mk_pkg = |id: &str, yaml: &str| {
+                let dir = tmp.join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+                crate::install::install_app(&db, &tmp, &dir).unwrap()
+            };
+            let tool_pkg = mk_pkg(
+                "toolprov",
+                "id: toolprov\nname: Tool\nversion: '0'\n\
+                 runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 rights: [complete]\n\
+                 api: llm.chat.v1\n",
+            );
+            let agent_pkg = mk_pkg(
+                "agent",
+                "id: agent\nname: Agent\nversion: '0'\n\
+                 runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 api: subagent.v1\n",
+            );
+            let tool_inst = crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
+                .await
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+            let agent_inst = crate::install::launch_auto_start_grains(&db, &b, &agent_pkg, &data_dir, &alice.id)
+                .await
+                .unwrap()[0]
+                .instance
+                .instance_id
+                .clone();
+
+            // Alice curates a shelf and shares it with her agent grain.
+            let shelf = crate::shelves::create_shelf(&b, &db, &alice, "agent tools").unwrap();
+            crate::shelves::add_item(&b, &db, &alice, &shelf.id, &tool_inst, Some("echo tool"), None)
+                .unwrap();
+            let share_cap = crate::shelves::share_shelf_with_grain(
+                &b, &db, &alice, &shelf, &agent_inst, &["view".to_string()],
+            )
+            .unwrap();
+
+            // The agent's Self (with supervisor context): the share is a
+            // STASH entry — ordinary shareable authority, not platform
+            // plumbing — labeled by the shelf name, with an inline cap.
+            let auth = mk(&b, &agent_inst, &agent_inst, vec![], None, None, None, None);
+            let mut with_synth = self_impl(&b, &agent_inst, &auth);
+            with_synth.synth = Some(SynthCtx {
+                data_dir: data_dir.clone(),
+                cmd_tx: None,
+                events: None,
+                public_scheme: "http".into(),
+                public_host: "localhost".into(),
+            });
+            let sc: self_::Client = capnp_rpc::new_client(with_synth);
+            let resp = sc.held_request().send().promise.await.unwrap();
+            let r = resp.get().unwrap();
+            let entries = r.get_entries().unwrap();
+            let shelf_entry = entries
+                .iter()
+                .find(|e| e.get_label().unwrap().to_str().unwrap() == "agent tools")
+                .expect("the shelf share is a stash entry");
+            assert_eq!(
+                shelf_entry.get_interface().unwrap().to_str().unwrap(),
+                "shelves.v1",
+                "granted at the shareable name, not the platform-synth one"
+            );
+            assert!(shelf_entry.has_cap(), "the shelf cap vends inline");
+
+            // Round-trip: list() through the vended cap projects the item
+            // with a live-but-lazy cap onto the tool grain.
+            let shelf_cap = shelf_entry
+                .get_cap()
+                .get_as_capability::<darude_wire::shelf_capnp::shelf::Client>()
+                .unwrap();
+            let list = shelf_cap.list_request().send().promise.await.unwrap();
+            let lr = list.get().unwrap();
+            let items = lr.get_entries().unwrap();
+            assert_eq!(items.len(), 1, "one live item");
+            let item = items.get(0);
+            assert_eq!(item.get_label().unwrap().to_str().unwrap(), "echo tool");
+            assert_eq!(item.get_app_id().unwrap().to_str().unwrap(), tool_pkg.package_id);
+            assert!(item.has_cap(), "the item vends a live-but-lazy grain cap");
+
+            // view-only: mutation is refused.
+            let mut rreq = shelf_cap.remove_request();
+            rreq.get().set_entry_id("whatever");
+            let refused = rreq.send().promise.await;
+            assert!(
+                refused.err().map(|e| e.to_string().contains("edit")).unwrap_or(false),
+                "a view-only share must not edit"
+            );
+
+            // Unshare: the vended shelf surface dies on the next call.
+            b.sever(&share_cap, "test unshare").unwrap();
+            let dead = shelf_cap.list_request().send().promise.await;
+            assert!(
+                dead.err().map(|e| e.to_string().contains("revoked")).unwrap_or(false),
+                "unsharing the shelf kills the vended cap"
             );
             let _ = std::fs::remove_dir_all(&tmp);
         });

@@ -200,5 +200,67 @@ assert any(e['refId'] == '$CHAT_ID' for e in sh['entries']), 'owner lost her own
 "
 echo "PASS: sever removed the entry from bob's shelf; alice's untouched"
 
+# --- 8. named shelf shared WITH A GRAIN (the agent leg) ---------------
+# Alice curates a named shelf, puts cap-echo on it, and shares the
+# shelf with her CHAT grain: the shelves.v1 grant lands in the chat's
+# Self.held() stash, lowers into the model's tool list (handle from the
+# shelf name), and list() through the lowered tool projects the item.
+# Revoking the share removes the tool again — the stash is a live
+# projection of held authority.
+NSHELF=$(api -X POST -H 'content-type: application/json' \
+  --data '{"name":"toolbox"}' "http://localhost:$PORT/api/shelves" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+[ -n "$NSHELF" ] || { echo "FAIL: create named shelf"; exit 1; }
+api -X POST -H 'content-type: application/json' \
+  --data "{\"instanceId\":\"$ECHO_ID\",\"label\":\"echo tool\"}" \
+  "http://localhost:$PORT/api/shelves/$NSHELF/items" > /dev/null
+SHARE_CAP=$(api -X POST -H 'content-type: application/json' \
+  --data "{\"instanceId\":\"$CHAT_ID\",\"rights\":[\"view\"]}" \
+  "http://localhost:$PORT/api/shelves/$NSHELF/share" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['capabilityId'])")
+[ -n "$SHARE_CAP" ] || { echo "FAIL: share shelf with the chat grain"; exit 1; }
+
+# The chat's Self.watch fires on the grant; its stash re-syncs and the
+# toolbox tool appears in /api/tools.
+GOT=0
+for _ in $(seq 1 30); do
+  TOOLS=$(api "http://localhost:$PORT/app/$CHAT_ID/api/tools" || true)
+  if echo "$TOOLS" | grep -q "toolbox"; then GOT=1; break; fi
+  sleep 1
+done
+[ "$GOT" = "1" ] || { echo "FAIL: shelf tool never reached the chat's stash: $TOOLS"; tail -30 "$LOG"; exit 1; }
+echo "PASS: shelf share landed in the agent's tool list (pull via Self)"
+echo "chat tools: $TOOLS"
+
+# Drive a fake-agent turn that CALLS the lowered tool: toolbox_list
+# projects the shelf's items — the item label rides back in the reply.
+# (expand first: with many tools the loop parks defs behind expand();
+# when eager, the expand call reports idempotently and list still runs.)
+REPLY=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data '{"content":"walk the shelf\n!tool expand {\"handle\":\"toolbox\"}\n!tool toolbox_list {}"}' \
+  "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+echo "$REPLY" | grep -q "echo tool" \
+  || { echo "FAIL: toolbox_list did not project the item; got $REPLY"; tail -30 "$LOG"; exit 1; }
+echo "PASS: the model listed the shelf through the lowered tool (item label came back)"
+
+# A view-only share must refuse mutation through the same tool.
+REPLY=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data '{"content":"try removing\n!tool toolbox_remove {\"entryId\":\"nope\"}"}' \
+  "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+echo "$REPLY" | grep -qi "edit" \
+  || { echo "FAIL: view-only share should refuse remove; got $REPLY"; exit 1; }
+echo "PASS: a view-only shelf share refuses mutation from the agent"
+
+# Revoke the share: the tool disappears from the stash projection.
+api -X DELETE "http://localhost:$PORT/api/shelves/$NSHELF/shares/$SHARE_CAP" > /dev/null
+GONE=0
+for _ in $(seq 1 30); do
+  TOOLS=$(api "http://localhost:$PORT/app/$CHAT_ID/api/tools" || true)
+  if ! echo "$TOOLS" | grep -q "toolbox"; then GONE=1; break; fi
+  sleep 1
+done
+[ "$GONE" = "1" ] || { echo "FAIL: revoked shelf share still in the tool list: $TOOLS"; exit 1; }
+echo "PASS: revoking the shelf share removed the agent's tool"
+
 echo
 echo "ALL PASS: shelf/factory e2e"

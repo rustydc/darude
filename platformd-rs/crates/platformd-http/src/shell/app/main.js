@@ -544,6 +544,7 @@ function App() {
     />
     <${ShelfDialog}
       shelf=${namedShelves.find((s) => s.id === shelfManage) || null}
+      grains=${grains}
       onClose=${() => {
         setPaused(false);
         setShelfManage(null);
@@ -873,10 +874,12 @@ function ShelfSection({ shelf, grains, currentId, onOpen, onCtx, onManage }) {
 // items (edit), share by handle (view/edit), revoke shares (owner),
 // delete (owner). The share form is loud about what edit means —
 // adding a grain to a shared shelf grants it to every holder.
-function ShelfDialog({ shelf, onClose, onChanged }) {
+function ShelfDialog({ shelf, grains, onClose, onChanged }) {
   const ref = useRef(null);
   const [shareHandle, setShareHandle] = useState("");
   const [shareEdit, setShareEdit] = useState(false);
+  const [shareGrain, setShareGrain] = useState("");
+  const [grainEdit, setGrainEdit] = useState(false);
   const [msg, setMsg] = useState("");
   useEffect(() => {
     const d = ref.current;
@@ -884,6 +887,8 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
     if (shelf && !d.open) {
       setShareHandle("");
       setShareEdit(false);
+      setShareGrain("");
+      setGrainEdit(false);
       setMsg("");
       d.showModal();
     } else if (!shelf && d.open) {
@@ -953,8 +958,33 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
       setShareEdit(false);
     }
   }
+  async function shareWithGrain() {
+    if (!shareGrain) return;
+    const g = (grains || []).find((x) => x.id === shareGrain);
+    const rights = grainEdit ? ["view", "edit"] : ["view"];
+    if (
+      !confirm(
+        `Share "${shelf.name}" with the grain "${(g && g.name) || shareGrain}"? ` +
+          `Its agent can then open every grain on this shelf` +
+          (grainEdit ? `, and add grains — which shares them with everyone on the shelf` : ``) +
+          `.`,
+      )
+    )
+      return;
+    if (
+      await run(
+        post(`/api/shelves/${shelf.id}/share`, { instanceId: shareGrain, rights }),
+        "share failed",
+      )
+    ) {
+      setMsg(`shared with ${(g && g.name) || shareGrain}`);
+      setShareGrain("");
+      setGrainEdit(false);
+    }
+  }
   async function revoke(s) {
-    if (!confirm(`Revoke @${s.handle || s.userId}'s access to this shelf?`)) return;
+    const who = s.handle ? `@${s.handle}` : `grain "${s.instanceName || s.userId}"`;
+    if (!confirm(`Revoke ${who}'s access to this shelf?`)) return;
     await run(del(`/api/shelves/${shelf.id}/shares/${s.capId}`), "revoke failed");
   }
 
@@ -996,7 +1026,9 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
                   ? html`<ul class="shelf-dlg-items">
                       ${shelf.shares.map(
                         (s) => html`<li key=${s.capId}>
-                          <span class="shelf-dlg-label">@${s.handle || s.userId}</span>
+                          <span class="shelf-dlg-label">
+                            ${s.handle ? `@${s.handle}` : `⚙ ${s.instanceName || s.userId}`}
+                          </span>
                           <span class="status">${(s.rights || []).join(", ")}</span>
                           <button class="shelf-inline danger" onClick=${() => revoke(s)}>revoke</button>
                         </li>`,
@@ -1018,6 +1050,23 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
                     can edit
                   </label>
                   <button class="primary" onClick=${share}>share</button>
+                </div>
+                <div class="row">
+                  <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
+                    <option value="">share with a grain (its agent)…</option>
+                    ${(grains || [])
+                      .filter((g) => !g.deleted)
+                      .map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+                  </select>
+                  <label class="shelf-editcb">
+                    <input
+                      type="checkbox"
+                      checked=${grainEdit}
+                      onChange=${(e) => setGrainEdit(e.target.checked)}
+                    />
+                    can edit
+                  </label>
+                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>share</button>
                 </div>
                 ${msg ? html`<p class="status">${msg}</p>` : null}
               `

@@ -21,14 +21,21 @@ using Intro = import "introspectable.capnp";
 
 interface Shelf extends(Intro.Introspectable) {
   list    @0 () -> (entries :List(Entry));
-  add     @1 (cap :Capability, label :Text) -> (entry :Entry);
+  # `cap` rides as an OpaqueCap for the same lowering reason: the agent
+  # tool layer synthesizes it from a cap-ref string.
+  add     @1 (cap :Intro.OpaqueCap, label :Text) -> (entry :Entry);
   remove  @2 (entryId :Text) -> ();
   reorder @3 (entryIds :List(Text)) -> ();
 
   struct Entry {
     id          @0 :Text;
     label       @1 :Text;
-    cap         @2 :Capability;   # could be Factory, an instance grain, another Shelf
+    # The entry's cap as an OpaqueCap (could be a Factory, an instance
+    # grain, another Shelf) — carrier + interfaceId + schema, so the
+    # agent tool layer lowers list() and registers the returned caps as
+    # callable cap-refs (a bare Capability is AnyPointer to the
+    # introspector and would make list() unlowerable).
+    cap         @2 :Intro.OpaqueCap;
     interfaceId @3 :UInt64;       # what the cap is, for the UI/agent to dispatch on
     # Frontend hints baked in at add() time (NOT used by agents, which go
     # through the registry instead).
