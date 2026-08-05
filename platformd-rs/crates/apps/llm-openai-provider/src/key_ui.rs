@@ -77,7 +77,7 @@ pub fn load_persisted_model(state_dir: &Path) -> Option<String> {
     }
 }
 
-/// First-run seed from `init.dat` (Factory.spawn's initialConfig, JSON).
+/// First-run seed from `init.dat` (spawn.v1 `params`, JSON — a spawning grain's seed).
 /// When the launcher supplied a `key` (and optionally `model`) at
 /// launch and no key file exists yet, promote them into the canonical
 /// grain-private files — so the web UI stays the durable store and the

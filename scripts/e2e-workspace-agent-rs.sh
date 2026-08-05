@@ -187,9 +187,9 @@ except Exception:
 
 FORGE_ID=$(install_app apps/forgejo)
 [ -n "$FORGE_ID" ] || { echo "FAIL: forgejo install"; exit 1; }
-WS1_ID=$(install_app apps/workspace workspace)
+WS1_ID=$(install_app apps/workspace)
 [ -n "$WS1_ID" ] || { echo "FAIL: workspace install"; exit 1; }
-wait_ready 3 180   # forgejo + workspace + monitor
+wait_ready 2 180   # forgejo + workspace
 echo "PASS: forgejo ($FORGE_ID) + workspace ($WS1_ID) ready under gVisor"
 
 CODER_ID=$(curl -sf -b "$COOK" -X POST -H 'content-type: application/json' \
@@ -275,7 +275,7 @@ else:
     print(d['instanceId'])
 ")
 [ -n "$WS2_ID" ] || { echo "FAIL: reviewer workspace launch"; exit 1; }
-wait_ready 5 180
+wait_ready 3 180   # + the reviewer's workspace
 echo "PASS: reviewer workspace ready ($WS2_ID)"
 
 REVIEWER_ID=$(curl -sf -b "$COOK" -X POST -H 'content-type: application/json' \

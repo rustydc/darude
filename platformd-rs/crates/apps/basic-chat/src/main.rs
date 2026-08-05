@@ -41,7 +41,9 @@ use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
-use darude_runtime::{accept_cap, llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_runtime::{llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_wire::delegate_v1_capnp::delegate;
+use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
@@ -82,6 +84,11 @@ struct StashedCap {
     iface_id: u64,
     label: String,
     schema: Vec<u8>,
+    /// True for an entry sourced from `Self.held()` (the pull-primary
+    /// stash sync replaces these wholesale on every sync); false for a
+    /// platform-pushed entry (the `notify` require tool) and per-turn
+    /// synthesized tools, which the sync leaves alone.
+    pulled: bool,
 }
 
 /// One binary attachment on a user message: an image or a PDF the
@@ -217,6 +224,13 @@ struct Step {
     input_tokens: u32,
     #[serde(rename = "outputTokens")]
     output_tokens: u32,
+    /// Prompt-cache accounting on modelTurn steps, vendor-normalized:
+    /// the portions of inputTokens served from / newly written to the
+    /// cache (0 when unreported).
+    #[serde(rename = "cacheReadTokens", default)]
+    cache_read_tokens: u32,
+    #[serde(rename = "cacheWriteTokens", default)]
+    cache_write_tokens: u32,
     /// Binary payloads a tool result carried (base64, like message
     /// attachments) — what the model saw, rendered in the tool badge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +249,13 @@ struct Conversation {
     // serialized conversation to avoid two sources of truth.
     #[serde(skip)]
     summary: Option<SummaryState>,
+    /// Tool handles the model expanded (via the agent loop's `expand`
+    /// tool) in this conversation, accumulated from step traces and
+    /// replayed as `AgentRequest.expandedHandles` on every later turn —
+    /// so tool sets stay expanded for the conversation's lifetime and
+    /// the provider-rendered tool context stays stable for caching.
+    #[serde(skip)]
+    expanded: Vec<String>,
 }
 
 /// The grain-wide shared conversation space. basic-chat is multi-user:
@@ -258,6 +279,7 @@ impl RoomState {
             messages: vec![],
             created_at: now_millis(),
             summary: None,
+            expanded: vec![],
         }
     }
 }
@@ -312,6 +334,25 @@ struct AppCtx {
     /// declares one. Held for the subagent manager tool — the model
     /// never touches it directly.
     spawner: Rc<RefCell<Option<spawn::Client>>>,
+    /// The platform's delegate.v1 cap (the `delegate` require) — held
+    /// for the subagent manager's `delegate` tool, which save()s a
+    /// stashed tool and hands a subagent its own durable hold. The model
+    /// never touches this cap directly (nor the tokens it mints).
+    delegate_cap: Rc<RefCell<Option<delegate::Client>>>,
+    /// Generation counter for the requires bindings (llm/delegate).
+    /// Bumped by every writer — the session factory on a handshake
+    /// delivery, and each `refresh_requires` as it starts — so an
+    /// in-flight re-pull whose enumeration snapshot has been
+    /// superseded (a rebind landed while it awaited) DROPS its result
+    /// instead of clobbering the fresher binding. Last-started wins,
+    /// which is correct because pokes fire after commits.
+    requires_gen: Rc<std::cell::Cell<u64>>,
+    /// The reflective self-discovery handle (self.v1, the `self` require).
+    /// Each turn the agent enumerates its held authority through this and
+    /// lowers any leaf-tool caps that aren't already in the stash — so a
+    /// cap it holds but that never rode the powerbox (e.g. one delegated to
+    /// it) still becomes a usable tool (docs/self-discovery.md, step 3).
+    self_cap: Rc<RefCell<Option<self_::Client>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
     /// attention channel to the grain owner's devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
@@ -571,6 +612,53 @@ impl AppCtx {
         if let Err(e) = self.store.insert_steps(ROOM_KEY, &conv_id, message_idx, steps) {
             tracing::warn!("chat store: insert_steps failed: {e}");
         }
+        self.note_expanded(idx, steps);
+    }
+
+    /// Harvest successful `expand` calls from a turn's step trace into
+    /// the conversation's expanded-handle set (deduped, persisted), so
+    /// the next turn's AgentRequest pre-expands them and the tool set
+    /// never re-collapses behind `expand`.
+    fn note_expanded(&self, idx: usize, steps: &[Step]) {
+        let mut fresh: Vec<String> = Vec::new();
+        for s in steps {
+            if s.kind != "toolResult" || s.tool_name != "expand" {
+                continue;
+            }
+            // Only a successful expansion counts; the result JSON is
+            // {"expanded": "<handle>", ...} on success.
+            let Ok(result) = serde_json::from_str::<serde_json::Value>(&s.content) else {
+                continue;
+            };
+            if let Some(h) = result.get("expanded").and_then(serde_json::Value::as_str) {
+                fresh.push(h.to_string());
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let update = {
+            let mut room = self.room.borrow_mut();
+            let conv = &mut room.conversations[idx];
+            let mut changed = false;
+            for h in fresh {
+                if !conv.expanded.contains(&h) {
+                    conv.expanded.push(h);
+                    changed = true;
+                }
+            }
+            changed.then(|| (conv.id.clone(), conv.expanded.clone()))
+        };
+        if let Some((conv_id, expanded)) = update {
+            if let Err(e) = self.store.update_expanded(ROOM_KEY, &conv_id, &expanded) {
+                tracing::warn!("chat store: update_expanded failed: {e}");
+            }
+        }
+    }
+
+    /// The conversation's expanded-handle set, for AgentRequest.
+    fn expanded_handles(&self, idx: usize) -> Vec<String> {
+        self.room.borrow().conversations[idx].expanded.clone()
     }
 
     /// Persist an agent turn's prompt snapshot (see `context_snapshot`),
@@ -603,6 +691,7 @@ impl AppCtx {
             iface_id,
             label: "self_notify".into(),
             schema: schema.to_vec(),
+            pulled: false,
         }
     }
 
@@ -628,7 +717,209 @@ impl AppCtx {
             iface_id,
             label: "subagent".into(),
             schema: schema.to_vec(),
+            pulled: false,
         })
+    }
+
+    /// Source extra tools from the reflective Self handle (self.v1),
+    /// migration step 3: "enumerate Self, lower." Each turn we walk the
+    /// agent's *held* authority and lower any LEAF-tool cap that isn't
+    /// already a stash tool — so a cap the agent holds but that never rode
+    /// the powerbox (e.g. one delegated to it) still becomes callable. This
+    /// is additive and deduped: the stash stays the primary source; Self
+    /// only fills the gap. Best-effort — a discovery hiccup drops the extra
+    /// tools for a turn, it never fails the turn (the stash still stands).
+    ///
+    /// Bounded to what get() can vend today: live GRANT leaves (a saved
+    /// cap re-vends as a trigger wrapper, not its own interface; the llm
+    /// backend + the platform managers are infrastructure, not tools).
+    async fn tools_from_self(&self) -> Vec<StashedCap> {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return Vec::new();
+        };
+        let stashed: std::collections::HashSet<String> =
+            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
+        Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// Rebuild the PULLED portion of the tool stash from `Self.held()` —
+    /// the pull-primary stash (docs/self-discovery.md step 5, retiring
+    /// the accept_cap push). Offered/delegated caps become tools when
+    /// they appear in the walk and DISAPPEAR when severed — the stash is
+    /// a projection of held authority, not an append-only inbox.
+    /// Platform-pushed entries (`pulled: false` — the notify tool) are
+    /// left alone. Broadcasts the tools SSE event when the set changed.
+    /// Best-effort: a discovery hiccup keeps the current stash.
+    async fn sync_stash_from_self(&self) {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return;
+        };
+        // Dedup pulled entries against the platform-pushed labels so a
+        // held grant can't shadow e.g. the notify tool.
+        let kept: std::collections::HashSet<String> = self
+            .stash
+            .borrow()
+            .iter()
+            .filter(|s| !s.pulled)
+            .map(|s| s.label.clone())
+            .collect();
+        let fresh = Self::lower_self_tools(&sc, &kept).await;
+        let changed = {
+            let mut stash = self.stash.borrow_mut();
+            let before: Vec<(String, u64)> = stash
+                .iter()
+                .filter(|s| s.pulled)
+                .map(|s| (s.label.clone(), s.iface_id))
+                .collect();
+            let after: Vec<(String, u64)> =
+                fresh.iter().map(|s| (s.label.clone(), s.iface_id)).collect();
+            stash.retain(|s| !s.pulled);
+            stash.extend(fresh);
+            before != after
+        };
+        if changed {
+            let tools = stash_tools_json(&self.stash);
+            broadcast_all(&self.subscribers, "tools", &tools.to_string());
+        }
+    }
+
+    /// Re-pull the grain's requires bindings from Self and update the live
+    /// caps (migration step 5, RebindRequires — docs/self-discovery.md).
+    /// Fired on a `Self.watch` authority-change poke, so a severed/rebound
+    /// binding is picked up reactively instead of only via the platform's
+    /// evict + re-handshake (which stays live as the fallback). Each slot
+    /// re-pulls independently: `Ok(None)` (positively severed) CLEARS the
+    /// binding, `Err(())` (a transient discovery hiccup) leaves it untouched.
+    /// Covers every requires slot Self can vend today — `llm` (a grant leaf)
+    /// and `delegate` (a platform-synth cap, now vendable through Self); the
+    /// heavy managers (spawner, notify) stay requires-only until Self can
+    /// build them, so they still ride the push.
+    async fn refresh_requires(&self) {
+        let Some(sc) = self.self_cap.borrow().clone() else {
+            return;
+        };
+        // Claim a generation: any binding write that happens while our
+        // re-pull is in flight (a handshake delivery, a newer re-pull)
+        // bumps past us, and we discard our now-stale snapshot instead
+        // of clobbering the fresher binding with it.
+        let my_gen = self.requires_gen.get() + 1;
+        self.requires_gen.set(my_gen);
+        if let Ok(next) = Self::cap_from_self_by_slot::<llm_chat_v1::Client>(&sc, "llm").await {
+            if self.requires_gen.get() == my_gen {
+                // New root ⇒ the tagged-delegation cache (withTag
+                // children of the old root) is dead; drop it too.
+                self.tagged.borrow_mut().clear();
+                *self.llm.borrow_mut() = next;
+            }
+        }
+        if let Ok(next) = Self::cap_from_self_by_slot::<delegate::Client>(&sc, "delegate").await {
+            if self.requires_gen.get() == my_gen {
+                *self.delegate_cap.borrow_mut() = next;
+            }
+        }
+    }
+
+    /// Pull a requires binding out of Self's SLOTS view. `Ok(Some)` =
+    /// refreshed cap; `Ok(None)` = the slot is declared but EMPTY (the
+    /// binding was severed/unbound — drop ours) or wired-but-unvendable;
+    /// `Err(())` = a transient discovery failure OR the slot isn't
+    /// declared at all (a manifest/protocol mismatch — not a sever, so
+    /// leave the current binding untouched). Generic over the wire
+    /// interface so one walk serves any slot; an associated fn so it's
+    /// testable against a stub Self.
+    async fn cap_from_self_by_slot<T: FromClientHook>(
+        sc: &self_::Client,
+        slot: &str,
+    ) -> Result<Option<T>, ()> {
+        // held() inlines the live cap per binding, so one round trip.
+        // get_as_capability owns the hook (add_ref), so the returned
+        // Client outlives the response reader.
+        let resp = sc.held_request().send().promise.await.map_err(|_| ())?;
+        let slots = resp.get().map_err(|_| ())?.get_slots().map_err(|_| ())?;
+        for s in slots.iter() {
+            let name = s.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if name == slot {
+                let bindings = s.get_bindings().map_err(|_| ())?;
+                if bindings.is_empty() {
+                    return Ok(None); // declared but unbound — severed/rewired away
+                }
+                let e = bindings.get(0);
+                if !e.has_cap() {
+                    return Ok(None); // wired but not vendable through Self
+                }
+                let cap: T = e.get_cap().get_as_capability().map_err(|_| ())?;
+                return Ok(Some(cap));
+            }
+        }
+        Err(()) // slot not declared — a mismatch, not a sever; change nothing
+    }
+
+    /// "Enumerate Self, lower" (docs/self-discovery.md step 3): walk
+    /// `sc.held()` and vend + lower each leaf-tool grant not already in
+    /// `stashed`. An associated fn (no `&self`) so it's testable against a
+    /// stub Self without a full AppCtx. Best-effort.
+    async fn lower_self_tools(
+        sc: &self_::Client,
+        stashed: &std::collections::HashSet<String>,
+    ) -> Vec<StashedCap> {
+        // One pass: held() now inlines the live cap per entry, so there's no
+        // follow-up get() — and no await inside the loop, so the response
+        // reader can stay borrowed throughout.
+        let resp = match sc.held_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("self.held: {e}");
+                return Vec::new();
+            }
+        };
+        let entries = match resp.get().and_then(|r| r.get_entries()) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("self.held entries: {e}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for e in entries.iter() {
+            // entries is the pure STASH now — slot bindings live in the
+            // separate slots view, so no wiring can leak in here.
+            // Only live grants; a saved cap's inline caretaker restores on
+            // call — fine to lower too, but the tool stash is grant-shaped, so
+            // keep to grants for now.
+            if e.get_source().unwrap_or(self_::Source::Saved) != self_::Source::Grant {
+                continue;
+            }
+            let label = e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let interface = e.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            // Grain POLICY, not slot mechanics: a model backend must not
+            // become one of this agent's tools (same rule as the accept
+            // channel's refusal) — this also keeps a DISPLACED llm binding,
+            // which lands in the stash after a rewire, out of the tool list.
+            if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
+                continue;
+            }
+            if stashed.contains(label) || !e.has_cap() {
+                continue;
+            }
+            let Some((iface_id, schema)) = darude_wire::compiled_schema_for_interface(interface)
+            else {
+                continue;
+            };
+            // The phantom type on get_as_capability is irrelevant — the
+            // underlying hook is the real cap; StashedCap carries the schema
+            // + iface_id separately for lowering.
+            let Ok(carrier) = e.get_cap().get_as_capability::<self_::Client>() else {
+                continue;
+            };
+            out.push(StashedCap {
+                cap: carrier.into_client_hook(),
+                iface_id,
+                label: label.to_string(),
+                schema: schema.to_vec(),
+                pulled: true,
+            });
+        }
+        out
     }
 
     /// One subagent task, run in THIS grain: a task turn, one agent
@@ -730,11 +1021,12 @@ impl AppCtx {
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
         let context_msgs = self.build_context(&llm, idx_of(conv_id)?).await;
+        let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
-        match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
+        match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
@@ -797,7 +1089,8 @@ impl AppCtx {
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
         let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
-        match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
+        let expanded = self.expanded_handles(idx);
+        match send_agent(&llm, &self.stash, &[], &context_msgs, &model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
@@ -1134,67 +1427,31 @@ fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: 
 /// AcceptCap server. Each accept() call pushes one StashedCap onto
 /// the shared stash. The chat's send-message handler reads the
 /// stash on every turn and forwards it as the agent() tools list.
-struct AcceptCapImpl {
-    stash: Rc<RefCell<Vec<StashedCap>>>,
-    /// Live SSE subscribers — every stash change is pushed to all
-    /// connected clients as a `tools` event so the UI's tools panel
-    /// live-updates.
-    subscribers: Rc<RefCell<Vec<Subscriber>>>,
+/// The `Self.watch` callback (migration step 5, RebindRequires): fired on an
+/// authority change, it re-pulls the grain's vendable requires bindings from
+/// Self — `llm` and `delegate` (AppCtx::refresh_requires) — instead of waiting
+/// for the platform to evict + re-handshake. A live cap the grain hands to
+/// `Self.watch`; empty Persistent (it is never saved — the platform fires it
+/// directly while connected).
+struct RefreshTrigger {
+    app: AppCtx,
 }
-
-impl accept_cap::Server for AcceptCapImpl {
-    fn accept(
+impl darude_wire::persistent_capnp::persistent::Server for RefreshTrigger {}
+impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTrigger {
+    fn trigger(
         &mut self,
-        params: accept_cap::AcceptParams,
-        _: accept_cap::AcceptResults,
+        _: darude_wire::trigger_v1_capnp::trigger::TriggerParams,
+        _: darude_wire::trigger_v1_capnp::trigger::TriggerResults,
     ) -> Promise<(), capnp::Error> {
-        let oc = pry!(pry!(params.get()).get_cap());
-        let iface_id = oc.get_interface_id();
-        // Refuse llm.chat.v1: this grain consumes its model backend
-        // through the `llm` require, and stashing a provider as a tool
-        // would hand the model the provider's own chat/agent surface —
-        // confusing at best, recursion-capable at worst. The error
-        // surfaces in the powerbox so the user is redirected, not
-        // silently mis-wired.
-        if let Some((llm_id, _)) = darude_wire::compiled_schema_for_interface("llm.chat.v1") {
-            if iface_id == llm_id {
-                return Promise::err(capnp::Error::failed(
-                    "this app takes its model backend via its `llm` require, not as a \
-                     tool; offer the provider into an llm router's `providers` slot \
-                     instead"
-                        .into(),
-                ));
-            }
-        }
-        let label = pry!(pry!(oc.get_label()).to_str()).to_string();
-        let schema = pry!(oc.get_schema()).to_vec();
-        // Extract the cap as a hook via any typed carrier.
-        let carrier: darude_runtime::accept_cap::Client =
-            pry!(oc.get_cap().get_as_capability());
-        let cap_hook = carrier.into_client_hook();
-        // Dedup on (label, interface_id): the platform's
-        // replay-on-Ready re-delivers every auto-offer broker grant on
-        // each Ready transition, which on the very first launch
-        // overlaps the launch-handler's one-shot offer. The label is
-        // the source grain id, stable across redeliveries; replace the
-        // existing entry so the freshest hook wins.
-        {
-            let mut stash = self.stash.borrow_mut();
-            let dup = stash
-                .iter()
-                .position(|s| s.iface_id == iface_id && s.label == label);
-            let entry = StashedCap { cap: cap_hook, iface_id, label, schema };
-            match dup {
-                Some(i) => stash[i] = entry,
-                None => stash.push(entry),
-            }
-        }
-        // Push the new tool set to every connected client so the UI's
-        // tools panel live-updates. (The borrow_mut above must be
-        // dropped first: lowering re-borrows the stash.)
-        let tools = stash_tools_json(&self.stash);
-        broadcast_all(&self.subscribers, "tools", &tools.to_string());
-        Promise::ok(())
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            app.refresh_requires().await;
+            // Authority changed — the tool stash is a projection of
+            // held authority, so re-project it too (new offers appear,
+            // severed tools disappear, SSE keeps the panel live).
+            app.sync_stash_from_self().await;
+            Ok(())
+        })
     }
 }
 
@@ -1435,6 +1692,104 @@ impl subagent_mgr::Server for SubagentMgrImpl {
             Ok(())
         })
     }
+
+    fn delegate(
+        &mut self,
+        params: subagent_mgr::DelegateParams,
+        mut results: subagent_mgr::DelegateResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let tool = pry!(pry!(p.get_tool()).to_str()).to_string();
+        let recipient = pry!(pry!(p.get_recipient()).to_str()).to_string();
+        let mut rights: Vec<String> = Vec::new();
+        for r in pry!(p.get_rights()).iter() {
+            rights.push(pry!(pry!(r).to_str()).to_string());
+        }
+        let app = self.app.clone();
+        Promise::from_future(async move {
+            let mut r = results.get();
+            match delegate_tool(&app, &tool, &recipient, &rights).await {
+                Ok(()) => {
+                    r.set_ok(true);
+                    r.set_error("");
+                }
+                Err(e) => {
+                    r.set_ok(false);
+                    r.set_error(&e);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The parent side of `subagent_mgr.delegate`: hand a subagent (or any
+/// grain) a DURABLE hold on one of the parent's stashed tools, named by
+/// handle. Resolves the handle against the stash, `save()`s that cap to
+/// a SturdyRef token (a direct caretaker mints one in-broker and records
+/// it as the parent's saved cap — no provider Persistent needed), then
+/// calls the held delegate.v1 cap to mint the recipient its own hold.
+/// The model never sees the token. Errors surface the stage that failed.
+async fn delegate_tool(
+    app: &AppCtx,
+    tool: &str,
+    recipient: &str,
+    rights: &[String],
+) -> Result<(), String> {
+    use darude_wire::persistent_capnp::persistent;
+    if recipient.trim().is_empty() {
+        return Err("delegate: recipient must be a grain instance id".into());
+    }
+    let deleg = app
+        .delegate_cap
+        .borrow()
+        .clone()
+        .ok_or_else(|| "delegate: no delegate.v1 cap bound (missing `delegate` require)".to_string())?;
+    // Resolve the handle against the stash (exact or sanitized), like
+    // spawn's tool selection.
+    let cap = {
+        let stash = app.stash.borrow();
+        let hit = stash.iter().find(|sc| {
+            sc.label == *tool || sanitize_handle(&sc.label).is_some_and(|h| h == *tool)
+        });
+        match hit {
+            Some(sc) => sc.cap.add_ref(),
+            None => {
+                let known: Vec<String> = stash.iter().map(|s| s.label.clone()).collect();
+                return Err(format!("delegate: no stashed tool matches {tool:?} (available: {known:?})"));
+            }
+        }
+    };
+    // save() the tool to a durable token (records saved_cap(parent, token)).
+    let saver: persistent::Client = FromClientHook::new(cap);
+    let saved = saver
+        .save_request()
+        .send()
+        .promise
+        .await
+        .map_err(|e| format!("delegate: save {tool:?}: {e}"))?;
+    let token = saved
+        .get()
+        .map_err(|e| format!("delegate: save results: {e}"))?
+        .get_token()
+        .map_err(|e| format!("delegate: save token: {e}"))?
+        .to_vec();
+    // Hand the recipient its own durable hold via delegate.v1.
+    let mut req = deleg.delegate_request();
+    {
+        let mut b = req.get();
+        b.set_token(&token);
+        b.set_recipient(recipient);
+        let mut rj = b.init_rights(rights.len() as u32);
+        for (i, right) in rights.iter().enumerate() {
+            rj.set(i as u32, right.as_str());
+        }
+    }
+    req.send()
+        .promise
+        .await
+        .map_err(|e| format!("delegate: {e}"))?;
+    Ok(())
 }
 
 /// The parent-side spawn round trip. Tool selection is by handle:
@@ -1461,21 +1816,20 @@ async fn spawn_and_run(
     // Per-child budget: spawn a fresh enforcer for the child, wired
     // under OUR llm cap, and point the child's llm at it. The child
     // then runs `child chat → child enforcer(budget) → our llm`: it
-    // can't exceed its budget, nor through it drain ours. Needs a
-    // sibling `enforcer` grain in our package (grain-addressed spawn)
-    // — the e2e budget fixture ships one; the default agent package
-    // does NOT (the enforcer left its wiring — unfinished design), so
-    // a budgeted spawn there fails loudly right here. Budget 0 skips
-    // all of this and shares our llm cap directly. The enforcer cap is
-    // held by us (spawn returns a caretaker whose subject is this
-    // grain), so it's delegatable into the child at the next spawn.
+    // can't exceed its budget, nor through it drain ours. The enforcer
+    // is the standalone llm-enforcer package, addressed by packageId —
+    // our manifest's spawner scope names it. If it isn't installed in
+    // the catalog, a budgeted spawn fails loudly right here. Budget 0
+    // skips all of this and shares our llm cap directly. The enforcer
+    // cap is held by us (spawn returns a caretaker whose subject is
+    // this grain), so it's delegatable into the child at the next
+    // spawn.
     let child_llm: Box<dyn ClientHook> = if budget_tokens > 0 {
         let mut ereq = spawner.spawn_request();
         {
             let mut b = ereq.get();
-            b.set_package_id("");
+            b.set_package_id("llm-enforcer");
             b.set_interface("llm.chat.v1");
-            b.set_grain_id("enforcer");
             b.set_name(format!("{name} (budget)"));
             let init = serde_json::json!({ "budgetTokens": budget_tokens }).to_string();
             b.set_params(init.as_bytes());
@@ -1526,7 +1880,8 @@ async fn spawn_and_run(
     let mut req = spawner.spawn_request();
     {
         let mut b = req.get();
-        // Empty packageId = "my own package" (sibling-only allowlist).
+        // Empty packageId = "my own package" (in scope by name via the
+        // manifest's explicit spawn:basic-chat entry).
         b.set_package_id("");
         b.set_interface("subagent.v1");
         b.set_name(name);
@@ -1638,6 +1993,7 @@ async fn send_agent(
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
+    expanded: &[String],
 ) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
@@ -1662,6 +2018,7 @@ async fn send_agent(
             oc.set_schema(&sc.schema);
             oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
         }
+        write_expanded_handles(&mut req_b, expanded);
         // Default model + leave temperature/maxSteps unset (provider
         // applies its defaults).
         req_b.set_temperature(f32::NAN);
@@ -1748,6 +2105,19 @@ fn text_of(r: ::capnp::Result<::capnp::text::Reader<'_>>) -> String {
     r.ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string()
 }
 
+/// Write the conversation's expanded-handle set into an AgentRequest,
+/// so the provider pre-expands those tool sets instead of re-parking
+/// them behind `expand` every turn.
+fn write_expanded_handles(req_b: &mut llm_chat_v1::agent_request::Builder<'_>, expanded: &[String]) {
+    if expanded.is_empty() {
+        return;
+    }
+    let mut list = req_b.reborrow().init_expanded_handles(expanded.len() as u32);
+    for (i, h) in expanded.iter().enumerate() {
+        list.set(i as u32, capnp::text::Reader::from(h.as_str()));
+    }
+}
+
 /// Extract the per-step trace and token totals from an AgentResponse.
 /// Shared by the buffered (`send_agent`) and streaming send paths.
 fn collect_steps(
@@ -1785,6 +2155,8 @@ fn collect_steps(
             content: text_of(s.get_text()),
             input_tokens: it,
             output_tokens: ot,
+            cache_read_tokens: s.get_cache_read_tokens(),
+            cache_write_tokens: s.get_cache_write_tokens(),
             blobs,
         });
     }
@@ -2190,6 +2562,7 @@ fn start_streaming_send(
     extra: Vec<StashedCap>,
     messages: Vec<Message>,
     model: String,
+    expanded: Vec<String>,
     prompt_snapshot: String,
     turn_start: std::time::Instant,
 ) -> Response<ChatBody> {
@@ -2251,6 +2624,7 @@ fn start_streaming_send(
                 oc.set_schema(&sc.schema);
                 oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
             }
+            write_expanded_handles(&mut req_b, &expanded);
             req_b.set_temperature(f32::NAN);
         }
         req.get().set_sink(sink);
@@ -3007,6 +3381,7 @@ async fn handle(
                         ctx.subagent_mgr_tool().into_iter().collect();
                     let snapshot =
                         context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                    let expanded = ctx.expanded_handles(idx);
                     return Ok(start_streaming_send(
                         ctx.clone(),
                         u.user_id.clone(),
@@ -3018,6 +3393,7 @@ async fn handle(
                         extra_tools,
                         context_msgs,
                         req_model,
+                        expanded,
                         snapshot,
                         turn_start,
                     ));
@@ -3039,10 +3415,16 @@ async fn handle(
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
                 }
+                // Self-discovered leaf tools: caps the agent holds that
+                // aren't already stash tools (docs/self-discovery.md step 3).
+                extra_tools.extend(ctx.tools_from_self().await);
                 let snapshot =
                     context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                let expanded = ctx.expanded_handles(idx);
                 let (text, model, inp, out, steps) =
-                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
+                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model, &expanded)
+                        .await
+                    {
                         Ok(r) => r,
                         Err(msg) => {
                             // Persist the failed turn through push_message
@@ -3153,6 +3535,9 @@ fn main() -> Result<()> {
             subscribers: Rc::new(RefCell::new(Vec::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
+            delegate_cap: Rc::new(RefCell::new(None)),
+            requires_gen: Rc::new(Cell::new(0)),
+            self_cap: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
             depth,
@@ -3164,10 +3549,10 @@ fn main() -> Result<()> {
             models: Rc::new(RefCell::new(None)),
         };
 
-        // SessionBootstrap server: every session gets a fresh
-        // AcceptCapImpl bound to the shared stash, and any
-        // requires.llm offered on the session lands in ctx.llm so
-        // HTTP handlers can use it.
+        // SessionBootstrap server: requires bindings land in AppCtx on
+        // each platform handshake, and the tool stash SYNCS from
+        // Self.held() — the pull-primary path (docs/self-discovery.md
+        // step 5); there is no accept_cap push channel anymore.
         let ctx_for_factory = ctx.clone();
         let stash_for_factory = stash.clone();
         let factory: darude_runtime::sessions::SessionFactory =
@@ -3176,12 +3561,32 @@ fn main() -> Result<()> {
                 let stash_for_factory = stash_for_factory.clone();
                 Box::pin(async move {
                     let mut requires = sctx.requires;
+                    // A handshake delivery supersedes any in-flight
+                    // Self.watch re-pull: bump the requires generation
+                    // so a re-pull whose snapshot predates this
+                    // handshake drops its result instead of clobbering
+                    // the fresh bindings — the stale-rebind race the
+                    // slot e2e pins.
+                    ctx_for_factory.requires_gen.set(ctx_for_factory.requires_gen.get() + 1);
+                    // INITIAL bindings are a PULL (docs/self-discovery.md
+                    // step 5, blocker (b)): the handshake pushes only the
+                    // platform-synth bootstrap; provider-backed slots
+                    // (llm) merge in from Self.held() here, before the
+                    // takes below read the map.
+                    if let Some(sc) = requires.get::<self_::Client>("self") {
+                        requires.pull_from_self(&sc).await;
+                    }
                     if let Some(llm) = requires.take::<llm_chat_v1::Client>("llm") {
                         // Delivered on the PLATFORM CHANNEL only (user
                         // sessions carry no requires), so this single
                         // holder is written once per boot — background
                         // work attributes as the grain, the honest
-                        // actor. No more last-session-wins races.
+                        // actor. The tagged-delegation cache holds
+                        // withTag children of the PREVIOUS root — all
+                        // dead after a rebind — so drop it with the
+                        // root it derived from (re-minted per tag on
+                        // the next turn).
+                        ctx_for_factory.tagged.borrow_mut().clear();
                         *ctx_for_factory.llm.borrow_mut() = Some(llm);
                     }
                     if let Some(sp) = requires.take::<spawn::Client>("spawner") {
@@ -3206,6 +3611,7 @@ fn main() -> Result<()> {
                                 iface_id,
                                 label: "notify".to_string(),
                                 schema: schema.to_vec(),
+                                pulled: false,
                             };
                             match stash
                                 .iter()
@@ -3216,11 +3622,42 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    let accept = AcceptCapImpl {
-                        stash: stash_for_factory,
-                        subscribers: ctx_for_factory.subscribers.clone(),
-                    };
-                    let cap: accept_cap::Client = capnp_rpc::new_client(accept);
+                    // The platform's delegate.v1 (the `delegate` require)
+                    // is held for the subagent manager's `delegate` tool —
+                    // the model delegates a stashed tool to a subagent by
+                    // HANDLE, and the parent save()s it + hands over a
+                    // durable hold under the covers (never a raw token).
+                    if let Some(dc) = requires.take::<delegate::Client>("delegate") {
+                        *ctx_for_factory.delegate_cap.borrow_mut() = Some(dc);
+                    }
+                    // The reflective self-discovery handle, held for the
+                    // per-turn "enumerate Self, lower" tool sourcing.
+                    if let Some(sc) = requires.take::<self_::Client>("self") {
+                        *ctx_for_factory.self_cap.borrow_mut() = Some(sc.clone());
+                        // Subscribe to authority changes so a severed/rebound
+                        // `llm` backend is re-pulled reactively (migration
+                        // step 5): the platform fires RefreshTrigger, which
+                        // re-pulls the binding via Self. RebindRequires stays
+                        // live as the fallback. Registered per platform
+                        // handshake (self-healing: a stale watch's callback
+                        // dies with its session and deregisters). Best-effort.
+                        let cb: darude_wire::trigger_v1_capnp::trigger::Client =
+                            capnp_rpc::new_client(RefreshTrigger {
+                                app: ctx_for_factory.clone(),
+                            });
+                        let mut wreq = sc.watch_request();
+                        wreq.get().set_cb(cb);
+                        if let Err(e) = wreq.send().promise.await {
+                            tracing::warn!("self.watch register: {e}");
+                        }
+                        // Prime the tool stash from Self BEFORE the
+                        // handshake completes: a spawned child's tools
+                        // (stash grants minted at spawn) must be in
+                        // hand before the parent's first run() call
+                        // lands — the pull replaces the old accept-push
+                        // delivery, so it must be just as prompt.
+                        ctx_for_factory.sync_stash_from_self().await;
+                    }
                     // restorable.v1: lets the platform rebuild a durable
                     // self-callback (SelfTrigger) on wake, keyed by the
                     // reminder's memo_id (the SturdyRef objectId).
@@ -3234,7 +3671,6 @@ fn main() -> Result<()> {
                     let runner: subagent_v1::Client =
                         capnp_rpc::new_client(SubagentRunImpl { app: ctx_for_factory.clone() });
                     Ok(SessionProvides::new()
-                        .add("accept_cap.v1", cap.into_client_hook())
                         .add("restorable.v1", restorer.into_client_hook())
                         .add("subagent.v1", runner.into_client_hook()))
                 })
@@ -3276,6 +3712,255 @@ mod tests {
             data: data.into(),
             thumb: thumb.into(),
         }
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, f)
+    }
+
+    // A trivial capability get() can hand back — lower_self_tools stores the
+    // hook + schema but never calls it, so any cap will do.
+    struct NullCap;
+    impl darude_wire::introspectable_capnp::introspectable::Server for NullCap {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    // A stub self.v1 server: held() offers a lowerable leaf tool, an llm
+    // (infrastructure), and a saved cap; get() vends only the leaf.
+    struct StubSelf;
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+    impl self_::Server for StubSelf {
+        fn held(
+            &mut self,
+            _: self_::HeldParams,
+            mut results: self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let rows = [
+                ("fetch", "web.fetch.v1", self_::Source::Grant),
+                ("llm", "llm.chat.v1", self_::Source::Grant),
+                ("cb", "trigger.v1", self_::Source::Saved),
+            ];
+            use capnp::capability::FromClientHook;
+            let mut list = results.get().init_entries(rows.len() as u32);
+            for (i, (label, iface, source)) in rows.iter().enumerate() {
+                let mut e = list.reborrow().get(i as u32);
+                e.set_label(label);
+                e.set_interface(iface);
+                e.set_source(*source);
+                // held() inlines the live cap; a lowerable grant carries one.
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                e.init_cap().set_as_capability(cap.into_client_hook());
+            }
+            capnp::capability::Promise::ok(())
+        }
+        fn get(
+            &mut self,
+            params: self_::GetParams,
+            mut results: self_::GetResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::capability::FromClientHook;
+            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let mut r = results.get();
+            if label == "fetch" {
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                r.set_found(true);
+                r.init_cap().set_as_capability(cap.into_client_hook());
+            } else {
+                r.set_found(false);
+            }
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn lower_self_tools_lowers_leaf_grants_and_dedups_the_stash() {
+        // Step 3: the agent enumerates Self and lowers a leaf-tool grant into
+        // a callable tool, skipping the llm backend (infrastructure) and the
+        // saved cap (not lowerable as its own interface yet).
+        run(async {
+            let client: self_::Client = capnp_rpc::new_client(StubSelf);
+            let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let tools = AppCtx::lower_self_tools(&client, &none).await;
+            assert_eq!(tools.len(), 1, "only the web.fetch leaf lowers; got {:?}",
+                tools.iter().map(|t| &t.label).collect::<Vec<_>>());
+            assert_eq!(tools[0].label, "fetch");
+            let (want_id, _) = darude_wire::compiled_schema_for_interface("web.fetch.v1").unwrap();
+            assert_eq!(tools[0].iface_id, want_id, "lowered with the tool's real interface id");
+            assert!(!tools[0].schema.is_empty(), "schema packaged for the model");
+
+            // Dedup: a label already in the stash is not re-lowered.
+            let mut stashed = std::collections::HashSet::new();
+            stashed.insert("fetch".to_string());
+            assert!(
+                AppCtx::lower_self_tools(&client, &stashed).await.is_empty(),
+                "an already-stashed tool is not re-sourced from Self"
+            );
+        });
+    }
+
+    // A stub self.v1 that presents an `llm` requires binding by slot.
+    struct StubSelfLlm {
+        has_llm: bool,
+    }
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelfLlm {
+        fn what_am_i(
+            &mut self,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
+            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+    impl self_::Server for StubSelfLlm {
+        fn held(
+            &mut self,
+            _: self_::HeldParams,
+            mut results: self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            // The slots view: the declared `llm` slot, bound (one binding
+            // with an inline cap) or EMPTY (zero bindings — modelling a
+            // sever/rewire-away). The declared slot is always present.
+            use capnp::capability::FromClientHook;
+            let mut r = results.get();
+            let mut slots = r.reborrow().init_slots(1);
+            let mut s = slots.reborrow().get(0);
+            s.set_name("llm");
+            s.set_interface("llm.chat.v1");
+            s.set_many(false);
+            let n = if self.has_llm { 1 } else { 0 };
+            let mut bindings = s.init_bindings(n);
+            if self.has_llm {
+                let mut e = bindings.reborrow().get(0);
+                e.set_label("backend");
+                e.set_interface("llm.chat.v1");
+                e.set_source(self_::Source::Grant);
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                e.init_cap().set_as_capability(cap.into_client_hook());
+            }
+            capnp::capability::Promise::ok(())
+        }
+        fn get(
+            &mut self,
+            params: self_::GetParams,
+            mut results: self_::GetResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::capability::FromClientHook;
+            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let mut r = results.get();
+            if label == "backend" {
+                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                    capnp_rpc::new_client(NullCap);
+                r.set_found(true);
+                r.init_cap().set_as_capability(cap.into_client_hook());
+            } else {
+                r.set_found(false);
+            }
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn cap_from_self_repulls_by_slot_and_drops_when_empty() {
+        // Step 5: re-pull a requires binding from Self's SLOTS view.
+        // Bound -> Ok(Some); declared-but-EMPTY (a sever/rewire-away) ->
+        // Ok(None) so the stale binding is dropped; slot NOT DECLARED ->
+        // Err(()) — a manifest/protocol mismatch, never treated as a
+        // sever. The helper is generic over the wire interface — the
+        // same walk serves llm, delegate, and any other vendable slot.
+        run(async {
+            let has: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: true });
+            assert!(
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&has, "llm").await,
+                    Ok(Some(_))
+                ),
+                "bound slot -> the binding is re-pulled"
+            );
+            let gone: self_::Client = capnp_rpc::new_client(StubSelfLlm { has_llm: false });
+            assert!(
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<llm_chat_v1::Client>(&gone, "llm").await,
+                    Ok(None)
+                ),
+                "declared-but-empty slot -> the binding is dropped (not left stale)"
+            );
+            // A slot the manifest never declared -> Err (leave things be).
+            assert!(
+                matches!(
+                    AppCtx::cap_from_self_by_slot::<delegate::Client>(&has, "delegate").await,
+                    Err(())
+                ),
+                "an undeclared slot is a mismatch, not a sever"
+            );
+        });
+    }
+
+    // A stub subagent_mgr.v1 server — the lowering path only introspects
+    // the compiled schema, never calls it, so the impls can be empty.
+    struct StubMgr;
+    impl subagent_mgr::Server for StubMgr {
+        fn spawn(
+            &mut self,
+            _p: subagent_mgr::SpawnParams,
+            _r: subagent_mgr::SpawnResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+        fn delegate(
+            &mut self,
+            _p: subagent_mgr::DelegateParams,
+            _r: subagent_mgr::DelegateResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    #[test]
+    fn subagent_mgr_lowers_spawn_and_delegate_tools() {
+        // Phase 3: the parent-side subagent manager exposes BOTH spawn and
+        // the new handle-based `delegate` to the model. Proves the method
+        // lowers into a callable tool over the same generic lowering the
+        // rest of the tool surface uses.
+        let client: subagent_mgr::Client = capnp_rpc::new_client(StubMgr);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("subagent_mgr.v1")
+            .expect("subagent_mgr.v1 schema is compiled into darude_wire");
+        let sc = StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "subagent".to_string(),
+            schema: schema.to_vec(),
+            pulled: false,
+        };
+        let json = tools_json_from(std::iter::once(&sc));
+        let tools = json["caps"][0]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.ends_with("spawn")),
+            "spawn tool missing: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("delegate")),
+            "delegate tool missing: {names:?}"
+        );
     }
 
     #[test]
@@ -3334,6 +4019,8 @@ mod tests {
             content: "{\"blob\":\"blob://1\"}".into(),
             input_tokens: 1,
             output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             blobs: vec![att("image/jpeg", "cat.jpg", "aGVsbG8=", "")],
         };
         let v = step_api_json("c1", &s);

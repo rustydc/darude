@@ -1058,7 +1058,7 @@ fn main() -> Result<()> {
         let inner = Rc::new(Inner::new()?);
 
         // Durable watches: persisted rows reload cap-less; each is
-        // re-armed from ctx.restored at the next handshake. The poller
+        // re-armed via Self.restore at the next handshake. The poller
         // re-reads each watch's scope (wave view or inbox search) as
         // the watch's participant and fires on a lastModified advance.
         let watches: Watches =
@@ -1111,7 +1111,14 @@ fn main() -> Result<()> {
                     // Re-arm: the platform re-vends a durable Trigger per
                     // saved token (Mechanism 2 in docs/durable-held-caps.md).
                     // Bind each back to its watch.
-                    watches.rearm(&mut ctx.restored);
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore (the
+                    // pushed `restored` re-vend is retired).
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        watches.rearm_from_self(&sc).await;
+                    }
 
                     let bridge = WaveBridge {
                         inner: factory_inner,

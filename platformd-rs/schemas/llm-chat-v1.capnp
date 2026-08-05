@@ -152,6 +152,16 @@ interface LlmChatV1 extends(Persistent) {
       id   @0 :Text;   # e.g. "blob://h2-0" — any unique ref string
       blob @1 :Blob;
     }
+
+    # Handles the model expanded on EARLIER turns of this conversation
+    # (via the loop's `expand` tool). The provider pre-expands these at
+    # loop start, so tool sets stay expanded for the conversation's
+    # lifetime instead of re-collapsing behind `expand` every turn —
+    # which both saves a round trip and keeps the rendered tool
+    # context stable for prompt caching. Unknown handles are ignored.
+    # The caller learns which handles were expanded from the step
+    # trace (a toolResult step with toolName "expand").
+    expandedHandles @7 :List(Text);
   }
 
   struct AgentResponse {
@@ -193,6 +203,19 @@ interface LlmChatV1 extends(Persistent) {
     # UI can show the user what the model saw — a generated image, a
     # photo thumbnail, a fetched PDF.
     blobs        @6 :List(Blob);
+    # Prompt-cache accounting for kind=modelTurn, NORMALIZED across
+    # vendors by the adapters: `inputTokens` is the TOTAL prompt the
+    # model processed (cache hits included), `cacheReadTokens` the
+    # portion served from cache, `cacheWriteTokens` the portion newly
+    # written to it — so cacheRead + cacheWrite <= inputTokens always,
+    # and (inputTokens - cacheRead) is the full-price input on any
+    # vendor. Adapters translate: Anthropic reports cache traffic
+    # OUTSIDE usage.input_tokens, so its adapter adds reads+writes
+    # back in; OpenAI already reports inclusively (cached_tokens is a
+    # subset; no write figure exists, so 0). Both 0 when the vendor
+    # reports no cache usage.
+    cacheReadTokens  @7 :UInt32;
+    cacheWriteTokens @8 :UInt32;
   }
 
   enum StepKind {

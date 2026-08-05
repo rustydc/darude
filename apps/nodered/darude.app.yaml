@@ -59,9 +59,15 @@ routes:
     type: http
 
 api: nodered.v1
-hooks: { accept_caps: true }
+# PULL-FIRST: no accept_caps hook. An offered/approved cap is a grant;
+# the bridge projects its "darude call" tool registry from Self.held()
+# at handshake and on Self.watch pokes (docs/self-discovery.md step 5).
 
 requires:
+  # The reflective self-discovery handle: sources the flow-callable tool
+  # registry (held-stash projection) and re-derives saved-token Triggers
+  # via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # Node-RED exists to reach other systems. Its HTTP Request nodes honor
     # http_proxy/https_proxy, so the HTTPS_PROXY the supervisor injects

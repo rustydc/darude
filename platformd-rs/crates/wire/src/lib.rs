@@ -26,6 +26,9 @@ pub mod change_listener_capnp {
 pub mod code_exec_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/code_exec_v1_capnp.rs"));
 }
+pub mod delegate_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/delegate_v1_capnp.rs"));
+}
 pub mod llm_chat_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/llm_chat_v1_capnp.rs"));
 }
@@ -47,6 +50,9 @@ pub mod powerbox_request_capnp {
 pub mod user_notify_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/user_notify_v1_capnp.rs"));
 }
+pub mod observer_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/observer_v1_capnp.rs"));
+}
 pub mod persistent_capnp {
     include!(concat!(env!("OUT_DIR"), "/persistent_capnp.rs"));
 }
@@ -58,6 +64,9 @@ pub mod restorable_capnp {
 }
 pub mod self_notify_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/self_notify_v1_capnp.rs"));
+}
+pub mod self_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/self_v1_capnp.rs"));
 }
 pub mod session_capnp {
     include!(concat!(env!("OUT_DIR"), "/session_capnp.rs"));
@@ -110,6 +119,8 @@ pub const CHANGE_LISTENER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/change-listener.schema.bin"));
 pub const CODE_EXEC_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/code-exec-v1.schema.bin"));
+pub const DELEGATE_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/delegate-v1.schema.bin"));
 pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
@@ -124,6 +135,8 @@ pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
 pub const USER_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/user-notify-v1.schema.bin"));
+pub const OBSERVER_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/observer-v1.schema.bin"));
 pub const PERSISTENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
 pub const RESTORABLE_SCHEMA: &[u8] =
@@ -142,6 +155,8 @@ pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const SELF_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/self-notify-v1.schema.bin"));
+pub const SELF_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/self-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
@@ -167,6 +182,7 @@ pub const WORKSPACE_V1_SCHEMA: &[u8] =
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+#[derive(Clone, Copy)]
 struct SchemaEntry {
     id: u64,
     bytes: &'static [u8],
@@ -191,6 +207,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
+        compiled!("delegate.v1", delegate_v1_capnp::delegate::Client, DELEGATE_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
         compiled!("deliver.v1", schedule_v1_capnp::deliver::Client, SCHEDULE_V1_SCHEMA);
@@ -198,7 +215,9 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("text_writer.v1", text_writer_capnp::text_writer::Client, TEXT_WRITER_SCHEMA);
         compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
+        compiled!("observer.v1", observer_v1_capnp::observer::Client, OBSERVER_V1_SCHEMA);
         compiled!("self_notify.v1", self_notify_v1_capnp::self_notify::Client, SELF_NOTIFY_V1_SCHEMA);
+        compiled!("self.v1", self_v1_capnp::self_::Client, SELF_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
         compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
@@ -206,6 +225,11 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("subagent.v1", subagent_capnp::subagent_v1::Client, SUBAGENT_SCHEMA);
         compiled!("subagent_mgr.v1", subagent_capnp::subagent_mgr::Client, SUBAGENT_SCHEMA);
         compiled!("shelf.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
+        // A NAMED shelf shared with a grain (docs/shelves.md, agent leg):
+        // same wire type as the home shelf, distinct dotted name so the
+        // grant is ordinary shareable authority — NOT platform-synth, so
+        // it flows into Self.held()'s stash and lowers as an agent tool.
+        compiled!("shelves.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
         compiled!("factory.v1", shelf_capnp::factory::Client, SHELF_SCHEMA);
         compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
         compiled!("user-notify.v1", user_notify_v1_capnp::user_notify_v1::Client, USER_NOTIFY_V1_SCHEMA);
@@ -237,8 +261,15 @@ const PLATFORM_SEEDED: &[&str] = &[
     "saver.v1",
     "deliver.v1",
     "schedule.v1",
+    // Held-cap delegation: a platform-served cap a grain uses to share a
+    // saved sub-cap it holds with another grain (docs/durable-held-caps.md).
+    "delegate.v1",
     "text_writer.v1",
     "trigger.v1",
+    // The observation-is-a-capability primitive (docs/audit.md): an
+    // Observer passed into a grant is delivered to (fire) / consulted
+    // (gate) by the caretaker, so the platform must name + introspect it.
+    "observer.v1",
     "web.fetch.v1",
     "web.search.v1",
     "code.exec.v1",
@@ -251,12 +282,17 @@ const PLATFORM_SEEDED: &[&str] = &[
     // catalog's app-classes); their caps flow to grains as OpaqueCaps
     // (shelf entries), so the platform must name and describe them.
     "shelf.v1",
+    "shelves.v1",
     "factory.v1",
     // The consent flow's grain-side door; platform-served.
     "powerbox_request.v1",
     // The attention channel (ping the grain owner's devices);
     // platform-served, lowered into agent tool lists.
     "user-notify.v1",
+    // The reflective self-discovery handle (docs/self-discovery.md): a
+    // grain enumerates its own held authority and vends a live cap per
+    // entry. Platform-served, so the platform must name + introspect it.
+    "self.v1",
     // The mint-a-durable-callback tool an agent grain vends to its own
     // model. It rides every agent turn as an OpaqueCap, so the dispatch
     // comes back through the membrane typed against this interface —
@@ -296,7 +332,20 @@ fn registry() -> &'static RwLock<Registry> {
 /// owned `Vec<u8>` (e.g. from a grain's handshake) and transfer ownership.
 pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     let mut reg = registry().write().unwrap();
-    if reg.id_to_name.contains_key(&id) || reg.by_name.contains_key(name) {
+    // A NAME maps to exactly one id, first registration wins — a
+    // built-in can never be shadowed.
+    if reg.by_name.contains_key(name) {
+        return;
+    }
+    // The capnp type id is the interface's IDENTITY; names are aliases.
+    // A new name for an already-known id is an ALIAS: it resolves by
+    // name (same id, the CANONICAL registration's bytes — one id is one
+    // schema, an alias never swaps the bytes), while the reverse
+    // id→name lookup keeps answering the canonical (first) name.
+    if let Some(canonical) = reg.id_to_name.get(&id).cloned() {
+        if let Some(entry) = reg.by_name.get(&canonical).copied() {
+            reg.by_name.insert(name.to_string(), entry);
+        }
         return;
     }
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
@@ -396,13 +445,18 @@ mod tests {
     }
 
     #[test]
-    fn register_schema_dedups_on_type_id() {
-        // A different name reusing an already-mapped type id is rejected:
-        // one type id is one schema.
+    fn register_schema_aliases_on_type_id() {
+        // The type id is the interface's IDENTITY; names are aliases. A
+        // second name for a known id resolves to the CANONICAL schema
+        // (an alias never swaps the bytes — one id is one schema), and
+        // the reverse lookup keeps answering the canonical name.
         let id = 0x0bad_f00d_0bad_f00d;
         register_schema("alpha.v1", id, vec![7, 7]);
         register_schema("alpha-alias.v1", id, vec![8]);
-        assert!(schema_for_interface("alpha-alias.v1").is_none());
+        let (alias_id, alias_bytes) =
+            schema_for_interface("alpha-alias.v1").expect("alias resolves");
+        assert_eq!(alias_id, id);
+        assert_eq!(alias_bytes, &[7, 7], "alias serves the canonical bytes");
         assert_eq!(interface_name_for_id(id).as_deref(), Some("alpha.v1"));
         assert_eq!(schema_for_interface_id(id), Some(&[7u8, 7][..]));
     }

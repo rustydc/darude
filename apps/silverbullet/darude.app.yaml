@@ -64,3 +64,8 @@ service_worker: /service_worker.js
 # `write` (or `owner`) — a `read` share is genuinely read-only at
 # the cap layer.
 api: silverbullet.v1
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

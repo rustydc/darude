@@ -51,12 +51,12 @@ impl powerbox_request::Server for PowerboxRequestImpl {
         // interface requires matching the requested interface — checked
         // now, not at approval, so a bogus ask fails at the asker.
         if !slot.is_empty() {
-            let ok = crate::rpc::offer::read_manifest_and_grain_for_instance(
+            let ok = crate::rpc::offer::read_manifest_for_instance(
                 &self.db,
                 &self.instance_id,
             )
             .ok()
-            .and_then(|(m, gid)| m.grain(&gid).cloned())
+            .map(|m| m.grain)
             .map(|g| {
                 matches!(
                     g.requires.get(&slot),

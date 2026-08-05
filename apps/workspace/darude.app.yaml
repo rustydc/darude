@@ -1,18 +1,18 @@
 # workspace — a normal devcontainer with our git connection and a ttyd UI
-# dropped in, plus a process-monitor sibling.
+# dropped in.
 #
 # The synthesis of the workspace thread: a stock devcontainer image
 # (mcr.microsoft.com/devcontainers/base) with two additions baked in — ttyd
 # (the terminal UI) and the workspace-init sidecar — packaged as one Image
-# grain, plus a small native monitor grain bundled alongside it.
+# grain.
 #
-# A multi-grain package (like `agent`): launching it brings up both grains
-# and wires them internally with no powerbox step — the workspace grain
-# auto-offers its workspace.v1 cap into the monitor's `workspaces` slot
-# (`offer_to: { grain: monitor, slot: workspaces }`). So every workspace
-# comes up with its own process dashboard already attached.
+# Want a process dashboard? Install the standalone `workspace-monitor`
+# package and powerbox-offer this grain's workspace.v1 cap into its
+# `workspaces` slot — the monitor is wired at runtime like any other
+# dynamic share (it used to ship as a bundled sibling; multi-grain
+# install-time wiring is gone).
 #
-# The workspace grain entrypoint is workspace-init, which:
+# The grain entrypoint is workspace-init, which:
 #   - receives the bound forgejo.v1 caps via `requires: repos` (a `many`
 #     require) over serve_sessions — the only way caps reach a process in
 #     an image grain; image-packaging swaps the rootfs, not the session ABI,
@@ -39,95 +39,69 @@ id: workspace
 name: Workspace
 version: 0.1.0
 
-# The terminal UI is the face; the monitor is a bundled sibling.
-default_grain: workspace
+runtime:
+  type: image
+  # Bare ref (no @sha256 pin): the image ships as a local `archive:` whose
+  # digest changes every build, so the platform discovers it from the
+  # staged archive rather than verifying a checked-in pin — the same shape
+  # the rest of the catalog's imaged grains use.
+  image: "darude.local/workspace"
+  archive: "img.tar"
+  command: ["/usr/local/bin/workspace-init"]
+  # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
+  port: 7681
 
-grains:
-  - id: workspace
-    name: Workspace
-    auto_start: true
-    runtime:
-      type: image
-      # Bare ref (no @sha256 pin): the image ships as a local `archive:` whose
-      # digest changes every build, so the platform discovers it from the
-      # staged archive rather than verifying a checked-in pin — the same shape
-      # the rest of the catalog's imaged grains use.
-      image: "darude.local/workspace"
-      archive: "img.tar"
-      command: ["/usr/local/bin/workspace-init"]
-      # ttyd's port; the platform bridges http.sock -> 127.0.0.1:7681.
-      port: 7681
-    routes:
-      - path: /
-        type: http
-    # The grain's authority vocabulary (grain-level). observe = read
-    # (list/info/attach, and Process.watch — the durable exit
-    # notification: save a persistable Trigger, get woken when the
-    # command finishes, docs/durable-held-caps.md); control =
-    # launch/write/signal/resize. The monitor gets observe only
-    # (below); a human/automation needing control is granted both. The
-    # share dialog offers these, and they flow to ctx.rights /
-    # X-Darude-Permissions unchanged.
-    # Privilege-drop caps: the devcontainer image's own tooling expects
-    # to switch uids inside the sandbox — apt drops to _apt, tar
-    # preserves numeric ownership, and installers chown their trees.
-    # Without these an agent's first instinct (`apt-get install nodejs`)
-    # fails confusingly and it burns turns working around it. Under
-    # gVisor/crun the sandbox is the boundary, so these only let the
-    # grain switch uids WITHIN its own container — the same reasoning as
-    # apps/mealie. Only the self-service set (SELF_SERVICE_CAPS) is
-    # available: CAP_DAC_OVERRIDE/CAP_FOWNER are NOT, so a few installer
-    # flavours will still need --no-same-owner or an unprivileged
-    # prefix.
-    caps:
-      - CAP_SETUID
-      - CAP_SETGID
-      - CAP_CHOWN
-    rights: [observe, control]
-    api: workspace.v1
-    offer_to: { grain: monitor, slot: workspaces }
-    requires:
-      # The git connection(s). A `many` require: bind any number of forgejo
-      # grains (read → clone, write → push). Unbound by default — bind by
-      # hand or via the powerbox. workspace-init resolves each repo's
-      # canonical name (getRepo) and serves them at
-      # http://127.0.0.1:9419/<owner>/<repo>.git, discoverable at
-      # /_darude/repos and in $DARUDE_REPOS.
-      repos:
-        interface: forgejo.v1
-        many: true
-        # Declared rights are the MINIMUM a grant needs to bind (the
-        # supervisor skips grants missing a declared right); the grant's
-        # own rights ride through to the session untouched. Declare read
-        # only: a read-only cap binds and clones, a read+write cap still
-        # pushes. Declaring write here would make read-only repos
-        # unbindable, contradicting "read → clone" above.
-        rights: [read]
-      # Egress for the shell's toolchain (apt/cargo/npm). The image bytes
-      # come from the local archive, so the control plane needs no egress
-      # to stage.
-      net:
-        egress: true
+routes:
+  - path: /
+    type: http
 
-  - id: monitor
-    name: Workspace Monitor
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.local/workspace-monitor"
-      archive: "monitor.tar"
-      command: ["/workspace-monitor"]
-    routes:
-      - path: /
-        type: http
-    # Read-only view of the workspace's processes. `many: true` so the same
-    # monitor could watch several workspace grains; here it's wired to the
-    # one sibling via the workspace's `offer_to`. observe only — launch/kill
-    # stay with the workspace (the provider refuses control without it).
-    requires:
-      workspaces:
-        interface: workspace.v1
-        rights: [observe]
-        many: true
-    # No shareable rights of its own — a read-only process dashboard,
-    # driven entirely by the workspace.v1 caps bound into `workspaces`.
+# The grain's authority vocabulary (grain-level). observe = read
+# (list/info/attach, and Process.watch — the durable exit
+# notification: save a persistable Trigger, get woken when the
+# command finishes, docs/durable-held-caps.md); control =
+# launch/write/signal/resize. A monitor should get observe only; a
+# human/automation needing control is granted both. The share dialog
+# offers these, and they flow to ctx.rights / X-Darude-Permissions
+# unchanged.
+# Privilege-drop caps: the devcontainer image's own tooling expects
+# to switch uids inside the sandbox — apt drops to _apt, tar
+# preserves numeric ownership, and installers chown their trees.
+# Without these an agent's first instinct (`apt-get install nodejs`)
+# fails confusingly and it burns turns working around it. Under
+# gVisor/crun the sandbox is the boundary, so these only let the
+# grain switch uids WITHIN its own container — the same reasoning as
+# apps/mealie. Only the self-service set (SELF_SERVICE_CAPS) is
+# available: CAP_DAC_OVERRIDE/CAP_FOWNER are NOT, so a few installer
+# flavours will still need --no-same-owner or an unprivileged
+# prefix.
+caps:
+  - CAP_SETUID
+  - CAP_SETGID
+  - CAP_CHOWN
+rights: [observe, control]
+api: workspace.v1
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
+  # The git connection(s). A `many` require: bind any number of forgejo
+  # grains (read → clone, write → push). Unbound by default — bind by
+  # hand or via the powerbox. workspace-init resolves each repo's
+  # canonical name (getRepo) and serves them at
+  # http://127.0.0.1:9419/<owner>/<repo>.git, discoverable at
+  # /_darude/repos and in $DARUDE_REPOS.
+  repos:
+    interface: forgejo.v1
+    many: true
+    # Declared rights are the MINIMUM a grant needs to bind (the
+    # supervisor skips grants missing a declared right); the grant's
+    # own rights ride through to the session untouched. Declare read
+    # only: a read-only cap binds and clones, a read+write cap still
+    # pushes. Declaring write here would make read-only repos
+    # unbindable, contradicting "read → clone" above.
+    rights: [read]
+  # Egress for the shell's toolchain (apt/cargo/npm). The image bytes
+  # come from the local archive, so the control plane needs no egress
+  # to stage.
+  net:
+    egress: true

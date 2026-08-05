@@ -5,10 +5,9 @@ icon: icon.svg
 rights: [edit, view]
 
 # Hidden building block: a bare chat UI with an unbound `requires: llm`,
-# launchable standalone only by binding an llm grain by hand (the e2e
-# scripts do this). Real users install the `agent` package, which
-# bundles this chat grain pre-wired to a provider. Not shown in the
-# shell's Apps tab.
+# launched by binding an llm grain at launch time (requiresBindings) or
+# wiring one in afterwards via the powerbox. Not shown in the shell's
+# Apps tab.
 hidden: true
 
 runtime:
@@ -26,23 +25,29 @@ routes:
 # a spawned copy of this grain is addressed through — and what makes
 # a shared chat usable as a tool by another agent.
 api: subagent.v1
-# accept_caps: powerbox offers land in the tool stash for the next
-# agent turn. restore: the platform rebuilds a SelfTrigger on wake,
-# so a fired reminder/watch re-enters the chat
+# PULL-FIRST: no accept_caps hook. Powerbox offers mint a grant, and
+# the chat's tool stash is a PROJECTION of Self.held() — synced at
+# every platform handshake and on each Self.watch poke, so offered
+# tools appear (and severed ones disappear) without any push channel
+# (docs/self-discovery.md step 5). restore: the platform rebuilds a
+# SelfTrigger on wake, so a fired reminder/watch re-enters the chat
 # (platformd-rs/docs/durable-held-caps.md).
-hooks: { accept_caps: true, restore: true }
+hooks: { restore: true }
 
 requires:
   llm:
     interface: llm.chat.v1
     rights: [complete]
-  # Sibling-only spawn authority (scoped to this package by the
-  # platform): lets the chat's model spawn attenuated subagent copies
-  # of itself via the per-turn subagent manager tool. Each child's
-  # entire authority (llm + selected tools) is delegated at spawn
-  # time as severable child grants — see schemas/spawn.capnp.
+  # Spawn authority: subagent copies of this chat, plus the standalone
+  # llm-enforcer package for per-child budget caps (a budgeted subagent
+  # spawn wires child chat → child enforcer(budget) → our llm). The
+  # explicit scope replaces the sibling-only default, so both entries
+  # are named. Each child's entire authority (llm + selected tools) is
+  # delegated at spawn time as severable child grants — see
+  # schemas/spawn.capnp + docs/spawn-policy.md.
   spawner:
     interface: spawn.v1
+    rights: ["spawn:basic-chat", "spawn:llm-enforcer"]
   # The attention channel: platform-served user-notify.v1, launch-
   # granted (never powerbox-mediated — consent lives at the device
   # subscription, the severable grant row, and the platform rate
@@ -51,4 +56,21 @@ requires:
   notify:
     interface: user-notify.v1
     rights: [notify]
+  # Held-cap delegation: platform-served delegate.v1, launch-granted
+  # and self-referenced like `notify`. Held for the subagent manager's
+  # `delegate` tool — the model hands a subagent a DURABLE hold on one
+  # of the parent's stashed tools by handle (the parent save()s it and
+  # delegates under the covers), so the child keeps the tool across its
+  # own hibernation. See schemas/delegate-v1.capnp + subagent.capnp.
+  delegate:
+    interface: delegate.v1
+    rights: [delegate]
+  # The reflective self-discovery handle (self.v1). Each turn the agent
+  # enumerates its held authority through this and lowers any leaf-tool
+  # cap not already in the stash — so a cap it holds but that never rode
+  # the powerbox (e.g. one delegated to it) still becomes a usable tool.
+  # See docs/self-discovery.md (migration step 3).
+  self:
+    interface: self.v1
+    rights: [read]
 

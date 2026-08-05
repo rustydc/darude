@@ -4,8 +4,8 @@
 //! Trigger, `save()` it, fire it on change, `forget()` it on stop" — but
 //! doing that hibernation-correctly still means ~250 lines of identical
 //! bookkeeping per bridge: persist the watch rows to `run/watches.json`,
-//! reload them cap-less on restart, re-arm each from the handshake's
-//! `ctx.restored` re-vend, poll for changes while awake, fire with a
+//! reload them cap-less on restart, re-arm each from `Self.restore`
+//! (rearm_from_self), poll for changes while awake, fire with a
 //! cursor payload, advance + re-persist. memos-bridge and outline-bridge
 //! each hand-rolled it; this module is that machinery once, generic over
 //! the app-specific watch *scope* (whatever the bridge needs to run its
@@ -98,8 +98,8 @@ impl<S> Hit<S> {
 
 impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
     /// Load persisted watches from `<run_dir>/watches.json` (cap-less —
-    /// each entry's Trigger is re-armed from `ctx.restored` at the next
-    /// handshake). `kind` is the payload tag fired on change, e.g.
+    /// each entry's Trigger is re-armed via `rearm_from_self` at the
+    /// next handshake). `kind` is the payload tag fired on change, e.g.
     /// `"memos.changed"`.
     pub fn load(kind: &'static str, run_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&run_dir);
@@ -182,20 +182,36 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         self.persist();
     }
 
-    /// Re-arm persisted watches from the handshake's re-vend: the
-    /// platform hands back one durable Trigger per saved token
-    /// (Mechanism 2 in docs/durable-held-caps.md); bind each to its
-    /// entry. Call this from the session factory before building the
-    /// per-session servers.
-    pub fn rearm(&self, restored: &mut crate::sessions::SessionRestored) {
-        let tokens: Vec<String> = restored.tokens().map(|s| s.to_string()).collect();
+    /// Re-arm persisted watches (docs/self-discovery.md step 5 — the
+    /// handshake's pushed `restored` re-vend is retired; this pull is
+    /// the only re-arm): re-derive each persisted watch's Trigger from
+    /// its saved-cap TOKEN via `Self.restore`. Call from the session
+    /// factory after taking the `self` require. A token that no longer
+    /// restores (severed/forgotten) leaves its entry un-armed (the
+    /// poll loop skips fireless watches), and the returned Trigger is
+    /// the wakeup-policy-aware durable one. Best-effort per token —
+    /// one dead token doesn't stop the rest.
+    pub async fn rearm_from_self(&self, sc: &darude_wire::self_v1_capnp::self_::Client) {
+        let tokens: Vec<String> = self.entries.borrow().keys().cloned().collect();
         for t in tokens {
-            if self.entries.borrow().contains_key(&t) {
-                if let Some(cap) = restored.take::<trigger::Client>(&t) {
-                    if let Some(w) = self.entries.borrow_mut().get_mut(&t) {
-                        w.fire = Some(cap);
-                    }
+            let mut req = sc.restore_request();
+            req.get().set_token(&t);
+            let resp = match req.send().promise.await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(token = %t, "watch rearm: self.restore: {e}");
+                    continue;
                 }
+            };
+            let Ok(r) = resp.get() else { continue };
+            if !r.get_found() {
+                continue;
+            }
+            let Ok(cap) = r.get_cap().get_as_capability::<trigger::Client>() else {
+                continue;
+            };
+            if let Some(w) = self.entries.borrow_mut().get_mut(&t) {
+                w.fire = Some(cap);
             }
         }
     }
@@ -393,7 +409,7 @@ mod tests {
         let w = entries.get("tok-1").unwrap();
         assert_eq!(w.cursor, 42);
         assert_eq!(w.scope, Scope { filter: "a".into() });
-        // Caps never persist; the fire side re-arms from ctx.restored.
+        // Caps never persist; the fire side re-arms via Self.restore.
         assert!(w.fire.is_none());
     }
 

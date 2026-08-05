@@ -33,6 +33,23 @@ use crate::DEFAULT_MODEL;
 /// carry a maxOutputTokens of its own.
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
+/// Beta flag for mid-conversation tool changes: tools declared with
+/// `defer_loading: true` stay out of the rendered (and cached) prompt
+/// prefix entirely, and enter the model's context via `tool_addition`
+/// blocks on system-role messages at the point they became available.
+const TOOL_STREAM_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
+
+/// Models that support the mid-conversation-tool-changes beta (Claude
+/// Opus 5 and the Fable/Mythos tier onward). Everything else — the
+/// haiku default included — takes the legacy rendering: active tools
+/// inlined flat, ToolsAdded text folded into the system prompt.
+/// Extend as models ship.
+fn supports_tool_stream(model: &str) -> bool {
+    ["claude-opus-5", "claude-fable-5", "claude-mythos-5"]
+        .iter()
+        .any(|p| model.starts_with(p))
+}
+
 pub struct AnthropicClient {
     pub api_key: String,
     pub http: reqwest::Client,
@@ -43,6 +60,7 @@ impl ModelClient for AnthropicClient {
         &'a self,
         conv: &'a [Turn],
         tools: &'a [ToolDef],
+        deferred: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
         max_output_tokens: Option<u32>,
@@ -50,26 +68,52 @@ impl ModelClient for AnthropicClient {
     ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
-            let (system, messages) = conv_to_anthropic(conv);
+            let modern = supports_tool_stream(model);
+            let (system, messages, folded) = conv_to_anthropic(conv, modern);
             let mut body = json!({
                 "model": model,
                 "max_tokens": max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
                 "messages": messages,
             });
             if !system.is_empty() {
-                body["system"] = json!(system);
+                // Block form so the prefix breakpoint can ride on it: a
+                // breakpoint here caches everything before it — the
+                // tool array and the system prompt — across the steps
+                // of the loop and the turns of the conversation.
+                body["system"] = json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
             }
-            if !tools.is_empty() {
-                body["tools"] = Value::Array(tools.iter().map(tooldef_to_anthropic).collect());
+            // Modern: inline builtins + every cap tool declared
+            // deferred (excluded from the rendered prompt until a
+            // tool_addition references it), so the array — and the
+            // cached prefix — never changes shape as tools activate.
+            // Legacy: builtins + the currently-active defs, flat.
+            let mut tool_arr: Vec<Value> = tools.iter().map(tooldef_to_anthropic).collect();
+            if modern {
+                tool_arr.extend(deferred.iter().map(|d| {
+                    let mut v = tooldef_to_anthropic(d);
+                    v["defer_loading"] = json!(true);
+                    v
+                }));
+            } else {
+                tool_arr.extend(folded.iter().map(tooldef_to_anthropic));
+            }
+            if !tool_arr.is_empty() {
+                body["tools"] = Value::Array(tool_arr);
             }
             if let Some(t) = temperature {
                 body["temperature"] = json!(t);
             }
+            mark_incremental_cache(&mut body);
+            let beta = modern.then_some(TOOL_STREAM_BETA);
 
             let resp = if let Some(sink) = sink {
                 body["stream"] = json!(true);
                 let sink = sink.clone();
-                anthropic::post_stream(&self.http, &self.api_key, &body, move |chunk| {
+                anthropic::post_stream(&self.http, &self.api_key, &body, beta, move |chunk| {
                     let sink = sink.clone();
                     Box::pin(async move {
                         let mut req = sink.append_request();
@@ -80,11 +124,45 @@ impl ModelClient for AnthropicClient {
                 })
                 .await?
             } else {
-                anthropic::post(&self.http, &self.api_key, &body).await?
+                anthropic::post(&self.http, &self.api_key, &body, beta).await?
             };
 
             Ok(parse_response(&resp))
         })
+    }
+}
+
+/// Move the incremental cache breakpoint to the newest user message:
+/// its last text/tool_result block gets `cache_control`, so each loop
+/// step (and each conversation turn) re-reads the whole prior prefix
+/// from cache and writes only the new suffix. The marker is metadata —
+/// content hashing ignores it — so moving it forward never invalidates
+/// what's already cached.
+fn mark_incremental_cache(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    for m in messages.iter_mut().rev() {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = m.get_mut("content") else { return };
+        // String content → single-text-block form, marked.
+        if let Some(s) = content.as_str().map(str::to_string) {
+            *content = json!([{
+                "type": "text",
+                "text": s,
+                "cache_control": { "type": "ephemeral" },
+            }]);
+            return;
+        }
+        if let Some(blocks) = content.as_array_mut() {
+            if let Some(last) = blocks.last_mut() {
+                let kind = last.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "text" | "tool_result" | "image" | "document") {
+                    last["cache_control"] = json!({ "type": "ephemeral" });
+                }
+            }
+        }
+        return;
     }
 }
 
@@ -179,13 +257,24 @@ pub(crate) fn parts_to_content(parts: &[Part]) -> Value {
     Value::Array(parts.iter().filter(|p| !blob_is_blank(p)).map(|p| part_block(p, false)).collect())
 }
 
-/// Neutral turns → (system string, Anthropic `messages` array).
-/// System turns fold into the top-level system field; tool results are
-/// merged into a single trailing user message so roles alternate.
-fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
+/// Neutral turns → (system string, Anthropic `messages` array, folded
+/// tool defs). System turns fold into the top-level system field; tool
+/// results are merged into a single trailing user message so roles
+/// alternate.
+///
+/// `modern` selects how `Turn::ToolsAdded` renders. Modern (the
+/// mid-conversation-tool-changes beta): a system-role MESSAGE at that
+/// point in the stream — announcement text plus one `tool_addition`
+/// block per def, referencing its deferred declaration in the tool
+/// array — so tools enter context where they were granted and nothing
+/// earlier re-renders. Legacy: the announcement folds into the
+/// top-level system field and the defs are returned in the third tuple
+/// slot for flat inlining into the tool array (the pre-beta behavior).
+fn conv_to_anthropic(conv: &[Turn], modern: bool) -> (String, Vec<Value>, Vec<ToolDef>) {
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
+    let mut folded: Vec<ToolDef> = Vec::new();
 
     for turn in conv {
         match turn {
@@ -194,6 +283,32 @@ fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
                     system.push_str("\n\n");
                 }
                 system.push_str(s);
+            }
+            Turn::ToolsAdded { text, tools } => {
+                if modern {
+                    flush_results(&mut messages, &mut pending_results);
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    for d in tools {
+                        blocks.push(json!({
+                            "type": "tool_addition",
+                            "tool": { "type": "tool_reference", "name": d.name },
+                        }));
+                    }
+                    if !blocks.is_empty() {
+                        messages.push(json!({ "role": "system", "content": blocks }));
+                    }
+                } else {
+                    if !text.is_empty() {
+                        if !system.is_empty() {
+                            system.push_str("\n\n");
+                        }
+                        system.push_str(text);
+                    }
+                    folded.extend(tools.iter().cloned());
+                }
             }
             Turn::User(parts) => {
                 flush_results(&mut messages, &mut pending_results);
@@ -251,7 +366,7 @@ fn conv_to_anthropic(conv: &[Turn]) -> (String, Vec<Value>) {
         }
     }
     flush_results(&mut messages, &mut pending_results);
-    (system, messages)
+    (system, messages, folded)
 }
 
 fn flush_results(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
@@ -288,11 +403,28 @@ fn parse_response(j: &Value) -> ModelTurn {
             }
         }
     }
+    // Anthropic reports cache traffic OUTSIDE usage.input_tokens
+    // (reads = prefix served from cache, writes = prefix newly cached
+    // at this step's breakpoints). The wire contract is the inclusive
+    // convention — inputTokens covers the whole prompt, cache counts
+    // are portions of it — so fold both back into input_tokens here.
+    let uncached_in =
+        j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let cache_read = j
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let cache_write = j
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     ModelTurn {
         text,
         tool_calls,
-        input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        input_tokens: uncached_in.saturating_add(cache_read).saturating_add(cache_write),
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
         vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
         model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
@@ -319,7 +451,7 @@ mod tests {
             Turn::Tool { call_id: "a".into(), content: "r1".into(), blobs: vec![] },
             Turn::Tool { call_id: "b".into(), content: "r2".into(), blobs: vec![] },
         ];
-        let (system, messages) = conv_to_anthropic(&conv);
+        let (system, messages, _) = conv_to_anthropic(&conv, true);
         // System turns folded into the top-level field.
         assert_eq!(system, "manual\n\ncap-refs");
         // user, assistant(2 tool_use), user(2 tool_result merged).
@@ -335,6 +467,79 @@ mod tests {
         assert_eq!(results[1]["tool_use_id"], "b");
     }
 
+    fn tools_added_turn() -> Turn {
+        Turn::ToolsAdded {
+            text: "Capabilities you hold:\n  cap://echo — echo tool".into(),
+            tools: vec![ToolDef {
+                name: "echo_ping".into(),
+                description: "ping".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }],
+        }
+    }
+
+    #[test]
+    fn modern_renders_tools_added_as_system_message_with_tool_addition() {
+        let conv = vec![Turn::System("manual".into()), tools_added_turn(), Turn::user_text("go")];
+        let (system, messages, folded) = conv_to_anthropic(&conv, true);
+        // Base prompt hoisted; the grant announcement stays positional.
+        assert_eq!(system, "manual");
+        assert!(folded.is_empty());
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0]["text"].as_str().unwrap().contains("cap://echo"));
+        assert_eq!(blocks[1]["type"], "tool_addition");
+        assert_eq!(blocks[1]["tool"]["type"], "tool_reference");
+        assert_eq!(blocks[1]["tool"]["name"], "echo_ping");
+        assert_eq!(messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn legacy_folds_tools_added_into_system_and_tool_array() {
+        let conv = vec![Turn::System("manual".into()), tools_added_turn(), Turn::user_text("go")];
+        let (system, messages, folded) = conv_to_anthropic(&conv, false);
+        // Announcement joins the system prompt; the def comes back for
+        // flat inlining; no system-role message appears mid-stream.
+        assert!(system.starts_with("manual\n\n"));
+        assert!(system.contains("cap://echo"));
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].name, "echo_ping");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+    }
+
+    #[test]
+    fn tool_stream_support_is_gated_by_model_family() {
+        assert!(supports_tool_stream("claude-opus-5"));
+        assert!(supports_tool_stream("claude-fable-5"));
+        assert!(!supports_tool_stream("claude-haiku-4-5"));
+        assert!(!supports_tool_stream("claude-sonnet-4-6"));
+        assert!(!supports_tool_stream(""));
+    }
+
+    #[test]
+    fn cache_marker_lands_on_newest_user_message() {
+        let mut body = json!({ "messages": [
+            { "role": "user", "content": "one" },
+            { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "a", "content": "r" },
+            ]},
+            { "role": "system", "content": [{ "type": "tool_addition",
+                "tool": { "type": "tool_reference", "name": "t" } }] },
+        ]});
+        mark_incremental_cache(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        // The earlier user message is untouched (still string content)...
+        assert!(msgs[0]["content"].is_string());
+        // ...and the newest USER message got the breakpoint (the
+        // trailing system tool_addition message is skipped).
+        let blocks = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+    }
+
     #[test]
     fn parses_text_and_tool_use_blocks() {
         let resp = json!({
@@ -343,15 +548,21 @@ mod tests {
                 { "type": "tool_use", "id": "tu_1", "name": "web_fetch", "input": { "url": "x" } },
                 { "type": "text", "text": "done" },
             ],
-            "usage": { "input_tokens": 12, "output_tokens": 7 },
+            "usage": { "input_tokens": 12, "output_tokens": 7,
+                       "cache_read_input_tokens": 900, "cache_creation_input_tokens": 40 },
         });
         let turn = parse_response(&resp);
         assert_eq!(turn.text, "thinking done");
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "web_fetch");
         assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
-        assert_eq!(turn.input_tokens, 12);
+        // Anthropic reports cache traffic outside input_tokens; the
+        // adapter folds it back in (inclusive wire convention), so
+        // input = 12 uncached + 900 read + 40 written.
+        assert_eq!(turn.input_tokens, 952);
         assert_eq!(turn.output_tokens, 7);
+        assert_eq!(turn.cache_read_tokens, 900);
+        assert_eq!(turn.cache_write_tokens, 40);
         // The whole content array is kept for verbatim replay.
         assert_eq!(turn.vendor.as_ref().unwrap().as_array().unwrap().len(), 3);
     }
@@ -367,7 +578,7 @@ mod tests {
                 data: vec![3],
             },
         ])];
-        let (_, messages) = conv_to_anthropic(&conv);
+        let (_, messages, _) = conv_to_anthropic(&conv, true);
         let content = messages[0]["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
         assert_eq!(content[0]["type"], "text");
@@ -401,7 +612,7 @@ mod tests {
                 ],
             },
         ];
-        let (_, messages) = conv_to_anthropic(&conv);
+        let (_, messages, _) = conv_to_anthropic(&conv, true);
         let results = messages[2]["content"].as_array().unwrap();
         // tool_result + sibling document, in one user message.
         assert_eq!(results.len(), 2);
@@ -422,7 +633,7 @@ mod tests {
             file_name: "cfg.json".into(),
             data: b"{\"a\":1}".to_vec(),
         }])];
-        let (_, messages) = conv_to_anthropic(&conv);
+        let (_, messages, _) = conv_to_anthropic(&conv, true);
         let content = messages[0]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "text");
         let text = content[0]["text"].as_str().unwrap();
@@ -440,7 +651,7 @@ mod tests {
             Turn::user_text("go"),
             Turn::Assistant { text: "hi".into(), tool_calls: vec![], vendor: Some(vendor.clone()) },
         ];
-        let (_, messages) = conv_to_anthropic(&conv);
+        let (_, messages, _) = conv_to_anthropic(&conv, true);
         assert_eq!(messages[1]["content"], vendor);
     }
 }

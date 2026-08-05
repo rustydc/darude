@@ -14,7 +14,7 @@ pub mod row;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
@@ -52,6 +52,19 @@ pub struct GrantParams {
     pub offer_interface: Option<String>,
 }
 
+/// The Observer governing a grant (docs/audit.md): its saved token plus the
+/// two per-grant flags. Returned by `observer_for` after the parent-chain
+/// walk, so a caretaker learns in one lookup whether to gate (pre-call) and
+/// whether to capture content.
+#[derive(Debug, Clone)]
+pub struct ObserverConfig {
+    pub token: String,
+    /// Include a redacted params/results snapshot in the fired Exercise.
+    pub capture: bool,
+    /// Consult the observer before the forward and refuse on veto.
+    pub gate: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SturdyRefRow {
     pub token: String,
@@ -76,6 +89,91 @@ pub struct SavedCapRow {
     pub pending_payload: Option<Vec<u8>>,
     pub last_delivered_at: Option<i64>,
     pub created_at: i64,
+    /// Provider-offered display label for this saved sub-object (advisory;
+    /// the discovery walk uses it as the entry label, else the interface).
+    pub name: Option<String>,
+}
+
+/// Where a discovered cap came from — the two sources the discovery walk
+/// merges (docs/self-discovery.md, "The one walk"). Both are things the
+/// principal *holds*; they differ only in how they're stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapSource {
+    /// A live broker grant (the `capabilities` table). `cap_id` is the row id.
+    Grant,
+    /// A durable saved cap — a SturdyRef the principal holds, re-vended at
+    /// its handshake (docs/durable-held-caps.md). `token` identifies it;
+    /// restored on `get`, not on list, so enumerating wakes no provider.
+    Saved,
+}
+
+/// One row of the discovery walk: the cap-*detail* projection over the two
+/// structures (docs/self-discovery.md, "Generalize the walk"). This is the
+/// pure, broker-known view — interface as stored on the row, rights parsed,
+/// provenance carried. The platformd discovery layer resolves a
+/// requires-bound cap's interface from the holder's manifest and applies
+/// rights-filtering (with the platform-synth exemption); the broker stays
+/// policy-free.
+///
+/// NOTE — held, not rooted. `held_caps` enumerates what a principal
+/// *holds* (`subject`); it is deliberately NOT the delegation subtree
+/// (`subtree_cap_ids`), which drives sever/observe/audit. Keeping these
+/// distinct is load-bearing (docs/self-discovery.md, "Hold vs. rooted").
+#[derive(Debug, Clone)]
+pub struct CapDetail {
+    pub source: CapSource,
+    /// The broker grant id (`Grant`), or the anchoring grant of a saved
+    /// cap (`Saved`, from the SturdyRef's `parent_cap_id`; empty if none).
+    pub cap_id: String,
+    /// The durable token — set only for `Saved` entries.
+    pub token: Option<String>,
+    /// The provider grain this cap points at.
+    pub object_id: String,
+    /// The interface, when the row already knows it: `offer_interface` for
+    /// an offered grant, the SturdyRef's interface for a saved cap. `None`
+    /// for a requires-bound grant whose interface lives in the holder's
+    /// manifest — the platformd discovery layer fills that in.
+    pub interface: Option<String>,
+    /// The requires-slot name, when the grant fills one (naming + the
+    /// manifest interface lookup the platformd layer does).
+    pub logical: Option<String>,
+    /// A display label for the shelf: the offer label when set, else the
+    /// logical name, else the creation tag.
+    pub label: Option<String>,
+    /// The rights the grant carries (parsed from `rights_json`). Empty for a
+    /// saved cap (the token's authority is its parent grant's).
+    pub rights: Vec<String>,
+    /// Provenance: who offered it (powerbox), its delegation parent, and the
+    /// creation tag (`cluster-wire` / `powerbox:spawn` / `platform:*` / …).
+    pub offerer_username: Option<String>,
+    pub parent_id: Option<String>,
+    pub display_tag: Option<String>,
+}
+
+impl CapDetail {
+    /// Project a live grant row into the detail view.
+    fn from_grant(row: &CapabilityRow) -> Self {
+        let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+        let label = row
+            .offer_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row.logical.clone())
+            .or_else(|| row.display_tag.clone());
+        CapDetail {
+            source: CapSource::Grant,
+            cap_id: row.id.clone(),
+            token: None,
+            object_id: row.object_id.clone(),
+            interface: row.offer_interface.clone().filter(|s| !s.is_empty()),
+            logical: row.logical.clone(),
+            label,
+            rights,
+            offerer_username: row.offerer_username.clone(),
+            parent_id: row.parent_id.clone(),
+            display_tag: row.display_tag.clone(),
+        }
+    }
 }
 
 /// What `route_saved_cap_fire` tells the caller to do after coalescing a fire.
@@ -191,7 +289,32 @@ pub enum BrokerEvent {
 #[error("capability {0} has been revoked")]
 pub struct CapabilityRevoked(pub String);
 
-type Listener = Box<dyn Fn(&BrokerEvent) + Send + Sync>;
+/// `Arc` (not `Box`) so `emit` can clone the callbacks out from under the
+/// listeners lock and invoke them unlocked — a listener that drops its own
+/// `Subscription` (re-locking the list) then can't deadlock.
+type Listener = Arc<dyn Fn(&BrokerEvent) + Send + Sync>;
+
+/// The set of event listeners, keyed by id so a `subscribe` handle can
+/// remove exactly its own on drop (unlike `on_event`, which is permanent).
+/// Shared via `Arc` so a `Subscription` can reach it after the fact.
+type Listeners = Arc<Mutex<Vec<(u64, Listener)>>>;
+
+/// A removable event subscription (docs/self-discovery.md, `Self.watch`).
+/// Holding it keeps the listener registered; dropping it deregisters —
+/// so a per-grain watch doesn't leak a listener for the process lifetime
+/// the way `on_event` would. Returned by [`Broker::subscribe`].
+pub struct Subscription {
+    listeners: Listeners,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Ok(mut ls) = self.listeners.lock() {
+            ls.retain(|(i, _)| *i != self.id);
+        }
+    }
+}
 
 pub struct Broker {
     db: Db,
@@ -200,7 +323,10 @@ pub struct Broker {
     /// `grantCapability` / `sever`. Read-heavy: isSevered walks the
     /// chain on every audited call.
     inner: RwLock<Inner>,
-    listeners: Mutex<Vec<Listener>>,
+    listeners: Listeners,
+    /// Monotonic id source for keyed listeners (both `on_event` and
+    /// `subscribe` take one; only `subscribe` hands back the key).
+    next_listener_id: std::sync::atomic::AtomicU64,
     /// In-memory audit buffer. `audit()` pushes here (cheap) instead of
     /// writing through to SQLite on every forwarded call — the per-call
     /// fsync was the dominant hot-path cost. `flush_audit()` drains the
@@ -267,7 +393,8 @@ impl Broker {
         Ok(Self {
             db,
             inner: RwLock::new(inner),
-            listeners: Mutex::new(Vec::new()),
+            listeners: Arc::new(Mutex::new(Vec::new())),
+            next_listener_id: std::sync::atomic::AtomicU64::new(0),
             audit_buf: Mutex::new(Vec::new()),
             now: || chrono_millis(),
         })
@@ -279,7 +406,8 @@ impl Broker {
         Ok(Self {
             db,
             inner: RwLock::new(inner),
-            listeners: Mutex::new(Vec::new()),
+            listeners: Arc::new(Mutex::new(Vec::new())),
+            next_listener_id: std::sync::atomic::AtomicU64::new(0),
             audit_buf: Mutex::new(Vec::new()),
             now,
         })
@@ -326,6 +454,110 @@ impl Broker {
             subject_id: params.subject_id.clone(),
         });
         Ok(id)
+    }
+
+    /// Attach a saved Observer to a grant (docs/audit.md). The observer is a
+    /// live cap at grant/offer time; the caretaker `save()`s it and records
+    /// the resulting durable SturdyRef `token` here, on the grant row, so the
+    /// same row replayed on Ready re-vends the observer with no sidecar. This
+    /// is a *derived* write (save() is async), which is why it is set after
+    /// `grant_capability` rather than carried in `GrantParams`. Idempotent:
+    /// re-attaching overwrites (a re-save mints a fresh token for the same
+    /// grant). Purely observation metadata — the sever walk never reads it.
+    pub fn set_observer_token(&self, cap_id: &str, token: &str) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE capabilities SET observer_token = ?1 WHERE id = ?2",
+                params![token, cap_id],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Attach an Observer with its flags (docs/audit.md) — the form the
+    /// attach path uses. `capture` includes a redacted params/results
+    /// snapshot in fires; `gate` consults the observer before each forward.
+    pub fn set_observer_config(
+        &self,
+        cap_id: &str,
+        token: &str,
+        capture: bool,
+        gate: bool,
+    ) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE capabilities
+                 SET observer_token = ?1, observer_capture = ?2, observer_gate = ?3
+                 WHERE id = ?4",
+                params![token, capture as i64, gate as i64, cap_id],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The Observer token attached directly to `cap_id`, if any. Exact
+    /// lookup, no chain walk — used by the attach path and tests. The fire
+    /// path wants `observer_token_for` (which covers child caretakers).
+    pub fn observer_token(&self, cap_id: &str) -> Result<Option<String>> {
+        let tok = self.db.with(|c| {
+            c.query_row(
+                "SELECT observer_token FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+        })?;
+        Ok(tok.flatten())
+    }
+
+    /// The Observer token governing `cap_id`: its own, else the nearest
+    /// ancestor's. Observation attaches to a *grant* and covers the whole
+    /// subtree beneath it — and the caretaker that actually forwards a call
+    /// is typically a *child* of that grant (the session-bound cap minted
+    /// under the durable requires-grant), so an exact lookup on the calling
+    /// caretaker would miss it. This walks UP the parent chain, exactly like
+    /// `is_severed`, and returns the nearest observer. One DB query over the
+    /// (in-memory) ancestor chain — no per-ancestor round trips — so the
+    /// common no-observer case costs a single empty `IN` lookup per call.
+    pub fn observer_for(&self, cap_id: &str) -> Result<Option<ObserverConfig>> {
+        // Ancestor chain, self first, bounded + cycle-safe via the in-memory
+        // parent map.
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        // Single query for any observed cap on the chain, then pick the
+        // nearest (chain is ordered self→root).
+        let placeholders = vec!["?"; chain.len()].join(",");
+        let found: HashMap<String, ObserverConfig> = self.db.with(|c| -> Result<_> {
+            let sql = format!(
+                "SELECT id, observer_token, observer_capture, observer_gate FROM capabilities
+                 WHERE id IN ({placeholders}) AND observer_token IS NOT NULL"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ObserverConfig {
+                        token: r.get::<_, String>(1)?,
+                        capture: r.get::<_, i64>(2)? != 0,
+                        gate: r.get::<_, i64>(3)? != 0,
+                    },
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain.iter().find_map(|id| found.get(id).cloned()))
     }
 
     /// Find or create a tagged child capability under `parent_cap_id`.
@@ -400,6 +632,29 @@ impl Broker {
         Ok(())
     }
 
+    /// Retire a grant from its requires SLOT without touching the
+    /// authority: clears `logical`, so the row stops answering the slot
+    /// (handshake resolution, slot counts) while remaining a live held
+    /// grant — still in `held_caps`/`Self.held()`, delegations chained
+    /// under it intact, severable EXPLICITLY by whoever holds that
+    /// authority. The runtime rewire path uses this when a new binding
+    /// replaces an occupied singular slot (`rpc::offer`): rebinding
+    /// repoints the consumer; it must not destroy the displaced
+    /// authority as a side effect (severing is its own deliberate act,
+    /// and a sever here would cascade to delegations — e.g. a running
+    /// subagent's llm chained under the displaced grant). No event is
+    /// emitted: in the rewire flow the follow-up mint of the
+    /// replacement binding is the authority change watchers care about.
+    pub fn unbind_slot(&self, capability_id: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET logical = NULL WHERE id = ?1",
+                params![capability_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Ancestor-walk bound for `is_severed`. Real delegation chains are
     /// a handful of hops; anything near this depth is a corrupt
     /// parent_id cycle, and the walk holds the read lock on the audited
@@ -428,6 +683,36 @@ impl Broker {
             Self::MAX_SEVER_WALK
         );
         true
+    }
+
+    /// Every capability id in the subtree rooted at `root_id` (inclusive) —
+    /// the caps whose exercise is "under" the holder of `root_id`. This is
+    /// the `is_severed` walk in reverse: `is_severed` walks a cap *up* to
+    /// find a severed ancestor; this walks *down* from a root to enumerate
+    /// its descendants. Used to scope the audit read to a principal's own
+    /// authority (docs/audit.md) — an exercise whose `caretaker_id` is in
+    /// this set was made through authority the holder of `root_id` rooted.
+    ///
+    /// Cycle-safe (the visited set terminates any parent_id cycle) and bounded
+    /// by the size of the in-memory parent map.
+    pub fn subtree_cap_ids(&self, root_id: &str) -> HashSet<String> {
+        let inner = self.inner.read().unwrap();
+        // Invert the child→parent map into parent→children once, then DFS.
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, parent) in inner.parent_of.iter() {
+            children.entry(parent.as_str()).or_default().push(child.as_str());
+        }
+        let mut out = HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(cur) = stack.pop() {
+            if !out.insert(cur.to_string()) {
+                continue; // already visited — cycle-safe
+            }
+            if let Some(kids) = children.get(cur) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
     }
 
     // --- Privileged isolation (the admin-controlled host-kernel whitelist) ---
@@ -1387,6 +1672,101 @@ impl Broker {
         })
     }
 
+    /// The discovery walk (docs/self-discovery.md, "Generalize the walk"):
+    /// enumerate the caps a principal *holds*, as cap-detail rows, merging
+    /// both sources — live grants and durable saved caps. This is the
+    /// broker-pure half; the platformd discovery layer resolves
+    /// requires-bound interfaces from the manifest and applies rights
+    /// filtering on top.
+    ///
+    /// Held, NOT rooted: this is `subject = subject_id`, the principal's own
+    /// holdings — the shelf. It is deliberately distinct from the delegation
+    /// subtree (`rooted_caps`/`subtree_cap_ids`), which drives
+    /// sever/observe/audit (docs/self-discovery.md, "Hold vs. rooted").
+    ///
+    /// Saved caps are LIVE-filtered: a token whose parent grant was severed
+    /// (its privileged restore returns `None`) is dropped, so a revoked cap
+    /// vanishes from the walk exactly as it vanishes from its filings. The
+    /// merge does NOT restore the provider — it reads the SturdyRef row only
+    /// (interface, provider, anchor), honouring "restored on get, not list".
+    pub fn held_caps(&self, subject_id: &str) -> Result<Vec<CapDetail>> {
+        let mut out: Vec<CapDetail> =
+            self.list_capabilities_for_subject(subject_id)?
+                .iter()
+                .map(CapDetail::from_grant)
+                .collect();
+        // Merge the principal's durable saved caps, live ones only.
+        for saved in self.list_saved_caps(subject_id)? {
+            let Some(row) = self.restore_sturdy_ref_privileged(&saved.token)? else {
+                // Severed/forgotten — not a live holding; skip (and it can be
+                // GC'd elsewhere, as the handshake re-vend already does).
+                continue;
+            };
+            out.push(CapDetail {
+                source: CapSource::Saved,
+                cap_id: row.parent_cap_id.clone().unwrap_or_default(),
+                token: Some(saved.token.clone()),
+                object_id: row.provider_id.clone(),
+                interface: Some(row.interface.clone()),
+                logical: None,
+                // The provider-offered name labels the entry; fall back to the
+                // interface when the save was unnamed (docs/self-discovery.md).
+                label: Some(
+                    saved
+                        .name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| row.interface.clone()),
+                ),
+                rights: Vec::new(),
+                offerer_username: None,
+                parent_id: row.parent_cap_id.clone(),
+                display_tag: Some("saved".into()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The cap-detail projection over a principal's *rooted* subtree — the
+    /// delegation descendants of `root_id` (`subtree_cap_ids`), the authority
+    /// it granted. This is the targeting/observe view (docs/self-discovery.md,
+    /// "The `Self` metacap"): what a grain may sever/observe, all of it inside
+    /// its own subtree. Unlike `held_caps`, these span many subjects (every
+    /// delegate) and carry no saved-cap merge — a subtree is pure delegation.
+    /// The root itself is included (subtree_cap_ids is inclusive); callers
+    /// that want strictly-delegated caps can drop `cap_id == root_id`.
+    pub fn rooted_caps(&self, root_id: &str) -> Result<Vec<CapDetail>> {
+        let ids = self.subtree_cap_ids(root_id);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            // subtree_cap_ids walks the parent map, which sever does NOT
+            // prune, so filter revoked/transitively-severed caps here — a
+            // discovery view is of authority you can still act on.
+            if self.is_severed(&id) {
+                continue;
+            }
+            if let Some(row) = self.get_capability(&id)? {
+                out.push(CapDetail::from_grant(&row));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Is `target_cap_id` within `subject`'s ROOTED authority — rooted under
+    /// (or equal to) some cap `subject` holds? This is the authorization
+    /// gate for the `Self` operations half (docs/self-discovery.md): a grain
+    /// may sever/observe only authority it *rooted*, never outside its own
+    /// subtree. The union of `subtree_cap_ids` over the subject's held caps
+    /// is exactly "authority I granted (transitively), plus my own caps".
+    pub fn is_rooted_by(&self, subject: &str, target_cap_id: &str) -> Result<bool> {
+        for cap in self.list_capabilities_for_subject(subject)? {
+            if self.subtree_cap_ids(&cap.id).contains(target_cap_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Mint a SturdyRef token for (provider_id, interface) on behalf
     /// of `owner_subject`. The `parent_cap_id` is the broker grant
     /// that authorized this save — restore walks the parent chain to
@@ -1553,20 +1933,97 @@ impl Broker {
         token: &str,
         policy_kind: &str,
         policy_interval_ms: Option<i64>,
+        name: &str,
     ) -> Result<()> {
+        // Empty name = unnamed; store NULL so held() falls back to the
+        // interface. On re-save, only overwrite the name when a non-empty one
+        // is offered — a later unnamed save shouldn't wipe a provider's label.
+        let name: Option<&str> = if name.is_empty() { None } else { Some(name) };
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
             c.execute(
                 "INSERT INTO saved_caps
-                   (holder_id, token, policy_kind, policy_interval_ms, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                   (holder_id, token, policy_kind, policy_interval_ms, created_at, name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(holder_id, token) DO UPDATE SET
                    policy_kind = excluded.policy_kind,
-                   policy_interval_ms = excluded.policy_interval_ms",
-                params![holder, token, policy_kind, policy_interval_ms, now],
+                   policy_interval_ms = excluded.policy_interval_ms,
+                   name = COALESCE(excluded.name, saved_caps.name)",
+                params![holder, token, policy_kind, policy_interval_ms, now, name],
             )?;
             Ok(())
         })
+    }
+
+    /// Delegate a saved sub-cap that `holder` holds (identified by the durable
+    /// `source_token` it got from `save()`) to `recipient`. The recipient gets
+    /// its OWN grant + sturdy_ref for the SAME sub-object + a `saved_caps` row,
+    /// so the unchanged per-holder re-vend delivers it on the recipient's next
+    /// handshake and severing the holder's hold cascades (the mechanics the
+    /// `delegated_saved_sub_cap_revends_to_recipient_and_cascades` spike
+    /// proved). The recipient's grant is *independently* severable — severing
+    /// it revokes only the recipient; severing the holder's anchor revokes
+    /// everyone downstream. Returns `(recipient_grant_id, recipient_token)`.
+    ///
+    /// Only saved (`Persistent`) sub-caps are delegable this way — a
+    /// session-scoped captured cap has no token to pass. Errors if `holder`
+    /// doesn't actually hold `source_token`, if the source ref is gone, or if
+    /// it has no anchor cap to chain the recipient's revocation under.
+    pub fn delegate_held(
+        &self,
+        holder: &str,
+        source_token: &str,
+        recipient: &str,
+        rights: &[String],
+    ) -> Result<(String, String)> {
+        // Authorization: the holder must actually hold this token. The
+        // (holder, token) saved_caps row is the proof, and its policy is the
+        // sub-object's wakeup tolerance — inherited, since it's the same sink.
+        let src = self
+            .list_saved_caps(holder)?
+            .into_iter()
+            .find(|r| r.token == source_token)
+            .ok_or_else(|| anyhow::anyhow!("delegate_held: {holder} does not hold this token"))?;
+        // The sub-object identity + the holder's own anchor cap.
+        let row = self
+            .lookup_sturdy_ref(source_token)?
+            .ok_or_else(|| anyhow::anyhow!("delegate_held: source ref is gone"))?;
+        let anchor = row.parent_cap_id.clone().ok_or_else(|| {
+            anyhow::anyhow!("delegate_held: source ref has no anchor cap to chain under")
+        })?;
+        // The recipient's own grant, chained under the holder's anchor so a
+        // sever of the holder's hold cascades — yet severable on its own.
+        let grant = self.grant_capability(&GrantParams {
+            subject_id: recipient.into(),
+            object_id: row.provider_id.clone(),
+            rights: rights.to_vec(),
+            parent_id: Some(anchor),
+            logical: None,
+            display_tag: None,
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: Some(row.interface.clone()),
+        })?;
+        // The recipient's own token for the SAME sub-object, anchored on its
+        // grant (so restore's is_severed(parent) check cascades correctly) and
+        // owned by the recipient (so it can restore it).
+        let token = self.mint_sturdy_ref(
+            &row.provider_id,
+            &row.interface,
+            row.object_id.as_deref(),
+            recipient,
+            Some(&grant),
+        )?;
+        // The recipient inherits the provider-offered name (it's the same
+        // sub-object); the recipient can relabel it later via the shelf.
+        self.record_saved_cap(
+            recipient,
+            &token,
+            &src.policy_kind,
+            src.policy_interval_ms,
+            src.name.as_deref().unwrap_or(""),
+        )?;
+        Ok((grant, token))
     }
 
     /// The durable caps a holder holds — re-vended at its handshake.
@@ -1574,7 +2031,7 @@ impl Broker {
         self.db.with(|c| -> Result<Vec<SavedCapRow>> {
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 ORDER BY created_at",
             )?;
             let rows = stmt
@@ -1604,7 +2061,7 @@ impl Broker {
             }
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
             )?;
             let mut q = stmt.query(params![holder, token])?;
@@ -1716,7 +2173,7 @@ impl Broker {
         let Some(before) = self.db.with(|c| -> Result<Option<SavedCapRow>> {
             let mut stmt = c.prepare(
                 "SELECT holder_id, token, policy_kind, policy_interval_ms,
-                        pending_payload, last_delivered_at, created_at
+                        pending_payload, last_delivered_at, created_at, name
                  FROM saved_caps WHERE holder_id = ?1 AND token = ?2",
             )?;
             let mut q = stmt.query(params![holder, token])?;
@@ -1796,6 +2253,7 @@ impl Broker {
             pending_payload: r.get(4)?,
             last_delivered_at: r.get(5)?,
             created_at: r.get(6)?,
+            name: r.get(7)?,
         })
     }
 
@@ -1976,13 +2434,37 @@ impl Broker {
         })
     }
 
+    /// Register a PERMANENT event listener — never removed for the process
+    /// lifetime. For the SSE/notify feeders that live as long as the node.
+    /// For a scoped listener (a per-grain watch), use [`subscribe`].
     pub fn on_event(&self, listener: impl Fn(&BrokerEvent) + Send + Sync + 'static) {
-        self.listeners.lock().unwrap().push(Box::new(listener));
+        let id = self.next_listener_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().push((id, Arc::new(listener)));
+    }
+
+    /// Register a REMOVABLE event listener. The returned [`Subscription`]
+    /// keeps it registered; dropping the handle deregisters it — so a
+    /// per-grain `Self.watch` doesn't leak a listener the way `on_event`
+    /// would (docs/self-discovery.md, migration step 2, `watch`).
+    #[must_use = "dropping the Subscription immediately deregisters the listener"]
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(&BrokerEvent) + Send + Sync + 'static,
+    ) -> Subscription {
+        let id = self.next_listener_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().push((id, Arc::new(listener)));
+        Subscription { listeners: self.listeners.clone(), id }
     }
 
     fn emit(&self, event: BrokerEvent) {
-        let listeners = self.listeners.lock().unwrap();
-        for l in listeners.iter() {
+        // Clone the Arc callbacks out under the lock, then invoke UNLOCKED —
+        // so a listener that drops its own Subscription (which re-locks the
+        // list to deregister) doesn't deadlock on the listeners mutex.
+        let cbs: Vec<Listener> = {
+            let listeners = self.listeners.lock().unwrap();
+            listeners.iter().map(|(_, l)| l.clone()).collect()
+        };
+        for l in &cbs {
             // Listener panics don't escape into broker invariants.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(&event)));
         }
@@ -2140,6 +2622,71 @@ mod tests {
         assert!(b.is_severed(&a));
         assert!(!b.is_severed(&bid));
         assert!(!b.is_severed(&parent));
+    }
+
+    #[test]
+    fn subtree_cap_ids_enumerates_descendants_inclusive() {
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root));
+        let grandchild = grant(&b, Some(&child));
+        // A separate root and its child — a different principal's authority.
+        let other = grant(&b, None);
+        let other_child = grant(&b, Some(&other));
+
+        let sub = b.subtree_cap_ids(&root);
+        // Root plus the whole chain beneath it, and nothing from the other tree.
+        assert!(sub.contains(&root));
+        assert!(sub.contains(&child));
+        assert!(sub.contains(&grandchild));
+        assert!(!sub.contains(&other));
+        assert!(!sub.contains(&other_child));
+        assert_eq!(sub.len(), 3);
+
+        // A leaf's subtree is just itself.
+        assert_eq!(b.subtree_cap_ids(&grandchild), std::iter::once(grandchild).collect());
+    }
+
+    #[test]
+    fn observer_token_round_trips_on_grant() {
+        let b = fresh();
+        let cap = grant(&b, None);
+        // No observer by default.
+        assert_eq!(b.observer_token(&cap).unwrap(), None);
+        // Attach, read back, overwrite (a re-save mints a fresh token).
+        b.set_observer_token(&cap, "tok-1").unwrap();
+        assert_eq!(b.observer_token(&cap).unwrap(), Some("tok-1".to_string()));
+        b.set_observer_token(&cap, "tok-2").unwrap();
+        assert_eq!(b.observer_token(&cap).unwrap(), Some("tok-2".to_string()));
+        // An unknown cap has no token (and no row) — None, not an error.
+        assert_eq!(b.observer_token("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn observer_for_walks_up_to_the_nearest_observer() {
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root)); // the caretaker minted for calls
+        let grandchild = grant(&b, Some(&child));
+
+        // No observer anywhere on the chain → None.
+        assert!(b.observer_for(&grandchild).unwrap().is_none());
+
+        // Attach to the grant with flags; a descendant caretaker resolves to
+        // it, flags and all.
+        b.set_observer_config(&root, "tok-grant", true, false).unwrap();
+        let c = b.observer_for(&child).unwrap().unwrap();
+        assert_eq!(c.token, "tok-grant");
+        assert!(c.capture && !c.gate);
+        assert_eq!(b.observer_for(&grandchild).unwrap().unwrap().token, "tok-grant");
+
+        // A nearer observer wins over a farther one.
+        b.set_observer_config(&child, "tok-child", false, true).unwrap();
+        let c = b.observer_for(&grandchild).unwrap().unwrap();
+        assert_eq!(c.token, "tok-child");
+        assert!(!c.capture && c.gate);
+        // The exact-lookup variant still only sees a cap's own token.
+        assert_eq!(b.observer_token(&grandchild).unwrap(), None);
     }
 
     #[test]
@@ -2338,14 +2885,448 @@ mod tests {
     }
 
     #[test]
+    fn delegated_saved_sub_cap_revends_to_recipient_and_cascades() {
+        // Phase-2 spike (docs/self-discovery.md, "sharing a held cap"):
+        // delegating a saved sub-cap from holder A to recipient B is a pure
+        // recombination of existing broker methods — the re-vend
+        // (list_saved_caps by holder) and restore (token-keyed) paths need no
+        // change. This proves the delegation data model: B is re-vended the
+        // SAME sub-object, and severing A's hold cascades to B.
+        let b = fresh();
+
+        // A holds a captured sub-cap: A's grant + a sturdy_ref for the
+        // sub-object (host provider + object_id recreate key), chained under
+        // A's cap, recorded in A's saved_caps. (The shape handle_captured_save
+        // produces.)
+        let mk = |subject: &str, parent: Option<&str>| {
+            b.grant_capability(&GrantParams {
+                subject_id: subject.into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: parent.map(|s| s.to_string()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap()
+        };
+        let a_cap = mk("grain-a", None);
+        let a_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
+            .unwrap();
+        b.record_saved_cap("grain-a", &a_token, "immediate", None, "").unwrap();
+
+        // Delegate to B: B gets its OWN grant (chained under A's cap) and its
+        // OWN sturdy_ref for the SAME sub-object, recorded under holder=B.
+        let b_grant = mk("grain-b", Some(&a_cap));
+        let b_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-b", Some(&b_grant))
+            .unwrap();
+        b.record_saved_cap("grain-b", &b_token, "immediate", None, "").unwrap();
+
+        // (1) B's wake re-vend keys on holder — list_saved_caps(B) sees it, so
+        //     the unchanged resolver delivers it to B on handshake.
+        let bs = b.list_saved_caps("grain-b").unwrap();
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].token, b_token);
+
+        // (2) B re-derives the SAME sub-object as A (provider, interface,
+        //     object_id) — restore is token-keyed and holder-agnostic.
+        let ra = b.restore_sturdy_ref_privileged(&a_token).unwrap().unwrap();
+        let rb = b.restore_sturdy_ref_privileged(&b_token).unwrap().unwrap();
+        assert_eq!(rb.provider_id, "provider");
+        assert_eq!(rb.interface, "foo.v1");
+        assert_eq!(rb.object_id, ra.object_id, "same recreate key → same sub-object");
+
+        // (3) While A's hold is live, B restores its OWN token fine (owner
+        //     check passes — the ref was minted with owner_subject = grain-b).
+        assert!(b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_some());
+
+        // (4) Sever A's hold → cascades to B: B's grant is severed (chained
+        //     under A), and B's token stops restoring because restore checks
+        //     is_severed(parent). B can't outlive the authority A lent it.
+        b.sever(&a_cap, "test").unwrap();
+        assert!(b.is_severed(&b_grant), "sever of A cascades to B's grant");
+        assert!(
+            b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_none(),
+            "B's delegated saved cap dies with A's hold"
+        );
+        assert!(
+            b.restore_sturdy_ref(&a_token, "grain-a").unwrap().is_none(),
+            "A's own saved cap dies too"
+        );
+    }
+
+    #[test]
+    fn delegate_held_mints_recipient_grant_and_authorizes() {
+        // Phase 0: the delegate_held method drives what the spike did by hand.
+        let b = fresh();
+        let mk = |subject: &str, parent: Option<&str>| {
+            b.grant_capability(&GrantParams {
+                subject_id: subject.into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: parent.map(|s| s.to_string()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap()
+        };
+        // A holds a saved sub-cap (with a non-default wakeup policy).
+        let a_cap = mk("grain-a", None);
+        let a_token = b
+            .mint_sturdy_ref("provider", "foo.v1", Some("obj-1"), "grain-a", Some(&a_cap))
+            .unwrap();
+        b.record_saved_cap("grain-a", &a_token, "debounce", Some(500), "").unwrap();
+
+        // Delegate to B via the method.
+        let (b_grant, b_token) = b
+            .delegate_held("grain-a", &a_token, "grain-b", &["read".into()])
+            .unwrap();
+
+        // Recipient re-vend pickup, same sub-object, inherited policy.
+        let bs = b.list_saved_caps("grain-b").unwrap();
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].token, b_token);
+        assert_eq!(bs[0].policy_kind, "debounce", "policy inherited from the source");
+        let rb = b.restore_sturdy_ref_privileged(&b_token).unwrap().unwrap();
+        assert_eq!(rb.provider_id, "provider");
+        assert_eq!(rb.interface, "foo.v1");
+        assert_eq!(rb.object_id.as_deref(), Some("obj-1"));
+
+        // Independently severable: severing B's grant revokes only B.
+        // (Sever a fresh delegation to check this without disturbing the rest.)
+        let (b2_grant, b2_token) = b
+            .delegate_held("grain-a", &a_token, "grain-b2", &[])
+            .unwrap();
+        b.sever(&b2_grant, "test").unwrap();
+        assert!(b.restore_sturdy_ref(&b2_token, "grain-b2").unwrap().is_none());
+        assert!(
+            b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_some(),
+            "severing one recipient must not touch another"
+        );
+
+        // Cascade: severing A's hold revokes every delegate.
+        b.sever(&a_cap, "test").unwrap();
+        assert!(b.is_severed(&b_grant));
+        assert!(b.restore_sturdy_ref(&b_token, "grain-b").unwrap().is_none());
+
+        // Authorization: a grain that doesn't hold the token can't delegate it.
+        let c_cap = mk("grain-c", None);
+        let c_token = b
+            .mint_sturdy_ref("provider", "bar.v1", Some("o"), "grain-c", Some(&c_cap))
+            .unwrap();
+        b.record_saved_cap("grain-c", &c_token, "immediate", None, "").unwrap();
+        assert!(
+            b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
+            "grain-b does not hold grain-c's token"
+        );
+    }
+
+    #[test]
+    fn is_rooted_by_covers_own_and_delegated_but_not_others() {
+        let b = fresh();
+        // "me" holds a root and delegates a child onward to a subagent.
+        let my_root = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let delegated = b
+            .grant_capability(&GrantParams {
+                subject_id: "subagent".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: Some(my_root.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // Someone else's cap, unrelated to me.
+        let other = b
+            .grant_capability(&GrantParams {
+                subject_id: "other".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        assert!(b.is_rooted_by("me", &my_root).unwrap(), "my own cap");
+        assert!(b.is_rooted_by("me", &delegated).unwrap(), "a cap I delegated onward");
+        assert!(!b.is_rooted_by("me", &other).unwrap(), "someone else's cap is out of scope");
+        // The delegate does NOT root my cap (rooting is downward only).
+        assert!(!b.is_rooted_by("subagent", &my_root).unwrap());
+    }
+
+    #[test]
+    fn subscribe_fires_events_and_drop_deregisters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let b = fresh();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let sub = b.subscribe(move |ev| {
+            if matches!(ev, BrokerEvent::Mint { .. }) {
+                h2.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // A grant emits Mint -> the listener runs.
+        let _g = grant(&b, None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Dropping the handle deregisters: further events don't reach it.
+        drop(sub);
+        let _g2 = grant(&b, None);
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "dropped subscription must not fire");
+    }
+
+    #[test]
+    fn unbind_slot_retires_the_binding_but_keeps_the_authority() {
+        let b = fresh();
+        let id = b
+            .grant_capability(&GrantParams {
+                subject_id: "chat".into(),
+                object_id: "provider".into(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: Some("llm".into()),
+                offer_interface: Some("llm.chat.v1".into()),
+            })
+            .unwrap();
+        // A delegation chained under the binding (a subagent's llm).
+        let child = grant(&b, Some(&id));
+
+        b.unbind_slot(&id).unwrap();
+
+        // The slot membership is gone...
+        let row = b.get_capability(&id).unwrap().unwrap();
+        assert_eq!(row.logical, None, "unbind clears the slot's logical");
+        // ...but the authority is untouched: the row is live, still a
+        // held cap (label preserved), and the delegation under it works.
+        assert!(!b.is_severed(&id), "unbind must not sever");
+        assert!(!b.is_severed(&child), "delegations under the displaced grant survive");
+        let held = b.held_caps("chat").unwrap();
+        let h = held.iter().find(|c| c.cap_id == id).expect("still held");
+        assert_eq!(h.logical, None);
+        assert_eq!(h.label.as_deref(), Some("llm"), "display label survives the unbind");
+        // Severing remains available as its own explicit act.
+        b.sever(&id, "explicit").unwrap();
+        assert!(b.is_severed(&child), "an explicit sever still cascades");
+    }
+
+    #[test]
+    fn held_caps_projects_detail_and_merges_live_saved() {
+        // The discovery walk: a subject's held grants + its live saved caps,
+        // with detail (rights, label, interface, provenance), and severed
+        // saved caps dropped.
+        let b = fresh();
+        // A grant with full provenance: offered, labeled, rights, interface.
+        let g = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "backend".into(),
+                rights: vec!["read".into(), "write".into()],
+                parent_id: None,
+                logical: Some("repos".into()),
+                display_tag: None,
+                offerer_username: Some("alice".into()),
+                offer_label: Some("my-repo".into()),
+                offer_interface: Some("forgejo.v1".into()),
+            })
+            .unwrap();
+        // Two saved caps the subject holds: one live, one about-to-be-severed.
+        let anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let live_tok = b
+            .mint_sturdy_ref("provider", "trigger.v1", Some("o1"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &live_tok, "immediate", None, "").unwrap();
+        let dead_anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider2".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let dead_tok = b
+            .mint_sturdy_ref("provider2", "trigger.v1", Some("o2"), "me", Some(&dead_anchor))
+            .unwrap();
+        b.record_saved_cap("me", &dead_tok, "immediate", None, "").unwrap();
+        b.sever(&dead_anchor, "test").unwrap();
+
+        let held = b.held_caps("me").unwrap();
+        // The offered grant, projected with detail.
+        let repo = held.iter().find(|c| c.cap_id == g).expect("grant present");
+        assert_eq!(repo.source, CapSource::Grant);
+        assert_eq!(repo.interface.as_deref(), Some("forgejo.v1"));
+        assert_eq!(repo.label.as_deref(), Some("my-repo"));
+        assert_eq!(repo.rights, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(repo.offerer_username.as_deref(), Some("alice"));
+        assert_eq!(repo.object_id, "backend");
+        // The live saved cap merged in; the severed one did NOT.
+        let saved: Vec<_> = held.iter().filter(|c| c.source == CapSource::Saved).collect();
+        assert_eq!(saved.len(), 1, "only the live saved cap should merge");
+        assert_eq!(saved[0].token.as_deref(), Some(live_tok.as_str()));
+        assert_eq!(saved[0].interface.as_deref(), Some("trigger.v1"));
+        assert_eq!(saved[0].object_id, "provider");
+    }
+
+    #[test]
+    fn saved_cap_name_labels_the_held_entry() {
+        let b = fresh();
+        let anchor = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "provider".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // A named saved cap and an unnamed one.
+        let named = b
+            .mint_sturdy_ref("provider", "forgejo.v1", Some("o1"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &named, "immediate", None, "acme/backend · write").unwrap();
+        let unnamed = b
+            .mint_sturdy_ref("provider", "trigger.v1", Some("o2"), "me", Some(&anchor))
+            .unwrap();
+        b.record_saved_cap("me", &unnamed, "immediate", None, "").unwrap();
+
+        let held = b.held_caps("me").unwrap();
+        let by_tok = |t: &str| {
+            held.iter()
+                .find(|c| c.token.as_deref() == Some(t))
+                .and_then(|c| c.label.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(by_tok(&named), "acme/backend · write", "the provider name labels the entry");
+        assert_eq!(by_tok(&unnamed), "trigger.v1", "an unnamed save falls back to the interface");
+
+        // A later unnamed re-save must NOT wipe the provider's name.
+        b.record_saved_cap("me", &named, "immediate", None, "").unwrap();
+        assert_eq!(by_tok(&named), "acme/backend · write", "re-save keeps the name");
+    }
+
+    #[test]
+    fn held_is_not_rooted() {
+        // Held (subject) and rooted (subtree) are different sets. A cap I
+        // delegated onward is in MY rooted subtree but on the DELEGATE's
+        // shelf, not mine; a cap shared to me is on my shelf but rooted by
+        // the sharer.
+        let b = fresh();
+        // My own root grant.
+        let my_root = b
+            .grant_capability(&GrantParams {
+                subject_id: "me".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        // I delegate it onward to a subagent (chained under my root).
+        let delegated = b
+            .grant_capability(&GrantParams {
+                subject_id: "subagent".into(),
+                object_id: "obj".into(),
+                rights: vec![],
+                parent_id: Some(my_root.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+
+        let my_held: Vec<_> = b.held_caps("me").unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(my_held.contains(&my_root), "my root is on my shelf");
+        assert!(!my_held.contains(&delegated), "a cap I delegated onward is NOT on my shelf");
+
+        // But the delegated cap IS in my rooted subtree (I can sever it).
+        let my_rooted: Vec<_> =
+            b.rooted_caps(&my_root).unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(my_rooted.contains(&my_root), "root is in its own subtree");
+        assert!(my_rooted.contains(&delegated), "a cap I rooted is in my subtree");
+        // And it's on the delegate's shelf.
+        let sub_held: Vec<_> =
+            b.held_caps("subagent").unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert_eq!(sub_held, vec![delegated.clone()], "the delegate holds it");
+    }
+
+    #[test]
+    fn rooted_caps_filters_severed_descendants() {
+        // rooted_caps walks the subtree but drops severed caps (sever does
+        // not prune the parent map, so the walk must filter).
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root));
+        let grandchild = grant(&b, Some(&child));
+        // Sever the middle: child + grandchild go, root stays.
+        b.sever(&child, "test").unwrap();
+        let ids: Vec<_> = b.rooted_caps(&root).unwrap().iter().map(|c| c.cap_id.clone()).collect();
+        assert!(ids.contains(&root));
+        assert!(!ids.contains(&child), "severed cap dropped");
+        assert!(!ids.contains(&grandchild), "transitively-severed cap dropped");
+    }
+
+    #[test]
     fn saved_caps_record_list_pending_and_forget() {
         let b = fresh();
-        b.record_saved_cap("source", "tokA", "piggyback", None).unwrap();
-        b.record_saved_cap("source", "tokB", "debounce", Some(300_000)).unwrap();
+        b.record_saved_cap("source", "tokA", "piggyback", None, "").unwrap();
+        b.record_saved_cap("source", "tokB", "debounce", Some(300_000), "").unwrap();
         assert_eq!(b.list_saved_caps("source").unwrap().len(), 2);
 
         // Dedup per (holder, token): re-record updates the policy in place.
-        b.record_saved_cap("source", "tokA", "immediate", None).unwrap();
+        b.record_saved_cap("source", "tokA", "immediate", None, "").unwrap();
         let caps = b.list_saved_caps("source").unwrap();
         assert_eq!(caps.len(), 2);
         assert_eq!(
@@ -2386,9 +3367,9 @@ mod tests {
         let t1 = b.mint_sturdy_ref("sink", "trigger.v1", Some("a"), "sink", Some(&parent)).unwrap();
         let t2 = b.mint_sturdy_ref("sink", "trigger.v1", Some("b"), "sink", Some(&parent)).unwrap();
         let t3 = b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
-        b.record_saved_cap("src1", &t1, "piggyback", None).unwrap();
-        b.record_saved_cap("src2", &t2, "piggyback", None).unwrap();
-        b.record_saved_cap("src3", &t3, "piggyback", None).unwrap();
+        b.record_saved_cap("src1", &t1, "piggyback", None, "").unwrap();
+        b.record_saved_cap("src2", &t2, "piggyback", None, "").unwrap();
+        b.record_saved_cap("src3", &t3, "piggyback", None, "").unwrap();
 
         // Nothing pending yet -> nothing to drain.
         assert!(b.pending_piggyback_for_target("sink").unwrap().is_empty());
@@ -2402,7 +3383,7 @@ mod tests {
         // A non-piggyback pending targeting sink is NOT returned here (it
         // drains via immediate/Defer, not the natural-wake path).
         let t4 = b.mint_sturdy_ref("sink", "trigger.v1", Some("d"), "sink", Some(&parent)).unwrap();
-        b.record_saved_cap("src4", &t4, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("src4", &t4, "debounce", Some(1000), "").unwrap();
         b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
         assert_eq!(
             b.pending_piggyback_for_target("sink").unwrap(),
@@ -2426,9 +3407,9 @@ mod tests {
         let t_other = b
             .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-2"), "sink", Some(&parent))
             .unwrap();
-        b.record_saved_cap("outline", &t_out, "debounce", Some(1000)).unwrap();
-        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000)).unwrap();
-        b.record_saved_cap("outline", &t_other, "debounce", Some(1000)).unwrap();
+        b.record_saved_cap("outline", &t_out, "debounce", Some(1000), "").unwrap();
+        b.record_saved_cap("memos", &t_mem, "debounce", Some(1000), "").unwrap();
+        b.record_saved_cap("outline", &t_other, "debounce", Some(1000), "").unwrap();
 
         // inbox_for_token resolves the (provider, object_id).
         assert_eq!(
@@ -2457,18 +3438,18 @@ mod tests {
         let p = b"cursor";
 
         // immediate -> deliver synchronously every fire.
-        b.record_saved_cap("h", "imm", "immediate", None).unwrap();
+        b.record_saved_cap("h", "imm", "immediate", None, "").unwrap();
         assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1000).unwrap(), FireAction::DeliverNow);
         assert_eq!(b.route_saved_cap_fire("h", "imm", p, 1100).unwrap(), FireAction::DeliverNow);
 
         // piggyback -> never wake; just coalesce.
-        b.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+        b.record_saved_cap("h", "pig", "piggyback", None, "").unwrap();
         assert_eq!(b.route_saved_cap_fire("h", "pig", p, 1000).unwrap(), FireAction::Hold);
 
         // debounce -> first fire of a burst schedules a one-shot drain;
         // subsequent fires coalesce (Hold); after a drain, the next burst
         // schedules again.
-        b.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+        b.record_saved_cap("h", "deb", "debounce", Some(300_000), "").unwrap();
         assert_eq!(
             b.route_saved_cap_fire("h", "deb", p, 1_000).unwrap(),
             FireAction::Defer { fire_at: 301_000, repeat_ms: None }
@@ -2483,7 +3464,7 @@ mod tests {
         );
 
         // digest -> like debounce but periodic (repeat_ms set).
-        b.record_saved_cap("h", "dig", "digest", Some(86_400_000)).unwrap();
+        b.record_saved_cap("h", "dig", "digest", Some(86_400_000), "").unwrap();
         assert_eq!(
             b.route_saved_cap_fire("h", "dig", p, 0).unwrap(),
             FireAction::Defer { fire_at: 86_400_000, repeat_ms: Some(86_400_000) }
@@ -2627,6 +3608,38 @@ mod tests {
         assert_eq!(count, 1);
         // Flushing again is a no-op.
         assert_eq!(b.flush_audit().unwrap(), 0);
+    }
+
+    #[test]
+    fn two_phase_invoked_then_completion_are_distinct_durable_rows() {
+        // The caretaker records `invoked` before the forward and `ok`/`error`
+        // after (docs/audit.md). They differ only by status, so they land as
+        // two coalesce keys — two durable rows — which is what lets an
+        // in-flight or crashed call show up as an `invoked` with no matching
+        // completion.
+        let b = fresh();
+        let mk = |status| AuditInput {
+            caretaker_id: "c".into(),
+            subject_id: "s".into(),
+            session_id: None,
+            interface: Some("llm.chat.v1".into()),
+            operation: "llm.chat.v1#0".into(),
+            status,
+            error: None,
+        };
+        b.audit(&mk(AuditStatus::Invoked)).unwrap();
+        b.audit(&mk(AuditStatus::Ok)).unwrap();
+        b.flush_audit().unwrap();
+        let statuses: Vec<String> = b.db().with(|c| {
+            let mut s = c
+                .prepare("SELECT status FROM audit_events ORDER BY status")
+                .unwrap();
+            s.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        });
+        assert_eq!(statuses, vec!["invoked".to_string(), "ok".to_string()]);
     }
 
     #[test]

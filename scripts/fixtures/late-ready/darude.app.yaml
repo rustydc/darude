@@ -8,17 +8,15 @@ version: 0.0.1
 # supervisor must treat the missed gate as an alert, keep watching the
 # live child, and mark the grain ready late — not abandon it wedged at
 # `starting` (the pre-fix behavior). Installed only by the e2e.
-default_grain: app
 
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.local/late-ready"
-      archive: "img.tar"
-      command: ["/bin/sh", "/app/serve.sh"]
-    routes:
-      - path: /
-        type: http
-    ready_secs: 2
+runtime:
+  type: image
+  image: "darude.local/late-ready"
+  archive: "img.tar"
+  command: ["/bin/sh", "/app/serve.sh"]
+
+routes:
+  - path: /
+    type: http
+
+ready_secs: 2

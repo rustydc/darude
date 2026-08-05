@@ -684,7 +684,7 @@ mod tests {
             let (db, broker, sessions, starter) = deps();
 
             // piggyback -> Hold: coalesce, schedule nothing.
-            broker.record_saved_cap("h", "pig", "piggyback", None).unwrap();
+            broker.record_saved_cap("h", "pig", "piggyback", None, "").unwrap();
             assert!(fire_durable(
                 "h", "pig", b"c1", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
             ).await.unwrap());
@@ -695,7 +695,7 @@ mod tests {
             assert_eq!(pending.as_deref(), Some(&b"c1"[..]));
 
             // debounce -> Defer: a one-shot drain at now + interval.
-            broker.record_saved_cap("h", "deb", "debounce", Some(300_000)).unwrap();
+            broker.record_saved_cap("h", "deb", "debounce", Some(300_000), "").unwrap();
             assert!(fire_durable(
                 "h", "deb", b"c2", 1_000, None, &db, &broker, sessions.clone(), starter.clone()
             ).await.unwrap());
@@ -729,7 +729,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let (db, broker, sessions, starter) = deps();
-            broker.record_saved_cap("h", "tok", "digest", Some(60_000)).unwrap();
+            broker.record_saved_cap("h", "tok", "digest", Some(60_000), "").unwrap();
 
             // Registered but nothing pending -> alive, nothing delivered.
             assert!(drain_durable(
@@ -777,8 +777,8 @@ mod tests {
         let t2 = broker
             .mint_sturdy_ref("sink", "trigger.v1", Some("inbox-1"), "sink", Some(&parent))
             .unwrap();
-        broker.record_saved_cap("srcA", &t1, "immediate", None).unwrap();
-        broker.record_saved_cap("srcB", &t2, "immediate", None).unwrap();
+        broker.record_saved_cap("srcA", &t1, "immediate", None, "").unwrap();
+        broker.record_saved_cap("srcB", &t2, "immediate", None, "").unwrap();
         broker.set_saved_cap_pending("srcA", &t1, &blob("cur-A")).unwrap();
         broker.set_saved_cap_pending("srcB", &t2, &blob("cur-B")).unwrap();
 
@@ -810,7 +810,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let (db, broker, sessions, starter) = deps();
-            broker.record_saved_cap("src", "tok", "debounce", Some(60_000)).unwrap();
+            broker.record_saved_cap("src", "tok", "debounce", Some(60_000), "").unwrap();
 
             let hook = DurableTriggerHook::new(
                 "src".into(), "tok".into(), None,
@@ -846,7 +846,7 @@ mod tests {
             let token = broker
                 .mint_sturdy_ref("provider", "trigger.v1", Some("obj"), "provider", None)
                 .unwrap();
-            broker.record_saved_cap("src", &token, "immediate", None).unwrap();
+            broker.record_saved_cap("src", &token, "immediate", None, "").unwrap();
 
             let hook = DurableTriggerHook::new(
                 "src".into(), token.clone(), None,
@@ -999,7 +999,7 @@ mod tests {
             let token = broker
                 .mint_sturdy_ref("sink", "trigger.v1", Some(&obj_b64), "sink", Some(&parent))
                 .unwrap();
-            broker.record_saved_cap("holder", &token, "immediate", None).unwrap();
+            broker.record_saved_cap("holder", &token, "immediate", None, "").unwrap();
 
             // Serialize a trigger batch (root = TriggerParams { payloads }) with
             // one text poke — the durable pending/scheduled format.
@@ -1019,6 +1019,212 @@ mod tests {
             assert!(delivered, "immediate fire should DeliverNow");
             assert_eq!(got.borrow().as_deref(), Some("changed!"),
                 "the grain's Trigger must receive the coalesced payload");
+        });
+    }
+
+    // Phase 4 — held-cap delegation across a wake + sever, end to end.
+    //
+    // A holder holds a saved sub-cap on a (fake, real-session) grain; it
+    // DELEGATES that cap — over the grain-facing delegate.v1 surface
+    // (DelegateImpl) — to a recipient. We then prove, against the SAME
+    // durable-delivery machinery a real hibernated grain uses:
+    //
+    //   1. the recipient's OWN token DELIVERS: fire_durable restores it
+    //      through a real SessionPool dial to the grain (the wake path)
+    //      and the grain's Trigger receives the payload — the delegated
+    //      cap works across the membrane, exactly like the holder's did;
+    //   2. the recipient re-vends it at its handshake (list_saved_caps);
+    //   3. severing the HOLDER's hold CASCADES: the recipient's token
+    //      stops restoring (restore_sturdy_ref_privileged -> None) and
+    //      fire_durable now reports not-delivered — revocation reaches
+    //      the delegate through the parent chain, no coordination.
+    #[test]
+    fn delegated_cap_delivers_across_a_wake_then_severs() {
+        use darude_wire::restorable_capnp::restorable;
+        use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
+
+        struct RecordingTrigger {
+            got: Rc<std::cell::RefCell<Option<String>>>,
+        }
+        impl darude_wire::persistent_capnp::persistent::Server for RecordingTrigger {}
+        impl trigger::Server for RecordingTrigger {
+            fn trigger(
+                &mut self,
+                params: trigger::TriggerParams,
+                _results: trigger::TriggerResults,
+            ) -> Promise<(), Error> {
+                let text = (|| -> Result<String, Error> {
+                    let payloads = params.get()?.get_payloads()?;
+                    if payloads.is_empty() {
+                        return Ok(String::new());
+                    }
+                    match payloads.get(0).which()? {
+                        trigger_value::Which::Text(t) => Ok(t?.to_str()?.to_string()),
+                        _ => Ok(String::new()),
+                    }
+                })();
+                match text {
+                    Ok(t) => {
+                        *self.got.borrow_mut() = Some(t);
+                        Promise::ok(())
+                    }
+                    Err(e) => Promise::err(e),
+                }
+            }
+        }
+        struct DelegRestorer {
+            got: Rc<std::cell::RefCell<Option<String>>>,
+        }
+        impl darude_wire::persistent_capnp::persistent::Server for DelegRestorer {}
+        impl restorable::Server for DelegRestorer {
+            fn restore(
+                &mut self,
+                _params: restorable::RestoreParams,
+                mut results: restorable::RestoreResults,
+            ) -> Promise<(), Error> {
+                let trig: trigger::Client =
+                    capnp_rpc::new_client(RecordingTrigger { got: self.got.clone() });
+                results.get().get_cap().set_as_capability(trig.into_client_hook());
+                Promise::ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
+            use darude_wire::delegate_v1_capnp::delegate;
+
+            let db = Db::memory().unwrap();
+            let broker = Arc::new(Broker::new(db.clone()).unwrap());
+
+            // Fake "sink" grain with a real session.sock under the pool dir.
+            let data_dir =
+                std::env::temp_dir().join(format!("darude-deleg-{}", uuid::Uuid::new_v4()));
+            let run = data_dir.join("instances").join("sink").join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let sock = run.join("session.sock");
+            let got: Rc<std::cell::RefCell<Option<String>>> =
+                Rc::new(std::cell::RefCell::new(None));
+            let got_f = got.clone();
+            let factory: SessionFactory = Rc::new(move |_ctx| {
+                let got_f = got_f.clone();
+                Box::pin(async move {
+                    let r: restorable::Client =
+                        capnp_rpc::new_client(DelegRestorer { got: got_f.clone() });
+                    Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            let sessions = Rc::new(SessionPool::new(data_dir));
+            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
+
+            // The holder's saved sub-cap on the sink grain (objectId set =>
+            // restore path), anchored on the holder's own hold grant.
+            let hold = broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: "holder".into(),
+                    object_id: "sink".into(),
+                    rights: Vec::new(),
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let obj_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"doc-1");
+            let token_a = broker
+                .mint_sturdy_ref("sink", "trigger.v1", Some(&obj_b64), "holder", Some(&hold))
+                .unwrap();
+            broker.record_saved_cap("holder", &token_a, "immediate", None, "").unwrap();
+
+            // Delegate it to "recipient" over the grain-facing surface.
+            let auth = broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: "holder".into(),
+                    object_id: "holder".into(),
+                    rights: Vec::new(),
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let deleg: delegate::Client = capnp_rpc::new_client(crate::rpc::delegate::DelegateImpl {
+                broker: broker.clone(),
+                holder_instance_id: "holder".into(),
+                authority_cap_id: auth,
+            });
+            let mut req = deleg.delegate_request();
+            req.get().set_token(token_a.as_bytes());
+            req.get().set_recipient("recipient");
+            let resp = req.send().promise.await.unwrap();
+            let token_b = std::str::from_utf8(resp.get().unwrap().get_recipient_token().unwrap())
+                .unwrap()
+                .to_string();
+
+            // (2) The recipient re-vends it at its handshake.
+            let saved = broker.list_saved_caps("recipient").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].token, token_b);
+            let b_parent = broker
+                .restore_sturdy_ref_privileged(&token_b)
+                .unwrap()
+                .unwrap()
+                .parent_cap_id;
+
+            // (1) The recipient's OWN token delivers across a real dial —
+            // the wake path a hibernated grain takes.
+            let payload = {
+                let mut msg = capnp::message::Builder::new_default();
+                msg.init_root::<trigger::trigger_params::Builder>()
+                    .init_payloads(1)
+                    .get(0)
+                    .set_text("delegated!");
+                capnp::serialize::write_message_to_words(&msg)
+            };
+            let delivered = fire_durable(
+                "recipient", &token_b, &payload, 1_000, b_parent.as_deref(),
+                &db, &broker, sessions.clone(), starter.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(delivered, "delegated cap should DeliverNow across the wake");
+            assert_eq!(got.borrow().as_deref(), Some("delegated!"),
+                "the grain's Trigger must receive the delegated payload");
+
+            // (3) Sever the HOLDER's hold -> cascades to the delegate.
+            broker.sever(&hold, "test").unwrap();
+            assert!(
+                broker.restore_sturdy_ref_privileged(&token_b).unwrap().is_none(),
+                "severing the holder's hold must revoke the recipient's token"
+            );
+            *got.borrow_mut() = None;
+            let after = fire_durable(
+                "recipient", &token_b, &payload, 2_000, b_parent.as_deref(),
+                &db, &broker, sessions, starter,
+            )
+            .await
+            .unwrap();
+            assert!(!after, "a severed delegate must not deliver");
+            assert!(got.borrow().is_none(), "no payload should reach the grain post-sever");
         });
     }
 }

@@ -51,3 +51,8 @@ secrets:
       DARUDE_MEMOS_ADMIN_TOKEN to auto-provision per-session users
       and mint their per-user tokens.
 
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

@@ -416,7 +416,7 @@ fn main() -> Result<()> {
         let mgr = ProcessManager::new(home_dir());
 
         // Durable exit watches: persisted rows reload cap-less; each is
-        // re-armed from ctx.restored at the next handshake. The probe is a
+        // re-armed via Self.restore at the next handshake. The probe is a
         // registry lookup (Sync, in-memory), so the WatchSet (Rc, !Send)
         // stays on this LocalSet with serve_sessions while the poller reads
         // through the manager's thread-safe API. An unknown id means the
@@ -457,7 +457,7 @@ fn main() -> Result<()> {
         let dir_f = repos_dir.clone();
         let mgr_f = mgr.clone();
         let watches_f = watches.clone();
-        let factory: SessionFactory = Rc::new(move |mut sctx: SessionContext| {
+        let factory: SessionFactory = Rc::new(move |sctx: SessionContext| {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
             let mgr = mgr_f.clone();
             let watches = watches_f.clone();
@@ -473,10 +473,20 @@ fn main() -> Result<()> {
             // convention.
             let allow_control = rights::allows(&sctx.rights, "control");
             Box::pin(async move {
-                // Re-arm: the platform re-vends a durable Trigger per
-                // saved token (Mechanism 2). Bind each back to its watch.
-                watches.rearm(&mut sctx.restored);
                 let mut requires = sctx.requires;
+                // Re-arm persisted watches: re-derive each saved
+                // token's durable Trigger via Self.restore (the
+                // pushed `restored` re-vend is retired).
+                if let Some(sc) =
+                    requires.take::<darude_runtime::self_::Client>("self")
+                {
+                    watches.rearm_from_self(&sc).await;
+                    // Initial bindings are a PULL: the handshake pushes
+                    // only the platform-synth bootstrap; the `repos`
+                    // slot merges in from Self.held() before the
+                    // take_all below.
+                    requires.pull_from_self(&sc).await;
+                }
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
                 if !bound.is_empty() {
                     // Unique names from the binding labels (dedup defensively).

@@ -263,8 +263,17 @@ pub fn spawn_authorized(
     scope: &SpawnScope,
     spawner_id: &str,
     package_id: &str,
+    app_id: &str,
 ) -> anyhow::Result<()> {
-    if scope.packages.iter().any(|p| p == package_id) {
+    // An explicit entry may name either identity: the install-minted
+    // package ROW id (the sibling-only default entry) or the
+    // manifest-stable APP id (what a manifest-declared `spawn:<id>`
+    // names — row ids are per-install uuids a manifest can't know).
+    if scope
+        .packages
+        .iter()
+        .any(|p| p == package_id || (!app_id.is_empty() && p == app_id))
+    {
         return Ok(());
     }
     if scope.star {
@@ -286,6 +295,39 @@ pub fn spawn_authorized(
         "cap not authorized to spawn package {package_id} (explicit scope: {:?})",
         scope.packages
     )
+}
+
+/// Resolve a spawn() packageId reference to an installed package.
+/// Accepts either a package ROW id (the install-minted uuid — what
+/// the empty-packageId self-spawn resolves to) or a manifest APP id
+/// (`id:` in the yaml — the stable name a caller or a manifest's
+/// `spawn:<id>` scope entry can know statically). An app-id lookup
+/// takes the newest install. Returns (row_id, manifest).
+pub fn resolve_package_ref(
+    db: &Db,
+    package_ref: &str,
+) -> anyhow::Result<(String, crate::manifest::Manifest)> {
+    if let Ok(m) = crate::rpc::offer::read_manifest_for_package(db, package_ref) {
+        return Ok((package_ref.to_string(), m));
+    }
+    let rows: Vec<(String, String)> = db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = c.prepare(
+            "SELECT id, manifest_json FROM app_packages ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for (row_id, manifest_json) in rows {
+        let is_match = serde_json::from_str::<serde_json::Value>(&manifest_json)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(|i| i == package_ref))
+            .unwrap_or(false);
+        if is_match {
+            let m = crate::rpc::offer::read_manifest_for_package(db, &row_id)?;
+            return Ok((row_id, m));
+        }
+    }
+    anyhow::bail!("package {package_ref} not registered")
 }
 
 /// Is `package_id` blocked in the spawn ledger for `spawner_id` or
@@ -504,18 +546,18 @@ pub fn mint_spawn_grant(
     // both shapes — and its declared api, the interface a stash
     // delivery vends.
     let (source_provides, source_api): (Vec<String>, Option<String>) =
-        match crate::rpc::offer::read_manifest_and_grain_for_instance(db, &row.object_id) {
-            Ok((m, gid)) => {
-                let sg = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+        match crate::rpc::offer::read_manifest_for_instance(db, &row.object_id) {
+            Ok(m) => {
+                let sg = &m.grain;
                 (sg.exports(), sg.api.clone())
             }
             Err(e) => anyhow::bail!("grant cap {}: source manifest: {e}", row.id),
         };
 
     let (logical, display_tag, offer_label, offer_interface) = if g.slot.is_empty() {
-        // Stash delivery: vends the source's api through the child's
-        // accept_cap inlet (persisted on the row; the readiness
-        // replay re-delivers exactly it).
+        // Stash delivery: a plain grant of the source's api, which the
+        // child projects out of Self.held() (the persisted interface
+        // pins exactly what was granted).
         let Some(api) = source_api else {
             anyhow::bail!(
                 "grant cap {}: source {} declares no api to deliver",
@@ -609,8 +651,7 @@ impl spawn::Server for SpawnImpl {
             let list = pry!(p.get_grants());
             for g in list.iter() {
                 // Any typed client works as a carrier for pulling the
-                // raw hook out of the cap pointer (same trick as the
-                // accept_cap receivers).
+                // raw hook out of the cap pointer.
                 let carrier: spawn::Client = pry!(g.get_cap().get_as_capability());
                 let hook = capnp::capability::FromClientHook::into_client_hook(carrier);
                 let Some(caretaker_id) = caretaker_row_id(&*hook) else {
@@ -777,11 +818,12 @@ impl spawn::Server for SpawnImpl {
             .into_iter()
             .filter_map(|pkg| {
                 let m = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg).ok()?;
-                let grains = m
-                    .grains
-                    .iter()
-                    .filter_map(|g| g.api.clone().map(|api| (g.id.clone(), api)))
-                    .collect();
+                let g = &m.grain;
+                let grains = g
+                    .api
+                    .clone()
+                    .map(|api| vec![(g.id.clone(), api)])
+                    .unwrap_or_default();
                 Some(Row { id: pkg, name: m.name.clone(), version: m.version.clone(), grains })
             })
             .collect();
@@ -824,13 +866,23 @@ async fn do_spawn(
     spawn_mask: Vec<String>,
     results: &mut spawn::SpawnResults,
 ) -> anyhow::Result<()> {
-    // 0. Authorization + governance, all before any row exists, all
+    // 0. Resolve the packageId reference. spawn() addresses a package
+    //    by either its install-minted ROW id (what the empty-packageId
+    //    self-spawn resolves to) or its manifest-stable APP id (what a
+    //    caller names statically — e.g. basic-chat spawning
+    //    "llm-enforcer"; row ids are per-install uuids no manifest can
+    //    know). Resolved before the gate so authorization sees both
+    //    identities and the ledger records the real row.
+    let (package_id, pkg_manifest) = resolve_package_ref(&db, &package_id)?;
+    let app_id = pkg_manifest.id.clone();
+
+    // 0.5 Authorization + governance, all before any row exists, all
     //    recorded in the spawn ledger (refusals included — the owner
     //    sees what a grain TRIED, the egress-ledger discipline):
     //    scope gate (explicit entry, or star ∩ live owner launch
     //    policy), owner blocks (spawner or any ancestor), then the
     //    platform resource limits (depth / subtree / rate).
-    let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id)
+    let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id, &app_id)
         .and_then(|()| {
             match spawn_block_on_chain(&db, &broker, &spawner_id, &package_id)? {
                 Some(holder) if holder == spawner_id => {
@@ -853,56 +905,39 @@ async fn do_spawn(
     // policy event; no ledger row).
     let child_bound = narrow_mask(&scope, &spawn_mask)?;
 
-    // 1. Look up the package + its manifest, then pick the grain
-    //    template. When `grain_hint` names a grain, use it (and check
-    //    it advertises the interface); otherwise select by interface
-    //    alone, which is an error if more than one grain matches (the
-    //    caller must then disambiguate with grainId).
-    let pkg_manifest = crate::rpc::offer::read_manifest_for_package(&db, &package_id)
-        .with_context(|| format!("package {package_id} not registered"))?;
-    let grain = if !grain_hint.is_empty() {
-        let g = pkg_manifest.grain(&grain_hint).ok_or_else(|| {
-            anyhow::anyhow!("package {package_id} has no grain `{grain_hint}`")
-        })?;
-        if g.api.as_deref() != Some(interface.as_str()) {
-            anyhow::bail!("grain `{grain_hint}` does not declare api {interface}");
-        }
-        g
-    } else {
-        let matching: Vec<&crate::manifest::GrainConfig> = pkg_manifest
-            .grains
-            .iter()
-            .filter(|g| g.api.as_deref() == Some(interface.as_str()))
-            .collect();
-        match matching.as_slice() {
-            [g] => *g,
-            [] => anyhow::bail!(
-                "package {package_id} has no grain advertising interface {interface}"
-            ),
-            _ => anyhow::bail!(
-                "package {package_id} has multiple grains advertising {interface}; \
-                 pass grainId to disambiguate"
-            ),
-        }
-    };
+    // 1. The package's one grain must advertise the requested
+    //    interface. `grain_hint` (the wire's grainId, a multi-grain
+    //    relic) is validated when present but selects nothing — a
+    //    package IS a grain now.
+    let grain = &pkg_manifest.grain;
+    if !grain_hint.is_empty() && grain_hint != grain.id {
+        anyhow::bail!("package {package_id} has no grain `{grain_hint}`");
+    }
+    if grain.api.as_deref() != Some(interface.as_str()) {
+        anyhow::bail!(
+            "package {package_id} does not advertise interface {interface}"
+        );
+    }
     let grain_id = grain.id.clone();
 
-    // 1b. A keep-spawn ends with the child's interface offered back
-    //     through the spawner's accept_cap.v1 inlet — validate the
-    //     inlet exists BEFORE the instance is created, so a keep that
-    //     can't be honored fails with no orphan (same fail-closed
-    //     posture as grant validation).
+    // 1b. A keep-spawn ends with the child's interface granted back
+    //     to the spawner, who pulls it from Self.held() — validate the
+    //     spawner HAS a Self (a self.v1 require) BEFORE the instance
+    //     is created, so a keep that could never be seen fails with no
+    //     orphan (same fail-closed posture as grant validation).
     if keep {
-        let (spawner_manifest, spawner_grain_id) =
-            crate::rpc::offer::read_manifest_and_grain_for_instance(&db, &spawner_id)
-                .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
-        let spawner_grain = spawner_manifest
-            .grain(&spawner_grain_id)
-            .unwrap_or_else(|| spawner_manifest.primary_grain());
-        if !spawner_grain.hooks.accept_caps {
+        let spawner_manifest = crate::rpc::offer::read_manifest_for_instance(&db, &spawner_id)
+            .with_context(|| format!("read manifest for spawner {spawner_id}"))?;
+        let spawner_grain = &spawner_manifest.grain;
+        let can_pull = spawner_grain.requires.values().any(|r| {
+            matches!(r, crate::manifest::Requirement::Interface { interface, .. }
+                if interface == "self.v1")
+        });
+        if !can_pull {
             anyhow::bail!(
-                "keep: spawner grain does not accept caps (hooks.accept_caps), so \
-                 the kept child cap has nowhere to land"
+                "keep: spawner grain does not require self.v1, so it could \
+                 never see the kept child cap — offered caps are grants \
+                 pulled from Self.held()"
             );
         }
     }
@@ -999,6 +1034,19 @@ async fn do_spawn(
         // delegation only narrows, at any recursion depth.
         Some(&child_bound),
     )?;
+    // The child's OTHER declared platform caps — notify, delegate,
+    // self — exactly as a launch grants them. Spawned grains used to
+    // miss these entirely (the accept-cap push masked it: spawn-time
+    // tools arrived pushed, so nobody noticed the child had no Self).
+    // Now the tool stash is PULLED through Self, so the self cap is
+    // load-bearing for a child's spawn-time tools; notify/delegate
+    // make a child's attention + delegation tools work like its
+    // parent's. (shelf/powerbox-request stay launch-only: they carry
+    // user-scoped authority a spawned child shouldn't inherit
+    // implicitly.)
+    crate::install::grant_user_notify_caps(&broker, &inst.instance_id, grain)?;
+    crate::install::grant_delegate_caps(&broker, &inst.instance_id, grain)?;
+    crate::install::grant_self_caps(&broker, &inst.instance_id, grain)?;
 
     // 6. Kick the supervisor to spawn the sandboxed process. Same
     //    code path the install handler uses.
@@ -1031,34 +1079,21 @@ async fn do_spawn(
         ));
     }
 
-    // 8. Deliver the stash grants now, synchronously. mark_ready's
-    //    async replay would get there too, but "the returned cap is
-    //    usable now" must include the child's toolbox — a parent
-    //    that calls run() the moment spawn returns must not race
-    //    the delivery. The receiver dedups by (label, interface),
-    //    so the eventual replay is harmless.
-    if grants.iter().any(|g| g.slot.is_empty()) {
-        crate::rpc::offer::replay_auto_offers_for_target(
-            &inst.instance_id,
-            &db,
-            &broker,
-            sessions.clone(),
-            starter.clone(),
-        )
-        .await
-        .with_context(|| "deliver spawn-time stash grants")?;
-    }
+    // 8. Stash-grant delivery is the rows themselves: they were minted
+    //    before the child launched, so the child's platform-channel
+    //    factory already projected them out of Self.held() during the
+    //    handshake step 7 gated on — "the returned cap is usable now"
+    //    includes the child's toolbox, no re-push needed.
 
     // 8b. keep: offer the child's `interface` back to the spawner as
     //     a durable powerbox-style grant. offer_cap does the whole
     //     job — mints the `powerbox:<child>` row (parented under the
-    //     ownership grant, so the sever walk covers it), wraps a
-    //     LazyProvider caretaker (calls wake a hibernated child), and
-    //     delivers it through the spawner's accept_cap.v1 now. The
-    //     replay-on-ready re-delivers from the row on every spawner
-    //     wake, which is what makes the hold durable. slot "" forces
-    //     the tool channel: a kept child is a tool, never a typed
-    //     binding. This runs BEFORE the child's first task, so a
+    //     ownership grant, so the sever walk covers it) and wakes the
+    //     spawner, whose Self.watch/handshake sync stashes it; calls
+    //     through the vended caretaker wake a hibernated child. The
+    //     durable row is what makes the hold survive restarts. slot ""
+    //     forces the tool channel: a kept child is a tool, never a
+    //     typed binding. This runs BEFORE the child's first task, so a
     //     keep-spawn whose offer fails errors out with the child
     //     idle, not mid-work.
     if keep {
@@ -1129,14 +1164,17 @@ async fn do_spawn(
 mod tests {
     use super::*;
 
-    /// Stand up the chat-stack fixture (provider → enforcer → chat,
-    /// launch-wired) plus a "child" instance of the chat grain, and
-    /// return everything a mint_spawn_grant call needs. The chat
-    /// instance plays the SPAWNER; its launch-wired `llm` grant row
-    /// (rights ["complete"]) is the cap being delegated.
+    /// Stand up the chat-stack fixture — provider → enforcer → chat as
+    /// THREE single-grain packages wired at launch (grant_bindings,
+    /// the requiresBindings path) — plus a "child" instance of the
+    /// chat package, and return everything a mint_spawn_grant call
+    /// needs. The chat instance plays the SPAWNER; its launch-bound
+    /// `llm` grant row (rights ["complete"]) is the cap being
+    /// delegated.
     struct Fixture {
         db: Db,
         broker: darude_broker::Broker,
+        /// The CHAT package's manifest (the spawner's own package).
         manifest: crate::manifest::Manifest,
         provider_inst: String,
         enforcer_inst: String,
@@ -1144,67 +1182,73 @@ mod tests {
         child_inst: String,
         /// The spawner's own llm cap row (chat → enforcer, logical llm).
         chat_llm_cap: String,
+        /// The CHAT package's id (the spawn target in these tests).
         package_id: String,
     }
 
     fn fixture() -> Fixture {
         let tmp = std::env::temp_dir().join(format!("darude-spawner-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("darude.app.yaml"),
-            r#"
-id: chat-stack
-name: Chat Stack
-version: 0.0.0
-default_grain: chat
-grains:
-  - id: provider
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-  - id: enforcer
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    api: llm.chat.v1
-    requires:
-      llm: { interface: llm.chat.v1, rights: [complete], from: provider }
-  - id: chat
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    api: subagent.v1
-    hooks: { accept_caps: true }
-    requires:
-      llm: { interface: llm.chat.v1, rights: [complete], from: enforcer }
-      spawner: { interface: spawn.v1 }
-"#,
-        )
-        .unwrap();
         let db = Db::memory().unwrap();
         let broker = darude_broker::Broker::new(db.clone()).unwrap();
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pkg = crate::install::install_app(&db, &tmp, &tmp).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let launched = rt
-            .block_on(crate::install::launch_auto_start_grains(
-                &db, &broker, &pkg, &data_dir, "owner-user",
-            ))
-            .unwrap();
-        let inst_of = |gid: &str| -> String {
-            launched.iter().find(|l| l.grain_id == gid).unwrap().instance.instance_id.clone()
+
+        // Install + launch one single-grain package; returns (pkg, inst).
+        let mk = |id: &str, yaml: &str| -> (crate::install::InstalledPackage, String) {
+            let dir = tmp.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("darude.app.yaml"), yaml).unwrap();
+            let pkg = crate::install::install_app(&db, &tmp, &dir).unwrap();
+            let launched = rt
+                .block_on(crate::install::launch_auto_start_grains(
+                    &db, &broker, &pkg, &data_dir, "owner-user",
+                ))
+                .unwrap();
+            let inst = launched[0].instance.instance_id.clone();
+            (pkg, inst)
         };
-        let provider_inst = inst_of("provider");
-        let enforcer_inst = inst_of("enforcer");
-        let chat_inst = inst_of("chat");
-        // A fresh instance of the chat grain plays the spawned child.
+        let (_provider_pkg, provider_inst) = mk(
+            "provider",
+            "id: provider\nname: Provider\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n",
+        );
+        let (enforcer_pkg, enforcer_inst) = mk(
+            "enforcer",
+            "id: enforcer\nname: Enforcer\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             api: llm.chat.v1\n\
+             requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n",
+        );
+        let (chat_pkg, chat_inst) = mk(
+            "chat",
+            "id: chat\nname: Chat\nversion: '0'\n\
+             runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             routes: [{ path: /, type: http }]\n\
+             api: subagent.v1\n\
+             requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n\
+             \x20\x20self: { interface: self.v1, rights: [read] }\n\
+             \x20\x20spawner: { interface: spawn.v1 }\n",
+        );
+
+        // Wire the chain the way a launch does (requiresBindings).
+        let bind = |inst: &str, m: &crate::manifest::Manifest, target: &str| {
+            let bindings: std::collections::BTreeMap<String, String> =
+                [("llm".to_string(), target.to_string())].into();
+            crate::install::grant_bindings(&db, &broker, inst, m, &bindings, None).unwrap();
+        };
+        bind(&enforcer_inst, &enforcer_pkg.manifest, &provider_inst);
+        bind(&chat_inst, &chat_pkg.manifest, &enforcer_inst);
+
+        // A fresh instance of the chat package plays the spawned child.
         let child = rt
             .block_on(crate::install::create_instance(
                 &db,
-                &pkg,
+                &chat_pkg,
                 &data_dir,
                 Some("subagent"),
-                "chat",
+                crate::manifest::DEFAULT_GRAIN_ID,
                 Some(&chat_inst),
             ))
             .unwrap();
@@ -1219,13 +1263,13 @@ grains:
         Fixture {
             db,
             broker,
-            manifest: pkg.manifest.clone(),
+            manifest: chat_pkg.manifest.clone(),
             provider_inst,
             enforcer_inst,
             chat_inst,
             child_inst: child.instance_id,
             chat_llm_cap,
-            package_id: pkg.package_id.clone(),
+            package_id: chat_pkg.package_id.clone(),
         }
     }
 
@@ -1249,7 +1293,7 @@ grains:
     }
 
     fn chat_grain(m: &crate::manifest::Manifest) -> &crate::manifest::GrainConfig {
-        m.grain("chat").unwrap()
+        &m.grain
     }
 
     fn row(db: &Db, id: &str) -> (String, String, Option<String>, Option<String>, String, Option<String>) {
@@ -1628,12 +1672,12 @@ grains:
 
         // published (the default) ⇒ any real user ⇒ permitted, even
         // from the grain-held child.
-        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap();
 
         // Flip the package to restricted: the same call refuses at
         // the very next evaluation — nothing stored, nothing synced.
         f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
-        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id)
+        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "")
             .unwrap_err();
         assert!(err.to_string().contains("launch policy"), "{err}");
 
@@ -1641,12 +1685,12 @@ grains:
         let root =
             crate::users::ensure_user_root_cap(&f.db, "owner-user").unwrap();
         f.broker.grant_launch("owner-user", &f.package_id, &root).unwrap();
-        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap();
 
         // An explicit entry ignores policy entirely — it IS the grant.
         let explicit = SpawnScope { star: false, packages: vec![f.package_id.clone()] };
         f.broker.set_launch_policy(&f.package_id, "restricted").unwrap();
-        spawn_authorized(&f.db, &f.broker, &explicit, &f.child_inst, &f.package_id).unwrap();
+        spawn_authorized(&f.db, &f.broker, &explicit, &f.child_inst, &f.package_id, "").unwrap();
 
         // Empty scope spawns nothing, and an unknown package refuses.
         let err = spawn_authorized(
@@ -1655,6 +1699,24 @@ grains:
             &SpawnScope::default(),
             &f.child_inst,
             &f.package_id,
+            "",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not authorized"), "{err}");
+
+        // An explicit entry naming the manifest-stable APP id admits a
+        // spawn of that package too (row ids are per-install uuids a
+        // manifest's declared `spawn:<id>` can't know).
+        let by_app = SpawnScope { star: false, packages: vec!["llm-enforcer".into()] };
+        spawn_authorized(&f.db, &f.broker, &by_app, &f.child_inst, &f.package_id, "llm-enforcer")
+            .unwrap();
+        let err = spawn_authorized(
+            &f.db,
+            &f.broker,
+            &by_app,
+            &f.child_inst,
+            &f.package_id,
+            "other-app",
         )
         .unwrap_err();
         assert!(err.to_string().contains("not authorized"), "{err}");
@@ -1667,7 +1729,7 @@ grains:
         // the users table doesn't know — fail closed.
         let star = SpawnScope { star: true, packages: vec![] };
         let err =
-            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id).unwrap_err();
+            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap_err();
         assert!(err.to_string().contains("no live owning user"), "{err}");
     }
 

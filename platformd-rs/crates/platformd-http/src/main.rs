@@ -323,6 +323,50 @@ async fn run() -> Result<()> {
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
                     }
+                    state::SupervisorCmd::AttachObserver {
+                        cap_id,
+                        observer_instance,
+                        capture,
+                        gate,
+                        respond,
+                    } => {
+                        // SessionPool is !Send, so resolving/validating the
+                        // observer runs on the LocalSet.
+                        let broker = sup.broker();
+                        let sessions = sup.sessions();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter { sup: sup.clone() });
+                        let result: Result<(), String> = async {
+                            // Validate the grain actually exports observer.v1
+                            // before minting a token that couldn't restore.
+                            let session = sessions
+                                .get_or_open_platform(&observer_instance, &starter)
+                                .await
+                                .map_err(|e| format!("open observer {observer_instance}: {e}"))?;
+                            if session.get("observer.v1").is_none() {
+                                return Err(format!(
+                                    "{observer_instance} does not export observer.v1"
+                                ));
+                            }
+                            // Mint a durable ref chained under the grant, so
+                            // severing the grant severs the observation too.
+                            let token = broker
+                                .mint_sturdy_ref(
+                                    &observer_instance,
+                                    "observer.v1",
+                                    None,
+                                    &observer_instance,
+                                    Some(&cap_id),
+                                )
+                                .map_err(|e| e.to_string())?;
+                            broker
+                                .set_observer_config(&cap_id, &token, capture, gate)
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        }
+                        .await;
+                        let _ = respond.send(result);
+                    }
                     state::SupervisorCmd::RebindRequires { instance_id } => {
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
@@ -392,12 +436,11 @@ async fn run() -> Result<()> {
                             // need to open a session: introspecting a
                             // grain's API doesn't require waking it.
                             let r = (|| {
-                                let (m, gid) =
-                                    rpc::offer::read_manifest_and_grain_for_instance(
-                                        &sup.db(),
-                                        &grain_id,
-                                    )?;
-                                let grain = m.grain(&gid).unwrap_or_else(|| m.primary_grain());
+                                let m = rpc::offer::read_manifest_for_instance(
+                                    &sup.db(),
+                                    &grain_id,
+                                )?;
+                                let grain = &m.grain;
                                 let provides = grain.exports();
                                 rpc::console::list_methods(&provides)
                             })()
@@ -530,9 +573,11 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
     let result = async {
         let pkg = install::install_app(&db, &workspace_root, &app_dir_abs)?;
         let mut built = 0usize;
-        for grain in pkg.manifest.grains.clone() {
+        // A package IS one grain; build its template when it declares one.
+        {
+            let grain = pkg.manifest.grain.clone();
             let Some(tmpl_rel) = grain.template.clone() else {
-                continue;
+                return Ok::<usize, anyhow::Error>(built);
             };
             tracing::info!(grain = %grain.id, "build-state-template: building…");
             let sealed =
@@ -592,6 +637,10 @@ fn maybe_seed_defaults(
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).
         "platformd-rs/crates/apps/cap-echo",
+        // observer-probe — hidden test grain (observer.v1) the audit e2e
+        // attaches to a grant to prove the observing-caretaker fire path
+        // (docs/audit.md); records each fired Exercise to state/fires.jsonl.
+        "platformd-rs/crates/apps/observer-probe",
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
@@ -608,8 +657,6 @@ fn maybe_seed_defaults(
         // fine-grained PAT entered via the grain's own UI; egress
         // pinned to api.github.com + github.com).
         "platformd-rs/crates/apps/github-bridge",
-        // The agent multi-grain package — the user-facing chat.
-        "platformd-rs/crates/apps/agent",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
         // host before launch.
         "apps/wave",

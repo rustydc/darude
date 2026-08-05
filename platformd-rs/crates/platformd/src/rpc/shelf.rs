@@ -163,7 +163,13 @@ impl shelf::Server for ShelfImpl {
                         authority_cap_id: self.authority_cap_id.clone(),
                         session_id: self.session_id.clone(),
                     });
-                    ent.init_cap().set_as_capability(client.into_client_hook());
+                    let mut oc = ent.init_cap();
+                    oc.set_label(e.label.as_str());
+                    if let Some((iface_id, schema)) = darude_wire::schema_for_interface("factory.v1") {
+                        oc.set_interface_id(iface_id);
+                        oc.set_schema(schema);
+                    }
+                    oc.init_cap().set_as_capability(client.into_client_hook());
                 }
                 crate::shelf::EntryKind::Grain => {
                     let Some(iface) = e.interface.as_deref() else { continue };
@@ -173,7 +179,13 @@ impl shelf::Server for ShelfImpl {
                     if let Some(hook) =
                         grain_entry_hook(&self.ctx, &user, &e.ref_id, iface, &self.session_id)
                     {
-                        ent.init_cap().set_as_capability(hook);
+                        let mut oc = ent.init_cap();
+                        oc.set_label(e.label.as_str());
+                        if let Some((iface_id, schema)) = darude_wire::schema_for_interface(iface) {
+                            oc.set_interface_id(iface_id);
+                            oc.set_schema(schema);
+                        }
+                        oc.init_cap().set_as_capability(hook);
                     }
                 }
             }
@@ -192,7 +204,7 @@ impl shelf::Server for ShelfImpl {
         // Recover the broker row behind the passed cap — the same
         // membrane rule as SpawnGrants: only caps that are platform
         // caretakers are addressable; a raw cap is refused.
-        let carrier: shelf::Client = pry!(p.get_cap().get_as_capability());
+        let carrier: shelf::Client = pry!(pry!(p.get_cap()).get_cap().get_as_capability());
         let hook = capnp::capability::FromClientHook::into_client_hook(carrier);
         let Some(cap_row_id) = super::spawner::caretaker_row_id(&*hook) else {
             return Promise::err(capnp::Error::failed(
@@ -313,9 +325,7 @@ impl factory::Server for FactoryImpl {
         let manifest =
             pry!(crate::rpc::offer::read_manifest_for_package(&self.ctx.db, &self.package_id)
                 .map_err(|e| capnp::Error::failed(e.to_string())));
-        let grain = manifest
-            .grain(manifest.default_grain_id())
-            .unwrap_or_else(|| manifest.primary_grain());
+        let grain = &manifest.grain;
         let mut info = results.get().init_info();
         info.set_app_id(self.package_id.as_str());
         info.set_app_name(manifest.name.as_str());
@@ -349,17 +359,9 @@ impl factory::Server for FactoryImpl {
                 }
             }
         }
-        // First-run config fields (manifest `config:`) → the shell's
-        // instantiation form. `secret` marks password inputs.
-        {
-            let mut cs = info.init_config_schema(manifest.config.len() as u32);
-            for (i, f) in manifest.config.iter().enumerate() {
-                let mut cf = cs.reborrow().get(i as u32);
-                cf.set_key(f.key.as_str());
-                cf.set_label(f.label.as_deref().unwrap_or(&f.key));
-                cf.set_secret(f.secret);
-            }
-        }
+        // (The wire's configSchema stays empty: first-run config forms
+        // are retired — a grain serves its own config page, and a
+        // spawner seeds a child via spawn.v1 params.)
         Promise::ok(())
     }
 
@@ -373,12 +375,9 @@ impl factory::Server for FactoryImpl {
         }
         let p = pry!(params.get());
         let display_name = pry!(pry!(p.get_display_name()).to_str()).to_string();
-        let mut init_config = serde_json::Map::new();
-        for c in pry!(p.get_initial_config()).iter() {
-            let k = pry!(pry!(c.get_key()).to_str()).to_string();
-            let v = pry!(pry!(c.get_value()).to_str()).to_string();
-            init_config.insert(k, serde_json::Value::String(v));
-        }
+        // The wire's initialConfig is ignored (retired with the
+        // first-run form); a spawner that wants to seed a child uses
+        // spawn.v1 params instead.
         let ctx = self.ctx.clone();
         let user_id = self.user_id.clone();
         let package_id = self.package_id.clone();
@@ -397,8 +396,6 @@ impl factory::Server for FactoryImpl {
                 &package_id,
                 (!display_name.is_empty()).then_some(display_name.as_str()),
                 &std::collections::BTreeMap::new(),
-                (!init_config.is_empty())
-                    .then(|| serde_json::Value::Object(init_config.clone())),
             )
             .await
             .map_err(|e| capnp::Error::failed(format!("factory spawn: {e}")))?;
@@ -411,13 +408,9 @@ impl factory::Server for FactoryImpl {
             // and the cap stays null.
             let manifest = crate::rpc::offer::read_manifest_for_package(&ctx.db, &package_id)
                 .map_err(|e| capnp::Error::failed(e.to_string()))?;
-            let default_grain_id = manifest.default_grain_id().to_string();
-            let primary = launched
-                .iter()
-                .find(|l| l.grain_id == default_grain_id)
-                .unwrap_or(&launched[0]);
+            let primary = &launched[0];
             results.get().set_instance_id(primary.instance.instance_id.as_str());
-            let iface = manifest.grain(&primary.grain_id).and_then(|g| g.api.clone());
+            let iface = manifest.grain.api.clone();
             if let Some(iface) = iface {
                 if let Some(hook) = grain_entry_hook(
                     &ctx,
@@ -431,5 +424,263 @@ impl factory::Server for FactoryImpl {
             }
             Ok(())
         })
+    }
+}
+
+// --- named shelves: the agent leg (docs/shelves.md) -------------------
+
+/// A NAMED shelf served to a GRAIN — the agent leg of shelves. The
+/// holder is an instance, not a user: its `shelves.v1` grant (subject =
+/// the grain, object = the shelf) arrives via a share-with-grain and is
+/// vended through `Self.held()`, where it lowers into the agent's tool
+/// list like any offered cap.
+///
+/// list() projects `shelf_items` (live ones), each entry carrying a
+/// live-but-lazy cap onto the item's grain at the item's EFFECTIVE
+/// rights — item.rights ∩ the adder's authority-cap rights at call
+/// time, never `owner` — dialed as the ADDER (whose authority
+/// conducts). The vended item cap anchors on the adder's authority row,
+/// so severing/attenuating the adder's own grant kills or narrows it
+/// live (per-call is_severed). The holder-side chain — unsharing the
+/// shelf — gates every method here via check_severed; an item cap
+/// vended BEFORE the unshare survives until the holding session ends
+/// (the documented conjunction can't ride one anchor row; the walk
+/// re-runs on the next list()).
+///
+/// add()/remove()/reorder() require the grant's `edit` right, read
+/// fresh per call so attenuation lands immediately. add() takes a cap
+/// the GRAIN holds (caretaker recovery, the SpawnGrant membrane rule)
+/// and conveys that row's rights minus `owner`.
+pub struct NamedShelfImpl {
+    pub ctx: ShelfCtx,
+    pub shelf_id: String,
+    /// The holding grain (audit actor; add() authority subject).
+    pub holder_instance_id: String,
+    /// The shelves.v1 share grant row — sever anchor + rights source.
+    pub authority_cap_id: String,
+    pub session_id: String,
+}
+
+impl NamedShelfImpl {
+    fn check_severed(&self) -> Result<(), capnp::Error> {
+        if self.ctx.broker.is_severed(&self.authority_cap_id) {
+            return Err(capnp::Error::failed(format!(
+                "shelf: capability {} has been revoked",
+                self.authority_cap_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// The share grant's rights, read fresh (live attenuation).
+    fn grant_rights(&self) -> Vec<String> {
+        self.ctx
+            .broker
+            .get_capability(&self.authority_cap_id)
+            .ok()
+            .flatten()
+            .map(|c| serde_json::from_str(&c.rights_json).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    fn require_edit(&self) -> Result<(), capnp::Error> {
+        if !self.grant_rights().iter().any(|r| r == crate::shelves::RIGHT_EDIT) {
+            return Err(capnp::Error::failed(
+                "shelf: this share does not include edit".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl introspectable::Server for NamedShelfImpl {
+    fn what_am_i(
+        &mut self,
+        _: introspectable::WhatAmIParams,
+        mut results: introspectable::WhatAmIResults,
+    ) -> Promise<(), capnp::Error> {
+        use capnp::traits::HasTypeId;
+        results.get().set_interface_id(shelf::Client::TYPE_ID);
+        Promise::ok(())
+    }
+}
+
+impl shelf::Server for NamedShelfImpl {
+    fn list(
+        &mut self,
+        _: shelf::ListParams,
+        mut results: shelf::ListResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let items: Vec<_> = pry!(crate::shelves::list_items(&self.ctx.db, &self.shelf_id)
+            .map_err(|e| capnp::Error::failed(format!("shelf list: {e:#}"))))
+        .into_iter()
+        .filter(|i| crate::shelves::item_is_live(&self.ctx.broker, &self.ctx.db, i))
+        .collect();
+        let mut list = results.get().init_entries(items.len() as u32);
+        for (i, item) in items.iter().enumerate() {
+            let mut ent = list.reborrow().get(i as u32);
+            ent.set_id(item.id.as_str());
+            ent.set_label(item.label.as_str());
+            ent.set_icon_url("");
+            let (app_id, route_host): (Option<String>, Option<String>) = self
+                .ctx
+                .db
+                .with(|c| {
+                    c.query_row(
+                        "SELECT package_id, route_host FROM app_instances
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        rusqlite::params![item.instance_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok()
+                })
+                .map(|(p, h): (String, Option<String>)| (Some(p), h))
+                .unwrap_or((None, None));
+            if let Some(app) = app_id {
+                ent.set_app_id(app.as_str());
+            }
+            if let Some(url) = self.ctx.route_url(&route_host) {
+                ent.set_url(url.as_str());
+            }
+            // The item's callable interface: the grain's declared api.
+            let Some(iface) = crate::rpc::offer::read_manifest_for_instance(
+                &self.ctx.db,
+                &item.instance_id,
+            )
+            .ok()
+            .and_then(|m| m.grain.api.clone()) else {
+                continue; // HTTP-only grain: entry stands, no cap
+            };
+            if let Some((iface_id, _)) = darude_wire::schema_for_interface(&iface) {
+                ent.set_interface_id(iface_id);
+            }
+            // Effective rights TODAY: item ∩ adder's live authority.
+            let rights = crate::shelves::item_effective_rights(&self.ctx.broker, item);
+            // Dial as the ADDER when a user added the item (their
+            // authority conducts); a grain-added item dials anonymous.
+            let principal = crate::users::get_user_by_id(&self.ctx.db, &item.added_by)
+                .ok()
+                .flatten()
+                .map(|u| PrincipalKey { username: u.handle, display_name: u.display_name })
+                .unwrap_or_else(PrincipalKey::anonymous);
+            let Some(row) =
+                self.ctx.broker.get_capability(&item.authority_cap).ok().flatten()
+            else {
+                continue;
+            };
+            let provider = LazyProvider::direct(
+                item.instance_id.clone(),
+                iface.clone(),
+                self.ctx.starter.clone(),
+                self.ctx.sessions.clone(),
+                principal,
+                rights,
+            );
+            if let Some(hook) = mint_caretaker(
+                &self.ctx.broker,
+                &row,
+                &iface,
+                &self.holder_instance_id,
+                &self.session_id,
+                provider,
+            ) {
+                let mut oc = ent.init_cap();
+                oc.set_label(item.label.as_str());
+                if let Some((iface_id, schema)) = darude_wire::schema_for_interface(&iface) {
+                    oc.set_interface_id(iface_id);
+                    oc.set_schema(schema);
+                }
+                oc.init_cap().set_as_capability(hook);
+            }
+        }
+        Promise::ok(())
+    }
+
+    fn add(
+        &mut self,
+        params: shelf::AddParams,
+        mut results: shelf::AddResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        pry!(self.require_edit());
+        let p = pry!(params.get());
+        let label = pry!(pry!(p.get_label()).to_str()).to_string();
+        // Caretaker recovery — the same membrane rule as SpawnGrants:
+        // only a cap the GRAIN holds through the membrane is addable.
+        let carrier: shelf::Client = pry!(pry!(p.get_cap()).get_cap().get_as_capability());
+        let hook = capnp::capability::FromClientHook::into_client_hook(carrier);
+        let Some(cap_row_id) = super::spawner::caretaker_row_id(&*hook) else {
+            return Promise::err(capnp::Error::failed(
+                "shelf add: cap is not a platform caretaker".into(),
+            ));
+        };
+        let row = match self.ctx.broker.get_capability(&cap_row_id) {
+            Ok(Some(r)) => r,
+            _ => return Promise::err(capnp::Error::failed("shelf add: unknown cap row".into())),
+        };
+        if row.subject_id != self.holder_instance_id {
+            return Promise::err(capnp::Error::failed(format!(
+                "shelf add: cap {} belongs to {}, not this grain",
+                row.id, row.subject_id
+            )));
+        }
+        let conveyed: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+        let item = pry!(crate::shelves::add_item_with_authority(
+            &self.ctx.db,
+            &self.shelf_id,
+            &row.object_id,
+            (!label.is_empty()).then_some(label.as_str()),
+            conveyed,
+            &row.id,
+            &self.holder_instance_id,
+        )
+        .map_err(|e| capnp::Error::failed(format!("shelf add: {e:#}"))));
+        self.ctx.poke();
+        let mut ent = results.get().init_entry();
+        ent.set_id(item.id.as_str());
+        ent.set_label(item.label.as_str());
+        Promise::ok(())
+    }
+
+    fn remove(
+        &mut self,
+        params: shelf::RemoveParams,
+        _: shelf::RemoveResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        pry!(self.require_edit());
+        let p = pry!(params.get());
+        let entry_id = pry!(pry!(p.get_entry_id()).to_str()).to_string();
+        // Unlike the home shelf (presentation-only hide), removing a
+        // named-shelf item removes the EDGE: every holder loses the
+        // access it conducted.
+        let removed = pry!(crate::shelves::remove_item(&self.ctx.db, &self.shelf_id, &entry_id)
+            .map_err(|e| capnp::Error::failed(format!("shelf remove: {e:#}"))));
+        if !removed {
+            return Promise::err(capnp::Error::failed(format!(
+                "shelf remove: no item {entry_id} on this shelf"
+            )));
+        }
+        self.ctx.poke();
+        Promise::ok(())
+    }
+
+    fn reorder(
+        &mut self,
+        params: shelf::ReorderParams,
+        _: shelf::ReorderResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        pry!(self.require_edit());
+        let p = pry!(params.get());
+        let mut order = Vec::new();
+        for id in pry!(p.get_entry_ids()).iter() {
+            order.push(pry!(pry!(id).to_str()).to_string());
+        }
+        pry!(crate::shelves::reorder_items(&self.ctx.db, &self.shelf_id, &order)
+            .map_err(|e| capnp::Error::failed(format!("shelf reorder: {e:#}"))));
+        self.ctx.poke();
+        Promise::ok(())
     }
 }

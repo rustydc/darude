@@ -55,8 +55,7 @@ pub struct ShelfEntryView {
     pub label: String,
     /// The package behind this entry (for grains: their package).
     pub app_id: String,
-    /// The entry's callable interface: the grain's primary provided
-    /// capnp interface (offer-cap rule: first non-accept_cap provide),
+    /// The entry's callable interface: the grain's declared `api:`,
     /// or "factory.v1". None for HTTP-only grains.
     pub interface: Option<String>,
     pub route_host: Option<String>,
@@ -160,7 +159,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
 
     // -- grain entries: live caps over live instances ------------------
     for instance_id in crate::owners::list_instances_for_user(broker, db, &user.id)? {
-        let (name, package_id, grain_id, route_host, status, parent_id) = match db.with(|c| {
+        let (name, package_id, _grain_id, route_host, status, parent_id) = match db.with(|c| {
             c.query_row(
                 "SELECT name, package_id, grain_id, route_host, status, parent_id
                  FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
@@ -182,8 +181,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
         };
         let interface = crate::rpc::offer::read_manifest_for_instance(db, &instance_id)
             .ok()
-            .and_then(|m| m.grain(&grain_id).map(primary_interface))
-            .flatten();
+            .and_then(|m| primary_interface(&m.grain));
         let m = meta.get(&(EntryKind::Grain, instance_id.clone()));
         entries.push(ShelfEntryView {
             entry_id: entry_id(EntryKind::Grain, &instance_id),
@@ -336,14 +334,7 @@ pub async fn spawn_from_package(
     package_id: &str,
     display_name: Option<&str>,
     bindings: &std::collections::BTreeMap<String, String>,
-    // init_config: first-run config (Factory.spawn's initialConfig),
-    // written as JSON to the default grain's `init.dat` before it
-    // boots — the same convention as spawn.v1's params payload. May
-    // carry secrets: it goes to the grain's private state and nowhere
-    // else (never the control plane, never audit).
-    init_config: Option<serde_json::Value>,
 ) -> Result<Vec<crate::install::LaunchedGrain>, SpawnError> {
-    use crate::manifest::Requirement;
 
     if !may_launch_package(broker, user, package_id) {
         return Err(SpawnError { status: 403, msg: "not authorized to launch this app".into() });
@@ -374,137 +365,53 @@ pub async fn spawn_from_package(
         ));
     }
 
-    if launched.len() == 1 {
-        // Single-grain legacy path: ad-hoc requires bindings for the
-        // grain's unbound (no-from:) interface requires.
-        let only = &launched[0];
-        // Honor the caller-supplied display name. Multi-grain packages
-        // skip this — a single name across a cluster would be
-        // ambiguous. The DB write lands before the StartInstance below,
-        // so the supervisor reads the chosen name for the snapshot.
-        if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Err(e) = crate::install::rename_instance(db, &only.instance.instance_id, name) {
-                tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
-            }
+    let only = &launched[0];
+    // Honor the caller-supplied display name. The DB write lands
+    // before the StartInstance below, so the supervisor reads the
+    // chosen name for the snapshot.
+    if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = crate::install::rename_instance(db, &only.instance.instance_id, name) {
+            tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
         }
-        let grain = manifest.grain(&only.grain_id).expect("launched grain is in manifest");
-        for (logical, req) in &grain.requires {
-            // `many:` slots are legitimately empty at launch (bound
-            // later via powerbox); only singular requires must arrive
-            // bound. Platform-synthesized interfaces are granted by the
-            // platform itself at launch, never bound by the caller.
-            if let Requirement::Interface { interface, from, many: false, .. } = req {
-                if !crate::rpc::is_platform_synth(interface)
-                    && from.is_empty()
-                    && !bindings.contains_key(logical)
-                {
-                    return Err(SpawnError::bad(format!(
-                        "requires.{logical} unbound; pass it in requiresBindings"
-                    )));
-                }
-            }
-        }
-        // Auth on bindings: caller must have access to every grain
-        // they bind into (owner OR share-grantee).
-        if !user.is_admin {
-            for (logical, grain_id) in bindings {
-                let has = crate::owners::check_app_access(broker, db, &user.id, grain_id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !has {
-                    return Err(SpawnError {
-                        status: 403,
-                        msg: format!("no access to grain bound at requires.{logical}"),
-                    });
-                }
-            }
-        }
-        crate::install::grant_bindings(
-            db,
-            broker,
-            &only.instance.instance_id,
-            &manifest,
-            bindings,
-            Some(&user.id),
-        )
-        .map_err(|e| SpawnError::bad(e.to_string()))?;
-    } else if !bindings.is_empty() {
-        // Multi-grain packages wire their grains via `from:`; ad-hoc
-        // bindings would be ambiguous (which grain?).
-        return Err(SpawnError::bad(
-            "this package auto-wires its grains; requiresBindings not accepted",
-        ));
     }
-
-    // First-run config lands in the user-facing grain's private state
-    // BEFORE its process exists, so the first boot reads it (grain
-    // convention: $DARUDE_STATE_DIR/init.dat).
-    if let Some(cfg) = &init_config {
-        let target = launched
-            .iter()
-            .find(|l| l.grain_id == manifest.default_grain_id())
-            .unwrap_or(&launched[0]);
-        std::fs::write(
-            target.instance.state_dir.join("init.dat"),
-            serde_json::to_vec(cfg).unwrap_or_default(),
-        )
-        .map_err(|e| SpawnError { status: 500, msg: format!("write init.dat: {e}") })?;
+    // Requires bindings are OPTIONAL launch-time sugar, never an
+    // obligation: every slot — singular or `many:` — may launch
+    // unbound and be wired (or rewired) later through the powerbox.
+    // A grain must survive an unbound slot anyway, because any
+    // binding can be severed at any moment; boot is not special.
+    //
+    // Auth on bindings: caller must have access to every grain
+    // they bind into (owner OR share-grantee).
+    if !user.is_admin {
+        for (logical, grain_id) in bindings {
+            let has = crate::owners::check_app_access(broker, db, &user.id, grain_id)
+                .ok()
+                .flatten()
+                .is_some();
+            if !has {
+                return Err(SpawnError {
+                    status: 403,
+                    msg: format!("no access to grain bound at requires.{logical}"),
+                });
+            }
+        }
     }
+    crate::install::grant_bindings(
+        db,
+        broker,
+        &only.instance.instance_id,
+        &manifest,
+        bindings,
+        Some(&user.id),
+    )
+    .map_err(|e| SpawnError::bad(e.to_string()))?;
 
-    // Start everything (topological order via the from: grants).
+    // Start everything.
     if let Some(tx) = supervisor_tx {
         for lg in &launched {
             let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
                 lg.instance.instance_id.clone(),
             ));
-        }
-    }
-
-    // Launch-time auto-offers: any grain with `offer_to:` has its
-    // primary interface introduced into the named sibling's
-    // accept_cap.v1 (or typed many: slot), so a bundled agent comes up
-    // with its tool caps already stashed. Same machinery as the
-    // user-driven powerbox; OfferCap waits for target readiness.
-    if let Some(tx) = supervisor_tx {
-        let inst_of = |gid: &str| {
-            launched.iter().find(|l| l.grain_id == gid).map(|l| l.instance.instance_id.clone())
-        };
-        for lg in &launched {
-            let Some(grain) = manifest.grain(&lg.grain_id) else { continue };
-            let Some(offer_to) = grain.offer_to.as_ref() else { continue };
-            let target_grain = offer_to.grain();
-            let Some(target_instance) = inst_of(target_grain) else {
-                tracing::warn!(
-                    grain = %lg.grain_id, target = %target_grain,
-                    "offer_to names a grain that wasn't launched; skipping auto-offer"
-                );
-                continue;
-            };
-            let _ = tx.send(crate::state::SupervisorCmd::OfferCap {
-                target: target_instance,
-                source: lg.instance.instance_id.clone(),
-                // None → offer_cap picks the source grain's first
-                // non-acceptCap interface (the tool's interface).
-                interface: None,
-                // Object-form `offer_to: { grain, slot }` binds into
-                // the sibling's `many:` requires slot; the bare form
-                // pins the accept_cap.v1 channel (Some("") = explicit
-                // tools route).
-                slot: Some(offer_to.slot().unwrap_or("").to_string()),
-                // Label with the grain id — the provider lowers the
-                // label to the tool-name prefix.
-                label: Some(lg.grain_id.clone()),
-                // Platform-wired, like the from: cluster grants.
-                parent_id: None,
-                offerer_username: None,
-                // None → the interface's full declared rights.
-                rights: None,
-                respond: {
-                    let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
-                    tx_r
-                },
-            });
         }
     }
 
@@ -535,13 +442,9 @@ mod tests {
 id: shelf-test-app
 name: Shelf Test App
 version: 0.0.0
-grains:
-  - id: main
-    auto_start: true
-    runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
-    routes: [{ path: /, type: http }]
-    api: subagent.v1
-    hooks: { accept_caps: true }
+runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
+routes: [{ path: /, type: http }]
+api: subagent.v1
 "#,
         )
         .unwrap();
@@ -591,7 +494,7 @@ grains:
         assert_eq!(g.ref_id, inst);
         assert_eq!(g.app_id, fx.pkg_id);
         assert_eq!(g.owner_id.as_deref(), Some(alice.id.as_str()));
-        assert_eq!(g.interface.as_deref(), Some("subagent.v1"), "offer-cap rule: first non-accept_cap");
+        assert_eq!(g.interface.as_deref(), Some("subagent.v1"), "the grain's declared api");
     }
 
     #[test]

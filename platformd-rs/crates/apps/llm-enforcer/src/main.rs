@@ -153,12 +153,7 @@ impl llm_chat_v1::Server for Enforcer {
             let resp = req.send().promise.await?;
             let r = resp.get()?;
             let inner = r.get_resp()?;
-            let mut total_in: u64 = 0;
-            let mut total_out: u64 = 0;
-            for s in inner.get_steps()?.iter() {
-                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
-                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
-            }
+            let (total_in, total_out) = sum_step_tokens(inner)?;
             results.get().set_resp(inner)?;
             Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
@@ -183,16 +178,33 @@ impl llm_chat_v1::Server for Enforcer {
             let resp = req.send().promise.await?;
             let r = resp.get()?;
             let inner = r.get_resp()?;
-            let mut total_in: u64 = 0;
-            let mut total_out: u64 = 0;
-            for s in inner.get_steps()?.iter() {
-                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
-                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
-            }
+            let (total_in, total_out) = sum_step_tokens(inner)?;
             results.get().set_resp(inner)?;
             Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
     }
+}
+
+/// Sum an agent response's step tokens into ledger units. The wire
+/// fields use the inclusive convention (inputTokens covers the whole
+/// prompt; cacheRead/cacheWrite are portions of it), so one formula
+/// charges roughly billed cost on every vendor, in base-input-token
+/// units: uncached input and cache writes at full weight, cache reads
+/// discounted to 1/10 (both vendors bill cached prefix at a steep
+/// discount; Anthropic's 1.25x write premium is deliberately ignored
+/// to keep the units simple).
+fn sum_step_tokens(
+    inner: llm_chat_v1::agent_response::Reader<'_>,
+) -> Result<(u64, u64), capnp::Error> {
+    let mut total_in: u64 = 0;
+    let mut total_out: u64 = 0;
+    for s in inner.get_steps()?.iter() {
+        let input = s.get_input_tokens() as u64;
+        let read = (s.get_cache_read_tokens() as u64).min(input);
+        total_in = total_in.saturating_add(input - read).saturating_add(read / 10);
+        total_out = total_out.saturating_add(s.get_output_tokens() as u64);
+    }
+    Ok((total_in, total_out))
 }
 
 fn main() -> Result<()> {
@@ -256,6 +268,15 @@ fn main() -> Result<()> {
                 let upstream_cell = upstream_cell.clone();
                 Box::pin(async move {
                     let mut requires = ctx.requires;
+                    // Initial bindings are a PULL (docs/self-discovery.md
+                    // step 5): the handshake pushes only the platform-
+                    // synth bootstrap; the `llm` upstream merges in from
+                    // Self.held() before the take below.
+                    if let Some(sc) =
+                        requires.get::<darude_runtime::self_::Client>("self")
+                    {
+                        requires.pull_from_self(&sc).await;
+                    }
                     if let Some(up) = requires.take::<llm_chat_v1::Client>("llm") {
                         *upstream_cell.borrow_mut() = Some(up);
                     }

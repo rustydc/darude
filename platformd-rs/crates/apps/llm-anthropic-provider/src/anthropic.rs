@@ -46,17 +46,32 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
         .unwrap_or_default())
 }
 
-fn request(client: &reqwest::Client, api_key: &str, body: &Value) -> reqwest::RequestBuilder {
-    client
+fn request(
+    client: &reqwest::Client,
+    api_key: &str,
+    body: &Value,
+    beta: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
         .post(ENDPOINT)
         .header("x-api-key", api_key)
-        .header("anthropic-version", VERSION)
-        .json(body)
+        .header("anthropic-version", VERSION);
+    if let Some(beta) = beta {
+        req = req.header("anthropic-beta", beta);
+    }
+    req.json(body)
 }
 
-/// POST `body` and return the parsed JSON response.
-pub async fn post(client: &reqwest::Client, api_key: &str, body: &Value) -> Result<Value> {
-    let res = request(client, api_key, body)
+/// POST `body` and return the parsed JSON response. `beta`, if set, is
+/// sent as an `anthropic-beta` header (comma-separable feature flags —
+/// e.g. mid-conversation tool changes).
+pub async fn post(
+    client: &reqwest::Client,
+    api_key: &str,
+    body: &Value,
+    beta: Option<&str>,
+) -> Result<Value> {
+    let res = request(client, api_key, body, beta)
         .send()
         .await
         .map_err(|e| anyhow!("anthropic request: {e}"))?;
@@ -75,9 +90,10 @@ pub async fn post_stream(
     client: &reqwest::Client,
     api_key: &str,
     body: &Value,
+    beta: Option<&str>,
     mut on_chunk: impl FnMut(String) -> LocalBoxFuture<'static, Result<()>>,
 ) -> Result<Value> {
-    let res = request(client, api_key, body)
+    let res = request(client, api_key, body, beta)
         .send()
         .await
         .map_err(|e| anyhow!("anthropic request: {e}"))?;
@@ -92,6 +108,8 @@ pub async fn post_stream(
     let mut blocks: Vec<BlockAcc> = Vec::new();
     let mut input_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
+    let mut cache_write_tokens: u64 = 0;
 
     let mut buf = String::new();
     let mut stream = res.bytes_stream();
@@ -113,6 +131,16 @@ pub async fn post_stream(
                         .pointer("/message/usage/input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(input_tokens);
+                    // Cache accounting rides message_start's usage;
+                    // both are reported separately from input_tokens.
+                    cache_read_tokens = ev
+                        .pointer("/message/usage/cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cache_read_tokens);
+                    cache_write_tokens = ev
+                        .pointer("/message/usage/cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cache_write_tokens);
                 }
                 Some("content_block_start") => {
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -199,7 +227,12 @@ pub async fn post_stream(
 
     Ok(json!({
         "content": content,
-        "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens },
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": cache_read_tokens,
+            "cache_creation_input_tokens": cache_write_tokens,
+        },
     }))
 }
 

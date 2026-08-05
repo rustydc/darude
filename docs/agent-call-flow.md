@@ -2,8 +2,9 @@
 
 Three sequence diagrams cover the full path:
 
-1. **Cluster launch + powerbox grant** — installing the agent
-   package, installing rustpad, the user sharing their pad cap into
+1. **Cluster launch + powerbox grant** — launching the agent cluster
+   (individual single-grain packages, wired at launch + via the
+   powerbox), installing rustpad, the user sharing their pad cap into
    the chat grain.
 2. **Agent turn** — a user message reaches the model and the model
    asks to invoke a tool.
@@ -44,32 +45,32 @@ sequenceDiagram
     participant RPB as rustpad-bridge
     participant RPS as rustpad-server
 
-    Note over Browser,RPS: Phase A — install + launch agent package
-    Browser->>HTTP: POST /api/apps/agent/launch
-    HTTP->>Brk: grant_capability rows for cluster wiring [1]
+    Note over Browser,RPS: Phase A — launch the cluster (one package per grain)
+    Browser->>HTTP: POST /api/apps/:pkg/launch × 6 (requiresBindings) [1]
+    HTTP->>Brk: grant_capability rows for the launch bindings [1]
     HTTP->>Sup: StartInstance × 6 (provider, enforcer, chat, code, fetch, search)
     par each grain
-        Sup->>Prov: spawn bwrap → llm-openai-provider [2]
+        Sup->>Prov: spawn grain → llm-openai-provider [2]
         Prov->>Sup: cap.sock handshake (provides llm.chat.v1)
         Sup->>Reg: register(provider, llm.chat.v1, hook)
     and
-        Sup->>Enf: spawn bwrap → llm-enforcer
+        Sup->>Enf: spawn grain → llm-enforcer
         Enf->>Sup: cap.sock handshake (requires llm from provider; provides llm.chat.v1)
         Sup->>Reg: register(enforcer, llm.chat.v1, hook)
     and
-        Sup->>Chat: spawn bwrap → basic-chat
+        Sup->>Chat: spawn grain → basic-chat
         Chat->>Sup: cap.sock handshake (requires llm from enforcer; provides accept_cap.v1)
         Sup->>Reg: register(chat, accept_cap.v1, hook)
     and
-        Sup->>Code: spawn bwrap → code-exec
+        Sup->>Code: spawn grain → code-exec
         Code->>Sup: handshake (requires web from fetch; provides code.exec.v1)
         Sup->>Reg: register(code, code.exec.v1, hook)
     and
-        Sup->>Fetch: spawn bwrap → web-fetch
+        Sup->>Fetch: spawn grain → web-fetch
         Fetch->>Sup: handshake (provides web.fetch.v1)
         Sup->>Reg: register(fetch, web.fetch.v1, hook)
     and
-        Sup->>Search: spawn bwrap → web-search
+        Sup->>Search: spawn grain → web-search
         Search->>Sup: handshake (provides web.search.v1)
         Sup->>Reg: register(search, web.search.v1, hook)
     end
@@ -123,11 +124,11 @@ sequenceDiagram
     CT->>Prov: forward agent_stream(req, sink)
 
     Note over Prov,OAI: provider runs run_agent
-    Prov->>Prov: register each OpaqueCap as cap-ref [10]<br/>cap://1=enforcer-llm (taggable), cap://2=search,<br/>cap://3=code, cap://4=rustpad
-    Prov->>Prov: lower each cap's methods to OpenAI tool defs [11]<br/>+ enumerate cap-refs in a system message
+    Prov->>Prov: register each OpaqueCap as cap-ref [10]<br/>cap://llm=enforcer-llm (taggable), cap://search=search,<br/>cap://code=code, cap://rustpad=rustpad
+    Prov->>Prov: lower each cap's methods to OpenAI tool defs [11]<br/>+ announce the grant block (inventory + tool defs)<br/>at its position in the input
     Prov->>OAI: POST /v1/chat/completions {messages, tools, stream:true}
     OAI-->>Prov: SSE chunks (none — model goes straight to tool_call)
-    OAI-->>Prov: tool_call: code_run({script:"main_appendText('hello')", tools:["cap://4"]}) [12]
+    OAI-->>Prov: tool_call: code_run({script:"main_appendText('hello')", tools:["cap://rustpad"]}) [12]
 
     Note over Prov,Chat: provider now needs to dispatch code_run<br/>(continues in diagram 3)
 ```
@@ -148,7 +149,7 @@ sequenceDiagram
     participant RPS as rustpad-server (local)
 
     Prov->>Prov: dispatch_one(code_run, args)
-    Prov->>Prov: json_to_struct_value: resolve "cap://4" → rustpad CapEntry<br/>build OpaqueCap{cap=hook, iface_id, label="rustpad", schema} [13]
+    Prov->>Prov: json_to_struct_value: resolve "cap://rustpad" → rustpad CapEntry<br/>build OpaqueCap{cap=hook, iface_id, label="rustpad", schema} [13]
     Prov->>CTcode: code.exec.v1.run(script, tools=[OpaqueCap(rustpad)])
     CTcode->>CTcode: sever check; ensure_running(code); audit row [14]
     CTcode->>Code: forward run(...)
@@ -193,28 +194,31 @@ sequenceDiagram
 
 ## Notes
 
-**[1] Cluster wiring at install.** `install::launch_auto_start_grains`
-mints broker rows for every `from:` requirement in the manifest:
-`chat→enforcer` for `llm`, `enforcer→provider` for `llm`,
-`code→fetch` for `web`. Each gets `display_tag="cluster-wire"` and no
-`offerer_username` (system-driven, no per-user identity). These are
-the same rows that show up in the capabilities UI as
-`Agent (chat) → Agent (budget) llm.chat.v1 [cluster-wire]` etc.
+**[1] Cluster wiring at launch.** The cluster is individual
+single-grain packages — there is no multi-grain package or
+install-time `from:` wiring. Each launch's `requiresBindings` names
+the instance that fills a require slot (`chat→enforcer` for `llm`,
+`enforcer→provider` for `llm`, `code→fetch` for `web`), and the
+launch handler mints one broker grant per binding. These are the same
+rows that show up in the capabilities UI, e.g.
+`Agent (chat) → Agent (budget) llm.chat.v1`.
 
-**[2] bwrap sandbox.** Every grain runs under `bubblewrap` with an
-empty network namespace by default (`egress:false`) or full network
-for grains marked `egress:true` (provider, fetch, search). The grain
+**[2] sandbox.** Every grain runs under **gVisor/runsc** by default (the
+host-kernel tier, via `crun`, is an admin-granted opt-in for trusted
+first-party packages — see [`isolation-tiers.md`](isolation-tiers.md)),
+with an empty network namespace by default (`egress:false`) or full
+network for grains marked `egress:true` (provider, fetch, search). The grain
 sees `/darude/run/cap.sock` (bound to platformd) and
 `/darude/state/` (its private RW dir). No platform identity is in the
 env — grains are owner-agnostic; the platform sets identity by scoping
 each grain session to a `Principal` at handshake, and per-request
 identity arrives as proxy headers.
 
-**[3] Auto-offer at launch.** The agent app manifest declares
-`offer_to: chat` on the search/fetch/code grains. The launch handler,
-after dispatching `StartInstance`, iterates these and fires
-`OfferCap` for each with `offerer_username: None` — system-driven, no
-identity binding. The broker rows are durable
+**[3] Tool offers via the powerbox.** The search/fetch/code grains'
+caps reach the chat as ordinary powerbox offers
+(`POST /api/powerbox/offer`), fired by whoever assembles the cluster
+(dev-setup's recipe, or the user by hand) — there is no manifest
+`offer_to:` auto-offer. The broker rows are durable
 (`display_tag="powerbox:<source>"`).
 
 **[4] OpaqueCap on the wire.** Every offered cap is wrapped in an
@@ -260,12 +264,20 @@ platform records under `display_tag = "<username>"`. Calls through
 the child are attributed in the audit log as "rusty". This is purely
 audit; it doesn't change what the LLM provider sees.
 
-**[10] Cap-ref ids.** The provider's agent loop mints `cap://N` ids
-for every OpaqueCap it receives, storing
-`(hook, interface_id, label, schema_bytes)` per id. New caps that
-surface as method returns also get cap-ref ids (the model uses them
-the same way). A system message at the head of the conversation
-lists the initial set so the model knows which ids exist.
+**[10] Cap-ref ids.** The provider's agent loop mints `cap://<handle>`
+ids for every OpaqueCap it receives (the same label-derived handle its
+tools are prefixed with), storing
+`(hook, interface_id, label, schema_bytes)` per id. Handle-based
+naming makes the ids stable across the turns of a conversation — the
+same grant set produces the same ids every time, so refs quoted in
+earlier turns stay meaningful and the rendered context stays
+byte-identical for prompt caching. New caps that surface as method
+returns also get cap-ref ids, named from their label or interface
+(e.g. a returned `trigger.v1` cap is `cap://trigger_v1`). The grant
+block — inventory text plus the active tool defs — is announced at
+its position in the conversation (just before the newest user
+message), not rewritten at the head, so history before it never
+re-renders (see docs/agent-tool-stability.md).
 
 **[11] Tool name shape.** `<sanitized_label>_<methodName>`, joined
 with underscore (OpenAI rejects dots). For our cap labels the tools
@@ -277,7 +289,7 @@ caps to forward into a code-exec script.
 **[12] What the model just decided.** It picked `code_run` (instead
 of calling `rustpad_appendText` directly), wrote a Python script
 calling `main_appendText('hello')`, and forwarded the rustpad cap-ref
-(`cap://4`) as a `tools` entry so the script gets it injected. The
+(`cap://rustpad`) as a `tools` entry so the script gets it injected. The
 `main_*` naming is a quirk of how the script-side label was chosen
 — here the rustpad cap arrived with `label="main"`, so Monty's
 global for it is named `main` and the model called `main.appendText`

@@ -2,16 +2,18 @@
 # Per-child subagent budgets e2e (docs/subagents.md).
 #
 # When a chat spawns a subagent with `budgetTokens` set, it spawns a
-# fresh llm-enforcer for the child (grain-addressed spawn), wires it
-# under the parent's own llm cap, and points the child's llm at it —
-# so the child runs `child chat → child enforcer(budget) → parent
-# enforcer → provider`. A runaway child is capped at its own allowance
-# instead of draining the parent's enforcer.
+# fresh llm-enforcer for the child (the standalone llm-enforcer
+# package, addressed by packageId — the chat's manifest spawner scope
+# names it), wires it under the parent's own llm cap, and points the
+# child's llm at it — so the child runs `child chat → child
+# enforcer(budget) → parent enforcer → provider`. A runaway child is
+# capped at its own allowance instead of draining the parent's
+# enforcer.
 #
-# Fixture: a minimal chat cluster (fake → enforcer → chat), so there's
-# a sibling `enforcer` grain the chat can spawn. llm-fake is
-# deterministic (`!tool` directives), so a child turn's token cost is
-# fixed: one echo_ping directive costs 34 tokens.
+# Cluster: individually launched single-grain packages wired at launch
+# (requiresBindings) — fake → enforcer → chat — no multi-grain
+# fixture. llm-fake is deterministic (`!tool` directives), so a child
+# turn's token cost is fixed: one echo_ping directive costs 34 tokens.
 #
 # Asserts:
 #   - a subagent with a TINY budget (5) whose turn costs 34 tokens is
@@ -36,35 +38,26 @@ PORT=${DARUDE_PORT:-7809}
 LOG=${LOG:-/tmp/darude-rs-subbudget.log}
 COOKIES=/tmp/darude-rs-subbudget.cookies
 BIN=${BIN:-platformd-rs/target/release/platformd}
-FIX=scripts/fixtures/agent-budget
 
 # shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
-# The fixture reuses the platform's imaged enforcer + chat grains; stage
-# those archives (built by scripts/pack-first-party.sh) into it. The
-# enforcer comes from its standalone package — the agent package no
-# longer bundles one (unfinished design; this fixture is what keeps the
-# per-child-budget mechanism covered).
-stage() { # <src> <dst-name>
-  [ -f "$1" ] || { echo "FAIL: missing $1 — run scripts/pack-first-party.sh"; exit 1; }
-  cp "$1" "$FIX/$2"
-}
-stage platformd-rs/crates/apps/llm-enforcer/img.tar enforcer.tar
-stage platformd-rs/crates/apps/agent/chat.tar chat.tar
-stage platformd-rs/crates/apps/llm-fake/img.tar fake.tar
+# The catalog serves each package's own image archive; make sure the
+# ones this run launches are packed (scripts/pack-first-party.sh).
+for app in llm-fake llm-enforcer basic-chat cap-echo; do
+  [ -f "platformd-rs/crates/apps/$app/img.tar" ] \
+    || { echo "FAIL: missing $app/img.tar — run scripts/pack-first-party.sh"; exit 1; }
+done
 e2e_reset "$COOKIES"
 start_platformd
 e2e_setup_admin "$COOKIES"
 
-# --- launch the fixture cluster (provision:false, then launch once) ---
-api -X POST -H 'content-type: application/json' \
-  --data "{\"appDir\":\"$FIX\",\"provision\":false}" "http://localhost:$PORT/api/apps" >/dev/null
-PKG=$(find_package "$COOKIES" "$PORT" agent-budget)
-[ -n "$PKG" ] || { echo "FAIL: fixture not installed"; exit 1; }
-CHAT=$(api -X POST -H 'content-type: application/json' --data '{}' \
-  "http://localhost:$PORT/api/apps/$PKG/launch" \
-  | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])")
+# --- launch the chain: fake → enforcer → chat, plus the echo tool ----
+FAKE=$(launch_fake_llm "$COOKIES" "$PORT")
+[ -n "$FAKE" ] || { echo "FAIL: launch llm-fake"; tail -40 "$LOG"; exit 1; }
+ENF=$(launch_enforcer "$COOKIES" "$PORT" "$FAKE")
+[ -n "$ENF" ] || { echo "FAIL: launch llm-enforcer"; tail -40 "$LOG"; exit 1; }
+CHAT=$(launch_basic_chat "$COOKIES" "$PORT" "$ENF")
 ECHO=$(launch_app "$COOKIES" "$PORT" cap-echo echotool)
 [ -n "$CHAT" ] && [ -n "$ECHO" ] || { echo "FAIL: launch"; tail -40 "$LOG"; exit 1; }
 
@@ -76,7 +69,7 @@ api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$CHAT\",\"source\":\"$ECHO\",\"label\":\"echo\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null
 sleep 2
-echo "PASS: fixture cluster up; echo tool offered into the chat"
+echo "PASS: fake → enforcer → chat chain up; echo tool offered into the chat"
 
 send() {
   curl -s --max-time 90 -b "$COOKIES" -X POST -H 'content-type: application/json' \
@@ -108,9 +101,10 @@ echo "$RICH" | grep -q 'pong: storm' \
 echo "PASS: a 100000-token child runs the same turn to completion (tool result rode back)"
 
 # --- 3. each child got its OWN distinct enforcer ----------------------
-python3 - "$(api "http://localhost:$PORT/api/instances")" <<'EOF'
+python3 - "$(api "http://localhost:$PORT/api/instances")" "$CHAT" <<'EOF'
 import json, sys
 insts = json.loads(sys.argv[1])
+chat_id = sys.argv[2]
 # Per-child enforcers are named "<child> (budget)".
 budget_enforcers = sorted(i["name"] for i in insts if i["name"].endswith("(budget)"))
 assert "tiny (budget)" in budget_enforcers, budget_enforcers
@@ -119,14 +113,14 @@ tiny = next(i for i in insts if i["name"] == "tiny (budget)")
 rich = next(i for i in insts if i["name"] == "rich (budget)")
 assert tiny["id"] != rich["id"], "the two children must have DIFFERENT enforcers"
 # Both nested under the parent chat that spawned them.
-chats = [i["id"] for i in insts if i["name"] == "budget-test (chat)"]
-assert tiny["parent_id"] in chats and rich["parent_id"] in chats, "child enforcers nest under the parent chat"
+assert tiny["parent_id"] == chat_id and rich["parent_id"] == chat_id, \
+    "child enforcers nest under the parent chat"
 EOF
 echo "PASS: each child spawned its own distinct enforcer, nested under the parent"
 
 # --- 4. the parent's own enforcer is unharmed (independence) ----------
 # A plain parent turn still works after a child exhausted its budget —
-# the child's cap didn't deplete the parent's (generous) enforcer.
+# the child's cap didn't deplete the parent's (unlimited) enforcer.
 PLAIN=$(send "just say hi")
 # The parent is on the agentic path (echo tool offered), so a plain
 # turn returns "fake-agent: done". The point is it SUCCEEDS — the

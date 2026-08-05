@@ -29,10 +29,12 @@ their shelves materialize from caps they already hold.
 ## One spawn pipeline
 
 `shelf::spawn_from_package` is the single launch path: policy check,
-instance-per-auto_start-grain, ownership grant (owner = the calling
-user, **parented to their root cap, not to the factory** — uninstalling
-an app never reaps the grains spawned from it), `from:` cluster wiring,
-ad-hoc requires bindings, process start, launch-time auto-offers.
+instance creation, ownership grant (owner = the calling user,
+**parented to their root cap, not to the factory** — uninstalling
+an app never reaps the grains spawned from it), requires bindings
+(`requiresBindings` — the only wiring; install-time `from:` and
+launch-time auto-offers died with multi-grain packages), process
+start.
 
 Both doors call it:
 
@@ -40,10 +42,10 @@ Both doors call it:
 - `factory.v1 spawn()` — the capnp cap inside a shelf entry.
 
 So the policy gate and the ownership shape cannot drift between the
-HTTP door and the capability door. `initialConfig` (first-run config,
-e.g. a future "paste your API key" form) is written to the default
-grain's private `init.dat` before boot — never the control plane,
-never audit.
+HTTP door and the capability door. (The wire's `initialConfig` /
+`configSchema` are retired stubs: first-run config forms are gone — a
+grain serves its own config UI after launch, and a spawning grain
+seeds a child via `spawn.v1 params`; see docs/user-keys.md.)
 
 ## Serving: platform-side, grain-shaped
 
@@ -89,10 +91,6 @@ bus (`shelf` event), so every open tab converges.
 
 ## Deferred
 
-- **configSchema** — `factory.describe()` returns an empty config
-  schema until manifests declare first-run config; the transport
-  (`initialConfig` → private `init.dat`) already works. This is the
-  user-supplied-LLM-key milestone's hook.
 - **Catalogs as shelves** — the schema's "a catalog is a shelf owned by
   its curator" story. Today there is one projected home per user; a
   shareable, curated shelf object needs shelf identities beyond the

@@ -911,7 +911,7 @@ fn main() -> Result<()> {
         let inner = Rc::new(Inner::new()?);
 
         // Durable watches: persisted rows reload cap-less; each is re-armed
-        // from ctx.restored at the next handshake. The poller probes the
+        // via Self.restore at the next handshake. The poller probes the
         // household's items window and fires on a cursor advance, tagging
         // the payload with the watch's list filter when it has one. (The
         // bridge polls only while awake — see the schema note on `watch`.)
@@ -952,9 +952,14 @@ fn main() -> Result<()> {
                     // (the supervisor's owner-session grant) implies write.
                     let can_write = rights::allow_write(&ctx.rights);
 
-                    // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token (Mechanism 2). Bind each back to its watch.
-                    watches.rearm(&mut ctx.restored);
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore (the
+                    // pushed `restored` re-vend is retired).
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        watches.rearm_from_self(&sc).await;
+                    }
 
                     let bridge = MealieBridge {
                         inner: inner.clone(),

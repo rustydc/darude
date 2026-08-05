@@ -5,24 +5,25 @@
 #   1. wipe the data dir (fresh control plane + grain state)
 #   2. build the workspace (skippable)
 #   3. boot platformd and mint the first admin via /setup
-#   4. launch a few grains:
-#        - the agent cluster (providers + router + chat + tools)
-#        - the standalone Anthropic provider (only if a key is set)
+#   4. launch and wire the agent cluster as INDIVIDUAL single-grain
+#      packages — the recipe pattern (no multi-grain package):
+#        providers (openai + anthropic) → offered into the router's
+#        `providers` slot; chat bound to the router at launch; the
+#        tool grains (search, fetch, code) offered into the chat via
+#        the powerbox — same wiring the platform's own dynamic sharing
+#        uses, nothing install-time
 #   5. populate the OpenAI / Anthropic / Brave API keys into the
 #      grains that hold them (grain-private state files, then a
 #      restart so each grain reloads its key)
-#   6. demo the powerbox: offer the Anthropic provider's llm.chat.v1
-#      into the agent chat (the agent's own tool caps are already
-#      auto-offered into the chat at launch)
-#   7. leave platformd RUNNING and print where to point your browser
+#   6. leave platformd RUNNING and print where to point your browser
 #
 # Keys come from the environment (a gitignored ./.env is sourced if
 # present). Any key you don't set is simply skipped — its grain stays
 # key-less until you set it from the grain's own UI/state.
 #
-#   OPENAI_API_KEY       -> agent's provider grain  (+ optional OPENAI_MODEL)
-#   ANTHROPIC_API_KEY    -> standalone Anthropic provider (+ ANTHROPIC_MODEL)
-#   BRAVE_SEARCH_API_KEY -> agent's web-search grain
+#   OPENAI_API_KEY       -> the OpenAI provider grain (+ optional OPENAI_MODEL)
+#   ANTHROPIC_API_KEY    -> the Anthropic provider grain (+ ANTHROPIC_MODEL)
+#   BRAVE_SEARCH_API_KEY -> the web-search grain
 #
 # Usage:
 #   scripts/dev-setup.sh [-y|--yes] [--skip-build]
@@ -111,16 +112,6 @@ api() { curl -sf -b "$COOKIES" "$@"; }
 jq_py() { python3 -c "import sys,json;$1"; }
 
 die() { echo "FAIL: $*" >&2; [ -f "$LOG" ] && tail -40 "$LOG" >&2; exit 1; }
-
-# Echo the instance id of an agent sub-grain by its grain_id
-# (openai/anthropic/router/chat/search/fetch/code), or empty.
-agent_grain() {
-  api "$BASE/api/instances" | jq_py "
-a=json.load(sys.stdin)
-m=[i['id'] for i in a if i.get('app_id')=='agent' and i.get('grain_id')=='$1']
-print(m[0] if m else '')
-"
-}
 
 # Echo the package id for a manifest app_id, or empty.
 pkg_for() {
@@ -250,27 +241,67 @@ curl -sf -c "$COOKIES" -H 'content-type: application/json' \
   "$BASE/setup" >/dev/null || die "/setup"
 echo "dev-setup: admin '$ADMIN_HANDLE' created (password: $ADMIN_PASSWORD)"
 
-# --- 4. launch grains ------------------------------------------------
-AGENT_PKG=$(pkg_for agent)
-[ -n "$AGENT_PKG" ] || die "agent package not in catalog"
-api -X POST -H 'content-type: application/json' --data '{"name":"agent"}' \
-  "$BASE/api/apps/$AGENT_PKG/launch" >/dev/null || die "launch agent"
-echo "dev-setup: launched agent cluster"
+# --- 4. launch + wire the cluster (the recipe pattern) ---------------
+# Individual single-grain packages, wired explicitly: requires bind at
+# launch (requiresBindings), everything else flows through the powerbox
+# — the same dynamic-sharing paths a user or agent would drive by hand.
 
-# Wait for the cluster to settle (8 auto_start grains).
-for i in $(seq 1 40); do
-  READY=$(api "$BASE/api/instances" | jq_py "
+# Launch a package by app_id. $3 (optional) is a requiresBindings JSON
+# object; echoes the new instance id.
+launch_pkg() { # app_id name [requiresBindings-json]
+  local pkg body
+  pkg=$(pkg_for "$1")
+  [ -n "$pkg" ] || die "$1 package not in catalog"
+  body=$(python3 -c "
+import json, sys
+b = {'name': sys.argv[1]}
+if len(sys.argv) > 2 and sys.argv[2]:
+    b['requiresBindings'] = json.loads(sys.argv[2])
+print(json.dumps(b))" "$2" "${3:-}")
+  api -X POST -H 'content-type: application/json' --data "$body" \
+    "$BASE/api/apps/$pkg/launch" | jq_py "print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Offer source's api cap into target (powerbox). Tool offers land in
+# the chat's stash; llm.chat.v1 offers at the router auto-route into
+# its `providers` slot (the only channel).
+offer() { # target source label
+  api -X POST -H 'content-type: application/json' \
+    --data "{\"target\":\"$1\",\"source\":\"$2\",\"label\":\"$3\"}" \
+    "$BASE/api/powerbox/offer" >/dev/null || die "offer $3 -> $1"
+}
+
+wait_ready_n() { # want [timeout]
+  local want="$1" timeout="${2:-60}" ready=0 i
+  for ((i=0; i<timeout; i++)); do
+    ready=$(api "$BASE/api/instances" | jq_py "
 a=json.load(sys.stdin)
-print(sum(1 for i in a if i.get('app_id')=='agent' and i['status']=='ready'))")
-  [ "${READY:-0}" -ge 8 ] && break
-  sleep 1
-done
-echo "dev-setup: agent grains ready ($READY/8)"
+print(sum(1 for i in a if i['status']=='ready'))")
+    [ "${ready:-0}" -ge "$want" ] && return 0
+    sleep 1
+  done
+  echo "dev-setup: WARN — only $ready/$want instances ready" >&2
+  return 1
+}
 
-PROVIDER_ID=$(agent_grain openai)
-ANTHROPIC_ID=$(agent_grain anthropic)
-CHAT_ID=$(agent_grain chat)
-SEARCH_ID=$(agent_grain search)
+PROVIDER_ID=$(launch_pkg llm-openai-provider "OpenAI Provider")
+ANTHROPIC_ID=$(launch_pkg llm-anthropic-provider "Anthropic Provider")
+ROUTER_ID=$(launch_pkg llm-router "Model Router")
+CHAT_ID=$(launch_pkg basic-chat "Agent Chat" "{\"llm\":\"$ROUTER_ID\"}")
+SEARCH_ID=$(launch_pkg web-search "Web Search")
+FETCH_ID=$(launch_pkg web-fetch "Web Fetch")
+CODE_ID=$(launch_pkg code-exec "Code Exec" "{\"web\":\"$FETCH_ID\"}")
+echo "dev-setup: launched providers + router + chat + tools (7 grains)"
+wait_ready_n 7 60 || true
+
+# Wire it: providers into the router's `providers` slot; tools into
+# the chat's stash. Labels are the tool handles the model sees.
+offer "$ROUTER_ID" "$PROVIDER_ID"  openai
+offer "$ROUTER_ID" "$ANTHROPIC_ID" anthropic
+offer "$CHAT_ID"   "$SEARCH_ID"    search
+offer "$CHAT_ID"   "$FETCH_ID"     fetch
+offer "$CHAT_ID"   "$CODE_ID"      code
+echo "dev-setup: wired chat → router → {openai, anthropic}; tools offered into the chat"
 
 # --- 5. populate keys ------------------------------------------------
 echo "dev-setup: populating API keys"
@@ -301,19 +332,18 @@ else
   echo "  Anthropic: skipped (set ANTHROPIC_API_KEY to enable)"
 fi
 
-# The Anthropic provider is a first-class agent grain behind the
-# model router (chat → router → { openai, anthropic }) —
-# it serves chat turns, it is NOT a tool in the chat's stash. More
-# providers can be added at runtime by powerbox-offering any
-# llm.chat.v1 grain into the router's `providers` slot
-# (POST /api/powerbox/offer with slot:"providers").
+# Both providers serve chat turns behind the model router (chat →
+# router → { openai, anthropic }) — they are NOT tools in the chat's
+# stash. More providers can be added the same way this script wired
+# these: powerbox-offer any llm.chat.v1 grain at the router and it
+# auto-routes into the `providers` slot.
 
 # --- 6.5 service account: TARS ---------------------------------------
-# Bind a service account to the agent cluster's own chat grain so that
-# chat ACTS AS @tars. The chat is already wired to the cluster
-# (chat → router → providers) and already has its tool caps
-# in hand, so there's no second chat grain to launch — we just rename
-# the agent chat to "TARS" and bind the principal to it. Beyond that
+# Bind a service account to the chat grain so that chat ACTS AS
+# @tars. The chat is already wired (chat → router → providers) and
+# already has its tool caps in hand, so there's no second chat grain
+# to launch — we just rename it to "TARS" and bind the principal to
+# it. Beyond that
 # wiring @tars starts with no authority: share grains with @tars
 # (instances tab → share → to user or agent) and they're delivered to
 # the chat as caps, chained under the share and attributed to tars.

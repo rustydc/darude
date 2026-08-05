@@ -50,40 +50,6 @@ pub struct RequiredCap {
     pub hook: Box<dyn ClientHook>,
 }
 
-/// One durable held cap the platform re-vends at a holder's handshake
-/// (docs/durable-held-caps.md, Mechanism 2): the saved-cap `token` the
-/// holder persisted, plus the durable wrapper to hand back (a
-/// `DurableTriggerHook`, which routes each call through the saved cap's
-/// wakeup policy).
-pub struct RestoredCap {
-    pub token: String,
-    pub hook: Box<dyn ClientHook>,
-}
-
-/// Resolves the durable held caps to re-vend at a grain's handshake — one
-/// per `saved_caps` row whose holder is this grain. The supervisor
-/// implements it (it owns the broker + the deps a durable wrapper needs);
-/// the default `EmptyRestoredResolver` re-vends nothing.
-pub trait RestoredResolver {
-    fn resolve_for<'a>(
-        &'a self,
-        grain_id: &'a str,
-        starter: &'a Rc<dyn InstanceStarter>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>>;
-}
-
-/// Default: re-vend nothing (tests, and grains that never saved a cap).
-pub struct EmptyRestoredResolver;
-impl RestoredResolver for EmptyRestoredResolver {
-    fn resolve_for<'a>(
-        &'a self,
-        _grain_id: &'a str,
-        _starter: &'a Rc<dyn InstanceStarter>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-}
-
 /// Resolves the per-session `requires` list a given grain needs:
 /// for each entry in the grain's manifest `requires:` map, return
 /// every bound cap (one for singular requires, 0..N for `many:`),
@@ -178,13 +144,11 @@ pub struct SessionPool {
     data_dir: PathBuf,
     entries: RefCell<HashMap<SessionKey, Rc<SessionEntry>>>,
     /// The per-instance PLATFORM CHANNEL: one per grain boot, opened
-    /// before any user session. Carries requires + restored and
-    /// returns the grain's exports; platform work (accept delivery,
-    /// restores, spawn provisioning) uses this entry instead of
-    /// borrowing an owner's principal.
+    /// before any user session. Carries requires and returns the
+    /// grain's exports; platform work (spawn provisioning, wakes)
+    /// uses this entry instead of borrowing an owner's principal.
     platform_channels: RefCell<HashMap<String, Rc<SessionEntry>>>,
     requires_resolver: RefCell<Rc<dyn RequiresResolver>>,
-    restored_resolver: RefCell<Rc<dyn RestoredResolver>>,
     /// The rights the platform channel hands a grain — its full owner
     /// vocabulary, so rights-gated factories construct their complete
     /// surface. The supervisor installs a manifest-backed lookup;
@@ -203,7 +167,6 @@ impl SessionPool {
             entries: RefCell::new(HashMap::new()),
             platform_channels: RefCell::new(HashMap::new()),
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
-            restored_resolver: RefCell::new(Rc::new(EmptyRestoredResolver)),
             platform_rights: RefCell::new(Rc::new(|_| Vec::new())),
             broker: None,
         }
@@ -216,7 +179,6 @@ impl SessionPool {
             entries: RefCell::new(HashMap::new()),
             platform_channels: RefCell::new(HashMap::new()),
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
-            restored_resolver: RefCell::new(Rc::new(EmptyRestoredResolver)),
             platform_rights: RefCell::new(Rc::new(|_| Vec::new())),
             broker: Some(broker),
         }
@@ -233,14 +195,6 @@ impl SessionPool {
     /// then every handshake sends an empty requires list.
     pub fn set_requires_resolver(&self, r: Rc<dyn RequiresResolver>) {
         *self.requires_resolver.borrow_mut() = r;
-    }
-
-    /// Install the resolver for durable held caps to re-vend at handshake
-    /// (Mechanism 2). Like `set_requires_resolver`, the supervisor calls
-    /// this once it can build durable wrappers; until then no caps are
-    /// re-vended.
-    pub fn set_restored_resolver(&self, r: Rc<dyn RestoredResolver>) {
-        *self.restored_resolver.borrow_mut() = r;
     }
 
     /// Get an existing session or open a new one. Ensures the grain
@@ -268,13 +222,13 @@ impl SessionPool {
             return Ok(e);
         }
         // The platform channel precedes any user session: it delivers
-        // the grain's requires + restored (instance facts), so grains
-        // that cache bindings in instance state are provisioned before
-        // a user-session factory runs. Cheap once open (map hit).
+        // the grain's requires (instance facts), so grains that cache
+        // bindings in instance state are provisioned before a
+        // user-session factory runs. Cheap once open (map hit).
         self.get_or_open_platform(grain_id, starter).await?;
         let sock_path = self.session_sock_for(grain_id);
-        // User sessions carry ONLY principal + rights: requires and
-        // restored are platform-channel facts, delivered once above.
+        // User sessions carry ONLY principal + rights: requires are
+        // platform-channel facts, delivered once above.
         let entry = open_session(&sock_path, principal, rights, self.broker.as_ref())
             .await
             .with_context(|| {
@@ -289,11 +243,11 @@ impl SessionPool {
     }
 
     /// Get (or open) the grain's PLATFORM CHANNEL: dial session.sock,
-    /// resolve the instance's requires + restored, call
-    /// platformHandshake, and cache the returned exports. Completing
-    /// this is what the supervisor's readiness path validates against
-    /// the manifest; platform work (accept delivery, restores, spawn
-    /// provisioning) reads caps off this entry.
+    /// resolve the instance's requires, call platformHandshake, and
+    /// cache the returned exports. Completing this is what the
+    /// supervisor's readiness path validates against the manifest;
+    /// platform work (spawn provisioning, wakes) reads caps off this
+    /// entry.
     pub async fn get_or_open_platform(
         &self,
         grain_id: &str,
@@ -342,26 +296,14 @@ impl SessionPool {
             .resolve_for(grain_id, &PrincipalKey::anonymous(), &[])
             .await
             .with_context(|| format!("resolve requires for {grain_id}"))?;
-        // Durable held caps to re-vend (Mechanism 2). A resolve failure
-        // shouldn't sink the channel — log and offer none, so a grain
-        // with a broken saved_cap row still gets its requires.
-        let restored_resolver = self.restored_resolver.borrow().clone();
-        let restored = match restored_resolver
-            .resolve_for(grain_id, starter)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(grain = %grain_id, "resolve restored caps: {e}");
-                Vec::new()
-            }
-        };
+        // (The push-era `restored` re-vend is gone: a grain re-derives
+        // its saved caps itself via Self.restore(token) —
+        // WatchSet::rearm_from_self — docs/self-discovery.md step 5.)
         let rights = (self.platform_rights.borrow().clone())(grain_id);
         let entry = open_platform_channel(
             &sock_path,
             &rights,
             requires,
-            restored,
             self.broker.as_ref(),
         )
         .await
@@ -499,7 +441,7 @@ fn read_provided_list(
     Ok(provides)
 }
 
-/// A USER session: principal + rights only. Requires/restored are
+/// A USER session: principal + rights only. Requires are
 /// platform-channel facts and are not sent here.
 async fn open_session(
     sock_path: &Path,
@@ -536,13 +478,12 @@ async fn open_session(
     })
 }
 
-/// The PLATFORM CHANNEL handshake: requires + restored in, the
-/// grain's exports out.
+/// The PLATFORM CHANNEL handshake: requires in, the grain's exports
+/// out.
 async fn open_platform_channel(
     sock_path: &Path,
     rights: &[String],
     requires: Vec<RequiredCap>,
-    restored: Vec<RestoredCap>,
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
 ) -> Result<SessionEntry> {
     let (bootstrap, driver) = dial(sock_path).await?;
@@ -564,15 +505,8 @@ async fn open_platform_channel(
                 entry.get_cap().set_as_capability(rc.hook);
             }
         }
-        {
-            // Re-vended durable held caps, keyed by saved-cap token.
-            let mut rst = p.reborrow().init_restored(restored.len() as u32);
-            for (i, rc) in restored.into_iter().enumerate() {
-                let mut entry = rst.reborrow().get(i as u32);
-                entry.set_token(&rc.token);
-                entry.get_cap().set_as_capability(rc.hook);
-            }
-        }
+        // (The schema's `restored` list stays unset: the push-era
+        // re-vend is retired; grains Self.restore their own tokens.)
     }
     let resp = req.send().promise.await.map_err(|e| anyhow!("platformHandshake: {e}"))?;
     let provides = read_provided_list(resp.get()?.get_exports()?, broker)?;
@@ -593,29 +527,6 @@ mod tests {
     use super::*;
     use crate::rpc::lazy_provider::NoopStarter;
     use darude_runtime::sessions::{serve_sessions_at, SessionContext, SessionFactory, SessionProvides};
-
-    /// A restored resolver that hands back one stub cap under a fixed token.
-    struct OneTokenResolver {
-        token: String,
-    }
-    impl RestoredResolver for OneTokenResolver {
-        fn resolve_for<'a>(
-            &'a self,
-            _grain_id: &'a str,
-            _starter: &'a Rc<dyn InstanceStarter>,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<RestoredCap>>> + 'a>> {
-            Box::pin(async move {
-                struct Stub;
-                impl darude_wire::persistent_capnp::persistent::Server for Stub {}
-                let client: darude_wire::persistent_capnp::persistent::Client =
-                    capnp_rpc::new_client(Stub);
-                Ok(vec![RestoredCap {
-                    token: self.token.clone(),
-                    hook: client.into_client_hook(),
-                }])
-            })
-        }
-    }
 
     /// A requires resolver that binds one stub cap under logical "x".
     struct OneRequireResolver;
@@ -641,8 +552,8 @@ mod tests {
     }
 
     // The split: the PLATFORM CHANNEL (opened first, exactly once)
-    // carries requires + restored; USER sessions carry identity only.
-    // One factory serves both, told apart by ctx.is_platform.
+    // carries requires; USER sessions carry identity only. One factory
+    // serves both, told apart by ctx.is_platform.
     #[test]
     fn platform_channel_carries_bindings_user_sessions_carry_identity() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -658,8 +569,8 @@ mod tests {
             let sock = run.join("session.sock");
 
             // Record every handshake the grain sees:
-            // (is_platform, principal, requires names, restored tokens).
-            type Seen = Rc<RefCell<Vec<(bool, String, Vec<String>, Vec<String>)>>>;
+            // (is_platform, principal, requires names).
+            type Seen = Rc<RefCell<Vec<(bool, String, Vec<String>)>>>;
             let seen: Seen = Rc::new(RefCell::new(Vec::new()));
             let seen_f = seen.clone();
             let factory: SessionFactory = Rc::new(move |ctx: SessionContext| {
@@ -669,7 +580,6 @@ mod tests {
                         ctx.is_platform,
                         ctx.principal.username.clone(),
                         ctx.requires.logical_names().map(|s| s.to_string()).collect(),
-                        ctx.restored.tokens().map(|t| t.to_string()).collect(),
                     ));
                     Ok(SessionProvides::new())
                 })
@@ -687,7 +597,6 @@ mod tests {
 
             let pool = SessionPool::new(data_dir);
             pool.set_requires_resolver(Rc::new(OneRequireResolver));
-            pool.set_restored_resolver(Rc::new(OneTokenResolver { token: "t1".into() }));
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
             let alice = PrincipalKey {
                 username: "alice".into(),
@@ -702,15 +611,13 @@ mod tests {
 
             let seen = seen.borrow();
             assert_eq!(seen.len(), 3, "platform channel + two user sessions: {seen:?}");
-            let (is_platform, user, reqs, restored) = &seen[0];
+            let (is_platform, user, reqs) = &seen[0];
             assert!(is_platform);
             assert!(user.is_empty(), "platform channel is principal-less");
             assert_eq!(reqs, &vec!["x".to_string()]);
-            assert_eq!(restored, &vec!["t1".to_string()]);
-            for (is_platform, _, reqs, restored) in &seen[1..] {
+            for (is_platform, _, reqs) in &seen[1..] {
                 assert!(!is_platform);
                 assert!(reqs.is_empty(), "user sessions carry no requires");
-                assert!(restored.is_empty(), "user sessions carry no restored");
             }
             assert_eq!(seen[1].1, "alice");
             assert_eq!(seen[2].1, "bob");
@@ -784,56 +691,4 @@ mod tests {
         });
     }
 
-    // End-to-end: a grain's handshake receives the durable caps the
-    // RestoredResolver re-vends, keyed by token, in ctx.restored. Drives the
-    // real SessionPool dial against a real serve_sessions_at listener.
-    #[test]
-    fn handshake_re_vends_restored_caps_keyed_by_token() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            let data_dir = std::env::temp_dir()
-                .join(format!("darude-revend-{}", uuid::Uuid::new_v4()));
-            let run = data_dir.join("instances").join("g1").join("run");
-            std::fs::create_dir_all(&run).unwrap();
-            let sock = run.join("session.sock");
-
-            // Grain side: a factory that records the restored tokens it sees.
-            let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-            let seen_f = seen.clone();
-            let factory: SessionFactory = Rc::new(move |ctx: SessionContext| {
-                let seen_f = seen_f.clone();
-                Box::pin(async move {
-                    seen_f
-                        .borrow_mut()
-                        .extend(ctx.restored.tokens().map(|t| t.to_string()));
-                    Ok(SessionProvides::new())
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            // Wait for the listener to bind.
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-
-            // Platform side: a pool whose restored resolver re-vends token "t1".
-            let pool = SessionPool::new(data_dir);
-            pool.set_restored_resolver(Rc::new(OneTokenResolver { token: "t1".into() }));
-            let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            pool.get_or_open("g1", &PrincipalKey::anonymous(), &[], &starter)
-                .await
-                .expect("session opens");
-
-            assert_eq!(seen.borrow().as_slice(), ["t1".to_string()]);
-        });
-    }
 }

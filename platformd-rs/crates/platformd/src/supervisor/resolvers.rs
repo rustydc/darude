@@ -1,5 +1,5 @@
-// The supervisor's session-pool glue: InstanceStarter, the requires/
-// restored resolvers the handshake calls, and the in-flight call guard.
+// The supervisor's session-pool glue: InstanceStarter, the requires
+// resolver the handshake calls, and the in-flight call guard.
 
 use super::*;
 
@@ -35,12 +35,13 @@ impl InstanceStarter for SupervisorStarter {
     }
 }
 
-/// Per-session requires resolver. Walks the broker's capability
-/// rows for `grain_id`, builds a session-bound caretaker for each
-/// non-`egress` row, and returns them keyed by logical name. The
-/// caretakers route through SessionPool — every call from the
-/// grain through one of these caps lands on the right source-grain
-/// session for `principal`.
+/// Per-session requires resolver — the PLATFORM-SYNTH BOOTSTRAP.
+/// Walks the broker's capability rows for `grain_id` and vends the
+/// platform-synthesized caps (self, spawner, notify, delegate, …)
+/// whose grants fill declared slots. Provider-backed bindings are NOT
+/// pushed: the grain pulls them from `Self.held()` at factory time
+/// (docs/self-discovery.md step 5) — this resolver only has to get
+/// `Self` (and its synth siblings) into the grain's hands.
 pub struct SupervisorRequiresResolver {
     pub sup: Rc<Supervisor>,
 }
@@ -50,37 +51,53 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
         &'a self,
         grain_id: &'a str,
         principal: &'a crate::rpc::session_pool::PrincipalKey,
-        // The consumer session's own rights are NOT used to dial the
-        // provider — each binding is dialed under its GRANT's rights
-        // (see below), so an attenuated cap stays attenuated.
-        _rights: &'a [String],
+        // Per-session rights are the discovery-query filter now (step 4):
+        // passed straight to enumerate_held. Empty on the platform channel
+        // (where requires resolve), so today this filters nothing. Each
+        // binding is still DIALED under its own GRANT's rights (below), so an
+        // attenuated cap stays attenuated regardless of the session.
+        rights: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RequiredCap>>> + 'a>>
     {
         Box::pin(async move {
             // Read the consumer's manifest so we know each logical's
             // interface (capabilities table no longer carries that).
-            let (manifest, grain_template_id) =
-                match crate::rpc::offer::read_manifest_and_grain_for_instance(
-                    &self.sup.db,
-                    grain_id,
-                ) {
+            let manifest =
+                match crate::rpc::offer::read_manifest_for_instance(&self.sup.db, grain_id) {
                     Ok(v) => v,
                     Err(_) => {
                         // No manifest = no requires we can resolve.
                         return Ok(Vec::new());
                     }
                 };
-            let grain = manifest
-                .grain(&grain_template_id)
-                .unwrap_or_else(|| manifest.primary_grain());
-            let caps = self
-                .sup
-                .broker
-                .list_capabilities_for_subject(grain_id)?;
+            let grain = &manifest.grain;
+            // Source the enumeration from the discovery walk (docs/
+            // self-discovery.md, migration step 4: the handshake is answered
+            // OVER discovery). `enumerate_held` is the same held-grants walk
+            // `Self.held()` uses; the requires resolver picks the grants whose
+            // `logical` fills a manifest slot, and `rights` is the discovery
+            // query filter. Behaviour-preserving today: the platform channel
+            // passes empty rights (no filtering) and the grant set + order
+            // match the old list_capabilities_for_subject. Saved caps are
+            // skipped here — requires are LIVE grants; durable held caps
+            // re-derive via Self.restore.
+            let details = crate::rpc::discovery::enumerate_held(
+                &self.sup.broker.db(),
+                &self.sup.broker,
+                grain_id,
+                rights,
+            )?;
             let starter: Rc<dyn InstanceStarter> =
                 Rc::new(SupervisorStarter { sup: self.sup.clone() });
             let mut out: Vec<crate::rpc::session_pool::RequiredCap> = Vec::new();
-            for cap in caps {
+            for d in details {
+                if d.source != darude_broker::CapSource::Grant {
+                    continue;
+                }
+                // The row backs the per-cap vending below (arms + caretaker).
+                let Some(cap) = self.sup.broker.get_capability(&d.cap_id)? else {
+                    continue;
+                };
                 let Some(logical) = cap.logical.clone() else {
                     continue;
                 };
@@ -89,28 +106,24 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     // declares — orphan, skip.
                     continue;
                 };
-                let (interface, req_rights) = match req {
+                let interface = match req {
                     crate::manifest::Requirement::Egress { .. } => continue,
-                    crate::manifest::Requirement::Interface { interface, rights, .. } => {
-                        (interface.clone(), rights.clone())
+                    crate::manifest::Requirement::Interface { interface, .. } => {
+                        interface.clone()
                     }
                 };
-                // Rights coverage: the grant must hold every right the
-                // require declares — never silently hand the grain a
-                // downgraded backend. (Platform-synthesized interfaces
-                // encode scopes, not rights, in rights_json — skip them.)
+                // PROVIDER-BACKED bindings are no longer pushed
+                // (docs/self-discovery.md step 5, blocker (b)): the
+                // grain pulls them from its Self.held() slots at
+                // factory time (SessionRequires::pull_from_self),
+                // where the same grant row vends the same
+                // session-bound caretaker — one vend path instead of
+                // two. Only the platform-synthesized caps ride the
+                // handshake: they are the bootstrap (Self itself must
+                // arrive somehow), and their impls need no provider
+                // dial.
                 if !crate::rpc::is_platform_synth(&interface) {
-                    let granted: Vec<String> =
-                        serde_json::from_str(&cap.rights_json).unwrap_or_default();
-                    if let Some(missing) =
-                        req_rights.iter().find(|r| !granted.iter().any(|g| g == *r))
-                    {
-                        tracing::warn!(
-                            grain = %grain_id, %logical, cap = %cap.id, %missing,
-                            "requires grant lacks a declared right; skipping binding"
-                        );
-                        continue;
-                    }
+                    continue;
                 }
                 // Per-binding label: the offer label when the grant
                 // carries one (powerbox slot offers, labeled `from:`
@@ -153,6 +166,51 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             broker: self.sup.broker.clone(),
                             holder_instance_id: grain_id.to_string(),
                             authority_cap_id: cap.id.clone(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
+                if interface == "delegate.v1" {
+                    use darude_wire::delegate_v1_capnp::delegate;
+                    use capnp::capability::FromClientHook;
+                    let client: delegate::Client =
+                        capnp_rpc::new_client(crate::rpc::delegate::DelegateImpl {
+                            broker: self.sup.broker.clone(),
+                            holder_instance_id: grain_id.to_string(),
+                            authority_cap_id: cap.id.clone(),
+                        });
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
+                if interface == "self.v1" {
+                    use darude_wire::self_v1_capnp::self_;
+                    use capnp::capability::FromClientHook;
+                    let client: self_::Client =
+                        capnp_rpc::new_client(crate::rpc::self_cap::SelfImpl {
+                            db: self.sup.broker.db(),
+                            broker: self.sup.broker.clone(),
+                            sessions: self.sup.sessions.clone(),
+                            starter: starter.clone(),
+                            subject_id: grain_id.to_string(),
+                            principal: principal.clone(),
+                            authority_cap_id: cap.id.clone(),
+                            session_id: "platform-channel".to_string(),
+                            rights: serde_json::from_str(&cap.rights_json).unwrap_or_default(),
+                            synth: Some(crate::rpc::self_cap::SynthCtx {
+                                data_dir: self.sup.data_dir.clone(),
+                                cmd_tx: self.sup.cmd_tx(),
+                                events: self.sup.snapshot.bus().cloned(),
+                                public_scheme: self.sup.public_scheme.clone(),
+                                public_host: self.sup.public_host.clone(),
+                            }),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,
@@ -273,107 +331,28 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
-                // Source-side principal: a powerbox-offered binding
-                // (slot offers carry offerer_username) dials the source
-                // grain as the offerer, mirroring offer_cap's behavior
-                // on the accept channel. Platform-wired grants (no
-                // offerer) keep the session's own principal.
-                let source_principal = match cap.offerer_username.as_deref() {
-                    Some(u) if !u.is_empty() => crate::rpc::session_pool::PrincipalKey {
-                        username: u.to_string(),
-                        display_name: crate::rpc::offer::lookup_display_name(&self.sup.db, u)
-                            .unwrap_or_default(),
-                    },
-                    _ => principal.clone(),
-                };
-                // The provider session is dialed under the GRANT's rights
-                // (rights_json on this cap row) — the authority the
-                // delegated cap actually carries — NOT the consumer
-                // grain's own session rights. Using the latter would let
-                // a cap attenuated at grant time (an offered read-only
-                // forgejo.v1 in the workspace's `repos` slot) reach the
-                // provider with the workspace holder's wider rights,
-                // silently un-attenuating it. Mirrors offer_cap, which
-                // dials the accept channel with the offer's effective
-                // rights. Malformed/empty → no rights (fail-safe deny).
-                let grant_rights: Vec<String> =
-                    serde_json::from_str(&cap.rights_json).unwrap_or_default();
-                let provider = crate::rpc::LazyProvider::direct(
-                    cap.object_id.clone(),
-                    interface.clone(),
-                    starter.clone(),
-                    self.sup.sessions.clone(),
-                    source_principal,
-                    grant_rights,
+                // Unreachable: every platform-synth interface matched an
+                // arm above. A new synth without an arm is a bug we want
+                // loud in logs, not a silent missing binding.
+                tracing::warn!(
+                    grain = %grain_id, %logical, %interface,
+                    "requires resolver: platform-synth interface with no vend arm"
                 );
-                if let Some(hook) = crate::rpc::generic_caretaker::mint_caretaker(
-                    &self.sup.broker,
-                    &cap,
-                    &interface,
-                    grain_id,
-                    "platform-channel",
-                    provider,
-                ) {
-                    out.push(crate::rpc::session_pool::RequiredCap { logical, label, hook });
-                }
             }
+            tracing::debug!(
+                grain = %grain_id,
+                logicals = ?out.iter().map(|c| c.logical.as_str()).collect::<Vec<_>>(),
+                "requires resolver: delivering"
+            );
             Ok(out)
         })
     }
 }
 
-/// Re-vends durable held caps at a grain's handshake (Mechanism 2,
-/// docs/durable-held-caps.md). For each `saved_caps` row whose holder is
-/// this grain, hands back a `DurableTriggerHook` keyed by the saved-cap
-/// token: calling it re-derives a live cap from the token and applies the
-/// Sink's wakeup policy, so the grain just calls its saved caps again
-/// after its own hibernation. Rows whose underlying sturdy_ref is gone
-/// (forgotten/severed) are skipped and GC'd.
-pub struct SupervisorRestoredResolver {
-    pub sup: Rc<Supervisor>,
-}
-
-impl crate::rpc::session_pool::RestoredResolver for SupervisorRestoredResolver {
-    fn resolve_for<'a>(
-        &'a self,
-        grain_id: &'a str,
-        starter: &'a Rc<dyn InstanceStarter>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::rpc::session_pool::RestoredCap>>> + 'a>>
-    {
-        Box::pin(async move {
-            let saved = self.sup.broker.list_saved_caps(grain_id)?;
-            let db = self.sup.broker.db();
-            let mut out = Vec::new();
-            for row in saved {
-                // A saved_cap whose sturdy_ref no longer resolves (the
-                // provider forgot it, or a parent grant was severed) is
-                // dead — drop the registry row and don't re-vend it.
-                let parent_cap_id = match self
-                    .sup
-                    .broker
-                    .restore_sturdy_ref_privileged(&row.token)?
-                {
-                    Some(sr) => sr.parent_cap_id,
-                    None => {
-                        let _ = self.sup.broker.delete_saved_cap(grain_id, &row.token);
-                        continue;
-                    }
-                };
-                let hook = crate::rpc::triggers::DurableTriggerHook::new(
-                    grain_id.to_string(),
-                    row.token.clone(),
-                    parent_cap_id,
-                    db.clone(),
-                    self.sup.broker.clone(),
-                    self.sup.sessions.clone(),
-                    starter.clone(),
-                );
-                out.push(crate::rpc::session_pool::RestoredCap { token: row.token, hook });
-            }
-            Ok(out)
-        })
-    }
-}
+// (The push-era SupervisorRestoredResolver is gone: a grain re-derives
+// its own saved caps via `Self.restore(token)` — the same
+// DurableTriggerHook construction, served by `SelfImpl::restore` with
+// identical dead-token GC — so nothing re-vends at handshake anymore.)
 
 struct SupervisorCallGuard {
     state: Rc<InstanceState>,

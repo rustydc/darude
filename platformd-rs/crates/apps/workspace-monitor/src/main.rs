@@ -73,6 +73,16 @@ fn main() -> Result<()> {
                 // registry there. User sessions (no requires) must not
                 // wipe it.
                 if sctx.is_platform {
+                    // Initial bindings are a PULL (docs/self-discovery.md
+                    // step 5): take the platform's `self` handle out
+                    // FIRST (it must not be mistaken for a workspace
+                    // below), then merge the `ws` slot bindings in from
+                    // Self.held().
+                    if let Some(sc) =
+                        requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        requires.pull_from_self(&sc).await;
+                    }
                     let logicals: Vec<String> =
                         requires.logical_names().map(|s| s.to_string()).collect();
                     let mut set: Vec<(String, workspace_v1::Client)> = Vec::new();

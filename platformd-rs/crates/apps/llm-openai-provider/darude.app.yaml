@@ -3,22 +3,12 @@ name: OpenAI Provider
 version: 0.3.0
 rights: [complete]
 
-# A normal installable factory: launch it standalone, paste your key in
-# the first-run form, and wire its llm.chat.v1 into a chat via powerbox.
-# Also bundled into the `agent` package (where it additionally exposes a
-# key-entry web UI for changing the key later).
-
-# First-run config (docs/user-keys.md): the launcher's answers ride
-# Factory.spawn's initialConfig → the grain's private init.dat before
-# boot, and the grain promotes them into its canonical key/model files
-# on first start. The key is private grain state end to end — it never
-# touches the control plane or audit.
-config:
-  - key: key
-    label: OpenAI API key
-    secret: true
-  - key: model
-    label: Default model (optional, e.g. gpt-4o-mini)
+# A normal installable app: launch it, open the grain, and paste your
+# key into its own key-entry web UI (docs/user-keys.md); then wire its
+# llm.chat.v1 into a chat via the powerbox. The key is private grain
+# state end to end — it never touches the control plane or audit. A
+# SPAWNING grain can seed key/model at birth via spawn.v1 `params`
+# (JSON → init.dat, first-run only).
 
 # The production llm.chat.v1 provider: holds OPENAI_API_KEY + egress.
 # agent() dispatch is wired through darude-runtime's introspect layer
@@ -32,7 +22,11 @@ runtime:
   archive: "img.tar"
   command: ["/llm-openai-provider"]
 
-routes: []
+# The grain's own key-entry web UI (key_ui.rs) — THE way a human
+# configures the key/model (the platform's first-run form is retired).
+routes:
+  - path: /
+    type: http
 
 api: llm.chat.v1
 

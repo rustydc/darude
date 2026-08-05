@@ -21,7 +21,7 @@ use std::sync::Arc;
 //   launch.rs    — start_instance, the gVisor/crun command builders,
 //                  OCI spec/rootfs staging, log tailing
 //   sweeps.rs    — hibernation + scheduled-trigger background sweeps
-//   resolvers.rs — session-pool glue (starter, requires/restored
+//   resolvers.rs — session-pool glue (starter, the requires
 //                  resolvers, call guard)
 //   order.rs     — topological boot order
 //   (this file)  — the Supervisor struct + core lifecycle: status,
@@ -96,7 +96,7 @@ mod sweeps;
 mod tests;
 
 pub use order::topological_order;
-pub use resolvers::{SupervisorRequiresResolver, SupervisorRestoredResolver, SupervisorStarter};
+pub use resolvers::{SupervisorRequiresResolver, SupervisorStarter};
 pub use row::AppInstanceRow;
 
 pub struct Supervisor {
@@ -487,10 +487,6 @@ impl Supervisor {
             .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
                 sup: self.clone(),
             }));
-        self.sessions
-            .set_restored_resolver(Rc::new(SupervisorRestoredResolver {
-                sup: self.clone(),
-            }));
         // Platform-channel rights: the grain's full owner vocabulary,
         // so rights-gated factories construct their complete surface.
         let sup = self.clone();
@@ -498,11 +494,7 @@ impl Supervisor {
             sup.state
                 .borrow()
                 .get(grain_id)
-                .and_then(|s| {
-                    s.manifest
-                        .grain(&s.row.grain_id)
-                        .map(crate::manifest::grain_owner_roles)
-                })
+                .map(|s| crate::manifest::grain_owner_roles(&s.manifest.grain))
                 .unwrap_or_default()
         }));
     }
@@ -521,7 +513,7 @@ impl Supervisor {
             .state
             .borrow()
             .get(instance_id)
-            .and_then(|s| s.manifest.grain(&s.row.grain_id).map(|g| g.exports()))
+            .map(|s| s.manifest.grain.exports())
             .unwrap_or_default();
         for want in &declared {
             if entry.get(want).is_none() {
@@ -560,16 +552,12 @@ impl Supervisor {
             // the proxy's per-request check reads the snapshot, not the DB.
             let http_require: Vec<String> = s
                 .manifest
-                .grain(&s.row.grain_id)
-                .or_else(|| Some(s.manifest.primary_grain()))
-                .map(|g| {
-                    g.routes
-                        .iter()
-                        .filter(|r| r.kind == "http")
-                        .flat_map(|r| r.require.iter().cloned())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .grain
+                .routes
+                .iter()
+                .filter(|r| r.kind == "http")
+                .flat_map(|r| r.require.iter().cloned())
+                .collect();
             self.snapshot.upsert(crate::snapshot::SnapshotEntry {
                 instance_id: s.row.id.clone(),
                 app_id: s.manifest.id.clone(),
@@ -948,30 +936,15 @@ impl Supervisor {
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);
-        // Re-deliver any "powerbox:" auto-offer broker grants targeting
-        // this instance. The launch handler creates the rows once; this
-        // path keeps the receiver's in-memory stash honoured across
-        // restarts/hibernation/platformd reboots. Spawned because
-        // mark_ready is sync but the replay does capnp calls.
+        // No powerbox re-push here anymore: "powerbox:" grants are
+        // durable rows the receiver projects out of Self.held() in its
+        // platform-channel factory, which ran before readiness — the
+        // stash is already honoured on every wake.
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
-            // The platform channel is already open (readiness gates on
-            // it), so the grain's requires are provisioned before any
-            // HTTP request or user session lands.
             let starter: std::rc::Rc<dyn crate::rpc::lazy_provider::InstanceStarter> =
                 std::rc::Rc::new(SupervisorStarter { sup: sup.clone() });
-            if let Err(e) = crate::rpc::offer::replay_auto_offers_for_target(
-                &id,
-                &sup.db,
-                &sup.broker,
-                sup.sessions.clone(),
-                starter.clone(),
-            )
-            .await
-            {
-                tracing::warn!(target = %id, "replay auto-offers: {e}");
-            }
             // Piggyback drain: this grain is the target of any `piggyback`
             // durable caps. It's waking anyway, so deliver anything pending
             // now — "store-and-forward for free," zero extra wakes

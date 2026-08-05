@@ -91,14 +91,18 @@ CHAT_CAP=$(api "http://localhost:$PORT/api/capabilities" \
 api -X POST "http://localhost:$PORT/api/capabilities/$CHAT_CAP/sever" > /dev/null
 echo "severed chat's llm caretaker"
 
-# Subsequent call should surface a revoke error.
+# Subsequent call must fail closed. Pull-first, the sever lands as a
+# clean UNBIND (the watch/re-handshake re-pull sees the slot empty and
+# drops the binding — "llm not bound"); a raw revoke error is the
+# stale-hook fallback if the re-pull hasn't landed yet. Either way the
+# turn must not succeed.
 REPLY2=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data '{"content":"after"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
 echo "post-sever reply: $REPLY2"
-echo "$REPLY2" | grep -qi 'revoke' \
-  || { echo "FAIL: expected revoke in reply"; exit 1; }
-echo "PASS: severed cap raises revoke error"
+echo "$REPLY2" | grep -qiE 'revoke|not bound' \
+  || { echo "FAIL: expected a revoked/unbound error in reply"; exit 1; }
+echo "PASS: severed cap fails closed (unbound or revoked)"
 
 # Enforcer + provider unaffected.
 STATUS=$(api "http://localhost:$PORT/api/instances" \

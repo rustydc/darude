@@ -262,7 +262,7 @@ function App() {
       .map(([logical, r]) => ({ logical, interface: r.interface }));
   }
 
-  async function doLaunch(packageId, bindings, config) {
+  async function doLaunch(packageId, bindings) {
     const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
     const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
@@ -270,7 +270,6 @@ function App() {
     try {
       const body = {};
       if (bindings) body.requiresBindings = bindings;
-      if (config && Object.keys(config).length) body.initialConfig = config;
       const r = await post(`/api/apps/${packageId}/launch`, body);
       if (!r.ok) {
         alert(r.data.error || "launch failed");
@@ -288,15 +287,14 @@ function App() {
   async function launch(packageId) {
     const app = apps.find((a) => a.id === packageId);
     const slots = unboundRequires(app);
-    const config = (app && app.config) || [];
-    // Nothing to ask (no unbound slots, no first-run config): launch
-    // straight away. Otherwise open the dialog to pick a grain for each
-    // slot (the pre-launch half of the powerbox) and/or fill the
-    // first-run config form (e.g. "paste your OpenAI key").
-    if (slots.length === 0 && config.length === 0) {
-      await doLaunch(packageId, null, null);
+    // Nothing to ask (no unbound slots): launch straight away.
+    // Otherwise open the dialog to pick a grain for each slot (the
+    // pre-launch half of the powerbox). App configuration (keys,
+    // connections) happens in the grain's own web UI after launch.
+    if (slots.length === 0) {
+      await doLaunch(packageId, null);
     } else {
-      setLaunchDialog({ packageId, app, slots, config });
+      setLaunchDialog({ packageId, app, slots });
     }
   }
 
@@ -538,14 +536,15 @@ function App() {
       dialog=${launchDialog}
       grains=${grains}
       onClose=${() => setLaunchDialog(null)}
-      onLaunch=${(bindings, config) => {
+      onLaunch=${(bindings) => {
         const pkg = launchDialog.packageId;
         setLaunchDialog(null);
-        doLaunch(pkg, bindings, config);
+        doLaunch(pkg, bindings);
       }}
     />
     <${ShelfDialog}
       shelf=${namedShelves.find((s) => s.id === shelfManage) || null}
+      grains=${grains}
       onClose=${() => {
         setPaused(false);
         setShelfManage(null);
@@ -557,19 +556,16 @@ function App() {
 
 // Pre-launch dialog: for each unbound singular require, pick one of
 // your grains that provides the interface (the launch-time face of the
-// powerbox — a cap wired before boot); and fill any first-run config
-// the package declares (e.g. "paste your OpenAI key"). Secret fields go
-// straight to the grain's private init.dat, never the control plane.
+// powerbox — a cap wired before boot). App configuration (keys,
+// connections) is the grain's own web UI, after launch.
 function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
   const ref = useRef(null);
   const [picks, setPicks] = useState({});
-  const [cfg, setCfg] = useState({});
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (dialog && !d.open) {
       setPicks({});
-      setCfg({});
       d.showModal();
     } else if (!dialog && d.open) {
       d.close();
@@ -578,9 +574,6 @@ function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
   const candidatesFor = (iface) =>
     (grains || []).filter((g) => !g.deleted && (g.provides || []).includes(iface));
   const slots = (dialog && dialog.slots) || [];
-  const config = (dialog && dialog.config) || [];
-  // Every slot must be filled; config fields are optional (a provider
-  // can be launched keyless and configured later via its web UI).
   const ready = slots.every((s) => picks[s.logical]);
   return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
     <h3>launch ${dialog ? (dialog.app ? dialog.app.name : dialog.packageId) : ""}</h3>
@@ -601,19 +594,9 @@ function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
           : html`<div class="status">no grain of yours provides ${s.interface} — launch one first</div>`}
       </div>`;
     })}
-    ${config.map(
-      (f) => html`<div key=${f.key}>
-        <label>${f.label || f.key}</label>
-        <input
-          type=${f.secret ? "password" : "text"}
-          autocomplete=${f.secret ? "new-password" : "off"}
-          value=${cfg[f.key] || ""}
-          onInput=${(e) => setCfg({ ...cfg, [f.key]: e.target.value })} />
-      </div>`,
-    )}
     <div class="row">
       <button onClick=${onClose}>cancel</button>
-      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks, cfg)}>launch</button>
+      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks)}>launch</button>
     </div>
   </div></dialog>`;
 }
@@ -891,10 +874,12 @@ function ShelfSection({ shelf, grains, currentId, onOpen, onCtx, onManage }) {
 // items (edit), share by handle (view/edit), revoke shares (owner),
 // delete (owner). The share form is loud about what edit means —
 // adding a grain to a shared shelf grants it to every holder.
-function ShelfDialog({ shelf, onClose, onChanged }) {
+function ShelfDialog({ shelf, grains, onClose, onChanged }) {
   const ref = useRef(null);
   const [shareHandle, setShareHandle] = useState("");
   const [shareEdit, setShareEdit] = useState(false);
+  const [shareGrain, setShareGrain] = useState("");
+  const [grainEdit, setGrainEdit] = useState(false);
   const [msg, setMsg] = useState("");
   useEffect(() => {
     const d = ref.current;
@@ -902,6 +887,8 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
     if (shelf && !d.open) {
       setShareHandle("");
       setShareEdit(false);
+      setShareGrain("");
+      setGrainEdit(false);
       setMsg("");
       d.showModal();
     } else if (!shelf && d.open) {
@@ -971,8 +958,33 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
       setShareEdit(false);
     }
   }
+  async function shareWithGrain() {
+    if (!shareGrain) return;
+    const g = (grains || []).find((x) => x.id === shareGrain);
+    const rights = grainEdit ? ["view", "edit"] : ["view"];
+    if (
+      !confirm(
+        `Share "${shelf.name}" with the grain "${(g && g.name) || shareGrain}"? ` +
+          `Its agent can then open every grain on this shelf` +
+          (grainEdit ? `, and add grains — which shares them with everyone on the shelf` : ``) +
+          `.`,
+      )
+    )
+      return;
+    if (
+      await run(
+        post(`/api/shelves/${shelf.id}/share`, { instanceId: shareGrain, rights }),
+        "share failed",
+      )
+    ) {
+      setMsg(`shared with ${(g && g.name) || shareGrain}`);
+      setShareGrain("");
+      setGrainEdit(false);
+    }
+  }
   async function revoke(s) {
-    if (!confirm(`Revoke @${s.handle || s.userId}'s access to this shelf?`)) return;
+    const who = s.handle ? `@${s.handle}` : `grain "${s.instanceName || s.userId}"`;
+    if (!confirm(`Revoke ${who}'s access to this shelf?`)) return;
     await run(del(`/api/shelves/${shelf.id}/shares/${s.capId}`), "revoke failed");
   }
 
@@ -1014,7 +1026,9 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
                   ? html`<ul class="shelf-dlg-items">
                       ${shelf.shares.map(
                         (s) => html`<li key=${s.capId}>
-                          <span class="shelf-dlg-label">@${s.handle || s.userId}</span>
+                          <span class="shelf-dlg-label">
+                            ${s.handle ? `@${s.handle}` : `⚙ ${s.instanceName || s.userId}`}
+                          </span>
                           <span class="status">${(s.rights || []).join(", ")}</span>
                           <button class="shelf-inline danger" onClick=${() => revoke(s)}>revoke</button>
                         </li>`,
@@ -1036,6 +1050,23 @@ function ShelfDialog({ shelf, onClose, onChanged }) {
                     can edit
                   </label>
                   <button class="primary" onClick=${share}>share</button>
+                </div>
+                <div class="row">
+                  <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
+                    <option value="">share with a grain (its agent)…</option>
+                    ${(grains || [])
+                      .filter((g) => !g.deleted)
+                      .map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+                  </select>
+                  <label class="shelf-editcb">
+                    <input
+                      type="checkbox"
+                      checked=${grainEdit}
+                      onChange=${(e) => setGrainEdit(e.target.checked)}
+                    />
+                    can edit
+                  </label>
+                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>share</button>
                 </div>
                 ${msg ? html`<p class="status">${msg}</p>` : null}
               `

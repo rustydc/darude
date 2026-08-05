@@ -565,12 +565,13 @@ mod tests {
     #[test]
     fn cap_ref_translation() {
         block_on(async {
-            // cap://1 is the Bureau (initial tool). makeGreeter's
-            // returned Greeter becomes cap://2.
+            // cap://bureau is the initial tool (handle from its label).
+            // makeGreeter's returned Greeter is named from its
+            // interface: cap://greeter.
             let script = vec![
                 tool_call_turn("c1", "bureau_makeGreeter", json!({ "name": "world" })),
                 tool_call_turn("c2", "greeter_greet", json!({})),
-                tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://2" })),
+                tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://greeter" })),
                 text_turn("all done"),
             ];
             let provider =

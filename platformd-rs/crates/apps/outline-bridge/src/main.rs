@@ -674,7 +674,7 @@ fn main() -> Result<()> {
 
         // Durable watches: persisted rows reload cap-less (and with an empty
         // Outline-token cell — the first events.list 401s and re-mints); each
-        // re-arms from ctx.restored at the next handshake. The poller probes
+        // re-arms via Self.restore at the next handshake. The poller probes
         // events.list per watch and fires on a cursor advance; the platform's
         // wakeup policy — declared by the Sink, applied by the durable
         // wrapper — decides whether/when a fire actually wakes the Sink.
@@ -721,7 +721,14 @@ fn main() -> Result<()> {
                     // Re-arm: the platform re-vends a durable Trigger per saved
                     // token (Mechanism 2). Bind each back to its watch so the
                     // poller can fire it (and wake a hibernated Sink).
-                    watches.rearm(&mut ctx.restored);
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore (the
+                    // pushed `restored` re-vend is retired).
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        watches.rearm_from_self(&sc).await;
+                    }
 
                     // Mint the session token at handshake so the first call is
                     // already authenticated — for USER sessions only.

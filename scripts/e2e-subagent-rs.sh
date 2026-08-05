@@ -173,7 +173,11 @@ EOF
 REPLY4=$(send_turn "spawn after sever
 !tool subagent_spawn $SPAWN_ARGS3")
 echo "post-sever spawn reply: $REPLY4"
-echo "$REPLY4" | grep -qi 'sever\|revoke' \
+# Pull-first stash: the sever poked the parent's Self.watch and the
+# stash sync REMOVED the dead tool (the push-era stash kept a stale
+# hook until the platform refused at mint time). Either refusal is
+# fail-closed; the stash-miss is the expected, earlier one.
+echo "$REPLY4" | grep -qiE 'sever|revoke|no stashed tool matches' \
   || { echo "FAIL: spawn with a severed grant should fail loudly"; exit 1; }
 WORKER3=$(api "http://localhost:$PORT/api/instances" \
   | python3 -c "import sys,json;a=json.load(sys.stdin);print(sum(1 for i in a if i.get('name')=='worker3'))")

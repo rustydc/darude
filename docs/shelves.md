@@ -98,8 +98,9 @@ REST (session-cookie auth, same gates as the grain routes):
 Shell UI: a sidebar section per shelf (collapsible, labeled items,
 shared-by attribution), "+ new shelf", "add to *shelf*" in the grain's
 topbar menu (with the amplification warning), and a manage dialog
-(rename, relabel/remove items, share by handle with view/edit, revoke,
-delete). All mutations emit `BusEvent::Shelf`, so open shells refresh
+(rename, relabel/remove items, share by handle OR with a grain, with
+view/edit, revoke, delete). All mutations emit `BusEvent::Shelf`, so
+open shells refresh
 over the existing SSE stream.
 
 ## Deferred
@@ -111,3 +112,45 @@ over the existing SSE stream.
   today the capnp shelf is the home projection only.
 * **Share-links for shelves** — the grain share-link flow generalizes;
   not wired yet.
+
+## The agent leg — sharing a shelf with a grain
+
+A shelf can be shared with a GRAIN (`share_shelf_with_grain` /
+`POST /api/shelves/:id/share {instanceId, rights}`; the manage dialog's
+"share with a grain" row). The grant's subject is the instance, its
+interface is **`shelves.v1`** — the same capnp `Shelf` type as the home
+shelf under its own dotted name, deliberately NOT platform-synth — so
+it lands in the grain's `Self.held()` **stash**, where an agent's
+stash sync lowers it into the model's tool list under the shelf's name
+(frozen at share time, edge-name doctrine). One extra gate: the granter
+must hold the target grain — you provision your own agent, you don't
+push shelves into someone else's.
+
+The platform serves the cap (`rpc::shelf::NamedShelfImpl`, vended by
+`SelfImpl::vend_named_shelf`):
+
+* `list()` projects the live items, each entry carrying a
+  live-but-lazy cap onto the item's grain at the item's EFFECTIVE
+  rights (item ∩ adder's authority, at call time, never `owner`),
+  dialed as the adder. Item caps anchor on the adder's authority row,
+  so severing/attenuating the adder's grant kills/narrows them live.
+* `add(cap, label)` / `remove(entryId)` / `reorder` gate on the
+  share's `edit` right, read fresh per call. `add` takes a cap the
+  GRAIN holds (caretaker recovery — the SpawnGrant membrane rule) and
+  conveys that row's rights minus `owner`. Unlike the home shelf's
+  presentation-only remove, removing a named-shelf item removes the
+  EDGE for every holder.
+* Every method checks the share grant's liveness, so unsharing kills
+  the surface on the next call. (One conjunction caveat, mirroring the
+  no-materialization argument above: an item cap vended BEFORE the
+  unshare anchors on the adder's chain and survives until the holding
+  session ends; the shelf-side chain re-asserts at the next `list()`.)
+
+This is the curated alternative to handing an agent the whole home:
+adding a grain to the shelf — with the amplification warning — IS the
+consent act, per-item rights attenuation is built in, and every
+revocation path (unshare, remove item, sever the adder's grant,
+suspend the owner) converges live. Pinned end to end by
+`e2e-shelf-rs.sh` §8: share → tool appears in the chat's stash → the
+model lists the shelf through the lowered tool → view-only refuses
+mutation → revoke removes the tool.

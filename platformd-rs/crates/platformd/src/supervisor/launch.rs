@@ -49,18 +49,16 @@ impl Supervisor {
         }
 
         let manifest = self.load_manifest(&row)?;
-        // Resolve which grain template this instance runs.
-        let grain = manifest
-            .grain(&row.grain_id)
-            .ok_or_else(|| {
-                anyhow!(
-                    "instance {} references grain `{}` not in package manifest {}",
-                    row.id,
-                    row.grain_id,
-                    manifest.id
-                )
-            })?
-            .clone();
+        // The package's one grain; the row's grain_id must agree.
+        if manifest.grain.id != row.grain_id {
+            return Err(anyhow!(
+                "instance {} references grain `{}` not in package manifest {}",
+                row.id,
+                row.grain_id,
+                manifest.id
+            ));
+        }
+        let grain = manifest.grain.clone();
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
@@ -454,7 +452,7 @@ impl Supervisor {
                 let http_ready = http_sock.as_ref().is_none_or(|s| s.exists());
                 if rpc_ready && http_ready {
                     // RPC grains: readiness IS the platform channel —
-                    // requires + restored delivered, exports returned and
+                    // requires delivered, exports returned and
                     // validated against the manifest (api + hooks). A
                     // failed handshake retries until the deadline (the
                     // listener can be up a beat before the factory's
@@ -1102,8 +1100,16 @@ impl Supervisor {
         if let Some(parent) = rootfs.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs)
-            .with_context(|| "moving unpacked image rootfs into the cache")?;
+        // Two instances of the same (cold) image can stage concurrently;
+        // whoever renames second hits the already-populated cache dir
+        // (ENOTEMPTY). The digest names identical bytes, so losing the
+        // race IS success — use the winner's rootfs.
+        if let Err(e) = std::fs::rename(tmp.join("unpacked").join("rootfs"), &rootfs) {
+            if !rootfs.is_dir() {
+                return Err(e).with_context(|| "moving unpacked image rootfs into the cache");
+            }
+            tracing::debug!(rootfs = %rootfs.display(), "stage image: lost the cache race; reusing winner");
+        }
         tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }

@@ -212,9 +212,9 @@ pub async fn route_api_instance_backup(
     };
     // App/grain identity for the metadata member; best-effort (a grain
     // whose package vanished can still be backed up).
-    let identity = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &instance_id)
+    let identity = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
         .ok()
-        .map(|(m, g)| (m.id, g));
+        .map(|m| (m.id, m.grain.id.clone()));
 
     let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
     if let Err(e) = tokio::fs::create_dir_all(&staging).await {
@@ -365,8 +365,12 @@ pub async fn route_api_instance_restore(
     let Some(instance_dir) = state_dir.parent().map(Path::to_path_buf) else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "state dir has no parent");
     };
-    let target_identity =
-        crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &instance_id).ok();
+    let target_identity = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
+        .ok()
+        .map(|m| {
+            let gid = m.grain.id.clone();
+            (m, gid)
+        });
 
     // 1. Stream the upload to a temp tar (same pattern as app upload).
     let scratch_id = uuid::Uuid::new_v4().to_string();
@@ -546,9 +550,9 @@ pub async fn route_api_instance_package(
         Ok(d) if d.is_dir() => d,
         _ => return err(StatusCode::NOT_FOUND, "package directory is gone"),
     };
-    let app_id = crate::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &instance_id)
+    let app_id = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
         .ok()
-        .map(|(m, _)| m.id);
+        .map(|m| m.id);
 
     let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
     if let Err(e) = tokio::fs::create_dir_all(&staging).await {

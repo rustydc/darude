@@ -1,0 +1,19 @@
+id: observer-probe
+name: Observer Probe (test)
+version: 0.1.0
+rights: []
+
+# Hidden test fixture: the e2e scripts launch it via the API to prove the
+# observing-caretaker fire path (docs/audit.md). It records every Exercise
+# it is fired with to $DARUDE_STATE_DIR/fires.jsonl. Users never see it.
+hidden: true
+
+runtime:
+  type: image
+  image: "darude.local/observer-probe"
+  archive: "img.tar"
+  command: ["/observer-probe"]
+
+routes: []
+
+api: observer.v1

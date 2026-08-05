@@ -1,90 +1,59 @@
-# User-supplied LLM keys — first-run config
+# User-supplied LLM keys — grain-owned config
 
-The provider grain holds the API key, and only the provider grain. What
-was missing was a way for the *launcher* to supply that key at spawn
-time instead of hand-editing the grain's state or using its web UI.
-First-run config closes that: a package declares config fields, the
-shell prompts for them at launch, and the answers ride into the grain's
-private state before it boots. The key is grain-private end to end — it
-never touches the control plane or the audit log.
+A provider grain (OpenAI, Anthropic) needs an API key that belongs to
+the *user*, is *secret*, and must never become platform state: the key
+is the grain's authority over an external account, so it lives as
+private grain state end to end — never in the control plane, never in
+audit.
 
-## The path
+The flow is grain-owned:
 
 ```
-manifest config:  →  Factory.describe().configSchema  →  shell form
-                                                             │
-                     Factory.spawn().initialConfig  ◄────────┘
-                     (also POST /api/apps/:id/launch initialConfig)
-                                │
-                     init.dat (JSON, default grain's private state dir)
-                                │  written before boot
-                     grain seeds its canonical key file on first start
+launch (keyless)  →  open the grain  →  its own key-entry web UI
+                                        → private state file
+                                          (openai_key / anthropic_key)
 ```
 
-A manifest declares the fields:
+- **Launch is keyless.** Providers boot with no key and serve a clean
+  "not configured" state (the router/chat above them degrade to an
+  empty catalog + clear per-call errors until a key lands).
+- **The grain serves its own config page.** The OpenAI provider's
+  key-entry UI (`key_ui.rs`), the Anthropic provider's equivalent, and
+  the github/ha bridges' connection pages are all ordinary grain HTTP
+  faces, proxied like any grain route. Writes require edit/owner
+  permission (the platform injects `X-Darude-Permissions`); no endpoint
+  ever returns the key value.
+- **The key never touches the platform.** It goes browser → grain route
+  → grain state dir. `e2e-userkey-rs.sh` pins this: after configuring a
+  key, the sentinel appears in the grain's private key file and nowhere
+  in `control.sqlite` or the audit log.
+- **Spawn-time seed (grain-to-grain).** A SPAWNING grain can seed a
+  child's first run via `spawn.v1 params` — opaque JSON written to the
+  child's private `init.dat` before boot. The provider/bridge
+  `seed_from_init` helpers promote it into the canonical state files
+  once, on first run only (a configured grain is never clobbered).
+  This is the same channel basic-chat uses for subagent depth and the
+  enforcer for `budgetTokens`.
 
-```yaml
-config:
-  - key: key
-    label: OpenAI API key
-    secret: true
-  - key: model
-    label: Default model (optional)
-```
+## What was retired
 
-`Factory.describe()` reports these as `configSchema` (and `/api/apps`
-mirrors them for the shell). The launch dialog renders a field per
-entry — `secret: true` becomes a password input. The answers travel as
-`Factory.spawn().initialConfig` (capnp) or `initialConfig` on the HTTP
-launch — both converge on `shelf::spawn_from_package`, which writes them
-as JSON to the default grain's `init.dat` *before* the supervisor starts
-the process. The grain reads `init.dat` on first boot and promotes the
-values into its own canonical private files.
+The first-run config FORM machinery — manifest `config:` blocks,
+`Factory.describe().configSchema`, `Factory.spawn().initialConfig`, the
+HTTP launch `initialConfig`, and the shell's pre-launch form — is gone.
+It had exactly one declared user (the OpenAI provider) and duplicated
+the in-grain UI every real app had already converged on. A manifest
+declaring `config:` now fails at parse with a pointer here; the capnp
+`configSchema`/`initialConfig` fields remain on the wire (always
+empty / never read) for numbering stability.
 
-## Why it's safe
+## Open question: agent-driven configure
 
-- **The key is never a platform secret.** It arrives as
-  `initialConfig`, is written straight to the grain's private state
-  dir, and is read only by the grain. There is no `secrets` table
-  (dropped in migration 0019), no env injection, no control-plane row.
-  The `e2e-userkey-rs.sh` asserts the key is absent from
-  `control.sqlite` and `/api/audit` after a launch.
-- **`init.dat` is first-run only.** The provider's `seed_from_init`
-  (`llm-openai-provider/src/key_ui.rs`) no-ops once a key file exists,
-  so it seeds a fresh grain but never clobbers a configured one; and
-  each instance has its own state dir, so a keyless launch stays
-  keyless.
-- **The web UI still works.** For the OpenAI provider, first-run config
-  and the existing key-entry web UI write the *same* canonical file —
-  config is a convenience seed, the UI is how you rotate the key later.
-
-## What this unlocks
-
-`llm-openai-provider` is now a normal installable factory: launch it,
-paste your key in the first-run form, and wire its `llm.chat.v1` into a
-chat via the powerbox — no bundled `agent` package required, no
-platform-held key. The provider stops being a building block you can
-only reach through the `agent` bundle.
-
-## Pieces
-
-| Piece | Where |
-| --- | --- |
-| `config:` manifest block + parse | `crates/platformd/src/manifest.rs` (`ConfigField`) |
-| `Factory.describe().configSchema` | `crates/platformd/src/rpc/shelf.rs` |
-| `/api/apps` config + launch `initialConfig` | `crates/platformd/src/http.rs` |
-| init.dat write (before boot) | `shelf::spawn_from_package` |
-| First-run seed in the provider | `llm-openai-provider/src/key_ui.rs` (`seed_from_init`) |
-| Shell first-run form | `shell/app/main.js` (`LaunchDialog`) |
-| End-to-end proof | `scripts/e2e-userkey-rs.sh` |
-
-## Deferred
-
-- **At-rest encryption of grain state.** The key sits as plaintext in
-  the grain's private state dir — mount isolation, not crypto. Sealing
-  (TPM/KMS or an operator passphrase) is a separate milestone
-  (README's honest-residuals list).
-- **anthropic provider first-run config.** `llm-anthropic-provider`
-  reads its key from a state file too but has no `config:` block yet;
-  adding one is a one-line manifest change once its `main.rs` gains the
-  same `seed_from_init` call.
+An AGENT can't click a web form. Today its only configure channel is
+`spawn.v1 params` at birth — there is no post-launch, capability-shaped
+"configure" surface an agent can call on an existing grain (the web UI
+is human-only). If agents need to provision providers/bridges — set a
+key, point a bridge at a backend — that wants a deliberate design:
+perhaps a `configure.v1`-style cap a grain may export (introspectable,
+auditable, rights-gated like any cap), rather than resurrecting a
+platform-mediated config schema. Unresolved; noted here so the deleted
+form isn't re-invented by accident.

@@ -137,34 +137,108 @@ impl SessionRequires {
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
-}
 
-/// The durable held caps the platform re-vends at this handshake
-/// (docs/durable-held-caps.md, Mechanism 2), keyed by the saved-cap
-/// `token` the grain persisted. A grain that `save()`d a peer's cap gets
-/// it back here on its own wake and just *calls* it — the platform owns
-/// the token/restore/wake machinery. The grain correlates each token to
-/// its own subscription record (the irreducible app-side residue).
-///
-/// Empty for the common case (a grain that never saved a peer cap).
-#[derive(Default)]
-pub struct SessionRestored {
-    inner: HashMap<String, Box<dyn ClientHook>>,
-}
-
-impl SessionRestored {
-    /// Take the re-vended cap for `token`, typed as `T`. None if the
-    /// platform didn't re-vend that token this handshake (forgotten,
-    /// severed, or never saved).
-    pub fn take<T: FromClientHook>(&mut self, token: &str) -> Option<T> {
-        self.inner.remove(token).map(FromClientHook::new)
-    }
-    /// The tokens re-vended this handshake, in arbitrary order.
-    pub fn tokens(&self) -> impl Iterator<Item = &str> {
-        self.inner.keys().map(|s| s.as_str())
-    }
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+    /// PULL the grain's slot bindings from `Self.held()` and merge them
+    /// in, replacing any pushed entry of the same logical
+    /// (docs/self-discovery.md step 5: initial bindings are a pull; the
+    /// handshake pushes only the platform-synth bootstrap). Call from
+    /// the factory right after taking the `self` require:
+    ///
+    ///   if let Some(sc) = ctx.requires.take::<self_::Client>("self") {
+    ///       ctx.requires.pull_from_self(&sc).await;
+    ///       // keep sc for watch/get/restore …
+    ///   }
+    ///
+    /// Rules, mirroring the retired platform-side resolver:
+    ///   - a binding whose rights don't cover the slot's declared
+    ///     rights is skipped (never silently wire a downgraded
+    ///     backend);
+    ///   - the self.v1 slot is left alone (the caller already took it);
+    ///   - a declared-but-empty slot REMOVES a stale entry, so a
+    ///     rewire-to-unbound is honest.
+    ///
+    /// Best-effort: a discovery error leaves the map untouched.
+    pub async fn pull_from_self(&mut self, sc: &darude_wire::self_v1_capnp::self_::Client) {
+        use capnp::traits::HasTypeId;
+        let self_id = <darude_wire::self_v1_capnp::self_::Client as HasTypeId>::TYPE_ID;
+        let resp = match sc.held_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("pull_from_self: self.held: {e}");
+                return;
+            }
+        };
+        let slots = match resp.get().and_then(|r| r.get_slots()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("pull_from_self: slots: {e}");
+                return;
+            }
+        };
+        for s in slots.iter() {
+            let name = match s.get_name().ok().and_then(|t| t.to_str().ok()) {
+                Some(n) if !n.is_empty() => n.to_string(),
+                _ => continue,
+            };
+            let iface = s.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if s.get_interface_id() == self_id || iface == "self.v1" {
+                continue;
+            }
+            let declared: Vec<String> = s
+                .get_rights()
+                .map(|r| {
+                    r.iter()
+                        .filter_map(|t| t.ok().and_then(|t| t.to_str().ok()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Ok(bindings) = s.get_bindings() else { continue };
+            let mut entries: Vec<(String, Box<dyn ClientHook>)> = Vec::new();
+            for b in bindings.iter() {
+                if !b.has_cap() {
+                    continue;
+                }
+                let granted: Vec<String> = b
+                    .get_rights()
+                    .map(|r| {
+                        r.iter()
+                            .filter_map(|t| {
+                                t.ok().and_then(|t| t.to_str().ok()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(missing) =
+                    declared.iter().find(|r| !granted.iter().any(|g| &g == r))
+                {
+                    tracing::warn!(
+                        slot = %name, %missing,
+                        "pull_from_self: binding lacks a declared right; skipping"
+                    );
+                    continue;
+                }
+                let label = b
+                    .get_label()
+                    .ok()
+                    .and_then(|t| t.to_str().ok())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(&name)
+                    .to_string();
+                // The phantom type is irrelevant — the hook is the cap.
+                let Ok(carrier) = b
+                    .get_cap()
+                    .get_as_capability::<darude_wire::self_v1_capnp::self_::Client>()
+                else {
+                    continue;
+                };
+                entries.push((label, carrier.into_client_hook()));
+            }
+            if entries.is_empty() {
+                self.inner.remove(&name);
+            } else {
+                self.inner.insert(name, entries);
+            }
+        }
     }
 }
 
@@ -194,21 +268,24 @@ impl PrincipalInfo {
 ///
 /// Two channels share this shape (and the one factory):
 ///   - the PLATFORM CHANNEL (`is_platform == true`), dialed once per
-///     boot: `requires` + `restored` are populated, `rights` is the
+///     boot: `requires` is populated (the platform-synth bootstrap;
+///     provider slots merge in via `pull_from_self`), `rights` is the
 ///     grain's full owner vocabulary, and the returned provides are
 ///     the grain's exports (validated against the manifest —
 ///     completing it is readiness);
 ///   - USER SESSIONS (`is_platform == false`), per (principal,
-///     rights): `requires`/`restored` are EMPTY — a user session is
-///     an attribution + rights view, never a delivery vehicle. Grains
+///     rights): `requires` is EMPTY — a user session is an
+///     attribution + rights view, never a delivery vehicle. Grains
 ///     that stash bindings in instance state (`if let Some(x) =
 ///     requires.take(..)`) work unchanged: the platform channel fills
 ///     the stash once, and user sessions simply find nothing to take.
+///
+/// (The push-era `restored` re-vend is gone: a grain re-derives its
+/// saved caps via `Self.restore(token)` — `WatchSet::rearm_from_self`.)
 pub struct SessionContext {
     pub principal: PrincipalInfo,
     pub rights: Vec<String>,
     pub requires: SessionRequires,
-    pub restored: SessionRestored,
     pub is_platform: bool,
 }
 
@@ -319,24 +396,6 @@ fn read_requires(
     Ok(requires)
 }
 
-/// Read a wire `List(Restored)` into SessionRestored. A missing field
-/// (dialer minted before it existed) reads as "none".
-fn read_restored(
-    p_restored: capnp::Result<capnp::struct_list::Reader<'_, darude_wire::session_capnp::session_bootstrap::restored::Owned>>,
-) -> capnp::Result<SessionRestored> {
-    let mut restored = SessionRestored::default();
-    if let Ok(restored_reader) = p_restored {
-        for i in 0..restored_reader.len() {
-            let r = restored_reader.get(i);
-            let token = r.get_token()?.to_str()?.to_string();
-            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
-                r.get_cap().get_as_capability()?;
-            restored.inner.insert(token, cap.into_client_hook());
-        }
-    }
-    Ok(restored)
-}
-
 /// Drive the factory and write its provides/exports into `write`.
 fn respond_with_provides(
     factory: &SessionFactory,
@@ -383,16 +442,16 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
         let principal = PrincipalInfo { username, display_name };
         let rights = pry!(read_rights(pry!(p.get_rights())));
-        // User sessions carry no requires/restored anymore (those are
-        // platform-channel facts); tolerate a dialer that still sends
-        // them so the two sides can roll independently.
+        // User sessions carry no requires anymore (platform-channel
+        // facts); tolerate a dialer that still sends them so the two
+        // sides can roll independently. (The wire `restored` list is
+        // ignored entirely — grains Self.restore their own tokens.)
         let requires = pry!(read_requires(pry!(p.get_requires())));
-        let restored = pry!(read_restored(p.get_restored()));
         tracing::debug!(
             user = %principal.username, rights = ?rights,
             "SessionBootstrap.handshake"
         );
-        let ctx = SessionContext { principal, rights, requires, restored, is_platform: false };
+        let ctx = SessionContext { principal, rights, requires, is_platform: false };
         respond_with_provides(&self.factory, ctx, move |provides| {
             let b = results.get().init_provides(provides.entries.len() as u32);
             write_provides_list(b, provides);
@@ -408,18 +467,15 @@ impl session_bootstrap::Server for SessionBootstrapImpl {
         let p = pry!(params.get());
         let rights = pry!(read_rights(pry!(p.get_rights())));
         let requires = pry!(read_requires(pry!(p.get_requires())));
-        let restored = pry!(read_restored(p.get_restored()));
         tracing::debug!(
             rights = ?rights,
             requires = ?requires.logical_names().collect::<Vec<_>>(),
-            restored = ?restored.tokens().collect::<Vec<_>>(),
             "SessionBootstrap.platformHandshake"
         );
         let ctx = SessionContext {
             principal: PrincipalInfo::default(),
             rights,
             requires,
-            restored,
             is_platform: true,
         };
         respond_with_provides(&self.factory, ctx, move |provides| {
@@ -477,16 +533,105 @@ mod tests {
         assert!(r.take::<accept_cap::Client>("absent").is_none());
     }
 
+    // A stub Self whose held() serves a canned slots view: the shapes
+    // pull_from_self must handle — a bound provider slot, a slot whose
+    // only binding is under-righted, a declared-but-empty slot, and the
+    // self.v1 slot itself.
+    struct StubSelf;
+    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {}
+    impl darude_wire::self_v1_capnp::self_::Server for StubSelf {
+        fn held(
+            &mut self,
+            _: darude_wire::self_v1_capnp::self_::HeldParams,
+            mut results: darude_wire::self_v1_capnp::self_::HeldResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            use capnp::traits::HasTypeId;
+            let mut out = results.get();
+            let mut slots = out.reborrow().init_slots(4);
+            {
+                // llm: one properly-righted binding, labeled "fake".
+                let mut s = slots.reborrow().get(0);
+                s.set_name("llm");
+                s.set_interface("llm.chat.v1");
+                s.reborrow().init_rights(1).set(0, "complete");
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("fake");
+                e.reborrow().init_rights(1).set(0, "complete");
+                e.init_cap().set_as_capability(hook());
+            }
+            {
+                // weak: its only binding lacks the declared right.
+                let mut s = slots.reborrow().get(1);
+                s.set_name("weak");
+                s.set_interface("llm.chat.v1");
+                s.reborrow().init_rights(1).set(0, "complete");
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("under");
+                e.init_cap().set_as_capability(hook());
+            }
+            {
+                // empty: declared, no bindings.
+                let mut s = slots.reborrow().get(2);
+                s.set_name("empty");
+                s.set_interface("web.fetch.v1");
+                s.init_bindings(0);
+            }
+            {
+                // self: bound, but the caller already holds its Self.
+                let mut s = slots.reborrow().get(3);
+                s.set_name("self");
+                s.set_interface("self.v1");
+                s.set_interface_id(
+                    <darude_wire::self_v1_capnp::self_::Client as HasTypeId>::TYPE_ID,
+                );
+                let mut b = s.init_bindings(1);
+                let mut e = b.reborrow().get(0);
+                e.set_label("self");
+                e.init_cap().set_as_capability(hook());
+            }
+            out.init_entries(0);
+            capnp::capability::Promise::ok(())
+        }
+    }
+
     #[test]
-    fn restored_take_is_keyed_by_token_and_consuming() {
-        let mut r = SessionRestored::default();
-        r.inner.insert("tok-a".to_string(), hook());
-        assert!(!r.is_empty());
-        assert_eq!(r.tokens().collect::<Vec<_>>(), ["tok-a"]);
-        assert!(r.take::<accept_cap::Client>("tok-a").is_some());
-        // Consumed: a second take is None, and an unknown token is None.
-        assert!(r.take::<accept_cap::Client>("tok-a").is_none());
-        assert!(r.take::<accept_cap::Client>("absent").is_none());
-        assert!(r.is_empty());
+    fn pull_from_self_wires_slots_and_replaces_stale_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sc: darude_wire::self_v1_capnp::self_::Client =
+                capnp_rpc::new_client(StubSelf);
+            let mut r = SessionRequires::default();
+            // Stale pushed entries: llm (to be replaced), empty (to be
+            // removed — the slot is now unbound), weak (to be removed —
+            // its binding is under-righted).
+            r.inner.entry("llm".into()).or_default().push(("stale".into(), hook()));
+            r.inner.entry("empty".into()).or_default().push(("stale".into(), hook()));
+            r.inner.entry("weak".into()).or_default().push(("stale".into(), hook()));
+            r.pull_from_self(&sc).await;
+            let llm = r.take_all::<accept_cap::Client>("llm");
+            assert_eq!(
+                llm.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+                vec!["fake"],
+                "the pulled binding replaces the stale entry"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("empty").is_empty(),
+                "an unbound slot removes its stale entry"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("weak").is_empty(),
+                "an under-righted binding never wires (no silent downgrade)"
+            );
+            assert!(
+                r.take_all::<accept_cap::Client>("self").is_empty(),
+                "the self.v1 slot is left to the caller"
+            );
+        });
     }
 }

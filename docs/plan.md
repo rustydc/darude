@@ -1,5 +1,15 @@
 # Capability App Runtime — Engineering Plan
 
+> **Status: historical design document.** This is the original engineering
+> plan, kept for its rationale and threat model. It predates several shipped
+> changes — most notably the isolation model: where this doc says
+> "bubblewrap," the platform now runs grains under **gVisor/runsc by default**
+> with a host-kernel tier (via `crun`) as an admin-granted opt-in, and the
+> `runtime: command`/`runtime: compose` grain shapes have collapsed into a
+> single OCI-image shape. For the current isolation model see
+> [`isolation-tiers.md`](isolation-tiers.md); for the current system shape
+> start from the top-level [`README.md`](../README.md).
+
 ## Core thesis
 
 Apps never receive secrets. Apps receive unforgeable, revocable capability references.

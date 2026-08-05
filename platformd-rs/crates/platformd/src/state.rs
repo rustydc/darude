@@ -56,21 +56,21 @@ pub enum SupervisorCmd {
         instance_id: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    /// Powerbox-offer: introduce `source` to `target` by calling
-    /// `target.acceptCap.accept(opaqueCap(source))`. Runs on the
-    /// supervisor's LocalSet because the providers registry is
-    /// !Send. The HTTP layer fires this and awaits the response
-    /// channel for the result.
+    /// Powerbox-offer: introduce `source` to `target` by recording a
+    /// durable grant the target pulls through Self (a slot binding or
+    /// a stash tool). Runs on the supervisor's LocalSet because the
+    /// session pool is !Send. The HTTP layer fires this and awaits
+    /// the response channel for the result.
     OfferCap {
         target: String,
         source: String,
-        /// Which of the source's provided interfaces to introduce.
-        /// None means "pick the first non-acceptCap interface".
+        /// Which of the source's exported interfaces to introduce.
+        /// None means the source grain's declared `api:`.
         interface: Option<String>,
         /// Where the cap lands on the target: None = auto-route
-        /// (matching `many:` slot when unambiguous, else accept_cap),
+        /// (matching slot when unambiguous, else the tool channel),
         /// Some(name) = bind into that requires slot, Some("") =
-        /// force the accept_cap.v1 channel. See OfferParams::slot.
+        /// force the tool channel. See OfferParams::slot.
         slot: Option<String>,
         /// Human-readable label the user picked at offer time;
         /// becomes OpaqueCap.label so the receiver can name the
@@ -96,6 +96,21 @@ pub enum SupervisorCmd {
         /// powerbox. Threaded into the broker grant and the source-side
         /// session so the grain's bridge enforces read vs write.
         rights: Option<Vec<String>>,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+    /// Attach an Observer to a grant (docs/audit.md). Validates that
+    /// `observer_instance` exports `observer.v1`, mints a durable SturdyRef
+    /// for it chained under `cap_id` (so severing the grant tears down the
+    /// observation), and records the token on the grant row. Runs on the
+    /// LocalSet because opening the observer's session is !Send. Awaits a
+    /// result so the HTTP layer can report success/failure.
+    AttachObserver {
+        cap_id: String,
+        observer_instance: String,
+        /// Include a redacted params/results snapshot in fires.
+        capture: bool,
+        /// Consult the observer before each forward and refuse on veto.
+        gate: bool,
         respond: oneshot::Sender<Result<(), String>>,
     },
     /// A requires-bound grant (logical set) changed — typically a

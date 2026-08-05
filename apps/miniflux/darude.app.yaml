@@ -95,6 +95,9 @@ routes:
 api: miniflux.v1
 
 requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   net:
     # Fetches arbitrary user/agent-supplied feed URLs by design, so it
     # can't be pinned to a host list — stays `true` (any host). Still

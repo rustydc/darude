@@ -291,6 +291,81 @@ fn clear_cookie() -> HeaderValue {
     .unwrap()
 }
 
+/// Reserved platform cookies that must NEVER reach a grain. `darude_session`
+/// is the shell session bearer — it is scoped `Path=/` on the shell origin,
+/// so the browser attaches it to `/app/<id>/…` path-proxied requests; a grain
+/// that received it could impersonate the user against the shell (account
+/// takeover from inside the sandbox). `darude_grain` is the HMAC handoff
+/// cookie platformd consumes itself; a grain has no use for it and forwarding
+/// it only widens the blast radius of a compromised grain. Both are stripped
+/// from the forwarded `Cookie` header on every proxy path.
+const RESERVED_FORWARD_COOKIES: [&str; 2] = [
+    SESSION_COOKIE_NAME,
+    darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
+];
+
+/// Drop reserved platform cookies from a `Cookie` header value. Returns the
+/// sanitized value, or `None` if nothing survives (in which case the caller
+/// omits the header entirely).
+fn sanitize_cookie_header(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split(';')
+        .map(|pair| pair.trim())
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("").trim();
+            !pair.is_empty() && !RESERVED_FORWARD_COOKIES.contains(&name)
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
+}
+
+/// Build the outbound header set for a grain proxy from the inbound request.
+///
+/// Two scrubs happen here, and both are load-bearing for the security model:
+///   * `X-Darude-*` is dropped wholesale — per-request identity is injected
+///     by the caller from the authenticated session, never trusted from the
+///     client, so a grain can't spoof another user by setting the header.
+///   * the `Cookie` header has reserved platform cookies stripped
+///     (`RESERVED_FORWARD_COOKIES`) so the shell session/handoff bearers
+///     never cross into a grain.
+///
+/// Uses `append` (not `insert`) so repeated inbound headers keep all their
+/// values instead of collapsing to the last.
+fn forward_headers(inbound: &axum::http::HeaderMap) -> axum::http::HeaderMap {
+    let mut out = axum::http::HeaderMap::new();
+    for (k, v) in inbound {
+        let n = k.as_str().to_ascii_lowercase();
+        if n.starts_with("x-darude-") {
+            continue;
+        }
+        if n == "cookie" {
+            // Sanitize, then drop the header if nothing survives. An
+            // unparseable Cookie value (non-UTF-8) is also dropped rather
+            // than forwarded raw.
+            if let Ok(Some(clean)) = v.to_str().map(sanitize_cookie_header) {
+                if let Ok(hv) = HeaderValue::from_str(&clean) {
+                    out.append(axum::http::header::COOKIE, hv);
+                }
+            }
+            continue;
+        }
+        out.append(k, v.clone());
+    }
+    out
+}
+
+/// A header value from arbitrary text, with a safe fallback instead of a
+/// panic when the text contains bytes illegal in a header (control chars,
+/// non-ASCII). Platform-generated ids/handles are normally clean; this keeps
+/// a stray byte from panicking the request task on the proxy hot path.
+fn header_or(s: &str, fallback: &'static str) -> HeaderValue {
+    HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(fallback))
+}
+
 // SameSite/Secure attributes for the per-grain cookie. The shell frames
 // grains in an iframe under the shell host, which makes the grain a
 // *cross-site* context (a grain lives on a different registrable domain,
@@ -1109,30 +1184,21 @@ async fn route_app_proxy(
     if !sock.exists() {
         return err(StatusCode::BAD_GATEWAY, "instance socket missing after wake");
     }
-    // Build outbound headers: scrub X-Darude-*, inject identity.
-    let mut out_headers = axum::http::HeaderMap::new();
-    for (k, v) in req.headers() {
-        let n = k.as_str().to_ascii_lowercase();
-        if n.starts_with("x-darude-") {
-            continue;
-        }
-        out_headers.insert(k, v.clone());
-    }
-    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
-    out_headers.insert(
-        "x-darude-username",
-        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
-    );
+    // Build outbound headers: scrub X-Darude-* and reserved cookies, then
+    // inject identity from the authenticated session.
+    let mut out_headers = forward_headers(req.headers());
+    out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
+    out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
     out_headers.insert(
         "x-darude-display-name",
-        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+        header_or(&user.display_name, "u"),
     );
     // Pass the grant's own rights through verbatim — no remapping. The
     // owner cap carries the grain's owner vocabulary (declared rights +
     // the `owner` marker), so an owner's header is those concrete rights,
     // not a bare `owner` token every grain has to expand itself.
     let perms = rights.join(",");
-    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    out_headers.insert("x-darude-permissions", header_or(&perms, ""));
     inject_acts_as_headers(&state, &instance_id, &mut out_headers);
     let path_and_query = format!(
         "/{}{}",
@@ -1568,12 +1634,24 @@ fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant
             .unwrap_or_default()
             .into_iter()
             .map(|(cap_id, subject, rights, _)| {
+                // The subject is a user (handle share) or a grain
+                // instance (agent-leg share); render whichever it is.
                 let handle = darude_platformd_lib::users::get_user_by_id(&state.db, &subject)
                     .ok()
                     .flatten()
                     .map(|u| u.handle);
+                let instance_name: Option<String> = handle.is_none().then(|| {
+                    state.db.with(|c| {
+                        c.query_row(
+                            "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                            rusqlite::params![subject],
+                            |r| r.get::<_, String>(0),
+                        ).ok()
+                    })
+                }).flatten();
                 serde_json::json!({
-                    "capId": cap_id, "userId": subject, "handle": handle, "rights": rights,
+                    "capId": cap_id, "userId": subject, "handle": handle,
+                    "instanceName": instance_name, "rights": rights,
                 })
             })
             .collect()
@@ -1832,7 +1910,15 @@ async fn route_api_shelf_items_reorder(
 
 #[derive(serde::Deserialize)]
 struct ShelfSharePayload {
-    handle: String,
+    /// Share with a USER: their handle. Exactly one of handle /
+    /// instanceId must be set.
+    #[serde(default)]
+    handle: Option<String>,
+    /// Share with a GRAIN (the agent leg, docs/shelves.md): the target
+    /// instance id. The grant lands in that grain's Self.held() and
+    /// lowers into its tool list as a shelves.v1 cap.
+    #[serde(default, rename = "instanceId", alias = "instance_id")]
+    instance_id: Option<String>,
     /// Subset of ["view", "edit"]; capped to the granter's own rights.
     rights: Vec<String>,
 }
@@ -1849,14 +1935,28 @@ async fn route_api_shelf_share_post(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if shelves::get_shelf(&state.db, &shelf_id).ok().flatten().is_none() {
+    let Some(shelf) = shelves::get_shelf(&state.db, &shelf_id).ok().flatten() else {
         return err(StatusCode::NOT_FOUND, "no such shelf");
-    }
-    let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
-        Ok(Some(u)) => u,
-        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
     };
-    match shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights) {
+    let shared = match (&body.handle, &body.instance_id) {
+        (Some(handle), None) => {
+            let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, handle) {
+                Ok(Some(u)) => u,
+                _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+            };
+            shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights)
+        }
+        (None, Some(instance_id)) => shelves::share_shelf_with_grain(
+            &state.broker,
+            &state.db,
+            &user,
+            &shelf,
+            instance_id,
+            &body.rights,
+        ),
+        _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
+    };
+    match shared {
         Ok(cap_id) => {
             state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
             json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
@@ -1964,20 +2064,21 @@ async fn route_api_apps_list(
         let Ok(manifest) = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id) else {
             continue;
         };
-        let primary = manifest.primary_grain();
+        let primary = manifest.grain;
         let requires: serde_json::Value = primary
             .requires
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, from, many } => {
-                        // `from` non-null = auto-wired to sibling(s) at
-                        // launch; the shell skips prompting for these.
-                        // (Kept null-when-absent for shell compat.)
+                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many } => {
+                        // `from` is always null now — install-time
+                        // sibling wiring is gone. (Key kept for shell
+                        // compat; the shell prompts for every unbound
+                        // singular require.)
                         serde_json::json!({
                             "interface": interface,
                             "rights": rights,
-                            "from": (!from.is_empty()).then_some(from),
+                            "from": serde_json::Value::Null,
                             "many": many,
                         })
                     }
@@ -2000,13 +2101,6 @@ async fn route_api_apps_list(
             "hidden": manifest.hidden,
             "provides": primary.exports(),
             "requires": requires,
-            // First-run config fields — the shell renders a form for
-            // these before launch (secret fields as password inputs).
-            "config": manifest.config.iter().map(|f| serde_json::json!({
-                "key": f.key,
-                "label": f.label.clone().unwrap_or_else(|| f.key.clone()),
-                "secret": f.secret,
-            })).collect::<Vec<_>>(),
             "created_at": created_at,
         }));
     }
@@ -2018,20 +2112,15 @@ struct LaunchPayload {
     /// Display name for the new instance (defaults to the app id).
     #[serde(default)]
     name: Option<String>,
-    /// Map of logical-name → grain id for every interface-typed
-    /// `requires:` entry in the manifest. There's no platform-side
-    /// auto-binding — the caller picks each one explicitly. Missing
-    /// entries fail the launch with a message naming the unbound
-    /// logical.
+    /// OPTIONAL launch-time sugar: logical-name → grain id for any
+    /// interface-typed `requires:` entry the caller wants pre-wired.
+    /// Nothing is mandatory — every slot may launch unbound and be
+    /// wired (or rewired) later through the powerbox; a grain must
+    /// survive an unbound slot anyway since any binding can be
+    /// severed. There's no platform-side auto-binding — the caller
+    /// picks each binding explicitly.
     #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
     requires_bindings: std::collections::BTreeMap<String, String>,
-    /// First-run config answers (manifest `config:` → the default
-    /// grain's private init.dat before boot). Keys must match the
-    /// manifest's declared config keys; unknown keys are ignored.
-    /// Secret values (API keys) go straight to grain-private state,
-    /// never the control plane or audit.
-    #[serde(default, rename = "initialConfig", alias = "initial_config")]
-    initial_config: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -2060,22 +2149,11 @@ fn launched_response(
             })
         })
         .collect();
-    // Primary = the public-facing grain. A bundled agent now has two
-    // routed grains (the chat UI and the provider's key-entry UI), so
-    // prefer the routed grain that provides accept_cap.v1 (the chat) —
-    // the user should land on the chat, not the key page. Fall back to
-    // any routed grain, then the first launched grain.
+    // Primary = the public-facing grain: the routed grain (a package
+    // is one grain now, so this is just "the grain, if routed").
     let primary = launched
         .iter()
-        .find(|l| {
-            l.instance.route_host.is_some()
-                && l.instance
-                    .manifest
-                    .grain(&l.grain_id)
-                    .map(|g| g.hooks.accept_caps)
-                    .unwrap_or(false)
-        })
-        .or_else(|| launched.iter().find(|l| l.instance.route_host.is_some()))
+        .find(|l| l.instance.route_host.is_some())
         .unwrap_or(&launched[0]);
     json(
         StatusCode::OK,
@@ -2090,17 +2168,14 @@ fn launched_response(
     )
 }
 
-/// Launches every auto_start grain and enacts its `from:` sibling
-/// wiring (so a multi-grain package like chat-stack comes up as a
-/// wired cluster in one call). Single-grain packages additionally
-/// accept ad-hoc `requiresBindings` for their unbound (no-`from:`)
-/// interface requires — the basic-chat-picks-its-llm flow. The
-/// caller owns the launched grains.
+/// Launches the package's grain, applying any optional ad-hoc
+/// `requiresBindings` — the basic-chat-picks-its-llm flow. The
+/// caller owns the launched grain; unbound slots are wired later
+/// through the powerbox.
 /// Whether `user` may instantiate `package_id` (published ⇒ any real
 /// user; restricted ⇒ holds a launch grant; admins always). The gate
 /// lives at the HTTP doors only — never inside launch_auto_start_grains,
-/// which also runs cluster `from:` wiring and admin install that must
-/// not be blocked.
+/// which admin install also runs and must not be blocked.
 fn check_launch_allowed(
     state: &AppState,
     user: &darude_platformd_lib::users::UserRow,
@@ -2134,16 +2209,6 @@ async fn route_api_apps_launch(
         &package_id,
         body.name.as_deref(),
         &body.requires_bindings,
-        // First-run config → JSON init.dat before boot. Empty map ⇒
-        // None (no init.dat written), preserving today's behavior.
-        (!body.initial_config.is_empty()).then(|| {
-            serde_json::Value::Object(
-                body.initial_config
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect(),
-            )
-        }),
     )
     .await
     {
@@ -2740,7 +2805,7 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         else {
             continue;
         };
-        if !darude_platformd_lib::manifest::grain_egress(manifest.primary_grain()) {
+        if !darude_platformd_lib::manifest::grain_egress(&manifest.grain) {
             continue;
         }
         instances.push(serde_json::json!({
@@ -3719,9 +3784,9 @@ fn delivery_rights_for(
     source_instance: &str,
     share_perms: &[String],
 ) -> Option<Vec<String>> {
-    let (manifest, grain_id) =
-        darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(db, source_instance).ok()?;
-    let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
+    let manifest =
+        darude_platformd_lib::rpc::offer::read_manifest_for_instance(db, source_instance).ok()?;
+    let grain = &manifest.grain;
     let declared = darude_platformd_lib::manifest::grain_declared_roles(grain);
     if declared.is_empty() {
         return None;
@@ -3800,23 +3865,25 @@ async fn route_api_service_account_bind(
     }
     // The grain must be able to receive caps, or the binding could never
     // deliver anything — refuse early with a clear error. Two receiving
-    // shapes qualify: an accept_cap.v1 provide (opaque tool channel, the
-    // chat) or a typed `many:` requires slot the powerbox can auto-route
-    // into (the workspace's `repos`).
-    let accepts = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.instance_id)
+    // shapes qualify: a self.v1 require (the grain projects stash grants
+    // out of Self.held() — the tool channel, e.g. the chat) or a typed
+    // `many:` requires slot the powerbox can auto-route into (the
+    // workspace's `repos`).
+    let accepts = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.instance_id)
         .ok()
-        .map(|(manifest, grain_id)| {
-            let grain = manifest.grain(&grain_id).unwrap_or_else(|| manifest.primary_grain());
-            grain.hooks.accept_caps
-                || grain.requires.iter().any(|(_, r)| {
-                    matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
-                })
+        .map(|manifest| {
+            let grain = &manifest.grain;
+            grain.requires.iter().any(|(_, r)| {
+                matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
+                    || matches!(r, darude_platformd_lib::manifest::Requirement::Interface { interface, .. }
+                        if interface == "self.v1")
+            })
         })
         .unwrap_or(false);
     if !accepts {
         return err(
             StatusCode::BAD_REQUEST,
-            "grain accepts no capabilities (no accept_cap.v1 provide, no `many:` requires slot) — it could never receive the agent's caps",
+            "grain accepts no capabilities (no self.v1 require to pull stash grants, no `many:` requires slot) — it could never receive the agent's caps",
         );
     }
     let cap_id = match darude_platformd_lib::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
@@ -3958,6 +4025,78 @@ async fn route_api_capabilities(
     json(StatusCode::OK, rows)
 }
 
+/// Shape one `audit_events` row (LEFT JOIN capabilities for `display_tag`)
+/// into the JSON the shell audit tab consumes. Lifted to a fn so the
+/// admin-wide and subtree-scoped queries share one column contract.
+fn audit_row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "id": r.get::<_, String>(0)?,
+        "ts": r.get::<_, i64>(1)?,
+        "caretaker_id": r.get::<_, String>(2)?,
+        "subject_id": r.get::<_, String>(3)?,
+        "session_id": r.get::<_, Option<String>>(4)?,
+        "interface": r.get::<_, Option<String>>(5)?,
+        "operation": r.get::<_, String>(6)?,
+        "status": r.get::<_, String>(7)?,
+        "error": r.get::<_, Option<String>>(8)?,
+        "display_tag": r.get::<_, Option<String>>(9)?,
+        "count": r.get::<_, i64>(10)?,
+        "last_ts": r.get::<_, Option<i64>>(11)?,
+    }))
+}
+
+/// Read audit rows, most-recent first, up to `limit`.
+///
+/// `allowed_caretakers` is the pull-story read scope (see `docs/audit.md`):
+///   - `None`   — unscoped (admin sees the whole node's log).
+///   - `Some(s)`— only exercises whose `caretaker_id` is a cap in the set,
+///     i.e. under authority the caller rooted. An empty set yields no rows
+///     (a principal with no authority sees nothing, never everything — fail
+///     closed).
+///
+/// Scoping on `caretaker_id` (the cap the call went through) rather than
+/// `subject_id` (the calling grain) is deliberate: it captures both the
+/// caller's own grains' calls *and* exercises by grains they delegated to
+/// another principal — those carry a foreign subject but a caretaker cap
+/// chained under the caller's root.
+fn query_audit_rows(
+    db: &darude_broker::Db,
+    allowed_caretakers: Option<&std::collections::HashSet<String>>,
+    limit: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    use rusqlite::types::Value;
+    // LEFT JOIN capabilities so the audit row's display_tag comes along —
+    // the tags e2e queries this directly.
+    const BASE: &str = "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
+                e.interface, e.operation, e.status, e.error, c.display_tag,
+                e.event_count, e.last_ts
+         FROM audit_events e
+         LEFT JOIN capabilities c ON c.id = e.caretaker_id";
+    db.with(|c| {
+        let (sql, vals): (String, Vec<Value>) = match allowed_caretakers {
+            None => (
+                format!("{BASE} ORDER BY e.ts DESC LIMIT ?1"),
+                vec![Value::from(limit)],
+            ),
+            Some(set) => {
+                if set.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let placeholders = vec!["?"; set.len()].join(",");
+                let mut vals: Vec<Value> = set.iter().cloned().map(Value::from).collect();
+                vals.push(Value::from(limit));
+                (
+                    format!("{BASE} WHERE e.caretaker_id IN ({placeholders}) ORDER BY e.ts DESC LIMIT ?"),
+                    vals,
+                )
+            }
+        };
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), audit_row_json)?;
+        rows.collect()
+    })
+}
+
 async fn route_api_audit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3966,9 +4105,6 @@ async fn route_api_audit(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
-    }
     let limit: i64 = q
         .get("limit")
         .and_then(|s| s.parse().ok())
@@ -3979,40 +4115,25 @@ async fn route_api_audit(
     if let Err(e) = state.broker.flush_audit() {
         tracing::warn!("audit flush before read: {e}");
     }
-    let rows: Result<Vec<serde_json::Value>, _> = state.db.with(|c| {
-        // LEFT JOIN capabilities so the audit row's display_tag comes
-        // along — the tags e2e queries this directly.
-        let mut stmt = c.prepare(
-            "SELECT e.id, e.ts, e.caretaker_id, e.subject_id, e.session_id,
-                    e.interface, e.operation, e.status, e.error, c.display_tag,
-                    e.event_count, e.last_ts
-             FROM audit_events e
-             LEFT JOIN capabilities c ON c.id = e.caretaker_id
-             ORDER BY e.ts DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![limit], |r| {
-            Ok(serde_json::json!({
-                "id": r.get::<_, String>(0)?,
-                "ts": r.get::<_, i64>(1)?,
-                "caretaker_id": r.get::<_, String>(2)?,
-                "subject_id": r.get::<_, String>(3)?,
-                "session_id": r.get::<_, Option<String>>(4)?,
-                "interface": r.get::<_, Option<String>>(5)?,
-                "operation": r.get::<_, String>(6)?,
-                "status": r.get::<_, String>(7)?,
-                "error": r.get::<_, Option<String>>(8)?,
-                "display_tag": r.get::<_, Option<String>>(9)?,
-                "count": r.get::<_, i64>(10)?,
-                "last_ts": r.get::<_, Option<i64>>(11)?,
-            }))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+    // Pull-story read scope (docs/audit.md): admin reads the whole node's
+    // log (unscoped, matching how the shell scopes every other view by
+    // is_admin today); every other principal reads only exercises made
+    // through caps in their own authority subtree — the set rooted at their
+    // root cap. Any failure to resolve that scope fails closed to the empty
+    // set rather than leaking the global log.
+    let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
+        None
+    } else {
+        match darude_platformd_lib::users::user_root_cap_id(&state.db, &user.id) {
+            Ok(Some(root)) => Some(state.broker.subtree_cap_ids(&root)),
+            Ok(None) => Some(std::collections::HashSet::new()),
+            Err(e) => {
+                tracing::warn!("audit scope lookup for {}: {e}", user.id);
+                Some(std::collections::HashSet::new())
+            }
         }
-        Ok::<_, rusqlite::Error>(out)
-    });
-    match rows {
+    };
+    match query_audit_rows(&state.db, allowed.as_ref(), limit) {
         Ok(rows) => json(StatusCode::OK, rows),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -4056,6 +4177,59 @@ async fn route_sever_capability(
             json(StatusCode::OK, serde_json::json!({"ok": true}))
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AttachObserverBody {
+    observer_instance: String,
+    /// Include a redacted params/results snapshot in fires (docs/audit.md).
+    #[serde(default)]
+    capture: bool,
+    /// Consult the observer before each forward and refuse on veto.
+    #[serde(default)]
+    gate: bool,
+}
+
+/// Attach an Observer to a capability grant (docs/audit.md): thereafter each
+/// exercise of the grant is reported to the named observer grain. Admin-gated
+/// for now — wiring observation is platform tooling, and the principal-scoped
+/// attach (by the owner of the grant's own subtree) is a later refinement.
+/// The work — validating the grain exports `observer.v1`, minting the durable
+/// ref chained under the grant, recording the token — runs on the supervisor
+/// LocalSet (SessionPool is !Send).
+async fn route_api_attach_observer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(cap_id): axum::extract::Path<String>,
+    Json(body): Json<AttachObserverBody>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let Some(tx) = state.supervisor_tx.as_ref() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(darude_platformd_lib::state::SupervisorCmd::AttachObserver {
+            cap_id: cap_id.clone(),
+            observer_instance: body.observer_instance,
+            capture: body.capture,
+            gate: body.gate,
+            respond: resp_tx,
+        })
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor channel closed");
+    }
+    match resp_rx.await {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({"ok": true, "cap": cap_id})),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
 }
 
@@ -4339,13 +4513,9 @@ async fn route_grain_subdomain(
         if !sock.exists() {
             return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
         }
-        let mut out_headers = axum::http::HeaderMap::new();
-        for (k, v) in req.headers() {
-            if k.as_str().to_ascii_lowercase().starts_with("x-darude-") {
-                continue;
-            }
-            out_headers.insert(k, v.clone());
-        }
+        // Anonymous fetch: no identity injected, but still scrub reserved
+        // cookies so the grain never sees the shell session/handoff bearers.
+        let out_headers = forward_headers(req.headers());
         let path_and_query = format!(
             "{}{}",
             req.uri().path(),
@@ -4433,23 +4603,14 @@ async fn route_grain_subdomain(
     if !sock.exists() {
         return err(StatusCode::BAD_GATEWAY, "socket missing after wake");
     }
-    // Build the outbound headers — scrub X-Darude-*, inject identity.
-    let mut out_headers = axum::http::HeaderMap::new();
-    for (k, v) in req.headers() {
-        let n = k.as_str().to_ascii_lowercase();
-        if n.starts_with("x-darude-") {
-            continue;
-        }
-        out_headers.insert(k, v.clone());
-    }
-    out_headers.insert("x-darude-user-id", user.id.parse().unwrap());
-    out_headers.insert(
-        "x-darude-username",
-        user.handle.parse().unwrap_or_else(|_| "u".parse().unwrap()),
-    );
+    // Build the outbound headers — scrub X-Darude-* and reserved cookies,
+    // then inject identity from the authenticated session.
+    let mut out_headers = forward_headers(req.headers());
+    out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
+    out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
     out_headers.insert(
         "x-darude-display-name",
-        user.display_name.parse().unwrap_or_else(|_| "u".parse().unwrap()),
+        header_or(&user.display_name, "u"),
     );
     // Convert the broker's rights_json into the comma-joined header
     // form the grain reads. The owner cap carries the grain's owner
@@ -4457,7 +4618,7 @@ async fn route_grain_subdomain(
     // those concrete rights — no bare-`owner` short-circuit.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
     let perms = rights.join(",");
-    out_headers.insert("x-darude-permissions", perms.parse().unwrap());
+    out_headers.insert("x-darude-permissions", header_or(&perms, ""));
     if let Some(tag) = &payload.tag {
         if let Ok(v) = tag.parse() {
             out_headers.insert("x-darude-share-tag", v);
@@ -4780,13 +4941,9 @@ async fn route_api_powerbox_request_approve(
     }
     // The source must actually provide what was asked for — checked
     // here for a clean 400 (offer_cap would fail later anyway).
-    let provides = darude_platformd_lib::rpc::offer::read_manifest_and_grain_for_instance(&state.db, &body.source)
+    let provides = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.source)
         .ok()
-        .map(|(m, gid)| {
-            m.grain(&gid)
-                .map(|g| g.exports().contains(&req.interface))
-                .unwrap_or(false)
-        })
+        .map(|m| m.grain.exports().contains(&req.interface))
         .unwrap_or(false);
     if !provides {
         return err(
@@ -5222,6 +5379,10 @@ pub fn build_router(state: AppState) -> Router {
             post(route_sever_capability),
         )
         .route("/api/audit", get(route_api_audit))
+        .route(
+            "/api/capabilities/:id/observer",
+            post(route_api_attach_observer),
+        )
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
         .route(
             "/api/service-accounts",
@@ -5399,6 +5560,113 @@ mod tests {
         assert!(!http_route_allows(&v(&["read"]), &v(&["mutate"])));
         assert!(!http_route_allows(&v(&["mutate-ish"]), &v(&["mutate"])));
         assert!(!http_route_allows(&v(&[]), &v(&["write"])));
+    }
+
+    #[test]
+    fn sanitize_cookie_header_strips_reserved() {
+        // The shell session bearer is removed; unrelated cookies survive.
+        assert_eq!(
+            sanitize_cookie_header("darude_session=abc; theme=dark"),
+            Some("theme=dark".to_string())
+        );
+        // Whitespace and ordering don't help the reserved cookie hide.
+        assert_eq!(
+            sanitize_cookie_header("theme=dark;  darude_grain=xyz ; lang=en"),
+            Some("theme=dark; lang=en".to_string())
+        );
+        // A header carrying only reserved cookies collapses to None so the
+        // caller omits the header entirely.
+        assert_eq!(
+            sanitize_cookie_header("darude_session=abc; darude_grain=xyz"),
+            None
+        );
+        // Prefix/suffix collisions are not stripped (exact name match only).
+        assert_eq!(
+            sanitize_cookie_header("darude_session_x=keep; xdarude_grain=keep"),
+            Some("darude_session_x=keep; xdarude_grain=keep".to_string())
+        );
+    }
+
+    #[test]
+    fn forward_headers_scrubs_session_cookie_and_darude_headers() {
+        let mut inbound = axum::http::HeaderMap::new();
+        inbound.insert(
+            axum::http::header::COOKIE,
+            "darude_session=secret; theme=dark".parse().unwrap(),
+        );
+        // A client-supplied identity header must never survive — identity is
+        // injected from the authenticated session, not trusted from the wire.
+        inbound.insert("x-darude-user-id", "999".parse().unwrap());
+        inbound.insert("accept", "text/html".parse().unwrap());
+
+        let out = forward_headers(&inbound);
+
+        // Session bearer stripped, benign cookie kept.
+        assert_eq!(
+            out.get(axum::http::header::COOKIE).map(|v| v.to_str().unwrap()),
+            Some("theme=dark")
+        );
+        // Spoofed identity header dropped; ordinary header preserved.
+        assert!(out.get("x-darude-user-id").is_none());
+        assert_eq!(out.get("accept").map(|v| v.to_str().unwrap()), Some("text/html"));
+    }
+
+    #[test]
+    fn forward_headers_drops_cookie_when_only_reserved() {
+        let mut inbound = axum::http::HeaderMap::new();
+        inbound.insert(
+            axum::http::header::COOKIE,
+            "darude_grain=xyz".parse().unwrap(),
+        );
+        let out = forward_headers(&inbound);
+        assert!(out.get(axum::http::header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn header_or_falls_back_on_illegal_bytes() {
+        // A clean value round-trips; a newline (illegal in a header) yields
+        // the fallback instead of panicking the request task.
+        assert_eq!(header_or("user-42", "0").to_str().unwrap(), "user-42");
+        assert_eq!(header_or("bad\nvalue", "0").to_str().unwrap(), "0");
+    }
+
+    #[test]
+    fn audit_read_scope_filters_by_caretaker() {
+        // The pull-story read scope (docs/audit.md): unscoped for admin,
+        // caretaker-subtree-filtered for a principal, empty-set fails closed.
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db.clone()).unwrap();
+        let mk = |cid: &str, sid: &str| darude_broker::AuditInput {
+            caretaker_id: cid.into(),
+            subject_id: sid.into(),
+            session_id: None,
+            interface: Some("llm.chat.v1".into()),
+            operation: "chat".into(),
+            status: darude_broker::AuditStatus::Ok,
+            error: None,
+        };
+        // c1/c3 are caps in Alice's subtree; c2 is another principal's. Note
+        // c3's subject is a *foreign* grain — a delegate using Alice's share —
+        // which caretaker-scoping catches and subject-scoping would miss.
+        broker.audit(&mk("c1", "alice-grain")).unwrap();
+        broker.audit(&mk("c2", "bob-grain")).unwrap();
+        broker.audit(&mk("c3", "carol-grain")).unwrap();
+        broker.flush_audit().unwrap();
+
+        // Admin (None) sees the whole node's log.
+        assert_eq!(query_audit_rows(&db, None, 100).unwrap().len(), 3);
+
+        // Scoped to Alice's cap subtree {c1, c3}: her two exercises, including
+        // the one made by a foreign subject through a cap she rooted.
+        let alice: std::collections::HashSet<String> =
+            ["c1".to_string(), "c3".to_string()].into_iter().collect();
+        let scoped = query_audit_rows(&db, Some(&alice), 100).unwrap();
+        assert_eq!(scoped.len(), 2);
+        assert!(scoped.iter().all(|r| r["caretaker_id"] != "c2"));
+
+        // A principal with no authority sees nothing — never the global log.
+        let empty = std::collections::HashSet::new();
+        assert!(query_audit_rows(&db, Some(&empty), 100).unwrap().is_empty());
     }
 
     /// wake_via round-trips an EnsureRunning command and surfaces

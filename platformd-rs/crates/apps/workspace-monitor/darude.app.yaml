@@ -35,4 +35,7 @@ requires:
     interface: workspace.v1
     rights: [observe]
     many: true
+  # The reflective self-discovery handle: initial bindings are pulled
+  # from Self.held() (docs/self-discovery.md step 5).
+  self: { interface: self.v1, rights: [read] }
 

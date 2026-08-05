@@ -112,6 +112,7 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   bash \
   socat \
   capnproto \
+  shellcheck \
   skopeo \
   crun \
   uidmap \

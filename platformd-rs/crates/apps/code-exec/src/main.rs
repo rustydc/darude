@@ -945,6 +945,16 @@ fn main() -> Result<()> {
             Rc::new(move |ctx: SessionContext| {
                 let web_cell = web_cell.clone();
                 Box::pin(async move {
+                    let mut ctx = ctx;
+                    // Initial bindings are a PULL (docs/self-discovery.md
+                    // step 5): the handshake pushes only the platform-
+                    // synth bootstrap; the `web` binding merges in from
+                    // Self.held() before the read below.
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        ctx.requires.pull_from_self(&sc).await;
+                    }
                     if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
                         *web_cell.borrow_mut() = Some(web);
                     }

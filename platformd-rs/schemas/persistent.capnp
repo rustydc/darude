@@ -57,7 +57,13 @@ interface Persistent {
   # for one of its sub-objects needs no Saver: it just hands back the bytes
   # its `restorable.restore` will rebuild from. The holder always receives a
   # real platform token.
-  save @0 () -> (token :Data, policy :WakeupPolicy);
+  # `name` is a PROVIDER-OFFERED display label for this sub-object — the
+  # provider is the only party that knows what its objectId means, so it
+  # can suggest a human-meaningful name ("doc 42 watch", "acme/backend ·
+  # write"). Advisory only: it labels the entry in the holder's discovery
+  # walk (Self.held) and UI; it is never authority, and the holder may
+  # override it. Empty = unnamed (the holder falls back to the interface).
+  save @0 () -> (token :Data, policy :WakeupPolicy, name :Text);
 
   # Drop a token minted by save(): delete its sturdy_refs row so the
   # cap is no longer restorable through it. This is the explicit end

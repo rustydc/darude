@@ -21,4 +21,7 @@ requires:
   llm:
     interface: llm.chat.v1
     rights: [complete]
+  # The reflective self-discovery handle: initial bindings are pulled
+  # from Self.held() (docs/self-discovery.md step 5).
+  self: { interface: self.v1, rights: [read] }
 

@@ -234,6 +234,138 @@ pub fn share_shelf(
     })
 }
 
+/// The wire interface a shelf-to-GRAIN share is granted at (the same
+/// capnp Shelf type as the home shelf, under its own dotted name so
+/// the grant is ordinary shareable authority — never platform-synth —
+/// and lowers into an agent's tool list via Self.held()).
+pub const SHELVES_IFACE: &str = "shelves.v1";
+
+/// Share the shelf with a GRAIN (docs/shelves.md, the agent leg): the
+/// grant's subject is the instance, so it lands in that grain's
+/// Self.held() stash and the platform vends a shelf-scoped cap for it.
+/// Same discipline as the user share — chains under the granter's own
+/// shelf cap, rights capped to the granter's — plus one extra gate:
+/// the granter must hold the TARGET grain (you provision your own
+/// agent; you don't push shelves into someone else's grain).
+/// `offer_label` carries the shelf name (frozen at share time — the
+/// edge-name doctrine), which becomes the agent-side tool name.
+pub fn share_shelf_with_grain(
+    broker: &Broker,
+    db: &Db,
+    granter: &UserRow,
+    shelf: &ShelfRow,
+    instance_id: &str,
+    rights: &[String],
+) -> Result<String> {
+    let grant = shelf_grant(broker, db, &granter.id, &shelf.id)?;
+    let (parent_id, cap) = match grant {
+        Some(g) => (Some(g.cap_id.clone()), Some(g)),
+        None if granter.is_admin => (None, None),
+        None => return Err(anyhow!("no access to shelf")),
+    };
+    if crate::owners::check_app_access_full(broker, db, &granter.id, instance_id)?.is_none()
+        && !granter.is_admin
+    {
+        return Err(anyhow!("no access to that grain"));
+    }
+    let effective: Vec<String> = rights
+        .iter()
+        .filter(|r| {
+            (r.as_str() == RIGHT_VIEW || r.as_str() == RIGHT_EDIT)
+                && cap.as_ref().map(|g| g.can(r)).unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    if effective.is_empty() {
+        return Err(anyhow!("no shareable rights (pick view and/or edit)"));
+    }
+    broker.grant_capability(&GrantParams {
+        subject_id: instance_id.into(),
+        object_id: shelf.id.clone(),
+        rights: effective,
+        parent_id,
+        logical: None,
+        display_tag: Some("shelf-share".into()),
+        offerer_username: Some(granter.handle.clone()),
+        offer_label: Some(shelf.name.clone()),
+        offer_interface: Some(SHELVES_IFACE.into()),
+    })
+}
+
+/// Insert an item on behalf of a GRAIN holder (the capnp Shelf.add
+/// path): the authority cap is the broker row behind the caretaker the
+/// grain passed — already validated by the caller as subject == the
+/// grain. Conveyed rights are that row's, minus 'owner' (a grain adds
+/// what it holds; there is no narrower pick on this surface). Label
+/// defaults to the instance's display name.
+pub fn add_item_with_authority(
+    db: &Db,
+    shelf_id: &str,
+    instance_id: &str,
+    label: Option<&str>,
+    conveyed: Vec<String>,
+    authority_cap: &str,
+    added_by: &str,
+) -> Result<ShelfItemRow> {
+    let conveyed: Vec<String> = conveyed.into_iter().filter(|r| r != "owner").collect();
+    let label: String = match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) => l.to_string(),
+        None => db
+            .with(|c| {
+                c.query_row(
+                    "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                    params![instance_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .ok_or_else(|| anyhow!("no such instance"))?,
+    };
+    let id = format!("item-{}", Uuid::new_v4());
+    let now = wall_clock_millis();
+    let rights_json = serde_json::to_string(&conveyed)?;
+    let position: i64 = db.with(|c| {
+        c.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM shelf_items WHERE shelf_id = ?1",
+            params![shelf_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    });
+    db.with(|c| -> Result<()> {
+        c.execute(
+            "INSERT INTO shelf_items
+               (id, shelf_id, instance_id, label, rights_json, authority_cap, position, added_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, shelf_id, instance_id, label, rights_json, authority_cap, position, added_by, now],
+        )?;
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            anyhow!("grain is already on this shelf")
+        } else {
+            e
+        }
+    })?;
+    Ok(ShelfItemRow {
+        id,
+        shelf_id: shelf_id.into(),
+        instance_id: instance_id.into(),
+        label,
+        rights: conveyed,
+        authority_cap: authority_cap.into(),
+        position,
+        added_by: added_by.into(),
+    })
+}
+
+/// A GRAIN's live grant on a shelf (the shelves.v1 share): its best
+/// surviving cap row, same shape as the user-side `shelf_grant`.
+pub fn grain_shelf_grant(broker: &Broker, db: &Db, instance_id: &str, shelf_id: &str) -> Result<Option<ShelfGrant>> {
+    shelf_grant(broker, db, instance_id, shelf_id)
+}
+
 /// Live non-owner caps on the shelf, for the owner's share list.
 /// Returns (cap_id, subject user id, rights, granter handle).
 pub fn list_shares(broker: &Broker, db: &Db, shelf_id: &str) -> Result<Vec<(String, String, Vec<String>, Option<String>)>> {

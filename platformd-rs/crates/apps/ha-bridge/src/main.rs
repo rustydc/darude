@@ -1409,7 +1409,7 @@ fn main() -> Result<()> {
         let dash = DashStore::new(ws_client.clone(), &state_dir);
 
         // Durable watches: persisted rows reload cap-less; each is
-        // re-armed from ctx.restored at the next handshake. The poller
+        // re-armed via Self.restore at the next handshake. The poller
         // probes /api/states per watch and fires on a cursor advance;
         // a state_changed push subscription (managed below) pokes it
         // for near-instant fires while the grain is awake.
@@ -1550,12 +1550,18 @@ fn main() -> Result<()> {
                     let can_write = rights::allow_write(&ctx.rights);
                     let is_owner = rights::owner(&ctx.rights);
 
-                    // Re-arm: the platform re-vends a durable Trigger per
-                    // saved token. Bind each back to its watch (both sets
-                    // share the re-vend pool; tokens are disjoint).
-                    watches.rearm(&mut ctx.restored);
-                    dash_watches.rearm(&mut ctx.restored);
-                    template_watches.rearm(&mut ctx.restored);
+                    // Re-arm persisted watches: re-derive each saved
+                    // token's durable Trigger via Self.restore — all
+                    // three sets pull from the same handle (tokens are
+                    // disjoint). (The pushed `restored` re-vend is
+                    // retired.)
+                    if let Some(sc) =
+                        ctx.requires.take::<darude_runtime::self_::Client>("self")
+                    {
+                        watches.rearm_from_self(&sc).await;
+                        dash_watches.rearm_from_self(&sc).await;
+                        template_watches.rearm_from_self(&sc).await;
+                    }
 
                     let bridge = HaBridge {
                         client,
