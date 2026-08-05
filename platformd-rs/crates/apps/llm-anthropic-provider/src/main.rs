@@ -88,7 +88,7 @@ impl llm_chat_v1::Server for AnthropicProvider {
             if let Some(t) = temperature {
                 body["temperature"] = json!(t);
             }
-            let j = anthropic::post(&http, &api_key, &body)
+            let j = anthropic::post(&http, &api_key, &body, None)
                 .await
                 .map_err(|e| capnp::Error::failed(e.to_string()))?;
             let mut resp = results.get().init_resp();

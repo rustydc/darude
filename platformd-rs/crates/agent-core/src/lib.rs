@@ -16,11 +16,25 @@
 //
 // Cap-ref translation: a tool result can carry a capability (a typed
 // return like `makeGreeter -> (greeter :Greeter)`, or an OpaqueCap).
-// Each such cap is registered under a fresh `cap://N` id, its interface
-// lowered to *new* tools (so the model can call it next turn), and the
-// id handed back to the model as a string. When the model later passes
-// that id as a cap-typed param, we resolve it back to the live cap
-// before dispatch.
+// Each such cap is registered under a `cap://<handle>` id (the same
+// stable handle its tools are prefixed with), its interface lowered to
+// *new* tools (so the model can call it next turn), and the id handed
+// back to the model as a string. When the model later passes that id
+// as a cap-typed param, we resolve it back to the live cap before
+// dispatch. Handles derive from the cap's label (offer label / stash
+// label), so the same grant gets the same cap-ref on every turn of a
+// conversation — refs quoted in earlier turns stay meaningful, and the
+// rendered context stays byte-stable for prompt caching.
+//
+// Tool-context stability: tool definitions never mutate in place.
+// Cap-derived defs are DECLARED once (append-only, the `deferred` list
+// handed to the ModelClient) and ACTIVATED by `Turn::ToolsAdded`
+// entries at the point in the conversation where they became available
+// — the initial grant block, an `expand` call, a result cap. Vendors
+// with native support render that as deferred tools + mid-conversation
+// additions (Anthropic `tool_addition`, OpenAI `additional_tools`), so
+// tool growth never invalidates the cached prompt prefix; vendors
+// without it fold the additions back into a flat tool array.
 
 use std::collections::{HashMap, HashSet};
 
@@ -75,9 +89,9 @@ their actual data, not a private copy.
 - You can only use what you have been granted; there is no ambient access. If a \
 task needs a capability you don't hold, say so and ask the user to share it \
 rather than guessing or pretending.
-- Capabilities are named by `cap://N` ids. When a tool argument asks for a \
-cap-ref, pass one of those ids. A tool result may hand back a new capability \
-with its own id that you can use on later turns.
+- Capabilities are named by `cap://` ids (e.g. `cap://notes`). When a tool \
+argument asks for a cap-ref, pass one of those ids. A tool result may hand \
+back a new capability with its own id that you can use on later turns.
 - Binary payloads (images, PDFs, files) are named by `blob://N` ids: a tool \
 result or message attachment that carries one states its id. Pass that id \
 string wherever a tool parameter takes a blob — never try to reproduce the \
@@ -231,6 +245,18 @@ pub enum Turn {
     /// model can *see* them; `content` is the JSON the model reads,
     /// with each extracted payload replaced by a note.
     Tool { call_id: String, content: String, blobs: Vec<Part> },
+    /// Tool definitions entering the model's context at THIS point in
+    /// the conversation: the initial grant block, an `expand` call, or
+    /// a capability that surfaced in a tool result. `text` is the
+    /// human/model-readable announcement (cap inventory, expand
+    /// guidance); `tools` are the full defs becoming callable here.
+    /// Vendors with native mid-conversation tool delivery render this
+    /// in place (Anthropic `tool_addition` on a system message, OpenAI
+    /// an `additional_tools` input item) so the tool array — and with
+    /// it the cached prompt prefix — never changes retroactively;
+    /// vendors without it fold the defs into their flat tool array and
+    /// the text into the system prompt.
+    ToolsAdded { text: String, tools: Vec<ToolDef> },
 }
 
 impl Turn {
@@ -286,6 +312,14 @@ pub struct ModelTurn {
 
 /// The vendor-specific seam. One method: perform a single model turn.
 ///
+/// `tools` is the small inline set (loop builtins like blob_view /
+/// expand) — always part of the vendor tool array. `deferred` is every
+/// cap-derived tool def, declared once and append-only for the whole
+/// loop; which of them are ACTIVE at any point is expressed by the
+/// `Turn::ToolsAdded` entries in `conv`, so adapters can render tool
+/// availability positionally (deferred declarations + in-stream
+/// additions) instead of mutating the tool array between steps.
+///
 /// Returns a `LocalBoxFuture` (not `async fn`) so the trait is
 /// object-safe — the loop calls it through `&dyn ModelClient` — and so
 /// the future can stay `!Send`, matching capnp's single-threaded model.
@@ -295,6 +329,7 @@ pub trait ModelClient {
         &'a self,
         conv: &'a [Turn],
         tools: &'a [ToolDef],
+        deferred: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
         max_output_tokens: Option<u32>,
@@ -405,16 +440,28 @@ struct AgentState {
     /// in-process, never dispatched through a cap. Checked before the
     /// cap registry at dispatch.
     builtins: HashMap<String, Builtin>,
-    /// Lazy mode: per-handle tool sets not yet shown to the model.
-    /// `expand(handle)` moves an entry into `registry` + `tools`.
+    /// Lazy mode: per-handle tool sets not yet activated for the model.
+    /// `expand(handle)` moves an entry into `registry` and announces it
+    /// via a `Turn::ToolsAdded`.
     pending_tools: HashMap<String, Vec<(String, String, MethodInfo, ToolDef)>>,
-    /// Tool defs (neutral); grows as new caps surface in results.
+    /// Inline tool defs: the loop builtins only. Cap-derived defs live
+    /// in `deferred` and activate positionally (Turn::ToolsAdded).
     tools: Vec<ToolDef>,
+    /// Every cap-derived tool def, in registration order — the
+    /// append-only declaration list handed to the ModelClient so
+    /// vendors can declare tools once (deferred) and never mutate the
+    /// array as availability changes.
+    deferred: Vec<ToolDef>,
+    /// Defs activated since the last `Turn::ToolsAdded` was emitted
+    /// (initial grants, an expand call, result caps); drained into the
+    /// next ToolsAdded turn at a conversation-order-safe point.
+    newly_added: Vec<ToolDef>,
     /// Shared handle allocation — same rule the Grist/Monty surfaces use,
     /// so a cap is named consistently across all of them. The minted
-    /// handle is the tool-name prefix (`<handle>_<method>`).
+    /// handle is the tool-name prefix (`<handle>_<method>`) AND the
+    /// cap-ref id (`cap://<handle>`) — label-derived, so a given grant
+    /// keeps the same name on every turn of a conversation.
     handles: HandleAllocator,
-    next_cap_id: u32,
     conversation: Vec<Turn>,
     model: String,
     /// The model id the provider actually reported using (last model
@@ -442,8 +489,9 @@ impl AgentState {
             builtins: HashMap::new(),
             pending_tools: HashMap::new(),
             tools: Vec::new(),
+            deferred: Vec::new(),
+            newly_added: Vec::new(),
             handles: HandleAllocator::new(),
-            next_cap_id: 1,
             conversation: Vec::new(),
             model: String::new(),
             reported_model: String::new(),
@@ -482,6 +530,12 @@ pub struct AgentInput {
     /// (behind `expand`). `DEFAULT_LAZY_TOOL_THRESHOLD` from the wire;
     /// tests override directly.
     pub lazy_tool_threshold: usize,
+    /// Handles the model expanded on earlier turns of this
+    /// conversation: pre-expanded at loop start so tool sets stay
+    /// expanded for the conversation's lifetime instead of
+    /// re-collapsing behind `expand` every turn. Unknown handles are
+    /// ignored.
+    pub expanded_handles: Vec<String>,
 }
 
 /// Run the agent loop against `client` and return its outcome. The
@@ -505,6 +559,7 @@ pub async fn run_agent(
         max_steps,
         seed_blobs,
         lazy_tool_threshold,
+        expanded_handles,
     } = input;
     let mut st = AgentState::new();
     st.max_steps = if max_steps > 0 { max_steps } else { DEFAULT_MAX_STEPS };
@@ -518,10 +573,12 @@ pub async fn run_agent(
         st.blob_registry.insert(id, part);
     }
 
-    // Register every cap; commit the lowered tools eagerly while the
-    // total stays under the lazy threshold, else park them behind
-    // `expand` so a big grant set doesn't flood every model call with
-    // schemas it won't use.
+    // Register every cap (declaring its lowered defs append-only in
+    // `deferred`). Activation is separate: everything activates up
+    // front while the total stays under the lazy threshold; above it,
+    // only handles the caller says were already expanded on earlier
+    // turns activate now, and the rest park behind `expand` so a big
+    // grant set doesn't flood the model with schemas it won't use.
     let mut staged: Vec<(String, String, Vec<(String, MethodInfo, ToolDef)>)> = Vec::new();
     for t in tools {
         if let Err(e) = st.cache.load(&t.schema) {
@@ -534,25 +591,25 @@ pub async fn run_agent(
     }
     let total_tools: usize = staged.iter().map(|(_, _, a)| a.len()).sum();
     let lazy = total_tools > lazy_tool_threshold;
-    let mut handles_by_cap: HashMap<String, String> = HashMap::new();
+    let mut parked: Vec<String> = Vec::new();
     for (cap_id, handle, additions) in staged {
-        handles_by_cap.insert(cap_id.clone(), handle.clone());
-        if lazy {
+        if lazy && !expanded_handles.iter().any(|h| h == &handle) {
             let entries = additions
                 .into_iter()
                 .map(|(name, m, def)| (name, cap_id.clone(), m, def))
                 .collect();
-            st.pending_tools.insert(handle, entries);
+            st.pending_tools.insert(handle.clone(), entries);
+            parked.push(handle);
         } else {
             commit_tools(&mut st, &cap_id, additions);
         }
     }
-    if lazy {
+    if !st.pending_tools.is_empty() {
         add_builtin(&mut st, Builtin::Expand);
     }
     // The blob tools ride along whenever the model can hold blobs at
     // all (any tool could return one; seeds may already exist).
-    if !st.tools.is_empty() || !st.pending_tools.is_empty() || !st.blob_registry.is_empty() {
+    if !st.deferred.is_empty() || !st.blob_registry.is_empty() {
         add_builtin(&mut st, Builtin::BlobView);
         add_builtin(&mut st, Builtin::BlobForget);
     }
@@ -561,21 +618,30 @@ pub async fn run_agent(
     // it runs under, before any caps are listed or the user's messages.
     st.conversation.push(Turn::System(base_system_prompt()));
 
-    // Surface the initial cap-ref → label/interface map so the model
-    // knows which cap-refs exist when calling a tool that takes a
-    // `List(OpaqueCap)` (e.g. forwarding a subset of caps into
-    // code-exec). Caps that surface later via tool results carry their
-    // cap-ref id inline in the result text.
-    if !st.cap_registry.is_empty() {
-        let mut lines = vec!["Cap-refs you currently hold:".to_string()];
+    // The grant block: the cap inventory (which cap-refs exist, for
+    // tools that take a cap-ref param — e.g. forwarding caps into
+    // code-exec) plus the defs of every tool active from the start.
+    // Emitted as a ToolsAdded turn placed just before the newest user
+    // message (see below), so tools enter the model's context at the
+    // point they're granted rather than mutating an early prefix —
+    // history before it stays byte-stable for prompt caching. Caps
+    // that surface later via tool results carry their cap-ref id
+    // inline in the result text and their defs in their own
+    // ToolsAdded turn.
+    let grant_turn = if st.cap_registry.is_empty() {
+        None
+    } else {
+        let mut lines = vec!["Capabilities you hold:".to_string()];
         let mut entries: Vec<(&String, &CapEntry)> = st.cap_registry.iter().collect();
         entries.sort_by_key(|(id, _)| (*id).clone());
         for (id, entry) in entries {
             let iface = interface_label(&st.cache, entry.interface_id);
             let lbl = if entry.label.is_empty() { iface.clone() } else { entry.label.clone() };
-            if lazy {
-                let handle = handles_by_cap.get(id).cloned().unwrap_or_default();
-                lines.push(format!("  {id} — {lbl} ({iface}); tools under handle \"{handle}\""));
+            let handle = id.strip_prefix(CAP_REF_PREFIX).unwrap_or(id);
+            if parked.iter().any(|h| h == handle) {
+                lines.push(format!(
+                    "  {id} — {lbl} ({iface}); tools not loaded — call expand(\"{handle}\")"
+                ));
             } else {
                 lines.push(format!("  {id} — {lbl} ({iface})"));
             }
@@ -583,17 +649,30 @@ pub async fn run_agent(
         lines.push(
             "Use these ids when a tool's parameter description asks for a cap-ref.".to_string(),
         );
-        if lazy {
+        if !parked.is_empty() {
             lines.push(
-                "Tool definitions are loaded on demand: call expand(handle) with one of the \
-                 handles above to get that capability's tools for the rest of this task."
+                "Tool definitions are loaded on demand: call expand(handle) to get that \
+                 capability's tools for the rest of this task."
                     .to_string(),
             );
         }
-        st.conversation.push(Turn::System(lines.join("\n")));
-    }
+        Some(Turn::ToolsAdded {
+            text: lines.join("\n"),
+            tools: std::mem::take(&mut st.newly_added),
+        })
+    };
 
-    for m in messages {
+    // Place the grant block just before the newest user message (the
+    // request the model is about to act on); if there is none, it goes
+    // after the history instead.
+    let grant_pos = messages.iter().rposition(|m| m.role == "user");
+    let mut grant_turn = grant_turn;
+    for (mi, m) in messages.into_iter().enumerate() {
+        if Some(mi) == grant_pos {
+            if let Some(g) = grant_turn.take() {
+                st.conversation.push(g);
+            }
+        }
         let turn = match m.role.as_str() {
             // System and assistant history are text: blobs only make
             // sense on user turns (and tool results, inside the loop).
@@ -646,6 +725,11 @@ pub async fn run_agent(
         };
         st.conversation.push(turn);
     }
+    // No user message in the history (unusual, but legal): the grant
+    // block lands after whatever history there was.
+    if let Some(g) = grant_turn.take() {
+        st.conversation.push(g);
+    }
 
     run_loop(&mut st, client, sink.as_ref(), events.as_ref()).await;
     st.into_output()
@@ -671,7 +755,15 @@ async fn run_loop(
         }
         // Borrows of `st` here end at the `.await`, before we mutate it.
         let turn = match client
-            .step(&st.conversation, &st.tools, &st.model, st.temperature, st.max_output_tokens, sink)
+            .step(
+                &st.conversation,
+                &st.tools,
+                &st.deferred,
+                &st.model,
+                st.temperature,
+                st.max_output_tokens,
+                sink,
+            )
             .await
         {
             Ok(t) => t,
@@ -835,6 +927,22 @@ async fn run_loop(
             });
         }
 
+        // Tools activated during this batch — an expand call, a cap
+        // that surfaced in a result — enter the context right here,
+        // after the results that introduced them. Appending (never
+        // rewriting) is what keeps the already-rendered prefix
+        // cacheable.
+        if !st.newly_added.is_empty() {
+            let defs = std::mem::take(&mut st.newly_added);
+            st.conversation.push(Turn::ToolsAdded {
+                text: format!(
+                    "New tools available from this point on: {}.",
+                    defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+                tools: defs,
+            });
+        }
+
         // Pure-introspection turns don't consume an action step.
         let all_builtin =
             turn.tool_calls.iter().all(|c| st.builtins.contains_key(&c.name));
@@ -982,10 +1090,15 @@ async fn execute_dispatch(p: PreparedDispatch) -> Result<IValue, Value> {
 
 // -- cap registry --------------------------------------------------
 
-/// Register a cap's registry entry and compute — but do NOT commit —
-/// its lowered tools. Returns (cap-ref id, tool handle, additions);
-/// the caller either commits them (eager) or parks them in
-/// `pending_tools` for `expand` (lazy).
+/// Register a cap's registry entry and DECLARE — but do NOT activate —
+/// its lowered tools: the defs join the append-only `deferred` list
+/// vendors declare up front. Returns (cap-ref id, tool handle,
+/// additions); the caller either commits them (active now) or parks
+/// them in `pending_tools` for `expand` (lazy).
+///
+/// The cap-ref id IS the handle (`cap://<handle>`): label-derived and
+/// allocated in registration order, so the same grant set produces the
+/// same ids on every turn of a conversation.
 fn register_cap_entry(
     st: &mut AgentState,
     hook: Box<dyn ClientHook>,
@@ -993,17 +1106,17 @@ fn register_cap_entry(
     label: &str,
     schema_bytes: Vec<u8>,
 ) -> (String, String, Vec<(String, MethodInfo, ToolDef)>) {
-    let cap_id = format!("{CAP_REF_PREFIX}{}", st.next_cap_id);
-    st.next_cap_id += 1;
+    // Shared handle allocation (same as Grist/Monty): the offer label,
+    // else the interface name; collisions qualified by interface. Works
+    // without a loaded schema too (typed-cap returns) — the interface
+    // label degrades to "cap".
+    let handle = st
+        .handles
+        .assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
+    let cap_id = format!("{CAP_REF_PREFIX}{handle}");
 
-    let mut handle = String::new();
     let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
     if let Ok(info) = st.cache.interface(interface_id) {
-        // Shared handle allocation (same as Grist/Monty): the offer label,
-        // else the interface name; collisions qualified by interface.
-        handle = st
-            .handles
-            .assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
         for m in &info.methods {
             let (Some(param), Some(result)) = (
                 st.cache.struct_schema(m.param_type_id),
@@ -1012,6 +1125,7 @@ fn register_cap_entry(
                 continue;
             };
             if let Ok(Some(def)) = lower_method(&handle, &m.name, param, result) {
+                st.deferred.push(def.clone());
                 additions.push((def.name.clone(), m.clone(), def));
             }
         }
@@ -1024,11 +1138,13 @@ fn register_cap_entry(
     (cap_id, handle, additions)
 }
 
-/// Commit lowered tools: the model can call them from the next step.
+/// Activate lowered tools: the model can call them from the next step.
+/// The defs queue in `newly_added` so the loop announces them with a
+/// `Turn::ToolsAdded` at the next conversation-order-safe point.
 fn commit_tools(st: &mut AgentState, cap_id: &str, additions: Vec<(String, MethodInfo, ToolDef)>) {
     for (tool_name, method, def) in additions {
         st.registry.insert(tool_name, (cap_id.to_string(), method));
-        st.tools.push(def);
+        st.newly_added.push(def);
     }
 }
 
@@ -1262,7 +1378,7 @@ fn builtin_expand(st: &mut AgentState, args: &Value) -> Value {
             .collect();
         for (name, cap_id, method, def) in entries {
             st.registry.insert(name, (cap_id, method));
-            st.tools.push(def);
+            st.newly_added.push(def);
         }
         return json!({ "expanded": handle, "tools": listed });
     }
@@ -1377,7 +1493,7 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
         if has_tools {
             desc.push_str(
                 "\n\
-                Pass cap-refs (e.g. \"cap://4\") in the `tools` parameter to \
+                Pass cap-refs (e.g. \"cap://web\") in the `tools` parameter to \
                 forward caps to the script; each appears as a Python global \
                 named after the cap's label. Caps you don't forward aren't \
                 visible to the script.\n",
@@ -1833,6 +1949,10 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
             },
         ));
     }
+    let mut expanded_handles = Vec::new();
+    for h in req.get_expanded_handles()?.iter() {
+        expanded_handles.push(h?.to_str()?.to_string());
+    }
     let temp = req.get_temperature();
     let max_out = req.get_max_output_tokens();
     Ok(AgentInput {
@@ -1844,6 +1964,7 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
         max_steps: req.get_max_steps(),
         seed_blobs,
         lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
+        expanded_handles,
     })
 }
 
@@ -1903,6 +2024,7 @@ impl ModelClient for FakeClient {
         &'a self,
         conv: &'a [Turn],
         tools: &'a [ToolDef],
+        _deferred: &'a [ToolDef],
         _model: &'a str,
         _temperature: Option<f32>,
         _max_output_tokens: Option<u32>,
@@ -1921,19 +2043,30 @@ impl ModelClient for FakeClient {
                 }));
             }
 
+            // "First callable tool": the active set = inline builtins
+            // plus everything a ToolsAdded turn has announced so far.
+            let first_active = conv
+                .iter()
+                .find_map(|t| match t {
+                    Turn::ToolsAdded { tools: defs, .. } => defs.first().map(|d| d.name.clone()),
+                    _ => None,
+                })
+                .or_else(|| tools.first().map(|d| d.name.clone()));
             let saw_tool = conv.iter().any(|t| matches!(t, Turn::Tool { .. }));
-            if step_no == 0 && !tools.is_empty() && !saw_tool {
-                return Ok(ModelTurn {
-                    text: String::new(),
-                    tool_calls: vec![ToolCall {
-                        id: "call_fake_1".to_string(),
-                        name: tools[0].name.clone(),
-                        args_json: "{}".to_string(),
-                    }],
-                    input_tokens: 10,
-                    output_tokens: 5,
-                    ..Default::default()
-                });
+            if step_no == 0 && !saw_tool {
+                if let Some(name) = first_active {
+                    return Ok(ModelTurn {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_fake_1".to_string(),
+                            name,
+                            args_json: "{}".to_string(),
+                        }],
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        ..Default::default()
+                    });
+                }
             }
             Ok(ModelTurn {
                 text: "fake-agent: done".to_string(),
@@ -1960,6 +2093,7 @@ mod tests {
             max_steps,
             seed_blobs: vec![],
             lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
+            expanded_handles: vec![],
         }
     }
 

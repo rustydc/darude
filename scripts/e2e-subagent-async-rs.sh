@@ -62,16 +62,15 @@ CHILD_ID=$(api "http://localhost:$PORT/api/instances" \
 echo "PASS: kept worker spawned + stashed"
 
 # --- async drive: mint a durable callback, start the task -----------
-# Cap-ref numbering is deterministic: the turn's tools register in
-# stash order then extras — notify=cap://1, worker=cap://2,
-# self_notify=cap://3, subagent=cap://4 — so notifyMe's returned
-# callback is cap://5. The closing fake-tools echo proves the mapping
-# held.
+# Cap-refs are handle-named (cap://<handle>, stable across turns):
+# notifyMe's returned Trigger has no label, so its handle comes from
+# the interface — trigger.v1 → cap://trigger_v1. The closing
+# fake-tools echo proves the mapping held.
 REPLY2=$(send_turn 'kick off an async job
 !tool self_notify_notifyMe {"memo": "worker finished", "wake": "immediate"}
-!tool worker_start {"task": "async job please", "done": "cap://5"}')
+!tool worker_start {"task": "async job please", "done": "cap://trigger_v1"}')
 echo "async-start reply: $REPLY2"
-echo "$REPLY2" | grep -q 'cap://5' \
+echo "$REPLY2" | grep -q 'cap://trigger_v1' \
   || { echo "FAIL: notifyMe did not return the expected cap-ref"; exit 1; }
 echo "$REPLY2" | grep -q 'runId' \
   || { echo "FAIL: worker_start did not return a runId"; tail -60 "$LOG"; exit 1; }
@@ -153,11 +152,11 @@ EOF
 echo "PASS: child transcript has the async task + its reply"
 
 # --- a non-durable done cap is refused ------------------------------
-# cap://4 is the parent's in-process subagent-mgr tool cap — it has no
-# Persistent.save, so the child's save() fails and start() must refuse
-# rather than detach a run whose completion would silently die.
+# cap://subagent is the parent's in-process subagent-mgr tool cap — it
+# has no Persistent.save, so the child's save() fails and start() must
+# refuse rather than detach a run whose completion would silently die.
 REPLY3=$(send_turn 'try a bogus callback
-!tool worker_start {"task": "doomed", "done": "cap://4"}')
+!tool worker_start {"task": "doomed", "done": "cap://subagent"}')
 echo "$REPLY3" | grep -q 'not durable' \
   || { echo "FAIL: non-durable done trigger was not refused: $REPLY3"; exit 1; }
 echo "PASS: non-durable done trigger is refused loudly"

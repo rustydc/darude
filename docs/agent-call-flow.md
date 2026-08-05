@@ -124,11 +124,11 @@ sequenceDiagram
     CT->>Prov: forward agent_stream(req, sink)
 
     Note over Prov,OAI: provider runs run_agent
-    Prov->>Prov: register each OpaqueCap as cap-ref [10]<br/>cap://1=enforcer-llm (taggable), cap://2=search,<br/>cap://3=code, cap://4=rustpad
-    Prov->>Prov: lower each cap's methods to OpenAI tool defs [11]<br/>+ enumerate cap-refs in a system message
+    Prov->>Prov: register each OpaqueCap as cap-ref [10]<br/>cap://llm=enforcer-llm (taggable), cap://search=search,<br/>cap://code=code, cap://rustpad=rustpad
+    Prov->>Prov: lower each cap's methods to OpenAI tool defs [11]<br/>+ announce the grant block (inventory + tool defs)<br/>at its position in the input
     Prov->>OAI: POST /v1/chat/completions {messages, tools, stream:true}
     OAI-->>Prov: SSE chunks (none — model goes straight to tool_call)
-    OAI-->>Prov: tool_call: code_run({script:"main_appendText('hello')", tools:["cap://4"]}) [12]
+    OAI-->>Prov: tool_call: code_run({script:"main_appendText('hello')", tools:["cap://rustpad"]}) [12]
 
     Note over Prov,Chat: provider now needs to dispatch code_run<br/>(continues in diagram 3)
 ```
@@ -149,7 +149,7 @@ sequenceDiagram
     participant RPS as rustpad-server (local)
 
     Prov->>Prov: dispatch_one(code_run, args)
-    Prov->>Prov: json_to_struct_value: resolve "cap://4" → rustpad CapEntry<br/>build OpaqueCap{cap=hook, iface_id, label="rustpad", schema} [13]
+    Prov->>Prov: json_to_struct_value: resolve "cap://rustpad" → rustpad CapEntry<br/>build OpaqueCap{cap=hook, iface_id, label="rustpad", schema} [13]
     Prov->>CTcode: code.exec.v1.run(script, tools=[OpaqueCap(rustpad)])
     CTcode->>CTcode: sever check; ensure_running(code); audit row [14]
     CTcode->>Code: forward run(...)
@@ -264,12 +264,20 @@ platform records under `display_tag = "<username>"`. Calls through
 the child are attributed in the audit log as "rusty". This is purely
 audit; it doesn't change what the LLM provider sees.
 
-**[10] Cap-ref ids.** The provider's agent loop mints `cap://N` ids
-for every OpaqueCap it receives, storing
-`(hook, interface_id, label, schema_bytes)` per id. New caps that
-surface as method returns also get cap-ref ids (the model uses them
-the same way). A system message at the head of the conversation
-lists the initial set so the model knows which ids exist.
+**[10] Cap-ref ids.** The provider's agent loop mints `cap://<handle>`
+ids for every OpaqueCap it receives (the same label-derived handle its
+tools are prefixed with), storing
+`(hook, interface_id, label, schema_bytes)` per id. Handle-based
+naming makes the ids stable across the turns of a conversation — the
+same grant set produces the same ids every time, so refs quoted in
+earlier turns stay meaningful and the rendered context stays
+byte-identical for prompt caching. New caps that surface as method
+returns also get cap-ref ids, named from their label or interface
+(e.g. a returned `trigger.v1` cap is `cap://trigger_v1`). The grant
+block — inventory text plus the active tool defs — is announced at
+its position in the conversation (just before the newest user
+message), not rewritten at the head, so history before it never
+re-renders (see docs/agent-tool-stability.md).
 
 **[11] Tool name shape.** `<sanitized_label>_<methodName>`, joined
 with underscore (OpenAI rejects dots). For our cap labels the tools
@@ -281,7 +289,7 @@ caps to forward into a code-exec script.
 **[12] What the model just decided.** It picked `code_run` (instead
 of calling `rustpad_appendText` directly), wrote a Python script
 calling `main_appendText('hello')`, and forwarded the rustpad cap-ref
-(`cap://4`) as a `tools` entry so the script gets it injected. The
+(`cap://rustpad`) as a `tools` entry so the script gets it injected. The
 `main_*` naming is a quirk of how the script-side label was chosen
 — here the rustpad cap arrived with `label="main"`, so Monty's
 global for it is named `main` and the model called `main.appendText`

@@ -33,6 +33,7 @@ impl ModelClient for OpenAIClient {
         &'a self,
         conv: &'a [Turn],
         tools: &'a [ToolDef],
+        deferred: &'a [ToolDef],
         model: &'a str,
         temperature: Option<f32>,
         max_output_tokens: Option<u32>,
@@ -54,8 +55,16 @@ impl ModelClient for OpenAIClient {
                 // produce reasoning items.
                 "include": ["reasoning.encrypted_content"],
             });
+            // The top-level `tools` param carries only the small inline
+            // set (loop builtins) so it stays byte-stable across steps
+            // and turns — cap-derived tools ride in-stream as
+            // `additional_tools` input items at the point they were
+            // granted/expanded (see conv_to_openai), which is what
+            // keeps OpenAI's prefix cache warm as the tool set grows.
             if !tools.is_empty() {
                 body["tools"] = Value::Array(tools.iter().map(tooldef_to_openai).collect());
+            }
+            if !tools.is_empty() || !deferred.is_empty() {
                 body["tool_choice"] = json!("auto");
             }
             if let Some(t) = temperature {
@@ -174,6 +183,24 @@ fn conv_to_openai(conv: &[Turn]) -> Vec<Value> {
     for t in conv {
         match t {
             Turn::System(s) => items.push(json!({ "role": "system", "content": s })),
+            Turn::ToolsAdded { text, tools } => {
+                // Tools become available AT this point in the input —
+                // the Responses API's native mid-conversation tool
+                // delivery ("Tools in an additional_tools item become
+                // available only after that item appears in the
+                // input"). Appending here instead of growing the
+                // top-level `tools` param preserves the cached prefix.
+                if !text.is_empty() {
+                    items.push(json!({ "role": "system", "content": text }));
+                }
+                if !tools.is_empty() {
+                    items.push(json!({
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": tools.iter().map(tooldef_to_openai).collect::<Vec<_>>(),
+                    }));
+                }
+            }
             Turn::User(parts) => items.push(input_message("user", parts)),
             Turn::Assistant { text, tool_calls, vendor } => {
                 // Replay the verbatim output items from the step that
@@ -419,6 +446,40 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[1], vendor[0]);
         assert_eq!(items[2], vendor[1]);
+    }
+
+    #[test]
+    fn tools_added_renders_announcement_and_additional_tools_item() {
+        let conv = vec![
+            Turn::System("manual".into()),
+            Turn::ToolsAdded {
+                text: "Capabilities you hold:\n  cap://echo — echo tool".into(),
+                tools: vec![ToolDef {
+                    name: "echo_ping".into(),
+                    description: "ping".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }],
+            },
+            Turn::user_text("go"),
+        ];
+        let items = conv_to_openai(&conv);
+        assert_eq!(items.len(), 4);
+        // Announcement rides as a system item at the grant point...
+        assert_eq!(items[1]["role"], "system");
+        assert!(items[1]["content"].as_str().unwrap().contains("cap://echo"));
+        // ...followed by the additional_tools item with full schemas.
+        assert_eq!(items[2]["type"], "additional_tools");
+        assert_eq!(items[2]["role"], "developer");
+        let tools = items[2]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "echo_ping");
+        assert_eq!(items[3]["role"], "user");
+        // An empty ToolsAdded (all parked behind expand) renders only
+        // its announcement — no empty additional_tools item.
+        let conv = vec![Turn::ToolsAdded { text: "caps".into(), tools: vec![] }];
+        let items = conv_to_openai(&conv);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "system");
     }
 
     #[test]

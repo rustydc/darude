@@ -47,7 +47,8 @@ interface WebFetchV1 {
    the typed capnp call itself), they're coerced against the method's param
    schema — int vs uint vs float, nested structs, enums by name or ordinal —
    by `json_to_value`. Caps inside params/results lower to **cap-ref
-   strings** (e.g. `cap://7`), never inline objects.
+   strings** (e.g. `cap://rustpad` — handle-named, stable across turns;
+   see docs/agent-tool-stability.md), never inline objects.
 
 ## At a glance
 

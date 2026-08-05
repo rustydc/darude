@@ -242,6 +242,13 @@ struct Conversation {
     // serialized conversation to avoid two sources of truth.
     #[serde(skip)]
     summary: Option<SummaryState>,
+    /// Tool handles the model expanded (via the agent loop's `expand`
+    /// tool) in this conversation, accumulated from step traces and
+    /// replayed as `AgentRequest.expandedHandles` on every later turn —
+    /// so tool sets stay expanded for the conversation's lifetime and
+    /// the provider-rendered tool context stays stable for caching.
+    #[serde(skip)]
+    expanded: Vec<String>,
 }
 
 /// The grain-wide shared conversation space. basic-chat is multi-user:
@@ -265,6 +272,7 @@ impl RoomState {
             messages: vec![],
             created_at: now_millis(),
             summary: None,
+            expanded: vec![],
         }
     }
 }
@@ -597,6 +605,53 @@ impl AppCtx {
         if let Err(e) = self.store.insert_steps(ROOM_KEY, &conv_id, message_idx, steps) {
             tracing::warn!("chat store: insert_steps failed: {e}");
         }
+        self.note_expanded(idx, steps);
+    }
+
+    /// Harvest successful `expand` calls from a turn's step trace into
+    /// the conversation's expanded-handle set (deduped, persisted), so
+    /// the next turn's AgentRequest pre-expands them and the tool set
+    /// never re-collapses behind `expand`.
+    fn note_expanded(&self, idx: usize, steps: &[Step]) {
+        let mut fresh: Vec<String> = Vec::new();
+        for s in steps {
+            if s.kind != "toolResult" || s.tool_name != "expand" {
+                continue;
+            }
+            // Only a successful expansion counts; the result JSON is
+            // {"expanded": "<handle>", ...} on success.
+            let Ok(result) = serde_json::from_str::<serde_json::Value>(&s.content) else {
+                continue;
+            };
+            if let Some(h) = result.get("expanded").and_then(serde_json::Value::as_str) {
+                fresh.push(h.to_string());
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let update = {
+            let mut room = self.room.borrow_mut();
+            let conv = &mut room.conversations[idx];
+            let mut changed = false;
+            for h in fresh {
+                if !conv.expanded.contains(&h) {
+                    conv.expanded.push(h);
+                    changed = true;
+                }
+            }
+            changed.then(|| (conv.id.clone(), conv.expanded.clone()))
+        };
+        if let Some((conv_id, expanded)) = update {
+            if let Err(e) = self.store.update_expanded(ROOM_KEY, &conv_id, &expanded) {
+                tracing::warn!("chat store: update_expanded failed: {e}");
+            }
+        }
+    }
+
+    /// The conversation's expanded-handle set, for AgentRequest.
+    fn expanded_handles(&self, idx: usize) -> Vec<String> {
+        self.room.borrow().conversations[idx].expanded.clone()
     }
 
     /// Persist an agent turn's prompt snapshot (see `context_snapshot`),
@@ -959,11 +1014,12 @@ impl AppCtx {
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
         let context_msgs = self.build_context(&llm, idx_of(conv_id)?).await;
+        let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
-        match send_agent(&llm, &self.stash, &extra, &context_msgs, model).await {
+        match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
@@ -1026,7 +1082,8 @@ impl AppCtx {
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         let model = self.selected_model(&rem.user_id);
         let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
-        match send_agent(&llm, &self.stash, &[], &context_msgs, &model).await {
+        let expanded = self.expanded_handles(idx);
+        match send_agent(&llm, &self.stash, &[], &context_msgs, &model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
@@ -1929,6 +1986,7 @@ async fn send_agent(
     extra: &[StashedCap],
     messages: &[Message],
     model: &str,
+    expanded: &[String],
 ) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
@@ -1953,6 +2011,7 @@ async fn send_agent(
             oc.set_schema(&sc.schema);
             oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
         }
+        write_expanded_handles(&mut req_b, expanded);
         // Default model + leave temperature/maxSteps unset (provider
         // applies its defaults).
         req_b.set_temperature(f32::NAN);
@@ -2037,6 +2096,19 @@ fn scalar_str(v: &Value) -> String {
 /// A capnp Text field as an owned String, empty on any error.
 fn text_of(r: ::capnp::Result<::capnp::text::Reader<'_>>) -> String {
     r.ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// Write the conversation's expanded-handle set into an AgentRequest,
+/// so the provider pre-expands those tool sets instead of re-parking
+/// them behind `expand` every turn.
+fn write_expanded_handles(req_b: &mut llm_chat_v1::agent_request::Builder<'_>, expanded: &[String]) {
+    if expanded.is_empty() {
+        return;
+    }
+    let mut list = req_b.reborrow().init_expanded_handles(expanded.len() as u32);
+    for (i, h) in expanded.iter().enumerate() {
+        list.set(i as u32, capnp::text::Reader::from(h.as_str()));
+    }
 }
 
 /// Extract the per-step trace and token totals from an AgentResponse.
@@ -2481,6 +2553,7 @@ fn start_streaming_send(
     extra: Vec<StashedCap>,
     messages: Vec<Message>,
     model: String,
+    expanded: Vec<String>,
     prompt_snapshot: String,
     turn_start: std::time::Instant,
 ) -> Response<ChatBody> {
@@ -2542,6 +2615,7 @@ fn start_streaming_send(
                 oc.set_schema(&sc.schema);
                 oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
             }
+            write_expanded_handles(&mut req_b, &expanded);
             req_b.set_temperature(f32::NAN);
         }
         req.get().set_sink(sink);
@@ -3298,6 +3372,7 @@ async fn handle(
                         ctx.subagent_mgr_tool().into_iter().collect();
                     let snapshot =
                         context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                    let expanded = ctx.expanded_handles(idx);
                     return Ok(start_streaming_send(
                         ctx.clone(),
                         u.user_id.clone(),
@@ -3309,6 +3384,7 @@ async fn handle(
                         extra_tools,
                         context_msgs,
                         req_model,
+                        expanded,
                         snapshot,
                         turn_start,
                     ));
@@ -3335,8 +3411,11 @@ async fn handle(
                 extra_tools.extend(ctx.tools_from_self().await);
                 let snapshot =
                     context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+                let expanded = ctx.expanded_handles(idx);
                 let (text, model, inp, out, steps) =
-                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model).await {
+                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model, &expanded)
+                        .await
+                    {
                         Ok(r) => r,
                         Err(msg) => {
                             // Persist the failed turn through push_message

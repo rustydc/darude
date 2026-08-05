@@ -168,7 +168,7 @@ fn cap_ref_schema(what: &str) -> Value {
     json!({
         "type": "string",
         "x-cap-ref": true,
-        "description": format!("Cap-ref id (e.g. 'cap://7') of {what}"),
+        "description": format!("Cap-ref id (e.g. 'cap://rustpad') of {what}"),
     })
 }
 

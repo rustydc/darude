@@ -207,6 +207,10 @@ impl Store {
             "ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            // Tool handles the model expanded in this conversation (a
+            // JSON string array). Replayed as AgentRequest.expandedHandles
+            // so tool sets stay expanded across turns.
+            "ALTER TABLE conversations ADD COLUMN expanded TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let msg = e.to_string();
@@ -287,7 +291,7 @@ impl Store {
     pub fn load_user(&self, user_id: &str) -> rusqlite::Result<(Vec<Conversation>, u32)> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
-            "SELECT id, title, created_at, seq FROM conversations
+            "SELECT id, title, created_at, seq, expanded FROM conversations
              WHERE user_id = ?1 ORDER BY seq DESC",
         )?;
         let rows = stmt.query_map(params![user_id], |r| {
@@ -296,13 +300,14 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?;
 
         let mut conversations = Vec::new();
         let mut max_seq: i64 = 0;
         for row in rows {
-            let (id, title, created_at, seq) = row?;
+            let (id, title, created_at, seq, expanded) = row?;
             max_seq = max_seq.max(seq);
             let messages = load_messages(&conn, user_id, &id)?;
             let summary = latest_summary(&conn, user_id, &id)?;
@@ -312,9 +317,26 @@ impl Store {
                 messages,
                 created_at: created_at as u128,
                 summary,
+                expanded: serde_json::from_str(&expanded).unwrap_or_default(),
             });
         }
         Ok((conversations, (max_seq + 1) as u32))
+    }
+
+    /// Persist the set of tool handles the model has expanded in this
+    /// conversation (stored as a JSON string array).
+    pub fn update_expanded(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        handles: &[String],
+    ) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(handles).unwrap_or_default();
+        self.conn.borrow().execute(
+            "UPDATE conversations SET expanded = ?3 WHERE user_id = ?1 AND id = ?2",
+            params![user_id, conv_id, json],
+        )?;
+        Ok(())
     }
 
     /// Insert (or replace) a conversation row. The `seq` is the numeric
@@ -692,6 +714,7 @@ mod tests {
             messages: vec![],
             created_at: 0,
             summary: None,
+            expanded: vec![],
         }
     }
 

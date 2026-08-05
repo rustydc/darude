@@ -152,6 +152,16 @@ interface LlmChatV1 extends(Persistent) {
       id   @0 :Text;   # e.g. "blob://h2-0" — any unique ref string
       blob @1 :Blob;
     }
+
+    # Handles the model expanded on EARLIER turns of this conversation
+    # (via the loop's `expand` tool). The provider pre-expands these at
+    # loop start, so tool sets stay expanded for the conversation's
+    # lifetime instead of re-collapsing behind `expand` every turn —
+    # which both saves a round trip and keeps the rendered tool
+    # context stable for prompt caching. Unknown handles are ignored.
+    # The caller learns which handles were expanded from the step
+    # trace (a toolResult step with toolName "expand").
+    expandedHandles @7 :List(Text);
   }
 
   struct AgentResponse {

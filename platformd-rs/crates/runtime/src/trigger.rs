@@ -16,8 +16,8 @@
 // The `cap` arm round-trips as an OpaqueCap-shaped `Value::Struct`
 // (`cap` / `interfaceId` / `label` / `schema`) — the same shape the
 // agent's `is_opaque_cap` / `register_opaque_cap` path already
-// recognises, so a cap in a trigger payload lowers to a `cap://N`
-// handle with no new code on the consumer side.
+// recognises, so a cap in a trigger payload lowers to a `cap://<handle>`
+// ref with no new code on the consumer side.
 
 use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
