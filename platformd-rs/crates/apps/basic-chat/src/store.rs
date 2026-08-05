@@ -76,6 +76,13 @@ pub struct StepRow {
     pub input_tokens: i64,
     #[serde(rename = "outputTokens")]
     pub output_tokens: i64,
+    /// Prompt-cache accounting on modelTurn steps: prefix tokens read
+    /// from / written to the vendor's prompt cache (0 when unreported —
+    /// the cache hit rate per turn is the diagnostics use).
+    #[serde(rename = "cacheReadTokens")]
+    pub cache_read_tokens: i64,
+    #[serde(rename = "cacheWriteTokens")]
+    pub cache_write_tokens: i64,
     /// Binary payloads the tool result carried (base64), rendered in
     /// the tool badge / debug UI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -211,6 +218,10 @@ impl Store {
             // JSON string array). Replayed as AgentRequest.expandedHandles
             // so tool sets stay expanded across turns.
             "ALTER TABLE conversations ADD COLUMN expanded TEXT NOT NULL DEFAULT ''",
+            // Prompt-cache accounting per model-turn step (0 before the
+            // columns existed / when the vendor reports none).
+            "ALTER TABLE steps ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE steps ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let msg = e.to_string();
@@ -442,8 +453,9 @@ impl Store {
             conn.execute(
                 "INSERT OR REPLACE INTO steps
                    (user_id, conversation_id, message_idx, step_idx, kind,
-                    tool_name, tool_args, content, input_tokens, output_tokens, blobs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    tool_name, tool_args, content, input_tokens, output_tokens, blobs,
+                    cache_read_tokens, cache_write_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     user_id,
                     conv_id,
@@ -456,6 +468,8 @@ impl Store {
                     s.input_tokens as i64,
                     s.output_tokens as i64,
                     blobs,
+                    s.cache_read_tokens as i64,
+                    s.cache_write_tokens as i64,
                 ],
             )?;
         }
@@ -540,7 +554,8 @@ impl Store {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
-                    content, input_tokens, output_tokens, blobs
+                    content, input_tokens, output_tokens, blobs,
+                    cache_read_tokens, cache_write_tokens
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
                AND message_idx >= ?3 AND message_idx < ?4
              ORDER BY message_idx ASC, step_idx ASC",
@@ -558,6 +573,8 @@ impl Store {
                     content: r.get(5)?,
                     input_tokens: r.get(6)?,
                     output_tokens: r.get(7)?,
+                    cache_read_tokens: r.get(9)?,
+                    cache_write_tokens: r.get(10)?,
                     blobs: serde_json::from_str(&blobs).unwrap_or_default(),
                 })
             },
@@ -726,6 +743,8 @@ mod tests {
             content: content.into(),
             input_tokens: 1,
             output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
             blobs: Vec::new(),
         }
     }
@@ -900,6 +919,9 @@ mod tests {
         assert_eq!(steps[0].message_idx, 3);
         assert_eq!(steps[0].step_idx, 0);
         assert_eq!(steps[0].kind, "modelTurn");
+        // Cache accounting round-trips per step.
+        assert_eq!(steps[0].cache_read_tokens, 3);
+        assert_eq!(steps[0].cache_write_tokens, 4);
         assert_eq!(steps[1].tool_name, "web_fetch");
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
     }

@@ -317,6 +317,13 @@ fn parse_response(j: &Value) -> ModelTurn {
         input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
             as u32,
+        // OpenAI reports the cached SUBSET of input_tokens; there is
+        // no cache-write figure (caching is automatic).
+        cache_read_tokens: j
+            .pointer("/usage/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        cache_write_tokens: 0,
         vendor: j.get("output").filter(|o| o.as_array().is_some_and(|a| !a.is_empty())).cloned(),
         model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
@@ -495,7 +502,8 @@ mod tests {
                 { "type": "function_call", "call_id": "c9", "name": "web_fetch",
                   "arguments": "{\"url\":\"x\"}" },
             ],
-            "usage": { "input_tokens": 12, "output_tokens": 7 },
+            "usage": { "input_tokens": 12, "output_tokens": 7,
+                       "input_tokens_details": { "cached_tokens": 8 } },
         });
         let turn = parse_response(&resp);
         assert_eq!(turn.text, "hello world");
@@ -504,6 +512,8 @@ mod tests {
         assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
         assert_eq!(turn.input_tokens, 12);
         assert_eq!(turn.output_tokens, 7);
+        assert_eq!(turn.cache_read_tokens, 8);
+        assert_eq!(turn.cache_write_tokens, 0);
         assert_eq!(turn.vendor.as_ref().unwrap().as_array().unwrap().len(), 3);
     }
 }

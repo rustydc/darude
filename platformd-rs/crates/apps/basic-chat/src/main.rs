@@ -224,6 +224,13 @@ struct Step {
     input_tokens: u32,
     #[serde(rename = "outputTokens")]
     output_tokens: u32,
+    /// Prompt-cache accounting on modelTurn steps (0 when the vendor
+    /// reports none; Anthropic reads/writes are separate from
+    /// inputTokens, OpenAI reads are a subset of it).
+    #[serde(rename = "cacheReadTokens", default)]
+    cache_read_tokens: u32,
+    #[serde(rename = "cacheWriteTokens", default)]
+    cache_write_tokens: u32,
     /// Binary payloads a tool result carried (base64, like message
     /// attachments) — what the model saw, rendered in the tool badge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2148,6 +2155,8 @@ fn collect_steps(
             content: text_of(s.get_text()),
             input_tokens: it,
             output_tokens: ot,
+            cache_read_tokens: s.get_cache_read_tokens(),
+            cache_write_tokens: s.get_cache_write_tokens(),
             blobs,
         });
     }
@@ -4010,6 +4019,8 @@ mod tests {
             content: "{\"blob\":\"blob://1\"}".into(),
             input_tokens: 1,
             output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             blobs: vec![att("image/jpeg", "cat.jpg", "aGVsbG8=", "")],
         };
         let v = step_api_json("c1", &s);

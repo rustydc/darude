@@ -92,15 +92,34 @@ only the new suffix.
   (interface-derived), but a later turn referencing it gets a clean
   unknown-ref error unless the cap was re-granted through the stash.
 
+## Cache accounting
+
+Cache traffic is tracked end to end: `Step.cacheReadTokens` /
+`cacheWriteTokens` on the wire (both adapters parse their vendor's
+usage fields — Anthropic `cache_read_input_tokens` /
+`cache_creation_input_tokens`, which are *separate from*
+`input_tokens`; OpenAI `input_tokens_details.cached_tokens`, a
+*subset* of `input_tokens`; writes unreported there). basic-chat
+persists them per step (`steps.cache_read_tokens` /
+`cache_write_tokens`) and serves them through the diagnostics step
+APIs, so the per-turn hit rate is directly inspectable.
+
+The enforcer charges cache traffic at roughly billed cost, in
+base-input-token units: writes at full weight, reads at 1/10
+(`sum_step_tokens`). This deliberately over-counts a little on OpenAI
+(cached tokens are already inside `input_tokens` there) — safe
+direction for a spend ceiling — and under-counts Anthropic's 1.25×
+write premium.
+
 ## Verifying against the live APIs
 
 The e2e battery runs on llm-fake, which exercises the neutral layer
-but not the vendor wire shapes. When touching the adapters, assert
-against real usage fields: `cache_read_input_tokens` (Anthropic) /
-`cached_tokens` (OpenAI) should stay high across (a) loop steps after
-the first, (b) a turn where a tool was expanded, and (c) a turn where
-a new cap surfaced in a result. If (b)/(c) regress on Anthropic,
-check the deferred-exclusion assumption (the "Tool Search Tool doesn't
-break prompt caching because deferred tools are excluded from the
-initial prompt entirely" statement in Anthropic's advanced-tool-use
-engineering post) still holds for `tool_addition`-referenced tools.
+but not the vendor wire shapes. When touching the adapters, watch the
+step traces' `cacheReadTokens`: it should stay high across (a) loop
+steps after the first, (b) a turn where a tool was expanded, and (c) a
+turn where a new cap surfaced in a result. If (b)/(c) regress on
+Anthropic, check the deferred-exclusion assumption (the "Tool Search
+Tool doesn't break prompt caching because deferred tools are excluded
+from the initial prompt entirely" statement in Anthropic's
+advanced-tool-use engineering post) still holds for
+`tool_addition`-referenced tools.

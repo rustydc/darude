@@ -203,6 +203,16 @@ interface LlmChatV1 extends(Persistent) {
     # UI can show the user what the model saw — a generated image, a
     # photo thumbnail, a fetched PDF.
     blobs        @6 :List(Blob);
+    # Prompt-cache accounting for kind=modelTurn (0 when the vendor
+    # reports none). On Anthropic, `inputTokens` EXCLUDES cached
+    # tokens: cacheReadTokens is the prefix re-read from cache and
+    # cacheWriteTokens the prefix newly written to it. On OpenAI,
+    # cacheReadTokens (usage.input_tokens_details.cached_tokens) is
+    # the cached SUBSET of inputTokens, and cacheWriteTokens is
+    # always 0 (writes aren't reported). Callers doing cost math
+    # weight reads at ~1/10 of base input.
+    cacheReadTokens  @7 :UInt32;
+    cacheWriteTokens @8 :UInt32;
   }
 
   enum StepKind {

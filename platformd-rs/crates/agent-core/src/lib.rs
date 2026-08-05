@@ -306,6 +306,12 @@ pub struct ModelTurn {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Prompt-cache accounting, when the vendor reports it. Anthropic:
+    /// cache_read/cache_creation input tokens (both EXCLUDED from
+    /// `input_tokens`). OpenAI: cached_tokens (a SUBSET of
+    /// `input_tokens`); writes aren't reported, so 0.
+    pub cache_read_tokens: u32,
+    pub cache_write_tokens: u32,
     pub vendor: Option<Value>,
     pub model: String,
 }
@@ -363,6 +369,10 @@ pub struct StepRecord {
     pub tool_args: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Prompt-cache accounting for ModelTurn steps (see
+    /// `ModelTurn::cache_read_tokens`); 0 on ToolResult steps.
+    pub cache_read_tokens: u32,
+    pub cache_write_tokens: u32,
     /// For ToolResult steps: the binary payloads the result carried
     /// (each named by a `blob://N` placeholder inside `text`), so a UI
     /// can show the user what the model saw.
@@ -783,6 +793,8 @@ async fn run_loop(
             tool_args: String::new(),
             input_tokens: turn.input_tokens,
             output_tokens: turn.output_tokens,
+            cache_read_tokens: turn.cache_read_tokens,
+            cache_write_tokens: turn.cache_write_tokens,
             blobs: Vec::new(),
         });
         st.conversation.push(Turn::Assistant {
@@ -918,6 +930,8 @@ async fn run_loop(
                 tool_args: call.args_json.clone(),
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 blobs: parts.clone(),
             });
             st.conversation.push(Turn::Tool {
@@ -1985,6 +1999,8 @@ pub fn write_agent_response(mut resp: llm_chat_v1::agent_response::Builder, out:
         e.set_tool_args(&s.tool_args);
         e.set_input_tokens(s.input_tokens);
         e.set_output_tokens(s.output_tokens);
+        e.set_cache_read_tokens(s.cache_read_tokens);
+        e.set_cache_write_tokens(s.cache_write_tokens);
         write_blob_list(e.init_blobs(s.blobs.len() as u32), &s.blobs);
     }
 }

@@ -408,6 +408,17 @@ fn parse_response(j: &Value) -> ModelTurn {
         tool_calls,
         input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        // Anthropic reports cache traffic SEPARATELY from
+        // input_tokens: reads are the prefix served from cache, writes
+        // the prefix newly cached at this step's breakpoints.
+        cache_read_tokens: j
+            .pointer("/usage/cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        cache_write_tokens: j
+            .pointer("/usage/cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
         vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
         model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
@@ -531,7 +542,8 @@ mod tests {
                 { "type": "tool_use", "id": "tu_1", "name": "web_fetch", "input": { "url": "x" } },
                 { "type": "text", "text": "done" },
             ],
-            "usage": { "input_tokens": 12, "output_tokens": 7 },
+            "usage": { "input_tokens": 12, "output_tokens": 7,
+                       "cache_read_input_tokens": 900, "cache_creation_input_tokens": 40 },
         });
         let turn = parse_response(&resp);
         assert_eq!(turn.text, "thinking done");
@@ -540,6 +552,8 @@ mod tests {
         assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
         assert_eq!(turn.input_tokens, 12);
         assert_eq!(turn.output_tokens, 7);
+        assert_eq!(turn.cache_read_tokens, 900);
+        assert_eq!(turn.cache_write_tokens, 40);
         // The whole content array is kept for verbatim replay.
         assert_eq!(turn.vendor.as_ref().unwrap().as_array().unwrap().len(), 3);
     }

@@ -108,6 +108,8 @@ pub async fn post_stream(
     let mut blocks: Vec<BlockAcc> = Vec::new();
     let mut input_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
+    let mut cache_write_tokens: u64 = 0;
 
     let mut buf = String::new();
     let mut stream = res.bytes_stream();
@@ -129,6 +131,16 @@ pub async fn post_stream(
                         .pointer("/message/usage/input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(input_tokens);
+                    // Cache accounting rides message_start's usage;
+                    // both are reported separately from input_tokens.
+                    cache_read_tokens = ev
+                        .pointer("/message/usage/cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cache_read_tokens);
+                    cache_write_tokens = ev
+                        .pointer("/message/usage/cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cache_write_tokens);
                 }
                 Some("content_block_start") => {
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -215,7 +227,12 @@ pub async fn post_stream(
 
     Ok(json!({
         "content": content,
-        "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens },
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": cache_read_tokens,
+            "cache_creation_input_tokens": cache_write_tokens,
+        },
     }))
 }
 

@@ -153,12 +153,7 @@ impl llm_chat_v1::Server for Enforcer {
             let resp = req.send().promise.await?;
             let r = resp.get()?;
             let inner = r.get_resp()?;
-            let mut total_in: u64 = 0;
-            let mut total_out: u64 = 0;
-            for s in inner.get_steps()?.iter() {
-                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
-                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
-            }
+            let (total_in, total_out) = sum_step_tokens(inner)?;
             results.get().set_resp(inner)?;
             Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
@@ -183,16 +178,34 @@ impl llm_chat_v1::Server for Enforcer {
             let resp = req.send().promise.await?;
             let r = resp.get()?;
             let inner = r.get_resp()?;
-            let mut total_in: u64 = 0;
-            let mut total_out: u64 = 0;
-            for s in inner.get_steps()?.iter() {
-                total_in = total_in.saturating_add(s.get_input_tokens() as u64);
-                total_out = total_out.saturating_add(s.get_output_tokens() as u64);
-            }
+            let (total_in, total_out) = sum_step_tokens(inner)?;
             results.get().set_resp(inner)?;
             Enforcer::record_and_cap(&ledger, budget, total_in, total_out)
         })
     }
+}
+
+/// Sum an agent response's step tokens into ledger units. Cache
+/// traffic counts at roughly its billed cost, in base-input-token
+/// units: cache WRITES at full weight (they're brand-new context the
+/// vendor reports separately from input_tokens on Anthropic), cache
+/// READS at 1/10 (both vendors bill cached prefix at a steep
+/// discount). Slightly over-counts on OpenAI — cached tokens there
+/// are a subset of input_tokens, so their /10 is double-counted — but
+/// over-counting is the safe direction for a spend ceiling.
+fn sum_step_tokens(
+    inner: llm_chat_v1::agent_response::Reader<'_>,
+) -> Result<(u64, u64), capnp::Error> {
+    let mut total_in: u64 = 0;
+    let mut total_out: u64 = 0;
+    for s in inner.get_steps()?.iter() {
+        total_in = total_in
+            .saturating_add(s.get_input_tokens() as u64)
+            .saturating_add(s.get_cache_write_tokens() as u64)
+            .saturating_add(s.get_cache_read_tokens() as u64 / 10);
+        total_out = total_out.saturating_add(s.get_output_tokens() as u64);
+    }
+    Ok((total_in, total_out))
 }
 
 fn main() -> Result<()> {
