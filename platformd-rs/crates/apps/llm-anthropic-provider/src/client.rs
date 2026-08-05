@@ -403,22 +403,28 @@ fn parse_response(j: &Value) -> ModelTurn {
             }
         }
     }
+    // Anthropic reports cache traffic OUTSIDE usage.input_tokens
+    // (reads = prefix served from cache, writes = prefix newly cached
+    // at this step's breakpoints). The wire contract is the inclusive
+    // convention — inputTokens covers the whole prompt, cache counts
+    // are portions of it — so fold both back into input_tokens here.
+    let uncached_in =
+        j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let cache_read = j
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let cache_write = j
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     ModelTurn {
         text,
         tool_calls,
-        input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        input_tokens: uncached_in.saturating_add(cache_read).saturating_add(cache_write),
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
-        // Anthropic reports cache traffic SEPARATELY from
-        // input_tokens: reads are the prefix served from cache, writes
-        // the prefix newly cached at this step's breakpoints.
-        cache_read_tokens: j
-            .pointer("/usage/cache_read_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32,
-        cache_write_tokens: j
-            .pointer("/usage/cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
         vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
         model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
@@ -550,7 +556,10 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "web_fetch");
         assert_eq!(turn.tool_calls[0].args_json, "{\"url\":\"x\"}");
-        assert_eq!(turn.input_tokens, 12);
+        // Anthropic reports cache traffic outside input_tokens; the
+        // adapter folds it back in (inclusive wire convention), so
+        // input = 12 uncached + 900 read + 40 written.
+        assert_eq!(turn.input_tokens, 952);
         assert_eq!(turn.output_tokens, 7);
         assert_eq!(turn.cache_read_tokens, 900);
         assert_eq!(turn.cache_write_tokens, 40);

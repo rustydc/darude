@@ -317,8 +317,9 @@ fn parse_response(j: &Value) -> ModelTurn {
         input_tokens: j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
         output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
             as u32,
-        // OpenAI reports the cached SUBSET of input_tokens; there is
-        // no cache-write figure (caching is automatic).
+        // OpenAI already reports the wire contract's inclusive
+        // convention: cached_tokens is a subset of input_tokens. No
+        // cache-write figure exists (caching is automatic).
         cache_read_tokens: j
             .pointer("/usage/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64)

@@ -224,9 +224,9 @@ struct Step {
     input_tokens: u32,
     #[serde(rename = "outputTokens")]
     output_tokens: u32,
-    /// Prompt-cache accounting on modelTurn steps (0 when the vendor
-    /// reports none; Anthropic reads/writes are separate from
-    /// inputTokens, OpenAI reads are a subset of it).
+    /// Prompt-cache accounting on modelTurn steps, vendor-normalized:
+    /// the portions of inputTokens served from / newly written to the
+    /// cache (0 when unreported).
     #[serde(rename = "cacheReadTokens", default)]
     cache_read_tokens: u32,
     #[serde(rename = "cacheWriteTokens", default)]

@@ -94,22 +94,26 @@ only the new suffix.
 
 ## Cache accounting
 
-Cache traffic is tracked end to end: `Step.cacheReadTokens` /
-`cacheWriteTokens` on the wire (both adapters parse their vendor's
-usage fields — Anthropic `cache_read_input_tokens` /
-`cache_creation_input_tokens`, which are *separate from*
-`input_tokens`; OpenAI `input_tokens_details.cached_tokens`, a
-*subset* of `input_tokens`; writes unreported there). basic-chat
-persists them per step (`steps.cache_read_tokens` /
+Cache traffic is tracked end to end as `Step.cacheReadTokens` /
+`cacheWriteTokens`, with ONE vendor-normalized meaning (the adapters
+translate): `inputTokens` is the total prompt the model processed,
+cache hits included; `cacheReadTokens` is the portion served from
+cache and `cacheWriteTokens` the portion newly written — so
+`cacheRead + cacheWrite ≤ inputTokens` holds everywhere,
+`inputTokens − cacheRead` is the full-price input on any vendor, and
+`cacheRead / inputTokens` is the turn's hit rate. OpenAI natively
+reports this shape (`input_tokens_details.cached_tokens`; writes
+unreported, so 0); Anthropic reports cache traffic *outside*
+`usage.input_tokens`, so its adapter folds reads+writes back in.
+basic-chat persists both per step (`steps.cache_read_tokens` /
 `cache_write_tokens`) and serves them through the diagnostics step
-APIs, so the per-turn hit rate is directly inspectable.
+APIs.
 
-The enforcer charges cache traffic at roughly billed cost, in
-base-input-token units: writes at full weight, reads at 1/10
-(`sum_step_tokens`). This deliberately over-counts a little on OpenAI
-(cached tokens are already inside `input_tokens` there) — safe
-direction for a spend ceiling — and under-counts Anthropic's 1.25×
-write premium.
+The enforcer charges billed-cost-shaped units with one uniform
+formula (`sum_step_tokens`): `(input − read) + read/10` — uncached
+input and cache writes at full weight, reads at a 1/10 discount.
+Anthropic's 1.25× write premium is deliberately ignored to keep the
+units simple.
 
 ## Verifying against the live APIs
 

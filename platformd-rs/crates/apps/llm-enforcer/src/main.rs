@@ -185,24 +185,23 @@ impl llm_chat_v1::Server for Enforcer {
     }
 }
 
-/// Sum an agent response's step tokens into ledger units. Cache
-/// traffic counts at roughly its billed cost, in base-input-token
-/// units: cache WRITES at full weight (they're brand-new context the
-/// vendor reports separately from input_tokens on Anthropic), cache
-/// READS at 1/10 (both vendors bill cached prefix at a steep
-/// discount). Slightly over-counts on OpenAI — cached tokens there
-/// are a subset of input_tokens, so their /10 is double-counted — but
-/// over-counting is the safe direction for a spend ceiling.
+/// Sum an agent response's step tokens into ledger units. The wire
+/// fields use the inclusive convention (inputTokens covers the whole
+/// prompt; cacheRead/cacheWrite are portions of it), so one formula
+/// charges roughly billed cost on every vendor, in base-input-token
+/// units: uncached input and cache writes at full weight, cache reads
+/// discounted to 1/10 (both vendors bill cached prefix at a steep
+/// discount; Anthropic's 1.25x write premium is deliberately ignored
+/// to keep the units simple).
 fn sum_step_tokens(
     inner: llm_chat_v1::agent_response::Reader<'_>,
 ) -> Result<(u64, u64), capnp::Error> {
     let mut total_in: u64 = 0;
     let mut total_out: u64 = 0;
     for s in inner.get_steps()?.iter() {
-        total_in = total_in
-            .saturating_add(s.get_input_tokens() as u64)
-            .saturating_add(s.get_cache_write_tokens() as u64)
-            .saturating_add(s.get_cache_read_tokens() as u64 / 10);
+        let input = s.get_input_tokens() as u64;
+        let read = (s.get_cache_read_tokens() as u64).min(input);
+        total_in = total_in.saturating_add(input - read).saturating_add(read / 10);
         total_out = total_out.saturating_add(s.get_output_tokens() as u64);
     }
     Ok((total_in, total_out))

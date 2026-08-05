@@ -203,14 +203,17 @@ interface LlmChatV1 extends(Persistent) {
     # UI can show the user what the model saw — a generated image, a
     # photo thumbnail, a fetched PDF.
     blobs        @6 :List(Blob);
-    # Prompt-cache accounting for kind=modelTurn (0 when the vendor
-    # reports none). On Anthropic, `inputTokens` EXCLUDES cached
-    # tokens: cacheReadTokens is the prefix re-read from cache and
-    # cacheWriteTokens the prefix newly written to it. On OpenAI,
-    # cacheReadTokens (usage.input_tokens_details.cached_tokens) is
-    # the cached SUBSET of inputTokens, and cacheWriteTokens is
-    # always 0 (writes aren't reported). Callers doing cost math
-    # weight reads at ~1/10 of base input.
+    # Prompt-cache accounting for kind=modelTurn, NORMALIZED across
+    # vendors by the adapters: `inputTokens` is the TOTAL prompt the
+    # model processed (cache hits included), `cacheReadTokens` the
+    # portion served from cache, `cacheWriteTokens` the portion newly
+    # written to it — so cacheRead + cacheWrite <= inputTokens always,
+    # and (inputTokens - cacheRead) is the full-price input on any
+    # vendor. Adapters translate: Anthropic reports cache traffic
+    # OUTSIDE usage.input_tokens, so its adapter adds reads+writes
+    # back in; OpenAI already reports inclusively (cached_tokens is a
+    # subset; no write figure exists, so 0). Both 0 when the vendor
+    # reports no cache usage.
     cacheReadTokens  @7 :UInt32;
     cacheWriteTokens @8 :UInt32;
   }

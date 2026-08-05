@@ -76,9 +76,10 @@ pub struct StepRow {
     pub input_tokens: i64,
     #[serde(rename = "outputTokens")]
     pub output_tokens: i64,
-    /// Prompt-cache accounting on modelTurn steps: prefix tokens read
-    /// from / written to the vendor's prompt cache (0 when unreported —
-    /// the cache hit rate per turn is the diagnostics use).
+    /// Prompt-cache accounting on modelTurn steps, vendor-normalized:
+    /// the portions of input_tokens served from / newly written to the
+    /// prompt cache (0 when unreported). cacheRead/inputTokens is the
+    /// turn's cache hit rate — the diagnostics use.
     #[serde(rename = "cacheReadTokens")]
     pub cache_read_tokens: i64,
     #[serde(rename = "cacheWriteTokens")]

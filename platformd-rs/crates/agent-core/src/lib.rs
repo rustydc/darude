@@ -306,10 +306,11 @@ pub struct ModelTurn {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u32,
     pub output_tokens: u32,
-    /// Prompt-cache accounting, when the vendor reports it. Anthropic:
-    /// cache_read/cache_creation input tokens (both EXCLUDED from
-    /// `input_tokens`). OpenAI: cached_tokens (a SUBSET of
-    /// `input_tokens`); writes aren't reported, so 0.
+    /// Prompt-cache accounting, normalized by the adapters to the
+    /// inclusive convention: `input_tokens` is the whole prompt
+    /// processed, and these are the portions of it served from /
+    /// newly written to the vendor's cache (each 0 when unreported;
+    /// read + write <= input always).
     pub cache_read_tokens: u32,
     pub cache_write_tokens: u32,
     pub vendor: Option<Value>,
