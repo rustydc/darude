@@ -3171,10 +3171,19 @@ async fn route_api_egress_route_clear(
     }
 }
 
-/// Ask the supervisor to (re)start an instance so its launch-time wiring —
-/// here, the egress data plane — is rebuilt. Best-effort.
+/// Ask the supervisor to restart an instance so its launch-time wiring —
+/// here, the egress data plane — is rebuilt. A bare `StartInstance` is a
+/// no-op on a running grain (`start_instance` returns early on
+/// Ready/Starting), so we must STOP then START. The command loop awaits
+/// `StopInstance` inline before processing the next command, so the two
+/// sends sequence correctly: the grain is fully signalled down before the
+/// relaunch. Best-effort (the grain re-reads the route at its next
+/// launch regardless).
 fn restart_instance(state: &AppState, instance_id: &str) {
     if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StopInstance(
+            instance_id.to_string(),
+        ));
         let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(
             instance_id.to_string(),
         ));
