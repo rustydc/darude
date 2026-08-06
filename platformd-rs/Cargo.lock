@@ -1285,6 +1285,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rand 0.8.6",
+ "regex",
  "russh",
  "russh-sftp",
  "serde",

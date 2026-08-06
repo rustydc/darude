@@ -30,11 +30,12 @@ use anyhow::Result;
 use capnp::capability::FromClientHook;
 use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::watch::WatchSet;
 use darude_runtime::workspace_v1;
 use std::rc::Rc;
 
 use crate::ssh::RemoteManager;
-use crate::workspace::WorkspaceV1Impl;
+use crate::workspace::{exit_hit, Watches, WorkspaceV1Impl, WatchScope, WATCH_POLL_INTERVAL};
 
 /// The grain instance id, used to tag the enrolled public key
 /// (`darude:<instance>`) so a host admin can identify this grant. Falls
@@ -67,19 +68,47 @@ fn main() -> Result<()> {
 
         let proxy = connect::proxy_from_env();
         let mgr = RemoteManager::new(dir.clone(), proxy);
+        // Re-adopt detached processes launched before a restart, so a
+        // long remote job survives grain hibernation (their pollers
+        // re-check the real host state on the next connection).
+        mgr.reload_detached();
+
+        // Durable exit-notification registry (Process.watch): persisted
+        // rows reload cap-less and are re-armed via Self.restore at each
+        // handshake. The poller probes process state; an unknown id
+        // (a proc gone since a restart) fires once as `lost`.
+        let watches: Watches =
+            WatchSet::load("workspace.exited", darude_runtime::watch::default_run_dir());
+        {
+            let mgr_w = mgr.clone();
+            tokio::task::spawn_local(watches.clone().poll_loop(
+                WATCH_POLL_INTERVAL,
+                move |scope: WatchScope, _cursor| {
+                    let mgr = mgr_w.clone();
+                    async move { Ok(exit_hit(&scope, mgr.state(&scope.process_id))) }
+                },
+            ));
+        }
 
         // workspace.v1 on the session socket. observe = read-only
-        // (list/info/attach/output, readFile/readLines, search/glob);
-        // control gates launch/exec/writeFile/write/signal/resize —
-        // `owner` implies control (the shell console dispatches an owner's
-        // calls under it).
+        // (list/info/attach/output, readFile/readLines, search/glob,
+        // searchOutput, watch); control gates launch/exec/writeFile/write/
+        // signal/resize — `owner` implies control (the shell console
+        // dispatches an owner's calls under it).
         let mgr_f = mgr.clone();
-        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |ctx: SessionContext| {
+        let watches_f = watches.clone();
+        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |mut ctx: SessionContext| {
             let mgr = mgr_f.clone();
+            let watches = watches_f.clone();
             let principal = ctx.principal.username.clone();
             let allow_control = rights::allows(&ctx.rights, "control");
             Box::pin(async move {
-                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control);
+                // Re-arm persisted watches via Self.restore (the pull-first
+                // re-arm; docs/self-discovery.md).
+                if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
+                    watches.rearm_from_self(&sc).await;
+                }
+                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control, watches);
                 let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
                 Ok(SessionProvides::new().add("workspace.v1", cap.into_client_hook()))
             })

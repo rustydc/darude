@@ -48,6 +48,10 @@ rights: [observe, control]
 api: workspace.v1
 
 requires:
+  # The reflective self-discovery handle: the durable exit-watch
+  # (Process.watch) re-derives its saved-token Triggers via Self.restore
+  # at each handshake (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
   # The one way out of the empty netns is the platform's forward proxy.
   # `egress: true` means any public host (the target is user-configured,
   # unknown at package time — the ha-bridge shape). Prompt mode is the

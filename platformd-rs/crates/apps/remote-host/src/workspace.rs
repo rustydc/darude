@@ -22,16 +22,17 @@
 // with an exec fallback for appliance sshds.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use capnp::capability::Promise;
+use capnp::capability::{FromClientHook, Promise};
 use capnp::Error;
 use capnp_rpc::pry;
-use darude_runtime::byte_writer;
-use darude_runtime::text_writer;
-use darude_runtime::workspace_v1;
+use darude_runtime::watch::{now_millis, Hit, WatchSet};
+use darude_runtime::{byte_writer, text_writer, workspace_v1};
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::ssh::{LaunchSpec, OutputStream, ProcInfo, RemoteManager};
+use crate::ssh::{LaunchSpec, OutputStream, ProcInfo, ProcState, RemoteManager};
 
 /// exec()'s default wait bound when the caller passes timeoutMs = 0.
 const EXEC_DEFAULT_TIMEOUT_MS: u32 = 300_000;
@@ -50,6 +51,63 @@ const SEARCH_DEFAULT_MAX: usize = 200;
 const SEARCH_MAX_MAX: usize = 1000;
 const GLOB_DEFAULT_MAX: usize = 1000;
 const GLOB_MAX_MAX: usize = 10_000;
+/// searchOutput scan bounds: how much output we page in to scan, the
+/// result ceiling, and the per-match context cap.
+const SEARCH_OUTPUT_SCAN_CAP: usize = 32 * 1024 * 1024;
+const SEARCH_OUTPUT_DEFAULT_MAX: usize = 200;
+const SEARCH_OUTPUT_MAX_MAX: usize = 1000;
+const SEARCH_OUTPUT_CONTEXT_MAX: usize = 20;
+/// How often attach() re-pages a detached process's host logfile (there
+/// is no live broadcast for a detached proc — its output lives on the
+/// host, so streaming is a poll of read_output).
+const DETACHED_ATTACH_POLL: Duration = Duration::from_millis(1000);
+const DETACHED_ATTACH_CHUNK: usize = 256 * 1024;
+
+/// Durable exit-notification registry (darude_runtime::watch): the shared
+/// WatchSet owns persistence, handshake re-arm, and the poll-and-fire
+/// loop. A watch here is one-shot ("this process exited").
+pub type Watches = WatchSet<WatchScope>;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WatchScope {
+    #[serde(default)]
+    pub process_id: String,
+    #[serde(default)]
+    pub notified: bool,
+}
+
+/// How often the durable-watch poller re-reads process state while awake.
+pub const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The one-shot exit probe, pure so it's unit-tested: Running → wait;
+/// Exited → fire once with {processId, exitCode, signal}; Unknown → the
+/// grain restarted and the process wasn't re-adopted (its detached row
+/// was pruned or it was a live proc), so it's gone: fire once with
+/// exitCode -1, lost = "true". Every fire flips `notified`, silencing
+/// later polls.
+pub fn exit_hit(scope: &WatchScope, state: ProcState) -> Option<Hit<WatchScope>> {
+    if scope.notified {
+        return None;
+    }
+    let (code, signal, lost) = match state {
+        ProcState::Running => return None,
+        ProcState::Exited(e) => (e.code, e.signal, false),
+        ProcState::Unknown => (-1, 0, true),
+    };
+    let mut hit = Hit {
+        next_cursor: now_millis(),
+        scope: Some(WatchScope { process_id: scope.process_id.clone(), notified: true }),
+        extras: vec![
+            ("processId".to_string(), scope.process_id.clone()),
+            ("exitCode".to_string(), code.to_string()),
+            ("signal".to_string(), signal.to_string()),
+        ],
+    };
+    if lost {
+        hit = hit.with_extra("lost", "true");
+    }
+    Some(hit)
+}
 
 /// workspace.v1 root over an SSH host. One per session, stamping the
 /// session principal onto every launch; `allow_control` gates mutation.
@@ -57,11 +115,17 @@ pub struct WorkspaceV1Impl {
     mgr: Arc<RemoteManager>,
     principal: String,
     allow_control: bool,
+    watches: Watches,
 }
 
 impl WorkspaceV1Impl {
-    pub fn new(mgr: Arc<RemoteManager>, principal: String, allow_control: bool) -> Self {
-        Self { mgr, principal, allow_control }
+    pub fn new(
+        mgr: Arc<RemoteManager>,
+        principal: String,
+        allow_control: bool,
+        watches: Watches,
+    ) -> Self {
+        Self { mgr, principal, allow_control, watches }
     }
 }
 
@@ -104,10 +168,19 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let spec = pry!(parse_launch(pry!(pry!(params.get()).get_req()), &self.principal));
         let mgr = self.mgr.clone();
         let allow_control = self.allow_control;
+        let watches = self.watches.clone();
         Promise::from_future(async move {
-            let id = mgr.launch(spec).await.map_err(|e| Error::failed(e.to_string()))?;
+            // Interactive (pty) launches stay on a live channel; batch
+            // (non-pty) launches go detached (setsid + host logfile) so
+            // they survive disconnects and grain hibernation.
+            let id = if spec.pty {
+                mgr.launch(spec).await
+            } else {
+                mgr.launch_detached(spec).await
+            }
+            .map_err(|e| Error::failed(e.to_string()))?;
             let client: workspace_v1::process::Client =
-                capnp_rpc::new_client(ProcessImpl { mgr, id, allow_control });
+                capnp_rpc::new_client(ProcessImpl { mgr, id, allow_control, watches });
             results.get().set_process(client);
             Ok(())
         })
@@ -129,7 +202,10 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         };
         let mgr = self.mgr.clone();
         let allow_control = self.allow_control;
+        let watches = self.watches.clone();
         Promise::from_future(async move {
+            // exec() is run-to-completion, so it stays on a live channel
+            // (low latency; if you're awaiting it you're connected).
             let id = mgr.launch(spec).await.map_err(|e| Error::failed(e.to_string()))?;
             let waited = tokio::time::timeout(
                 std::time::Duration::from_millis(timeout_ms as u64),
@@ -155,10 +231,12 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                     .await;
                 }
             }
-            let total = mgr.read_output(&id, 0, 0).map(|s| s.total).unwrap_or(0);
+            let total = mgr.read_output(&id, 0, 0).await.map(|s| s.total).unwrap_or(0);
             let start = total.saturating_sub(EXEC_BLOB_BYTES as u64);
-            let slice =
-                mgr.read_output(&id, start, EXEC_BLOB_BYTES).map_err(|e| Error::failed(e.to_string()))?;
+            let slice = mgr
+                .read_output(&id, start, EXEC_BLOB_BYTES)
+                .await
+                .map_err(|e| Error::failed(e.to_string()))?;
             let text = String::from_utf8_lossy(&slice.data);
             let mut r = results.get();
             r.set_timed_out(timed_out);
@@ -175,7 +253,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                 b.set_data(text.as_bytes());
             }
             let client: workspace_v1::process::Client =
-                capnp_rpc::new_client(ProcessImpl { mgr, id, allow_control });
+                capnp_rpc::new_client(ProcessImpl { mgr, id, allow_control, watches });
             r.set_process(client);
             Ok(())
         })
@@ -194,6 +272,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             mgr: self.mgr.clone(),
             id,
             allow_control: self.allow_control,
+            watches: self.watches.clone(),
         });
         results.get().set_process(client);
         Promise::ok(())
@@ -381,6 +460,8 @@ pub struct ProcessImpl {
     mgr: Arc<RemoteManager>,
     id: String,
     allow_control: bool,
+    /// Shared durable-subscription registry, for watch().
+    watches: Watches,
 }
 
 impl workspace_v1::process::Server for ProcessImpl {
@@ -404,11 +485,15 @@ impl workspace_v1::process::Server for ProcessImpl {
         _results: workspace_v1::process::AttachResults,
     ) -> Promise<(), Error> {
         let sink = pry!(pry!(params.get()).get_out());
-        let stream = match self.mgr.subscribe(&self.id) {
-            Some(s) => s,
-            None => return Promise::err(Error::failed(format!("no such process: {}", self.id))),
-        };
-        tokio::task::spawn_local(forward_text(sink, stream));
+        // Live procs stream from the local broadcast; detached procs have
+        // no broadcast (output lives on the host), so poll the logfile.
+        if let Some(stream) = self.mgr.subscribe(&self.id) {
+            tokio::task::spawn_local(forward_text(sink, stream));
+        } else if self.mgr.info(&self.id).is_some() {
+            tokio::task::spawn_local(poll_forward_text(sink, self.mgr.clone(), self.id.clone()));
+        } else {
+            return Promise::err(Error::failed(format!("no such process: {}", self.id)));
+        }
         Promise::ok(())
     }
 
@@ -418,11 +503,13 @@ impl workspace_v1::process::Server for ProcessImpl {
         _results: workspace_v1::process::AttachRawResults,
     ) -> Promise<(), Error> {
         let sink = pry!(pry!(params.get()).get_out());
-        let stream = match self.mgr.subscribe(&self.id) {
-            Some(s) => s,
-            None => return Promise::err(Error::failed(format!("no such process: {}", self.id))),
-        };
-        tokio::task::spawn_local(forward_raw(sink, stream));
+        if let Some(stream) = self.mgr.subscribe(&self.id) {
+            tokio::task::spawn_local(forward_raw(sink, stream));
+        } else if self.mgr.info(&self.id).is_some() {
+            tokio::task::spawn_local(poll_forward_raw(sink, self.mgr.clone(), self.id.clone()));
+        } else {
+            return Promise::err(Error::failed(format!("no such process: {}", self.id)));
+        }
         Promise::ok(())
     }
 
@@ -437,16 +524,17 @@ impl workspace_v1::process::Server for ProcessImpl {
             0 => OUTPUT_DEFAULT_LIMIT,
             l => (l as usize).min(OUTPUT_MAX_LIMIT),
         };
-        let slice = match self.mgr.read_output(&self.id, offset, limit) {
-            Ok(s) => s,
-            Err(e) => return Promise::err(Error::failed(e.to_string())),
-        };
-        let mut r = results.get();
-        r.set_data(&slice.data);
-        r.set_total_bytes(slice.total);
-        r.set_running(slice.running);
-        r.set_spool_truncated(slice.truncated);
-        Promise::ok(())
+        let mgr = self.mgr.clone();
+        let id = self.id.clone();
+        Promise::from_future(async move {
+            let slice = mgr.read_output(&id, offset, limit).await.map_err(|e| Error::failed(e.to_string()))?;
+            let mut r = results.get();
+            r.set_data(&slice.data);
+            r.set_total_bytes(slice.total);
+            r.set_running(slice.running);
+            r.set_spool_truncated(slice.truncated);
+            Ok(())
+        })
     }
 
     fn write(
@@ -513,8 +601,113 @@ impl workspace_v1::process::Server for ProcessImpl {
             Ok(())
         })
     }
-    // watch() and search_output() intentionally fall through to the
-    // generated "not implemented" defaults in v1 (docs/remote-host.md).
+
+    fn search_output(
+        &mut self,
+        params: workspace_v1::process::SearchOutputParams,
+        mut results: workspace_v1::process::SearchOutputResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like output(): searching what a holder could
+        // already page is a read.
+        let p = pry!(params.get());
+        let pattern = pry!(pry!(p.get_pattern()).to_str()).to_string();
+        if pattern.is_empty() {
+            return Promise::err(Error::failed("searchOutput: pattern is required".into()));
+        }
+        let spec = ScanSpec {
+            pattern,
+            max_results: match p.get_max_results() {
+                0 => SEARCH_OUTPUT_DEFAULT_MAX,
+                m => (m as usize).min(SEARCH_OUTPUT_MAX_MAX),
+            },
+            case_insensitive: p.get_case_insensitive(),
+            fixed_string: p.get_fixed_string(),
+            context_before: (p.get_context_before() as usize).min(SEARCH_OUTPUT_CONTEXT_MAX),
+            context_after: (p.get_context_after() as usize).min(SEARCH_OUTPUT_CONTEXT_MAX),
+        };
+        let mgr = self.mgr.clone();
+        let id = self.id.clone();
+        Promise::from_future(async move {
+            // Page in the output (bounded) and scan it in-grain — uniform
+            // for live (local spool) and detached (host logfile), since
+            // both go through read_output.
+            let slice = mgr
+                .read_output(&id, 0, SEARCH_OUTPUT_SCAN_CAP)
+                .await
+                .map_err(|e| Error::failed(e.to_string()))?;
+            let scanned_all = slice.data.len() as u64 >= slice.total;
+            let (matches, hit_cap) =
+                scan_output(&slice.data, &spec).map_err(|e| Error::failed(format!("searchOutput: {e}")))?;
+            let mut r = results.get();
+            r.set_truncated(hit_cap);
+            r.set_total_bytes(slice.total);
+            r.set_running(slice.running);
+            // Report the spool as truncated if it overflowed OR we only
+            // scanned the head (the scan cap): either way there's output
+            // the scan didn't cover.
+            r.set_spool_truncated(slice.truncated || !scanned_all);
+            let mut list = r.init_matches(matches.len() as u32);
+            for (i, m) in matches.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_line(m.line);
+                b.set_byte_offset(m.byte_offset);
+                b.set_text(&m.text);
+                fill_text_list(b.reborrow().init_before(m.before.len() as u32), &m.before);
+                fill_text_list(b.init_after(m.after.len() as u32), &m.after);
+            }
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        params: workspace_v1::process::WatchParams,
+        mut results: workspace_v1::process::WatchResults,
+    ) -> Promise<(), Error> {
+        // Read-side like info/wait: no allow_control gate — an
+        // observe-only holder (the monitor) may watch for exits.
+        let notify_hook = pry!((|| {
+            Ok::<_, Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .into_client_hook(),
+            )
+        })());
+        let watches = self.watches.clone();
+        let scope = WatchScope { process_id: self.id.clone(), notified: false };
+        Promise::from_future(async move {
+            let tok = watches.register(notify_hook, scope, now_millis()).await?;
+            let watch_cap: workspace_v1::process::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token: tok, watches });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `Process.watch()`: `stop()` forgets the
+/// saved Trigger and drops the grain's watch row. Idempotent.
+pub struct WatchImpl {
+    token: String,
+    watches: Watches,
+}
+
+impl workspace_v1::process::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: workspace_v1::process::watch::StopParams,
+        _results: workspace_v1::process::watch::StopResults,
+    ) -> Promise<(), Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
 }
 
 // --- pure helpers (unit-tested) ------------------------------------------
@@ -752,6 +945,139 @@ async fn forward_raw(sink: byte_writer::Client, mut stream: OutputStream) {
     }
 }
 
+/// attach() for a DETACHED process: there is no live broadcast (output
+/// lives on the host logfile), so page read_output forward, streaming new
+/// bytes to the sink until the process exits and the log is drained. A
+/// ~1s poll — laggier than a live channel, fine for the long jobs
+/// detached mode is for.
+async fn poll_forward_text(sink: text_writer::Client, mgr: Arc<RemoteManager>, id: String) {
+    let mut off: u64 = 0;
+    loop {
+        let slice = match mgr.read_output(&id, off, DETACHED_ATTACH_CHUNK).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if !slice.data.is_empty() {
+            let s = String::from_utf8_lossy(&slice.data);
+            let mut r = sink.append_request();
+            r.get().set_text(s.as_ref());
+            if r.send().promise.await.is_err() {
+                return;
+            }
+            off += slice.data.len() as u64;
+        }
+        if !slice.running && off >= slice.total {
+            return;
+        }
+        tokio::time::sleep(DETACHED_ATTACH_POLL).await;
+    }
+}
+
+/// Byte-exact sibling of poll_forward_text.
+async fn poll_forward_raw(sink: byte_writer::Client, mgr: Arc<RemoteManager>, id: String) {
+    let mut off: u64 = 0;
+    loop {
+        let slice = match mgr.read_output(&id, off, DETACHED_ATTACH_CHUNK).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if !slice.data.is_empty() {
+            let mut r = sink.write_request();
+            r.get().set_data(&slice.data);
+            if r.send().promise.await.is_err() {
+                return;
+            }
+            off += slice.data.len() as u64;
+        }
+        if !slice.running && off >= slice.total {
+            return;
+        }
+        tokio::time::sleep(DETACHED_ATTACH_POLL).await;
+    }
+}
+
+/// A searchOutput request, parsed.
+struct ScanSpec {
+    pattern: String,
+    max_results: usize,
+    case_insensitive: bool,
+    fixed_string: bool,
+    context_before: usize,
+    context_after: usize,
+}
+
+/// One searchOutput match: 1-based line, its byte offset in the scanned
+/// output, the (clipped) line text, and neighboring context.
+struct OutMatch {
+    line: u64,
+    byte_offset: u64,
+    text: String,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+/// Per-line clip so one enormous line can't blow up a match/context.
+const SCAN_LINE_CLIP: usize = 4096;
+
+/// Scan output bytes for `spec.pattern`, returning matches with real byte
+/// offsets (into `data`) plus context. Pure so it's unit-tested. The
+/// second tuple element is whether the result ceiling cut the scan short.
+fn scan_output(data: &[u8], spec: &ScanSpec) -> Result<(Vec<OutMatch>, bool), String> {
+    let pat = if spec.fixed_string { regex::escape(&spec.pattern) } else { spec.pattern.clone() };
+    let re = regex::RegexBuilder::new(&pat)
+        .case_insensitive(spec.case_insensitive)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // Line starts as byte offsets into `data` (a trailing '\n' does NOT
+    // create an empty final line).
+    let mut starts: Vec<usize> = vec![0];
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' && i + 1 < data.len() {
+            starts.push(i + 1);
+        }
+    }
+    // Decoded, terminator-stripped, clipped line texts.
+    let line_texts: Vec<String> = (0..starts.len())
+        .map(|k| {
+            let end = if k + 1 < starts.len() { starts[k + 1] } else { data.len() };
+            let raw = &data[starts[k]..end];
+            let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+            String::from_utf8_lossy(raw).chars().take(SCAN_LINE_CLIP).collect()
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut hit_cap = false;
+    for (k, text) in line_texts.iter().enumerate() {
+        if !re.is_match(text) {
+            continue;
+        }
+        if out.len() >= spec.max_results {
+            hit_cap = true;
+            break;
+        }
+        let before: Vec<String> =
+            (k.saturating_sub(spec.context_before)..k).map(|j| line_texts[j].clone()).collect();
+        let after_end = (k + 1 + spec.context_after).min(line_texts.len());
+        let after: Vec<String> = (k + 1..after_end).map(|j| line_texts[j].clone()).collect();
+        out.push(OutMatch {
+            line: (k + 1) as u64,
+            byte_offset: starts[k] as u64,
+            text: text.clone(),
+            before,
+            after,
+        });
+    }
+    Ok((out, hit_cap))
+}
+
+fn fill_text_list(mut b: capnp::text_list::Builder, items: &[String]) {
+    for (i, s) in items.iter().enumerate() {
+        b.set(i as u32, s.as_str());
+    }
+}
+
 fn fill_info(mut b: workspace_v1::process_info::Builder, info: &ProcInfo) {
     b.set_id(info.id.as_str());
     b.set_pid(info.pid);
@@ -829,6 +1155,49 @@ mod tests {
         assert!(cmd.contains("-i "), "case-insensitive flag: {cmd}");
         assert!(cmd.contains("'TODO'"), "quoted pattern: {cmd}");
         assert!(cmd.contains("head -n 50"), "byte bound: {cmd}");
+    }
+
+    #[test]
+    fn scan_output_finds_matches_with_offsets_and_context() {
+        let data = b"start\nERROR: boom\nmid\nerror two\nend\n";
+        let spec = ScanSpec {
+            pattern: "error".into(),
+            max_results: 200,
+            case_insensitive: true,
+            fixed_string: false,
+            context_before: 1,
+            context_after: 1,
+        };
+        let (m, hit_cap) = scan_output(data, &spec).unwrap();
+        assert!(!hit_cap);
+        assert_eq!(m.len(), 2);
+        // First match: line 2, byte offset just past "start\n" (6).
+        assert_eq!(m[0].line, 2);
+        assert_eq!(m[0].byte_offset, 6);
+        assert_eq!(m[0].text, "ERROR: boom");
+        assert_eq!(m[0].before, vec!["start".to_string()]);
+        assert_eq!(m[0].after, vec!["mid".to_string()]);
+        // Second match: line 4.
+        assert_eq!(m[1].line, 4);
+        assert_eq!(m[1].text, "error two");
+    }
+
+    #[test]
+    fn scan_output_fixed_string_and_cap() {
+        let data = b"a.b\naxb\na.b\n";
+        // Fixed-string: the '.' is literal, so "axb" must NOT match.
+        let spec = ScanSpec {
+            pattern: "a.b".into(),
+            max_results: 1,
+            case_insensitive: false,
+            fixed_string: true,
+            context_before: 0,
+            context_after: 0,
+        };
+        let (m, hit_cap) = scan_output(data, &spec).unwrap();
+        assert_eq!(m.len(), 1, "capped at 1");
+        assert!(hit_cap, "there was a second match past the cap");
+        assert_eq!(m[0].line, 1);
     }
 
     #[test]

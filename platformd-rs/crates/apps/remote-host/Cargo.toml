@@ -47,3 +47,7 @@ russh-sftp = "2"
 # Keypair minting (ed25519, generated in-grain) uses rand's OsRng, which
 # implements the rand_core 0.6 traits russh's ssh-key fork wants.
 rand.workspace = true
+# searchOutput scans a process's output for a pattern (workspace.v1's
+# spool regex) in-grain, over bytes paged from the local spool or the
+# remote logfile.
+regex = "1"

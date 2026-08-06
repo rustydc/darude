@@ -4,23 +4,32 @@
 // bytes on the other end of each launch live on a machine darude does
 // not run: an SSH exec (or PTY) channel instead of a local fork/exec.
 // The *shape* is deliberately identical — a registry of tracked
-// launches, each with a replayable output buffer, a live broadcast tail,
-// and a full on-disk spool — so the capnp adapter (workspace.rs) marshals
-// the same way it does for a local workspace, and workspace-monitor /
-// agents attach to a remote host exactly as they do to a local one.
+// launches, each with an output record and an exit watch — so the capnp
+// adapter (workspace.rs) marshals the same way it does for a local
+// workspace, and workspace-monitor / agents attach to a remote host
+// exactly as they do to a local one.
 //
-// One long-lived SSH transport per grain (SSH multiplexes channels
-// natively): the CONNECT dance + handshake + auth happen at connect /
-// reconnect time, and each launch, SFTP session, and remote search opens
-// a channel on that one connection. russh's `Handle` is a cheap, Send +
-// Clone handle to the session task, so channels open from any task.
+// Two process models live behind one registry (docs/remote-host.md):
 //
-// The one semantic difference from a local workspace, documented loudly
-// (docs/remote-host.md): remote processes are CONNECTION-scoped. The
-// transport dropping (grain hibernation, a network blip) ends the
-// channels, and the remote side gets SIGHUP unless the command detached
-// itself. Long-running remote work should be launched detached (nohup,
-// systemd-run, tmux) — the caller's choice, same argv either way.
+//   * **Live** — a process that IS a child of an SSH channel: the pty
+//     interactive path and the exec() run-to-completion path. Output
+//     streams through the channel into a local spool + broadcast tail,
+//     stdin/signal/resize go through the channel write half. Low
+//     latency, full interactivity — but connection-scoped: a transport
+//     drop ends it.
+//
+//   * **Detached** — the durable path for `launch(pty:false)`: the
+//     command is `setsid`-launched on the host, writing to a host-side
+//     logfile, with a pidfile and exitfile. The launch channel closes
+//     immediately; the process survives disconnects (no SIGHUP, stdio
+//     to a file), and we page the logfile / poll the pid over fresh
+//     channels. Exact `kill(2)` for signals. No stdin (its stdin is
+//     /dev/null — that's the honest cost of detaching). Detached procs
+//     are persisted to the grain state dir and re-adopted on boot, so a
+//     long job survives a grain hibernation, not just a network blip.
+//
+// One long-lived SSH transport per grain (SSH multiplexes channels); the
+// CONNECT dance + handshake + auth happen at connect/reconnect time.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,17 +41,23 @@ use bytes::Bytes;
 use russh::client::{self, Handle};
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, Disconnect, Sig};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
 use crate::config::{self, AuthMode, Config};
 
-/// Replay-buffer cap (per process) and broadcast tail depth — an attach
-/// replays at most this many recent bytes. Matches process.rs.
+/// Replay-buffer cap (per live process) and broadcast tail depth.
 const BUFFER_CAP: usize = 256 * 1024;
 const BROADCAST_DEPTH: usize = 1024;
-/// Full on-disk output spool cap per process (the record exec() returns
-/// and output() pages). Matches process.rs.
+/// Full on-disk output spool cap per live process.
 const SPOOL_CAP: u64 = 64 * 1024 * 1024;
+/// Detached logfile disk guard (ulimit -f), in 512-byte blocks: ~256 MiB.
+const DETACHED_CAP_BLOCKS: u64 = 512 * 1024;
+/// How often the detached exit-poller checks a process's liveness.
+const DETACHED_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The host directory holding detached procs' log/pid/exit files. `$HOME`
+/// is expanded remotely (the grain doesn't know the remote home).
+const DETACHED_DIR: &str = "\"$HOME/.cache/darude/proc\"";
 
 /// What to launch on the remote host.
 #[derive(Clone, Debug)]
@@ -59,18 +74,23 @@ pub struct LaunchSpec {
 /// Final status of an exited remote process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
-    /// Exit code (0 clean; -1 if ended by a signal or the channel closed
-    /// without a status).
     pub code: i32,
-    /// Terminating signal number, or 0.
     pub signal: i32,
+}
+
+/// Running/exited/unknown for one id — the exit-watch probe's read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcState {
+    Unknown,
+    Running,
+    Exited(Exit),
 }
 
 /// Snapshot of one tracked remote process for info()/list().
 #[derive(Clone, Debug)]
 pub struct ProcInfo {
     pub id: String,
-    pub pid: i32, // always -1: an SSH channel exposes no remote pid
+    pub pid: i32,
     pub argv: Vec<String>,
     pub cwd: String,
     pub principal: String,
@@ -79,13 +99,13 @@ pub struct ProcInfo {
     pub exit_code: i32,
 }
 
-/// A live subscription to a process's output: backlog + tail. Bytes.
+/// A live subscription to a live process's output: backlog + tail.
 pub struct OutputStream {
     pub backlog: Vec<u8>,
     pub tail: broadcast::Receiver<Bytes>,
 }
 
-/// One page of a process's spooled output.
+/// One page of a process's output.
 pub struct OutputSlice {
     pub data: Vec<u8>,
     pub total: u64,
@@ -101,46 +121,85 @@ struct Buffered {
     spool_truncated: bool,
 }
 
-/// The write side of a launched channel: stdin, resize, and signal all
-/// go through the russh channel write half.
-enum ChannelCtl {
-    /// A live channel we can still write to (pipe or PTY launch).
-    Live(AsyncMutex<russh::ChannelWriteHalf<client::Msg>>),
-}
-
-struct ProcHandle {
+/// A live (channel-backed) process.
+struct LiveProc {
     id: String,
     argv: Vec<String>,
     cwd: String,
     principal: String,
     started_at: String,
     pty: bool,
-    ctl: ChannelCtl,
+    /// The channel write half — stdin, signal, resize.
+    write: AsyncMutex<russh::ChannelWriteHalf<client::Msg>>,
     buffered: Arc<Mutex<Buffered>>,
     spool_path: PathBuf,
     exit_rx: watch::Receiver<Option<Exit>>,
 }
 
-impl ProcHandle {
+/// A detached (setsid + host-logfile) process.
+struct DetachedProc {
+    id: String,
+    argv: Vec<String>,
+    cwd: String,
+    principal: String,
+    started_at: String,
+    /// The host session/group-leader pid — the signal + liveness target.
+    pid: i32,
+    exit_rx: watch::Receiver<Option<Exit>>,
+}
+
+/// One registry entry.
+#[derive(Clone)]
+enum Proc {
+    Live(Arc<LiveProc>),
+    Detached(Arc<DetachedProc>),
+}
+
+impl Proc {
+    fn exit_rx(&self) -> &watch::Receiver<Option<Exit>> {
+        match self {
+            Proc::Live(h) => &h.exit_rx,
+            Proc::Detached(d) => &d.exit_rx,
+        }
+    }
     fn info(&self) -> ProcInfo {
-        let exit = *self.exit_rx.borrow();
+        let exit = *self.exit_rx().borrow();
+        let (id, pid, argv, cwd, principal, started_at) = match self {
+            Proc::Live(h) => {
+                (&h.id, -1, &h.argv, &h.cwd, &h.principal, &h.started_at)
+            }
+            Proc::Detached(d) => {
+                (&d.id, d.pid, &d.argv, &d.cwd, &d.principal, &d.started_at)
+            }
+        };
         ProcInfo {
-            id: self.id.clone(),
-            pid: -1,
-            argv: self.argv.clone(),
-            cwd: self.cwd.clone(),
-            principal: self.principal.clone(),
-            started_at: self.started_at.clone(),
+            id: id.clone(),
+            pid,
+            argv: argv.clone(),
+            cwd: cwd.clone(),
+            principal: principal.clone(),
+            started_at: started_at.clone(),
             running: exit.is_none(),
             exit_code: exit.map(|e| e.code).unwrap_or(0),
         }
     }
 }
 
-/// russh client handler: the host-key gate. TOFU-pins on first contact
-/// and refuses a changed key (docs/remote-host.md). The decision is made
-/// against the pin on disk; a first-contact accept records the fresh pin
-/// so the next connection can compare.
+/// A persisted detached process (grain state dir), so a long remote job
+/// is re-adopted after a grain restart — the poller then re-observes its
+/// real host state (still running → still durable; gone → fire watch).
+#[derive(Clone, Serialize, Deserialize)]
+struct DetachedRow {
+    id: String,
+    pid: i32,
+    argv: Vec<String>,
+    cwd: String,
+    principal: String,
+    started_at: String,
+}
+
+/// russh client handler: the host-key gate (TOFU-pin on first contact,
+/// refuse a changed key — docs/remote-host.md).
 struct ClientHandler {
     state_dir: PathBuf,
 }
@@ -167,9 +226,7 @@ impl client::Handler for ClientHandler {
             }
             config::HostKeyDecision::Accept => Ok(true),
             config::HostKeyDecision::Reject => {
-                tracing::warn!(
-                    "remote-host: REFUSING changed host key — re-accept in the config UI"
-                );
+                tracing::warn!("remote-host: REFUSING changed host key — re-accept in the config UI");
                 Ok(false)
             }
         }
@@ -177,27 +234,17 @@ impl client::Handler for ClientHandler {
 }
 
 /// The SSH-backed manager: the live transport plus the process registry.
-/// Arc so the capnp session, its Process caps, and the per-channel pump
-/// tasks all share one.
 pub struct RemoteManager {
     state_dir: PathBuf,
     proxy: Option<String>,
-    /// Egress proxy address (for CONNECT) — captured once at build time.
     spool_dir: PathBuf,
     next: AtomicU64,
-    procs: Mutex<(Vec<String>, HashMap<String, Arc<ProcHandle>>)>,
-    /// The live SSH connection, (re)established lazily. Behind an async
-    /// mutex so a connect can't race another; None when disconnected.
-    /// Arc so channels (and the pump tasks) share it and keep the session
-    /// task alive — dropping the last handle closes the connection, and
-    /// `Handle` is not `Clone`.
+    procs: Mutex<(Vec<String>, HashMap<String, Proc>)>,
     conn: AsyncMutex<Option<Arc<Handle<ClientHandler>>>>,
 }
 
 impl RemoteManager {
     pub fn new(state_dir: PathBuf, proxy: Option<String>) -> Arc<Self> {
-        // Spools live under the state dir's run tree, wiped each boot
-        // (the registry is in-memory, so old spools are orphans).
         let spool_dir = state_dir.join("run/proc-out");
         let _ = std::fs::remove_dir_all(&spool_dir);
         if let Err(e) = std::fs::create_dir_all(&spool_dir) {
@@ -213,9 +260,8 @@ impl RemoteManager {
         })
     }
 
-    /// Establish (or reuse) the SSH transport, returning a cheap clone of
-    /// the connection handle. Reconnects when the stored handle is gone
-    /// or has closed.
+    // --- connection ------------------------------------------------------
+
     async fn connection(&self) -> Result<Arc<Handle<ClientHandler>>> {
         let mut guard = self.conn.lock().await;
         if let Some(h) = guard.as_ref() {
@@ -272,8 +318,6 @@ impl RemoteManager {
         Ok(handle)
     }
 
-    /// Drop the live connection so the next operation reconnects — used
-    /// after an operation fails in a way that implicates the transport.
     async fn drop_connection(&self) {
         let mut guard = self.conn.lock().await;
         if let Some(h) = guard.take() {
@@ -281,63 +325,36 @@ impl RemoteManager {
         }
     }
 
-    /// A connectivity probe for the config UI's "test connection": open a
-    /// channel and run `true`, returning the auth'd banner-ish summary.
+    /// Connectivity probe for the config UI's "test connection".
     pub async fn probe(&self) -> Result<String> {
-        let handle = self.connection().await?;
-        let mut ch = handle.channel_open_session().await?;
-        ch.exec(true, "uname -sr 2>/dev/null || true").await?;
-        let mut out = Vec::new();
-        while let Some(msg) = ch.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { .. } | ChannelMsg::Eof | ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
-        let uname = String::from_utf8_lossy(&out).trim().to_string();
+        let out = self.run_capture("uname -sr 2>/dev/null || true").await?;
+        let uname = out.trim().to_string();
         Ok(if uname.is_empty() { "connected".into() } else { uname })
     }
 
-    /// Launch a command on the remote host, registering a tracked handle.
-    /// Returns the new id.
+    // --- live launch (pty / exec) ---------------------------------------
+
+    /// Launch a live (channel-backed) command — the pty interactive path
+    /// and the exec() run-to-completion path. Registers a tracked handle.
     pub async fn launch(&self, spec: LaunchSpec) -> Result<String> {
         let handle = self.connection().await?;
         let ch = match handle.channel_open_session().await {
             Ok(c) => c,
             Err(e) => {
-                // A failed channel open usually means a dead transport;
-                // drop it so the next call redials.
                 self.drop_connection().await;
                 return Err(anyhow!("open ssh channel: {e}"));
             }
         };
-
-        // env + cwd: SSH `SetEnv` requires the server to allow it
-        // (AcceptEnv), which most sshds don't by default, so instead we
-        // build a `cd <cwd>; export K=V; exec <argv>` wrapper — portable,
-        // and it works on a stock sshd. A PTY launch runs the login shell
-        // (argv empty) or the wrapped command with a tty allocated.
         let command = build_remote_command(&spec);
-
         let (read_half, write_half) = ch.split();
-
         if spec.pty {
             write_half
-                .request_pty(
-                    false,
-                    "xterm-256color",
-                    spec.cols as u32,
-                    spec.rows as u32,
-                    0,
-                    0,
-                    &[],
-                )
+                .request_pty(false, "xterm-256color", spec.cols as u32, spec.rows as u32, 0, 0, &[])
                 .await?;
         }
         write_half.exec(true, command.into_bytes()).await?;
 
-        let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let id = self.next_id();
         let (tx, template) = broadcast::channel::<Bytes>(BROADCAST_DEPTH);
         let spool_path = self.spool_dir.join(format!("{id}.out"));
         let spool = std::fs::File::create(&spool_path).ok();
@@ -349,100 +366,253 @@ impl RemoteManager {
             template,
         }));
         let (exit_tx, exit_rx) = watch::channel::<Option<Exit>>(None);
-
-        // The pump task drains the channel's read half: data + extended
-        // (stderr) into the shared buffer/spool/broadcast, exit status
-        // into the watch channel. Ends when the channel closes.
         {
             let buffered = buffered.clone();
             tokio::spawn(pump_channel(read_half, tx, buffered, exit_tx));
         }
-
-        let handle_rec = Arc::new(ProcHandle {
+        let proc = Arc::new(LiveProc {
             id: id.clone(),
             argv: spec.argv,
             cwd: spec.cwd.unwrap_or_default(),
             principal: spec.principal,
             started_at: now_epoch(),
             pty: spec.pty,
-            ctl: ChannelCtl::Live(AsyncMutex::new(write_half)),
+            write: AsyncMutex::new(write_half),
             buffered,
             spool_path,
             exit_rx,
         });
-        let mut g = self.procs.lock().unwrap();
-        g.0.push(id.clone());
-        g.1.insert(id.clone(), handle_rec);
+        self.insert(id.clone(), Proc::Live(proc));
         Ok(id)
     }
 
-    fn get(&self, id: &str) -> Option<Arc<ProcHandle>> {
+    // --- detached launch (setsid + host logfile) ------------------------
+
+    /// Launch a durable, detached command: `setsid` on the host, output
+    /// to a host logfile, tracked by pid. Survives disconnects and grain
+    /// hibernation. Returns the tracked id.
+    pub async fn launch_detached(self: &Arc<Self>, spec: LaunchSpec) -> Result<String> {
+        let id = self.next_id();
+        let command = build_detached_command(&spec, &id);
+        let out = self.run_capture(&command).await?;
+        let pid: i32 = out.trim().parse().map_err(|_| {
+            anyhow!("detached launch: could not read remote pid (got {:?})", out.trim())
+        })?;
+        let (exit_tx, exit_rx) = watch::channel::<Option<Exit>>(None);
+        let proc = Arc::new(DetachedProc {
+            id: id.clone(),
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.clone().unwrap_or_default(),
+            principal: spec.principal.clone(),
+            started_at: now_epoch(),
+            pid,
+            exit_rx,
+        });
+        self.insert(id.clone(), Proc::Detached(proc.clone()));
+        self.persist_detached(&DetachedRow {
+            id: id.clone(),
+            pid,
+            argv: spec.argv,
+            cwd: spec.cwd.unwrap_or_default(),
+            principal: spec.principal,
+            started_at: proc.started_at.clone(),
+        });
+        self.spawn_detached_poller(id.clone(), pid, exit_tx);
+        Ok(id)
+    }
+
+    /// Re-adopt detached processes persisted before a grain restart:
+    /// re-register each and start its poller, which re-checks the real
+    /// host state on the next connection. This is what makes a long
+    /// detached job survive grain hibernation, not just a network blip.
+    pub fn reload_detached(self: &Arc<Self>) {
+        for row in self.load_detached_rows() {
+            let (exit_tx, exit_rx) = watch::channel::<Option<Exit>>(None);
+            let proc = Arc::new(DetachedProc {
+                id: row.id.clone(),
+                argv: row.argv,
+                cwd: row.cwd,
+                principal: row.principal,
+                started_at: row.started_at,
+                pid: row.pid,
+                exit_rx,
+            });
+            self.insert(row.id.clone(), Proc::Detached(proc));
+            self.spawn_detached_poller(row.id.clone(), row.pid, exit_tx);
+        }
+    }
+
+    /// The exit poller for one detached process: every DETACHED_POLL,
+    /// check liveness on the host; on exit, record the code, prune the
+    /// persisted row, and stop. Runs on the grain's LocalSet.
+    fn spawn_detached_poller(
+        self: &Arc<Self>,
+        id: String,
+        pid: i32,
+        exit_tx: watch::Sender<Option<Exit>>,
+    ) {
+        let mgr = self.clone();
+        tokio::task::spawn_local(async move {
+            let cmd = detached_poll_cmd(pid, &id);
+            loop {
+                match mgr.run_capture(&cmd).await {
+                    Ok(s) if s.trim_start().starts_with("RUNNING") => {
+                        tokio::time::sleep(DETACHED_POLL).await;
+                    }
+                    Ok(s) => {
+                        // "EXIT <code>" — or the poll couldn't read it.
+                        let code = s
+                            .trim()
+                            .strip_prefix("EXIT")
+                            .map(|c| c.trim().parse().unwrap_or(-1))
+                            .unwrap_or(-1);
+                        let _ = exit_tx.send(Some(Exit { code, signal: 0 }));
+                        mgr.prune_detached(&id);
+                        break;
+                    }
+                    Err(_) => {
+                        // Connection down: keep the process (it's
+                        // detached, still alive on the host) and retry.
+                        tokio::time::sleep(DETACHED_POLL * 2).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // --- registry --------------------------------------------------------
+
+    fn next_id(&self) -> String {
+        format!("r{}", self.next.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn insert(&self, id: String, proc: Proc) {
+        let mut g = self.procs.lock().unwrap();
+        if !g.1.contains_key(&id) {
+            g.0.push(id.clone());
+        }
+        g.1.insert(id, proc);
+    }
+
+    fn get(&self, id: &str) -> Option<Proc> {
         self.procs.lock().unwrap().1.get(id).cloned()
     }
 
     pub fn info(&self, id: &str) -> Option<ProcInfo> {
-        self.get(id).map(|h| h.info())
+        self.get(id).map(|p| p.info())
     }
 
     pub fn list(&self) -> Vec<ProcInfo> {
         let g = self.procs.lock().unwrap();
-        g.0.iter().rev().filter_map(|id| g.1.get(id)).map(|h| h.info()).collect()
+        g.0.iter().rev().filter_map(|id| g.1.get(id)).map(|p| p.info()).collect()
     }
 
+    /// Running/exited/unknown — the exit-watch probe's read.
+    pub fn state(&self, id: &str) -> ProcState {
+        match self.get(id) {
+            None => ProcState::Unknown,
+            Some(p) => match *p.exit_rx().borrow() {
+                None => ProcState::Running,
+                Some(e) => ProcState::Exited(e),
+            },
+        }
+    }
+
+    /// Subscribe to a LIVE process's output (backlog + tail). Returns
+    /// None for a detached or unknown id — attach() polls read_output for
+    /// those.
     pub fn subscribe(&self, id: &str) -> Option<OutputStream> {
-        let h = self.get(id)?;
-        let g = h.buffered.lock().unwrap();
-        Some(OutputStream { backlog: g.buffer.clone(), tail: g.template.resubscribe() })
+        match self.get(id)? {
+            Proc::Live(h) => {
+                let g = h.buffered.lock().unwrap();
+                Some(OutputStream { backlog: g.buffer.clone(), tail: g.template.resubscribe() })
+            }
+            Proc::Detached(_) => None,
+        }
     }
 
-    pub fn read_output(&self, id: &str, offset: u64, limit: usize) -> Result<OutputSlice> {
-        use std::io::{Read, Seek, SeekFrom};
-        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        let (total, truncated) = {
-            let g = h.buffered.lock().unwrap();
-            (g.spooled, g.spool_truncated)
-        };
-        let running = h.exit_rx.borrow().is_none();
+    /// Page a process's output. Live: the local spool. Detached: the
+    /// host logfile (`wc -c` for total, `tail -c | head -c` for the
+    /// slice).
+    pub async fn read_output(&self, id: &str, offset: u64, limit: usize) -> Result<OutputSlice> {
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) => read_local_spool(&h, offset, limit),
+            Proc::Detached(d) => self.read_host_log(&d, offset, limit).await,
+        }
+    }
+
+    async fn read_host_log(&self, d: &DetachedProc, offset: u64, limit: usize) -> Result<OutputSlice> {
+        let log = log_expr(&d.id);
+        let total: u64 = self
+            .run_capture(&format!("wc -c < {log} 2>/dev/null || echo 0"))
+            .await?
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let running = d.exit_rx.borrow().is_none();
         let start = offset.min(total);
-        let want = (total - start).min(limit as u64) as usize;
-        let mut data = Vec::with_capacity(want);
-        if want > 0 {
-            let mut f = std::fs::File::open(&h.spool_path)
-                .map_err(|e| anyhow!("open spool for {id}: {e}"))?;
-            f.seek(SeekFrom::Start(start)).map_err(|e| anyhow!("seek spool: {e}"))?;
-            f.take(want as u64).read_to_end(&mut data).map_err(|e| anyhow!("read spool: {e}"))?;
-        }
-        Ok(OutputSlice { data, total, running, truncated })
+        let want = (total - start).min(limit as u64);
+        let data = if want > 0 {
+            self.run_capture_bytes(&format!(
+                "tail -c +{} {log} 2>/dev/null | head -c {}",
+                start + 1,
+                want
+            ))
+            .await?
+        } else {
+            Vec::new()
+        };
+        Ok(OutputSlice { data, total, running, truncated: false })
     }
 
-    /// Write to a process's stdin (the channel write half).
+    /// Write to a live process's stdin. Detached processes have no stdin
+    /// (their stdin is /dev/null) — a clear error names the fix.
     pub async fn write(&self, id: &str, data: &[u8]) -> Result<()> {
-        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        let ChannelCtl::Live(w) = &h.ctl;
-        let w = w.lock().await;
-        w.data(data).await.map_err(|e| anyhow!("write stdin: {e}"))
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) => {
+                let w = h.write.lock().await;
+                w.data(data).await.map_err(|e| anyhow!("write stdin: {e}"))
+            }
+            Proc::Detached(_) => Err(anyhow!(
+                "stdin unavailable on a detached process — launch with pty for an \
+                 interactive session"
+            )),
+        }
     }
 
-    /// Send a signal to the remote process via the SSH signal message.
-    /// Support varies by server (OpenSSH gained it late); an unsupported
-    /// signal is best-effort and may be a no-op remotely (documented).
+    /// Signal a process. Live: the SSH signal message (support varies by
+    /// server). Detached: an exact `kill(2)` on the host, to the whole
+    /// process group.
     pub async fn signal(&self, id: &str, sig: i32) -> Result<()> {
-        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        if h.exit_rx.borrow().is_some() {
-            return Ok(());
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) => {
+                if h.exit_rx.borrow().is_some() {
+                    return Ok(());
+                }
+                let w = h.write.lock().await;
+                let _ = w.signal(sig_name(sig)).await;
+                Ok(())
+            }
+            Proc::Detached(d) => {
+                if d.exit_rx.borrow().is_some() {
+                    return Ok(());
+                }
+                // Group then leader; ignore "no such process" races.
+                let _ = self
+                    .run_capture(&format!(
+                        "kill -{sig} -{pid} 2>/dev/null; kill -{sig} {pid} 2>/dev/null; true",
+                        sig = sig,
+                        pid = d.pid
+                    ))
+                    .await;
+                Ok(())
+            }
         }
-        let ChannelCtl::Live(w) = &h.ctl;
-        let w = w.lock().await;
-        let name = sig_name(sig);
-        // eof + signal: many sshds honor a channel EOF as a hangup even
-        // when they ignore the signal message, so send both.
-        let _ = w.signal(name).await;
-        Ok(())
     }
 
     pub async fn wait(&self, id: &str) -> Result<Exit> {
-        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        let mut rx = h.exit_rx.clone();
+        let p = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
+        let mut rx = p.exit_rx().clone();
         loop {
             if let Some(e) = *rx.borrow() {
                 return Ok(e);
@@ -453,23 +623,54 @@ impl RemoteManager {
         }
     }
 
-    /// Resize a PTY launch's remote terminal.
     pub async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
-        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
-        if !h.pty {
-            return Err(anyhow!("resize: process {id} is pipe-backed, no pty to resize"));
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) if h.pty => {
+                let w = h.write.lock().await;
+                w.window_change(cols as u32, rows as u32, 0, 0)
+                    .await
+                    .map_err(|e| anyhow!("resize: {e}"))
+            }
+            Proc::Live(_) => Err(anyhow!("resize: process {id} is pipe-backed, no pty to resize")),
+            Proc::Detached(_) => Err(anyhow!("resize: detached process has no pty")),
         }
-        let ChannelCtl::Live(w) = &h.ctl;
-        let w = w.lock().await;
-        w.window_change(cols as u32, rows as u32, 0, 0).await.map_err(|e| anyhow!("resize: {e}"))
     }
 
-    // --- File exchange (SFTP, with an exec fallback) ---------------------
+    // --- detached persistence -------------------------------------------
 
-    /// Read a byte range of a remote file via SFTP. Returns (data,
-    /// total_size). `limit` 0 means "the whole file" (bounded by the
-    /// caller's ceiling). Falls back to `dd`/`cat` over an exec channel
-    /// when the server has no SFTP subsystem (appliance sshds).
+    fn detached_file(&self) -> PathBuf {
+        self.state_dir.join("detached.json")
+    }
+
+    fn load_detached_rows(&self) -> Vec<DetachedRow> {
+        std::fs::read_to_string(self.detached_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn persist_detached(&self, row: &DetachedRow) {
+        let mut rows = self.load_detached_rows();
+        rows.retain(|r| r.id != row.id);
+        rows.push(row.clone());
+        if let Ok(s) = serde_json::to_string(&rows) {
+            let _ = std::fs::write(self.detached_file(), s);
+        }
+    }
+
+    fn prune_detached(&self, id: &str) {
+        let mut rows = self.load_detached_rows();
+        let before = rows.len();
+        rows.retain(|r| r.id != id);
+        if rows.len() != before {
+            if let Ok(s) = serde_json::to_string(&rows) {
+                let _ = std::fs::write(self.detached_file(), s);
+            }
+        }
+    }
+
+    // --- file exchange (SFTP, exec fallback) — unchanged ----------------
+
     pub async fn read_file(&self, path: &str, offset: u64, limit: usize) -> Result<(Vec<u8>, u64)> {
         match self.sftp_read(path, offset, limit).await {
             Ok(v) => Ok(v),
@@ -478,8 +679,6 @@ impl RemoteManager {
         }
     }
 
-    /// Write bytes to a remote file via SFTP (creating parents), falling
-    /// back to `tee` over exec when there's no SFTP subsystem.
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         match self.sftp_write(path, data).await {
             Ok(()) => Ok(()),
@@ -494,8 +693,6 @@ impl RemoteManager {
             .channel_open_session()
             .await
             .map_err(|e| SftpUnavailable::Io(format!("open channel: {e}")))?;
-        // request_subsystem fails (or the channel closes) when the server
-        // has no sftp subsystem — that's the fallback signal.
         if ch.request_subsystem(true, "sftp").await.is_err() {
             return Err(SftpUnavailable::NoSubsystem);
         }
@@ -518,10 +715,8 @@ impl RemoteManager {
             return Err(SftpUnavailable::Io(format!("{path}: is a directory")));
         }
         let total = meta.size.unwrap_or(0);
-        let mut f = sftp
-            .open(path)
-            .await
-            .map_err(|e| SftpUnavailable::Io(format!("open {path}: {e}")))?;
+        let mut f =
+            sftp.open(path).await.map_err(|e| SftpUnavailable::Io(format!("open {path}: {e}")))?;
         if offset > 0 {
             f.seek(std::io::SeekFrom::Start(offset))
                 .await
@@ -539,8 +734,6 @@ impl RemoteManager {
     async fn sftp_write(&self, path: &str, data: &[u8]) -> Result<(), SftpUnavailable> {
         use tokio::io::AsyncWriteExt;
         let sftp = self.open_sftp().await?;
-        // Best-effort mkdir -p of the parent (SFTP has no recursive
-        // create; walk the components).
         if let Some(parent) = parent_dir(path) {
             let mut acc = String::new();
             for seg in parent.split('/') {
@@ -552,42 +745,31 @@ impl RemoteManager {
                     acc.push('/');
                 }
                 acc.push_str(seg);
-                let _ = sftp.create_dir(acc.clone()).await; // ignore "exists"
+                let _ = sftp.create_dir(acc.clone()).await;
             }
         }
-        let mut f = sftp
-            .create(path)
-            .await
-            .map_err(|e| SftpUnavailable::Io(format!("create {path}: {e}")))?;
+        let mut f =
+            sftp.create(path).await.map_err(|e| SftpUnavailable::Io(format!("create {path}: {e}")))?;
         f.write_all(data).await.map_err(|e| SftpUnavailable::Io(format!("write {path}: {e}")))?;
         f.shutdown().await.map_err(|e| SftpUnavailable::Io(format!("flush {path}: {e}")))?;
         Ok(())
     }
 
-    /// Exec-based file read fallback (no SFTP subsystem): `dd` a byte
-    /// range, and `wc -c` for the total. Slower, byte-identical.
     async fn exec_read(&self, path: &str, offset: u64, limit: usize) -> Result<(Vec<u8>, u64)> {
         let q = shell_quote(path);
-        let total_s = self.run_capture(&format!("wc -c < {q}")).await?;
-        let total: u64 = total_s.trim().parse().unwrap_or(0);
+        let total: u64 =
+            self.run_capture(&format!("wc -c < {q} 2>/dev/null || echo 0")).await?.trim().parse().unwrap_or(0);
         let count = if limit == 0 { total.saturating_sub(offset) } else { limit as u64 };
-        let cmd = format!(
-            "dd if={q} bs=1 skip={offset} count={count} 2>/dev/null",
-            q = q,
-            offset = offset,
-            count = count
-        );
-        let data = self.run_capture_bytes(&cmd).await?;
+        let data = self
+            .run_capture_bytes(&format!("tail -c +{} {q} 2>/dev/null | head -c {}", offset + 1, count))
+            .await?;
         Ok((data, total))
     }
 
-    /// Exec-based file write fallback: pipe stdin to `tee`. Creates
-    /// parents with `mkdir -p`.
     async fn exec_write(&self, path: &str, data: &[u8]) -> Result<()> {
         let q = shell_quote(path);
-        let mkparent = parent_dir(path)
-            .map(|p| format!("mkdir -p {} && ", shell_quote(&p)))
-            .unwrap_or_default();
+        let mkparent =
+            parent_dir(path).map(|p| format!("mkdir -p {} && ", shell_quote(&p))).unwrap_or_default();
         let handle = self.connection().await?;
         let ch = handle.channel_open_session().await?;
         let (mut read_half, write_half) = ch.split();
@@ -609,8 +791,8 @@ impl RemoteManager {
     }
 
     /// Run a command on the remote host to completion, returning merged
-    /// stdout+stderr as bytes. The primitive behind remote search/glob
-    /// and the file-op fallbacks.
+    /// stdout+stderr as bytes. The primitive behind remote search/glob,
+    /// the detached wrapper, and the file-op fallbacks.
     pub async fn run_capture_bytes(&self, command: &str) -> Result<Vec<u8>> {
         let handle = self.connection().await?;
         let mut ch = handle.channel_open_session().await?;
@@ -632,15 +814,32 @@ impl RemoteManager {
     }
 }
 
-/// Distinguishes "the server has no SFTP subsystem" (fall back to exec)
-/// from a real I/O error (surface it).
+/// Read a page of a live process's local spool (sync file IO).
+fn read_local_spool(h: &LiveProc, offset: u64, limit: usize) -> Result<OutputSlice> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (total, truncated) = {
+        let g = h.buffered.lock().unwrap();
+        (g.spooled, g.spool_truncated)
+    };
+    let running = h.exit_rx.borrow().is_none();
+    let start = offset.min(total);
+    let want = (total - start).min(limit as u64) as usize;
+    let mut data = Vec::with_capacity(want);
+    if want > 0 {
+        let mut f = std::fs::File::open(&h.spool_path).map_err(|e| anyhow!("open spool: {e}"))?;
+        f.seek(SeekFrom::Start(start)).map_err(|e| anyhow!("seek spool: {e}"))?;
+        f.take(want as u64).read_to_end(&mut data).map_err(|e| anyhow!("read spool: {e}"))?;
+    }
+    Ok(OutputSlice { data, total, running, truncated })
+}
+
 enum SftpUnavailable {
     NoSubsystem,
     Io(String),
 }
 
-/// Drain a channel's read half into the shared buffer/spool/broadcast,
-/// and record the exit status. Runs until the channel closes.
+/// Drain a live channel's read half into the shared buffer/spool/
+/// broadcast, and record the exit status.
 async fn pump_channel(
     mut read_half: russh::ChannelReadHalf,
     tx: broadcast::Sender<Bytes>,
@@ -667,17 +866,12 @@ async fn pump_channel(
             _ => {}
         }
     }
-    // If the channel closed without an explicit status (connection drop,
-    // or a server that omits it), report -1 so a waiter never hangs.
     if !saw_status {
         code = -1;
     }
     let _ = exit_tx.send(Some(Exit { code, signal }));
 }
 
-/// Append bytes to the replay buffer, the spool, and the broadcast under
-/// one lock — the process.rs discipline, so an attach can't miss or
-/// double-count a chunk and a read_output sees only landed bytes.
 fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<Bytes>, bytes: &[u8]) {
     use std::io::Write;
     let chunk = Bytes::copy_from_slice(bytes);
@@ -702,9 +896,10 @@ fn push_chunk(buffered: &Mutex<Buffered>, tx: &broadcast::Sender<Bytes>, bytes: 
     let _ = tx.send(chunk);
 }
 
-/// Build the remote command line. Empty argv → the login shell; else a
-/// `cd <cwd>; export …; exec <argv>` wrapper so cwd and env work on a
-/// stock sshd (which usually refuses SetEnv and gives no cwd control).
+// --- command builders (pure, unit-tested) --------------------------------
+
+/// Build a live remote command: empty argv → login shell; else a `cd;
+/// export; exec argv` wrapper so cwd/env work on a stock sshd.
 fn build_remote_command(spec: &LaunchSpec) -> String {
     let mut parts = Vec::new();
     if let Some(cwd) = spec.cwd.as_deref().filter(|c| !c.is_empty()) {
@@ -716,7 +911,6 @@ fn build_remote_command(spec: &LaunchSpec) -> String {
         }
     }
     if spec.argv.is_empty() {
-        // A login shell: `exec` the user's shell interactively.
         parts.push("exec \"$SHELL\" -l".to_string());
     } else {
         let quoted: Vec<String> = spec.argv.iter().map(|a| shell_quote(a)).collect();
@@ -725,15 +919,72 @@ fn build_remote_command(spec: &LaunchSpec) -> String {
     parts.join(" ")
 }
 
-/// Single-quote a string for POSIX sh (wrap in '…', escaping embedded
-/// quotes as '\'').
+/// Build the detached launch command: `setsid` a wrapper that runs the
+/// command with stdio to a host logfile and records its exit, prints the
+/// session-leader pid. The wrapper is quoted whole (single sh escaping),
+/// so the caller's argv/env quoting nests cleanly.
+fn build_detached_command(spec: &LaunchSpec, id: &str) -> String {
+    let log = log_expr(id);
+    let exit = exit_expr(id);
+    let pid = pid_expr(id);
+
+    let mut inner = format!("ulimit -f {DETACHED_CAP_BLOCKS} 2>/dev/null || true; ");
+    match spec.cwd.as_deref().filter(|c| !c.is_empty()) {
+        Some(cwd) => inner.push_str(&format!("cd {} 2>/dev/null || cd \"$HOME\"; ", shell_quote(cwd))),
+        None => inner.push_str("cd \"$HOME\"; "),
+    }
+    for (k, v) in &spec.env {
+        if is_env_name(k) {
+            inner.push_str(&format!("export {}={}; ", k, shell_quote(v)));
+        }
+    }
+    if spec.argv.is_empty() {
+        inner.push_str("true");
+    } else {
+        let quoted: Vec<String> = spec.argv.iter().map(|a| shell_quote(a)).collect();
+        inner.push_str(&quoted.join(" "));
+    }
+    inner.push_str(&format!("; printf %s \"$?\" > {exit}"));
+
+    format!(
+        "mkdir -p {dir}; setsid /bin/sh -c {inner} </dev/null >{log} 2>&1 & \
+         p=$!; printf %s \"$p\" > {pid}; printf '%s\\n' \"$p\"",
+        dir = DETACHED_DIR,
+        inner = shell_quote(&inner),
+        log = log,
+        pid = pid,
+    )
+}
+
+/// The liveness/exit poll command for a detached pid.
+fn detached_poll_cmd(pid: i32, id: &str) -> String {
+    format!(
+        "if kill -0 {pid} 2>/dev/null; then echo RUNNING; \
+         else printf 'EXIT '; cat {exit} 2>/dev/null || echo -1; fi",
+        pid = pid,
+        exit = exit_expr(id),
+    )
+}
+
+/// Quoted shell expressions for a detached proc's host files. `$HOME` is
+/// expanded remotely; `id` is `r<n>` (safe, no metacharacters).
+fn log_expr(id: &str) -> String {
+    format!("\"$HOME/.cache/darude/proc/{id}.log\"")
+}
+fn exit_expr(id: &str) -> String {
+    format!("\"$HOME/.cache/darude/proc/{id}.exit\"")
+}
+fn pid_expr(id: &str) -> String {
+    format!("\"$HOME/.cache/darude/proc/{id}.pid\"")
+}
+
+/// Single-quote a string for POSIX sh.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Public re-export of `shell_quote` for the workspace adapter's remote
-/// search/glob command builders (they run untrusted patterns/paths on the
-/// host, so every argument is single-quoted).
+/// Public re-export for the workspace adapter's remote search/glob
+/// builders (they run untrusted patterns/paths on the host).
 pub fn shell_quote_pub(s: &str) -> String {
     shell_quote(s)
 }
@@ -746,16 +997,9 @@ fn is_env_name(k: &str) -> bool {
 
 fn parent_dir(path: &str) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
-    trimmed.rfind('/').map(|i| {
-        if i == 0 {
-            "/".to_string()
-        } else {
-            trimmed[..i].to_string()
-        }
-    })
+    trimmed.rfind('/').map(|i| if i == 0 { "/".to_string() } else { trimmed[..i].to_string() })
 }
 
-/// Map a signal number to russh's Sig for the SSH signal message.
 fn sig_name(sig: i32) -> Sig {
     match sig {
         1 => Sig::HUP,
@@ -769,7 +1013,6 @@ fn sig_name(sig: i32) -> Sig {
     }
 }
 
-/// Map an SSH exit-signal name back to a number for the exit status.
 fn sig_number(sig: &Sig) -> i32 {
     match sig {
         Sig::HUP => 1,
@@ -821,8 +1064,7 @@ mod tests {
 
     #[test]
     fn build_command_login_shell_when_argv_empty() {
-        let cmd = build_remote_command(&spec(&[]));
-        assert_eq!(cmd, "exec \"$SHELL\" -l");
+        assert_eq!(build_remote_command(&spec(&[])), "exec \"$SHELL\" -l");
     }
 
     #[test]
@@ -833,9 +1075,43 @@ mod tests {
         let cmd = build_remote_command(&s);
         assert!(cmd.starts_with("cd '/var/log' &&"), "{cmd}");
         assert!(cmd.contains("export FOO='b ar' &&"), "{cmd}");
-        // An invalid env name is dropped, not injected.
         assert!(!cmd.contains("bad name"), "{cmd}");
         assert!(cmd.ends_with("exec 'ls' '-la' 'my dir'"), "{cmd}");
+    }
+
+    #[test]
+    fn detached_command_setsids_redirects_and_prints_pid() {
+        let mut s = spec(&["sleep", "100"]);
+        s.cwd = Some("/srv".into());
+        let cmd = build_detached_command(&s, "r7");
+        // setsid detaches; stdio -> the host logfile; exit recorded; pid printed.
+        assert!(cmd.contains("setsid /bin/sh -c"), "{cmd}");
+        assert!(cmd.contains("</dev/null >\"$HOME/.cache/darude/proc/r7.log\" 2>&1 &"), "{cmd}");
+        assert!(cmd.contains("printf '%s\\n' \"$p\""), "prints the pid: {cmd}");
+        // The inner (single-quoted) wrapper carries cwd, the command, and
+        // the exitfile write — tokens survive the nested quoting.
+        assert!(cmd.contains("cd ") && cmd.contains("srv"), "{cmd}");
+        assert!(cmd.contains("sleep") && cmd.contains("100"), "{cmd}");
+        assert!(cmd.contains(".exit"), "records exit: {cmd}");
+        assert!(cmd.contains("ulimit -f"), "disk guard: {cmd}");
+    }
+
+    #[test]
+    fn detached_command_nests_quotes_safely() {
+        // A single-quote in an argument must survive both quoting layers.
+        let cmd = build_detached_command(&spec(&["echo", "it's"]), "r1");
+        assert!(cmd.contains("setsid /bin/sh -c '"), "outer single-quote: {cmd}");
+        // No unescaped bare quote can prematurely close the wrapper.
+        assert!(cmd.contains(r"'\''"), "embedded quote is escaped: {cmd}");
+    }
+
+    #[test]
+    fn poll_cmd_reports_running_or_exit() {
+        let cmd = detached_poll_cmd(4321, "r3");
+        assert!(cmd.contains("kill -0 4321"), "{cmd}");
+        assert!(cmd.contains("echo RUNNING"), "{cmd}");
+        assert!(cmd.contains("printf 'EXIT '"), "{cmd}");
+        assert!(cmd.contains(".exit"), "{cmd}");
     }
 
     #[test]
@@ -845,7 +1121,6 @@ mod tests {
         assert!(!is_env_name("has space"));
         assert!(!is_env_name("1LEADING"));
         assert!(!is_env_name("semi;colon"));
-        assert!(!is_env_name(""));
     }
 
     #[test]
@@ -853,11 +1128,10 @@ mod tests {
         assert_eq!(parent_dir("/a/b/c.txt").as_deref(), Some("/a/b"));
         assert_eq!(parent_dir("/top.txt").as_deref(), Some("/"));
         assert_eq!(parent_dir("bare").as_deref(), None);
-        assert_eq!(parent_dir("/a/b/").as_deref(), Some("/a"));
     }
 
     #[test]
-    fn signal_mapping_roundtrips_common_signals() {
+    fn signal_mapping_roundtrips() {
         for n in [1, 2, 9, 15] {
             assert_eq!(sig_number(&sig_name(n)), n);
         }

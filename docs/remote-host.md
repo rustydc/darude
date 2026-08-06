@@ -1,14 +1,23 @@
 # Remote host: a workspace-shaped grain over SSH
 
-> **Status: implemented (v1).** The grain is
+> **Status: implemented.** The grain is
 > `platformd-rs/crates/apps/remote-host` — `config.rs` (credential +
 > host-key state), `connect.rs` (the CONNECT dialer), `ssh.rs` (the
-> SSH-backed process manager), `workspace.rs` (the workspace.v1 capnp
-> adapter), `config_ui.rs` (enrollment UI), `main.rs` (wiring). Packed
-> static-musl by `scripts/pack-first-party.sh`. The v1 scope notes below
-> ("what v1 actually requires", the method table's caveats) are current;
-> `watch` (durable exit notification) and `searchOutput` return "not
-> implemented" in v1, and process lifetime is connection-scoped.
+> SSH-backed process manager, live + detached), `workspace.rs` (the
+> workspace.v1 capnp adapter), `config_ui.rs` (enrollment UI), `main.rs`
+> (wiring). Packed static-musl by `scripts/pack-first-party.sh`.
+>
+> **Fidelity ladder (built):** non-interactive `launch()` runs
+> **detached** — `setsid` on the host with a logfile/pidfile/exitfile —
+> so a long job survives a network blip *and* a grain hibernation
+> (detached procs are persisted and re-adopted on boot). Signals are an
+> exact remote `kill(2)`. `watch` (durable exit notification) and
+> `searchOutput` (spool regex) are implemented. Interactive (`pty`)
+> launches and `exec()` stay on a live channel. What's *not* built:
+> live stdin on a detached process (its stdin is `/dev/null` — launch
+> with `pty` for that), and the shipped-helper "full fidelity" mode
+> (`docs/remote-host.md` ladder) — both deliberate. See "Process
+> lifetime" below.
 
 The workspace grain is "a machine, as a capability": `workspace.v1`
 (launch/exec/attach/read/write/search) with `[observe, control]`
@@ -124,26 +133,41 @@ The method mapping, with the honest caveats:
 
 | workspace.v1 | remote-host backing |
 | --- | --- |
-| `launch` (pty) / `exec` | SSH exec channel (PTY when asked); same spool/ring machinery as workspace-init |
-| `write` / `resize` | channel stdin / window-change |
-| `signal` | SSH signal message — support varies by server (OpenSSH gained it late); fall back to a clear error, never a silent no-op |
-| `readFile` / `readLines` / `writeFile` | SFTP |
-| `search` / `glob` | remote `rg` when present, degrade to `grep -rn` / `find`; report which engine answered |
-| `list` / `open` / `output` | grain-tracked launches only — same semantics as workspace (it tracks what it launched, not remote `ps`) |
-| `watch` | same durable-trigger flow; see the caveat below |
+| `launch` (pty) / `exec` | live SSH exec/PTY channel; output → a local spool + broadcast tail (as workspace-init) |
+| `launch` (non-pty) | **detached**: `setsid` on the host, output → a host logfile; tracked by pid (see "Process lifetime") |
+| `write` / `resize` | channel stdin / window-change (live only; a detached proc has no stdin — clear error) |
+| `signal` | live: SSH signal message; **detached: an exact `kill(2)`** on the host process group |
+| `readFile` / `readLines` / `writeFile` | SFTP, with an exec (`tail`/`cat`/`tee`) fallback for appliance sshds |
+| `search` / `glob` | remote `rg` when present, degrade to `grep -rn` / `find` |
+| `searchOutput` | in-grain regex scan over the paged output (local spool or host logfile), real byte offsets + context |
+| `list` / `open` / `output` | grain-tracked launches only (what it launched, not remote `ps`) — detached procs re-adopted after a grain restart |
+| `watch` | the durable-Trigger flow (`darude_runtime::watch`), fires on observed exit, `lost = "true"` if a re-adopted proc is gone |
 
-**Process lifetime is the one semantic difference to document
-loudly.** A workspace's processes live in the grain's sandbox; a
-remote-host's processes live on the other machine, tied to an SSH
-channel. Grain hibernation (or any connection drop) kills the channel,
-and the remote process gets SIGHUP unless it detached itself. So:
-processes are connection-scoped in v1, `watch` fires `lost = "true"`
-on reconnection exactly as workspace does across a grain restart, and
-long-running remote work should be launched detached (`nohup`,
-`systemd-run`, tmux) by the *caller's* choice. A later opt-in — run
-tracked launches under a remote tmux/mux session and re-adopt on
-reconnect — is the durable-processes upgrade, and it changes nothing
-in the contract.
+**Process lifetime — the split that matters.** A workspace's processes
+live in the grain's sandbox and survive a WebSocket blip within a grain
+lifetime; a naive SSH child dies on any disconnect (SIGHUP + lost
+stdio). So the remote-host splits by launch kind:
+
+- **Interactive (`pty`) launches and `exec()`** stay on a **live
+  channel** — low latency, live stdin, full PTY. Connection-scoped: a
+  transport drop ends them (you were driving them, so you were
+  connected).
+- **Non-interactive `launch()`** runs **detached**: `setsid` escapes the
+  SSH session (no SIGHUP), stdio goes to a host logfile (survives the
+  channel closing), and a pidfile/exitfile track it. `output()` pages
+  the logfile, `signal` is an exact `kill(2)`, `wait`/`watch` come from
+  a liveness poller. It survives a network blip **and** a grain
+  hibernation: detached procs are persisted to the grain state dir and
+  re-adopted on boot, so the poller re-checks the real host state (still
+  running → still durable; gone → `watch` fires). The honest cost:
+  **no live stdin** on a detached proc (its stdin is `/dev/null`) —
+  launch with `pty` for an interactive session.
+
+The remaining rung — a shipped host helper for live stdin *and*
+durability at once, structured `rg`, and clean exit reaping over one
+channel — is the deliberate opt-in "full fidelity" mode, kept off by
+default so remote-host stays "SSH access as a capability" against any
+sshd (including a router), not "deploy our agent everywhere."
 
 A small sibling `remotehost.v1` can carry what workspace has no slot
 for: `status()` (connected/authenticated/host-key fingerprint, for
