@@ -104,11 +104,29 @@ is purely its *transport*).
 - **The platform proxy is just the default provider.** `net: egress:
   true` desugars to "direct egress"; a route swaps in a grain.
 
+## Validated end-to-end
+
+Exercised under real gVisor (runsc), not just unit tests: `egress-filter`
++ `remote-host` packed as image grains, routed via `POST
+/api/egress/route`. With the filter's allowlist set to exclude the
+target, remote-host's `POST /api/test` (an SSH CONNECT through its egress)
+returns **`403 Blocked by egress filter`** in ~25 ms — that string can
+only come from the provider grain, proving the consumer's `egress.sock`
+was spliced to the provider's `egress-out.sock`, the CONNECT was
+terminated there, and the allowlist enforced. Allowlisting the target
+live (no restart) lets the connection proceed past the filter. `GET
+/api/egress` returns the provider + the per-grain route the shell
+dropdown reads. (The gVisor `--host-uds=all` passthrough that lets a
+provider grain bind a host-visible `egress-out.sock` is the same
+mechanism as `session.sock`.)
+
 ## v1 scope / honest edges
 
 - **Route change restarts the consumer** (the egress wiring is at process
   launch). Fine for a rare config action; a future version could make the
   splice re-resolve per connection to apply live, like `private_egress`.
+  (Applying it does require a real stop→start — a bare `StartInstance` is
+  a no-op on a running grain; `restart_instance` sends both.)
 - **Audit granularity.** The platform proxy audits the *provider*
   reaching a host (the provider is the one connecting), not the consumer.
   Stitching the chain across the two grains' audit rows (they're parented
