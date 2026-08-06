@@ -146,6 +146,110 @@ but its command is a thin in-grain client that opens a PTY launch
 subprocess), so browser terminal sessions show up in `list()`, the
 monitor, and the spool like every other process.
 
+## The flows, concretely
+
+### Enrollment: how the host grants access
+
+The remote host grants access the way it grants any SSH access — an
+`authorized_keys` line. There is no darude software on the host and no
+darude-shaped handshake; the grant is performed by someone who already
+has access, using the access they already have:
+
+1. Launch the grain (keyless, like a provider). First boot mints an
+   ed25519 keypair into private state.
+2. Open the grain's config UI: enter host, port, username. The UI
+   shows the **public key** and the one-liner to run on the host
+   (`echo 'ssh-ed25519 AAAA… darude:<instance>' >>
+   ~/.ssh/authorized_keys`).
+3. The owner (or the host's admin) runs that line over their existing
+   access — laptop SSH session, console, whatever. That *is* the
+   grant.
+4. Egress consent, by target class: public name → the grain's first
+   CONNECT parks a prompt-mode approval card for the owner; LAN IP →
+   an admin `private_egress` grant from the shell's egress tab.
+5. First successful connection records the host-key fingerprint
+   (TOFU); the UI displays it for out-of-band comparison against
+   `ssh-keygen -lf` on the host.
+
+Revocation is symmetric and independent on the two sides: darude-side
+sever cuts any delegate (or all of them) at the next call; host-side,
+deleting the `authorized_keys` line cuts the grain itself. The comment
+tag on the key line (`darude:<instance>`) exists so the host admin can
+see and remove exactly this grant.
+
+The host can also *attenuate* the grant with stock sshd machinery,
+and the config UI should suggest it: a dedicated user with a scoped
+sudo policy, and `authorized_keys` options —
+`from="<darude box's address>"` pins the source,
+`no-agent-forwarding,no-X11-forwarding` (and `no-port-forwarding`
+until the forwarding story exists) strip channel types the grain
+doesn't use. Remote-side policy stays the remote admin's; the grain
+never needs more than "what this unix user may do."
+
+### Per-call: where the bytes go
+
+One long-lived SSH transport per grain (SSH multiplexes channels
+natively — exec, SFTP, PTYs all ride one connection), so the CONNECT
+dance happens at connect/reconnect time, not per command:
+
+```mermaid
+sequenceDiagram
+    participant C as consumer (agent / monitor / UI)
+    participant K as caretaker
+    participant G as remote-host grain
+    participant B as egress-bridge (in sandbox)
+    participant P as platformd proxy
+    participant H as remote sshd
+
+    C->>K: workspace.v1 exec("df -h")
+    K->>K: sever check + audit row (workspace.v1#4)
+    K->>G: forward (capnp over session UDS)
+    Note over G,H: transport already up? skip to the exec channel
+    G->>B: TCP 127.0.0.1:3128 — "CONNECT host:22"
+    B->>P: splice onto the bind-mounted egress UDS
+    P->>P: allowlist / grant / block / resolve / SSRF checks
+    P->>H: TCP dial, "200", then blind byte splice
+    G-->>H: SSH handshake + auth (END-TO-END — proxy sees ciphertext)
+    G->>H: open exec channel, run command
+    H-->>G: stdout/stderr stream (encrypted on the wire)
+    G->>G: spool bytes (same 64 MiB head spool as workspace)
+    G-->>K: exit status + output blob (plaintext capnp)
+    K-->>C: forward
+```
+
+So yes — **every byte flows back through the platform, twice, in two
+different trust postures**: once as SSH ciphertext through the proxy's
+blind splice (the platform learns only "this grain ↔ host:22, N
+connections, when"), and once as plaintext capnp payloads crossing
+the caretaker from grain to consumer (audited per call, spooled in
+the grain, attenuated by rights). Only the grain sees both sides;
+that's what "trust terminus" means here. Streaming (`attach`) is the
+same path with TextWriter/ByteWriter chunks instead of one blob.
+
+Throughput-wise this is three userspace splices on one node (grain →
+bridge TCP/loopback → UDS → host TCP) — fine for admin traffic and
+log paging; nobody should back up a NAS through it.
+
+### What the remote host needs installed: nothing
+
+The remote end is a stock sshd. Requirements, in degrading order:
+
+- **exec + PTY**: any sshd (OpenSSH, dropbear on routers) — this is
+  the whole `launch`/`exec`/terminal surface.
+- **SFTP subsystem** for `readFile`/`writeFile` — default-on for
+  OpenSSH everywhere; often *absent* on dropbear/appliance builds, so
+  file ops should degrade to exec-based transport (`cat` out, `tee`
+  in, sizes via `wc -c`) when the subsystem is missing. Slower,
+  byte-identical, keeps routers in scope.
+- **`rg` if present, else `grep`/`find`** for `search`/`glob` —
+  detected, never required.
+
+No daemon, no agent binary, nothing to version or update on the host
+— deliberately. The alternative design (ship a remote agent speaking
+something richer than SSH) buys structured results at the cost of a
+deploy-and-update problem on every target and a bigger remote attack
+surface; the grain being the only smart end is the point.
+
 ## What the grain is, security-wise
 
 This grain is a **credential terminus with a real blast radius** — a
