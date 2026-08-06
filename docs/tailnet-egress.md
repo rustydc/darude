@@ -1,0 +1,126 @@
+# Tailnet egress: reach your own tailnet through a grain
+
+> **Status: implemented.** The grain is
+> `platformd-rs/crates/apps/egress-tailscale` — `main.rs` (settings, join
+> lifecycle, config UI) and `proxy.rs` (the CONNECT-over-UDS forward proxy
+> whose upstream dial goes over the tailnet). Built on a vendored fork of
+> [tailscale-rs](https://github.com/GeiserX/tailscale-rs)
+> (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`).
+> Packed static-musl by `scripts/pack-first-party.sh`.
+>
+> **Security: EXPERIMENTAL, UNAUDITED cryptography.** tailscale-rs is
+> pre-audit; its README says to assume traffic could be exposed in the
+> clear. The grain's config UI carries a red banner saying so. It is
+> strictly opt-in. Don't route sensitive traffic through it until
+> tailscale-rs is audited.
+
+## What it is
+
+An [egress provider](egress-providers.md) grain that joins **your own**
+Tailscale or Headscale tailnet and lets you route *another* grain's egress
+onto it. Route a grain through `egress-tailscale` and its outbound
+`CONNECT host:port` is dialed over the tailnet — reaching your tailnet
+peers (a home NAS, a homelab box behind NAT, a private service) with **no
+port-forward, no public exposure, and no platform admin**. The credential
+is your own auth key, the tailnet is your own; that's why it sits in the
+self-service (owner-scoped) tier, not the admin tier — exactly the
+reasoning in [egress-providers.md](egress-providers.md#the-control-plane-is-a-broker-row-owner-scoped-not-admin).
+
+It is the same grain shape as [`egress-filter`](egress-providers.md) with
+one thing swapped: where the filter dials the target through *its own*
+platform egress, this grain dials the target **over the tailnet**.
+
+## How it works
+
+Two faces, like every provider grain:
+
+```
+consumer egress ─(routed)→ egress-out.sock ─→ egress-tailscale ─→ tailnet peer
+                                                 │
+                                    control + DERP TCP dials
+                                                 │
+                                                 ↓
+                                 grain's HTTP CONNECT proxy (platform egress)
+                                                 │
+                                                 ↓
+                              controlplane.tailscale.com / DERP relays (or Headscale)
+```
+
+- **`egress-out.sock`** — the data plane. Each `CONNECT host:port` from a
+  routed consumer is terminated here and dialed over the tailnet with
+  `tailscale::Device::dial_tcp` (a userspace [smoltcp] netstack stream),
+  then spliced to the consumer with `copy_bidirectional`. Before a node
+  has joined it fail-clears with `503 Tailnet Not Connected` — never a
+  hang, never a fallthrough to un-tunnelled egress.
+- **`http.sock`** — the config UI. Paste an auth key (grain-private, never
+  echoed back), optionally a Headscale control URL and node hostname, hit
+  **Connect**. Status (`connecting` / `connected as 100.x.y.z` / `failed:
+  …`) is surfaced so a failed join isn't a silent no-op.
+
+The node joins as an **ephemeral leaf**: `accept_routes = false`,
+`advertise_exit_node = false`, `ephemeral = true` — it reaches peers, it
+doesn't reshape your tailnet, and an abandoned grain reaps its own node.
+The node key persists in the grain's state dir, so a restart rejoins as
+the same node.
+
+## Why a vendored fork
+
+A sandboxed grain runs in an empty netns; its **only** route out is the
+platform's HTTP `CONNECT` proxy on `HTTPS_PROXY` (SSRF-filtered, audited).
+Stock tailscale-rs dials its control server and DERP relays with a direct
+`TcpStream::connect`, which has no route inside a grain. The fork adds one
+shared helper — `ts_http_util::dial(host, port)` — that routes through the
+`CONNECT` proxy when one is set (else a direct connect, upstream
+behavior), and points the three outbound connect sites at it:
+
+- `geiserx_ts_http_util` — the control-key fetch + the shared `dial`.
+- `geiserx_ts_control` — the control-server dialer.
+- `geiserx_ts_derp` — the DERP relay dialer.
+
+Only those three crates (the ones with outbound connects) are vendored;
+the rest of the `geiserx_ts_*` tree resolves from crates.io. The redirect
+is a workspace `[patch.crates-io]` (the same mechanism darude already uses
+to vendor `capnp`). So tailscale's control + DERP path traverses the
+grain's audited egress like any other grain's traffic — no netns escape,
+no `CAP_NET_ADMIN`, no tun.
+
+## Pure Rust vs. `tailscaled` + SOCKS
+
+This grain embeds pure-Rust tailscale-rs rather than shipping the Go
+`tailscaled` and dialing its userspace SOCKS. The upside: one static-musl
+binary, no second process, no Go toolchain, and the control/DERP dials go
+through the same `dial` choke point as everything else. The downside is
+the load-bearing caveat above — **tailscale-rs's crypto is unaudited.**
+A `tailscaled` + userspace-networking-SOCKS variant (battle-tested crypto,
+heavier image) is a valid *alternative* grain with the identical
+`egress-out.sock` contract; the provider mechanism doesn't care which one
+serves the socket. Mullvad or a plain WireGuard gateway would be yet
+another grain, same shape.
+
+## Using it
+
+1. Install the `egress-tailscale` grain (you own it).
+2. Open its UI (shell → the grain's route `/`). Read the banner. Paste a
+   Tailscale auth key (or set a Headscale control URL + key). Connect.
+   Confirm the status line shows `connected as 100.x.y.z`.
+3. In the shell's **egress tab**, set another grain's *"routed through ▾"*
+   to this grain. That grain's egress now goes over your tailnet.
+4. To sever: clear the route (egress tab) — the consumer drops back to its
+   own egress on its next launch.
+
+## Validation ceiling (honest edges)
+
+- **Validated here:** compiles (native + static-musl), boots, binds both
+  sockets, the UI serves with the unaudited-crypto banner, and the proxy
+  fail-clears `503` before a node joins. The vendored fork's `dial` was
+  separately proven to fetch the Tailscale control key and reach a DERP
+  relay *through* the grain's CONNECT proxy.
+- **Not validated here:** a live tailnet join and an end-to-end dial to a
+  real peer — that needs a real Tailscale/Headscale auth key, which must
+  not be fabricated in a test. The join path is exercised the moment an
+  owner pastes a real key; the status line reports success or the exact
+  failure.
+- **Crypto is unaudited** (restated because it's the whole caveat). Opt-in
+  only.
+
+[smoltcp]: https://github.com/smoltcp-rs/smoltcp

@@ -295,12 +295,36 @@ impl Supervisor {
             command = wrapped;
         }
 
-        // Start the per-grain forward proxy before the grain comes up.
-        // Bind the UDS synchronously (so the bridge never races a
-        // not-yet-bound socket), then hand the listener to the proxy task.
+        // Start the per-grain egress data plane before the grain comes
+        // up. Bind the UDS synchronously (so the bridge never races a
+        // not-yet-bound socket), then hand the listener to whichever
+        // server the grain's egress is routed to:
+        //
+        //   - no route (the common case) → the platform's direct forward
+        //     proxy (allowlist + SSRF filter + audit), exactly as before.
+        //   - an egress ROUTE to a provider grain → splice the listener to
+        //     the provider's `egress-out.sock`, so the consumer's outbound
+        //     flows through that provider (a filter, a tailnet node, a VPN
+        //     gateway) instead of leaving directly (docs/egress-providers.md).
+        //     Protocol-blind: the consumer's CONNECT bytes go straight to
+        //     the provider, which terminates them.
         if proxied_egress {
-            match tokio::net::UnixListener::bind(&egress_sock) {
-                Ok(listener) => {
+            let route = self
+                .broker
+                .egress_route_for_instance(&row.id)
+                .unwrap_or_default()
+                // A self-route is a degenerate cycle — ignore it and fall
+                // back to direct egress (the route API rejects it too).
+                .filter(|provider| provider != &row.id);
+            let listener = tokio::net::UnixListener::bind(&egress_sock).map_err(|e| {
+                anyhow!(
+                    "instance {}: failed to bind egress socket {}: {e}",
+                    row.id,
+                    egress_sock.display()
+                )
+            })?;
+            match route {
+                None => {
                     crate::egress::start(
                         listener,
                         Arc::new(EgressPolicy::new(grain_egress_allow(&grain))),
@@ -308,12 +332,34 @@ impl Supervisor {
                         row.id.clone(),
                     );
                 }
-                Err(e) => {
-                    return Err(anyhow!(
-                        "instance {}: failed to bind egress proxy socket {}: {e}",
-                        row.id,
-                        egress_sock.display()
-                    ));
+                Some(provider_id) => {
+                    // Make sure the provider is up so its egress-out.sock
+                    // exists. Spawned (not awaited) — it's best-effort (a
+                    // not-yet-ready provider just fails the first
+                    // connections, which is safe: the consumer gets no
+                    // egress rather than un-filtered direct egress), and
+                    // awaiting would recurse start_instance → ensure_running
+                    // → start_instance.
+                    {
+                        let sup = self.clone();
+                        let provider_id = provider_id.clone();
+                        let consumer8 = row.id[..8].to_string();
+                        tokio::task::spawn_local(async move {
+                            if let Err(e) = sup.ensure_running(&provider_id).await {
+                                tracing::warn!(
+                                    consumer = %consumer8, provider = %provider_id,
+                                    "egress route: could not start provider: {e}"
+                                );
+                            }
+                        });
+                    }
+                    let provider_sock = self
+                        .data_dir
+                        .join("instances")
+                        .join(&provider_id)
+                        .join("run")
+                        .join("egress-out.sock");
+                    spawn_egress_route_splice(listener, provider_sock, row.id.clone(), provider_id);
                 }
             }
         }
@@ -1113,6 +1159,49 @@ impl Supervisor {
         tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }
+}
+
+/// Splice a routed consumer's egress socket to its provider grain's
+/// `egress-out.sock` (docs/egress-providers.md). Accept on the (already
+/// bound) consumer listener, and for each connection open the provider's
+/// socket and pump bytes both ways — protocol-blind, so the consumer's
+/// CONNECT request lands on the provider, which terminates it. The
+/// provider socket is re-dialed per connection, so a provider restart is
+/// transparent to already-launched consumers; a provider that's down (or
+/// gone) simply fails that connection — the consumer gets NO egress
+/// rather than falling through to un-filtered direct egress.
+fn spawn_egress_route_splice(
+    listener: tokio::net::UnixListener,
+    provider_sock: PathBuf,
+    consumer_id: String,
+    provider_id: String,
+) {
+    tokio::task::spawn_local(async move {
+        loop {
+            let (mut down, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(consumer = %consumer_id, "egress route: accept failed: {e}");
+                    break;
+                }
+            };
+            let provider_sock = provider_sock.clone();
+            let provider_id = provider_id.clone();
+            tokio::task::spawn_local(async move {
+                let mut up = match tokio::net::UnixStream::connect(&provider_sock).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!(
+                            provider = %provider_id,
+                            "egress route: provider egress-out.sock unavailable: {e}"
+                        );
+                        return;
+                    }
+                };
+                let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+            });
+        }
+    });
 }
 
 /// Build the OCI spec for a grain. The unpacked image *is* the rootfs (its own

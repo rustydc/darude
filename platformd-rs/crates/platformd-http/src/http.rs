@@ -2488,7 +2488,33 @@ async fn route_api_share_links_delete(
     }
 }
 
+/// POST /api/instances/:id/restart — a REAL restart: stop the grain, then
+/// start it. A bare `StartInstance` is a no-op on a running grain
+/// (`start_instance` returns early on Ready/Starting), so the "restart"
+/// button used to silently do nothing on a live grain — this cycles it
+/// (via `restart_instance`, which sends Stop then Start; the command loop
+/// awaits the stop inline before the relaunch). To merely wake a
+/// hibernated grain without disturbing a running one, use `/wake`.
 async fn route_api_instance_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    if state.supervisor_tx.is_none() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    }
+    restart_instance(&state, &instance_id);
+    json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
+}
+
+/// POST /api/instances/:id/wake — ensure the grain is running: start it if
+/// down, no-op if already up. The idempotent "boot a hibernated grain"
+/// path (the grain view kicks this when framing a not-yet-ready grain);
+/// unlike `/restart`, it never disturbs a running grain.
+async fn route_api_instance_wake(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
@@ -2793,6 +2819,9 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
     };
     let mut instance_names: HashMap<String, String> = HashMap::new();
     let mut instances = Vec::new();
+    // Grains that PROVIDE egress (manifest `egress_provider`) — the
+    // "route through…" picker's options.
+    let mut providers = Vec::new();
     for (id, package_id, name) in rows {
         if !manages(&id) {
             continue;
@@ -2805,6 +2834,13 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         else {
             continue;
         };
+        if manifest.grain.egress_provider {
+            providers.push(serde_json::json!({
+                "instanceId": id,
+                "name": name,
+                "appId": manifest.id,
+            }));
+        }
         if !darude_platformd_lib::manifest::grain_egress(&manifest.grain) {
             continue;
         }
@@ -2813,8 +2849,32 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             "name": name,
             "appId": manifest.id,
             "mode": state.broker.egress_mode(&id).unwrap_or_else(|_| "auto".into()),
+            // The provider this grain's egress is currently routed
+            // through (None = direct platform egress).
+            "route": state.broker.egress_route_for_instance(&id).ok().flatten(),
         }));
     }
+    // Live egress routes on the caller's grains — the "routed through"
+    // table. Scoped to managed consumers; provider names resolved where
+    // the provider is also the caller's.
+    let routes: Vec<_> = match state.broker.list_egress_routes() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    .into_iter()
+    .filter(|(_, consumer_id, ..)| user.is_admin || instance_names.contains_key(consumer_id))
+    .map(|(id, consumer_id, provider_id, set_by, created_at)| {
+        serde_json::json!({
+            "id": id,
+            "consumerId": consumer_id,
+            "consumerName": instance_names.get(&consumer_id),
+            "providerId": provider_id,
+            "providerName": instance_names.get(&provider_id),
+            "setBy": set_by,
+            "createdAt": created_at,
+        })
+    })
+    .collect();
     let grants = match state.broker.list_private_egress() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2875,7 +2935,13 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         .collect();
     json(
         StatusCode::OK,
-        serde_json::json!({ "grants": grants, "instances": instances, "domains": domains }),
+        serde_json::json!({
+            "grants": grants,
+            "instances": instances,
+            "domains": domains,
+            "providers": providers,
+            "routes": routes,
+        }),
     )
 }
 
@@ -3037,6 +3103,116 @@ async fn route_api_egress_unblock(
     match state.broker.unblock_egress_domain(&body.instance_id, body.host.trim(), &user.id) {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "unblocked": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- egress routing (point a grain's egress at a provider grain) ---
+//
+// Owner-scoped, NOT admin (docs/egress-providers.md): a route names two of
+// the OWNER'S OWN grains and reaches only what the provider reaches, so
+// there's no shared-resource / LAN foothold that the admin gate on
+// private-egress exists to prevent. The caller must manage BOTH the
+// consumer and the provider. Setting/clearing a route restarts the
+// consumer so the supervisor re-wires its egress data plane.
+
+#[derive(Deserialize)]
+struct EgressRoutePayload {
+    #[serde(rename = "consumerId")]
+    consumer_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: String,
+}
+
+/// POST /api/egress/route — route `consumerId`'s egress through
+/// `providerId` (which must be an egress provider). Owner-of-both gated.
+async fn route_api_egress_route_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressRoutePayload>,
+) -> Response {
+    // The caller must manage both grains — it's routing their own egress
+    // through their own provider.
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.consumer_id) {
+        return resp;
+    }
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.provider_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    if body.consumer_id == body.provider_id {
+        return err(StatusCode::BAD_REQUEST, "a grain cannot route egress through itself");
+    }
+    // The provider must actually provide egress (manifest `egress_provider`).
+    let is_provider = darude_platformd_lib::rpc::offer::read_manifest_for_instance(
+        &state.db,
+        &body.provider_id,
+    )
+    .map(|m| m.grain.egress_provider)
+    .unwrap_or(false);
+    if !is_provider {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "providerId is not an egress provider (its manifest lacks `egress_provider: true`)",
+        );
+    }
+    // A one-hop cycle guard (provider already routed back to the consumer);
+    // deeper cycles are the owner's to avoid.
+    if state.broker.egress_route_for_instance(&body.provider_id).ok().flatten().as_deref()
+        == Some(body.consumer_id.as_str())
+    {
+        return err(StatusCode::BAD_REQUEST, "that would form an egress routing cycle");
+    }
+    if let Err(e) = state.broker.set_egress_route(&body.consumer_id, &body.provider_id, &user.id) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    restart_instance(&state, &body.consumer_id);
+    json(StatusCode::OK, serde_json::json!({ "routed": true }))
+}
+
+#[derive(Deserialize)]
+struct EgressRouteClearPayload {
+    #[serde(rename = "consumerId", alias = "instanceId")]
+    consumer_id: String,
+}
+
+/// POST /api/egress/route/clear — clear a consumer's egress route (revert
+/// to direct platform egress). Owner-gated on the consumer.
+async fn route_api_egress_route_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressRouteClearPayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.consumer_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    match state.broker.clear_egress_route(&body.consumer_id, &user.id) {
+        Ok(n) => {
+            if n > 0 {
+                restart_instance(&state, &body.consumer_id);
+            }
+            json(StatusCode::OK, serde_json::json!({ "cleared": n }))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Ask the supervisor to restart an instance so its launch-time wiring —
+/// here, the egress data plane — is rebuilt. A bare `StartInstance` is a
+/// no-op on a running grain (`start_instance` returns early on
+/// Ready/Starting), so we must STOP then START. The command loop awaits
+/// `StopInstance` inline before processing the next command, so the two
+/// sends sequence correctly: the grain is fully signalled down before the
+/// relaunch. Best-effort (the grain re-reads the route at its next
+/// launch regardless).
+fn restart_instance(state: &AppState, instance_id: &str) {
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StopInstance(
+            instance_id.to_string(),
+        ));
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(
+            instance_id.to_string(),
+        ));
     }
 }
 
@@ -5419,6 +5595,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/egress/block", post(route_api_egress_block))
         .route("/api/egress/unblock", post(route_api_egress_unblock))
         .route("/api/egress/mode", post(route_api_egress_mode))
+        .route("/api/egress/route", post(route_api_egress_route_set))
+        .route("/api/egress/route/clear", post(route_api_egress_route_clear))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
@@ -5435,6 +5613,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id/restart",
             post(route_api_instance_restart),
+        )
+        .route(
+            "/api/instances/:instance_id/wake",
+            post(route_api_instance_wake),
         )
         .route(
             "/api/instances/:instance_id/rename",

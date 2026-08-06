@@ -1,0 +1,53 @@
+# egress-tailscale — an egress PROVIDER grain that reaches the user's own
+# Tailscale/Headscale tailnet (docs/egress-providers.md, docs/tailnet-egress.md).
+#
+# Provides egress for OTHER grains: it serves a CONNECT-over-UDS forward
+# proxy on `egress-out.sock`, and an owner routes another grain's egress
+# through it (shell → egress tab / POST /api/egress/route). The supervisor
+# splices the consumer's egress socket to this grain's egress-out.sock, so
+# the consumer's outbound flows here — and each CONNECT is dialed over the
+# TAILNET (`Device::dial_tcp`, userspace netstack), reaching the owner's
+# tailnet peers with no port-forward and no public exposure.
+#
+# The provider-swap story from docs/egress-providers.md, realized: the same
+# egress-provider shape as egress-filter, with the upstream dial swapped
+# from "this grain's own platform egress" to "a peer on the owner's
+# tailnet." Admin-free — the owner pastes their own auth key in the config
+# UI; the platform never sees the tailnet.
+#
+# SECURITY: built on tailscale-rs (pure Rust), whose cryptography is
+# UNAUDITED and EXPERIMENTAL. The config UI says so in a banner. Opt-in;
+# don't route sensitive traffic through it until tailscale-rs is audited.
+#
+# STATUS: target artifact. Built static-musl, packed FROM scratch by
+# scripts/pack-first-party.sh.
+
+id: egress-tailscale
+name: Tailnet Egress
+version: 0.1.0
+
+runtime:
+  type: image
+  image: "darude.local/egress-tailscale"
+  archive: "img.tar"
+  command: ["/egress-tailscale"]
+
+routes:
+  - path: /
+    type: http
+
+# Marks this grain as an egress provider: it serves egress-out.sock, and
+# the route API will accept it as a `providerId`. A provider still needs
+# its own egress (below) to reach anything.
+egress_provider: true
+
+requires:
+  # This provider's OWN egress — how tailscale's control + DERP traffic
+  # leaves the sandbox. A grain's only route out is the platform's HTTP
+  # CONNECT proxy, so the vendored tailscale-rs fork dials control + DERP
+  # THROUGH it (vendor/geiserx_ts_* + the workspace `[patch.crates-io]`).
+  # `egress: true` = any public host (still proxied, SSRF-filtered,
+  # audited); tailscale needs to reach controlplane.tailscale.com and the
+  # DERP relays (or the owner's Headscale + DERP).
+  net:
+    egress: true

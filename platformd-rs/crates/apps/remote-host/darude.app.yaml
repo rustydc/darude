@@ -1,0 +1,66 @@
+# remote-host — workspace.v1 over SSH to a machine darude does not run.
+#
+# The workspace grain is "a machine, as a capability" backed by a local
+# devcontainer; this grain provides the SAME workspace.v1 surface backed
+# by SSH to a remote host (a home server, a router, a VPS). One grain =
+# one host, the ha-bridge shape: the connection target and username are
+# entered through the grain's own web UI, the SSH keypair is minted inside
+# the grain (its private half never leaves — enrollment hands out only the
+# public key), and every byte out rides the per-grain egress proxy's
+# CONNECT tunnel. See docs/remote-host.md for the full design, the byte
+# path, and the v1 scope notes.
+#
+# Because it provides workspace.v1 unchanged, the existing ecosystem
+# attaches with no new schema: powerbox-offer this grain's workspace.v1
+# into workspace-monitor's `workspaces` slot for a dashboard, or share the
+# cap into an agent for remote exec/read/search tools — attenuable to
+# observe-only ("diagnose the disk alert" without command execution).
+#
+# STATUS: target artifact. Built static-musl and packed FROM scratch by
+# scripts/pack-first-party.sh (russh + russh-sftp are pure-Rust,
+# ring-backed, so they build under the same musl toolchain as the rest of
+# the catalog). Live run needs the packed image.
+
+id: remote-host
+name: Remote Host
+version: 0.1.0
+
+runtime:
+  type: image
+  image: "darude.local/remote-host"
+  archive: "img.tar"
+  command: ["/remote-host"]
+
+routes:
+  - path: /
+    type: http
+
+# The grain's authority vocabulary (grain-level), identical to the local
+# workspace: observe = read (list/info/attach/output, readFile/readLines,
+# search/glob); control = the mutating surface (launch/exec/writeFile/
+# write/signal/resize). A monitor gets observe only; an agent delegated an
+# attenuated cap can read files and page output on the host without ever
+# running a command. NOTE: `observe` is real authority here — reading
+# files as the remote user (possibly root) can reach /etc/shadow — so the
+# share dialog copy should read "read files and output on <host>", not
+# "view". owner implies control (the shell console rule).
+rights: [observe, control]
+api: workspace.v1
+
+requires:
+  # The reflective self-discovery handle: the durable exit-watch
+  # (Process.watch) re-derives its saved-token Triggers via Self.restore
+  # at each handshake (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
+  # The one way out of the empty netns is the platform's forward proxy.
+  # `egress: true` means any public host (the target is user-configured,
+  # unknown at package time — the ha-bridge shape). Prompt mode is the
+  # natural per-instance default: the owner approves exactly the one host
+  # the grain is configured with, and the ledger row pins it. A LAN target
+  # (192.168.x.x, a home server) additionally needs an ADMIN private-egress
+  # grant for that exact IP (shell -> egress tab, docs/private-egress.md) —
+  # which is the correct gate for a remote-admin connection into the LAN.
+  # The proxy's CONNECT tunnel is protocol- and port-blind, so SSH on :22
+  # rides it exactly like HTTPS on :443; no new egress machinery.
+  net:
+    egress: true

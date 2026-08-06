@@ -1,0 +1,36 @@
+# egress-filter — an egress PROVIDER grain (docs/egress-providers.md).
+#
+# Serves a CONNECT-over-UDS forward proxy on `egress-out.sock`. An owner
+# routes another grain's egress through this one (shell → egress tab); the
+# supervisor splices the consumer's egress socket to this grain's
+# `egress-out.sock`, so the consumer's outbound flows here, gets checked
+# against this grain's owner-set allowlist, and leaves through THIS grain's
+# own egress. The worked example of the egress-provider feature: attenuated,
+# shareable, severable egress with no consumer manifest change. A tailscale
+# provider is the same grain with the upstream dial swapped for a
+# userspace-tailscaled SOCKS.
+#
+# Packed static-musl FROM scratch by scripts/pack-first-party.sh.
+[package]
+name = "darude-egress-filter"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "egress-filter"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

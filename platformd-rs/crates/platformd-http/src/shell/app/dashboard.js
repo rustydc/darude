@@ -1212,6 +1212,7 @@ export function EgressTab() {
   const grants = data?.grants || [];
   const instances = data?.instances || [];
   const domains = data?.domains || [];
+  const providers = data?.providers || [];
   const [instanceId, setInstanceId] = useState("");
   const [host, setHost] = useState("");
   const [blockInstanceId, setBlockInstanceId] = useState("");
@@ -1273,6 +1274,15 @@ export function EgressTab() {
   async function setMode(i, mode) {
     const r = await post("/api/egress/mode", { instanceId: i.instanceId, mode });
     if (!r.ok) alert(r.data.error || "mode change failed");
+    reload();
+  }
+  // Route a grain's egress through a provider grain, or "" for direct
+  // platform egress. Either change restarts the consumer.
+  async function setRoute(consumerId, providerId) {
+    const r = providerId
+      ? await post("/api/egress/route", { consumerId, providerId })
+      : await post("/api/egress/route/clear", { consumerId });
+    if (!r.ok) alert(r.data.error || "route change failed");
     reload();
   }
 
@@ -1358,6 +1368,48 @@ export function EgressTab() {
             )}
       </tbody>
     </table>
+
+    <h2>egress routing</h2>
+    <p class="status">
+      Point a grain's egress through another grain that <em>provides</em>
+      egress (a filter, a tailnet node, a VPN gateway). The consumer then
+      reaches only what the provider allows, through the provider's own
+      egress — attenuated, severable egress with no manifest change.
+      Direct = the platform's forward proxy. Changing a route restarts the
+      grain. See docs/egress-providers.md.
+    </p>
+    ${providers.length === 0
+      ? html`<p class="status">
+          no egress-provider grains — install one (e.g. <code>egress-filter</code>)
+          and it appears here as a target.
+        </p>`
+      : html`<table>
+          <thead><tr><th>grain</th><th>routed through</th></tr></thead>
+          <tbody>
+            ${instances.length === 0
+              ? html`<tr><td colspan="2" class="status">no egress-capable grains you manage</td></tr>`
+              : instances.map(
+                  (i) => html`<tr key=${i.instanceId}>
+                    <td>${i.name} (${i.appId})</td>
+                    <td>
+                      <select
+                        value=${i.route || ""}
+                        onChange=${(e) => setRoute(i.instanceId, e.target.value)}
+                      >
+                        <option value="">— direct (platform proxy) —</option>
+                        ${providers
+                          .filter((p) => p.instanceId !== i.instanceId)
+                          .map(
+                            (p) => html`<option key=${p.instanceId} value=${p.instanceId}>
+                              ${p.name} (${p.appId})
+                            </option>`,
+                          )}
+                      </select>
+                    </td>
+                  </tr>`,
+                )}
+          </tbody>
+        </table>`}
 
     <h2>domains contacted</h2>
     <p class="status">

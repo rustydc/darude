@@ -1,0 +1,53 @@
+# remote-host — a workspace.v1 grain backed by SSH to a machine darude
+# does not run (a home server, a router, a VPS). The credential is minted
+# inside the grain and never crosses the membrane; every byte out rides
+# the per-grain egress proxy's CONNECT tunnel (docs/remote-host.md).
+#
+# Built static-musl and packed FROM scratch like the other bridge grains
+# (scripts/pack-first-party.sh). russh + russh-sftp are pure-Rust
+# (ring-backed), so they build under the same musl toolchain the rest of
+# the catalog already uses for ring/sqlite.
+[package]
+name = "darude-remote-host"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "remote-host"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# HTTP config/enrollment UI on the grain's http.sock (same stack the
+# ha-bridge config UI uses).
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+# The SSH transport + SFTP file exchange. russh's ring backend builds
+# static-musl (the toolchain already carries ring for rustls/sqlite);
+# russh-sftp is the high-level client for readFile/writeFile.
+russh = "0.54"
+russh-sftp = "2"
+# Keypair minting (ed25519, generated in-grain) uses rand's OsRng, which
+# implements the rand_core 0.6 traits russh's ssh-key fork wants.
+rand.workspace = true
+# searchOutput scans a process's output for a pattern (workspace.v1's
+# spool regex) in-grain, over bytes paged from the local spool or the
+# remote logfile.
+regex = "1"

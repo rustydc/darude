@@ -39,7 +39,11 @@ every connection, and keeps a per-grain ledger of every domain
 contacted — auto-approved on first use, or in **prompt mode** held
 for the grain owner's per-domain consent, and blockable per host from
 the shell either way (`docs/egress-ledger.md`) — so egress is,
-literally, a held capability. The
+literally, a held capability. And egress can itself be *provided by a
+grain*: an owner can route one grain's egress through another that
+serves a `egress-out.sock` forward proxy, so the platform proxy becomes
+just the default provider and a filter/tailnet/VPN grain is a drop-in
+alternative (`docs/egress-providers.md`). The
 OpenAI key lives only in the provider grain's private state.
 
 > **Implementation note.** This is a Rust codebase (`platformd-rs/`)
@@ -193,6 +197,29 @@ the gVisor tier and receive their authority as bound caps):
   pre-clones each into `~/repos/<name>`, and persists `$HOME` across
   hibernation — the cap is the only git authority, no tokens in the
   container.
+
+- **remote-host** — the same `workspace.v1` surface, but backed by SSH
+  to a machine darude doesn't run (a home server, a router, a VPS)
+  instead of a local devcontainer. The credential is an ed25519 keypair
+  minted *inside* the grain — its private half never leaves, enrollment
+  hands out only the public key — and every byte rides the per-grain
+  egress proxy's CONNECT tunnel (SSH on `:22` is protocol-blind to the
+  proxy, so no new egress machinery). "SSH access as a capability":
+  delegation is a severable, audited broker grant instead of a copied
+  key, and an agent can be handed an `observe`-only cap to read files and
+  page logs on the host without command execution
+  ([`docs/remote-host.md`](docs/remote-host.md)).
+
+- **egress-tailscale** — an egress *provider* grain that joins your own
+  Tailscale/Headscale tailnet, so you can route another grain's egress
+  onto it and reach your tailnet peers (a home NAS, a box behind NAT) with
+  no port-forward and no platform admin — your key, your tailnet. Pure
+  Rust (tailscale-rs in a userspace netstack, no tun), via a small
+  vendored fork that tunnels tailscale's own control + DERP through the
+  grain's CONNECT proxy — the only route a sandboxed grain has out.
+  **Opt-in and clearly labeled: tailscale-rs's crypto is unaudited**, so
+  it's for convenience against your own tailnet, not sensitive traffic
+  ([`docs/tailnet-egress.md`](docs/tailnet-egress.md)).
 
 > A **target artifact**: live execution awaits the runsc/skopeo
 > image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)

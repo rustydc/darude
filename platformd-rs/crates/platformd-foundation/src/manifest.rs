@@ -115,6 +115,14 @@ pub struct GrainConfig {
     /// (docs/grain-templates.md): it makes every boot fast instead of merely
     /// tolerated-slow. Template builds always get 180s regardless.
     pub ready_secs: Option<u64>,
+    /// This grain provides egress for OTHER grains (manifest
+    /// `egress_provider: true`) — it serves a CONNECT-over-UDS forward
+    /// proxy on `egress-out.sock`, and an owner can route another grain's
+    /// egress through it (docs/egress-providers.md). Marker only: it lets
+    /// the route API validate that a named provider actually provides
+    /// egress, and documents intent. A provider still needs its own
+    /// `net: egress` (or its own transport) to reach anything.
+    pub egress_provider: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -304,6 +312,8 @@ struct RawManifest {
     caps: Vec<String>,
     #[serde(default)]
     ready_secs: Option<u64>,
+    #[serde(default)]
+    egress_provider: bool,
     /// Retired multi-grain shapes, kept only to reject them with a
     /// pointer at the runtime-wiring replacement instead of a silent
     /// ignore.
@@ -421,6 +431,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         template: raw_m.template.clone(),
         caps: raw_m.caps.clone(),
         ready_secs: raw_m.ready_secs,
+        egress_provider: raw_m.egress_provider,
     };
 
     // Reject any self-declared capability outside the safe, self-service set.
@@ -771,6 +782,23 @@ requires:
         assert!(grain_egress(g));
         assert!(grain_egress_allow(g).is_empty()); // `egress: true` = any host
         assert!(!grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn parses_egress_provider_flag() {
+        let m = parse(
+            "id: eg\nname: Egress\nversion: 0.1.0\nruntime:\n  type: image\n  \
+             image: x\n  command: [\"/eg\"]\negress_provider: true\n",
+        )
+        .unwrap();
+        assert!(m.grain.egress_provider);
+        // Absent defaults to false (ordinary grains aren't providers).
+        let m2 = parse(
+            "id: x\nname: X\nversion: 0.1.0\nruntime:\n  type: image\n  \
+             image: x\n  command: [\"/x\"]\n",
+        )
+        .unwrap();
+        assert!(!m2.grain.egress_provider);
     }
 
     #[test]
