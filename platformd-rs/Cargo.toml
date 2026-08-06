@@ -29,6 +29,7 @@ members = [
     "crates/apps/workspace-init",
     "crates/apps/workspace-monitor",
     "crates/apps/remote-host",
+    "crates/apps/egress-filter",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",

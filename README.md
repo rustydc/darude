@@ -39,7 +39,11 @@ every connection, and keeps a per-grain ledger of every domain
 contacted — auto-approved on first use, or in **prompt mode** held
 for the grain owner's per-domain consent, and blockable per host from
 the shell either way (`docs/egress-ledger.md`) — so egress is,
-literally, a held capability. The
+literally, a held capability. And egress can itself be *provided by a
+grain*: an owner can route one grain's egress through another that
+serves a `egress-out.sock` forward proxy, so the platform proxy becomes
+just the default provider and a filter/tailnet/VPN grain is a drop-in
+alternative (`docs/egress-providers.md`). The
 OpenAI key lives only in the provider grain's private state.
 
 > **Implementation note.** This is a Rust codebase (`platformd-rs/`)

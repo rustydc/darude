@@ -3040,6 +3040,101 @@ async fn route_api_egress_unblock(
     }
 }
 
+// --- egress routing (point a grain's egress at a provider grain) ---
+//
+// Owner-scoped, NOT admin (docs/egress-providers.md): a route names two of
+// the OWNER'S OWN grains and reaches only what the provider reaches, so
+// there's no shared-resource / LAN foothold that the admin gate on
+// private-egress exists to prevent. The caller must manage BOTH the
+// consumer and the provider. Setting/clearing a route restarts the
+// consumer so the supervisor re-wires its egress data plane.
+
+#[derive(Deserialize)]
+struct EgressRoutePayload {
+    #[serde(rename = "consumerId")]
+    consumer_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: String,
+}
+
+/// POST /api/egress/route — route `consumerId`'s egress through
+/// `providerId` (which must be an egress provider). Owner-of-both gated.
+async fn route_api_egress_route_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressRoutePayload>,
+) -> Response {
+    // The caller must manage both grains — it's routing their own egress
+    // through their own provider.
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.consumer_id) {
+        return resp;
+    }
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.provider_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    if body.consumer_id == body.provider_id {
+        return err(StatusCode::BAD_REQUEST, "a grain cannot route egress through itself");
+    }
+    // The provider must actually provide egress (manifest `egress_provider`).
+    let is_provider = darude_platformd_lib::rpc::offer::read_manifest_for_instance(
+        &state.db,
+        &body.provider_id,
+    )
+    .map(|m| m.grain.egress_provider)
+    .unwrap_or(false);
+    if !is_provider {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "providerId is not an egress provider (its manifest lacks `egress_provider: true`)",
+        );
+    }
+    // A one-hop cycle guard (provider already routed back to the consumer);
+    // deeper cycles are the owner's to avoid.
+    if state.broker.egress_route_for_instance(&body.provider_id).ok().flatten().as_deref()
+        == Some(body.consumer_id.as_str())
+    {
+        return err(StatusCode::BAD_REQUEST, "that would form an egress routing cycle");
+    }
+    if let Err(e) = state.broker.set_egress_route(&body.consumer_id, &body.provider_id, &user.id) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    restart_instance(&state, &body.consumer_id);
+    json(StatusCode::OK, serde_json::json!({ "routed": true }))
+}
+
+/// POST /api/egress/route/clear — clear a consumer's egress route (revert
+/// to direct platform egress). Owner-gated on the consumer.
+async fn route_api_egress_route_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressDomainPayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    match state.broker.clear_egress_route(&body.instance_id, &user.id) {
+        Ok(n) => {
+            if n > 0 {
+                restart_instance(&state, &body.instance_id);
+            }
+            json(StatusCode::OK, serde_json::json!({ "cleared": n }))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Ask the supervisor to (re)start an instance so its launch-time wiring —
+/// here, the egress data plane — is rebuilt. Best-effort.
+fn restart_instance(state: &AppState, instance_id: &str) {
+    if let Some(tx) = &state.supervisor_tx {
+        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(
+            instance_id.to_string(),
+        ));
+    }
+}
+
 // --- spawn ledger (owner-facing: what each grain spawns, and blocks) ---
 //
 // The egress-ledger surface applied to spawning (docs/spawn-policy.md):
@@ -5419,6 +5514,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/egress/block", post(route_api_egress_block))
         .route("/api/egress/unblock", post(route_api_egress_unblock))
         .route("/api/egress/mode", post(route_api_egress_mode))
+        .route("/api/egress/route", post(route_api_egress_route_set))
+        .route("/api/egress/route/clear", post(route_api_egress_route_clear))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))

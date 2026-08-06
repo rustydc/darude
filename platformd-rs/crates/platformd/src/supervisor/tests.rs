@@ -313,6 +313,7 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         template: None,
         caps: vec![],
         ready_secs: None,
+        egress_provider: false,
     }
 }
 
