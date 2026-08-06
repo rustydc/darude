@@ -3103,21 +3103,27 @@ async fn route_api_egress_route_set(
     json(StatusCode::OK, serde_json::json!({ "routed": true }))
 }
 
+#[derive(Deserialize)]
+struct EgressRouteClearPayload {
+    #[serde(rename = "consumerId", alias = "instanceId")]
+    consumer_id: String,
+}
+
 /// POST /api/egress/route/clear — clear a consumer's egress route (revert
 /// to direct platform egress). Owner-gated on the consumer.
 async fn route_api_egress_route_clear(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<EgressDomainPayload>,
+    Json(body): Json<EgressRouteClearPayload>,
 ) -> Response {
-    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.consumer_id) {
         return resp;
     }
     let user = session_user(&state, &headers).expect("checked by require_instance_manager");
-    match state.broker.clear_egress_route(&body.instance_id, &user.id) {
+    match state.broker.clear_egress_route(&body.consumer_id, &user.id) {
         Ok(n) => {
             if n > 0 {
-                restart_instance(&state, &body.instance_id);
+                restart_instance(&state, &body.consumer_id);
             }
             json(StatusCode::OK, serde_json::json!({ "cleared": n }))
         }
