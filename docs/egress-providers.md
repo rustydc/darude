@@ -3,9 +3,12 @@
 > **Status: implemented (v1).** Broker: `egress_routes` (owner-scoped
 > binding, `crates/broker`). Supervisor: launch-time data-plane splice
 > (`crates/platformd/src/supervisor/launch.rs`). API:
-> `POST /api/egress/route` + `/clear` (owner-of-both). Manifest:
-> `egress_provider: true`. Worked provider: `crates/apps/egress-filter`.
-> The tailnet provider is the documented next consumer (see the end).
+> `POST /api/egress/route` + `/clear` (owner-of-both); `GET /api/egress`
+> also returns `providers` + per-grain `route`. Shell: the egress tab's
+> **"egress routing"** section — a per-grain "routed through ▾" dropdown
+> of the owner's provider grains. Manifest: `egress_provider: true`.
+> Worked provider: `crates/apps/egress-filter`. The tailnet provider is
+> the documented next consumer (see the end).
 
 darude's founding claim is that "network egress is a held capability
 rather than ambient authority" — but egress was the one authority that

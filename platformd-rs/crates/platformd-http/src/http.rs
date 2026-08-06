@@ -2793,6 +2793,9 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
     };
     let mut instance_names: HashMap<String, String> = HashMap::new();
     let mut instances = Vec::new();
+    // Grains that PROVIDE egress (manifest `egress_provider`) — the
+    // "route through…" picker's options.
+    let mut providers = Vec::new();
     for (id, package_id, name) in rows {
         if !manages(&id) {
             continue;
@@ -2805,6 +2808,13 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         else {
             continue;
         };
+        if manifest.grain.egress_provider {
+            providers.push(serde_json::json!({
+                "instanceId": id,
+                "name": name,
+                "appId": manifest.id,
+            }));
+        }
         if !darude_platformd_lib::manifest::grain_egress(&manifest.grain) {
             continue;
         }
@@ -2813,8 +2823,32 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             "name": name,
             "appId": manifest.id,
             "mode": state.broker.egress_mode(&id).unwrap_or_else(|_| "auto".into()),
+            // The provider this grain's egress is currently routed
+            // through (None = direct platform egress).
+            "route": state.broker.egress_route_for_instance(&id).ok().flatten(),
         }));
     }
+    // Live egress routes on the caller's grains — the "routed through"
+    // table. Scoped to managed consumers; provider names resolved where
+    // the provider is also the caller's.
+    let routes: Vec<_> = match state.broker.list_egress_routes() {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    .into_iter()
+    .filter(|(_, consumer_id, ..)| user.is_admin || instance_names.contains_key(consumer_id))
+    .map(|(id, consumer_id, provider_id, set_by, created_at)| {
+        serde_json::json!({
+            "id": id,
+            "consumerId": consumer_id,
+            "consumerName": instance_names.get(&consumer_id),
+            "providerId": provider_id,
+            "providerName": instance_names.get(&provider_id),
+            "setBy": set_by,
+            "createdAt": created_at,
+        })
+    })
+    .collect();
     let grants = match state.broker.list_private_egress() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2875,7 +2909,13 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         .collect();
     json(
         StatusCode::OK,
-        serde_json::json!({ "grants": grants, "instances": instances, "domains": domains }),
+        serde_json::json!({
+            "grants": grants,
+            "instances": instances,
+            "domains": domains,
+            "providers": providers,
+            "routes": routes,
+        }),
     )
 }
 
