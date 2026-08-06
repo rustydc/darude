@@ -1514,13 +1514,15 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
 // to ready. Non-managers keep the old behavior (the iframe request
 // itself blocks on wake-on-call). Mounting the log view also kicks an
 // explicit wake: with no iframe request in flight, nothing else would
-// start a hibernated grain (restart is a no-op on a running one).
+// start a hibernated grain. Use /wake (start-if-down, no-op if already
+// up) — NOT /restart, which now genuinely stops+starts and would cycle a
+// grain that's merely mid-boot.
 function GrainView({ inst, me }) {
   const canManage = me.is_admin || inst.owner_id === me.id;
   const framable = !!inst.route_url;
   const booting = framable && inst.status !== "ready" && canManage;
   useEffect(() => {
-    if (booting) post(`/api/instances/${inst.id}/restart`);
+    if (booting) post(`/api/instances/${inst.id}/wake`);
   }, [inst.id, booting]);
   if (!framable) return html`<${GrainNoUiView} inst=${inst} canManage=${canManage} />`;
   if (booting) {

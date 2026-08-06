@@ -2488,7 +2488,33 @@ async fn route_api_share_links_delete(
     }
 }
 
+/// POST /api/instances/:id/restart — a REAL restart: stop the grain, then
+/// start it. A bare `StartInstance` is a no-op on a running grain
+/// (`start_instance` returns early on Ready/Starting), so the "restart"
+/// button used to silently do nothing on a live grain — this cycles it
+/// (via `restart_instance`, which sends Stop then Start; the command loop
+/// awaits the stop inline before the relaunch). To merely wake a
+/// hibernated grain without disturbing a running one, use `/wake`.
 async fn route_api_instance_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
+        return resp;
+    }
+    if state.supervisor_tx.is_none() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    }
+    restart_instance(&state, &instance_id);
+    json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
+}
+
+/// POST /api/instances/:id/wake — ensure the grain is running: start it if
+/// down, no-op if already up. The idempotent "boot a hibernated grain"
+/// path (the grain view kicks this when framing a not-yet-ready grain);
+/// unlike `/restart`, it never disturbs a running grain.
+async fn route_api_instance_wake(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
@@ -5587,6 +5613,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/instances/:instance_id/restart",
             post(route_api_instance_restart),
+        )
+        .route(
+            "/api/instances/:instance_id/wake",
+            post(route_api_instance_wake),
         )
         .route(
             "/api/instances/:instance_id/rename",
