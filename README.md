@@ -210,6 +210,17 @@ the gVisor tier and receive their authority as bound caps):
   page logs on the host without command execution
   ([`docs/remote-host.md`](docs/remote-host.md)).
 
+- **egress-tailscale** — an egress *provider* grain that joins your own
+  Tailscale/Headscale tailnet, so you can route another grain's egress
+  onto it and reach your tailnet peers (a home NAS, a box behind NAT) with
+  no port-forward and no platform admin — your key, your tailnet. Pure
+  Rust (tailscale-rs in a userspace netstack, no tun), via a small
+  vendored fork that tunnels tailscale's own control + DERP through the
+  grain's CONNECT proxy — the only route a sandboxed grain has out.
+  **Opt-in and clearly labeled: tailscale-rs's crypto is unaudited**, so
+  it's for convenience against your own tailnet, not sensitive traffic
+  ([`docs/tailnet-egress.md`](docs/tailnet-egress.md)).
+
 > A **target artifact**: live execution awaits the runsc/skopeo
 > image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
 > tracks.

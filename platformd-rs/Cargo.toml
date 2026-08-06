@@ -30,6 +30,7 @@ members = [
     "crates/apps/workspace-monitor",
     "crates/apps/remote-host",
     "crates/apps/egress-filter",
+    "crates/apps/egress-tailscale",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",
@@ -114,6 +115,16 @@ bytes = "1"
 # in the graph and generated code stays binary-compatible.
 [patch.crates-io]
 capnp = { path = "vendor/capnp" }
+# Vendored fork of tailscale-rs (GeiserX) for the egress-tailscale grain
+# (docs/egress-providers.md). Three crates carry a one-function patch:
+# their control + DERP TCP dials go through the grain's HTTP CONNECT proxy
+# (`ts_http_util::dial`), because a sandboxed grain's only egress is that
+# proxy — upstream dials directly and so can't reach the tailnet from
+# inside a grain. Only these three (the crates with outbound connects) are
+# vendored; the rest of the geiserx_ts_* tree resolves from crates.io.
+geiserx_ts_http_util = { path = "vendor/geiserx_ts_http_util" }
+geiserx_ts_control = { path = "vendor/geiserx_ts_control" }
+geiserx_ts_derp = { path = "vendor/geiserx_ts_derp" }
 
 # --- Build-time tuning -------------------------------------------------
 # The dev inner loop (edit a source file, rebuild platformd) is ~7x faster

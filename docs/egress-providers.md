@@ -140,15 +140,31 @@ mechanism as `session.sock`.)
   per-connection chokepoint, needs `CAP_NET_ADMIN`, and fights gVisor —
   reserved for an explicit trusted-gateway mode, not this.
 
-## The tailnet provider (next consumer)
+## The tailnet provider (implemented)
 
-Bring-your-own Tailscale is an egress provider, not a bolt-on: an
-`egress-tailscale` grain holds the user's auth key (grain-private, minted
-/ pasted via its own UI), runs `tailscaled` in **userspace-networking**
-mode (no tun, no `CAP_NET_ADMIN`) with its control/DERP tunnelled out
-through its own platform egress, and its `egress-out.sock` dials the
-tailnet peer via tailscaled's SOCKS. It's admin-free for the reason above
-— the credential and the tailnet are the user's own — and it's the same
-grain shape as `egress-filter` with the upstream dial swapped. That's the
-payoff of doing egress-as-a-provider instead of baking a VPN client into
-`remote-host`: one mechanism, many transports.
+Bring-your-own Tailscale is an egress provider, not a bolt-on:
+**`apps/egress-tailscale`** is the same grain shape as `egress-filter`
+with the upstream dial swapped from "this grain's platform egress" to "a
+peer on the user's tailnet." The user pastes their own auth key in the
+grain's config UI (grain-private, never seen by the platform), the grain
+joins the tailnet as an ephemeral leaf node, and its `egress-out.sock`
+dials each `CONNECT host:port` **over the tailnet**. Route a grain through
+it and that grain reaches the user's tailnet peers — a home NAS, a homelab
+box behind NAT — with no port-forward and no public exposure. Admin-free
+for the reason above: the credential and the tailnet are the user's own.
+It's the payoff of egress-as-a-provider — one mechanism, many transports —
+without baking a VPN client into `remote-host`. Full write-up:
+[docs/tailnet-egress.md](tailnet-egress.md).
+
+It is **pure Rust**, not `tailscaled` + SOCKS: it embeds
+[tailscale-rs](https://github.com/GeiserX/tailscale-rs) (userspace
+[smoltcp](https://github.com/smoltcp-rs/smoltcp) netstack, no tun, no
+`CAP_NET_ADMIN`) via a small **vendored fork** — the fork routes
+tailscale's own control + DERP TCP dials through the grain's HTTP CONNECT
+proxy (`vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`), because
+a sandboxed grain's only egress *is* that proxy. **Security caveat:**
+tailscale-rs's cryptography is UNAUDITED and EXPERIMENTAL — the grain's UI
+says so in a banner, and it's strictly opt-in. Don't route sensitive
+traffic through it until tailscale-rs is audited; for a battle-tested
+crypto path, a `tailscaled` + userspace-SOCKS variant remains a valid
+alternative grain.

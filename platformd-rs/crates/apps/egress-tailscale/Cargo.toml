@@ -1,0 +1,46 @@
+# egress-tailscale — an egress PROVIDER grain that reaches the user's own
+# Tailscale/Headscale tailnet (docs/egress-providers.md, docs/tailnet-egress.md).
+#
+# Route another grain's egress through this one and it reaches the user's
+# tailnet peers (a home NAS, a homelab box behind NAT) — no port-forward,
+# no public exposure, admin-free (the user's own key → the user's own
+# tailnet). Serves the CONNECT-over-UDS forward proxy on egress-out.sock;
+# each CONNECT is dialed over the tailnet via `Server::dial_tcp`.
+#
+# Pure Rust, built on a VENDORED FORK of tailscale-rs (GeiserX): the fork
+# routes tailscale's own control + DERP TCP dials through the grain's HTTP
+# CONNECT proxy (see platformd-rs/vendor/geiserx_ts_* and the workspace
+# `[patch.crates-io]`), since a sandboxed grain's only egress is that
+# proxy. Userspace netstack, no TUN, no CAP_NET_ADMIN.
+#
+# SECURITY: tailscale-rs is EXPERIMENTAL and its crypto is UNAUDITED — the
+# upstream README says to assume traffic could be exposed. This grain is
+# opt-in and clearly labeled as such; do not route sensitive traffic
+# through it until tailscale-rs is audited.
+[package]
+name = "darude-egress-tailscale"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "egress-tailscale"
+path = "src/main.rs"
+
+[dependencies]
+# The vendored/patched tailscale-rs fork (proxy-aware control + DERP).
+geiserx_tailscale = "0.43"
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
