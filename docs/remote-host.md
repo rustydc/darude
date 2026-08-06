@@ -1,4 +1,14 @@
-# Remote host: a workspace-shaped grain over SSH (design sketch)
+# Remote host: a workspace-shaped grain over SSH
+
+> **Status: implemented (v1).** The grain is
+> `platformd-rs/crates/apps/remote-host` — `config.rs` (credential +
+> host-key state), `connect.rs` (the CONNECT dialer), `ssh.rs` (the
+> SSH-backed process manager), `workspace.rs` (the workspace.v1 capnp
+> adapter), `config_ui.rs` (enrollment UI), `main.rs` (wiring). Packed
+> static-musl by `scripts/pack-first-party.sh`. The v1 scope notes below
+> ("what v1 actually requires", the method table's caveats) are current;
+> `watch` (durable exit notification) and `searchOutput` return "not
+> implemented" in v1, and process lifetime is connection-scoped.
 
 The workspace grain is "a machine, as a capability": `workspace.v1`
 (launch/exec/attach/read/write/search) with `[observe, control]`
@@ -284,15 +294,33 @@ how much they matter:
   readFile away. The share dialog copy should say "read files and
   output on <host> as <user>", not "view".
 
-## What v1 actually requires
+## How v1 was built
 
-Platform: **nothing** for the TCP path. The whole feature is one new
-app crate (`apps/remote-host`): russh + SFTP + a CONNECT dialer,
-the config/enrollment UI, and the workspace.v1 provider glue — where
-the process/spool/PTY/search plumbing should be **factored out of
-workspace-init into a shared crate** rather than copied; workspace-init
-already separates `process.rs`/`pty.rs`/`search.rs` cleanly, and the
-only difference is what's on the other end of the byte streams.
+Platform: **nothing** for the TCP path — as predicted, the whole
+feature landed as one new app crate (`apps/remote-host`) with zero
+platform changes.
+
+On the "factor out a shared crate vs. copy" question the sketch raised:
+v1 **does not** share a crate with workspace-init, and that turned out
+to be the right call. The reusable surface is narrower than it looks.
+workspace-init's `process.rs`/`pty.rs`/`search.rs` are all about *local*
+I/O — fork/exec, a host PTY via `openpty`, ripgrep's engine over a local
+tree. Every one of those is replaced wholesale here: a launch is an SSH
+exec/PTY channel, search is a remote `rg`/`grep` over an exec channel,
+files are SFTP. What genuinely transfers is the *shape* — the
+registry + replay-buffer + broadcast-tail + on-disk-spool discipline in
+`process.rs`, and the capnp marshalling in `workspace.rs` — and that
+shape is small enough that mirroring it (with the byte source swapped for
+russh channels) is clearer than a trait-generic core threaded through two
+very different backends. `ssh.rs` deliberately keeps `process.rs`'s
+method names and the identical `push_chunk` spool discipline so the two
+read as siblings; if a third workspace.v1 backend ever appears, *that's*
+the moment to extract the common core, with three data points instead of
+a guess.
+
+The one real dependency risk — russh's crypto under static-musl — is a
+non-issue: russh 0.54 + russh-sftp are pure-Rust and ring-backed, and
+the catalog's musl toolchain already builds ring for rustls/sqlite.
 
 Optional platform follow-ups this app motivates, none blocking:
 port-scoped egress grants (`192.168.1.5:22`); a UDP relay for WoL;

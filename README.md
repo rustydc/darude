@@ -194,6 +194,18 @@ the gVisor tier and receive their authority as bound caps):
   hibernation — the cap is the only git authority, no tokens in the
   container.
 
+- **remote-host** — the same `workspace.v1` surface, but backed by SSH
+  to a machine darude doesn't run (a home server, a router, a VPS)
+  instead of a local devcontainer. The credential is an ed25519 keypair
+  minted *inside* the grain — its private half never leaves, enrollment
+  hands out only the public key — and every byte rides the per-grain
+  egress proxy's CONNECT tunnel (SSH on `:22` is protocol-blind to the
+  proxy, so no new egress machinery). "SSH access as a capability":
+  delegation is a severable, audited broker grant instead of a copied
+  key, and an agent can be handed an `observe`-only cap to read files and
+  page logs on the host without command execution
+  ([`docs/remote-host.md`](docs/remote-host.md)).
+
 > A **target artifact**: live execution awaits the runsc/skopeo
 > image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
 > tracks.

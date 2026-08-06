@@ -28,6 +28,7 @@ members = [
     "crates/apps/github-bridge",
     "crates/apps/workspace-init",
     "crates/apps/workspace-monitor",
+    "crates/apps/remote-host",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",
     "crates/apps/rustpad-bridge",
