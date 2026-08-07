@@ -42,7 +42,15 @@
 //     the row parks as pending, the owner gets pinged, and approval
 //     opens the host on the next connection. Hosts the manifest
 //     allowlist names (author-declared, installer-accepted) and
-//     admin-granted private literals never prompt. An admin/owner can
+//     admin-granted private literals never prompt. In **all** mode
+//     everything the policy permits is pre-approved and allowed
+//     connections go unrecorded — no audit row, no ledger row — the
+//     owner's opt-out for grains whose egress is a peer swarm
+//     (thousands of ephemeral IPs would drown both surfaces, and a
+//     ledger write per dial is real cost). Enforcement is untouched:
+//     the allowlist, SSRF filter, and blocks still apply, denied
+//     attempts still audit and record (rare, high-signal), and the
+//     mode flip itself is audited. An admin/owner can
 //     also block any entry (or pre-emptively block or approve a
 //     host/wildcard never contacted); approvals, blocks, and the mode
 //     are consulted live per connection, same as private-egress
@@ -205,7 +213,10 @@ async fn handle_conn(
     // allowlist; losing them must not take working egress down) and
     // the mode falls back to auto.
     let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
-    let prompt = broker.egress_mode(&subject).map(|m| m == "prompt").unwrap_or(false);
+    let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
+    let prompt = mode == "prompt";
+    // 'all' mutes recording for allowed traffic only — see should_record.
+    let quiet = mode == "all";
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
@@ -213,11 +224,15 @@ async fn handle_conn(
         let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
         // TOFU ledger: remember every host this grain asked for —
         // allowed (stamping the auto/manifest approval), denied, or
-        // parked pending the owner.
-        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        // parked pending the owner. 'all' mode skips the allowed rows.
+        if should_record(quiet, result.is_ok()) {
+            let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        }
         match result {
             Ok((upstream, _)) => {
-                audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                if !quiet {
+                    audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                }
                 client
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     .await?;
@@ -249,16 +264,20 @@ async fn handle_conn(
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
         let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
-        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        if should_record(quiet, result.is_ok()) {
+            let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        }
         match result {
             Ok((mut upstream, _)) => {
-                audit(
-                    &broker,
-                    &subject,
-                    format!("{method} http://{host}:{port}{path}"),
-                    AuditStatus::Ok,
-                    None,
-                );
+                if !quiet {
+                    audit(
+                        &broker,
+                        &subject,
+                        format!("{method} http://{host}:{port}{path}"),
+                        AuditStatus::Ok,
+                        None,
+                    );
+                }
                 // Rewrite the request line to origin-form and replay the
                 // remaining headers + any buffered body verbatim.
                 let rest_of_head = &head_str[request_line.len()..]; // starts with \r\n…
@@ -288,6 +307,14 @@ async fn handle_conn(
             .await?;
         Ok(())
     }
+}
+
+/// Should this contact land in the audit stream + domain ledger?
+/// `quiet` ('all' mode) mutes allowed traffic only — denials always
+/// record, whatever the mode: they're rare, high-signal, and the
+/// blocked/denied counters are how a probing grain gets noticed.
+fn should_record(quiet: bool, allowed: bool) -> bool {
+    !quiet || !allowed
 }
 
 /// Map a proxy decision to its ledger record.
@@ -931,6 +958,49 @@ mod tests {
             .unwrap();
         assert!(row.pending_at.is_none());
         assert_eq!(row.denied_count, 1);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn all_mode_mutes_allowed_traffic_only() {
+        // quiet=false (auto/prompt): everything records.
+        assert!(should_record(false, true));
+        assert!(should_record(false, false));
+        // quiet=true ('all'): allowed traffic is muted, denials record.
+        assert!(!should_record(true, true));
+        assert!(should_record(true, false));
+    }
+
+    #[tokio::test]
+    async fn all_mode_still_records_and_audits_denials() {
+        // 'all' mode is a recording opt-out, not an enforcement one: a
+        // denied target (here a non-allowlisted IP literal) is still
+        // refused, still lands in the ledger with a denied count, and
+        // never parks anything pending (there is no prompt gate to wait
+        // on). The allowed-path mute is covered by should_record above —
+        // exercising it live would need a reachable public upstream.
+        let sock = temp_sock("allmode");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.set_egress_mode("inst-test", "all", "owner1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let resp =
+                    connect_and_get_status(&sock, b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n").await;
+                assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        assert!(broker.list_pending_egress().unwrap().is_empty());
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.instance_id == "inst-test" && r.host == "1.2.3.4")
+            .unwrap();
+        assert_eq!(row.denied_count, 1);
+        assert!(row.pending_at.is_none());
         let _ = std::fs::remove_file(&sock);
     }
 

@@ -1348,7 +1348,10 @@ export function EgressTab() {
       auto-approvals. prompt: a new host (one the app's manifest doesn't
       already allowlist) is refused until you approve it — a pending
       card appears on the instances tab (and a push, if subscribed).
-      Applies to the grain's next connection.
+      all: everything the policy permits proceeds with no per-host
+      record — for swarm-heavy grains (torrents, P2P) whose peer lists
+      would drown the ledger; blocks still cut, and denied attempts are
+      still recorded. Applies to the grain's next connection.
     </p>
     <table>
       <thead><tr><th>grain</th><th>mode</th><th></th></tr></thead>
@@ -1358,11 +1361,13 @@ export function EgressTab() {
           : instances.map(
               (i) => html`<tr key=${i.instanceId}>
                 <td>${i.name} (${i.appId})</td>
-                <td><${Pill} kind=${i.mode === "prompt" ? "admin" : "alive"}>${i.mode}<//></td>
+                <td><${Pill} kind=${i.mode === "prompt" ? "admin" : i.mode === "all" ? "agent" : "alive"}>${i.mode}<//></td>
                 <td>
-                  <button onClick=${() => setMode(i, i.mode === "prompt" ? "auto" : "prompt")}>
-                    switch to ${i.mode === "prompt" ? "auto" : "prompt"}
-                  </button>
+                  <select value=${i.mode} onChange=${(e) => setMode(i, e.target.value)}>
+                    <option value="auto">auto</option>
+                    <option value="prompt">prompt</option>
+                    <option value="all">all (no per-host log)</option>
+                  </select>
                 </td>
               </tr>`,
             )}

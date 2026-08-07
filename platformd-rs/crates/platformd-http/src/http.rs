@@ -3431,9 +3431,11 @@ struct EgressModePayload {
     mode: String,
 }
 
-/// POST /api/egress/mode — owner/admin flips an instance between
-/// 'auto' (first contact self-approves) and 'prompt' (new domains wait
-/// on the owner). Applies to the next connection.
+/// POST /api/egress/mode — owner/admin sets an instance's egress mode:
+/// 'auto' (first contact self-approves), 'prompt' (new domains wait on
+/// the owner), or 'all' (allowed traffic goes unrecorded — the opt-out
+/// for peer-swarm grains; denials still record). Applies to the next
+/// connection.
 async fn route_api_egress_mode(
     State(state): State<AppState>,
     headers: HeaderMap,
