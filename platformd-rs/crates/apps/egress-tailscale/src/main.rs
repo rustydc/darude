@@ -48,6 +48,17 @@ struct Settings {
     control_url: String,
     #[serde(default)]
     hostname: String,
+    /// Optional exit node: a peer that advertises a default route
+    /// (`tailscale up --advertise-exit-node`). Empty = reach tailnet
+    /// peers only (the leaf default). Set to an exit node's tailnet IP
+    /// or MagicDNS name and this grain routes PUBLIC internet traffic —
+    /// TCP and UDP alike — out through that peer's origin, so a routed
+    /// consumer reaches the public internet from the exit node's IP,
+    /// not the platform host's. This is the full-tunnel path that makes
+    /// public UDP over the tailnet work (a plain leaf reaches only
+    /// tailnet-local addresses).
+    #[serde(default)]
+    exit_node: String,
 }
 
 impl Settings {
@@ -132,6 +143,21 @@ async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
     // an exit node — this grain reaches peers, it does not reshape the tailnet.
     config.accept_routes = false;
     config.advertise_exit_node = false;
+    // Optional full-tunnel: routing through an exit node installs that
+    // peer's advertised default route (`0.0.0.0/0`), so public
+    // internet traffic — TCP dials and UDP associations both — egresses
+    // via the exit node's origin IP instead of being dropped as
+    // un-routed. Independent of accept_routes (the default route rides
+    // the exit-node selection, not the subnet-route accept). The
+    // selector parses infallibly: an IP literal → Ip, anything else →
+    // MagicDNS Name, re-resolved against the live peer set on each
+    // netmap change. A typo'd/absent exit node resolves to nothing and
+    // fails closed (public traffic dropped, tailnet peers still
+    // reachable).
+    let exit = settings.exit_node.trim();
+    if !exit.is_empty() {
+        config.exit_node = Some(exit.parse().expect("ExitNodeSelector::from_str is infallible"));
+    }
     // Ephemeral so an abandoned grain's node reaps itself from the tailnet
     // instead of lingering as a stale peer (default, set explicitly).
     config.ephemeral = true;
@@ -303,6 +329,13 @@ mod config_ui {
  <label for="hostname">Node hostname <span class="muted">(optional)</span></label>
  <input id="hostname" value="{hostname}" placeholder="darude-egress">
 
+ <label for="exit">Exit node <span class="muted">(optional)</span></label>
+ <input id="exit" value="{exit_node}" placeholder="100.x.y.z or magicdns-name">
+ <div class="muted">Leave blank to reach tailnet peers only. Set an exit
+ node's IP or name to route <em>public</em> internet traffic (TCP and UDP)
+ out through that peer — the full-tunnel path, and the only way public UDP
+ leaves over the tailnet.</div>
+
  <div><button id="save">Connect</button></div>
  <div id="result"></div>
 <script>
@@ -313,6 +346,7 @@ mod config_ui {
      auth_key: document.getElementById("key").value,
      control_url: document.getElementById("control").value,
      hostname: document.getElementById("hostname").value,
+     exit_node: document.getElementById("exit").value,
    }};
    const r = await fetch("api/connect", {{ method: "POST",
      headers: {{ "content-type": "application/json" }},
@@ -325,6 +359,7 @@ mod config_ui {
             status = esc(status_label),
             control = esc(&settings.control_url),
             hostname = esc(&settings.hostname),
+            exit_node = esc(&settings.exit_node),
         )
     }
 
@@ -348,6 +383,8 @@ mod config_ui {
         control_url: String,
         #[serde(default)]
         hostname: String,
+        #[serde(default)]
+        exit_node: String,
     }
 
     struct Ctx {
@@ -379,6 +416,7 @@ mod config_ui {
                 "configured": settings.configured(),
                 "control_url": settings.control_url,
                 "hostname": settings.hostname,
+                "exit_node": settings.exit_node,
             })
             .to_string();
             return Ok(Response::builder()
@@ -407,6 +445,7 @@ mod config_ui {
             }
             settings.control_url = incoming.control_url.trim().to_string();
             settings.hostname = incoming.hostname.trim().to_string();
+            settings.exit_node = incoming.exit_node.trim().to_string();
 
             if !settings.configured() {
                 return Ok(reply(StatusCode::BAD_REQUEST, "an auth key is required"));

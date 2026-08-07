@@ -142,7 +142,10 @@ mechanism as `session.sock`.)
   simply fails the association — fail-closed, like everything else.
   `egress-tailscale` terminates it (one tailnet-side UDP socket per
   association — UDP services on tailnet peers are reachable from a
-  routed grain); `egress-filter` doesn't yet.
+  routed grain, and with an **exit node** configured the association
+  follows the default route out to the *public* internet, so public
+  UDP-over-tailnet works — DHT, UDP trackers — from the exit node's IP);
+  `egress-filter` doesn't yet.
 - **The fast tier is intentionally skipped.** The ASSOCIATE relay is
   the *slow* UDP tier — every datagram crosses the UDS chokepoint,
   which DHT-scale traffic doesn't mind. Native-speed UDP via
