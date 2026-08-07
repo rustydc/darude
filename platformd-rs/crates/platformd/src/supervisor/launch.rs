@@ -324,21 +324,47 @@ impl Supervisor {
         if proxied_egress {
             // Give the grain its egress CAPABILITY, derived from the
             // manifest allowlist and attenuated under its owner's egress
-            // root (docs/egress-caps.md). From here the cap is what the
-            // proxy enforces; the manifest is only the seed, and the
-            // fallback for grains with no owner to root a cap under.
+            // root (docs/egress-caps.md). From here the cap is the ONLY
+            // authority the proxy consults — the manifest is a seed, not a
+            // standing permission — so a grain that gets no cap here gets
+            // no egress.
             //
-            // A failure here is not fatal: with no cap row the grain reads
-            // as Unmanaged and keeps running on its manifest allowlist,
-            // which is exactly the pre-capability behavior.
+            // The owner must be resolved by SUBTREE walk, not by
+            // `owners::get_owner`: a spawned grain's ownership row is held
+            // by the spawning *instance* with `logical: None`, so it never
+            // appears in `instance_owners` and a direct lookup returns
+            // nothing. Every spawned tool grain (web-fetch, web-search —
+            // precisely the ones that exist to make outbound calls) would
+            // silently lose egress. `resolve_subtree_owner` checks the
+            // instance itself first, then walks up to the launched
+            // ancestor's user owner.
             let manifest_allow = grain_egress_allow(&grain);
-            if let Err(e) =
-                crate::egress::ensure_instance_egress_cap(&self.broker, &row.id, &manifest_allow)
-            {
-                tracing::warn!(
+            match crate::rpc::spawner::resolve_subtree_owner(&self.db, &self.broker, &row.id) {
+                Ok(Some(owner)) => {
+                    if let Err(e) = crate::egress::ensure_instance_egress_cap(
+                        &self.broker,
+                        &row.id,
+                        &owner.id,
+                        &manifest_allow,
+                    ) {
+                        tracing::warn!(
+                            instance = %&row.id[..8],
+                            "egress: could not mint capability ({e}); this grain has no egress"
+                        );
+                    }
+                }
+                // No live user owner: an orphaned subtree, or a suspended
+                // owner (ownership chains under the user root, so
+                // suspension severs it). Either way there is no authority
+                // to root egress under, and the grain gets none.
+                Ok(None) => tracing::warn!(
                     instance = %&row.id[..8],
-                    "egress: could not mint capability ({e}); falling back to the manifest allowlist"
-                );
+                    "egress: no live owner to root an egress capability under; no egress"
+                ),
+                Err(e) => tracing::warn!(
+                    instance = %&row.id[..8],
+                    "egress: owner lookup failed ({e}); no egress"
+                ),
             }
             let route = self
                 .broker
@@ -356,12 +382,7 @@ impl Supervisor {
             })?;
             match route {
                 None => {
-                    crate::egress::start(
-                        listener,
-                        Arc::new(EgressPolicy::new(grain_egress_allow(&grain))),
-                        self.broker.clone(),
-                        row.id.clone(),
-                    );
+                    crate::egress::start(listener, self.broker.clone(), row.id.clone());
                 }
                 Some(provider_id) => {
                     // KNOWN LIMITATION: routing splices the consumer's CONNECT

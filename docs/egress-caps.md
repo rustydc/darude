@@ -366,14 +366,33 @@ over patterns.
      the next connection with no restart. Long-lived UDP associations
      re-resolve on their refresh tick.
 
-   The three-way `EgressAuthority` is the load-bearing detail:
-   `Caps` (authoritative) / `Revoked` (deny) / `Unmanaged` (fall back to
-   the manifest). Collapsing `Revoked` into `Unmanaged` would make
-   severing a grain's last egress capability fall back to its manifest —
-   failing OPEN and restoring exactly the authority just revoked.
-   `Unmanaged` exists for grains with no owner to root a cap under
-   (platform singletons) and for anything predating this migration, so
-   existing installs keep working untouched.
+   **The capability is the only authority.** There is no manifest
+   fallback: `egress_authority` returns the scope or `None`, and `None`
+   denies — whether the cap was severed or never minted. A fallback would
+   mean revoking a grain's last egress capability silently restored the
+   manifest's authority, failing open on the one operation whose purpose
+   is taking authority away; it would also mean egress is only
+   *sometimes* a capability. The proxy therefore carries no allowlist of
+   its own at all — `start()` takes no policy.
+
+   **Owner resolution must be a subtree walk.** A spawned grain's
+   ownership row is held by the spawning *instance* with `logical: None`,
+   so it never appears in `instance_owners` and `owners::get_owner`
+   returns nothing for it. Seeding caps off that lookup silently denies
+   egress to every spawned tool grain — `web-fetch` and `web-search`
+   among them, which exist precisely to make outbound calls. The
+   supervisor uses `resolve_subtree_owner`, which checks the instance
+   itself and then walks up to the launched ancestor's user owner.
+
+   **Upgrade behavior.** Grains carry no egress capability until they
+   next start, and a grain with no capability has no egress. Because
+   `ensure_instance_egress_cap` runs on the launch path — which wake and
+   restart both go through — every grain mints its cap from its own
+   manifest the next time it starts, and lands on the allowlist it always
+   had. The exposure is the window between upgrading and a grain's next
+   start; a grain running across the upgrade loses egress at its next
+   connection, since the proxy resolves per connection. Restarting
+   platformd after the upgrade closes it in one step.
 
    Two implementation notes worth carrying forward:
    - The egress root is minted **through the broker**, not by raw SQL

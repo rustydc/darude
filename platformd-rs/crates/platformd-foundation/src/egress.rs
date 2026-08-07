@@ -96,7 +96,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use darude_broker::{
-    AuditInput, AuditStatus, Broker, EgressAuthority, EgressContact, EgressDomainState, EgressScope,
+    AuditInput, AuditStatus, Broker, EgressContact, EgressDomainState, EgressScope,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
@@ -196,35 +196,39 @@ impl Deny {
 /// Give this instance its egress capability, derived from its manifest
 /// allowlist, if it does not already hold one (docs/egress-caps.md).
 ///
-/// This is where "manifest `egress:` becomes the root scope" happens. The
-/// cap is attenuated under the OWNER's egress root, so it is visible in
-/// the capabilities tab, delegable, and severable — and suspending the
-/// owner takes it down with everything else they hold.
+/// This is where "manifest `egress:` becomes the root scope" happens — and
+/// it is the ONLY place a manifest allowlist has any authority. Afterwards
+/// the capability is the whole story: the manifest is a seed, not a
+/// standing permission.
 ///
-/// The grain gets `manifest ∩ owner-root`, never more: if the owner has
-/// narrowed their own root, that narrowing binds a grain whose manifest
-/// asks for more, rather than failing the launch.
+/// The cap is attenuated under `owner_id`'s egress root, so it is visible
+/// in the capabilities tab, delegable, and severable — and suspending the
+/// owner takes it down with everything else they hold. The grain gets
+/// `manifest ∩ owner-root`, never more: an owner who narrowed their own
+/// root binds a grain whose manifest asks for more, rather than failing
+/// the launch.
 ///
-/// Returns `None` when there is no owner to root a cap under (platform
-/// singletons). Those stay `Unmanaged` and keep running on their manifest
-/// allowlist — see `resolve_policy`.
+/// `owner_id` must be the USER who owns this grain's subtree, which for a
+/// spawned grain is the owner of its launched ancestor — spawned grains
+/// carry no `logical = 'owner'` row of their own, so a direct
+/// `owners::get_owner` lookup returns nothing for them. The caller
+/// resolves it (the supervisor uses `resolve_subtree_owner`); getting it
+/// wrong means a grain silently gets no egress.
 pub fn ensure_instance_egress_cap(
     broker: &Broker,
     instance_id: &str,
+    owner_id: &str,
     manifest_allow: &[String],
 ) -> anyhow::Result<Option<String>> {
     if let Some((id, _, _)) = broker.held_egress_caps(instance_id)?.into_iter().next() {
         return Ok(Some(id));
     }
     let db = broker.db();
-    let Some(owner) = crate::owners::get_owner(&db, instance_id)? else {
-        return Ok(None);
-    };
-    let root = crate::users::ensure_user_egress_root(broker, &db, &owner)?;
+    let root = crate::users::ensure_user_egress_root(broker, &db, owner_id)?;
     let Some((root_scope, _)) = broker.effective_egress_scope(&root)? else {
         // The owner's own egress root is severed — the account is
-        // suspended or its egress killed. Mint nothing; the grain has no
-        // authority, which `egress_authority` will report as Revoked.
+        // suspended, or their egress was killed wholesale. Mint nothing:
+        // the grain then has no authority and the proxy denies.
         return Ok(None);
     };
     let manifest_scope = if manifest_allow.is_empty() {
@@ -237,31 +241,26 @@ pub fn ensure_instance_egress_cap(
     Ok(Some(id))
 }
 
-/// The allowlist actually in force for this connection.
+/// The allowlist in force for this connection, or `None` to deny.
 ///
-/// Capabilities are authoritative where they exist; `manifest` is the
-/// fallback for grains that have none (platform singletons with no owner,
-/// or grains predating the cap layer). A subject whose caps were all
-/// SEVERED gets `None` — deny — rather than falling back, or revocation
-/// would silently restore the manifest's authority.
-fn resolve_policy(
-    broker: &Broker,
-    subject: &str,
-    manifest: &Arc<EgressPolicy>,
-) -> Option<Arc<EgressPolicy>> {
+/// The capability is the only authority. There is no manifest fallback:
+/// "no live cap" denies, whether the cap was severed or never minted. A
+/// fallback would mean revoking a grain's last egress capability silently
+/// restored the manifest's authority — failing open on the one operation
+/// whose purpose is taking authority away.
+fn resolve_policy(broker: &Broker, subject: &str) -> Option<Arc<EgressPolicy>> {
     match broker.egress_authority(subject) {
-        Ok(EgressAuthority::Caps(scope)) => Some(Arc::new(EgressPolicy::new(match scope {
+        Ok(Some(scope)) => Some(Arc::new(EgressPolicy::new(match scope {
             // `EgressPolicy`'s empty allowlist already means "any host".
             EgressScope::Any => Vec::new(),
             EgressScope::Hosts(h) => h,
         }))),
-        Ok(EgressAuthority::Revoked) => None,
-        Ok(EgressAuthority::Unmanaged) => Some(manifest.clone()),
+        Ok(None) => None,
         Err(e) => {
-            // Fail closed: we could not establish authority, so we do not
-            // grant any. (Contrast the ledger reads, which fail open —
-            // losing an approval layer must not take working egress down,
-            // but losing the authority check itself must.)
+            // Fail closed: we could not establish authority, so we grant
+            // none. (Contrast the ledger reads, which fail open — losing an
+            // approval layer must not take working egress down, but losing
+            // the authority check itself must.)
             tracing::error!(subject, "egress: authority lookup failed ({e}); denying");
             None
         }
@@ -273,16 +272,10 @@ fn resolve_policy(
 /// grain never races a not-yet-ready socket). Runs on the current
 /// LocalSet; returns immediately.
 ///
-/// `policy` is the grain's MANIFEST allowlist, used only as the fallback
-/// for subjects with no egress capability; where caps exist they decide
-/// (`resolve_policy`), re-read per connection so a sever or a narrowing
-/// applies to the next one.
-pub fn start(
-    listener: UnixListener,
-    policy: Arc<EgressPolicy>,
-    broker: Arc<Broker>,
-    subject_id: String,
-) {
+/// The proxy carries no allowlist of its own: the grain's egress
+/// CAPABILITY is resolved per connection (`resolve_policy`), so severing
+/// or narrowing it applies to the next connection with no restart.
+pub fn start(listener: UnixListener, broker: Arc<Broker>, subject_id: String) {
     tokio::task::spawn_local(async move {
         loop {
             let (stream, _) = match listener.accept().await {
@@ -292,11 +285,10 @@ pub fn start(
                     break;
                 }
             };
-            let policy = policy.clone();
             let broker = broker.clone();
             let subject = subject_id.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) = handle_conn(stream, policy, broker, subject).await {
+                if let Err(e) = handle_conn(stream, broker, subject).await {
                     tracing::debug!("egress: connection ended: {e}");
                 }
             });
@@ -308,7 +300,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 async fn handle_conn(
     mut client: UnixStream,
-    policy: Arc<EgressPolicy>,
     broker: Arc<Broker>,
     subject: String,
 ) -> std::io::Result<()> {
@@ -346,14 +337,13 @@ async fn handle_conn(
     // its own policy snapshot (refreshed while the association lives),
     // so it branches before the per-connection reads below.
     if method.eq_ignore_ascii_case("ASSOCIATE") {
-        return handle_associate(client, rest, policy, broker, subject).await;
+        return handle_associate(client, rest, broker, subject).await;
     }
 
-    // The allowlist in force for THIS connection: the grain's egress
-    // capabilities where it has any, else its manifest. Re-read per
-    // connection like the grants and ledger below, so severing or
-    // narrowing a cap applies to the next connection with no restart.
-    let Some(policy) = resolve_policy(&broker, &subject, &policy) else {
+    // The allowlist in force for THIS connection, from the grain's egress
+    // capability. Re-read per connection like the grants and ledger below,
+    // so severing or narrowing applies to the next connection, no restart.
+    let Some(policy) = resolve_policy(&broker, &subject) else {
         let (host, port) = split_host_port(target, 443);
         audit(
             &broker,
@@ -532,13 +522,10 @@ struct AssocState {
     private_allow: Vec<String>,
     states: Vec<EgressDomainState>,
     mode: String,
-    /// The grain's manifest allowlist — the fallback for an unmanaged
-    /// subject, kept so a refresh can re-resolve against it.
-    manifest: Arc<EgressPolicy>,
-    /// The allowlist actually in force, re-resolved on refresh. `None`
-    /// means the grain's egress capabilities were severed: a live
-    /// association stops forwarding within one refresh window rather than
-    /// running on until the grain closes it.
+    /// The allowlist in force, re-resolved on refresh. `None` means the
+    /// grain has no live egress capability: a running association stops
+    /// forwarding within one refresh window rather than continuing until
+    /// the grain closes it.
     policy: Option<Arc<EgressPolicy>>,
     refreshed: std::time::Instant,
     resolved: std::collections::HashMap<String, std::net::SocketAddr>,
@@ -548,18 +535,17 @@ struct AssocState {
 const ASSOC_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AssocState {
-    fn new(broker: Arc<Broker>, subject: String, manifest: Arc<EgressPolicy>) -> Self {
+    fn new(broker: Arc<Broker>, subject: String) -> Self {
         let private_allow = broker.private_egress_for_instance(&subject).unwrap_or_default();
         let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
         let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
-        let policy = resolve_policy(&broker, &subject, &manifest);
+        let policy = resolve_policy(&broker, &subject);
         Self {
             broker,
             subject,
             private_allow,
             states,
             mode,
-            manifest,
             policy,
             refreshed: std::time::Instant::now(),
             resolved: Default::default(),
@@ -585,7 +571,7 @@ impl AssocState {
         // Re-resolve the capability scope too, so severing a cap cuts a
         // live association's next datagrams instead of waiting for the
         // grain to close the stream.
-        self.policy = resolve_policy(&self.broker, &self.subject, &self.manifest);
+        self.policy = resolve_policy(&self.broker, &self.subject);
     }
 
     /// Policy-check one outbound datagram and forward it. A denied
@@ -699,7 +685,6 @@ impl AssocState {
 async fn handle_associate(
     client: UnixStream,
     rest: Vec<u8>,
-    policy: Arc<EgressPolicy>,
     broker: Arc<Broker>,
     subject: String,
 ) -> std::io::Result<()> {
@@ -713,7 +698,7 @@ async fn handle_associate(
             return Err(e);
         }
     };
-    let mut assoc = AssocState::new(broker, subject, policy);
+    let mut assoc = AssocState::new(broker, subject);
     // One audit row per association open — the association is the
     // auditable unit; per-host rows follow as destinations show up.
     if assoc.mode != "all" {
@@ -1334,27 +1319,27 @@ mod tests {
 
     #[test]
     fn instance_cap_is_minted_from_the_manifest_and_is_idempotent() {
-        let (broker, _) = owned_instance();
+        let (broker, owner) = owned_instance();
         let manifest = vec!["api.example.com".to_string()];
-        let id = ensure_instance_egress_cap(&broker, "inst-1", &manifest).unwrap();
+        let id = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap();
         assert!(id.is_some(), "an owned instance gets a capability");
         assert_eq!(
             broker.egress_authority("inst-1").unwrap(),
-            EgressAuthority::Caps(EgressScope::Hosts(manifest.clone()))
+            Some(EgressScope::Hosts(manifest.clone()))
         );
         // Relaunching must not mint a second one.
-        assert_eq!(ensure_instance_egress_cap(&broker, "inst-1", &manifest).unwrap(), id);
+        assert_eq!(
+            ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap(),
+            id
+        );
     }
 
     #[test]
     fn an_empty_manifest_allowlist_means_any() {
         // `egress: true` — the any-host shape — survives the translation.
-        let (broker, _) = owned_instance();
-        ensure_instance_egress_cap(&broker, "inst-1", &[]).unwrap();
-        assert_eq!(
-            broker.egress_authority("inst-1").unwrap(),
-            EgressAuthority::Caps(EgressScope::Any)
-        );
+        let (broker, owner) = owned_instance();
+        ensure_instance_egress_cap(&broker, "inst-1", &owner, &[]).unwrap();
+        assert_eq!(broker.egress_authority("inst-1").unwrap(), Some(EgressScope::Any));
     }
 
     #[test]
@@ -1378,54 +1363,51 @@ mod tests {
         ensure_instance_egress_cap(
             &broker,
             "inst-1",
+            &user_id,
             &["api.example.com".to_string(), "elsewhere.com".to_string()],
         )
         .unwrap();
         assert_eq!(
             broker.egress_authority("inst-1").unwrap(),
-            EgressAuthority::Caps(EgressScope::Hosts(vec!["api.example.com".into()])),
+            Some(EgressScope::Hosts(vec!["api.example.com".into()])),
             "the host outside the owner's root is dropped"
         );
     }
 
     #[test]
-    fn an_ownerless_instance_stays_unmanaged() {
-        // Platform singletons have no owner to root a cap under; they keep
-        // running on their manifest rather than losing egress.
+    fn a_grain_with_no_capability_has_no_egress() {
+        // No cap, no egress — there is nothing else to consult. A grain
+        // whose owner is gone, or that never got one, is simply denied.
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
-        assert_eq!(ensure_instance_egress_cap(&broker, "inst-x", &[]).unwrap(), None);
-        assert_eq!(broker.egress_authority("inst-x").unwrap(), EgressAuthority::Unmanaged);
-        // …and resolve_policy hands back the manifest for them.
-        let manifest = Arc::new(policy(&["seeded.example.com"]));
-        let got = resolve_policy(&broker, "inst-x", &manifest).expect("manifest fallback");
-        assert_eq!(got.allow, manifest.allow);
+        assert!(resolve_policy(&broker, "inst-x").is_none());
     }
 
     #[test]
-    fn severing_the_cap_denies_rather_than_falling_back() {
-        // The fail-open trap: with the manifest still in hand, a naive
-        // fallback would restore exactly the authority just revoked.
-        let (broker, _) = owned_instance();
-        let manifest = Arc::new(policy(&["api.example.com"]));
-        let cap = ensure_instance_egress_cap(&broker, "inst-1", &manifest.allow)
+    fn severing_the_cap_denies() {
+        // The fail-open trap this shape exists to avoid: if any second
+        // authority source survived, revoking a grain's last egress cap
+        // would quietly restore it.
+        let (broker, owner) = owned_instance();
+        let manifest = vec!["api.example.com".to_string()];
+        let cap = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest)
             .unwrap()
             .unwrap();
-        assert!(resolve_policy(&broker, "inst-1", &manifest).is_some());
+        assert!(resolve_policy(&broker, "inst-1").is_some());
 
         broker.sever(&cap, "revoked").unwrap();
         assert!(
-            resolve_policy(&broker, "inst-1", &manifest).is_none(),
-            "a severed cap must deny, not fall back to the manifest"
+            resolve_policy(&broker, "inst-1").is_none(),
+            "a severed cap must leave the grain with no egress at all"
         );
     }
 
     #[test]
     fn capability_scope_overrides_the_manifest_at_runtime() {
         // Once a cap exists it is authoritative: narrowing it takes effect
-        // even though the manifest still names the wider set.
-        let (broker, _) = owned_instance();
-        let manifest = Arc::new(policy(&["a.example.com", "b.example.com"]));
-        let cap = ensure_instance_egress_cap(&broker, "inst-1", &manifest.allow)
+        // even though the manifest named the wider set at launch.
+        let (broker, owner) = owned_instance();
+        let manifest = vec!["a.example.com".to_string(), "b.example.com".to_string()];
+        let cap = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest)
             .unwrap()
             .unwrap();
         broker
@@ -1441,7 +1423,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let got = resolve_policy(&broker, "inst-1", &manifest).unwrap();
+        let got = resolve_policy(&broker, "inst-1").unwrap();
         assert_eq!(got.allow, vec!["a.example.com".to_string()]);
     }
 
@@ -1588,6 +1570,21 @@ mod tests {
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
+    /// Give `subject` an egress capability scoped to `allow` (empty =
+    /// any host). The proxy takes its allowlist from the capability, so
+    /// this is what used to be `start(.., EgressPolicy::new(allow), ..)`.
+    fn seed_egress_cap(broker: &Broker, subject: &str, allow: &[&str]) {
+        let db = broker.db();
+        let u = crate::users::create_user(&db, "t-owner", "T", "hunter2hunter2", true).unwrap();
+        let root = crate::users::ensure_user_egress_root(broker, &db, &u.id).unwrap();
+        let scope = if allow.is_empty() {
+            EgressScope::Any
+        } else {
+            EgressScope::Hosts(allow.iter().map(|s| s.to_string()).collect())
+        };
+        broker.attenuate_egress_cap(&root, subject, &scope, None).unwrap();
+    }
+
     /// Drive the proxy over a real UDS and assert the response status for
     /// a denied target. Runs on a LocalSet because `start` uses
     /// `spawn_local`.
@@ -1595,12 +1592,8 @@ mod tests {
         let sock = temp_sock("deny");
         let listener = UnixListener::bind(&sock).unwrap();
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
-        start(
-            listener,
-            Arc::new(EgressPolicy::new(allow.iter().map(|s| s.to_string()).collect())),
-            broker.clone(),
-            "inst-test".to_string(),
-        );
+        seed_egress_cap(&broker, "inst-test", allow);
+        start(listener, broker.clone(), "inst-test".to_string());
         let resp = connect_and_get_status(&sock, request).await;
         assert!(resp.contains("403"), "expected 403, got: {resp:?}");
         let _ = std::fs::remove_file(&sock);
@@ -1656,7 +1649,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker.clone(), "inst-test".into());
                 let resp = connect_and_get_status(
                     &sock,
                     b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
@@ -1692,7 +1686,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker.clone(), "inst-test".into());
                 let req = b"CONNECT api.new-tool.invalid:443 HTTP/1.1\r\n\r\n";
                 let resp = connect_and_get_status(&sock, req).await;
                 assert!(
@@ -1734,12 +1729,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(
-                    listener,
-                    Arc::new(EgressPolicy::new(vec!["api.openai.com".into()])),
-                    broker.clone(),
-                    "inst-test".into(),
-                );
+                seed_egress_cap(&broker, "inst-test", &["api.openai.com"]);
+                start(listener, broker.clone(), "inst-test".into());
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n")
                         .await;
@@ -1783,7 +1774,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker.clone(), "inst-test".into());
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n").await;
                 assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
@@ -1850,7 +1842,7 @@ mod tests {
     async fn udp_prompt_mode_parks_names_but_refuses_literals() {
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
         broker.set_egress_mode("inst-test", "prompt", "owner1").unwrap();
-        let mut assoc = AssocState::new(broker, "inst-test".into(), Arc::new(policy(&[])));
+        let mut assoc = AssocState::new(broker, "inst-test".into());
         let any = policy(&[]);
         // A name gates on owner approval exactly like a TCP CONNECT…
         assert_eq!(
@@ -1879,7 +1871,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker.clone(), "inst-test".into());
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -1913,7 +1906,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker.clone(), "inst-test".into());
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -1938,7 +1932,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                start(listener, Arc::new(EgressPolicy::new(vec![])), broker, "inst-test".into());
+                seed_egress_cap(&broker, "inst-test", &[]);
+                start(listener, broker, "inst-test".into());
                 let resp =
                     connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
                 assert!(resp.contains("400"), "expected 400, got: {resp:?}");

@@ -165,25 +165,6 @@ impl EgressScope {
     }
 }
 
-/// What egress authority a subject actually has right now.
-///
-/// The three cases are distinct on purpose. Collapsing `Revoked` into
-/// `Unmanaged` would make severing a grain's last egress capability fall
-/// back to its manifest allowlist — i.e. fail OPEN, defeating the point of
-/// making egress severable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EgressAuthority {
-    /// Live capabilities; this scope is authoritative.
-    Caps(EgressScope),
-    /// Capability rows exist for this subject but every one is severed or
-    /// revoked. No authority — deny, never fall back.
-    Revoked,
-    /// No egress capability was ever minted for this subject: a grain that
-    /// predates the cap layer, or one with no owner to root a cap under.
-    /// The caller falls back to the manifest allowlist.
-    Unmanaged,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
